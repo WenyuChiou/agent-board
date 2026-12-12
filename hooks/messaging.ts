@@ -6,12 +6,16 @@ import { sha256 } from './sha256.ts'
 export type Origin = 'local'
 // A connected session is a live lease from a host adapter, never a name in progress.md.
 // busySeq: the highest turn number an Antigravity mailbox's turn-start hook sent with its take (#1396).
+// isBusyUnknown: an Antigravity app turn-start take could not read its turn log, held until the board reads the log (#2116).
 // Why a live receiver holds its messages, as its last poll said (#1511): watching (the thread is not yet read idle with a person
 // on it, or its wait is not over), cannot-tell (the agent gives the receiver no way to tell, such as an unload delay it cannot
-// read) or busy (a delivery or a start is under way). Kept in memory with the connection only, never in the messages file.
-export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy'] as const
+// read), busy (a delivery or a start is under way) or needs-update (a Codex older than CODEX_LEAST_VERSION, or one that names no
+// version, which the receiver never delivers to; #2038). Kept in memory with the connection only, never in the messages file.
+export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] as const
+// The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
+export const CODEX_LEAST_VERSION = '0.169.0'
 export type HoldReason = typeof HOLD_REASONS[number]
-export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; reason?: HoldReason }
+export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; isBusyUnknown?: true; reason?: HoldReason }
 export type Message = {
   id: string
   target: string
@@ -58,15 +62,29 @@ export type Message = {
   // When an automatic receiver left with this message still queued. The board refuses the message a fixed time after
   // this, working from the store alone; the next receiver of the session takes it over and clears the stamp (#318).
   leftAt?: number
+  // When the hook mailbox this message waits in lapsed with it still queued (#1432): the computer slept or the store could not
+  // be written, so the renewal did not land, which is no sign that the session ended. The message stays queued, with no time
+  // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd). An
+  // answer is refused sooner when a turn of the session ends after it without taking it (settleDone, #2431).
+  lapsedAt?: number
+  // Until when an answer settleDone refused keeps its words (#2431): the end of Done recently for the turn that did not take
+  // it (DONE_RECENT_MS after that turn's end), so its row can still copy them after the page is opened again. pruneMessages
+  // drops the stamp and the words then, as it drops every finished message's words at once.
+  wordsUntil?: number
   // When the Antigravity sidecar started a wake for this message, and what it reported of it (#1396); the first report
   // stays. A field of its own, so OpenCode's `attempted` rules (release, lapse, settle) never read an Antigravity wake.
-  // wakeAfter: the number of the turn whose Stop the wake followed, so one Stop starts one wake.
+  // wakeAfter: the number of the turn whose Stop the wake followed (0 for a pre-folder Stop with no start line, #2116).
   woke?: number
   wakeAfter?: number
   wake?: 'sent' | 'failed'
+  // The sidecar's code for a failed wake (SPAWN_FAILED, INVALID_CONVERSATION, TIMEOUT, EXIT_<n>), kept with the first report.
+  wakeError?: string
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
+  // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
+  // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
+  holdUntil?: number
 }
 export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean }
 // When a message from the board reaches an agent, as the receiver's own record states it (#1351). `line`:
@@ -88,7 +106,7 @@ export const STORED_LINE_OF: Readonly<Record<RouteLine, StoredRouteLine>> = {
 export type RowState = 'idle' | 'working' | 'ended'
 export type RouteKind = 'live' | 'mailbox' | 'turn'
 export const SURFACE_IDS = {
-  claude: 'Claude Code', codexProxy: 'Codex local proxy', codexSession: 'Codex owned session', codexDaemon: 'Codex daemon', codexApp: 'Codex desktop app',
+  claude: 'Claude Code', claudeDesktop: 'Claude Desktop Code', codexProxy: 'Codex local proxy', codexSession: 'Codex owned session', codexDaemon: 'Codex daemon', codexApp: 'Codex desktop app', codexCli: 'Codex CLI resume',
   antigravityStream: 'Antigravity owned CLI stream', antigravityTui: 'agy TUI', antigravityIde: 'IDE',
   cursor: 'IDE (Composer)', cli: 'CLI', web: 'Web', tui: 'TUI', unknown: 'unknown',
 } as const
@@ -109,8 +127,11 @@ export const routeRecord = (route: Route, surface: string): string | null =>
 export const routeLine = (route: Route, surface: string): RouteLine =>
   route.surfaceLines !== undefined && Object.hasOwn(route.surfaceLines, surface) ? route.surfaceLines[surface] ?? route.line : route.line
 // `sidecar`: an entry that holds only while the Antigravity sidecar polls the board (#1396); `sidecarRoutes` drops it otherwise.
-export type ReceiverRoutes = { agent: string; kind: RouteKind; routes: Record<RowState, Route>; sidecar?: true }
+// `hold`: an entry that holds for one target only while its agy TUI turn-end hold keeps looking at the board (#2045); `holdRoutes` drops it otherwise.
+export type ReceiverRoutes = { agent: string; kind: RouteKind; routes: Record<RowState, Route>; sidecar?: true; hold?: true }
 export const sidecarRoutes = (routes: readonly ReceiverRoutes[], isOn: boolean): readonly ReceiverRoutes[] => isOn ? routes : routes.filter(one => one.sidecar !== true)
+// The routes for one target: the hold's entry only when that target's own hold is live, so a hold never changes another session's line.
+export const holdRoutes = (routes: readonly ReceiverRoutes[], isHeld: boolean): readonly ReceiverRoutes[] => isHeld ? routes : routes.filter(one => one.hold !== true)
 type SendRefusal = 'NO_TARGET' | 'SHADOWED' | 'CONTESTED' | 'OFFLINE' | 'STATE_UNKNOWN' | 'SURFACE_UNKNOWN' | 'NO_RECORD' | 'TURN_RUNNING'
 export type SendDecision =
   | { canSend: true; line: RouteLine; target: Connection; state: RowState }
@@ -176,8 +197,8 @@ export const isRoute = (value: unknown): value is Route => {
 // whole, so a missing key cannot read as a record.
 export const isReceiverRoutes = (value: unknown): value is ReceiverRoutes[] => Array.isArray(value) && value.every(one => {
   if (one === null || typeof one !== 'object') return false
-  const { agent, kind, routes, sidecar } = one as Record<string, unknown>
-  if (!isNote(agent) || kind !== 'live' && kind !== 'mailbox' && kind !== 'turn' || routes === null || typeof routes !== 'object' || sidecar !== undefined && sidecar !== true) return false
+  const { agent, kind, routes, sidecar, hold } = one as Record<string, unknown>
+  if (!isNote(agent) || kind !== 'live' && kind !== 'mailbox' && kind !== 'turn' || routes === null || typeof routes !== 'object' || sidecar !== undefined && sidecar !== true || hold !== undefined && hold !== true) return false
   return (['idle', 'working', 'ended'] as const).every(state => isRoute((routes as Record<string, unknown>)[state]))
 })
 // A connection's scope names its kind of receiver: a session the host owns, a hook mailbox, or one turn.
@@ -266,9 +287,9 @@ export const senderLabel = (from: string): string => {
 // Hashed as JSON, which keeps a lone surrogate as an escape: as UTF-8 it would become U+FFFD and
 // two different texts would hash the same.
 export const textHash = (text: string): string => sha256(JSON.stringify(text))
-// What anyone but the receiver is shown of a message: no nonce or hash, and a reply without the
-// nonce its ACK line carries.
-export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface'> => ({
+// What anyone but the receiver is shown of a message: no nonce or hash, no wake error code (#1609), and a reply without
+// the nonce its ACK line carries.
+export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError'> => ({
   ...one,
   reply: nonce !== '' && (one.reply === `ACK ${nonce}` || one.reply.startsWith(`ACK ${nonce} `)) ? one.reply.slice(`ACK ${nonce}`.length).trimStart() : one.reply,
 })
@@ -308,8 +329,30 @@ export const isOpen = (one: Pick<Message, 'status' | 'error'>): boolean => !isFi
 // "sent, not confirmed" keeps its record/text for history, but no longer holds the session's next message (#1486, #1366).
 // Only the board writes UNCONFIRMED, and only for an OpenCode wake, so any other message in it still counts.
 const isHolding = (one: Pick<Message, 'status' | 'error' | 'to' | 'ref'>): boolean => isOpen(one) && !isEndedUncertain(one) && !(one.error === UNCONFIRMED && isAtMostOnce(one))
-// A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds.
-const settled = (one: Message): Message => isFinished(one) && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+export const isBackgroundTurnMessage = (one: Pick<Message, 'surface' | 'line' | 'to'>): boolean =>
+  one.surface === SURFACE_IDS.codexApp || one.surface === SURFACE_IDS.codexCli || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
+export const renewTurnHolds = (state: MessageState, target: string, turn: string, expires: number): MessageState => {
+  const isHeldTurn = (one: Message): boolean =>
+    one.target === target && one.turn === turn && one.holdUntil !== undefined
+    && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
+    && one.claimed > 0 && one.awaitsStart !== true && one.holdUntil < expires
+  return state.messages.some(isHeldTurn)
+    ? { ...state, messages: state.messages.map(one => isHeldTurn(one) ? { ...one, holdUntil: expires } : one) }
+    : state
+}
+export const dropTurnHolds = (state: MessageState, targets: ReadonlySet<string>): MessageState =>
+  state.messages.some(one => targets.has(one.target) && one.holdUntil !== undefined)
+    ? { ...state, messages: state.messages.map(one => { if (!targets.has(one.target) || one.holdUntil === undefined) return one; const { holdUntil: _holdUntil, ...rest } = one; return rest }) }
+    : state
+// A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds; an answer settleDone refused
+// keeps its words until its `wordsUntil` (#2431).
+const settled = (one: Message): Message => isFinished(one) && one.wordsUntil === undefined && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+// An answer settleDone refused, past its `wordsUntil`: from then on it is a finished message like any other.
+const wordsKept = (one: Message, now: number): Message => {
+  if (one.wordsUntil === undefined || now < one.wordsUntil) return one
+  const { wordsUntil: _wordsUntil, ...rest } = one
+  return settled(rest)
+}
 export const pruneMessages = (state: MessageState, now: number): MessageState => {
   // A claim an OpenCode plugin made is never expired while it is unsent (it returns to queued) or a wake that was started or
   // accepted (it reads "sent, not confirmed" and keeps its text); every other message follows the open limit.
@@ -317,7 +360,7 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   // handed out (#1407): it reads Unsure with no claim time, so it ages and expires as one does.
   // A hook's named claim past its lease loses its name, and reads HOLDER_LOST unless a receipt wrote an error; its times stay,
   // so the open limit still counts from its claim (#1843).
-  const kept = state.messages.filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS).map(saved => {
+  const kept = state.messages.map(one => wordsKept(one, now)).filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS || one.wordsUntil !== undefined).map(saved => {
     const marked = saved.status === 'queued' && saved.hasAccepted === true ? { ...saved, status: 'uncertain' as const, error: '', claimed: 0 } : saved
     const { ref: _ref, ...unnamed } = marked
     const one = isLeaseOver(marked, now) ? { ...unnamed, error: unnamed.error || HOLDER_LOST } : marked
@@ -326,18 +369,19 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
     // A reply the Codex desktop app held for the whole open limit is refused as not sent, with no receiver to ask (#557).
     if (one.status === 'queued' && isHeldTooLong(one, now)) return settled({ ...one, status: 'rejected' as const, error: 'APP_STILL_OPEN', updated: now })
     return settled((one.status === 'uncertain' || one.status === 'accepted' && (one.error !== '' || isMailboxTarget(one.target))) && !isFinished(one) && now - one.updated > OPEN_LIMIT_MS
-      ? { ...one, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } : one)
+      ? (() => { const { holdUntil: _holdUntil, ...expired } = one; return { ...expired, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } })() : one)
   })
-  // Past the count, the oldest finished go first; their ids can then be used again. Two kinds wait for
+  // Past the count, the oldest finished go first; their ids can then be used again. Three kinds wait for
   // the age limit instead: a message handed out and then expired or dismissed, since the page sends its
-  // id again and it may have arrived, and each session's latest delivery, which its next send reads its
-  // hop count from.
+  // id again and it may have arrived, each session's latest delivery, which its next send reads its
+  // hop count from, and an answer settleDone refused, whose words its Done row copies until its
+  // `wordsUntil` (#2431).
   const latest = new Map<string, Message>()
   for (const one of kept) if (one.claimed > 0 && one.claimed >= (latest.get(one.to)?.claimed ?? 0)) latest.set(one.to, one)
   // A message a board start made Unsure may have no claim time; its ACK code says it was handed out (#1407).
   const isInDoubt = (one: Message): boolean => one.status === 'uncertain' && (one.claimed > 0 || one.nonce !== '')
   const finished = kept.filter(isFinished)
-  const spare = finished.filter(one => !isInDoubt(one) && latest.get(one.to) !== one).sort((a, b) => a.updated - b.updated)
+  const spare = finished.filter(one => !isInDoubt(one) && latest.get(one.to) !== one && one.wordsUntil === undefined).sort((a, b) => a.updated - b.updated)
   const dropped = new Set(spare.slice(0, Math.max(0, finished.length - FINISHED_KEEP_COUNT)))
   // Those two kinds can still fill the file. Then the ones older than the open limit go, each
   // session's latest delivery before a message in doubt, so that a send finds room again.
@@ -351,15 +395,20 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   return messages.length === state.messages.length && messages.every((one, i) => one === state.messages[i]) ? state : { ...state, messages }
 }
 
+// An unverified sender is named as such: its message says nobody has shown who sent it.
+const deliverySender = (message: Pick<Message, 'from' | 'framingNonce'>): string =>
+  message.from === 'unverified' ? 'unverified' : message.framingNonce ? senderLabel(message.from) : agentOf(message.from)
+
 export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
   message.from === 'board'
     ? s.messagesDeliveryBoard
-    : s.messagesDeliveryAgent(message.framingNonce ? senderLabel(message.from) : agentOf(message.from)),
+    : s.messagesDeliveryAgent(deliverySender(message)),
   s.messagesDeliveryWarning,
+  ...(message.from === 'board' ? [] : [s.cliSendNoReplyLoop]),
   // A Codex thread has run one message twice (L2), so it is told what to do when it has answered already; a message
   // sent again says that in its own line.
   ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
-  s.messagesDeliveryAck(message.nonce),
+  message.from === 'board' ? s.messagesDeliveryAck(message.nonce) : s.messagesDeliveryAckAgent(message.nonce),
   `<<<AB-${message.framingNonce ?? message.nonce}`,
   message.text,
   `AB-${message.framingNonce ?? message.nonce}>>>`,
@@ -367,7 +416,7 @@ export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
 
 // Observation is not an authorization token. Only an exact, newer progress report
 // satisfies a handoff; a transport acceptance or even an ACK cannot do so.
-export type ProgressBinding = { agent: string; session: string; updated: number }
+export type ProgressBinding = { agent: string; session: string; updated: number; dir?: string | null }
 export type SessionExpectation = {
   id: string; agent: string; session: string; surface: string
   created: number; deadline: number; baseline: number; observed: number | null
@@ -409,8 +458,9 @@ export const dismissMessage = (state: MessageState, id: string, now: number): Me
   if (isFinished(one)) throw new Error('MESSAGE_FINISHED')
   // A message its host accepted keeps the mark, so a question it answers still counts as answered (#1407).
   const isAccepted = isAcceptedOnce(one)
+  const { holdUntil: _holdUntil, ...rest } = one
   return { ...state, messages: state.messages.map(message => message === one ? settled({
-    ...one, status: one.status === 'queued' && !isAccepted ? 'rejected' : 'uncertain', error: 'DISMISSED', updated: now, ...(isAccepted ? { hasAccepted: true } : {}),
+    ...rest, status: one.status === 'queued' && !isAccepted ? 'rejected' : 'uncertain', error: 'DISMISSED', updated: now, ...(isAccepted ? { hasAccepted: true } : {}),
   }) : message) }
 }
 
@@ -419,7 +469,7 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (input.answers !== undefined && !isAnswersId(input.answers)) throw new Error('INVALID_ID')
   const answers = from === 'board' ? input.answers : undefined
   const request = { id: messageId(input.id), target: messageId(input.target), turn: messageId(input.turn), from, text: messageText(input.text) }
-  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
+  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|start your reply with the line ack|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
   const existing = state.messages.find(one => one.id === request.id)
   if (existing) {
     const isMovedMailbox = request.target === `mailbox_${sha256(existing.to).slice(0, 24)}` && request.turn === 'session'
@@ -479,12 +529,42 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   if (messages.length === 0) return { state: current, messages }
   // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat. Only OpenCode's claims are taken
   // again (#724), with no repeat count; nothing else is (#1843, #1870).
-  const claimed = messages.map(({ ref: _previous, ...one }) => ({
+  // A claim no longer waits for its session to come back (#1432): whoever it went to, the stamp goes with the wait.
+  const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...one }) => ({
     ...one, target: target.id, turn: target.turn, status: 'uncertain' as const, claimed: now, nonce: one.nonce || nonce, updated: now,
     ...(ref === undefined ? {} : { ref }),
-    ...(marksStart ? { awaitsStart: true as const } : {}),
+    ...(marksStart ? { awaitsStart: true as const } : !isMailboxTarget(target.id) && isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}),
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
+}
+// An agent session, and when its block last said the session's turn was over (#2431), its task Done or not: the writer's own
+// time, from a block not at work and not stamped ahead of the board's clock (hooks/view.ts, `turnEnds`).
+export type DoneReport = { agent: string; session: string; at: number }
+// How long a finished task stays under Done recently once it is confirmed (hooks/view.ts); an answer settleDone refused keeps
+// its words as long after the turn that did not take it (#2431).
+export const DONE_RECENT_MS = 7 * 24 * 60 * 60 * 1000
+// A hook writes its block before it takes a message (#319), within its time limit (the longest that takes, Codex's Stop, is
+// 10 s: hooks/hook-safety.ts). A turn-end report younger than this may be from a turn whose take is still on its way.
+export const DONE_SETTLE_MS = 30_000
+// An answer still queued for a session whose block said a turn was over after the answer was queued was not taken by that
+// turn, and its question no longer asks: it is refused as moved on, as a later turn's step end refuses one (#319), so it is
+// not handed to a turn that did not ask it and nothing says it waits for ever, Done task or not (#2431). A message that
+// answers no question (a next instruction) stays queued, and so does an answer whose question still has a card (`isShown`),
+// which still shows its status; a message something took, or that is finished, is not changed. A message handed back to the
+// queue after the report (`updated` later) waits for the next report. The refused answer keeps its words until Done recently
+// ends for that turn (`wordsUntil`), so its row can copy them.
+export const settleDone = (state: MessageState, done: readonly DoneReport[], isShown: (questionId: string) => boolean, now: number): MessageState => {
+  const endOf = (one: Message): number | undefined => one.status === 'queued' && one.answers !== undefined && !isAcceptedOnce(one) && !isShown(one.answers)
+    ? done.filter(report => address(report.agent || 'claude', report.session) === one.to && report.at > one.updated && now - report.at >= DONE_SETTLE_MS).reduce<number | undefined>((last, report) => last === undefined || report.at > last ? report.at : last, undefined)
+    : undefined
+  if (!state.messages.some(one => endOf(one) !== undefined)) return state
+  return { ...state, messages: state.messages.map(one => {
+    const ended = endOf(one)
+    if (ended === undefined) return one
+    // A stamp that kept a queued message waiting for its session (#318, #1432) says nothing once it is refused.
+    const { leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
+    return settled({ ...rest, status: 'rejected' as const, error: MOVED_ON, updated: now, wordsUntil: ended + DONE_RECENT_MS })
+  }) }
 }
 export const messageReceipt = (state: MessageState, target: Connection, input: Record<string, unknown>, now: number): MessageState => {
   if (target.contested) throw new Error('CONTESTED')
@@ -506,13 +586,14 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
     // held: an unsent the Codex desktop app's receiver says when Codex refused the writer, and the only receipt that starts the
     // message's clock; later ones keep the first time, and a plain unsent neither starts nor clears it (#557).
     if (input.status === 'held' && !HELD_CLOCK_SURFACES.includes(target.surface)) throw new Error('INVALID_RECEIPT')
-    const { awaitsStart: _awaitsStart, ...rest } = one
+    const { awaitsStart: _awaitsStart, holdUntil: _holdUntil, ...rest } = one
     // starting: the receiver is about to ask its host for the message, so from now on a connection that ends leaves it in doubt.
     // Said twice it changes nothing. It changes nothing else either: the claim still waits for its accept. A reply the Codex
     // desktop app has held for the open limit is not begun: its receiver runs nothing when this is refused (#557).
     if (input.status === 'starting') {
       if (isHeldTooLong(one, now)) throw new Error('APP_STILL_OPEN')
-      return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? rest : message) } : state
+      const holdUntil = isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}
+      return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
     const heldSince = input.status === 'held' ? { heldSince: one.heldSince ?? now } : {}
     return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, updated: now, ...heldSince } : message) }
@@ -541,7 +622,7 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
     if (status === 'accepted') return one.hasAccepted === true ? state : { ...state, messages: state.messages.map(message => message === one ? { ...one, hasAccepted: true } : message) }
     if (status === 'uncertain' && !isEndedUncertain({ status, error })) return state
   }
-  const { awaitsStart: _awaitsStart, ...rest } = one
+  const { awaitsStart: _awaitsStart, holdUntil: _holdUntil, ...rest } = one
   // An uncertain receipt with no error says nothing new of a message a board start or a lease's end made Unsure (#1407, #1843).
   const kept = status === 'uncertain' && error === '' && one.status === 'uncertain' && (one.error === BOARD_RESTARTED || one.error === HOLDER_LOST) ? one.error : error
   return { ...state, messages: state.messages.map(message => message === one ? settled({ ...rest, status, reply, error: kept, updated: now, ...(one.status === 'accepted' && status === 'uncertain' ? { hasAccepted: true } : {}) }) : message) }
@@ -553,16 +634,19 @@ const isMarkedWake = (one: Message): boolean => isAtMostOnce(one) && one.attempt
 // keepQueued: the connection that went is an automatic receiver whose leaving is no sign that its session ended (a
 // restarted daemon, a contest). A message it was never handed stays queued, text and all, for its next connection, and
 // carries the time it was left, which is the clock for refusing it (#318).
-export const disconnectMessages = (state: MessageState, target: string, now: number, keepQueued = false): MessageState => ({
+// keepQueued 'lapsed': the hook mailbox lapsed (#1432). A message still queued in it stays queued, text and all, stamped with
+// the first lapse; what was handed out goes as on any disconnection.
+export const disconnectMessages = (state: MessageState, target: string, now: number, keepQueued: boolean | 'lapsed' = false): MessageState => ({
   ...state,
   messages: state.messages.map(one => {
     if (one.target !== target || isFinished(one) || isMarkedWake(one) || one.status === 'uncertain' && one.error !== '') return one
+    if (keepQueued === 'lapsed' && one.status === 'queued') return one.lapsedAt === undefined ? { ...one, lapsedAt: now } : one
     // A claim its receiver never said `starting` for was never asked of the host: it ends as a queued message does (#1507).
     // One past the open limit is left to expire as before: its claim's time is up, whatever ended the connection.
-    const { awaitsStart, leftAt: _leftAt, ...rest } = one
+    const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
     const isUnstarted = awaitsStart === true && one.status === 'uncertain' && now - one.updated <= OPEN_LIMIT_MS
-    if (keepQueued && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
-    if (keepQueued && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
+    if (keepQueued === true && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
+    if (keepQueued === true && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
     return settled({
       ...rest, status: one.status === 'queued' || isUnstarted ? 'rejected' : one.status === 'accepted' ? 'accepted' : 'uncertain', error: 'DISCONNECTED', updated: one.error === 'DISCONNECTED' || one.status === 'uncertain' && !isUnstarted ? one.updated : now,
     })
@@ -587,13 +671,21 @@ export const restartMessages = (state: MessageState, now: number): MessageState 
     return one.error === '' ? { ...rest, error: BOARD_RESTARTED } : rest
   }) }
 }
+// One Codex terminal session is reached by the daemon while its window is open and by a background resume once it has closed
+// (#2037): a queued answer moves between the two with the window, taking the line of the surface it moves to, the one the
+// board's routes give it (hooks/receiver-routes.ts; a test pins the two together). Nothing claimed ever moves.
+export const CODEX_TERMINAL_LINES: Readonly<Record<string, RouteLine>> = { [SURFACE_IDS.codexDaemon]: 'afterWait', [SURFACE_IDS.codexCli]: 'reopen' }
+const isCodexTerminal = (surface: string | undefined): boolean => surface !== undefined && Object.hasOwn(CODEX_TERMINAL_LINES, surface)
 // The next automatic receiver of the same session takes over what an earlier one left queued: a message for a
-// connection that is gone (`isLive` false), on this connection's surface or on none. The takeover clears the leave stamp.
+// connection that is gone (`isLive` false), on this connection's surface or on none, or on the other Codex terminal surface.
+// The takeover clears the leave stamp.
 export const rebindMessages = (state: MessageState, target: Connection, isLive: (id: string) => boolean): MessageState => {
   const to = address(target.agent, target.session)
+  const isMoved = (one: Message): boolean => one.surface !== undefined && one.surface !== target.surface && isCodexTerminal(one.surface) && isCodexTerminal(target.surface)
   const isLeft = (one: Message): boolean => one.status === 'queued' && one.to === to && !isMailboxTarget(one.target) && !isLive(one.target)
-    && (one.surface === undefined || one.surface === target.surface)
+    && (one.surface === undefined || one.surface === target.surface || isMoved(one))
   // The app's clock goes with the app: a receiver of another surface that takes the message over starts none (#557, #1578).
   const isClockKept = HELD_CLOCK_SURFACES.includes(target.surface)
-  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), target: target.id, turn: target.turn } }) } : state
+  const moved = (one: Message): Partial<Message> => isMoved(one) ? { surface: target.surface, line: CODEX_TERMINAL_LINES[target.surface] } : {}
+  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), ...moved(one), target: target.id, turn: target.turn } }) } : state
 }

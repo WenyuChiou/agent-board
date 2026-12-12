@@ -2,6 +2,7 @@ import { AGENT_ICONS } from './agent-icons'
 import { isLifecycleStep } from './codex'
 import { ZH_TW } from './i18n'
 import { folderOf } from './question-merge'
+import { isEarlierQuestion, isSendableQuestion, questionTime } from './question-aging'
 import type { Strings } from './i18n'
 import type { ServeAsk, ServeModel, ServeRetained, ServeRow, ServeTurn } from './serve'
 import { agentLabel } from './strings'
@@ -53,7 +54,7 @@ export type GroupingRow = ServeRow & Extra & {
   sessionId?: string | null
   stuck?: { reason: string }
 }
-export type GroupingAsk = ServeAsk & Extra & { isApproval?: true }
+export type GroupingAsk = ServeAsk & Extra
 export type GroupingRetained = ServeRetained & Extra
 export type GroupingTurn = ServeTurn & Extra
 // A finished task has neither a key nor an agent in the model. A missing agent is not Claude Code
@@ -116,8 +117,9 @@ export type GroupedQuestion = Tagged & {
   key: string
   task: string
   text: string
-  // `pending` is a card; the other two are the older line.
+  // `pending` is on the main sheet. Recent asks from uncertain sessions are answerable in Earlier.
   stage: 'pending' | 'reminder' | 'older'
+  isAnswerableEarlier?: true
   isApproval?: true
   source: GroupingAsk | GroupingRetained | GroupingTurn | GroupingApproval
 }
@@ -131,7 +133,7 @@ export type Card = (GroupedQuestion & { type: 'question' }) | (StuckCard & { typ
 export type Counts = { open: number; needs: number; stopped: number; done: number; older: number }
 
 export type Lists = {
-  // Approvals first, then AI questions/stuck, then own steps; longest wait first within each tier.
+  // Approvals first, then sendable asks, then other asks, with the newest first in each tier.
   cards: Card[]
   open: GroupedTask[]
   stopped: GroupedTask[]
@@ -201,7 +203,6 @@ export const isWorkingTask = (steps: readonly { status: string }[], at: number, 
 export const isSilenceTask = (steps: readonly { text: string }[], at: number, now: number): boolean =>
   at > 0 && now - at > WORKING_MS && (steps.length === 0 || steps.every(step => isLifecycleStep(step.text)))
 export const DONE_MS = 7 * 24 * 60 * 60 * 1000
-const OLDER_MS = 3 * 24 * 60 * 60 * 1000
 const MAX_HOPS = 8
 
 // An agent's file name and its first word both name its icon, as the page's marks do.
@@ -240,22 +241,17 @@ const oldestFirst = <T extends { at: number }>(list: readonly T[]): T[] =>
     })
     .map(one => one.item)
 
-const cardTier = (card: Card): number => {
+const cardTier = (card: Card, sendable?: ReadonlySet<string>): number => {
   if (card.type === 'question' && card.isApproval === true) return 0
-  if (!card.isOwn) return card.type === 'question' ? 1 : 2
+  if (card.isOwn) return 4
+  if (card.type === 'question') return sendable?.has(card.key) || 'send' in card.source && isSendableQuestion(card.source.send) ? 1 : 2
   return 3
 }
 
-const sortCards = (list: readonly Card[]): Card[] =>
+const sortCards = (list: readonly Card[], sendable?: ReadonlySet<string>): Card[] =>
   list
-    .map((item, index) => ({ item, index, tier: cardTier(item) }))
-    .sort((a, b) => {
-      if (a.tier !== b.tier) return a.tier - b.tier
-      if (a.item.at === b.item.at) return a.index - b.index
-      if (a.item.at <= 0) return 1
-      if (b.item.at <= 0) return -1
-      return a.item.at - b.item.at
-    })
+    .map((item, index) => ({ item, index, tier: cardTier(item, sendable) }))
+    .sort((a, b) => a.tier - b.tier || b.item.at - a.item.at || a.index - b.index)
     .map(one => one.item)
 
 const olderLabelOf = (n: number, s: Strings): string =>
@@ -291,7 +287,7 @@ const quietOf = (cards: readonly Card[], tasks: readonly GroupedTask[], now: num
   return last === null ? { kind: 'none' } : { kind: 'stopped', agent: last.agent, at: last.at }
 }
 
-export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: Strings = ZH_TW): Grouping => {
+export const groupBoard = (model: GroupingInput, now: number, repoOf: RepoOf, s: Strings = ZH_TW, sendable?: ReadonlySet<string>): Grouping => {
   const folders = new Map<string, string>()
   const repoName = (project: string, dir: string | null | undefined): string => {
     if (dir === undefined || dir === null || dir.trim() === '') return project
@@ -317,8 +313,6 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
     return value !== undefined ? Math.min(value, now) : 0
   }
   const ageOf = (at: number): number | null => (at > 0 ? Math.max(0, now - at) : null)
-  const isOverThreeDays = (firstObserved: number | undefined): boolean =>
-    firstObserved !== undefined && Number.isFinite(firstObserved) && firstObserved > 0 && now - firstObserved > OLDER_MS
 
   // Agents in the order the input first names them (questions, older questions, rows, finished
   // tasks, then the unreadable marks), with the way each was first written.
@@ -418,9 +412,10 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
     const task = approval.task ?? approval.title ?? ''
     const text = approval.text ?? (approval.tool ? (approval.command ? `${approval.tool}: ${approval.command}` : approval.tool) : task || approval.id)
     const key = approval.key ?? `approval:${approval.id}`
-    const isOlder = isOverThreeDays(approval.firstObserved)
+    const at = questionTime(approval.at, approval.firstObserved)
+    const isOlder = isEarlierQuestion(at, now)
     const item: GroupedQuestion = {
-      ...tag(ownerOf(approval), project, approval.dir, approval.at, approval.updated),
+      ...tag(ownerOf(approval), project, approval.dir, at),
       key,
       task,
       text,
@@ -433,20 +428,25 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
   }
   const carded = new Map<string, GroupingAsk[]>()
   const waitCarded = new Map<string, GroupingAsk[]>()
+  const deferred: GroupedQuestion[] = []
   for (const ask of model.asks) {
-    const isOlder = isOverThreeDays(ask.firstObserved)
+    const at = questionTime(ask.askedAt ?? parseUpdated(ask.updated) ?? ask.at, ask.firstObserved)
     const isWait = ask.kind === 'wait'
+    const isForReview = ask.isClosed === true || isEarlierQuestion(at, now)
+    const isAnswerableEarlier = !isWait && !isForReview && (ask.isAnswerableEarlier === true || ask.mayBeClosed === true || ask.isUnsure === true)
+    const isOlder = !isWait && (isForReview || isAnswerableEarlier)
     const item: GroupedQuestion = {
-      ...tag(ownerOf(ask), ask.project, ask.dir, ask.at, ask.updated),
+      ...tag(ownerOf(ask), ask.project, ask.dir, at),
       key: ask.key,
       task: ask.task,
       text: ask.text,
       stage: isOlder ? 'older' : 'pending',
+      ...(isAnswerableEarlier ? { isAnswerableEarlier: true as const } : {}),
       ...(ask.isApproval === true ? { isApproval: true as const } : {}),
       source: ask,
     }
-    if (isOlder) list(item, older)
-    else if (isWait) list(item, waitingOthers)
+    if (isWait) list(item, waitingOthers)
+    else if (isOlder) deferred.push(item)
     else list(item, pending)
     if (isOlder || !isWait) {
       const id = identity(ask.agent, ask.isOwn === true, ask.project, ask.task, ask.dir)
@@ -462,17 +462,20 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
   }
   for (const turn of model.turns) {
     if (!turn.isQuestion) continue
-    const isOlder = isOverThreeDays(turn.firstObserved)
+    const at = questionTime(turn.at, turn.firstObserved)
+    const isOlder = turn.isClosed === true || isEarlierQuestion(at, now)
     const item: GroupedQuestion = {
-      ...tag(ownerOf(turn), turn.project, turn.dir, turn.at, turn.updated),
+      ...tag(ownerOf(turn), turn.project, turn.dir, at),
       key: turn.key,
       task: '',
       text: turn.text,
       stage: isOlder ? 'older' : 'pending',
       source: turn,
     }
-    list(item, isOlder ? older : pending)
+    if (isOlder) deferred.push(item)
+    else list(item, pending)
   }
+  for (const item of deferred) list(item, older)
   const retained = [...model.reminder.map(item => ({ item, stage: 'reminder' as const })), ...model.older.map(item => ({ item, stage: 'older' as const }))]
   for (const { item, stage } of retained) {
     list({ ...tag(ownerOf(item), item.project, item.dir, item.at, item.updated), key: item.key, task: item.task, text: item.text, stage, source: item }, older)
@@ -483,7 +486,7 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
   const finished = (model.finished ?? model.recent).filter(item => {
     if (item.isRun === true) return false
     const resolved = timeOf(item.at, item.updated)
-    return !(resolved > 0 && resolved < now - DONE_MS)
+    return item.canConfirm === true || !(resolved > 0 && resolved < now - DONE_MS)
   })
   // A finished task is Done and not also Stopped, so the stopped row it came from is left out: the
   // row with its key, else the first with the same heading and title. A task takes at most one
@@ -526,7 +529,7 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
     const waitId = token === '' ? id : `${id}@${token}`
     const held = waiting.get(waitId)
     const askAt = timeOf(ask.at, ask.updated)
-    const asksCard = isOverThreeDays(ask.firstObserved) || ask.kind !== 'wait'
+    const asksCard = ask.kind !== 'wait'
     if (held === undefined) waiting.set(waitId, { ask, at: askAt, hasCard: asksCard })
     else {
       held.at = Math.max(held.at, askAt)
@@ -575,7 +578,7 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
   for (const one of model.agents ?? []) if (one.unreadable === true) unreadable.add(note(one.agent))
 
   const sortedTasks = newestFirst(tasks)
-  const cards: Card[] = sortCards([...pending.map((question): Card => ({ ...question, type: 'question' })), ...stuck])
+  const cards: Card[] = sortCards([...pending.map((question): Card => ({ ...question, type: 'question' })), ...stuck], sendable)
   const sortedWaitingOthers = oldestFirst(waitingOthers)
   const sortedOlder = oldestFirst(older)
   const bucketOf = (pick: (one: Tagged) => boolean): Bucket => {

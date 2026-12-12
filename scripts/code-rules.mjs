@@ -265,7 +265,42 @@ export const codeLinesOf = (source, { jsx = false } = {}) => {
   return lines
 }
 
+// The files where a program is started or found: each start goes through scripts/child-start.mjs (#2195).
+export const startFiles = ['bin/agent-board.mjs', 'scripts/setup-agent.mjs', 'scripts/setup-codex.mjs', 'scripts/codex-local.ts', 'scripts/codex-host.ts', 'scripts/codex-receiver.mjs', 'scripts/codex-message-connector.mjs', 'scripts/settings-agents.ts', 'scripts/board-cli.ts']
+const START_NAMES = 'spawn|spawnSync|execFile|execFileSync|exec|execSync|fork|findOnPath|discoverCodexBinary|resolveCodexExecutable'
+const START_CALL = new RegExp(`(?<![.\\w$])(?:${START_NAMES})(?:\\s*\\?\\.)?\\s*\\(`)
+const START_CALL_TAIL = new RegExp(`(?<![.\\w$])(?:${START_NAMES})(?:\\s*\\?\\.)?\\s*$`)
+const START_NAME_AT_HEAD = new RegExp(`^\\s*(?:${START_NAMES})(?:\\s*\\?\\.)?\\s*$`)
+const OPEN_CALL_HEAD = /^\s*(?:\?\.\s*)?\(/
+const START_OK = /\/\/\s*start-ok:\s*\S/
+const MEMBER_DOT_TAIL = /(?<!\.\.)\.\s*$/
+
+const isSplitStartCall = (headCode, nextCode, prevCode) => {
+  if (typeof headCode !== 'string' || typeof nextCode !== 'string') return false
+  const tail = START_CALL_TAIL.exec(headCode)
+  if (!tail) return false
+  if (typeof prevCode === 'string' && START_NAME_AT_HEAD.test(headCode) && MEMBER_DOT_TAIL.test(prevCode)) return false
+  return tail[0].includes('?.') ? /^\s*\(/.test(nextCode) : OPEN_CALL_HEAD.test(nextCode)
+}
+
 export const rules = [
+  {
+    id: 'start-through-child-start',
+    applies: path => startFiles.includes(path),
+    test: (text, item, context = {}) => {
+      if (START_OK.test(item?.text ?? '')) return false
+      if (START_CALL.test(text)) return true
+      const next = context.nextCode?.()
+      if (next && !START_OK.test(next.raw ?? '') && isSplitStartCall(text, next.code, context.prevCode?.()?.code)) return true
+      if (OPEN_CALL_HEAD.test(text)) {
+        const prev = context.prevCode?.()
+        if (prev && !prev.added && !START_OK.test(prev.raw ?? '') && isSplitStartCall(prev.code, text, context.prevCode?.(prev.line)?.code)) return true
+      }
+      return false
+    },
+    cause: 'a new call that starts a program or finds one (`spawn`, `spawnSync`, `execFile`, `execFileSync`, `exec`, `execSync`, `fork`, `findOnPath`, `discoverCodexBinary`, `resolveCodexExecutable`) in a file where every start and every finder goes through scripts/child-start.mjs: a start written here would skip its refusal of a program in the folder the person started in, its PATH and its wait for the yes.',
+    fix: 'use `startOwn`, `startProgram`, `startProgramSync` or `findProgram` from scripts/child-start.mjs; for a start that cannot go through it, end the line with `// start-ok: <reason>` and say why in the pull request body.',
+  },
   {
     id: 'set-timeout-in-hooks',
     applies: (path, config, readFile = () => undefined) => /^hooks\/.+\.tsx?$/.test(path) && !isGeneratedBundle(path, readFile) && !config.setTimeoutFiles.includes(path),
@@ -305,22 +340,71 @@ const fileReaderOf = (config, options) => {
 export const checkAdded = (added, config = loadConfig(), list = rules, options = {}) => {
   const readFile = fileReaderOf(config, options)
   const scanned = new Map()
-  const codeTextOf = item => {
-    const jsx = /\.[jt]sx$/i.test(item.path)
-    if (!scanned.has(item.path)) {
-      const full = readFile(item.path)
-      scanned.set(item.path, typeof full === 'string' ? codeLinesOf(full, { jsx }) : null)
+  const addedByPath = new Map()
+  for (const item of added) {
+    let byLine = addedByPath.get(item.path)
+    if (!byLine) {
+      byLine = new Map()
+      addedByPath.set(item.path, byLine)
     }
-    const lines = scanned.get(item.path)
-    if (lines && item.line >= 1 && item.line <= lines.length) return lines[item.line - 1]
-    return codeLinesOf(item.text, { jsx })[0] ?? ''
+    byLine.set(item.line, item)
+  }
+  const fileDataOf = path => {
+    if (!scanned.has(path)) {
+      const full = readFile(path)
+      const jsx = /\.[jt]sx$/i.test(path)
+      scanned.set(path, typeof full === 'string' ? { codeLines: codeLinesOf(full, { jsx }), rawLines: full.split(/\r?\n/) } : null)
+    }
+    return scanned.get(path)
+  }
+  const codeTextOf = item => {
+    const data = fileDataOf(item.path)
+    if (data && item.line >= 1 && item.line <= data.codeLines.length) return data.codeLines[item.line - 1]
+    return codeLinesOf(item.text, { jsx: /\.[jt]sx$/i.test(item.path) })[0] ?? ''
+  }
+  const nextCodeOf = item => {
+    const data = fileDataOf(item.path)
+    if (data && item.line >= 1 && item.line <= data.codeLines.length) {
+      for (let i = item.line; i < data.codeLines.length; i += 1) {
+        if (data.codeLines[i].trim() !== '') return { line: i + 1, code: data.codeLines[i], raw: data.rawLines[i] }
+      }
+      return null
+    }
+    const addedForPath = addedByPath.get(item.path)
+    if (!addedForPath) return null
+    const jsx = /\.[jt]sx$/i.test(item.path)
+    for (let line = item.line + 1; addedForPath.has(line); line += 1) {
+      const nextItem = addedForPath.get(line)
+      const code = codeLinesOf(nextItem.text, { jsx })[0] ?? ''
+      if (code.trim() !== '') return { line, code, raw: nextItem.text }
+    }
+    return null
+  }
+  const prevCodeOf = (item, beforeLine = item.line) => {
+    const addedForPath = addedByPath.get(item.path)
+    const data = fileDataOf(item.path)
+    if (data && beforeLine >= 1 && beforeLine <= data.codeLines.length + 1) {
+      for (let i = beforeLine - 2; i >= 0; i -= 1) {
+        if (data.codeLines[i].trim() !== '') return { line: i + 1, code: data.codeLines[i], raw: data.rawLines[i], added: addedForPath?.has(i + 1) ?? false }
+      }
+      return null
+    }
+    if (!addedForPath) return null
+    const jsx = /\.[jt]sx$/i.test(item.path)
+    for (let line = beforeLine - 1; addedForPath.has(line); line -= 1) {
+      const prevItem = addedForPath.get(line)
+      const code = codeLinesOf(prevItem.text, { jsx })[0] ?? ''
+      if (code.trim() !== '') return { line, code, raw: prevItem.text, added: true }
+    }
+    return null
   }
   return added.flatMap(item => {
     const active = list.filter(rule => rule.applies(item.path, config, readFile))
     if (!active.length) return []
     const codeText = codeTextOf(item)
+    const context = { nextCode: () => nextCodeOf(item), prevCode: beforeLine => prevCodeOf(item, beforeLine) }
     return active
-      .filter(rule => rule.test(codeText))
+      .filter(rule => rule.test(codeText, item, context))
       .map(rule => ({ rule: rule.id, path: item.path, line: item.line, message: `${item.path}:${item.line}: [${rule.id}] ${rule.cause} Fix: ${rule.fix}` }))
   })
 }

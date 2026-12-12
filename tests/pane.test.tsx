@@ -1,4 +1,12 @@
 import { boardRun } from '../hooks/board-commands'
+import { mailboxId } from '../hooks/hook-messages'
+import { messageStatus } from '../hooks/message-status'
+import { queueMessage, SURFACE_IDS } from '../hooks/messaging'
+import type { Message, MessageState } from '../hooks/messaging'
+import { queuedMessagingOf } from '../hooks/queued-store'
+import { visiblePaneText } from './fixtures/pane-world'
+import { heavyProgress, KIT_NOW } from './kit/heavy-text'
+import { paneLines } from './kit/pane-lines'
 import { parseQuestions } from '../hooks/questions'
 import {
   ARCHIVE,
@@ -96,7 +104,7 @@ import {
 
 test('the pane warns once about a torn tail without losing complete tasks', async ($, on) => {
   const source = '## Synthetic day\n### Hand kept\n- [ ] Keep\n' + Array.from({ length: 7 }, (_, i) => `<!-- auto session=${10000000 + i} agent=codex state=working updated=2026-10-16T12:00:00Z -->\n### Day task ${i}\n- [ ] Next\n${i === 6 ? '<!-- /auto se' : `<!-- /auto session=${10000000 + i} -->\n`}`).join('\n')
-  const world: World = { files: new Map([[FILE, source]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const world: World = { files: new Map([[FILE, source]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others', 'more:project:Synthetic day'] } }
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/other-project', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
@@ -107,6 +115,31 @@ test('the pane warns once about a torn tail without losing complete tasks', asyn
   expect(JSON.stringify(await ui.drawn()).split(warning).length - 1).toBe(1)
   expect(world.files.has(FILE.replace('.md', '.html'))).toBe(false)
   await ui.unmount()
+})
+
+test('a project with more than 5 blocks shows the 5 most recent and folds the rest under +N more in the pane', async ($, on) => {
+  // Seven blocks, out of time order: Plan 1 is the newest and Plan 7 the oldest.
+  const order = [7, 2, 6, 1, 5, 3, 4]
+  const board = '## Busy\n' + order.map(n => {
+    const id = String(20000000 + n)
+    return `<!-- auto session=${id} agent=codex state=working updated=2026-10-16T11:${String(60 - n * 5).padStart(2, '0')}:00Z -->\n### Plan ${n}\n- [~] Step\n<!-- /auto session=${id} -->\n`
+  }).join('\n')
+  const world: World = { files: new Map([[FILE, board]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    // The precondition: the project's group is open in Other work.
+    expect(await ui.find({ type: 'Text', text: 'Busy' })).toBeDefined()
+    for (const n of [1, 2, 3, 4, 5]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeDefined()
+    for (const n of [6, 7]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeUndefined()
+    const more = await ui.find({ type: 'Button', key: 'section::more:project:Busy' })
+    expect(JSON.stringify(more)).toContain(EN.groupMore(2))
+    // The press opens the rest in place, and the line goes.
+    await ui.press({ key: 'section::more:project:Busy' })
+    for (const n of [1, 2, 3, 4, 5, 6, 7]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::more:project:Busy' })).toBeUndefined()
+  } finally { await ui.unmount() }
 })
 
 test('the pane names agents by brand name', async ($, on) => {
@@ -177,7 +210,7 @@ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) test(`pane archive control
   const agents = ['claude', 'codex', 'gemini', 'cursor', 'grok', 'muse', 'hermes', 'openclaw', 'opencode', 'antigravity', 'deepseek', 'custom-agent']
   const cases = agents.flatMap((agent, index) => ['working', 'waiting', 'stopped', 'ended'].map((kind, n) => ({ agent, kind, id: (10000000 + index * 4 + n).toString(), title: `${agent} ${kind}` })))
   const file = '# Progress\n\n## Demo\n' + cases.map(({ agent, kind, id, title }) => `<!-- auto session=${id} agent=${agent} state=${kind === 'stopped' ? 'waiting' : kind} updated=${kind === 'stopped' ? '2026-10-15T23:59:59Z' : '2026-10-16T12:00:00Z'} -->\n### ${title}\n- [ ] Next step\n<!-- /auto session=${id} -->\n`).join('\n')
-  const world: World = { files: new Map([[FILE, file]]), mtime: 1, hasTasks: true, store: { lang, autoConnectOff: true, opened: ['others', 'stopped'] } }
+  const world: World = { files: new Map([[FILE, file]]), mtime: 1, hasTasks: true, store: { lang, autoConnectOff: true, opened: ['others', 'stopped', 'more:project:Demo'] } }
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
@@ -789,7 +822,7 @@ test("a prompt removes another agent's question from Waiting on you until its re
   ]).map(turn => ({ ...turn, id: PROMPT_ID }))
   expect(preview([...pending, ...other]).waiting.map(row => row.text).sort()).toEqual(['Apply to the other database?', 'Wait for replication?'])
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   expect(JSON.stringify(await ui.drawn())).not.toContain('Use staging?')
   world.reply = () => 'TITLE: Migration\nCONTEXT: fixture\nDONE: Chose staging\nNEXT: Continue migration\nASK: -'
   world.files.set(`${INBOX}/codex-turn-${PROMPT_AT + 2000}-77.json`, JSON.stringify({ session_id: PROMPT_SESSION, cwd: '/demo', last_assistant_message: 'Chose staging and will continue migration.' }))
@@ -1373,13 +1406,12 @@ test('Claude’s task calls fill the file and the pane by themselves', async ($,
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface, props: PROPS })
     // The counts at the top, a zero kept.
-    expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '▸ 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '◐ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '⚑ 0' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '✓ 1' })).toBeDefined()
-    // The one thing that needs the person: here a step that waits on someone else, with
-    // the task it belongs to and why.
-    expect(await ui.find({ type: 'Text', text: '現在最需要你' })).toBeDefined()
+    // The step that waits on someone else keeps its task and reason on its own shelf.
+    expect(await ui.find({ type: 'Button', key: 'section::waitingOthers' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '〔等別人〕' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^推薦信$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '求職 › Google 暑期實習' })).toBeDefined()
@@ -1917,6 +1949,60 @@ test('a synthetic journal read failure preserves the count only until the local 
   expect(await ui.find({ type: 'Text', text: '✓ 1' })).toBeDefined()
   await clock.advance(30000)
   expect(await ui.find({ type: 'Text', text: '✓ 0' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the pane names doctor --fix for a busy lock', async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const lock = `${FILE}.agent-board-lock`
+  // A crash mid-write: no owner can be read and the lock is a minute old. The
+  // plugin host may have no process to ask about a pid, so this lock needs none.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at - 60_000 }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'shared-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
+test("a journal run while a lock taken a moment ago is held leaves the pane's crash banner off", async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const lock = `${FILE}.agent-board-lock`
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  // A writer took the lock this instant and has not finished its record. The owner
+  // cannot be read, as in the stuck row above, so only the lock's age keeps the banner off.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'live-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
   await ui.unmount()
 })
 
@@ -2897,9 +2983,9 @@ test('/progress reuses a running live page and does not start a second one', asy
   const first = await $.command.run({ ...TIDY, args: '' })
   const ranBefore = world.ran?.length ?? 0
   const writtenBefore = world.written?.length ?? 0
-  // A page the person started with plain --serve is reused; the note that it keeps its own idle
-  // setting is not part of the reply.
-  world.liveOutput = `${EN.serveIdle}\n${EN.serveAt(url)}\n`
+  // A page already running with its own idle limit is reused; the note naming that limit is not
+  // part of the reply.
+  world.liveOutput = `${EN.serveIdleTimed(30)}\n${EN.serveAt(url)}\n`
   const again = await $.command.run({ ...TIDY, args: '' })
   expect(again.text).toBe(first.text)
   expect(again.text).toBe(`${EN.livePageOpened}\n<${url}>`)
@@ -3086,7 +3172,7 @@ test('the footer status names /progress when no surface places panes', async ($,
   world.files.set(FILE, JOBS)
   world.mtime += 1
   await clock.advance(2000)
-  expect(seen.status.at(-1)).toContain(' · ')
+  expect(seen.status.at(-1)).not.toContain(' · ')
   expect(seen.status.at(-1)).toContain(ZH_CN.statusBoardPage)
   expect(world.surfaceCalls).toBe(surfaceCalls)
 })
@@ -3113,7 +3199,7 @@ test('session start survives an engine without session surfaces and shows no boa
   await clock.advance(10)
   expect(started.cwd).toBe('/work/demo')
   expect(world.paneOpenCalls).toBe(1)
-  expect(seen.status.at(-1)).toBe(`● ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBeUndefined()
 })
 
 test('a terminal that binds after session start clears the board-page hint', async ($, on) => {
@@ -3121,15 +3207,14 @@ test('a terminal that binds after session start clears the board-page hint', asy
   const clock = engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  const normalStatus = `● ${EN.statusWaiting(1)}`
-  expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
+  expect(seen.status.at(-1)).toBe(EN.statusBoardPage)
   world.hasBrokenSurfaces = true
   await clock.advance(30000)
-  expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
+  expect(seen.status.at(-1)).toBe(EN.statusBoardPage)
   world.hasBrokenSurfaces = false
   world.hasNoSurface = false
   await clock.advance(30000)
-  expect(seen.status.at(-1)).toBe(normalStatus)
+  expect(seen.status.at(-1)).toBeUndefined()
   expect(world.paneOpenCalls ?? 0).toBe(0)
   const surfaceCalls = world.surfaceCalls
   await clock.advance(30000)
@@ -3143,11 +3228,10 @@ test('a terminal that binds after the pane found no surface at session start cle
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
   await clock.advance(10)
   expect(world.paneOpenCalls).toBe(1)
-  const normalStatus = `● ${EN.statusWaiting(1)}`
-  expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
+  expect(seen.status.at(-1)).toBe(EN.statusBoardPage)
   world.hasNoSurface = false
   await clock.advance(30000)
-  expect(seen.status.at(-1)).toBe(normalStatus)
+  expect(seen.status.at(-1)).toBeUndefined()
 })
 
 test('the footer status is unchanged when the pane is placed', async ($, on) => {
@@ -3155,7 +3239,7 @@ test('the footer status is unchanged when the pane is placed', async ($, on) => 
   engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  expect(seen.status.at(-1)).toBe(`● ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBeUndefined()
   const opened = await $.command.run({ ...TIDY, args: '' })
   expect(opened.text).toBe(EN.paneOpened)
   expect(opened.text).not.toContain(FILE)
@@ -3226,10 +3310,9 @@ test('the footer status shows the waiting count and /agent-board when no surface
   for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
     const s = STRINGS[lang]
     await $.command.run({ ...TIDY, args: `lang ${lang}` })
-    const normalStatus = `● ${s.statusWaiting(1)}`
-    expect(seen.status.at(-1)).toBe(`${normalStatus} · ${s.statusBoardPage}`)
+    expect(seen.status.at(-1)).toBe(s.statusBoardPage)
     expect(seen.status.at(-1)).toContain('/agent-board')
-    expect(seen.status.at(-1)).toContain(s.statusWaiting(1))
+    expect(seen.status.at(-1)).not.toContain(s.statusWaiting(1))
   }
 })
 
@@ -3381,7 +3464,7 @@ test('with the pane closed, the line under the prompt carries the progress', asy
   const seen = outside(on, world)
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
-  expect(seen.status.at(-1)).toBe('● 1 件等你 · 0/1 · 讀 API')
+  expect(seen.status.at(-1)).toBe('0/1 · 讀 API')
 
   // Opened, the pane says it all, so the line is cleared.
   await $.command.run({ ...TIDY, args: '' })
@@ -4031,7 +4114,7 @@ test('the pane hides idle tasks behind one toggle and shows them with their age 
   expect(await ui.find({ type: 'Button', key: 'demo::Old plan' })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'section::idle', text: '▸ 1 項超過 7 天沒動' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'section::waiting' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await ui.press({ key: 'section::idle' })
   expect(await ui.find({ type: 'Button', key: 'demo::Old plan' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /9 天前/ })).toBeDefined()
@@ -4160,7 +4243,7 @@ test('a Claude print-mode session writes no block and leaves its existing block 
   expect(seen.status.at(-1) ?? '').not.toContain(ZH_TW.statusWaiting(1))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   expect(await ui.find({ type: 'Button', key: 'mine::1::沒問題' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await ui.unmount()
   world.files.set(FILE, '')
   world.mtime += 1
@@ -4171,9 +4254,9 @@ test('a Claude print-mode session writes no block and leaves its existing block 
 })
 
 // #857: on a first turn a host drew the count row as `0 g 0 n s 0 e n 0 e y`, likely at a near-zero
-// `bodyColumns`. The row wraps between counts, so it needs its widest count whole: `▸ 0 in progress`,
+// `bodyColumns`. The row wraps between counts, so it needs its widest count whole: `◐ 0 in progress`,
 // 15 columns, in English; `✓ 0 今天完成`, 13, in Chinese, where the board counts the glyphs two wide.
-const COUNT_GLYPHS = ['●', '▸', '⚑', '✓']
+const COUNT_GLYPHS = ['⚠', '◐', '⚑', '✓']
 const COUNT_KEYS = ['count::waiting', 'count::others', 'count::due', 'count::recent']
 const countWords = (s: typeof EN) => [s.countWaiting, s.countActive, s.countDue, s.countToday]
 const firstTurn = async ($: Engine, on: On, lang: 'en' | 'zh-TW') => {
@@ -4221,4 +4304,341 @@ test('the pane count row in Chinese waits for its own widest count, two columns 
       }
     } finally { await ui.unmount() }
   }
+})
+
+// #232: the terminal board and --print say under a session what became of the last message the board sent it
+// (hooks/board.ts messageLine, plan-0.26.0.md B4); the Claude pane said nothing. It now reads the same stored receipt
+// and shows the same line. Synthetic data only.
+const RECEIPT_AT = Date.parse('2026-10-16T12:00:00.000Z')
+const RECEIPT_STATES = ['queued', 'delivered', 'read', 'answered', 'unsure', 'notDelivered'] as const
+const receiptSession = (index: number): string => `${String(index + 1).repeat(8)}-2222-4333-8444-555555555555`
+const receiptBoard = `# Progress\n\n${RECEIPT_STATES.map((state, index) => `## Synthetic project ${index + 1}\n<!-- auto session=abcdef0${index + 1} agent=codex resume=${receiptSession(index)} state=waiting updated=2026-10-16T11:59:00Z -->\n### Synthetic task ${state}\n- [?] Blue or green ${index + 1}?\n<!-- /auto session=abcdef0${index + 1} -->\n`).join('\n')}`
+const RECEIPT_STORE = `/home/me/.cache/agent-board/agent-board-${sha256(FILE).slice(0, 16)}-messages/messages.json`
+const receiptId = (state: string): string => `SYNTHETIC-RECEIPT-${state.toUpperCase()}`
+// One message to each session, moved by hand to the receipt its state names, as the page's server leaves it. The
+// answered one answers the board's own question in that session, by the id the board's question ledger gave it.
+const receiptStore = (answers = 'synthetic-question'): string => {
+  const boxes = RECEIPT_STATES.map((_, index) => ({ id: mailboxId('codex', receiptSession(index)), agent: 'codex', session: receiptSession(index), surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: RECEIPT_AT + 3_600_000 }))
+  let state: MessageState = { messages: [], mailboxes: boxes }
+  const sent = RECEIPT_AT - 10 * 60_000
+  for (const [index, name] of RECEIPT_STATES.entries()) {
+    const box = boxes[index]!
+    state = queueMessage(state, { id: receiptId(name), text: 'Blue', target: box.id, turn: 'session', ...(name === 'answered' ? { answers } : {}) }, 'board', box, sent).state
+  }
+  const moved: Record<string, Partial<Message>> = {
+    queued: {},
+    delivered: { status: 'accepted', claimed: 1, hasAccepted: true },
+    read: { status: 'acknowledged', claimed: 1, hasAccepted: true, reply: 'Got it' },
+    answered: { status: 'accepted', claimed: 1, hasAccepted: true, updated: RECEIPT_AT - 90_000 },
+    unsure: { status: 'uncertain', claimed: 1, error: 'TIMEOUT' },
+    notDelivered: { status: 'rejected', error: 'STOPPED' },
+  }
+  const messages = state.messages.map(one => ({ ...one, ...moved[RECEIPT_STATES.find(name => receiptId(name) === one.id)!] }))
+  return JSON.stringify({ version: 2, ...state, messages })
+}
+
+test('the pane shows the status of the last message to a session, in each state, with no id or path (#232)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, receiptBoard]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['waiting'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const asked = (JSON.parse(world.files.get(QUESTIONS) ?? '{"records":[]}') as { records: Array<{ id: string; words: string; firstObserved: number }> }).records
+    .find(record => record.words === `Blue or green ${RECEIPT_STATES.indexOf('answered') + 1}?`)
+  expect(asked).toBeDefined()
+  const store = receiptStore(asked!.id)
+  world.files.set(RECEIPT_STORE, store)
+  await clock.advance(5100)
+  const now = RECEIPT_AT + 10_200
+  const shown = queuedMessagingOf(store, now).messages
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    for (const [index, name] of RECEIPT_STATES.entries()) {
+      const one = shown.find(message => message.id === receiptId(name))!
+      // The words the terminal board gives this message (hooks/board.ts messageLine), for a question first seen at `asked`.
+      const status = messageStatus(one, now, EN, asked!.firstObserved)
+      expect(status?.state).toBe(name)
+      // A Read line in the pane holds no reply text (review of #2079): the reply may name a file or an id.
+      expect(drawn).toContain(name === 'read' ? EN.statusRead('') : status!.line)
+      for (const id of [one.id, one.target, receiptSession(index), asked!.id, RECEIPT_STORE, 'messages.json']) expect(status!.line).not.toContain(id)
+    }
+    for (const id of [...RECEIPT_STATES.map(receiptId), asked!.id, RECEIPT_STORE]) expect(drawn).not.toContain(id)
+  } finally { await ui.unmount() }
+})
+
+test('with no message store the pane renders as it does today (#232)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, receiptBoard]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['waiting'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    // Press handles are numbered afresh at each draw: everything else must match.
+    const drawing = async (): Promise<string> => JSON.stringify(await ui.drawn()).replace(/"handle":\d+/g, '"handle":0')
+    const before = await drawing()
+    // With the store, the lines show: the same pane drawn with no store is then a pane without them.
+    world.files.set(RECEIPT_STORE, receiptStore())
+    await clock.advance(5100)
+    const withStore = visiblePaneText(await ui.drawn())
+    expect(withStore).toContain(EN.statusDelivered(relativeTime(RECEIPT_AT - 10 * 60_000, RECEIPT_AT + 10_200, EN)))
+    world.files.delete(RECEIPT_STORE)
+    await clock.advance(5100)
+    expect(await drawing()).toBe(before)
+    expect(visiblePaneText(await ui.drawn())).not.toContain(EN.statusDelivered(relativeTime(RECEIPT_AT - 10 * 60_000, RECEIPT_AT + 10_200, EN)))
+  } finally { await ui.unmount() }
+})
+
+// Review of #2079 (codex_746): a session row and the pane's own session card show the line too, a Read line never shows
+// a path or an id the session's reply named, and the line is timed by the clock at the draw, not the view's last tick.
+const ROW_AT = Date.parse('2026-10-16T12:00:00.000Z')
+const ROW_DELIVERED = '77777777-2222-4333-8444-555555555555'
+const ROW_READ = '88888888-2222-4333-8444-555555555555'
+const ROW_LATE = '99999999-2222-4333-8444-555555555555'
+const ROW_GONE = 'aaaaaaaa-2222-4333-8444-555555555555'
+const rowBlock = (id: string, session: string, title: string): string =>
+  `## Synthetic rows\n<!-- auto session=${id} agent=codex resume=${session} state=working updated=2026-10-16T11:59:00Z -->\n### ${title}\n- [ ] Next step\n<!-- /auto session=${id} -->\n`
+const rowBoard = `# Progress\n\n${rowBlock('abcdef11', ROW_DELIVERED, 'Synthetic delivered row')}\n${rowBlock('abcdef12', ROW_READ, 'Synthetic read row')}\n${rowBlock('abcdef13', ROW_LATE, 'Synthetic late row')}\n${rowBlock('abcdef14', ROW_GONE, 'Synthetic gone row')}`
+// No slash and a short id: no list of patterns could tell these apart from plain words, so the pane shows no reply.
+const READ_REPLY = 'Saved report.md for session abc123'
+const rowStore = (): string => {
+  const box = (agent: string, session: string, expires = ROW_AT + 3_600_000) => ({ id: mailboxId(agent, session), agent, session, surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires })
+  // The gone row's mailbox runs out 15 s after the start: between the view's tick and a later draw.
+  const boxes = [box('codex', ROW_DELIVERED), box('codex', ROW_READ), box('codex', ROW_LATE), box('claude', SESSION), box('codex', ROW_GONE, ROW_AT + 15_000)]
+  let state: MessageState = { messages: [], mailboxes: boxes }
+  for (const [index, id] of ['SYNTHETIC-ROW-DELIVERED', 'SYNTHETIC-ROW-READ', 'SYNTHETIC-ROW-LATE', 'SYNTHETIC-OWN', 'SYNTHETIC-ROW-GONE'].entries()) {
+    state = queueMessage(state, { id, text: 'Blue', target: boxes[index]!.id, turn: 'session' }, 'board', boxes[index]!, ROW_AT - 10 * 60_000).state
+  }
+  const moved: Record<string, Partial<Message>> = {
+    'SYNTHETIC-ROW-DELIVERED': { status: 'accepted', claimed: 1, hasAccepted: true },
+    'SYNTHETIC-ROW-READ': { status: 'acknowledged', claimed: 1, hasAccepted: true, reply: READ_REPLY },
+    // On the 20 s clock from the start: Queued at first, Unsure once 20 s have passed.
+    'SYNTHETIC-ROW-LATE': { status: 'uncertain', error: '', updated: ROW_AT },
+    'SYNTHETIC-OWN': { status: 'accepted', claimed: 1, hasAccepted: true },
+  }
+  return JSON.stringify({ version: 2, ...state, messages: state.messages.map(one => ({ ...one, ...moved[one.id] })) })
+}
+
+test('the pane shows the status under a session row and on its own card, with no id or path from a reply (#232)', async ($, on) => {
+  const store = rowStore()
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await start($, 'Synthetic own work')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Synthetic own step', description: '' })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const shown = queuedMessagingOf(store, now).messages
+  const lineOf = (id: string): string => messageStatus(shown.find(one => one.id === id)!, now, EN)!.line
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic delivered row')
+    expect(drawn).toContain('Synthetic own step')
+    // The delivered row and the pane's own session: each its own line, in the terminal board's words.
+    expect(lineOf('SYNTHETIC-ROW-DELIVERED')).toBe(EN.statusDelivered(relativeTime(ROW_AT - 10 * 60_000, now, EN)))
+    expect(drawn.split(lineOf('SYNTHETIC-ROW-DELIVERED')).length - 1).toBe(2)
+    // The read row: the terminal board's line holds the reply, which names a file and an id; the pane says Read alone.
+    expect(lineOf('SYNTHETIC-ROW-READ')).toBe(EN.statusRead(READ_REPLY))
+    expect(drawn).not.toContain(lineOf('SYNTHETIC-ROW-READ'))
+    expect(await ui.find({ type: 'Text', text: EN.statusRead('') })).toBeDefined()
+    for (const word of ['report.md', 'abc123', ROW_READ, ROW_DELIVERED, 'SYNTHETIC-OWN', 'SYNTHETIC-ROW']) expect(drawn).not.toContain(word)
+  } finally { await ui.unmount() }
+})
+
+test('the pane times a message status by the clock at its draw, not the view\'s last tick (#232)', async ($, on) => {
+  // Both the 20 s clock and the store's own reading: a mailbox whose time ran out since the view's tick is read so.
+  const store = rowStore()
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const late = queuedMessagingOf(store, ROW_AT).messages.find(one => one.id === 'SYNTHETIC-ROW-LATE')!
+  const queued = messageStatus(late, ROW_AT + 5100, EN)!
+  const unsure = messageStatus(late, ROW_AT + 25_100, EN)!
+  expect(queued.state).toBe('queued')
+  expect(unsure.state).toBe('unsure')
+  const goneAt = (at: number) => messageStatus(queuedMessagingOf(store, at).messages.find(one => one.id === 'SYNTHETIC-ROW-GONE')!, at, EN)!
+  expect(goneAt(ROW_AT + 5100).state).toBe('queued')
+  // Since #1432 a lapsed mailbox keeps its message queued until the session comes back: read at the draw's clock, the
+  // line says so; read at the view's last tick, it would still give the mailbox's own wait.
+  expect(goneAt(ROW_AT + 25_100).state).toBe('queued')
+  expect(goneAt(ROW_AT + 25_100).line).toContain(EN.statusWhenBack)
+  expect(goneAt(ROW_AT + 5100).line).not.toContain(EN.statusWhenBack)
+  const first = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await first.drawn())
+    expect(drawn).toContain(queued.line)
+    expect(drawn).toContain(goneAt(ROW_AT + 5100).line)
+  } finally { await first.unmount() }
+  await clock.advance(20_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain(unsure.line)
+    expect(drawn).not.toContain(queued.line)
+    expect(drawn).toContain(goneAt(ROW_AT + 25_100).line)
+    expect(drawn).not.toContain(goneAt(ROW_AT + 5100).line)
+  } finally { await ui.unmount() }
+})
+
+// #2150: a message held for a running Codex desktop app turn (its receiver said `starting`; no receipt yet) reads Delivered
+// on the page; the pane read the raw claim and said Unsure once 20 s passed. It now reads it by hooks/receipt-view.ts.
+test('the pane reads a message held for a running app turn as delivered, as the page does (#2150)', async ($, on) => {
+  const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = ROW_AT - 10 * 60_000
+  const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000, holdUntil: ROW_AT + 60_000 }))
+  const store = JSON.stringify({ version: 2, ...queued, messages })
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const one = queuedMessagingOf(store, now).messages[0]!
+  expect(one.isAfterAppQuit).toBe(true)
+  // The raw claim alone reads Unsure, past its 20 s.
+  expect(messageStatus(one, now, EN)!.state).toBe('unsure')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic late row')
+    expect(drawn).toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
+    expect(drawn).not.toContain(messageStatus(one, now, EN)!.line)
+  } finally { await ui.unmount() }
+})
+
+// #2221: once a running app turn's receiver loses its hold (`holdUntil` cleared on contest or expired), the pane reads Unsure too.
+test('the pane reads a running app turn as Unsure once its receiver hold is lost (#2221)', async ($, on) => {
+  const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = ROW_AT - 10 * 60_000
+  const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN-LOST', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const store = JSON.stringify({ version: 2, ...queued, messages })
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const one = queuedMessagingOf(store, now).messages[0]!
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic late row')
+    expect(drawn).toContain(messageStatus(one, now, EN)!.line)
+    expect(drawn).not.toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
+  } finally { await ui.unmount() }
+})
+
+// Greptile on dc61b1b: the pane's own card is timed by its session's last report too, so an answer the session took
+// before it reported again reads Answered there, as it does on the session's row elsewhere.
+test('the pane\'s own card says Answered once its session reports after the answer (#232)', async ($, on) => {
+  const box = { id: mailboxId('claude', SESSION), agent: 'claude', session: SESSION, surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-OWN-ANSWER', text: 'Blue', target: box.id, turn: 'session', answers: 'synthetic-own-question' }, 'board', box, ROW_AT - 10 * 60_000).state
+  const store = JSON.stringify({ version: 2, ...sent, messages: sent.messages.map(one => ({ ...one, status: 'accepted', claimed: 1, hasAccepted: true })) })
+  const world: World = { files: new Map([[FILE, '# Progress\n'], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true } }
+  const clock = engineBeneath(on, world)
+  await start($, 'Synthetic own work')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Synthetic own step', description: '' })
+  await clock.advance(5100)
+  const one = queuedMessagingOf(store, ROW_AT + 5100).messages[0]!
+  // Without the session's report the same receipt reads Delivered: the report is what makes it Answered.
+  expect(messageStatus(one, ROW_AT + 5100, EN)?.state).toBe('delivered')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic own step')
+    expect(drawn).toContain(EN.statusAnswered)
+    expect(drawn).not.toContain(messageStatus(one, ROW_AT + 5100, EN)!.line)
+  } finally { await ui.unmount() }
+})
+
+test('finished waiting and ended blocks with open lifecycle steps offer Archive, Confirm done, and Copy resume under Done recently (#1839)', async ($, on) => {
+  const waitingUpdated = new Date(ROW_AT - 5 * 60_000).toISOString()
+  const endedUpdated = new Date(ROW_AT - 2 * 24 * 60 * 60_000).toISOString()
+  const waitingBlock = `<!-- auto session=a4000041 agent=antigravity state=waiting updated=${waitingUpdated} -->\n### Waiting finished pane row\n- [ ] Waiting for the next instruction\n- [x] Ship patch\n<!-- /auto session=a4000041 -->`
+  const endedBlock = `<!-- auto session=a4000042 agent=codex resume=codex-ended-1839 state=ended dir=/work/persona_framework updated=${endedUpdated} -->\n### Old ended pane row\n- [ ] Waiting for the next instruction\n- [x] Verify tests\n<!-- /auto session=a4000042 -->`
+  const world: World = { files: new Map([[FILE, `# Progress\n\n## persona_framework\n\n${waitingBlock}\n\n${endedBlock}\n`]]), mtime: 1, hasTasks: true, store: { autoConnectOff: true, lang: 'en' } }
+  engineBeneath(on, world)
+  outside(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    expect(await ui.find({ type: 'Button', key: 'section::recent' })).toBeDefined()
+    await ui.press({ key: 'section::recent' })
+    const waitingKey = 'persona_framework::Waiting finished pane row'
+    const endedKey = 'persona_framework::Old ended pane row'
+    expect(await ui.find({ type: 'Button', key: waitingKey })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: endedKey })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'archive' })).toBeUndefined()
+
+    await ui.press({ key: endedKey })
+    expect(await ui.find({ type: 'Button', key: `${endedKey}::resume` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${endedKey}::done` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${endedKey}::archive` })).toBeDefined()
+    await ui.press({ key: `${endedKey}::done` })
+    expect(await ui.find({ type: 'Text', text: EN.confirmedDone('Old ended pane row') })).toBeDefined()
+    expect(world.files.get(FILE)).toContain('state=done')
+    expect(await ui.find({ type: 'Button', key: 'archive' })).toBeDefined()
+
+    await ui.press({ key: waitingKey })
+    expect(await ui.find({ type: 'Button', key: `${waitingKey}::done` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${waitingKey}::archive` })).toBeDefined()
+    await ui.press({ key: `${waitingKey}::archive` })
+    expect(await ui.find({ type: 'Text', text: EN.archivedOne('Waiting finished pane row') })).toBeDefined()
+    expect(world.files.get(FILE)).not.toContain('### Waiting finished pane row')
+  } finally { await ui.unmount() }
+})
+
+test('the pane shows 5 lines or less on huge', { timeoutMs: 30_000 }, async ($, on) => {
+  const huge = heavyProgress('huge', { now: KIT_NOW })
+  const world: World = { files: new Map([[FILE, huge]]), mtime: 1, at: KIT_NOW, hasTasks: true, store: { autoConnectOff: true, lang: 'en' } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const lines = paneLines(await ui.drawn())
+    expect(lines.length).toBeLessThanOrEqual(5)
+    const rendered = visiblePaneText(await ui.drawn())
+    expect(rendered).toContain('3')
+    expect(rendered).toContain('75')
+    expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeDefined()
+    await ui.press({ key: 'section::others' })
+    expect(await ui.find({ type: 'Button', key: 'section::othersAll' })).toBeDefined()
+  } finally { await ui.unmount() }
+})
+
+test('a large pane keeps warning and question alerts visible within 5 lines (#2147)', { timeoutMs: 30_000 }, async ($, on) => {
+  const hugeTorn = heavyProgress('huge', { now: KIT_NOW }) + '\n<!-- auto session=deadbeef agent=codex state=working updated=2026-10-16T12:00:00Z -->\n### Torn task\n- [ ] Step\n<!-- /auto se'
+  const world: World = {
+    files: new Map([[FILE, hugeTorn]]),
+    mtime: 1,
+    at: KIT_NOW,
+    hasTasks: true,
+    store: {
+      autoConnectOff: true,
+      lang: 'en',
+      [`pendingInboxQuestion:${sha256(FILE)}:turn-1`]: {
+        isQuestion: true,
+        id: 'turn-1',
+        text: 'Pending?',
+        agent: 'codex',
+        project: 'demo',
+        at: KIT_NOW - 1000,
+      },
+    },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const lines = paneLines(await ui.drawn())
+    expect(lines.length).toBeLessThanOrEqual(5)
+    const rendered = visiblePaneText(await ui.drawn())
+    expect(rendered).toContain(EN.progressIncomplete(1))
+    expect(rendered).toContain(EN.inboxQuestionNotKept)
+    // A big board alone offers no Clean up since #2144 (it tidies on its own); this board has no finished hand-kept task.
+    expect(await ui.find({ type: 'Button', key: 'clean' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeDefined()
+  } finally { await ui.unmount() }
 })

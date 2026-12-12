@@ -3,8 +3,18 @@ import type { ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dataFolder, isRefused, startProgram } from './child-start.mjs'
 
 type Json = Record<string, unknown>
+// The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none, read as
+// daemonVersionOf in scripts/codex-receiver.mjs reads it (#2038). Kept here so this module does not pull the receiver in.
+const codexVersionOf = (answer: Json): string | null => /\/(\d+\.\d+\.\d+)/.exec(String(answer.userAgent ?? ''))?.[1] ?? null
+// A trust read that fails after Codex answered `initialize` (a hook turned off, a shape this code does not know) carries the
+// version Codex named on its error, so the doctor and setup can still tell an older Codex to update. Undefined: no answer came.
+export const codexVersionOfError = (error: unknown): string | null | undefined => {
+  const version = (error as { codexVersion?: unknown } | null | undefined)?.codexVersion
+  return version === null || typeof version === 'string' ? version : undefined
+}
 type Hook = { key: string; currentHash: string; sourcePath: string; eventName: string; command: string; enabled: boolean; trustStatus: string }
 export type CodexHookIdentity = { event: string; command: string }
 export type CodexTrustObservation = { source: string; sourceHash: string; trusted: boolean; hooks: { event: string; key: string; hash: string; trust: string }[] }
@@ -37,7 +47,7 @@ export const codexConfigHash = (codexHome: string): string | null | undefined =>
 
 // npm installs on Windows put only shims on PATH; run the package's own native
 // binary directly and never a .cmd through a shell.
-export const findCodexExecutable = (pathValue: string, platform: string, arch: string): string | undefined => {
+export const findCodexExecutable = (pathValue: string, platform: string, arch: string, refused: (file: string) => boolean = isRefused): string | undefined => {
   for (const entry of pathValue.split(platform === 'win32' ? ';' : ':')) {
     // Windows allows a PATH entry in quotes.
     const directory = platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry
@@ -45,7 +55,7 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
     try {
       const file = realpathSync(join(directory, platform === 'win32' ? 'codex.exe' : 'codex'))
       const stat = statSync(file)
-      if (stat.isFile() && (platform === 'win32' ? /\.exe$/i.test(file) : (stat.mode & 0o111) !== 0)) return file
+      if (stat.isFile() && (platform === 'win32' ? /\.exe$/i.test(file) : (stat.mode & 0o111) !== 0) && !refused(file)) return file
     } catch {}
     if (platform !== 'win32') continue
     try {
@@ -73,7 +83,7 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
       for (const base of [join(root, 'node_modules', '@openai', `codex-win32-${arch}`), root]) {
         try {
           const file = inside(join(base, 'vendor', triple, 'bin', 'codex.exe'))
-          if (file !== undefined) return file
+          if (file !== undefined && !refused(file)) return file
         } catch {}
       }
     } catch {}
@@ -83,10 +93,10 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
 
 // Auto-discovers the installed Codex binary: checks PATH, and on Windows
 // %LOCALAPPDATA%\OpenAI\Codex\bin (picking the newest version subdirectory by mtime).
-export const discoverCodexBinary = (env: Record<string, string | undefined> = process.env, platform = process.platform, arch = process.arch): string | undefined => {
+export const discoverCodexBinary = (env: Record<string, string | undefined> = process.env, platform = process.platform, arch = process.arch, refused: (file: string) => boolean = isRefused): string | undefined => {
   const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path')
   const pathValue = (pathKey ? env[pathKey] : undefined) ?? env.PATH ?? env.Path ?? ''
-  const fromPath = findCodexExecutable(pathValue, platform, arch)
+  const fromPath = findCodexExecutable(pathValue, platform, arch, refused)
   if (fromPath) return fromPath
   if (platform === 'win32' && env.LOCALAPPDATA) {
     const base = join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin')
@@ -109,7 +119,7 @@ export const discoverCodexBinary = (env: Record<string, string | undefined> = pr
           } catch {}
         }
       }
-      if (newest) return newest.file
+      if (newest && !refused(newest.file)) return newest.file
     } catch {}
   }
   return undefined
@@ -118,11 +128,12 @@ export const discoverCodexBinary = (env: Record<string, string | undefined> = pr
 // Inspects config.toml when Codex cannot be queried directly.
 // Returns false when config.toml is missing or has no trusted_hash entries;
 // otherwise returns 'unknown' because exact hook approval requires verification through Codex.
+export const codexTrustFromToml = (text: string): false | 'unknown' =>
+  /^\s*trusted_hash\s*=\s*['"][^'"]+['"]/m.test(text) ? 'unknown' : false
+
 export const inspectCodexConfigToml = (configToml: string): boolean | 'unknown' => {
   try {
-    const tomlText = readFileSync(configToml, 'utf8')
-    const hasTrustedHash = /^\s*trusted_hash\s*=\s*['"][^'"]+['"]/m.test(tomlText)
-    return hasTrustedHash ? 'unknown' : false
+    return codexTrustFromToml(readFileSync(configToml, 'utf8'))
   } catch {
     return false
   }
@@ -163,7 +174,7 @@ const matchingHooks = (response: Json, config: string, expected: readonly CodexH
 const killTree = (child: ChildProcess): void => {
   if (process.platform === 'win32' && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
     try {
-      spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill()).on('exit', code => { if (code !== 0) child.kill() })
+      spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill()).on('exit', code => { if (code !== 0) child.kill() }) // start-ok: Windows taskkill by full path, ending a child that was started
       return
     } catch {}
   }
@@ -191,15 +202,18 @@ const codexShimTarget = (executable: string): string => {
   }
 }
 
+// The program to start for a Codex path: npm's codex.cmd or codex.ps1 on Windows is its checked launcher, never a shell.
+export const codexLaunchTarget = (executable: string): string => process.platform === 'win32' && /\.(cmd|ps1)$/i.test(executable) ? codexShimTarget(executable) : executable
+
 // A control-only app-server process: no thread/read, resume, model call or transcript access.
 // A deadline is on the performance.now() clock, which a change of the wall clock cannot move.
 const client = (executable: string, timeoutMs = 5000, deadline?: number, initializeMs = timeoutMs, codexHome?: string) => {
   if (!isAbsolute(executable)) throw new Error('ABSOLUTE_CODEX_BINARY_REQUIRED')
-  const target = process.platform === 'win32' && /\.(cmd|ps1)$/i.test(executable) ? codexShimTarget(executable) : executable
+  const target = codexLaunchTarget(executable)
   // The app-server reads its home from CODEX_HOME: an explicit --codex-dir names another
   // directory, so the child must see that home or it answers for the inherited one (#1303).
-  const env = codexHome === undefined ? process.env : { ...process.env, CODEX_HOME: codexHome }
-  const child = /\.m?js$/i.test(target) ? spawn(process.execPath, [target, 'app-server', '--stdio'], { windowsHide: true, env }) : spawn(target, ['app-server', '--stdio'], { windowsHide: true, env })
+  // It runs in the data folder with a PATH built for it, never the project's folder or PATH (#2195).
+  const child = startProgram(target, ['app-server', '--stdio'], codexHome === undefined ? {} : { env: { ...process.env, CODEX_HOME: codexHome } })
   let next = 0, buffer = ''
   const pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   const fail = (): void => {
@@ -235,9 +249,12 @@ const client = (executable: string, timeoutMs = 5000, deadline?: number, initial
   })
   return {
     request,
-    initialize: async () => {
-      await request('initialize', { clientInfo: { name: 'agent-board-hook-trust', version: '1' }, capabilities: { experimentalApi: true } }, initializeMs)
-      child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`)
+    // Codex's answer names its version in userAgent, which the doctor and setup report (#2038).
+    // A read of the version alone sends no `initialized`: it closes on the answer, so nothing it sent is still being handled.
+    initialize: async (isFollowed = true): Promise<Json> => {
+      const answer = await request('initialize', { clientInfo: { name: 'agent-board-hook-trust', version: '1' }, capabilities: { experimentalApi: true } }, initializeMs)
+      if (isFollowed) child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`)
+      return answer
     },
     // A grandchild holding the pipes must not keep the connect worker alive after it answered.
     close: () => { killTree(child); fail(); child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy() },
@@ -255,7 +272,7 @@ export const inspectCodexHooks = async (executable: string, config: string, expe
   const control = client(executable, timeoutMs, deadline, initializeMs, dirname(resolve(config)))
   try {
     await control.initialize()
-    const owned = ownedHooks(await control.request('hooks/list', { cwds: [process.cwd()] }), config, expected)
+    const owned = ownedHooks(await control.request('hooks/list', { cwds: [dataFolder()] }), config, expected)
     const problem = shapeProblem(owned, expected.length)
     // Codex calling one of our hooks anything but trusted is a no even in a shape this code does
     // not know: a new hash format untrusts the hooks without touching config.toml. A wrong no
@@ -268,16 +285,28 @@ export const inspectCodexHooks = async (executable: string, config: string, expe
   } finally { control.close() }
 }
 
-export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean) => {
+// Only the version the Codex program names in its answer to `initialize`, or null when it names none; undefined when it does not
+// answer. No hook is listed, so a hook turned off or a shape this code does not know cannot hide it (#2038).
+export const readCodexVersion = async (executable: string, codexHome?: string): Promise<string | null | undefined> => {
+  let control: ReturnType<typeof client> | undefined
+  try {
+    control = client(executable, 5000, undefined, 5000, codexHome)
+    return codexVersionOf(await control.initialize(false))
+  } catch { return undefined } finally { control?.close() }
+}
+
+export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean, deadline?: number) => {
   const before = readFileSync(config, 'utf8')
   const expected = Object.entries(groups).map(([event, group]) => ({ event: event[0]!.toLowerCase() + event.slice(1), command: (group as { hooks: { command: string }[] }).hooks[0]!.command }))
   // Trust is written only for all seven; a read may cover fewer, the groups an update finds still installed (#1314).
   if (apply ? expected.length !== 7 : expected.length === 0 || expected.length > 7) throw new Error('SEVEN_OWNED_HOOKS_REQUIRED')
-  const control = client(executable, undefined, undefined, undefined, dirname(resolve(config)))
+  const control = client(executable, undefined, deadline, undefined, dirname(resolve(config)))
+  // The version this Codex names, or null: the receiver delivers only from MIN_DAEMON_VERSION on (#2038). Undefined until it answers.
+  let codexVersion: string | null | undefined
   try {
-    await control.initialize()
+    codexVersion = codexVersionOf(await control.initialize())
     const list = async (): Promise<Hook[]> => {
-      const response = await control.request('hooks/list', { cwds: [process.cwd()] })
+      const response = await control.request('hooks/list', { cwds: [dataFolder()] })
       return matchingHooks(response, config, expected)
     }
     const hooks = await list()
@@ -287,13 +316,16 @@ export const trustCodex = async (executable: string, config: string, groups: Rec
     // The trust file sits beside the hooks.json this call was asked about, not the
     // inherited home: an explicit --codex-dir names another directory (#1303).
     const plan = { file: join(dirname(resolve(config)), 'config.toml'), hooks: hooks.map(hook => ({ event: hook.eventName, key: hook.key, hash: hook.currentHash, trust: hook.trustStatus })), changes: hooks.filter(hook => hook.trustStatus !== 'trusted').length }
-    if (!apply || plan.changes === 0) return { ...plan, applied: false }
+    if (!apply || plan.changes === 0) return { ...plan, applied: false, codexVersion }
     if (readFileSync(config, 'utf8') !== before || JSON.stringify((await list()).map(hook => [hook.key, hook.currentHash])) !== JSON.stringify(hooks.map(hook => [hook.key, hook.currentHash]))) throw new Error('HOOK_DEFINITION_CHANGED')
     // Codex performs the TOML merge. Only the reviewed declarations receive trust;
     // enabled flags, foreign hooks, comments and unrelated settings stay under its editor.
     await control.request('config/batchWrite', { filePath: plan.file, edits: [{ keyPath: 'hooks.state', value: values, mergeStrategy: 'upsert' }], reloadUserConfig: true })
     const checked = await list()
     if (checked.some(hook => hook.trustStatus !== 'trusted')) throw new Error('TRUST_NOT_CONFIRMED')
-    return { ...plan, applied: true, trusted: checked.length }
+    return { ...plan, applied: true, trusted: checked.length, codexVersion }
+  } catch (error) {
+    if (codexVersion !== undefined && error !== null && typeof error === 'object') Object.assign(error, { codexVersion })
+    throw error
   } finally { control.close() }
 }

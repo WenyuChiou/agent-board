@@ -73,7 +73,7 @@ When the release pull request's head changes after a record (`main` merged, a fi
    |---|---|
    | `scripts/setup-agent.mjs`, `scripts/setup-codex.mjs`, `scripts/codex-local.ts` | J1, J2, J3 (the hooks setup writes), J9, J10 |
    | `bin/agent-board.mjs` | every saved step replayed (step 4), plus a walk of each command it changed |
-   | `hooks/serve.ts`, `hooks/dashboard.ts`, the page's styles | J4 to J8 on the page, with new screenshots |
+   | `hooks/serve.ts`, the page's styles | J4 to J8 on the page, with new screenshots |
    | `scripts/board-cli.ts` | J4 and J5 on the terminal board, in a real terminal |
    | `scripts/board-messaging.ts`, `scripts/board-serve.ts`, `hooks/receiver*.ts` | J4 and J5 with several pages at once, and Send |
    | `hooks/i18n.ts`, `hooks/strings-*.ts` | each screen whose words changed, and P3's journeys in full |

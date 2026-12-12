@@ -10,7 +10,7 @@ import { observeHookRecovery } from './lib/recovery-observation.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { block, hook } from './lib/writers.mjs'
 import { formatWriters, holdNextRename, keptHookEvents, lockFile, storageFault, tear } from './lib/faults.mjs'
-import { json, pageDom, run, serve } from './lib/surfaces.mjs'
+import { json, openBoardView, pageDom, run, serve } from './lib/surfaces.mjs'
 import { killServe, readStore } from './lib/hub-wire.mjs'
 
 const journalText = world => world.files().filter(name => /^progress-journal-.*\.md$/.test(name)).map(name => world.read(name)).join('\n')
@@ -64,6 +64,7 @@ test('L5 read-only file: a failed tick writes no journal line and shows a one-li
       response = await server.post(request.path, request.body)
       return { ok: response.status < 400, json: async () => response.json() }
     })
+    openBoardView(page, 'all', EN.pgOthers)
     const card = page.cards().find(one => one.textContent.includes('First card'))
     assert.ok(card, page.text())
     // The row's Done button names this long step by its first words (#463); the whole step is its title, the row lists it and the press sends it.
@@ -295,6 +296,7 @@ test('L5 torn tail: the terminal, JSON and page each warn once and still show ev
       block(world, { session: 'a1000003', agent: 'hermes', project: 'research-hub', title: 'Third complete card', steps: ['- [~] Summarise the synthetic notes'] })
       shape.cut(world)
       const server = await serve.start(world)
+      await server.openView('all')
       const terminal = await run(world, ['--print'])
       assert.equal(terminal.status, 0, terminal.stderr)
       const screens = { terminal: terminal.stdout, json: JSON.stringify(await json(world)), page: await server.page() }
@@ -632,6 +634,7 @@ test('L5 OpenCode exit: a row whose end report missed the hook limit reads as st
     const title = 'Synthetic OpenCode exit card'
     block(world, { project: 'synthetic-project', agent: 'opencode', session: 'a1000002', resume: 'synthetic-opencode-exit', state: 'waiting', title, steps: ['- [ ] Synthetic next step'] })
     const server = await serve.start(world)
+    await server.openView('all', EN.pgOthers)
     const rows = async () => ({ terminal: (await run(world, ['--print', '--all'])).stdout, page: await server.page() })
     for (const [surface, text] of Object.entries(await rows())) {
       const at = text.indexOf(title)
@@ -651,6 +654,7 @@ test('L5 OpenCode exit: a row whose end report missed the hook limit reads as st
       assert.ok(attempt < 50, 'The page server never took the clock jump')
       await new Promise(done => setTimeout(done, 100))
     }
+    await server.openView('all', EN.pgStopped)
     for (const [surface, text] of Object.entries(await rows())) {
       const at = text.indexOf(title)
       assert.ok(at >= 0, `${surface} lost the row:\n${text}`)
@@ -670,6 +674,7 @@ test('L5 crashed agent: a working row with no event for the stale time of its ho
     // The agent dies mid-turn and sends no end event. The board waits out the host's stale time, then a little more.
     world.jump(`${STALE_MS / 60000 + 1}m`)
     const server = await serve.start(world)
+    await server.openView('all', EN.pgStopped)
     const rows = {}
     for (const [surface, text] of Object.entries({ terminal: (await run(world, ['--print', '--all'])).stdout, page: await server.page() })) {
       const at = text.indexOf('Crashed agent card')

@@ -71,13 +71,16 @@ export const placeFlags = (place: Rect | null): string[] => place === null ? [] 
 // A browser profile of the board's own, so its own browser process reads the size and place: a
 // shared profile hands the address to the browser already running, which drops them. A fresh Edge
 // profile signs in with the Windows account and asks about sync unless sync and implicit sign-in
-// are off (measured on #1084, 2026-11-10); Chrome ignores the Edge feature names.
+// are off (measured on #1084, 2026-11-10); Chrome ignores the Edge feature names. The page carries
+// translate="no", yet an installed Edge window still offered to translate it (#2273): Translate is
+// Chrome's offer and msEdgeTranslate Edge's. One --disable-features list, as a browser keeps only the
+// last of several.
 export const profileFlags = (dir: string): string[] => [
   `--user-data-dir=${dir}`,
   '--no-first-run',
   '--no-default-browser-check',
   '--disable-sync',
-  '--disable-features=msImplicitSignin,msEdgeSyncConsent',
+  '--disable-features=msImplicitSignin,msEdgeSyncConsent,Translate,msEdgeTranslate',
 ]
 
 // The browser's arguments for one open of the page's address: docked (`dock=1`) or at the
@@ -92,8 +95,8 @@ export const dockArguments = (address: string, remembered: Rect | null, probe: {
   return [...profileFlags(profile), ...placeFlags(place), `--app=${withQuery(address, mode)}`]
 }
 
-// The options go in the address's query, before any fragment: an open for an approval ends in
-// `#k=<key>` (#1368), which the page reads whole.
+// The options go in the address's query, before any fragment: the board's own open ends in
+// `#o=<code>`, with `&k=<key>` for approvals (#1368, #2273), which the page reads whole.
 const withQuery = (address: string, query: string): string => {
   const hash = address.indexOf('#')
   const base = hash < 0 ? address : address.slice(0, hash)
@@ -158,7 +161,11 @@ export const windowsJobStartScript = ({
   const pipeHelperLines = !allowExternalEscape || graceMs === undefined
     ? []
     : [
-        `if($nj){$clr={$env:AGENT_BOARD_LAUNCH_PIPE=$null;$env:AGENT_BOARD_LAUNCH_ARGS=$null;$env:AGENT_BOARD_LAUNCH_PROGS=$null;$env:AGENT_BOARD_LAUNCH_WD=$null};try{$pn='ab-launch-'+[Guid]::NewGuid().ToString('N');$ps=[IO.Pipes.PipeSecurity]::new();$ps.AddAccessRule([IO.Pipes.PipeAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow));$pp=[IO.Pipes.NamedPipeServerStream]::new($pn,[IO.Pipes.PipeDirection]::In,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,0,0,$ps);$ar=$pp.BeginWaitForConnection($null,$null);$tb={param([string]$v)[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($v))};$env:AGENT_BOARD_LAUNCH_PIPE=$pn;$env:AGENT_BOARD_LAUNCH_ARGS=if($argText -eq ''){''}else{& $tb $argText};$env:AGENT_BOARD_LAUNCH_WD=& $tb $wde;$env:AGENT_BOARD_LAUNCH_PROGS=(($pl|Microsoft.PowerShell.Core\\ForEach-Object{& $tb $_})-join '|');$ei=& $tb ${psSingleQuote(buildPipeHelperScript(hiddenStart, graceMs))};$null=& $lw ('"'+$PSHOME+'\\powershell.exe" -NoProfile -NonInteractive -EncodedCommand '+$ei) $env:SystemRoot 0;& $clr;if(-not $ar.AsyncWaitHandle.WaitOne(10000)){$pp.Dispose();throw 'WMI_PIPE_TIMEOUT'};$pp.EndWaitForConnection($ar);$rp=([IO.StreamReader]::new($pp)).ReadToEnd();$pp.Dispose();$rl=$rp -split '\\r?\\n';$hd=$rl[0] -split '\\|',2;for($li=1;$li -lt $rl.Count;$li++){if($rl[$li] -ne ''){[Console]::Error.WriteLine($rl[$li])}};if($hd[0] -eq '0'){if($hd[1] -ne ''){[Console]::Out.WriteLine($hd[1])};exit 0};if(-not($pl -match '^[a-z][a-z\\d+.-]+://')){exit 1}}catch{& $clr;if($_.Exception.Message -eq 'JOB_ESCAPE_FAILED'){$ht=$true};[Console]::Error.WriteLine($_.Exception.Message)}}`,
+        // Once the helper runs ($hr), it may have started the browser whatever else goes wrong (its
+        // answer late, the pipe broken): the script then ends with exit 3, 'unknown' (#2141), instead
+        // of starting the browser again in the job.
+        // So does a reply without a whole result line (the helper closed the pipe early).
+        `if($nj){$hr=$false;$clr={$env:AGENT_BOARD_LAUNCH_PIPE=$null;$env:AGENT_BOARD_LAUNCH_ARGS=$null;$env:AGENT_BOARD_LAUNCH_PROGS=$null;$env:AGENT_BOARD_LAUNCH_WD=$null};try{$pn='ab-launch-'+[Guid]::NewGuid().ToString('N');$ps=[IO.Pipes.PipeSecurity]::new();$ps.AddAccessRule([IO.Pipes.PipeAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow));$pp=[IO.Pipes.NamedPipeServerStream]::new($pn,[IO.Pipes.PipeDirection]::In,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,0,0,$ps);$ar=$pp.BeginWaitForConnection($null,$null);$tb={param([string]$v)[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($v))};$env:AGENT_BOARD_LAUNCH_PIPE=$pn;$env:AGENT_BOARD_LAUNCH_ARGS=if($argText -eq ''){''}else{& $tb $argText};$env:AGENT_BOARD_LAUNCH_WD=& $tb $wde;$env:AGENT_BOARD_LAUNCH_PROGS=(($pl|Microsoft.PowerShell.Core\\ForEach-Object{& $tb $_})-join '|');$ei=& $tb ${psSingleQuote(buildPipeHelperScript(hiddenStart, graceMs))};$null=& $lw ('"'+$PSHOME+'\\powershell.exe" -NoProfile -NonInteractive -EncodedCommand '+$ei) $env:SystemRoot 0;$hr=$true;& $clr;if(-not $ar.AsyncWaitHandle.WaitOne(10000)){$pp.Dispose();throw 'WMI_PIPE_TIMEOUT'};$pp.EndWaitForConnection($ar);$rp=([IO.StreamReader]::new($pp)).ReadToEnd();$pp.Dispose();if($rp -notmatch '^\\d+\\|.*\\n'){throw 'WMI_PIPE_NO_REPLY'};$rl=$rp -split '\\r?\\n';$hd=$rl[0] -split '\\|',2;for($li=1;$li -lt $rl.Count;$li++){if($rl[$li] -ne ''){[Console]::Error.WriteLine($rl[$li])}};if($hd[0] -eq '0'){if($hd[1] -ne ''){[Console]::Out.WriteLine($hd[1])};exit 0};if(-not($pl -match '^[a-z][a-z\\d+.-]+://')){exit 1}}catch{& $clr;if($_.Exception.Message -eq 'JOB_ESCAPE_FAILED'){$ht=$true};[Console]::Error.WriteLine($_.Exception.Message);if($hr){exit ${UNKNOWN_EXIT}}}}`,
       ]
   const directWmiLines = !allowExternalEscape || graceMs !== undefined
     ? []
@@ -199,6 +206,43 @@ export const windowsStartScript = (options: {
 // when none does. `isHidden` starts it hidden, for the test only.
 export const dockCommand = (programs: string, workingDirectory: string, graceMs: number, isHidden = false): string =>
   `${WINDOWS_PS_PRELUDE}; $probe = '|'; try { ${DOCK_PROBE} } catch { $probe = '|' }; [Console]::Out.WriteLine($probe); [Console]::Out.Flush(); $line = [Console]::In.ReadLine(); if (-not $line) { exit 2 }; $argumentList = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($line)); ${windowsJobStartScript({ programs, argumentExpression: '$argumentList', workingDirectory, isHidden, graceMs })}`
+
+// What one launcher step came to (#2141). 'unknown': it was stopped at its limit, or its script could
+// not tell, after a browser could have started; a next step then could open a second window, so only
+// 'failed' (no browser can have started) is followed by one.
+export type LaunchResult = 'started' | 'failed' | 'unknown'
+// Runs the steps in order; the first that does not say 'failed' ends them. done is called once.
+export const launchInOrder = (steps: ReadonlyArray<(settle: (result: LaunchResult) => void) => void>, done: (result: LaunchResult) => void): void => {
+  const run = (index: number): void => {
+    if (index >= steps.length) return done('failed')
+    let isSettled = false
+    steps[index]!(result => {
+      if (isSettled) return
+      isSettled = true
+      if (result === 'failed' && index + 1 < steps.length) run(index + 1)
+      else done(result)
+    })
+  }
+  run(0)
+}
+
+// A launch script's own exit code for "a browser may have started" (the job-escape helper did not answer).
+const UNKNOWN_EXIT = 3
+export const exitResult = (code: number | null): LaunchResult => code === 0 ? 'started' : code === UNKNOWN_EXIT ? 'unknown' : 'failed'
+
+// Brings the board's own window forward, on Windows (#2141): the board has put `mark` into its
+// page's title, so the window is that board's and no other's (every board's window says Agent
+// Board). Looks through the top-level windows for up to waitMs, restores the one found if it is
+// minimized and asks Windows to put it in front. Exit 0: found; 1: no window holds the mark.
+// It compiles nothing (#1440).
+export const frontWindowScript = (mark: string, waitMs: number): string => [
+  WINDOWS_PS_PRELUDE,
+  `$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('BF'),[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('F','Public, Abstract, Sealed')`,
+  `foreach($sp in @(@('FindWindowExW',[IntPtr],@([IntPtr],[IntPtr],[string],[string])),@('GetWindowTextW',[int],@([IntPtr],[Text.StringBuilder],[int])),@('IsIconic',[bool],@([IntPtr])),@('ShowWindowAsync',[bool],@([IntPtr],[int])),@('SetForegroundWindow',[bool],@([IntPtr])))){$tb.DefinePInvokeMethod($sp[0],'user32.dll','Public, Static, PinvokeImpl',[Reflection.CallingConventions]::Standard,$sp[1],$sp[2],[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode).SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)}`,
+  `$f=$tb.CreateType();$m=${psSingleQuote(mark)};$sb=[Text.StringBuilder]::new(512);$nl=[NullString]::Value;$end=[DateTime]::UtcNow.AddMilliseconds(${Math.round(waitMs)})`,
+  `do{$h=[IntPtr]::Zero;while(($h=$f::FindWindowExW([IntPtr]::Zero,$h,$nl,$nl)) -ne [IntPtr]::Zero){$null=$sb.Clear();$null=$f::GetWindowTextW($h,$sb,512);if($sb.ToString().Contains($m)){if($f::IsIconic($h)){$null=$f::ShowWindowAsync($h,9)};$null=$f::SetForegroundWindow($h);exit 0}};[Threading.Thread]::Sleep(100)}while([DateTime]::UtcNow -lt $end)`,
+  'exit 1',
+].join('\n')
 
 // The probe's one line: the foreground window's monitor work area, then every monitor's, each as
 // x,y,width,height, e.g. `0,0,2560,1392|0,0,2560,1392;-1920,0,1920,1040`. Null when it does not read.

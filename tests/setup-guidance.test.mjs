@@ -16,10 +16,14 @@ test('setup bootstrap guidance stays identical to all three canonical string tab
   assert.deepEqual(bootstrap, tables)
 })
 
+// Each agent a setup run names starts its own setup helper, two Node processes on Windows, and an apply starts it twice
+// (a conflict check, then the writes): the CI time of this file is those starts (#2010). The next steps an apply prints are
+// the ones its preview prints less the apply line, so English checks them after an apply and the other two languages, whose
+// words come from the same tables, in a preview, which starts each helper once.
 test('setup groups new sessions while retaining plugin restart instructions', () => {
   const hosts = { antigravity: 'Antigravity', cursor: 'Cursor', grok: 'Grok Build', muse: 'Muse Code', opencode: 'OpenCode', openclaw: 'OpenClaw', deepseek: 'DeepSeek' }
   for (const [index, lang] of locales.entries()) fixture(setup => {
-    const said = setup('--agent', Object.keys(hosts).join(','), '--lang', lang, '--apply')
+    const said = setup('--agent', Object.keys(hosts).join(','), '--lang', lang, ...(lang === 'en' ? ['--apply'] : []))
     const start = bootstrap[index].start.replace('{agents}', Object.values(hosts).join(lang === 'en' ? ', ' : '、'))
     assert.equal(said.split(start).length - 1, 1)
     for (const host of ['opencode', 'openclaw', 'deepseek']) assert.ok(said.includes(bootstrap[index][host]), host)
@@ -34,11 +38,14 @@ test('npm setup groups shared files, accurate counts, commands and sessions in e
     writeFileSync(codex, 'synthetic', { mode: 0o755 })
     env.PATH = [bin, env.PATH].join(delimiter)
     const args = ['--agent', 'codex,hermes', '--lang', lang]
-    const direct = setup(...args)
-    assert.ok(direct.includes(process.execPath), direct)
-    assert.doesNotMatch(direct, /npx @wenyuchiou\/agent-board/)
+    // How setup was started decides its commands and its plans, not the language: checked once (#2010).
+    if (lang === 'en') {
+      const direct = setup(...args)
+      assert.ok(direct.includes(process.execPath), direct)
+      assert.doesNotMatch(direct, /npx @wenyuchiou\/agent-board/)
+    }
     const plans = JSON.parse(launch(...args, '--json')).plans
-    assert.deepEqual(plans, JSON.parse(setup(...args, '--json')).plans)
+    if (lang === 'en') assert.deepEqual(plans, JSON.parse(setup(...args, '--json')).plans)
     const common = new Set(plans[0].changes.map(change => change.file).filter(file => plans[1].changes.some(change => change.file === file)))
     assert.ok(common.size >= 4)
     const text = launch(...args)
@@ -88,6 +95,9 @@ test('setup with one agent asks for one new session, without "each of"', () => {
   })
 })
 
+// setup --apply first says how many AIs it sets up, then each one as it finishes (#2314); its result follows those lines.
+const applyResult = (text, agents) => text.split(/\r?\n/).slice(1 + agents)
+
 test('setup separates newly created and updated files in its preview and apply (#1246)', () => fixture((setup, { env }) => {
   writeFileSync(join(env.CODEX_HOME, 'hooks.json'), '{"hooks":{},"synthetic":true}\n')
   const args = ['--agent', 'codex', '--lang', 'en']
@@ -100,7 +110,7 @@ test('setup separates newly created and updated files in its preview and apply (
   const previewUpdateMsg = updated === 1 ? bootstrap[0].previewOne : bootstrap[0].preview
   assert.ok(line.includes(previewCreateMsg.replace('{count}', created)), line)
   assert.ok(line.includes(previewUpdateMsg.replace('{count}', updated)), line)
-  const appliedLine = setup(...args, '--apply').split(/\r?\n/)[0]
+  const appliedLine = applyResult(setup(...args, '--apply'), 1)[0]
   const appliedCreateMsg = created === 1 ? bootstrap[0].appliedCreateOne : bootstrap[0].appliedCreate
   const appliedUpdateMsg = updated === 1 ? bootstrap[0].appliedOne : bootstrap[0].applied
   assert.ok(appliedLine.includes(appliedCreateMsg.replace('{count}', created)), appliedLine)
@@ -158,11 +168,15 @@ test('every Quick start is the setup block, the new-session line, then the board
   }
 })
 
+// The count hangs on the order of the two agents, and the language only on the words around it: English takes both
+// orders, and each other language one, so every order still meets two languages (#2010).
 test('the Antigravity apply summary accounts for every file counted by its preview', () => {
-  for (const lang of locales) for (const targets of ['cursor,antigravity', 'antigravity,cursor']) fixture(setup => {
+  const runs = [['en', 'cursor,antigravity'], ['en', 'antigravity,cursor'], ['zh-TW', 'cursor,antigravity'], ['zh-CN', 'antigravity,cursor']]
+  assert.deepEqual([...new Set(runs.map(([lang]) => lang))], locales)
+  for (const [lang, targets] of runs) fixture(setup => {
     const args = ['--agent', targets, '--lang', lang]
     const preview = setup(...args)
-    const applied = setup(...args, '--apply')
+    const applied = applyResult(setup(...args, '--apply'), 2).join('\n')
     const counts = text => text.split(/\r?\n/).find(line => line.startsWith('Antigravity:')).match(/\d+/g)?.map(Number) ?? []
     const before = counts(preview)
     const after = counts(applied)
@@ -184,7 +198,7 @@ test('on Windows setup says to start cursor-agent from PowerShell, in its previe
   terminal(f => {
     const result = f.invoke(['--agent', 'cursor', '--lang', 'en'], 'y\n')
     succeeded(result)
-    assert.equal(result.stdout.split('Next steps:')[1]?.includes(bootstrap[0].cursorWindows), isWindows, result.stdout)
+    assert.equal(result.stdout.split('[Y/n] ').pop().includes(bootstrap[0].cursorWindows), isWindows, result.stdout)
   })
 })
 

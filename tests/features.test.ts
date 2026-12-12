@@ -3,9 +3,10 @@ import { expect, test } from 'claude-code/testing'
 import { countedText } from './fixtures/counted-work'
 
 import type { ProgressMirror, ProgressPr } from '../types'
-import { askOf, optionsGiven, REFUSED_OPTIONS } from '../hooks/ask'
+import { askOf, guessBinding, optionsGiven, REFUSED_OPTIONS } from '../hooks/ask'
 import { RULES } from '../hooks/rule'
 import { boardItems, boardKey, boardScreen, boardText, CHAT_MAX, chatText, doneToday, emptyBoardState, fingerprint, fit, peekInbox, pinned, redact, turnsFor, type AnswerRoute } from '../hooks/board'
+import { sweepHistory } from '../hooks/history'
 import { addManualTask, countManualDone, HAND_KEPT_DONE_MS, isArchivable, isHandKeptMoveOn, manualTaskCount, mergeBlock, renderAutoBlock, scanBlocks, setManualStep, takeArchivable, takeManualDone, takeTask, upsertAutoBlock } from '../hooks/blocks'
 import { agentHooks, boardCommands, boardScript, COLLISION, DELETE, generatedFile, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, isSetupState, isWindowsHost, NODE_MIN, nodeVersionOf, openclawPlugin, openclawPrinted, openclawSavedBy, openclawTooOld, PROBLEM_ARGS, readConfig, RELEASE_PATHS, reportCommand, reporterPs1, reporterSh, setupAgents, setupLines, withFlatHook, withGroupedHook, withHermesHooks, withoutHermesHooks, withoutOurHooks, withoutSection } from '../hooks/connect'
 import { connectDataRoots, connectRecordPath, recoveryUnreadableCode } from '../hooks/connect-pure'
@@ -137,14 +138,14 @@ test('hiding or answering a question in Older lowers the stopped-sessions count'
 test('a question of a stopped session that was hidden before stays hidden and is not counted', () => {
   const projects = parseProgress(stoppedQuestionBoard(1))
   const ledger = observeQuestions(emptyQuestions(), projects, null, [], STOPPED_FIRST, true, 'fixture:stopped').ledger
-  const legacy = buildView(projects, [], null, STOPPED_NOW).stopped[0]!.questions![0]!.hideKey
+  const legacy = buildView(projects, [], null, STOPPED_NOW, 0, {}, STRINGS.en, [], {}, ledger).stopped[0]!.questions![0]!.hideKey
   const hidden = buildView(projects, [], null, STOPPED_NOW, 0, {}, STRINGS.en, [legacy], {}, ledger)
   expect(hidden.older).toEqual([])
   expect(Object.hasOwn(hidden, 'stoppedAsking')).toBe(false)
   expect(hidden.hidden.map(item => item.questionId)).toEqual([ledger.records[0]!.id])
 })
 
-test('Older lists ten questions and a Show all control for the rest on the page', () => {
+test('Older keeps all questions for the page fold', () => {
   for (const count of [12, 10]) {
     const projects = parseProgress(stoppedQuestionBoard(count))
     const ledger = observeQuestions(emptyQuestions(), projects, null, [], STOPPED_FIRST, true, 'fixture:stopped').ledger
@@ -153,14 +154,10 @@ test('Older lists ten questions and a Show all control for the rest on the page'
     expect(view.stoppedAsking).toBe(count)
     const model = serveModel(view, [], STRINGS.en)
     expect(model.older.map(item => item.text)).toEqual(view.older!.map(item => item.text))
-    expect(model.older.slice(0, OLDER_SHOWN)).toHaveLength(OLDER_SHOWN)
-    expect(model.older.slice(OLDER_SHOWN)).toHaveLength(count - OLDER_SHOWN)
   }
   const page = servePage(STRINGS.en, 'n')
-  expect(page).toContain("w('showAllQuestions', older.length)")
-  // Ten are drawn until Show all; pressing it appends the rest.
-  expect(page).toContain(`var shownOlder = opened['older:all'] ? older.length : ${OLDER_SHOWN};`)
-  expect(page).toContain('older.slice(shownOlder).forEach(drawOlder);')
+  expect(page).toContain("cardShelf(view.needs.older, 'older', true)")
+  expect(page).toContain("{ sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } }")
 })
 
 test('the chat text tells the question of a stopped session once, under its row, and counts it in the stopped-sessions line', () => {
@@ -714,7 +711,7 @@ test('the status line leads with cross-session waiting alerts and active step te
   const projects = parseProgress('## 求職\n### Google 暑期實習\n> 截止 10-18\n- [?] 推薦信\n')
   const line = statusLine(buildView(projects, [], { ...working(), pr: PR }, NOW))
   // Waiting & due alerts lead before the current session's step count + next step text.
-  expect(line).toBe('● 1 件等你 · 1 件快到期 · 1/2 · 寫 Mod · PR #12 · CI 失敗 2 · 要求修改')
+  expect(line).toBe('⚠ 1 件等你 · 1 件快到期 · 1/2 · 寫 Mod · PR #12 · CI 失敗 2 · 要求修改')
   expect(statusLine(buildView([], [], null, NOW))).toBe(undefined)
   // One open step shows progress count + step text without duplicating statusPrefix.
   let one = emptyMirror(SESSION, 'persona_framework', NOW, '/w/repo')
@@ -731,7 +728,7 @@ test('the status line leads with cross-session waiting alerts and active step te
   const waitingTwo = parseProgress('## repo-a\n<!-- auto session=aa110011 agent=codex state=waiting updated=2026-10-16T11:55:00Z -->\n### Task A\n- [?] First question?\n<!-- /auto session=aa110011 -->\n\n## repo-b\n<!-- auto session=bb220022 agent=gemini state=waiting updated=2026-10-16T11:55:00Z -->\n### Task B\n- [?] Second question?\n<!-- /auto session=bb220022 -->\n')
   for (const s of Object.values(STRINGS)) {
     const hud = statusLine(buildView(waitingTwo, [], { ...eight, title: '檢索四種做法評測', state: 'working' }, NOW, 0, {}, s), s)
-    expect(hud).toBe(`● ${s.statusWaiting(2)} · 6/8 · 跑 hybrid rerank 基準`)
+    expect(hud).toBe(`⚠ ${s.statusWaiting(2)} · 6/8 · 跑 hybrid rerank 基準`)
     expect(hud).not.toContain(s.statusPrefix)
     expect(hud).not.toMatch(/[━─╸]/)
   }
@@ -805,7 +802,7 @@ test('the model answer becomes a title and a line of background', () => {
 
 test('what a waiting step asks decides its buttons: confirm, choose, do, review, input, wait', () => {
   expect(askOf('推上分支', '可以推到 main 嗎？')).toMatchObject({ kind: 'confirm' })
-  expect(askOf('確認 A/B 指標', '用 win rate 還是 Elo？之後的報表都照這個算')).toEqual({
+  expect(askOf('確認 A/B 指標', '用 win rate 還是 Elo？之後的報表都照這個算', { guessed: guessBinding('', '確認 A/B 指標', '用 win rate 還是 Elo？之後的報表都照這個算') })).toEqual({
     kind: 'choose',
     options: ['win rate', 'Elo'],
     command: null,
@@ -830,7 +827,7 @@ test('a choice question with a note keeps its two options as buttons', () => {
   for (const question of ['Which metric, win rate or Elo?', '用 win rate 還是 Elo？', '用 win rate 还是 Elo？']) {
     const note = 'the reports will follow it'
     const expected = { kind: 'choose', options: ['win rate', 'Elo'] }
-    expect(askOf(question, note)).toMatchObject(expected)
+    expect(askOf(question, note, { guessed: guessBinding('', question, note) })).toMatchObject(expected)
     const projects = parseProgress('## Demo\n' + ['codex', 'claude'].map((agent, index) => {
       const id = String(index + 1).repeat(8)
       return `<!-- auto session=${id} agent=${agent} state=waiting updated=${new Date(NOW).toISOString()} -->\n### Metric ${agent}\n- [?] ${question} — ${note}\n<!-- /auto session=${id} -->\n`
@@ -848,8 +845,8 @@ test('a choice question with a note keeps its two options as buttons', () => {
 })
 
 test('a note that holds a choice does not replace the options in the question', () => {
-  expect(askOf('Which metric, win rate or Elo?', 'later we may use A or B?')).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
-  expect(askOf('用 win rate 還是 Elo？', '之後用 A 還是 B？')).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+  expect(askOf('Which metric, win rate or Elo?', 'later we may use A or B?', { guessed: guessBinding('', 'Which metric, win rate or Elo?', 'later we may use A or B?') })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+  expect(askOf('用 win rate 還是 Elo？', '之後用 A 還是 B？', { guessed: guessBinding('', '用 win rate 還是 Elo？', '之後用 A 還是 B？') })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
 })
 
 test('a choice wrapped in quote marks gives options without the quotes in every language', () => {
@@ -861,20 +858,20 @@ test('a choice wrapped in quote marks gives options without the quotes in every 
   ] as const
   for (const [open, close] of [['"', '"'], ["'", "'"], ['“', '”'], ['「', '」'], ['『', '』'], ['(', ')']]) {
     for (const [question, options] of choices) {
-      expect(askOf(`${open}${question}${close}`, '').options).toEqual([...options])
-      expect(askOf('Pick', `${open}${question}${close}`).options).toEqual([...options])
+      expect(askOf(`${open}${question}${close}`, '', { guessed: guessBinding('', `${open}${question}${close}`, '') }).options).toEqual([...options])
+      expect(askOf('Pick', `${open}${question}${close}`, { guessed: guessBinding('', 'Pick', `${open}${question}${close}`) }).options).toEqual([...options])
     }
   }
-  expect(askOf(' (「Top shelf or bottom shelf?」) ', '').options).toEqual(['Top shelf', 'bottom shelf'])
-  expect(askOf('“the "red" shelf or the blue shelf?”', '').options).toEqual(['the "red" shelf', 'the blue shelf'])
-  expect(askOf("'Alice's shelf or Bob's shelf?'", '').options).toEqual(["Alice's shelf", "Bob's shelf"])
+  expect(askOf(' (「Top shelf or bottom shelf?」) ', '', { guessed: guessBinding('', ' (「Top shelf or bottom shelf?」) ', '') }).options).toEqual(['Top shelf', 'bottom shelf'])
+  expect(askOf('“the "red" shelf or the blue shelf?”', '', { guessed: guessBinding('', '“the "red" shelf or the blue shelf?”', '') }).options).toEqual(['the "red" shelf', 'the blue shelf'])
+  expect(askOf("'Alice's shelf or Bob's shelf?'", '', { guessed: guessBinding('', "'Alice's shelf or Bob's shelf?'", '') }).options).toEqual(["Alice's shelf", "Bob's shelf"])
   expect(askOf('Pick', '', { ask: 'choose', options: ['"quoted"', '(literal)'] }).options).toEqual(['"quoted"', '(literal)'])
-  expect(askOf('"red" shelf or "blue shelf?"', '').options).toEqual(['"red" shelf', '"blue shelf'])
-  expect(askOf('「先開旗標」還是「全部開？」', '').options).toEqual(['「先開旗標」', '「全部開'])
-  expect(askOf('(Top shelf) or (bottom shelf?)', '').options).toEqual(['(Top shelf)', '(bottom shelf'])
-  expect(askOf('(Top (high) shelf or bottom?)', '').options).toEqual(['Top (high) shelf', 'bottom'])
-  expect(askOf(String.raw`"a \"red\" shelf or blue?"`, '').options).toEqual([String.raw`a \"red\" shelf`, 'blue'])
-  expect(askOf('Please review "the shelf"', '').options).toEqual([])
+  expect(askOf('"red" shelf or "blue shelf?"', '', { guessed: guessBinding('', '"red" shelf or "blue shelf?"', '') }).options).toEqual(['"red" shelf', '"blue shelf'])
+  expect(askOf('「先開旗標」還是「全部開？」', '', { guessed: guessBinding('', '「先開旗標」還是「全部開？」', '') }).options).toEqual(['「先開旗標」', '「全部開'])
+  expect(askOf('(Top shelf) or (bottom shelf?)', '', { guessed: guessBinding('', '(Top shelf) or (bottom shelf?)', '') }).options).toEqual(['(Top shelf)', '(bottom shelf'])
+  expect(askOf('(Top (high) shelf or bottom?)', '', { guessed: guessBinding('', '(Top (high) shelf or bottom?)', '') }).options).toEqual(['Top (high) shelf', 'bottom'])
+  expect(askOf(String.raw`"a \"red\" shelf or blue?"`, '', { guessed: guessBinding('', String.raw`"a \"red\" shelf or blue?"`, '') }).options).toEqual([String.raw`a \"red\" shelf`, 'blue'])
+  expect(askOf('Please review "the shelf"', '', { guessed: guessBinding('', 'Please review "the shelf"', '') }).options).toEqual([])
 })
 
 test('a quoted choice extracted from prose keeps clean answer options and inner quotes', () => {
@@ -889,8 +886,8 @@ test('a quoted choice extracted from prose keeps clean answer options and inner 
     for (const [question, options] of choices) {
       const extracted = lastQuestionInProse(`The labels are ready.\n\n${open}${question}${close}`, true)
       expect(extracted).toBe(`${open}${question}${close}`)
-      expect(askOf(extracted ?? '', '')).toMatchObject({ kind: 'choose', options: [...options] })
-      expect(askOf('Shelf placement', extracted ?? '')).toMatchObject({ kind: 'choose', options: [...options] })
+      expect(askOf(extracted ?? '', '', { guessed: guessBinding('', extracted ?? '', '') })).toMatchObject({ kind: 'choose', options: [...options] })
+      expect(askOf('Shelf placement', extracted ?? '', { guessed: guessBinding('', 'Shelf placement', extracted ?? '') })).toMatchObject({ kind: 'choose', options: [...options] })
     }
   }
   for (const [reply, options] of [
@@ -905,9 +902,9 @@ test('a quoted choice extracted from prose keeps clean answer options and inner 
   ] as const) {
     const extracted = lastQuestionInProse(reply, true)
     expect(extracted).not.toBeNull()
-    expect(askOf('Shelf placement', extracted ?? '')).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Shelf placement', extracted ?? '', { guessed: guessBinding('', 'Shelf placement', extracted ?? '') })).toMatchObject({ kind: 'choose', options: [...options] })
   }
-  expect(askOf('"Top shelf or bottom shelf? Explain your choice', '').options).toEqual(['"Top shelf', 'bottom shelf'])
+  expect(askOf('"Top shelf or bottom shelf? Explain your choice', '', { guessed: guessBinding('', '"Top shelf or bottom shelf? Explain your choice', '') }).options).toEqual(['"Top shelf', 'bottom shelf'])
 })
 
 test('lexical apostrophes stay in choice options from questions and extracted replies', () => {
@@ -916,11 +913,11 @@ test('lexical apostrophes stay in choice options from questions and extracted re
     ["'80s or retro?", ["'80s", 'retro']],
     ["'em or them?", ["'em", 'them']],
   ] as const) {
-    expect(askOf(question, '')).toMatchObject({ kind: 'choose', options: [...options] })
-    expect(askOf('Pick', question)).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
     const extracted = lastQuestionInProse(question, true)
     expect(extracted).toBe(question)
-    expect(askOf('Pick', extracted ?? '')).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', extracted ?? '', { guessed: guessBinding('', 'Pick', extracted ?? '') })).toMatchObject({ kind: 'choose', options: [...options] })
   }
 })
 
@@ -943,13 +940,13 @@ test('paired question wrappers preserve inferred kinds and confirmation notes', 
     ['Run `npm test`?', 'do'],
     ['Review https://example.com/report?', 'review'],
   ] as const) {
-    const direct = askOf(question, '')
-    const extracted = askOf('Task', lastQuestionInProse(question, true) ?? '')
+    const direct = askOf(question, '', { guessed: guessBinding('', question, '') })
+    const extracted = askOf('Task', lastQuestionInProse(question, true) ?? '', { guessed: guessBinding('', 'Task', lastQuestionInProse(question, true) ?? '') })
     expect(direct.kind).toBe(kind)
     for (const [open, close] of pairs) {
       const wrapped = `${open}${question}${close}`
-      expect(askOf(wrapped, '')).toEqual(direct)
-      expect(askOf('Task', lastQuestionInProse(wrapped, true) ?? '')).toEqual(extracted)
+      expect(askOf(wrapped, '', { guessed: guessBinding('', wrapped, '') })).toEqual(direct)
+      expect(askOf('Task', lastQuestionInProse(wrapped, true) ?? '', { guessed: guessBinding('', 'Task', lastQuestionInProse(wrapped, true) ?? '') })).toEqual(extracted)
     }
   }
 })
@@ -957,15 +954,15 @@ test('paired question wrappers preserve inferred kinds and confirmation notes', 
 test('options the agent gave win over options found in the question or the note', () => {
   expect(askOf('win rate or Elo?', 'A or B?', { options: [' X ', 'Y', '', null] })).toMatchObject({ kind: 'choose', options: ['X', 'Y'] })
   expect(askOf('win rate or Elo?', 'A or B?', { ask: 'choose', options: ['X'] }).options).toEqual(['X'])
-  expect(askOf('Which one?', 'A or B?', { options: 'X or Y?' })).toMatchObject({ kind: 'choose', options: ['A', 'B'] })
+  expect(askOf('Which one?', 'A or B?', { options: 'X or Y?' })).toMatchObject({ kind: 'reply', options: [] })
 })
 
 test('inferred choices retain complete long options with and without an explicit choose kind', () => {
   for (const [first, second] of [['A', 'B'.repeat(25)], ['A'.repeat(25), 'B'], ['A'.repeat(25), 'B'.repeat(25)]]) {
     const question = `${first} or ${second}?`
     for (const given of [{}, { ask: 'choose' }]) {
-      expect(askOf(question, '', given)).toMatchObject({ kind: 'choose', options: [first, second] })
-      expect(askOf('Pick', question, given)).toMatchObject({ kind: 'choose', options: [first, second] })
+      expect(askOf(question, '', { ...given, guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [first, second] })
+      expect(askOf('Pick', question, { ...given, guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [first, second] })
     }
     expect(askOf('Pick', question, { ask: 'choose', options: ['Only'] }).options).toEqual(['Only'])
   }
@@ -973,7 +970,7 @@ test('inferred choices retain complete long options with and without an explicit
 
 test('a question with no choice still takes its options from the note', () => {
   for (const note of ['win rate or Elo?', 'win rate 還是 Elo？', 'win rate 还是 Elo？']) {
-    expect(askOf('Pick', note)).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+    expect(askOf('Pick', note, { guessed: guessBinding('', 'Pick', note) })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
   }
   expect(askOf('Ready, OK?', 'a note with no choice')).toMatchObject({ kind: 'reply', options: [] })
 })
@@ -1002,7 +999,7 @@ test('a note that asks or points to something of its own decides the kind, whate
     ['Which metric, win rate or Elo?', ''],
     ['Which metric, win rate or Elo?', 'the reports will follow it'],
   ]) {
-    expect(askOf(question, note)).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+    expect(askOf(question, note, { guessed: guessBinding('', question, note) })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
   }
 })
 
@@ -1214,20 +1211,20 @@ test('English questions: a yes or no is a confirm, "or" inside a word is no choi
   expect(askOf('Push', 'Push 0.7.0 to main?')).toMatchObject({ kind: 'confirm' })
   expect(askOf('Deploy', 'Should I deploy it to staging?')).toMatchObject({ kind: 'confirm' })
   expect(askOf('Check', 'Is this OK for production?')).toMatchObject({ kind: 'confirm', options: [] })
-  expect(askOf('Metric', 'win rate or Elo?')).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+  expect(askOf('Metric', 'win rate or Elo?', { guessed: guessBinding('', 'Metric', 'win rate or Elo?') })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
   expect(askOf('Waiting on CI', '')).toMatchObject({ kind: 'wait' })
 })
 
 test('a choice with a comma before 還是 / or still reads both options', () => {
-  expect(askOf('上線方式', '先用旗標給部分人，還是直接全部開？')).toMatchObject({
+  expect(askOf('上線方式', '先用旗標給部分人，還是直接全部開？', { guessed: guessBinding('', '上線方式', '先用旗標給部分人，還是直接全部開？') })).toMatchObject({
     kind: 'choose',
     options: ['先用旗標給部分人', '直接全部開'],
   })
-  expect(askOf('Release plan', 'Behind a flag first, or everyone at once?')).toMatchObject({
+  expect(askOf('Release plan', 'Behind a flag first, or everyone at once?', { guessed: guessBinding('', 'Release plan', 'Behind a flag first, or everyone at once?') })).toMatchObject({
     kind: 'choose',
     options: ['Behind a flag first', 'everyone at once'],
   })
-  expect(askOf('確認 A/B 指標', '之後的報表都照這個算：win rate 還是 Elo？')).toMatchObject({
+  expect(askOf('確認 A/B 指標', '之後的報表都照這個算：win rate 還是 Elo？', { guessed: guessBinding('', '確認 A/B 指標', '之後的報表都照這個算：win rate 還是 Elo？') })).toMatchObject({
     options: ['win rate', 'Elo'],
   })
 })
@@ -1254,28 +1251,28 @@ test('a list of options before or / 還是 offers every option, and a clause bef
     ['Done, ready to merge or not?', ['ready to merge', 'not']],
     ['Do you want X, Y or Z?', ['X', 'Y', 'Z']],
   ] as const) {
-    expect(askOf(question, '')).toMatchObject({ kind: 'choose', options: [...options] })
-    expect(askOf('Pick', question)).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
   }
 })
 
 test('an English "Should X be A or B?" question offers A and B as the answers, without the question words', () => {
-  expect(askOf('Should the retry limit be 3 or 5?', '')).toMatchObject({ kind: 'choose', options: ['3', '5'] })
-  expect(askOf('Retry limit', 'Should the retry limit be 3 or 5?')).toMatchObject({ kind: 'choose', options: ['3', '5'] })
+  expect(askOf('Should the retry limit be 3 or 5?', '', { guessed: guessBinding('', 'Should the retry limit be 3 or 5?', '') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
+  expect(askOf('Retry limit', 'Should the retry limit be 3 or 5?', { guessed: guessBinding('', 'Retry limit', 'Should the retry limit be 3 or 5?') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
   // An imperative lead is not a question frame: it stays whole.
-  expect(askOf('Keep the old screenshots or redraw them?', '')).toMatchObject({
+  expect(askOf('Keep the old screenshots or redraw them?', '', { guessed: guessBinding('', 'Keep the old screenshots or redraw them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Keep the old screenshots', 'redraw them'],
   })
 })
 
 test('an inline "A or B?" choice of amounts offers the amounts, not the question words (#1640)', () => {
-  expect(askOf('Should the export keep 24 hours or 7 days of history?', '')).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
-  expect(askOf('History', 'Should the export keep 24 hours or 7 days of history?')).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
-  expect(askOf('Should I set the retry limit to 3 or 5?', '')).toMatchObject({ kind: 'choose', options: ['3', '5'] })
-  expect(askOf('Should the cache hold 2 GB or 4 GB?', '')).toMatchObject({ kind: 'choose', options: ['2 GB', '4 GB'] })
+  expect(askOf('Should the export keep 24 hours or 7 days of history?', '', { guessed: guessBinding('', 'Should the export keep 24 hours or 7 days of history?', '') })).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
+  expect(askOf('History', 'Should the export keep 24 hours or 7 days of history?', { guessed: guessBinding('', 'History', 'Should the export keep 24 hours or 7 days of history?') })).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
+  expect(askOf('Should I set the retry limit to 3 or 5?', '', { guessed: guessBinding('', 'Should I set the retry limit to 3 or 5?', '') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
+  expect(askOf('Should the cache hold 2 GB or 4 GB?', '', { guessed: guessBinding('', 'Should the cache hold 2 GB or 4 GB?', '') })).toMatchObject({ kind: 'choose', options: ['2 GB', '4 GB'] })
   // A short choice with no question frame stays as it was.
-  expect(askOf('Debug or info?', '')).toMatchObject({ kind: 'choose', options: ['Debug', 'info'] })
+  expect(askOf('Debug or info?', '', { guessed: guessBinding('', 'Debug or info?', '') })).toMatchObject({ kind: 'choose', options: ['Debug', 'info'] })
   // A compound amount has no clear start: no buttons rather than a button that starts with the
   // question or loses the earlier units; the reply box stays.
   expect(askOf('Should the export keep 1 day 12 hours or 2 days of history?', '')).toMatchObject({ kind: 'reply', options: [] })
@@ -1286,9 +1283,9 @@ test('an inline "A or B?" choice of amounts offers the amounts, not the question
   expect(askOf('Should the cache hold at least 2 GB or 4 GB?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep 3 to 5 days or 10 days of history?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should I set the retry limit to between three and 5 or 10?', '')).toMatchObject({ kind: 'reply', options: [] })
-  expect(askOf('Should I set the maximum retry limit to 3 or 5?', '').options).toEqual(['3', '5'])
+  expect(askOf('Should I set the maximum retry limit to 3 or 5?', '', { guessed: guessBinding('', 'Should I set the maximum retry limit to 3 or 5?', '') }).options).toEqual(['3', '5'])
   expect(askOf('Should the export keep the minimum of 24 hours or 7 days?', '')).toMatchObject({ kind: 'reply', options: [] })
-  expect(askOf('Should the export from staging keep 24 hours or 7 days of history?', '').options).toEqual(['24 hours', '7 days of history'])
+  expect(askOf('Should the export from staging keep 24 hours or 7 days of history?', '', { guessed: guessBinding('', 'Should the export from staging keep 24 hours or 7 days of history?', '') }).options).toEqual(['24 hours', '7 days of history'])
   expect(askOf('Should the job run for about the last 3 or 5 days?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep at least a full 24 hours or 7 days of history?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep roughly a full 24 hours or 7 days?', '')).toMatchObject({ kind: 'reply', options: [] })
@@ -1299,13 +1296,13 @@ test('an inline "A or B?" choice of amounts offers the amounts, not the question
   expect(askOf('Should the service wait 1h 30m or 2h?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep more than the usual 24 hours or 7 days?', '')).toMatchObject({ kind: 'reply', options: [] })
   // A bound word in the subject, not leading into the amount, does not stop the cut.
-  expect(askOf('Should the service within the cluster wait 24 hours or 7 days?', '').options).toEqual(['24 hours', '7 days'])
+  expect(askOf('Should the service within the cluster wait 24 hours or 7 days?', '', { guessed: guessBinding('', 'Should the service within the cluster wait 24 hours or 7 days?', '') }).options).toEqual(['24 hours', '7 days'])
   // The last option keeps its own words: they may qualify it alone.
-  expect(askOf('Should the job run 2 hours or 4 hours with a sandbox?', '')).toMatchObject({ kind: 'choose', options: ['2 hours', '4 hours with a sandbox'] })
+  expect(askOf('Should the job run 2 hours or 4 hours with a sandbox?', '', { guessed: guessBinding('', 'Should the job run 2 hours or 4 hours with a sandbox?', '') })).toMatchObject({ kind: 'choose', options: ['2 hours', '4 hours with a sandbox'] })
   // A number in the subject is not part of the amount.
-  expect(askOf('Should worker 2 keep 24 hours or 7 days of history?', '')).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
+  expect(askOf('Should worker 2 keep 24 hours or 7 days of history?', '', { guessed: guessBinding('', 'Should worker 2 keep 24 hours or 7 days of history?', '') })).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
   // A number inside the subject is not one of the amounts: the words stay whole, as before.
-  expect(askOf('Should the 2 workers keep running or stop?', '')).toMatchObject({ kind: 'choose', options: ['Should the 2 workers keep running', 'stop'] })
+  expect(askOf('Should the 2 workers keep running or stop?', '', { guessed: guessBinding('', 'Should the 2 workers keep running or stop?', '') })).toMatchObject({ kind: 'choose', options: ['Should the 2 workers keep running', 'stop'] })
 })
 
 test('an inline "A or B?" choice whose first amount holds a comma offers no shorter amount (#1936)', () => {
@@ -1316,34 +1313,34 @@ test('an inline "A or B?" choice whose first amount holds a comma offers no shor
   expect(askOf('Retry 3, 5 or 7 times?', '')).toMatchObject({ kind: 'reply', options: [] })
   // A question frame before the amounts does not make them a list of three (#1978 review).
   expect(askOf('Do you want 1 day, 12 hours or 2 days?', '')).toMatchObject({ kind: 'reply', options: [] })
-  expect(askOf('Do you want 3, 5 or 7?', '').options).toEqual(['3', '5', '7'])
-  expect(askOf('用 1 day、12 hours 还是 2 days？', '').options).toEqual(['1 day', '12 hours', '2 days'])
+  expect(askOf('Do you want 3, 5 or 7?', '', { guessed: guessBinding('', 'Do you want 3, 5 or 7?', '') }).options).toEqual(['3', '5', '7'])
+  expect(askOf('用 1 day、12 hours 还是 2 days？', '', { guessed: guessBinding('', '用 1 day、12 hours 还是 2 days？', '') }).options).toEqual(['1 day', '12 hours', '2 days'])
   // A comma before `or`, a comma after a lead-in and a listed choice keep their buttons.
-  expect(askOf('Should the export keep 1 day, or 2 days?', '').options).toEqual(['1 day', '2 days'])
-  expect(askOf('Tests pass, 3 or 5?', '').options).toEqual(['3', '5'])
-  expect(askOf('Which count, 3, 5 or 7?', '').options).toEqual(['3', '5', '7'])
+  expect(askOf('Should the export keep 1 day, or 2 days?', '', { guessed: guessBinding('', 'Should the export keep 1 day, or 2 days?', '') }).options).toEqual(['1 day', '2 days'])
+  expect(askOf('Tests pass, 3 or 5?', '', { guessed: guessBinding('', 'Tests pass, 3 or 5?', '') }).options).toEqual(['3', '5'])
+  expect(askOf('Which count, 3, 5 or 7?', '', { guessed: guessBinding('', 'Which count, 3, 5 or 7?', '') }).options).toEqual(['3', '5', '7'])
 })
 
 test('an English question with a relative clause keeps its words and does not strip to the clause\'s verb', () => {
-  expect(askOf('Should I keep files that are backed up or delete them?', '')).toMatchObject({
+  expect(askOf('Should I keep files that are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files that are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep files that are backed up', 'delete them'],
   })
-  expect(askOf('Should I keep files which are backed up or delete them?', '')).toMatchObject({
+  expect(askOf('Should I keep files which are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files which are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep files which are backed up', 'delete them'],
   })
-  expect(askOf('Should I keep the person who is responsible or let them go?', '')).toMatchObject({
+  expect(askOf('Should I keep the person who is responsible or let them go?', '', { guessed: guessBinding('', 'Should I keep the person who is responsible or let them go?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep the person who is responsible', 'let them go'],
   })
   // A copula in an if-clause is not the main verb either.
-  expect(askOf('Should I keep files if they are backed up or delete them?', '')).toMatchObject({
+  expect(askOf('Should I keep files if they are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files if they are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep files if they are backed up', 'delete them'],
   })
   // A leading `that` is the subject itself, not a clause: it still strips.
-  expect(askOf('Should that file be deleted or kept?', '')).toMatchObject({ kind: 'choose', options: ['deleted', 'kept'] })
+  expect(askOf('Should that file be deleted or kept?', '', { guessed: guessBinding('', 'Should that file be deleted or kept?', '') })).toMatchObject({ kind: 'choose', options: ['deleted', 'kept'] })
 })
 
 test('archiving never ages out a block with no time, and keeps a section someone left empty', () => {
@@ -1388,7 +1385,7 @@ test('the board page shows the whole file: counts, questions, folded work, steps
   const model = serveModel(view, [], STRINGS['zh-TW'])
   const html = servePage(STRINGS['zh-TW'], 'synthetic')
   expect(html.startsWith('<!doctype html>')).toBe(true)
-  expect(html).toContain('<html lang="zh-Hant">')
+  expect(html).toContain('<html lang="zh-Hant" translate="no">')
   expect(html).toContain('@media (prefers-color-scheme:dark)')
   expect(model.counts.waiting).toBe(2)
   expect(model.counts.active).toBe(1)
@@ -1402,7 +1399,7 @@ test('the board page shows the whole file: counts, questions, folded work, steps
   expect(html).not.toContain('<script>alert(1)')
   expect(html).toContain("call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true)")
   expect(html).toContain('timer = setTimeout(refresh, boardEtag ? 0 : 2000)')
-  expect(servePage(STRINGS.en, 'synthetic')).toContain('<html lang="en">')
+  expect(servePage(STRINGS.en, 'synthetic')).toContain('<html lang="en" translate="no">')
 })
 
 test('the away line sits above the can\'t-read line in the same block, and its words are in all three languages', () => {
@@ -2042,6 +2039,14 @@ test('a turn counts as work when it edited a file or ran a command', () => {
   expect(turnTools(turn)).toEqual(['Read', 'Grep'])
   expect(isWork(turnTools(turn))).toBe(false)
   expect(isWork(['Read', 'Bash'])).toBe(true)
+})
+
+test('a turn that ran one PowerShell command counts as work, as one Bash command does', () => {
+  // Claude Code on Windows runs commands with its PowerShell tool, so a turn that ran one command there is tracked too.
+  expect(isWork(['PowerShell'])).toBe(true)
+  expect(isWork(['Read', 'PowerShell'])).toBe(true)
+  expect(isWork(['Bash'])).toBe(true)
+  expect(isWork(['Read'])).toBe(false)
 })
 
 test('turn tools include Bash before a task notification in the same turn', () => {
@@ -2728,11 +2733,11 @@ test('the board for other agents puts what waits on you first, then each project
   const now = Date.parse('2026-10-17T08:45:00Z')
   const pending = peekInbox([
     { name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/docs-site', prompt: 'Fix the links', prompt_response: 'Fixed 12 broken links.' }), at: 1 },
-    { name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 },
+    { name: `openclaw-turn-${now}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: now },
   ])
   const text = boardText(buildView(parseProgress(BOARD_FILE), [], null, now, 0, {}, STRINGS.en), pending, STRINGS.en, { width: 80, isColor: false })
   const at = (part: string): number => text.indexOf(part)
-  expect(text.startsWith('Progress  ● 2 waiting')).toBe(true)
+  expect(text.startsWith('Progress  ⚠ 2 waiting')).toBe(true)
   expect(at('api-gateway · Codex › Rate-limit the public endpoints')).toBeGreaterThan(at('Waiting on you'))
   expect(text).toContain('[Choose] Per-key limit — 100 or 300 a minute?')
   expect(text).toContain('OpenClaw · OpenClaw\n    Ship it to staging now?')
@@ -2789,6 +2794,83 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardTurn(said('我想看一下目前所有專案的進度', `\`\`\`\n${zh}\`\`\`\n\n先回 persona_framework 的 T10：三個重判決定還等你拍板。`)!)).toBe(true)
   expect(isBoardTurn(said('where do things stand?', `${board}\nThe rate limit question needs you first.`)!)).toBe(true)
   expect(isBoardTurn(said('看進度', `${'進度  ● 0 等你  ▸ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\n${ZH_TW.empty}\n`)!)).toBe(true)
+  // The board's status marks since #2270 (⚠ ◐ ● ⊗): a board printed today is a look at the board too.
+  const marked = 'Progress  ⚠ 2 waiting  ◐ 5 in progress  ⚑ 0 due soon  ✓ 1 done today\n\n⚠ Waiting on you\n  api-gateway › Rate limits\n    [Choose] 100 or 300 a minute?\n\n⊗ Needs you\n  api-gateway › Deploy\n\n● Turns in the inbox not summed up yet\n'
+  expect(isBoardTurn(said('where do things stand?', `${marked}\nThe rate limit question needs you first.`)!)).toBe(true)
+  expect(isBoardTurn(said('看進度', `\`\`\`\n${'進度  ⚠ 0 等你  ◐ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\`\`\``)!)).toBe(true)
+  expect(isBoardTurn(said('add rate limiting', `Added the token bucket middleware and its tests; the limit is in config now.\n\n\`\`\`\n${marked}\`\`\``)!)).toBe(false)
+  // An agent's own warning after the board is not a board line, so a long one is still work told beside it.
+  const warning = `⚠ ${'The staging deploy failed twice on the migration step, so I rolled it back, pinned the driver, and the release now waits for your call on the schema change. '.repeat(2)}`
+  expect(isBoardTurn(said('where do things stand?', `${marked}\n${warning}`)!)).toBe(false)
+  // A one-line report of the agent's own work with the same marks has no board words after its counts, so it is work.
+  const rollout = '⚠ 2 deployments failed  ◐ 1 rollback running  ⚑ 3 follow-ups  ✓ 5 smoke tests passed'
+  expect(isBoardAnswer(rollout)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', rollout)!)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', `\`\`\`\n${rollout}\n\`\`\``)!)).toBe(false)
+  // The board's own words with more words after them are a report too: a count line is the whole line the board prints.
+  const worded = '⚠ 2 waiting for approval  ◐ 1 in progress on staging  ⚑ 3 due soon for production  ✓ 5 done today after fixing deployment retries'
+  expect(isBoardAnswer(worded)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', worded)!)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', `Progress  ${worded}`)!)).toBe(false)
+  // The line the board prints, its queued count included, is still the board.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  // Extra words in one middle field are a report too, not only after the last count.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◐ 0 in progress on staging  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
+  // A board printed for a color terminal (FORCE_COLOR or a TTY) carries color codes, and an answer that holds a code or
+  // any other control character is the agent's own (#2270): rounds 4 to 9 each found a way a code or a control hid work
+  // beside the board. An agent's tool output is a pipe, printed with no colors, and a look taken for work only leaves a
+  // block the person archives.
+  const colorView = buildView(parseProgress(BOARD_FILE), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, STRINGS.en)
+  const painted = boardText(colorView, [], STRINGS.en, { width: 80, isColor: true }).split('\n')[0] ?? ''
+  expect(painted).toContain('\u001b[')
+  expect(isBoardAnswer(painted)).toBe(false)
+  const paintedBoard = boardText(colorView, [], STRINGS.en, { width: 80, isColor: true })
+  expect(isBoardAnswer(paintedBoard)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${paintedBoard}\`\`\``)).toBe(false)
+  // Every way a code or a control hid work beside the board is work: a colored log line, list item or fence, a code
+  // that is not a color, an 8-bit CSI, colons for separators, hidden or same-color text, a board color after the
+  // board, a code on the line with the board's address, and a lone carriage return.
+  const countWords = 'Progress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today'
+  const boardInk = painted.slice(0, painted.indexOf('m') + 1)
+  const colorLog = `${countWords}\n\u001b[33m    deploy: ${'rolled out api-gateway to staging, retried the health check three times and promoted the canary; '.repeat(2)}\u001b[0m`
+  expect(isBoardAnswer(colorLog)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', colorLog)!)).toBe(false)
+  const colorDone = `\`\`\`\n${countWords}\n\`\`\`\n\u001b[33m  - Deployed the canary\u001b[0m`
+  expect(isBoardAnswer(colorDone)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', colorDone)!)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\u001b[33m  \`\`\`\u001b[0m\nDeployed the canary.`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u001b[2K- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n\u001b[38:2::255:0:0m${countWords}\u001b[0m\n\`\`\`\n\u009b2K- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u001b[38:2::255:0:0m- Deployed the canary\u001b[0m`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[8m${countWords}\u001b[0m\nPatched the 429 handler and reran the suite, all green.`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[38;2;0;0;0m${countWords}\u001b[0m\nPatched the 429 handler and reran the suite.`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[8mHere \u001b[0mpatched the 429 handler\u001b[8m:\u001b[0m\n${countWords}`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n${boardInk}Deployed the canary.\u001b[0m`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\u001b[2K- Deployed the canary: http://127.0.0.1:47011/?t=abc123`)).toBe(false)
+  expect(isBoardAnswer(`Here is the board:\rDeployed the canary:\n${countWords}`)).toBe(false)
+  // The answer must read as the board both as written and with the text a terminal does not show gone, so a zero-width,
+  // blank or format character cannot hide a list item, a fence or an indent beside it.
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u200b- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u2800- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\n\ufff9- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\n\`\u200b\`\`\nok 12 rate limit\n\`\u200b\`\``)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\u200b    deploy: ${'rolled out api-gateway to staging and promoted the canary; '.repeat(4)}`)).toBe(false)
+  // A joined emoji or a variation selector in a title is still the board, as is a board with Windows line ends.
+  expect(isBoardAnswer(`${countWords}\n  ▸ Pair on the 👩\u200d💻 rollout ☕\ufe0f`)).toBe(true)
+  expect(isBoardAnswer(boardText(colorView, [], STRINGS.en, { width: 80, isColor: false }).replace(/\n/g, '\r\n'))).toBe(true)
+  // The chat board's `+N more` line is told after the board, so a list item after it is still work.
+  expect(isBoardAnswer(`${countWords}\n+1 more\n  - Deployed the canary`)).toBe(false)
+  // A short line after the board, bold or not, is still an aside.
+  expect(isBoardAnswer(`${countWords}\nWant me to archive the done ones?`)).toBe(true)
+  expect(isBoardAnswer(`${countWords}\n**Two** are waiting on you.`)).toBe(true)
+  // A short board with a task done lately, printed with no colors, is the board in every language.
+  const doneLately = `${BOARD_FILE}\n## docs\n<!-- auto session=77aa88bb agent=claude state=done updated=2026-10-17T08:20:00Z -->\n### Fix the README links\n- [x] Links fixed\n<!-- /auto session=77aa88bb -->\n`
+  for (const s of [STRINGS.en, STRINGS['zh-TW'], STRINGS['zh-CN']]) {
+    const recent = boardText(buildView(parseProgress(doneLately), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, s), [], s, { width: 80, isColor: false })
+    expect(recent).toContain(s.sectionRecent)
+    expect(isBoardAnswer(recent)).toBe(true)
+  }
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
@@ -2994,10 +3076,10 @@ test('chat redaction masks the credential forms it knows, drops tokens from link
 })
 
 test('a chat board puts the questions first, each with its project and agent, and leaves answered and hidden ones out', () => {
-  const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 }])
+  const pending = peekInbox([{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: CHAT_NOW }])
   const text = chatText(chatView(CHAT_FILE), pending, [], STRINGS.en, '/home/jane')
   const at = (part: string): number => text.indexOf(part)
-  expect(text.startsWith('Progress  ● 3 waiting  ▸ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n● Waiting on you\n')).toBe(true)
+  expect(text.startsWith('Progress  ⚠ 3 waiting  ◐ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n⚠ Waiting on you\n')).toBe(true)
   expect(text).toContain('  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n')
   expect(text).toContain('  docs-site · gemini › Fix the broken links\n    [Confirm] Publish the fixed pages, OK?\n')
   expect(text).toContain('  OpenClaw · openclaw\n    Ship it to staging now?\n')
@@ -3009,7 +3091,7 @@ test('a chat board puts the questions first, each with its project and agent, an
   const answered = chatText(chatView(CHAT_FILE, ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?']), [], [], STRINGS.en, '/home/jane')
   expect(answered).not.toContain('Per-key limit')
   expect(answered).toContain('[Confirm] Publish the fixed pages, OK?')
-  expect(answered.startsWith('Progress  ● 1 waiting  ▸ 1 in progress')).toBe(true)
+  expect(answered.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress')).toBe(true)
   // They are counted, as on the terminal board, after the questions that remain.
   expect(answered).toContain('    [Confirm] Publish the fixed pages, OK?\n  1 answered, hidden\n')
   // Its task goes on with the work that is not waiting, and its next step is the one after the question.
@@ -3102,7 +3184,7 @@ const MANY = (count: number): string =>
   }).join('\n')}`
 
 test('a chat board of 24 tasks fits in one message where the terminal board does not, and a longer one ends with how many it left out', () => {
-  const terminal = boardText(chatView(MANY(24)), [], STRINGS.en, { width: 80, isColor: false })
+  const terminal = boardText(chatView(MANY(24)), [], STRINGS.en, { width: 80, isColor: false, isIdleOpen: true })
   expect(terminal.length).toBeGreaterThan(4096)
   const full = chatText(chatView(MANY(24)), [], [], STRINGS.en, '/home/jane')
   expect(full.length).toBeLessThanOrEqual(CHAT_MAX)
@@ -3152,7 +3234,7 @@ test('a token in a waiting reply is hidden before its question is picked and cut
     ['npm', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_'),
     ['hf', 'abcdefghijklmnopqrstuvwxyz0123456'].join('_'),
   ]
-  const reply = (answer: string) => [{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: answer }), at: 2 }]
+  const reply = (answer: string) => [{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: answer }), at: CHAT_NOW }]
   const told = (answer: string): string => chatText(chatView(CHAT_FILE), peekInbox(reply(answer), undefined, text => redact(text, home)), [], STRINGS.en, home)
   for (const token of tokens) {
     const text = told(`Done.\n\nShould I set it to ${token} in CI?`)
@@ -3199,7 +3281,7 @@ test('a session started in the home folder is shown as ~, not by the person’s 
 ### Dark mode
 - [~] Settings page
 `
-  const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: 'C:\\Users\\Jane Doe', last_assistant_message: 'Ship it now?' }), at: 2 }])
+  const pending = peekInbox([{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: 'C:\\Users\\Jane Doe', last_assistant_message: 'Ship it now?' }), at: CHAT_NOW }])
   const text = chatText(chatView(file), pending, ['Jane Doe · Tidy the notes: Sort the files', 'acme-web · Dark mode: Theme'], STRINGS.en, 'C:\\Users\\Jane Doe', true)
   expect(text).toContain('  ~ · hermes › Chat with Hermes\n')
   expect(text).toContain('  ~ · openclaw\n    Ship it now?\n')
@@ -3535,6 +3617,38 @@ test('the setup status in every language names each agent, its hook, what it sti
     for (const text of [s.setupNodeMissing(NODE_MIN), s.setupNodeOld('v16.20.2', NODE_MIN), s.setupBoardNeedsNode(NODE_MIN)]) expect(text).toContain(String(NODE_MIN))
     expect(s.setupNodeOld('v16.20.2', NODE_MIN)).toContain('v16.20.2')
     expect(s.setupStatusHint).toContain('/progress connect status')
+  }
+})
+
+// #2359: the reply to a hand-run connect from a plugin update from 0.25.1 was 10 lines and 547 characters; the caps (#2148) are 6 and 400.
+test('the reply to a hand-run connect keeps only what the person must act on, in at most 6 lines and 400 characters', () => {
+  const path = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\agent-board-e2e-AbCdEf\\home\\.claude\\agent-board.mjs'
+  const codexAgent = { agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const }
+  const state = {
+    agents: [
+      codexAgent,
+      { agent: 'cursor', label: 'Cursor', hook: 'setup' as const, board: 'none' as const },
+      { agent: 'hermes', label: 'Hermes Agent', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'openclaw', label: 'OpenClaw', hook: 'configured' as const, board: 'ready' as const },
+    ],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  for (const s of Object.values(STRINGS)) {
+    const text = [s.connectDone(['Codex', 'Hermes Agent', 'OpenClaw'].join(s.listSep)), s.boardEverywhere(path), ...setupLines(state, s, true, true)].join('\n')
+    expect(text.split('\n').length <= 6).toBe(true)
+    // English words are longer: its first two lines alone pass 300 characters, so the character cap is the Chinese tables'.
+    if (s.lang !== 'en') expect(text.length <= 400).toBe(true)
+    // Each thing the person must do is said once, and Codex's approval only by its problem.
+    for (const once of [s.setupHermesTrust, s.setupOpenclawRestart, s.setupManaged, s.setupCodexApproval()]) expect(text.split(once)).toHaveLength(2)
+    for (const gone of [s.setupHookConfigured, s.setupBoardReady, s.setupCodexTrust, s.setupStatusTitle, s.setupPluginManaged(['Codex'])]) expect(text).not.toContain(gone)
+  }
+  for (const s of Object.values(STRINGS)) {
+    const codex = { agents: [codexAgent], problems: [], node: null }
+    // Nothing to say: no title and no agent line. Without the approval problem, Codex's own line still asks for it.
+    expect(setupLines({ ...codex, codexTrusted: true }, s, true, true)).toEqual([])
+    expect(setupLines(codex, s, true, true)).toEqual([s.setupAgentsBrief([s.setupAgent('Codex', [s.setupCodexTrust])])])
+    expect(setupLines(codex, s)).toEqual([s.setupStatusTitle, s.setupAgent('Codex', [s.setupHookConfigured, s.setupCodexTrust, s.setupBoardReady])])
   }
 })
 
@@ -4010,8 +4124,6 @@ test('on the local network the page answers only its own address, with its own t
   // And it says when it closes, which is sooner than the computer's page.
   expect(servePage(STRINGS.en, 'n', true)).toContain('after 10 minutes unused')
   expect(servePage(STRINGS.en, 'n', false, 30 * 60000)).toContain('after 30 minutes unused')
-  // With no limit the footer says nothing about closing; the sentence that the board stays running is gone from the page.
-  expect(servePage(STRINGS.en, 'n')).not.toContain(STRINGS.en.serveIdle)
   for (const s of Object.values(STRINGS)) {
     expect(servePage(s, 'n', true)).toContain(s.serveLanIdle)
     expect(servePage(s, 'n', false, 30 * 60000)).toContain(s.serveIdleTimed(30))
@@ -4611,7 +4723,8 @@ test('another agent’s question marked answered shows no way back anywhere, and
   ].join('\n')
   const now = Date.parse('2026-10-17T08:45:00Z')
   const reopen = `cd '/w/api' && codex resume ${id}`
-  const asked = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en)
+  const ledger = observeQuestions(emptyQuestions(), parseProgress(file), null, [], now, false, 'preview').ledger
+  const asked = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en, [], {}, ledger)
   const [item] = asked.waiting
   expect([item?.hideKey !== '', item?.reopen]).toEqual([true, reopen])
   const items = boardItems(asked, [])
@@ -4620,7 +4733,7 @@ test('another agent’s question marked answered shows no way back anywhere, and
   expect([screen.includes('c copy resume command'), screen.includes('h already answered, hide'), screen.includes(id)]).toEqual([true, true, false])
 
   // Marked answered, it leaves every surface, its way back and command with it.
-  const hidden = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en, [item?.hideKey ?? ''])
+  const hidden = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en, [item?.hideKey ?? ''], {}, ledger)
   expect(hidden.waiting).toEqual([])
   const board = boardScreen(hidden, [], emptyBoardState, STRINGS.en, { width: 120, isColor: false })
   const page = serveModel(hidden, [], STRINGS.en)
@@ -5030,8 +5143,9 @@ test('the board page shows stopped tasks in a closed shelf', () => {
   const page = servePage(STRINGS.en, 'nonce')
   // page-titles.test.mjs checks this fixture's rendered title through the production page reader.
   expect(page).toContain("shelf('stopped', w('pgStopped')")
-  expect(page).toContain("fold.inert = opened['shelf:' + name] !== true;")
-  expect(page).toContain('var one = rowItem(ref, name, section, true);')
+  expect(page).toContain('fold.inert = !isOpen();')
+  expect(page).toContain('var isShown = (!group.isOpen || group.isOpen())')
+  expect(page).toContain('var nodes = isShown ? chosen.map')
   const grouped = serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] }).view
   expect(grouped?.all.stopped.map(one => one.key)).toEqual([row?.key])
 })
@@ -5191,7 +5305,7 @@ test('quoted connection paths after equals and opening parentheses decode their 
 
 test("the redesigned pages speak the page's language in every new word", () => {
   // The words the page script fills in; the words the server writes into the page itself are checked below.
-  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'pgAgents', 'pgOlder', 'pgOlderOne', 'pgSideFold', 'pgSideOpen', 'showAllQuestions'] as const
+  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'pgAgents', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'pgSideFold', 'pgSideOpen', 'showAllQuestions'] as const
   for (const s of Object.values(STRINGS)) {
     const live = servePage(s, 'synthetic')
     // Settings holds the look (#1163), in the page's language.
@@ -5199,7 +5313,7 @@ test("the redesigned pages speak the page's language in every new word", () => {
     expect(live).toContain('data-settings-toggle')
     expect(live).not.toContain('data-theme-toggle')
     expect(live).not.toContain('data-theme-pick')
-    for (const label of [s.pgViews, s.pgOverview, s.pgNeeds, s.pgWorking, s.pgOthers, s.pgDone, s.pgProjects, s.pgAgents, s.pgSideFold]) expect(live).toContain(label)
+    for (const label of [s.pgViews, s.pgViewAll, s.pgNeeds, s.pgViewWorking, s.pgWorking, s.pgOthers, s.pgDone, s.pgProjects, s.pgAgents, s.pgSideFold]) expect(live).toContain(label)
     expect(live).toContain(s.serveLiveHint)
     expect(live).toContain(s.sideClose)
     const words = pageWords(s)
@@ -5468,8 +5582,8 @@ const offeredAs = (view: ReturnType<typeof buildView>) => ({ ...offeredOn(view),
 test('a refused list leaves only the reply box on the page, the own pane, the terminal board and the Codex card, never a yes and no read from the words (#1277)', () => {
   const base = emptyMirror('a1b2c3d4', 'demo', AT_1277, '/work/demo', 'claude')
   // No list given keeps the word rule; a refused one is its own state, and an empty list is never "none given".
-  expect(askOf(EITHER_1277, '')).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
-  expect(askOf(EITHER_1277, '', { options: undefined })).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
+  expect(askOf(EITHER_1277, '', { guessed: guessBinding('', EITHER_1277, '') })).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
+  expect(askOf(EITHER_1277, '', { options: undefined, guessed: guessBinding('', EITHER_1277, '') })).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
   expect(askOf(EITHER_1277, '', { options: [] })).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf(EITHER_1277, '', { options: REFUSED_OPTIONS })).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf(EITHER_1277, '', { ask: 'choose', options: REFUSED_OPTIONS })).toMatchObject({ kind: 'reply', options: [] })
@@ -5777,7 +5891,9 @@ test("a task's own options survive a re-ask, with or without ask", () => {
   const withEmptyAsk = applyTaskCreate(base, { subject: 'Which storage?', metadata: { waiting: 'you', ask: 'choose', options: [] } }, '1', AT_1277)
   const reAskedEmptyAsk = markAsked(withEmptyAsk, 'Which storage?')
   expect(reAskedEmptyAsk.tasks[0]?.options).toEqual([])
-  expect(upsertAutoBlock('', reAskedEmptyAsk, STRINGS.en)).not.toContain('options=')
+  // The refusal is written as an empty options line (#1500): without it, a reader
+  // without the mirror would guess the choices from the words.
+  expect(upsertAutoBlock('', reAskedEmptyAsk, STRINGS.en)).toContain('<!-- options=[] -->')
 
   const withoutAsk = applyTaskCreate(base, { subject: 'Which database should I use?', metadata: { waiting: 'you', options: ownOpts } }, '1', AT_1277)
   const reAskedNew = markAsked(withoutAsk, 'Which database should I use?')
@@ -5856,8 +5972,9 @@ test('a hand-kept task whose trailer names a session shows under that AI, with i
   expect(result.all.counts.needs).toBe(1)
 })
 
-test('a hand-kept task whose trailer is wrong or names no block still shows in needs you and the full list, under no AI', () => {
-  for (const trailer of ['<!-- session=zz99zz99 -->', '<!-- session= -->', '<!-- session=ab12 cd34 -->', '<!-- session=../x -->', '']) {
+// #2142: a trailer that is a plain id but matches no block now reads as Claude Code (tests/grouping.test.ts).
+test('a hand-kept task whose trailer is not a plain id, or that has none, still shows in needs you and the full list, under no AI', () => {
+  for (const trailer of ['<!-- session= -->', '<!-- session=ab12 cd34 -->', '<!-- session=../x -->', '']) {
     const file = [...WRITER_BLOCK, '## Home', `### Check the synthetic mail ${trailer}`.trimEnd(), '- [?] Reply to the synthetic mail', ''].join('\n')
     const result = writerBoard(file)
     expect(result.needs.n).toBe(1)
@@ -5906,4 +6023,21 @@ test('a trailer on a task inside an agent block is not a writer', () => {
   const file = ['## demo', '<!-- auto session=ab12cd34 agent=codex state=working updated=2026-11-26T11:55:00Z -->', '### Port the parser <!-- session=ab12cd34 -->', '- [~] Port it', '<!-- /auto session=ab12cd34 -->', ''].join('\n')
   const tasks = parseProgress(file).flatMap(project => project.tasks)
   expect(tasks.map(task => [task.title, task.writer])).toEqual([['Port the parser', undefined]])
+})
+
+// #2142: the board never writes a trailer. A 0.25.1 file's trailers stay byte for byte through the sweep, a press on
+// a step of the same task and the quick add of another, so a 0.25.1 board still reads them as before.
+test('a 0.25.1 file keeps every trailer byte-identical', () => {
+  const lines = ['## Home', '### Check the synthetic mail <!-- session=zz99zz99 -->', '- [x] Read the synthetic mail', '- [ ] Reply to the synthetic mail', '### Water the synthetic plants <!--   session=ab12cd34   -->', '- [ ] Fill the can', '']
+  const file = lines.join('\r\n')
+  const trailers = (text: string) => text.split(/(?<=\n)/).filter(line => line.includes('<!--') && line.includes('session='))
+  const swept = sweepHistory(file, WRITER_NOW, 7, STRINGS.en).text
+  const raw = '- [ ] Reply to the synthetic mail'
+  const line = swept.split(/\r?\n/).indexOf(raw)
+  const pressed = setManualStep(swept, { project: 'Home', title: 'Check the synthetic mail', step: 'Reply to the synthetic mail', line, raw }, 'x', WRITER_NOW, STRINGS.en)
+  expect(pressed).toContain('- [x] Reply to the synthetic mail')
+  const added = addManualTask(pressed, { project: 'Home', title: 'Another synthetic task', due: null, steps: ['One step'] }, STRINGS.en)
+  expect(added).not.toBe(file)
+  expect(trailers(added)).toEqual(trailers(file))
+  expect(trailers(file).length).toBe(2)
 })

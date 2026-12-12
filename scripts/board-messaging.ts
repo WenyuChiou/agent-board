@@ -2,14 +2,16 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
-import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
-import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOLD_REASONS, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, textHash } from '../hooks/messaging'
+import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
+import { HOOK_TIMEOUTS } from '../hooks/hook-safety'
+import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, settleDone, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
-import type { Connection, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
+import type { Connection, DoneReport, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
 import { STALE_MS } from '../hooks/parse'
 import { isClaimRef, isTurnNumber, parseMessageStore, queuedMessagingOf, shownMessages, storedMessageState } from '../hooks/queued-store'
 import { isTimeout, privateFolder, takePrivateFolderHandoff } from './private-folder'
+import { workspaceDigest } from './folder-identity'
 import { claimMessageStore } from './message-store-claim'
 import { readSettings } from './settings-file'
 import type { MessageStoreClaim } from './message-store-claim'
@@ -28,7 +30,7 @@ const peerSender = (from: unknown): string => {
   } catch { throw new Error('INVALID_SENDER') }
 }
 
-export const mailboxAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number) => {
+export const mailboxAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number, turnsOfSession?: TurnsOfSession) => {
   const agent = messageId(body.agent), session = messageId(body.session)
   if (action === 'mcp-enroll') {
     messageFields(body, ['agent', 'session', 'surface', 'owner', 'folderDigest', 'until'])
@@ -43,10 +45,21 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
     // The turn a hook names and whether it takes at a step end (#319). A step-end take always names its claim.
     if (body.hostTurn !== undefined && !isHostTurn(body.hostTurn) || body.stepEnd !== undefined && (body.stepEnd !== true || body.ref === undefined)) throw new Error('INVALID_TURN')
     if (body.isRestricted === true && (state.mailboxes?.find(one => one.id === mailboxId(agent, session))?.mcpLeaseUntil ?? 0) > now) throw new Error('NO_LEASE')
-    // Antigravity's turn has started, whether or not this take still reaches its hook in time (#1396).
-    const busy = (changed: MessageState): MessageState => typeof body.seq === 'number' ? markBusy(changed, agent, session, body.seq) : changed
-    if (body.before !== undefined && (typeof body.before !== 'number' || now > body.before)) return { state: busy(state), result: { message: null } }
-    const next = takeMailboxMessage(state, agent, session, messageText(body.surface, 100), now, STALE_MS, randomBytes(3).toString('hex'), body.ref, {
+    const surface = messageText(body.surface, 100)
+    const isUnnumberedApp = agent === 'antigravity' && body.seq === undefined && (surface === SURFACE_IDS.antigravityIde || surface === SURFACE_IDS.unknown)
+    // Antigravity's turn has started, whether or not this take still reaches its hook in time (#1396, #2116).
+    const busy = (changed: MessageState): MessageState => {
+      if (typeof body.seq === 'number') return markBusy(changed, agent, session, body.seq)
+      if (!isUnnumberedApp) return changed
+      const turns = turnsOfSession?.(agent, session)
+      return turns === undefined ? markBusyUnknown(changed, agent, session) : markBusy(changed, agent, session, turns.started + 1, true)
+    }
+    if (body.before !== undefined && (typeof body.before !== 'number' || now > body.before)) {
+      const hasLive = state.mailboxes?.some(one => one.id === mailboxId(agent, session) && one.expires > now) === true
+      const base = !hasLive && (typeof body.seq === 'number' || isUnnumberedApp) ? enrollMailbox(state, agent, session, surface, now, STALE_MS) : state
+      return { state: busy(base), result: { message: null } }
+    }
+    const next = takeMailboxMessage(state, agent, session, surface, now, STALE_MS, randomBytes(3).toString('hex'), body.ref, {
       ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }), ...(body.stepEnd === true ? { isStepEnd: true } : {}),
     })
     return { state: busy(next.state), result: { message: next.message } }
@@ -69,10 +82,16 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
   }
   // OpenCode's plugin takes only while a session is idle, so a busy session opens or renews its mailbox with this, which
   // claims nothing (#1366): the board can then queue a message for it, and a turn longer than the mailbox's life keeps it.
+  // Antigravity's turn end opens it too, for a turn that started before any board made the messages folder (#1838).
   if (action === 'mailbox-open') {
     messageFields(body, ['agent', 'session', 'surface'])
-    if (agent !== 'opencode') throw new Error('INVALID_MAILBOX_CALL')
-    return { state: enrollMailbox(state, agent, session, messageText(body.surface, 100), now, STALE_MS), result: { ok: true } }
+    if (agent !== 'opencode' && agent !== 'antigravity') throw new Error('INVALID_MAILBOX_CALL')
+    // The surface is checked first, so a call without one is refused whether or not the session has a mailbox (codex_1047).
+    const named = messageText(body.surface, 100)
+    // Antigravity's turn end opens a mailbox the session lacks; a live one keeps the surface its last turn start gave it, so
+    // a late turn end from the app never moves a session that agy TUI has started since (codex_1043).
+    const live = agent === 'antigravity' ? state.mailboxes?.find(one => one.id === mailboxId(agent, session) && one.expires > now) : undefined
+    return { state: enrollMailbox(state, agent, session, live?.surface ?? named, now, STALE_MS), result: { ok: true } }
   }
   messageFields(body, action === 'mailbox-end' ? ['agent', 'session'] : action === 'mailbox-ack' ? ['agent', 'session', 'id', 'nonce', 'reply'] : ['agent', 'session', 'id', 'nonce', 'awaitsAck'])
   const target = state.mailboxes?.find(one => one.id === mailboxId(agent, session))
@@ -134,8 +153,12 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // Only a host adapter can register a receiving session. Registrations and secrets die with
 // this server; message ids and receipts survive restart so uncertainty is never auto-retried.
 // turnsOfSession: an Antigravity conversation's turn log, read fresh at each wake call; none holds every wake.
+// clock: the monotonic milliseconds the wake's idle wait runs on (#1890), this process's own unless a test passes one.
 // reportedAt: when the session last reported, -1 for never (one answer per question, #1843).
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; reportedAt?: (agent: string, session: string) => number }
+// isOffered: whether the receiver behind a connection can still take a message now, looked up at the moment of asking (#2037: a
+// closed Codex terminal window archived or deleted since its receiver last looked). A connection it says no to is not offered to
+// a card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; isOffered?: (connection: { agent: string; session: string; surface: string }) => boolean }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -177,8 +200,13 @@ export const readQueuedMessaging = (directory: string, now: number) => {
     if (lstatSync(resolve(directory)).isSymbolicLink()) return undefined
     const found = readSettings(join(resolve(directory), 'messages.json'))
     if (found.kind !== 'ok') return undefined
-    return queuedMessagingOf(found.text, now)
+    return queuedMessagingOf(found.text, now, (agent, session) => readTurnLog(resolve(directory), agent, session))
   } catch { return undefined }
+}
+
+// Any schema or field validation failure in parseMessageStore means a damaged store rather than bad caller input (#2124).
+const parseStored = (text: string, now: number): MessageState => {
+  try { return parseMessageStore(text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
 }
 
 // The board's own verdict on its messages file as it is on disk now (#1366): read as readQueuedMessaging reads it, without a
@@ -194,7 +222,7 @@ export const checkStoreFile = (directory: string, now: number): { mark: string |
   const found = readSettings(join(root, 'messages.json'))
   if (found.kind === 'missing') return { mark: null }
   if (found.kind !== 'ok') throw new Error('UNSAFE_MESSAGE_FILE')
-  try { parseMessageStore(found.text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
+  parseStored(found.text, now)
   return { mark: createHash('sha256').update(found.text, 'utf8').digest('hex') }
 }
 
@@ -249,12 +277,56 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
   let state: MessageState = { messages: [] }
   const connections = new Map<string, Live>()
+  const offered = (): Live[] => [...connections.values()].filter(one => gate?.isOffered === undefined || gate.isOffered(one))
   // Whether what this connection leaves queued stays queued: only an automatic receiver's, unless its session ended.
   const keepsLeft = (one: Live, isEnded = false): boolean => one.keepsQueued === true && !isEnded
   const expectations = new Map<string, SessionExpectation>()
   // The last time the Antigravity sidecar polled (#1396): kept in memory only, since a poll is a sign of life, not a change.
   let sidecarSeen = Number.NEGATIVE_INFINITY
   const isSidecarOn = (now: number): boolean => now - sidecarSeen <= SIDECAR_ALIVE_MS
+  // At most this many holds of one session are kept: a hold's runs end within seconds of each other (#2045).
+  const HOLD_RUNS = 4
+  // The last look of each agy TUI turn-end hold at the board, by its session's mailbox id and the hook's own run (#2045):
+  // memory only, like the sidecar's poll. Two holds of one session can be alive for a moment (Esc, then a fast new turn), so
+  // the old one's end word ends only its own run. `isLong`: a hold that ends when the person types in agy (`StopHold`); the
+  // 30 s `StopWait` lets typed text wait. A session's newest look says which it is.
+  const holdSeen = new Map<string, Map<string, { seen: number; isLong: boolean }>>()
+  const holdsOn = (now: number): string[] => {
+    for (const [id, runs] of holdSeen) {
+      for (const [run, one] of runs) if (now - one.seen > HOLD_ALIVE_MS) runs.delete(run)
+      if (runs.size === 0) holdSeen.delete(id)
+    }
+    return [...holdSeen.keys()]
+  }
+  const newestHold = (id: string): { seen: number; isLong: boolean } | undefined => {
+    let newest: { seen: number; isLong: boolean } | undefined
+    for (const one of holdSeen.get(id)?.values() ?? []) if (newest === undefined || one.seen >= newest.seen) newest = one
+    return newest
+  }
+  // The Antigravity wake's idle wait (#1890) runs on a monotonic clock from what the polls first read of a conversation's
+  // Stops (sightOfStop), so a wall clock set forward or back neither hurries nor delays it. Kept in memory only: a restarted
+  // board waits again. Each poll looks at every app conversation's log, with a message queued or not, so one sent long after
+  // a Stop is not made to wait again; a log whose size has not changed is not read again, since the log only grows.
+  const clock = gate?.clock ?? (() => performance.now())
+  let stops = new Map<string, { size: number; sight: StopSight }>()
+  const lookAtStops = (now: number): void => {
+    const looked: typeof stops = new Map()
+    for (const box of state.mailboxes ?? []) {
+      if (box.agent !== 'antigravity' || box.surface !== SURFACE_IDS.antigravityIde || box.expires <= now) continue
+      const before = stops.get(box.id)
+      if (before !== undefined && turnLogSize(root, box.agent, box.session) === before.size) { looked.set(box.id, before); continue }
+      const turns = gate?.turnsOfSession?.(box.agent, box.session)
+      // A log that cannot be read holds the wake by itself; once it can, its Stops are still the ones first seen then.
+      if (turns !== undefined) looked.set(box.id, { size: turns.size, sight: sightOfStop(before?.sight, turns, clock(), HOOK_TIMEOUTS.antigravity!.timeout) })
+      else if (before !== undefined) looked.set(box.id, before)
+    }
+    stops = looked
+  }
+  // The log as a wake call reads it, with how long the wait after its Stops has run; only a poll's look starts that wait.
+  const waitedTurns = (agent: string, session: string) => {
+    const turns = gate?.turnsOfSession?.(agent, session)
+    return turns && { ...turns, idle: idleOfStop(stops.get(mailboxId(agent, session))?.sight, turns, clock()) }
+  }
   // Every write is pruned first, so the file never holds more than the two caps allow.
   const save = (changed: MessageState, now: number): void => {
     requireOpen()
@@ -282,13 +354,15 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
-      state = parseMessageStore(readFileSync(file, 'utf8'), Date.now())
+      state = parseStored(readFileSync(file, 'utf8'), Date.now())
       // Before a mailbox that ran out refuses what it held: a message a hook was handed reads Unsure, not undelivered (#1407).
       state = restartMessages(state, Date.now())
       state = expireMailboxes(state, Date.now())
       // A message an automatic receiver left queued keeps its stamp across a restart of the hub; expire() refuses it on time.
+      // A lapsed mailbox's queued message stays queued for its session's return, with no time limit (#1432).
       for (const id of new Set(state.messages.map(one => one.target))) {
-        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
+        const isLapsed = isMailboxTarget(id) && state.messages.some(one => one.target === id && one.status === 'queued' && one.lapsedAt !== undefined)
+        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), isLapsed ? 'lapsed' : state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
       }
       // Persist reconciliation even if a server closes before a browser polls it again.
       const next = state
@@ -308,6 +382,14 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     for (const id of new Set(next.messages.filter(one => one.status === 'queued' && one.leftAt !== undefined && now - one.leftAt >= LEFT_MS).map(one => one.target))) next = disconnectMessages(next, id, now)
     save(expireMailboxes(next, now), now)
     for (const one of gone) connections.delete(one.id)
+  }
+  // A closed Codex terminal window's resume connection takes an agent's message only when the card would send it (#2037): the
+  // same decision the board's own send makes, so a row at work, or ended another way, is refused. Other connections keep their
+  // own rules.
+  const checkCliResume = (target: { id: string; agent: string; surface?: string }, now: number): void => {
+    if (!('surface' in target) || target.agent !== 'codex' || target.surface !== SURFACE_IDS.codexCli) return
+    const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
+    if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
   }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
@@ -329,6 +411,34 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // The owner record goes out before the page is announced (#1472), so only an announced page keeps a folder this
     // start made: a start whose address file then fails still leaves nothing behind.
     markPublished: (): void => { isPublished = true },
+    // What the connection's last poll said holds it (#1511), so the page server can wake open board requests when it changes.
+    // A look from a hold: only a live agy TUI mailbox of this board counts, so a malformed id or any other mailbox changes nothing.
+    // `run`: the hook's own hold ('' from a hook that names none); a session keeps at most HOLD_RUNS of them, the newest.
+    holdLook: (id: unknown, now: number, isLong = false, run = ''): boolean => {
+      if (typeof id !== 'string' || !isMailboxTarget(id) || !state.mailboxes?.some(one => one.id === id && one.agent === 'antigravity' && one.surface === SURFACE_IDS.antigravityTui && one.expires > now)) return false
+      const runs = holdSeen.get(id) ?? new Map<string, { seen: number; isLong: boolean }>()
+      runs.delete(run)
+      while (runs.size >= HOLD_RUNS) runs.delete(runs.keys().next().value as string)
+      runs.set(run, { seen: now, isLong })
+      holdSeen.set(id, runs)
+      return true
+    },
+    // A hold that says it ended: its session reads `nextTurn` again at once, unless a newer hold of the session still looks.
+    holdEnd: (id: unknown, run = ''): boolean => {
+      if (typeof id !== 'string') return false
+      const runs = holdSeen.get(id)
+      if (runs === undefined || !runs.delete(run)) return false
+      if (runs.size === 0) holdSeen.delete(id)
+      return true
+    },
+    // When a live hold stops reading `now` unless it looks again, or null when it is not live; a hold past its time is forgotten.
+    holdUntil: (id: string, now: number): number | null => {
+      const seen = holdsOn(now).includes(id) ? newestHold(id)?.seen : undefined
+      return seen === undefined ? null : seen + HOLD_ALIVE_MS
+    },
+    // Whether a session's live hold is the long one, as its newest look says: the card's text changes with it (#2045).
+    holdIsLong: (id: string, now: number): boolean => holdsOn(now).includes(id) && newestHold(id)?.isLong === true,
+    holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return
       // Quiesce every store method before releasing the lifetime claim.
@@ -344,11 +454,15 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
       }
     },
-    snapshot: (now: number, reports: readonly ProgressBinding[] = []) => {
+    // done: what the board reads of its Done tasks (doneSettle in hooks/serve.ts), given by a caller that has just read the
+    // board, so a hook's take never waits on a read of the board file (#2431). An answer a finished task's last turn did not
+    // take is refused here, saved as every other change is.
+    snapshot: (now: number, reports: readonly ProgressBinding[] = [], done?: { reports: readonly DoneReport[]; isShown: (questionId: string) => boolean }) => {
       expire(now)
+      if (done !== undefined) save(settleDone(state, done.reports, done.isShown, now), now)
       for (const [id, one] of expectations) expectations.set(id, observeSession(one, reports, now))
       return {
-        enabled: true, mailboxes: state.mailboxes ?? [], connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now)), sidecar: isSidecarOn(now),
+        enabled: true, mailboxes: state.mailboxes ?? [], connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => newestHold(id)?.isLong === true),
         sessions: [
           ...[...expectations.values()].map(one => ({
             id: one.id, agent: one.agent, session: one.session, surface: one.surface,
@@ -371,16 +485,41 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         save({ ...state, pausePeerMessages: body.isPaused }, now)
         return { ok: true }
       }
+      if (action === 'targets') {
+        messageFields(body, [])
+        return {
+          connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one),
+          mailboxes: state.mailboxes ?? [],
+        }
+      }
       if (action === 'peer-send') {
-        messageFields(body, ['agent', 'session', 'text', 'id', 'from', 'folderDigest'])
+        messageFields(body, ['agent', 'session', 'text', 'id', 'from', 'folderDigest', 'crossProject'])
         const agent = messageId(body.agent), session = messageId(body.session)
-        const from = peerSender(body.from)
-        const target = state.mailboxes?.find(one => one.agent === agent && one.session === session)
+        if (body.crossProject !== undefined && typeof body.crossProject !== 'boolean') throw new Error('INVALID_CROSS_PROJECT')
+        const live = offered().filter(one => one.agent === agent && one.session === session && one.expires > now)
+        const mailbox = state.mailboxes?.find(one => one.agent === agent && one.session === session)
+        const named = peerSender(body.from)
+        const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
-        if (!existing) {
-          if (!target?.folderDigest) throw new Error('WORKSPACE_UNKNOWN')
-          if (target.folderDigest !== body.folderDigest) throw new Error('WORKSPACE_MISMATCH')
+        // A closed Codex terminal window's resume connection: the card's decision (#2037).
+        if (!existing && target !== undefined) checkCliResume(target, now)
+        // Nothing here proves who a sender is: every caller holds the same token, so `from` is a claim. A name is kept only where main
+        // kept it (#1776): to an MCP mailbox whose own folder digest the caller names, with no live connection to the session and no
+        // `crossProject`. A digest taken from a report may let the message in, never a name.
+        let from: string
+        if (existing) {
+          // A retry never works the sender out again: the target may have changed since, and so would the answer.
+          if (existing.from !== 'unverified' && existing.from !== named) throw new Error('ID_CONFLICT')
+          from = existing.from
+        } else {
+          if (body.crossProject !== true) {
+            const boundDir = reports.find(report => report.agent === agent && report.session === session && typeof report.dir === 'string' && report.dir !== '')?.dir
+            const targetDigest = target?.folderDigest ?? mailbox?.folderDigest ?? (boundDir ? workspaceDigest(boundDir) : undefined)
+            if (!targetDigest) throw new Error('WORKSPACE_UNKNOWN')
+            if (targetDigest !== body.folderDigest) throw new Error('WORKSPACE_MISMATCH')
+          }
+          from = live.length === 0 && mailbox?.folderDigest !== undefined && mailbox.folderDigest === body.folderDigest && body.crossProject !== true ? named : 'unverified'
         }
         const queued = queueMessage(state, { id: body.id, text: body.text, target: existing?.target ?? target?.id, turn: existing?.turn ?? target?.turn }, from, target, now, 'local', randomBytes(16).toString('hex'))
         save(queued.state, now)
@@ -423,6 +562,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // An automatic receiver asks to join only a session nobody holds, so it never marks a person's own connection contested.
         if (body.unclaimed !== undefined && typeof body.unclaimed !== 'boolean' || body.marksStart !== undefined && typeof body.marksStart !== 'boolean') throw new Error('INVALID_CONNECTION_REQUEST')
         if (body.unclaimed === true && matches.length > 0) throw new Error('TARGET_CLAIMED')
+        if (matches.length > 0) save(dropTurnHolds(state, new Set(matches.map(live => live.id))), now)
         for (const live of matches) connections.set(live.id, { ...live, contested: true })
         const one: Live = { id: randomBytes(16).toString('hex'), secret: randomBytes(24).toString('base64url'), agent, session, surface, turn, scope, origin, expires: now + LEASE_MS, contested: matches.length > 0, ...(body.unclaimed === true ? { keepsQueued: true } : {}), ...(body.marksStart === true ? { marksStart: true } : {}) }
         // It takes over what an earlier automatic receiver of this session left queued, before it can be polled.
@@ -439,7 +579,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
         let line: RouteLine | undefined, surface: string | undefined
         if (from === 'board' && !state.messages.some(one => one.id === input.id)) {
-          const decision = sendDecision(String(input.target), [...connections.values()], state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), now)
+          const decision = sendDecision(String(input.target), offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
           if (!decision.canSend) {
             const code = decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'
             throw Object.assign(new Error(code), { decision })
@@ -454,10 +594,13 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
             if (first !== undefined) throw Object.assign(new Error('ANSWER_OPEN'), { receipt: shownMessage(first) })
           }
         }
+        // An agent's send made with its own connection meets the same check (#2037).
+        else if (from !== 'board' && target !== undefined && !state.messages.some(one => one.id === input.id)) checkCliResume(target, now)
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
         save(queued.state, now)
-        // The nonce is the receiver's alone; a retried send never learns it.
-        return shownMessage(queued.message)
+        // The nonce is the receiver's alone; a retried send never learns it. A message to a closed Codex terminal session says so
+        // here too, as the board's snapshot does, so the press note reads the background turn's words (#2037).
+        return { ...shownMessage(queued.message), ...(queued.message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
       }
       if (action === 'dismiss') {
         messageFields(body, ['id'])
@@ -467,8 +610,13 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       if (action === 'wake-poll' || action === 'wake-attempt' || action === 'wake-report') {
         // The log as the decision read it: its length is what the attempt compares with the log's size once its start is saved.
         let read: TurnLog | undefined
+        if (action === 'wake-poll') {
+          lookAtStops(now)
+          const resolved = resolveBusyUnknown(state, now, gate?.turnsOfSession)
+          if (resolved !== state) save(resolved, now)
+        }
         const before = state
-        const next = wakeAction(state, action, body, now, (agent, session) => (read = gate?.turnsOfSession?.(agent, session)))
+        const next = wakeAction(state, action, body, now, (agent, session) => (read = waitedTurns(agent, session)))
         if (action === 'wake-poll') sidecarSeen = now
         if (next.state === state) return next.result
         save(next.state, now)
@@ -490,7 +638,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         return next.result
       }
       if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll'].includes(action)) {
-        const next = mailboxAction(state, action, body, now)
+        const next = mailboxAction(state, action, body, now, gate?.turnsOfSession)
         save(next.state, now)
         return next.result
       }
@@ -515,10 +663,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // without one, or with receive true, leaves none on the connection.
       if (body.reason !== undefined && (body.receive !== false || !(HOLD_REASONS as readonly unknown[]).includes(body.reason))) throw new Error('INVALID_RECEIVE')
       const { reason: _said, ...rest } = one
-      connections.set(one.id, { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) })
-      const claimed = one.contested || body.receive === false ? { state, messages: [] } : claimMessages(state, one, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
+      const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
+      const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
+      const claimed = one.contested || body.receive === false ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
+      connections.set(one.id, next)
       return { messages: claimed.messages.map(message => ({ ...message, prompt: deliveryText(message) })), leaseMs: LEASE_MS, contested: one.contested === true }
     },
   }
@@ -684,8 +834,8 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
           throw new Error('BOARD_NOT_RUNNING')
         }
         if (existsSync(file) && (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink())) throw new Error('UNSAFE_MESSAGE_FILE')
-        let state = existsSync(file) ? parseMessageStore(readFileSync(file, 'utf8'), now) : { messages: [] }
-        const next = mailboxAction(state, action, body, now)
+        let state = existsSync(file) ? parseStored(readFileSync(file, 'utf8'), now) : { messages: [] }
+        const next = mailboxAction(state, action, body, now, (agentName, sessionId) => readTurnLog(root, agentName, sessionId))
         state = next.state
         // A recheck that fails on a damaged claim is a store error; any other failure defers,
         // so a message whose write never happened stays queued for the next turn (#1484). The
@@ -731,15 +881,16 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
 export const mcpMailbox = (directory: string, budget = 1000) => mailboxAccess(directory, budget).call
 // Antigravity's turn log (#1396, D2; turnsOfLog in hooks/hook-messages.ts): one append-only file per conversation in the
 // messages folder, named by its mailbox id, so its name holds no session id. Its hooks append to it, each line one write on a
-// descriptor opened for append; the running board only reads it. A turn start appends `S <token>`; a Stop reads the log's size
-// first and later appends `E <size> <at> <token>`, which ends the starts that begin before that size. There is no lock, no
-// record and no order file: a Stop that dies before its line leaves the turn open until the next Stop, and one that dies
-// after it is whole. Nothing is truncated or removed, since a rewrite would break "the size only grows" and every size a Stop
-// named; the board reads at most 16 MB of a log (about 440,000 model calls), and over that it reads as unreadable, which
-// holds every wake. A file or folder in its place, or a read error, is unreadable too. Network folders are not supported.
+// descriptor opened for append and read from its own bytes only (#1890); the running board only reads it. A turn start
+// appends `S <token>`; a Stop reads the log's size first and later appends `E <size> <at> <token>`, which ends the starts
+// that begin before that size. There is no lock, no record and no order file: a Stop that dies before its line leaves the
+// turn open until the next Stop, and one that dies after it is whole. Nothing is truncated or removed, since a rewrite
+// would break "the size only grows" and every size a Stop named; the board reads at most 16 MB of a log (about 100,000
+// turns of one model call, up to about 470,000 calls in long turns), and over that it reads as unreadable, which holds
+// every wake. A file or folder in its place, or a read error, is unreadable too. Network folders are not supported.
 const turnLogFile = (directory: string, agent: string, session: string): string => join(resolve(directory), `${mailboxId(agent, session)}.turns.log`)
 const TURN_LOG_CAP = 16 * 1024 * 1024
-// No line this long is ever built: one sector, a conservative habit and not a documented bound (lines are at most 70 bytes).
+// No line this long is ever built: one sector, a conservative habit and not a documented bound (a write is at most 70 bytes).
 const TURN_LINE_MAX = 512
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const isTurnToken = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
@@ -784,7 +935,7 @@ const appendTurnLine = (directory: string, agent: string, session: string, line:
     if (writeSync(fd, bytes, 0, bytes.length) !== bytes.length) throw new Error('SHORT_WRITE')
   } finally { try { closeSync(fd) } catch {} }
 }
-// Three tries, 10 and 25 ms apart, each with a new token, as the hook worker makes them. A cut line a failed try left reads
+// Three tries, 10 and 25 ms apart, each with a new token, as the hook worker makes them. A cut start a failed try left reads
 // as a start. Where no board has made the folder, or the log is a link or has a second name, nothing is retried.
 const appendTurnLineTried = (directory: string, agent: string, session: string, makeLine: (token: string) => string): string | undefined => {
   for (const wait of [10, 25, undefined]) {
@@ -798,11 +949,12 @@ const appendTurnLineTried = (directory: string, agent: string, session: string, 
 }
 // A turn start's line, appended by the board script when the hook worker handed on none; undefined when no try landed.
 export const appendTurnStart = (directory: string, agent: string, session: string): string | undefined =>
-  appendTurnLineTried(directory, agent, session, token => `\nS ${token}\n`)
+  appendTurnLineTried(directory, agent, session, token => `S ${token}\n`)
 // A Stop's line `E <size> <at> <token>`. `size` is the one the hook worker read first and could not append, or undefined when
 // no worker marked the Stop, and the log's size is read now. It is appended only if it is a whole number no larger than the
 // log's current size, with a missing log counting as 0; a size past the log is a fault or a forgery, and nothing is appended.
-export const appendTurnStop = (directory: string, agent: string, session: string, size?: unknown): boolean => {
+// `own` is that worker's token, which its end mark will carry (#1890); without one the line gets a token no mark carries.
+export const appendTurnStop = (directory: string, agent: string, session: string, size?: unknown, own?: string): boolean => {
   let current: number | undefined
   try {
     const found = lstatSync(turnLogFile(directory, agent, session))
@@ -810,7 +962,7 @@ export const appendTurnStop = (directory: string, agent: string, session: string
   } catch (error) { current = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : undefined }
   const named = size === undefined ? current : size
   if (current === undefined || !isCount(named) || named > current) return false
-  return appendTurnLineTried(directory, agent, session, token => `\nE ${named} ${Date.now()} ${token}\n`) !== undefined
+  return appendTurnLineTried(directory, agent, session, token => `\nE ${named} ${Date.now()} ${isTurnToken(own) ? own : token}\n`) !== undefined
 }
 // The number a turn start sends with its take: the place of its own line among the log's starts, or, when no line of its own
 // is there, the number of starts plus one, so the take alone holds the wake through `busySeq`. Undefined when the log cannot be
@@ -821,17 +973,17 @@ export const startSeq = (directory: string, agent: string, session: string, toke
   return (token === undefined ? undefined : startOrdinal(text, token)) ?? turnsOfLog(text).started + 1
 }
 // The hook worker marks the turn before it starts the board script (hooks/hook-safety.ts) and hands on what it wrote: the
-// file, the mark and the token of its line, or, for a Stop that could not append, the size it read first, or `none` when it
-// could not read a size. It counts only for the file this board would write and for the same mark; a Stop mark for that file
-// with no usable size reads as `none`; anything else is undefined, and the board script then appends the turn itself, so a
-// turn counts once. A mark from an older worker names another file and is ignored.
-export type WorkerMark = { token?: string; size?: number; none?: boolean }
+// file, the mark and the token of its line, or, for a Stop that could not append, the size it read first with its token
+// (`id`), or `none` when it could not read a size. It counts only for the file this board would write and for the same
+// mark; a Stop mark for that file with no usable size reads as `none`; anything else is undefined, and the board script
+// then appends the turn itself, so a turn counts once. A mark from an older worker names another file and is ignored.
+export type WorkerMark = { token?: string; size?: number; id?: string; none?: boolean }
 export const workerTurnMark = (handed: string | undefined, directory: string, agent: string, session: string, mark: 'start' | 'stop'): WorkerMark | undefined => {
   try {
     const found = JSON.parse(handed ?? 'null') as Record<string, unknown> | null
     if (found?.file !== turnLogFile(directory, agent, session) || found.mark !== mark) return undefined
     if (isTurnToken(found.token)) return { token: found.token }
-    if (mark === 'stop' && isCount(found.size)) return { size: found.size }
+    if (mark === 'stop' && isCount(found.size)) return { size: found.size, ...(isTurnToken(found.id) ? { id: found.id } : {}) }
     // A Stop the worker marked for this log with no usable size reads as none: the board script appends nothing, since a
     // size it read now could come after the next turn's start (codex_788).
     if (mark === 'stop') return { none: true }
@@ -847,6 +999,7 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
   let isHeld = false
   // The last take's own code where no call holds it: BOARD_OLDER when the board refused the claim's name (#1638).
   let takeError: string | null = null
+  let lastRef: string | null = null
   const older = (): Error => { takeError = 'BOARD_OLDER'; return new Error('BOARD_OLDER') }
   const call = async (action: string, body: Record<string, unknown>, now: number): Promise<Message | null> => {
     try { return (await access.call(action, body, now)).message as Message ?? null } catch { return null }
@@ -856,6 +1009,7 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     isHeld = false
     takeError = null
     const ref = named ?? randomBytes(6).toString('hex')
+    lastRef = ref
     // A plugin that names its claim also marks its wake (attempt) and gives it back as unsent, which a board started before
     // the plugin existed refuses with UNKNOWN_FIELD, so a claim it took could never go back: it waits out 30 minutes and its text
     // is cleared. Such a board is told by open, which claims nothing, so nothing is taken there (#1366 review). An open that
@@ -909,6 +1063,8 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     get hasHeldClaim() { return isHeld },
     // True only when the last call found nothing at the messages folder's path.
     get hasNoFolder() { return access.isAbsent() },
+    // The name of the last take's claim, so a hook that took a message it can no longer hand over gives it back with release.
+    get lastRef() { return lastRef },
     // An in-process plugin may name the claim (a 12-hex ref), so it can hand the claim back with release.
     // `turn.seq`: Antigravity's turn number for this start, which the board keeps (#1396). A hook also names its turn, and Codex's
     // Stop hook marks its take as a step end (#319).

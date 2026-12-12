@@ -7,18 +7,21 @@
 // beside progress.md (scripts/build-board.ts bundles it into hooks/board-script.ts and its parts), with the
 // progress file and language the Claude Code session uses set on its first line. `--keys
 // "down x"` plays keys without a terminal and prints the board after them, for tests and checks.
-import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
+import { codexTrustFromToml } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
 import { repoLookup } from './repo-lookup'
-import { legacyConnect } from './connect-transaction'
-import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { createHash, randomUUID } from 'node:crypto'
+import { ConnectTransaction, legacyConnect } from './connect-transaction'
+import { appendFileSync as fsAppendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync as fsLinkSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, readFileSync, readSync, renameSync as fsRenameSync, rmdirSync, statSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from 'node:fs'
+import type { Stats } from 'node:fs'
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { workspaceDigest } from './folder-identity'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
-import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from '../hooks/history'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from '../hooks/history'
 import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
@@ -31,25 +34,33 @@ import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
+import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
+import { pruneQuestionFiles, questionFilesLockPath } from './question-prune'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
+import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
-import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
+import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, isGone, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
-import { dockArguments, dockCommand, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
-import type { Rect } from '../hooks/board-dock'
+import { dockArguments, dockCommand, frontWindowScript, launchInOrder, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
+import type { LaunchResult, Rect } from '../hooks/board-dock'
+import { watchDockLaunch, watchStartLaunch } from './launch-watch'
 import { addressFileName } from '../hooks/receiver'
-import { isReceiverRoutes } from '../hooks/messaging'
-import type { ReceiverRoutes } from '../hooks/messaging'
-import { idleTimeout, worktreeRepoName } from '../hooks/serve'
+import { address, HOP_LIMIT, isReceiverRoutes, messageId, pruneMessages, queueMessage, settleDone } from '../hooks/messaging'
+import type { Connection, Message, MessageState, ReceiverRoutes } from '../hooks/messaging'
+import { expireMailboxes } from '../hooks/hook-messages'
+import { parseMessageStore, storedMessageState } from '../hooks/queued-store'
+import { formatSendCandidate, isSameWorkspaceAllowed, resolveSendTarget } from '../hooks/cli-send'
+import type { SendCandidate } from '../hooks/cli-send'
+import { doneSettle, idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
-import { boardAgents, boardKey, boardLayout, boardScreen, boardText, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, boardItems, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
+import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
 import { RELEASED } from '../hooks/released'
@@ -58,7 +69,7 @@ import { inboxTime, LOG_TAIL, isInboxFile, keepInboxDone } from '../hooks/inbox'
 import { oldMonthFiles, OLD_MONTHS_FOLDER } from '../hooks/old-months'
 import { appendJournal, archivePath, countDay, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
 import type { PendingArchiveRecord } from '../hooks/journal'
-import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, sizeWarnings, storageDetails } from '../hooks/retention'
+import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, storageDetails } from '../hooks/retention'
 import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
 import { foldRuns } from '../hooks/runs'
 import { qrModules, qrText } from '../hooks/qr'
@@ -71,29 +82,33 @@ import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } 
 import { sha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
-import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
-import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
+import { runMarked } from '../hooks/codex'
+import { findSessionFile, readSessionMeta } from './codex-history'
+import { createCodexSessions } from './codex-sessions'
 import type { CodexAppSession } from './codex-app-receiver'
+import { onPath } from './background-resume'
+import { openclawSessionsIn } from './openclaw-receiver'
+import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
+import { diagnose, doctorOutput, lockState } from './doctor'
+import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { isSharedLockStuck } from '../hooks/lock-state'
+import type { Context as DoctorContext } from './doctor'
+import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
 
 const args = process.argv.slice(2)
-const isJsonBoard = args.includes('--json') && !args.some(arg => ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'].includes(arg))
-const flag = (name: string): string | undefined => {
-  const at = args.indexOf(name)
-  return at === -1 ? undefined : args[at + 1]
-}
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
-  '--codex-event', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
-  '--no-codex-send',
+  '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
+  '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -102,35 +117,90 @@ const VALUE_FLAGS = new Set([
   '--messages-dir', '--nonce', '--older', '--openclaw-dir', '--opencode-dir', '--port',
   '--progress-file', '--project', '--ready-file', '--recovery-owner-created',
   '--recovery-owner-pid', '--recovery-owner-token', '--recovery-previous-token', '--ref', '--removing',
-  '--session', '--setup-version', '--stale-ms', '--state', '--summary-b64', '--surface', '--theme',
+  '--send', '--session', '--setup-version', '--stale-ms', '--state', '--summary-b64', '--surface', '--theme',
 ])
-const unknownFlag = (argv: readonly string[]): string | undefined => {
+type CliPair = { first: string | undefined; second: string | undefined }
+type ParsedCli = {
+  optionFlags: Set<string>
+  flagValues: Map<string, string | undefined>
+  positionals: string[]
+  sendPair: CliPair
+  unknown?: string
+  // Value options written with no value after them at least once, and those whose first place has nothing after it or
+  // an option starting with `--`: the only values the setup and hook commands refuse themselves (codex-local.ts, `flag`).
+  valueless: Set<string>
+  firstValueless: Set<string>
+}
+const parseCliArgs = (argv: readonly string[]): ParsedCli => {
+  const optionFlags = new Set<string>()
+  const flagValues = new Map<string, string | undefined>()
+  const positionals: string[] = []
+  let sendPair: CliPair = { first: undefined, second: undefined }
+  let unknown: string | undefined
+  const valueless = new Set<string>()
+  const firstValueless = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
-    if (arg === '--') break
-    if (!arg.startsWith('-')) continue
-    if (VALUE_FLAGS.has(arg)) { i += 1; continue }
-    if (arg === '--days') {
+    if (arg === '--') { positionals.push(...argv.slice(i + 1)); break }
+    if (!arg.startsWith('-')) { positionals.push(arg); continue }
+    if (arg === '--send') {
+      optionFlags.add('--send')
+      if (argv[i + 1] === '--') {
+        sendPair = { first: argv[i + 2], second: argv[i + 3] }
+        positionals.push(...argv.slice(i + 4))
+        break
+      }
+      if (argv[i + 2] === '--') {
+        sendPair = { first: argv[i + 1], second: argv[i + 3] }
+        positionals.push(...argv.slice(i + 4))
+        break
+      }
+      sendPair = { first: argv[i + 1], second: argv[i + 2] }
+      i += 2
+      continue
+    }
+    if (VALUE_FLAGS.has(arg)) {
+      const isFirst = !optionFlags.has(arg)
+      optionFlags.add(arg)
       const next = argv[i + 1]
-      if (next !== undefined && !next.startsWith('--')) i += 1
+      if (next !== undefined && next !== '--' && !BOOL_FLAGS.has(next) && !VALUE_FLAGS.has(next) && next !== '--days' && next !== '--lan') {
+        flagValues.set(arg, next)
+        i += 1
+      } else {
+        valueless.add(arg)
+        if (isFirst && (next === undefined || next.startsWith('--'))) firstValueless.add(arg)
+      }
+      continue
+    }
+    if (arg === '--days') {
+      optionFlags.add('--days')
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith('--')) { flagValues.set('--days', next); i += 1 }
       continue
     }
     if (arg === '--lan') {
+      optionFlags.add('--lan')
       const next = argv[i + 1]
-      if (next !== undefined && /^[\d.]+$/.test(next)) i += 1
+      if (next !== undefined && /^[\d.]+$/.test(next)) { flagValues.set('--lan', next); i += 1 }
       continue
     }
-    if (!BOOL_FLAGS.has(arg)) return arg
+    if (!BOOL_FLAGS.has(arg)) { unknown = unknown ?? arg; continue }
+    optionFlags.add(arg)
   }
-  return undefined
+  return { optionFlags, flagValues, positionals, sendPair, unknown, valueless, firstValueless }
 }
+const parsedCli = parseCliArgs(args)
+const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
+const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
+const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
-  if (args.includes('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
+  if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
   return idleTimeout(value)
 }
 const staleTimeoutMs = (): number => {
-  if (args.includes('--stale-ms') && flag('--stale-ms') === undefined) throw new Error('INVALID_STALE_MS')
+  if (hasFlag('--stale-ms') && flag('--stale-ms') === undefined) throw new Error('INVALID_STALE_MS')
   return parseStaleMs(flag('--stale-ms') ?? process.env.AGENT_BOARD_STALE_MS)
 }
 
@@ -165,19 +235,34 @@ let s = wordsNow()
 // cleared only after a full read, keeping writes made by that view, so a refresh right after a
 // press or view that wrote and then failed still says files may have changed.
 let writes = 0
+let isSharedLockBlocked = false
+// The shared lock as a write of this run found it stuck (its time and record). Later writes skip
+// the 2 s wait on that same lock, so a stuck lock costs one wait per run, not one per view (#2293);
+// a lock that changed or went is tried as usual.
+let stuckLock: string | null = null
+const sharedLockMark = (): string | null => {
+  try {
+    const file = sharedLock(path)
+    return `${statSync(file).mtimeMs}:${readFileSync(file, 'utf8')}`
+  } catch { return null }
+}
 
 class BoardFileError extends Error {
   readonly isLocked: boolean
   // Set once a press took back everything it wrote before this failure (#248).
   isUnchanged = false
-  constructor(readonly file: string, readonly code: string, readonly isRead = false) {
+  constructor(readonly file: string, readonly code: string, readonly isRead = false, readonly isLockBusy = false) {
     super(code)
     this.isLocked = isRead && writes === 0 && (code === 'EBUSY' || code === 'EAGAIN')
   }
+  get isSharedLockBlocked(): boolean { return !this.isRead && this.code === 'LOCK_BUSY' }
 }
 
-const fileError = (file: string, error: unknown, isRead = false): BoardFileError =>
-  new BoardFileError(file, String((error as { code?: string } | null)?.code ?? 'UNKNOWN'), isRead)
+const fileError = (file: string, error: unknown, isRead = false): BoardFileError => {
+  const code = String((error as { code?: string } | null)?.code ?? 'UNKNOWN')
+  const isLockBusy = code === 'LOCK_BUSY' || (error instanceof Error && error.message === 'LOCK_BUSY')
+  return new BoardFileError(file, isLockBusy ? 'EBUSY' : code, isRead)
+}
 
 const plainFile = (file: string): string => {
   const full = resolve(file)
@@ -188,12 +273,13 @@ const plainFile = (file: string): string => {
 // The terminal board and the page say the same about a file they could not read or write. A held settings lock is
 // named as the writer names it (the folder's real path), so the note names the lock that blocks.
 const storageNote = (error: BoardFileError, isLan = false): string =>
-  error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
+  error.isSharedLockBlocked ? s.sharedLockTerminal
+    : error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
     : error.isLocked ? s.boardLocked(plainFile(error.file))
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
 
-const read = (file: string): string => {
+const readFresh = (file: string): string => {
   try {
     return readFileSync(file, 'utf8')
   } catch (error) {
@@ -201,6 +287,47 @@ const read = (file: string): string => {
     throw fileError(file, error, true)
   }
 }
+
+// The page server's idle poll reads the files of progress.md's folder and of the inbox only when a
+// folder watch or a stamp says they may have changed (#254, scripts/watched-reads.ts). Only the
+// poll's own view uses what is kept (isPollRead): a press, a tidy or a terminal board reads the
+// files themselves, and a write in this script (the wrappers below) forgets everything kept.
+const isPageServer = args.includes('--serve-child') || args.includes('--serve')
+const idleReads = isPageServer && !args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp')
+  ? watchedReads({ directories: [dirname(path), join(dirname(path), 'progress-inbox')], files: [path] })
+  : null
+let isPollRead = false
+const isKept = (): boolean => isPollRead && idleReads !== null
+const read = (file: string): string => isKept() ? idleReads!.get(file, 'read', () => readFresh(file)) : readFresh(file)
+const statKept = (file: string): Stats => isKept() ? idleReads!.get(file, 'stat', () => statSync(file)) : statSync(file)
+const isThere = (file: string): boolean => isKept() ? idleReads!.get(file, 'exists', () => existsSync(file)) : existsSync(file)
+const forget = (): void => { idleReads?.clear() }
+// Set while a rewrite works its change out from kept copies (#254). A question proof or capture is
+// a write that outlasts a retried rewrite, so one asked for then stops the change instead
+// (STALE_READ), and the rewrite works it out again from the files themselves first.
+let isKeptChange = false
+const STALE_READ = Symbol('stale read')
+const notKeptChange = (): void => { if (isKeptChange) throw STALE_READ }
+// A folder's identity and names, kept for the idle poll as its files are (#254).
+const lookFolder = (directory: string): { identity: string; names: string[] } => {
+  const found = statSync(directory, { bigint: true })
+  return { identity: `${found.dev}:${found.ino}:${found.birthtimeNs}`, names: readdirSync(directory) }
+}
+const keptFolder = (directory: string) => (isFresh: boolean): { identity: string; names: string[] } =>
+  !isFresh && isKept() ? idleReads!.listing(directory, 'folder', () => lookFolder(directory)) : lookFolder(directory)
+// Runs `look` as the idle poll's own read.
+const polled = <T>(look: () => T): T => {
+  if (isPollRead) return look()
+  isPollRead = true
+  try { return look() } finally { isPollRead = false }
+}
+const appendFileSync = (...a: Parameters<typeof fsAppendFileSync>): void => { forget(); fsAppendFileSync(...a) }
+const linkSync = (...a: Parameters<typeof fsLinkSync>): void => { forget(); fsLinkSync(...a) }
+const mkdirSync = (...a: Parameters<typeof fsMkdirSync>): string | undefined => { forget(); return fsMkdirSync(...a) }
+const openSync = (...a: Parameters<typeof fsOpenSync>): number => { if (a[1] !== undefined && a[1] !== 'r') forget(); return fsOpenSync(...a) }
+const renameSync = (...a: Parameters<typeof fsRenameSync>): void => { forget(); fsRenameSync(...a) }
+const unlinkSync = (...a: Parameters<typeof fsUnlinkSync>): void => { forget(); fsUnlinkSync(...a) }
+const writeFileSync = (...a: Parameters<typeof fsWriteFileSync>): void => { forget(); fsWriteFileSync(...a) }
 
 // The part of a month's journal or archive new lines go to: the month's file until it reaches
 // 1 MB, then `-2`, and so on (hooks/retention.ts, #373).
@@ -216,7 +343,7 @@ const partOf = (base: string): string => currentPart(base, file => {
 // began today. The rest of a long month is not read (#373).
 const journalRaw = (now: number): string => {
   const base = journalPath(path, now)
-  const parts = monthParts(base, existsSync)
+  const parts = monthParts(base, isThere)
   // A month with no journal yet is read as before, so a file the board cannot read is still named.
   const text = read(parts.at(-1) ?? base)
   const before = parts.at(-2)
@@ -255,19 +382,20 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
 }
 
 // An interactive board also saves those lines to the month's journal, which the weekly report reads.
-let isDoneSaveFailed = false
+let doneSaveError: BoardFileError | null = null
 const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
   const staleMs = staleTimeoutMs()
+  const file = journalPath(path, now)
   try {
-    isDoneSaveFailed = false
+    doneSaveError = null
     if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
-    rewrite(partOf(journalPath(path, now)), past => {
+    rewrite(partOf(file), past => {
       const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
       return missing.length === 0 ? null : appendJournal(past, missing, s)
     })
-  } catch {
+  } catch (error) {
     // The board still counts the task through journalToday and tries again on the next read; the warning says the history is not saved.
-    isDoneSaveFailed = true
+    doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
   }
 }
 
@@ -299,8 +427,9 @@ const readLog = (file: string): string => {
 let pageStateCache = readPageState('')
 const pageDoneFiles = immutableQuestionFiles({
   directory: dirname(path),
-  isPersistent: args.some(arg => ['--watch', '--serve', '--serve-child'].includes(arg)),
+  isPersistent: hasAnyFlag(['--watch', '--serve', '--serve-child']),
   accepts: name => pageDoneHash(name) !== null,
+  look: keptFolder(dirname(path)),
   parse: (text, name) => readPageDone(text, pageDoneHash(name)!),
   // A broken receipt cannot invalidate another session's processed question.
   isValidationIndependent: true,
@@ -333,13 +462,36 @@ let lastStat = { stat: '', at: 0 }
 let lastQuestions = emptyQuestions()
 const questionWriter = randomUUID()
 let questionWrite = 0
-const isQuestionWriter = !args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp') && args.some(arg => ['--watch', '--serve', '--serve-child', '--keys'].includes(arg))
-const isPersistentQuestions = !args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp') && args.some(arg => ['--watch', '--serve', '--serve-child'].includes(arg))
+const isQuestionWriter = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child', '--keys'])
+const isPersistentQuestions = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child'])
 let isViewQuestionRead = false
+// Only a verified write of this process can silence its own folder-watch event.
+const ownWrites = new Map<string, string>()
+const ownWriteStamp = (file: string): string | null => {
+  try {
+    const stat = statSync(file, { bigint: true })
+    return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+  } catch { return null }
+}
+const rememberOwnWrite = (file: string, stamp: string | null): void => {
+  if (file !== path && dirname(file) === dirname(path) && stamp !== null && ownWriteStamp(file) === stamp) ownWrites.set(basename(file), stamp)
+}
+const isOwnWrite = (name: string): boolean => {
+  const stamp = ownWrites.get(name)
+  if (stamp === undefined) return false
+  if (ownWriteStamp(join(dirname(path), name)) === stamp) return true
+  ownWrites.delete(name)
+  return false
+}
 const inboxFiles = recentInboxFiles({
   directory: join(dirname(path), 'progress-inbox'),
   isPersistent: isPersistentQuestions,
   accepts: isInboxFile,
+  list: isFresh => !isFresh && isKept() ? idleReads!.listing(join(dirname(path), 'progress-inbox'), 'names', () => readdirSync(join(dirname(path), 'progress-inbox'))) : readdirSync(join(dirname(path), 'progress-inbox')),
+  identify: isFresh => {
+    const look = (): string => { const found = statSync(join(dirname(path), 'progress-inbox'), { bigint: true }); return `${found.dev}:${found.ino}:${found.birthtimeNs}` }
+    return !isFresh && isKept() ? idleReads!.listing(join(dirname(path), 'progress-inbox'), 'identity', look) : look()
+  },
 })
 let tornQuestionCache: { text: string; isTorn: boolean } | null = null
 let parsedQuestionCache: { file: string; text: string; isMissing: boolean; ledger: QuestionLedger | null } | null = null
@@ -365,11 +517,14 @@ const placeQuestionFile = (from: string, to: string): boolean => {
   const source = resolve(from)
   const target = resolve(to)
   const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`
+  // mv from the system's own folders, never one a project put on PATH (#2214).
   const [tool, argv] = process.platform === 'win32'
     // Move-Item, as the pane uses: a .NET method call is refused under Constrained Language Mode.
     ? [system32('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `Move-Item -LiteralPath ${quote(source)} -Destination ${quote(target)} -ErrorAction Stop`]] as const
-    : ['mv', ['-n', '--', source, target]] as const
-  const ran = spawnSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true })
+    : [systemProgram('mv'), ['-n', '--', source, target]] as const
+  if (tool === undefined) return false
+  const ran = startHelperSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true })
+  forget()
   const isMoved = ran.status === 0 && !existsSync(source)
   if (isMoved) writes += 1
   return isMoved
@@ -406,14 +561,15 @@ const quarantineQuestions = (file: string): boolean => {
 const readQuestions = (file: string, text?: string) => {
   if (text === undefined) {
     text = read(file)
-    if (isQuestionWriter && tornQuestions(text)) {
+    // A torn copy that was kept is looked at again in the file before it is put aside (#254).
+    if (isQuestionWriter && tornQuestions(text) && (!isKept() || tornQuestions(text = readFresh(file)))) {
       if (!quarantineQuestions(file)) return null
       text = read(file)
     }
   }
   let isMissing = false
   try {
-    statSync(file)
+    statKept(file)
   } catch (error) {
     if ((error as { code?: string } | null)?.code !== 'ENOENT') throw fileError(file, error)
     isMissing = true
@@ -432,6 +588,7 @@ const captureFiles = immutableQuestionFiles<QuestionCapture>({
   directory: dirname(path),
   isPersistent: isPersistentQuestions,
   accepts: name => captureHashOf(path, name) !== null,
+  look: keptFolder(dirname(path)),
   parse: (text, name) => {
     const hash = captureHashOf(path, name)
     return hash === null ? null : parseCapture(text, hash)
@@ -447,13 +604,28 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
   directory: dirname(path),
   isPersistent: isPersistentQuestions,
   accepts: name => questionProofOf(path, name) !== null,
+  look: keptFolder(dirname(path)),
   parse: (text, name) => {
     const proof = questionProofOf(path, name)
     return proof !== null && isQuestionProof(text, proof.kind, proof.hash) ? proof : null
   },
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
-const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
+// Serializes question capture and proof writes with file pruning across processes (#254).
+const withQuestionFilesLock = (action: () => void, bounds: { waitMs?: number } = {}): void => {
+  const lockFile = questionFilesLockPath(path)
+  try {
+    // A page killed while it held this lock left its restart writing no capture for 30 s (#2251). A lock whose
+    // complete record names a process that no longer exists is taken back at once; any other keeps the 30 s rule.
+    withLocalLock(lockFile, action, { reclaimGone: true, ...bounds })
+  } catch (error) {
+    if (error === STALE_READ || error instanceof BoardFileError) throw error
+    const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+    if (isLockBusy) throw new BoardFileError(lockFile, 'EBUSY', true, true)
+    throw fileError(lockFile, error)
+  }
+}
+const writeQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text: string, capture: QuestionCapture): void => {
   const file = capturePath(path, sha256(text))
   // The name is the hash of the bytes, so a file whose bytes differ is a
   // partial write from a process killed mid-flush (#921 T6): no valid capture
@@ -462,20 +634,28 @@ const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCaptur
   // in-flight write goes through its own descriptor and holds the same bytes,
   // so removing the name cannot corrupt it.
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let isWritten = false
     try {
       const fd = openSync(file, 'wx', 0o600)
       try { writeFileSync(fd, text) } finally { closeSync(fd) }
       writes += 1
+      isWritten = true
     } catch (error) {
       if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
     }
+    const stamp = isWritten ? ownWriteStamp(file) : null
     if (read(file) === text) {
+      rememberOwnWrite(file, stamp)
       captureFiles.remember(basename(file), capture)
       return
     }
     try { unlinkSync(file) } catch {}
   }
   throw fileError(file, { code: 'EAGAIN' })
+}
+const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }, bounds: { waitMs?: number } = {}): void => {
+  notKeptChange()
+  withQuestionFilesLock(() => writeQuestionCapture(record, disposition, text, capture), bounds)
 }
 const readQuestionProofs = (): QuestionProofs | null => {
   if (pendingQuestionProofs.size > 0) return null
@@ -501,16 +681,35 @@ const pendingQuestionCaptures = new Map<string, QuestionCapture>()
 // per file on Windows under antivirus (the issue's figure), so 5 files are
 // ~2 ms here and ~50 ms there.
 const QUESTION_CAPTURE_FLUSH_PER_TICK = 5
+const QUESTION_CAPTURE_LOCK_RETRY_MS = 100
 let questionCaptureFlushScheduled = false
+let questionCaptureRetryTimer: ReturnType<typeof setTimeout> | null = null
+let loggedCaptureLockBusy = false
+const clearQuestionCaptureRetry = (): void => {
+  if (questionCaptureRetryTimer === null) return
+  clearTimeout(questionCaptureRetryTimer)
+  questionCaptureRetryTimer = null
+}
+const scheduleQuestionCaptureRetry = (): void => {
+  if (questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
+  const timer = setTimeout(() => {
+    questionCaptureRetryTimer = null
+    flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
+  }, QUESTION_CAPTURE_LOCK_RETRY_MS)
+  timer.unref()
+  questionCaptureRetryTimer = timer
+}
 const scheduleQuestionCaptureFlush = (): void => {
-  if (questionCaptureFlushScheduled || pendingQuestionCaptures.size === 0) return
+  if (questionCaptureFlushScheduled || questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
   questionCaptureFlushScheduled = true
   setImmediate(() => {
     questionCaptureFlushScheduled = false
-    flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK)
+    if (questionCaptureRetryTimer !== null) return
+    flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
   })
 }
 const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; disposition: 'unresolved' | 'resolved' }[]): void => {
+  if (copies.length > 0) notKeptChange()
   for (const copy of copies) {
     const capture: QuestionCapture = { version: 1, disposition: copy.disposition, record: copy.record }
     pendingQuestionCaptures.set(captureJson(copy.record, copy.disposition), capture)
@@ -522,53 +721,101 @@ const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; dispos
 // `writes` per landed file, so a locked read after a flush still says files
 // may have changed). Every attempt counts toward the budget, failed or not:
 // counting only successes let one tick attempt the whole queue when every
-// write failed (#921 dot P2). A file that cannot be written stays queued and
-// is named on stderr: the record may no longer be in the ledger (a stale
-// replay can drop it while its capture is still pending), so dropping it here
-// would lose the only remaining evidence (#921 dot P1). The empty-copy cache
-// is cleared so the next view looks again instead of trusting the earlier
-// empty decision, and that view restarts the flush while entries remain.
-const flushQuestionCaptures = (budget: number): void => {
+// write failed (#921 dot P2). Background ticks take the lock with `waitMs: 0`
+// and break immediately on LOCK_BUSY so a live writer never stalls the page for
+// 10 s (#2257), backing off onto an `.unref()` retry timer until the lock frees.
+// A file that cannot be written stays queued and is named on stderr: the
+// record may no longer be in the ledger (a stale replay can drop it while its
+// capture is still pending), so dropping it here would lose the only remaining
+// evidence (#921 dot P1). The empty-copy cache is cleared so the next view
+// looks again instead of trusting the earlier empty decision.
+const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let attempted = 0
   let landed = 0
+  let hitLockBusy = false
+  const bounds = isBackground ? { waitMs: 0 } : {}
   for (const [key, capture] of [...pendingQuestionCaptures]) {
     if (attempted >= budget) break
     attempted += 1
     try {
-      keepQuestionCapture(capture.record, capture.disposition, key, capture)
+      keepQuestionCapture(capture.record, capture.disposition, key, capture, bounds)
     } catch (error) {
       emptyCopyCache = null
-      process.stderr.write(`agent-board: could not write queued question capture ${basename(capturePath(path, sha256(key)))}: ${error instanceof Error ? error.message : String(error)}\n`)
+      const isLockBusy = error instanceof BoardFileError && error.isLockBusy
+      if (!isBackground || !isLockBusy || !loggedCaptureLockBusy) {
+        if (isLockBusy) loggedCaptureLockBusy = true
+        process.stderr.write(`agent-board: could not write queued question capture ${basename(capturePath(path, sha256(key)))}: ${error instanceof Error ? error.message : String(error)}\n`)
+      }
+      if (isLockBusy) {
+        hitLockBusy = true
+        break
+      }
       continue
     }
     pendingQuestionCaptures.delete(key)
     landed += 1
   }
-  // Only keep the chain running while it makes progress: retrying a tick
-  // that landed nothing would spin the setImmediate loop on a failure that
-  // is not going away. A later view restarts the flush while entries remain.
-  if (landed > 0 && pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
+  if (pendingQuestionCaptures.size === 0) {
+    clearQuestionCaptureRetry()
+    loggedCaptureLockBusy = false
+  } else if (hitLockBusy) {
+    scheduleQuestionCaptureRetry()
+  } else if (landed > 0) {
+    loggedCaptureLockBusy = false
+    scheduleQuestionCaptureFlush()
+  }
 }
 // Drains the whole queued-capture backlog synchronously. Only deliberate acts
 // call this (archive, tidy, sweep): the view never waits for the queue, but a
 // block must not be taken while its durable copy is still pending (#921).
+// Uses default lock wait once so a brief writer can finish, and stops if still busy.
 const drainQuestionCaptures = (): void => {
-  flushQuestionCaptures(Number.POSITIVE_INFINITY)
+  flushQuestionCaptures(Number.POSITIVE_INFINITY, false)
 }
 const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
+  notKeptChange()
+  withQuestionFilesLock(() => writeQuestionProof(kind, hash))
+}
+const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
   const text = questionProofJson(kind, hash)
+  let isWritten = false
   try {
     const fd = openSync(file, 'wx', 0o600)
     try { writeFileSync(fd, text) } finally { closeSync(fd) }
     writes += 1
+    isWritten = true
   } catch (error) {
     if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
   }
+  const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })
+  rememberOwnWrite(file, stamp)
   proofFiles.invalidate(basename(file))
   pendingQuestionProofs.delete(file)
+}
+// Redundant captures, proofs and stale ledger leftovers are trimmed only on archive/tidy/sweep paths,
+// never during idle polls (#254).
+const trimQuestionFiles = (now = Date.now()): void => {
+  try {
+    pruneQuestionFiles({
+      path,
+      now,
+      hasPending: () => pendingQuestionProofs.size > 0 || pendingQuestionCaptures.size > 0,
+      onInvalidCapture: name => { captureFiles.invalidate(name); capturedQuestionCache = null },
+      onInvalidProof: name => { proofFiles.invalidate(name); questionProofCache = null },
+      onRemoved: names => {
+        forget()
+        for (const name of names) {
+          captureFiles.invalidate(name)
+          proofFiles.invalidate(name)
+        }
+        questionProofCache = null
+        capturedQuestionCache = null
+      },
+    })
+  } catch {}
 }
 // A file that cannot be looked at is not settled, as view() reads it.
 const isCutSettledAt = (now: number): boolean => {
@@ -632,7 +879,7 @@ const readBoardView = (source: string, now: number) => {
   let stat = ''
   let mtimeMs = 0
   try {
-    const one = statSync(path)
+    const one = statKept(path)
     stat = `${one.mtimeMs}:${one.size}`
     mtimeMs = one.mtimeMs
   } catch {
@@ -659,7 +906,7 @@ const readBoardView = (source: string, now: number) => {
     if (record !== null) {
       seen = record
       // Read-only output must never write a sidecar, even beside interactive flags.
-      if (!args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp') && args.some(arg => ['--watch', '--serve', '--serve-child'].includes(arg))) {
+      if (!hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child'])) {
         let observed = withSeen(record, projects, now, {}, false, true)
         const wrote = rewrite(file, before => {
           const current = parseSeen(before, answeredAge(file))
@@ -676,7 +923,11 @@ const readBoardView = (source: string, now: number) => {
   }
   lastSeen = seen
   doneProjects = projects
-  if (isQuestionWriter && progressHealthCache.isSnapshot) saveDoneBlocks(projects, now)
+  // Blocks whose claimed live process is gone on this machine (#1092): worked out once
+  // per read, from the pid each block carries, and passed to the journal and the view as data.
+  // The start-time lookup runs only for live pids, once per claim.
+  const gone = goneBlocksOf(projects)
+  if (isQuestionWriter && progressHealthCache.isSnapshot) saveDoneBlocks(projects, now, gone)
   let answered = parseAnswered(read(answeredPath(path))) ?? []
   const file = questionsPath(path)
   const isWritingQuestions = progressHealthCache.isSnapshot && isQuestionWriter
@@ -687,10 +938,6 @@ const readBoardView = (source: string, now: number) => {
   const previewProofs = proofs
   if (record !== null) lastQuestions = record
   const frozen = progressHealthCache.frozen
-  // Blocks whose claimed live process is gone on this machine (#1092): worked out once
-  // per read, from the pid each block carries, and passed to `viewFor` as data.
-  // The start-time lookup runs only for live pids, once per claim.
-  const gone = goneBlocksOf(projects)
   let questions: QuestionLedger | null = null
   // Chat and a one-shot read never write. Interactive readers persist before accepting hides.
   if (proofs !== null && isWritingQuestions) {
@@ -728,7 +975,7 @@ const readBoardView = (source: string, now: number) => {
         nextText = compactQuestionsJson(next)
       }
       proofs = latestProofs
-      const raw = parsedQuestions(file, before, !existsSync(file))
+      const raw = parsedQuestions(file, before, !isThere(file))
       // The parsed ledger is immutable. Keep one canonical form instead of allocating another
       // complete copy for every unchanged page or terminal poll.
       if (raw !== null && rawQuestionJsonCache?.ledger !== raw) rawQuestionJsonCache = { ledger: raw, text: compactQuestionsJson(raw) }
@@ -773,11 +1020,10 @@ const readBoardView = (source: string, now: number) => {
   if (pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
-  const sizes = { progress: Buffer.byteLength(source), store: pageState.store }
-  const large = sizeWarnings(sizes, s)
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(isDoneSaveFailed ? [s.journalFailed] : []), ...large]
+  if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
-  const details = storageDetails(sizes, finished, s)
+  const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
   const droppedAt = Date.now()
   if (droppedLogCache === null || droppedAt < droppedLogCache.at || droppedAt - droppedLogCache.at >= 60000) {
@@ -786,7 +1032,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(large.length === 0 ? {} : { isLarge: true as const }), ...(large.length === 0 && finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
@@ -794,9 +1040,14 @@ const view = (source = read(path), now = Date.now()) => {
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
 }
 
-const freshView = () => {
+// The board as it is now. Only the page server's poll (`isPoll`) reads what idleReads kept (#254):
+// a press, a send or a lookup that decides one reads the files fresh.
+const freshView = (isPoll = false) => {
   const before = writes
-  const shown = view()
+  if (isPoll) idleReads?.check()
+  isPollRead = isPoll
+  let shown: ReturnType<typeof view>
+  try { shown = view() } finally { isPollRead = false }
   writes -= before
   return shown
 }
@@ -849,11 +1100,46 @@ const saveLanguage = (lang: SettingsLang): SaveResult => {
 // --json and the chat view read them from the store's file so every surface shows one count (#1296).
 // It names the folder without making it, as a plain print makes no folder (the page's own default, worked out
 // by the same rule); a folder that is not there holds no queued answer.
+const queuedDirectory = (): string => {
+  const flagged = flag('--messages-dir')
+  return flagged !== undefined ? resolve(flagged) : defaultMessagesDirectory(path, homedir(), process.env, process.platform)
+}
 const queuedMessaging = () => {
   try {
-    const flagged = flag('--messages-dir')
-    return readQueuedMessaging(flagged !== undefined ? resolve(flagged) : defaultMessagesDirectory(path, homedir(), process.env, process.platform), Date.now())
+    return readQueuedMessaging(queuedDirectory(), Date.now())
   } catch { return undefined }
+}
+// A read on this computer settles the answers a turn ended without taking (#2431), as the page's read does, so the page, the
+// terminal board and --json show one state whoever looks: through the running board when there is one (its own view, settle
+// and save), or under the store's claim when none runs. With nothing to settle it costs one read of the file; a store in use
+// or a write that fails leaves the answer for the next read. True when it settled something.
+const settleOnRead = async (shown?: ReturnType<typeof view>): Promise<boolean> => {
+  try {
+    const root = queuedDirectory()
+    if (!existsSync(join(root, 'messages.json'))) return false
+    const done = doneSettle(shown ?? freshView())
+    const now = Date.now()
+    const state = readMessageState(root, now)
+    if (settleDone(state, done.reports, done.isShown, now) === state) return false
+    const serverUrl = await runningStoreServer(root)
+    if (serverUrl !== null) {
+      // True only when the store then holds nothing to settle, so a board that settled nothing never redraws in a loop.
+      if ((await postMessageAction(serverUrl, 'settle', {})).kind !== 'ok') return false
+      const at = Date.now()
+      const after = readMessageState(root, at)
+      return settleDone(after, done.reports, done.isShown, at) === after
+    }
+    if (hasLiveStoreLock(root)) return false
+    const claim = claimMessageStore(root)
+    try {
+      const at = Date.now()
+      const current = readMessageState(root, at)
+      const next = settleDone(current, done.reports, done.isShown, at)
+      if (next === current) return false
+      writeMessageState(root, next, at, claim)
+      return true
+    } finally { claim.release() }
+  } catch { return false }
 }
 
 // A window file this writer may replace: missing, or a regular file with this one name. A
@@ -905,7 +1191,7 @@ const options = () => ({
   width: Math.max(40, Math.min(process.stdout.columns || 80, 120)),
   ...terminalLook(process.env, args, process.stdout.isTTY === true),
   barStyle: barStyleNow(),
-  isIdleOpen: args.includes('--all'),
+  isIdleOpen: hasFlag('--all'),
   routes,
   messaging: queuedMessaging(),
 })
@@ -928,33 +1214,53 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   // ledgers keeps their existing optimistic writes. Nested journal writes retain it.
   const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
   if (!isWriting && isSharedFile) {
+    if (isSharedLockBlocked && stuckLock !== null && stuckLock === sharedLockMark()) throw new BoardFileError(file, 'LOCK_BUSY')
     try {
-      return withLocalLock(`${path}.agent-board-lock`, () => {
+      return withLocalLock(sharedLock(path), () => {
+        isSharedLockBlocked = false
+        stuckLock = null
         isWriting = true
         try { return rewrite(file, change, onReplaced) } finally { isWriting = false }
       })
     } catch (error) {
       if (error instanceof BoardFileError) throw error
-      // Only a busy lock is a lock error: it still reads as locked (#342). Any other
-      // failure to take the lock is a write failure, so it must not say the file
-      // cannot be read.
       const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+      if (isLockBusy) {
+        // Kept only when the lock read the same before and after the check, so a live writer's new lock is never kept as stuck.
+        const mark = sharedLockMark()
+        isSharedLockBlocked = hasStuckSharedLock()
+        stuckLock = isSharedLockBlocked && mark !== null && mark === sharedLockMark() ? mark : null
+      }
+      if (isLockBusy && isSharedLockBlocked) throw new BoardFileError(file, 'LOCK_BUSY')
       throw fileError(file, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
     }
   }
   let failure: unknown = { code: 'EAGAIN' }
+  // An idle poll starts from what it kept (#254). A change, or a torn ledger, is worked out again
+  // from the file itself before anything is written: a kept copy never decides a write.
+  let isFreshRead = !isKept()
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
-    const before = read(file)
+    const before = isFreshRead ? readFresh(file) : read(file)
     const isLedger = file === questionsPath(path)
     if (isLedger && tornQuestions(before)) {
+      if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
       if (!quarantineQuestions(file)) return null
       continue
     }
     const wasMissing = isLedger && before === '' && !existsSync(file)
-    const after = change(before, attempt === REWRITE_TRIES - 1)
+    let after: ReturnType<typeof change>
+    const wasKeptChange = isKeptChange
+    isKeptChange = !isFreshRead
+    try {
+      after = change(before, attempt === REWRITE_TRIES - 1)
+    } catch (error) {
+      if (error !== STALE_READ || isFreshRead) throw error
+      isFreshRead = true; forget(); attempt -= 1; continue
+    } finally { isKeptChange = wasKeptChange }
     if (after === AGAIN) continue
     if (after === null) return null
     if (after === before) return after
+    if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
     const temp = `${file}.${process.pid}.${Date.now().toString(36)}.board-tmp`
     let isOwned = false
     try {
@@ -985,7 +1291,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
         // `change` can take long (a sweep reads and writes question files for each block that
         // asks), and a rename over a file another agent wrote meanwhile would undo that write:
         // look at the file once more and make the change again from what it holds now.
-        if (read(file) !== before) {
+        if (readFresh(file) !== before) {
           unlinkSync(temp)
           isOwned = false
           continue
@@ -1001,7 +1307,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
           patiently(() => {
             if (lastError !== undefined) {
               if (isLedger && !existsSync(file)) return
-              if (read(file) !== before) {
+              if (readFresh(file) !== before) {
                 isChanged = true
                 return
               }
@@ -1038,7 +1344,11 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     writes += 1
     // The file is replaced now, even if reading it back fails below.
     onReplaced?.()
-    if (read(file) === after) return after
+    const stamp = isViewQuestionRead && file !== path ? ownWriteStamp(file) : null
+    if (readFresh(file) === after) {
+      rememberOwnWrite(file, stamp)
+      return after
+    }
     failure = { code: 'EAGAIN' }
   }
 
@@ -1067,14 +1377,16 @@ const copy = (text: string): boolean => {
   // On a terminal the OSC 52 write counts as copied: over SSH it is often the only way there is.
   const isOsc = process.stdout.isTTY === true
   if (isOsc) process.stdout.write(`\u001b]52;c;${Buffer.from(text).toString('base64')}\u0007`)
-  const tools: Array<[string, string[]]> =
-    process.platform === 'darwin' ? [['pbcopy', []]] : process.platform === 'win32' ? windowsClipboard(text) : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['-b', '-i']]]
+  // Each tool by its full path in the system's own folders, never one a project put on PATH (#2214).
+  const named: Array<[string, string[]]> = process.platform === 'darwin' ? [['pbcopy', []]] : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['-b', '-i']]]
+  const tools: Array<[string, string[]]> = process.platform === 'win32' ? windowsClipboard(text)
+    : named.flatMap(([name, rest]): Array<[string, string[]]> => { const file = systemProgram(name); return file === undefined ? [] : [[file, rest]] })
   // A clipboard tool that hangs (X forwarded over a slow link) must not freeze the board. PowerShell
   // takes about a second to start, so it gets 5 s; it reads the text from its command, not its input,
   // and runs hidden so no console window flashes.
   const isNative = tools.some(([tool, rest]) => {
     const isPowershell = tool === powershell()
-    return spawnSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0
+    return startHelperSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0
   })
   return isNative || isOsc
 }
@@ -1082,20 +1394,21 @@ const copy = (text: string): boolean => {
 // A browser that starts and then exits with an error at once (no display, no sandbox) opened no
 // window, so a launch counts only when it exits cleanly or is still running a moment later.
 const LAUNCH_GRACE_MS = 750
-const watchLaunch = (child: ChildProcess, onResult: (isOpen: boolean) => void): void => {
+// A program still running after the grace is not stopped, so this never says 'unknown'.
+const watchLaunch = (child: ChildProcess, onResult: (result: LaunchResult) => void): void => {
   let isSettled = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  const finish = (isOpen: boolean) => {
+  const finish = (result: LaunchResult) => {
     if (isSettled) return
     isSettled = true
     if (timer !== undefined) clearTimeout(timer)
-    onResult(isOpen)
+    onResult(result)
   }
-  child.once('error', () => finish(false))
-  child.once('exit', code => finish(code === 0))
+  child.once('error', () => finish('failed'))
+  child.once('exit', code => finish(code === 0 ? 'started' : 'failed'))
   child.once('spawn', () => {
     child.unref()
-    timer = setTimeout(() => finish(true), LAUNCH_GRACE_MS)
+    timer = setTimeout(() => finish('started'), LAUNCH_GRACE_MS)
   })
 }
 
@@ -1127,24 +1440,12 @@ const windowsStart = (bins: string | string[], argv: string[], options: WindowsS
     graceMs: options.graceMs,
     allowExternalEscape: !(process.env.AGENT_BOARD_TEST_PID && process.env.AGENT_BOARD_TEST_NO_JOB_ESCAPE === '1'),
   })
-  return spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+  return startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
     cwd: dirname(path), stdio: options.isPiped ? ['ignore', 'pipe', 'pipe'] : 'ignore', windowsHide: true, env: options.env,
   })
 }
 
-const watchWindowsLaunch = (child: ChildProcess, done: (isOpen: boolean) => void): void => {
-  let isSettled = false
-  const finish = (isOpen: boolean): void => {
-    if (isSettled) return
-    isSettled = true
-    clearTimeout(timer)
-    done(isOpen)
-  }
-  const timer = setTimeout(() => { child.kill(); finish(false) }, 5000)
-  child.once('error', () => finish(false))
-  child.once('exit', code => finish(code === 0))
-  child.once('spawn', () => child.unref())
-}
+const realTimers = { set: (fn: () => void, ms: number): unknown => setTimeout(fn, ms), clear: (handle: unknown): void => clearTimeout(handle as ReturnType<typeof setTimeout>) }
 
 // The board's own browser profile (#1084), in the board's private runtime folder and made private
 // like the message store. Null when it cannot be: the window then opens as it did before.
@@ -1163,42 +1464,23 @@ const browserProfile = (): string | null => {
 // PowerShell run, as windowsStart: it first prints the screens' work areas, then reads the
 // browser's arguments back as one base64 line and starts the first program that starts: today's
 // plain app window when there is no dock (hooks/board-dock.ts, dockCommand).
-const dockLaunch = (programs: string[], target: string, done: (isOpen: boolean) => void): void => {
+const dockLaunch = (programs: string[], target: string, done: (result: LaunchResult) => void): void => {
   const list = programs.map(bin => isAddress(bin) ? psLiteral(bin) : psWildcardLiteral(bin)).join(', ')
   const command = dockCommand(list, psWildcardLiteral(dirname(path)), LAUNCH_GRACE_MS)
   let child: ChildProcess
   try {
-    child = spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+    child = startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
       cwd: dirname(path), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
   } catch {
-    return done(false)
+    return done('failed')
   }
-  let isSettled = false
-  const finish = (isOpen: boolean): void => {
-    if (isSettled) return
-    isSettled = true
-    clearTimeout(timer)
-    done(isOpen)
-  }
-  // PowerShell's start, the screen probe, optional WMI job-escape hop, and the browser's grace.
-  const timer = setTimeout(() => { child.kill(); finish(false) }, 12000)
-  child.once('error', () => finish(false))
-  child.once('exit', code => finish(code === 0))
-  child.stdin?.on('error', () => {})
   // The profile folder is made private while PowerShell starts.
   const profile = browserProfile()
-  let output = ''
-  let isAnswered = false
-  child.stdout?.on('data', (chunk: Buffer) => {
-    if (isAnswered) return
-    output += chunk.toString('utf8')
-    const end = output.indexOf('\n')
-    if (end < 0) return
-    isAnswered = true
-    const argv = dockArguments(target, windowPlaceOf(windowNow()), probeOf(output.slice(0, end)), profile)
-    child.stdin?.end(`${Buffer.from(argv.map(windowsArgument).join(' '), 'utf16le').toString('base64')}\n`)
-  })
+  watchDockLaunch(child, line => {
+    const argv = dockArguments(target, windowPlaceOf(windowNow()), probeOf(line), profile)
+    return `${Buffer.from(argv.map(windowsArgument).join(' '), 'utf16le').toString('base64')}\n`
+  }, done, { timers: realTimers })
 }
 
 // A file or a page's address in the browser.
@@ -1206,20 +1488,24 @@ const dockLaunch = (programs: string[], target: string, done: (isOpen: boolean) 
 // tester's screen (#959).
 const isNoWindowHere = (): boolean => Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.AGENT_BOARD_TEST_PID)
 
-const openInBrowser = (target: string, done: (isOpen: boolean) => void, asApp = false): void => {
-  if (isNoWindowHere()) return done(false)
-  const fallback = () => {
+// done hears 'started', 'failed' or 'unknown' (hooks/board-dock.ts, LaunchResult); only a failed step
+// is followed by the next one (#2141).
+const openInBrowser = (target: string, done: (result: LaunchResult) => void, asApp = false): void => {
+  if (isNoWindowHere()) return done('failed')
+  const fallback = (finish = done) => {
     if (process.platform === 'win32') {
-      try { watchWindowsLaunch(windowsStart(target, []), done) } catch { done(false) }
+      try { watchStartLaunch(windowsStart(target, []), finish, { timers: realTimers }) } catch { finish('failed') }
       return
     }
-    const opener = process.platform === 'darwin' ? ['open', [target]] : ['xdg-open', [target]]
+    // The system's own opener, never one a project put on PATH (#2214).
+    const opener = systemProgram(process.platform === 'darwin' ? 'open' : 'xdg-open')
+    if (opener === undefined) return finish('failed')
     // Waited on only for the launch grace: with no desktop, xdg-open can run a text browser that
     // never returns, and the agent's command would wait with it.
     try {
-      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), done)
+      watchLaunch(startHelper(opener, [target], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish)
     } catch {
-      done(false)
+      finish('failed')
     }
   }
 
@@ -1236,7 +1522,6 @@ const openInBrowser = (target: string, done: (isOpen: boolean) => void, asApp = 
     if (prog) candidates.push(join(prog, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     if (progX86) candidates.push(join(progX86, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     if (local) candidates.push(join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'))
-    candidates.push('msedge', 'chrome')
   } else if (process.platform === 'darwin') {
     candidates.push(
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -1255,32 +1540,35 @@ const openInBrowser = (target: string, done: (isOpen: boolean) => void, asApp = 
     )
   }
 
-  const isInstalled = (bin: string): boolean => !(bin.includes('/') || bin.includes('\\')) || existsSync(bin)
+  // A browser by its install path, or by its name in the system's own folders: never one a project put on PATH (#2214).
+  const installed = candidates.flatMap(bin => {
+    const file = isAbsolute(bin) ? bin : systemProgram(bin)
+    return file !== undefined && existsSync(file) ? [file] : []
+  })
 
   // On Windows every candidate goes into the one PowerShell run (#1158): a start for each would
   // keep the caller waiting a second per browser that is not there or cannot start, and the Edge
   // path repeats when only one Program Files folder is set.
   if (process.platform === 'win32') {
-    const programs = [...new Set(candidates)].filter(isInstalled)
+    const programs = [...new Set(installed)]
     if (programs.length === 0) return fallback()
-    const asToday = (): void => {
+    const asToday = (settle: (result: LaunchResult) => void): void => {
       try {
-        watchWindowsLaunch(windowsStart(programs, [`--app=${target}`], { graceMs: LAUNCH_GRACE_MS }), isOpen => isOpen ? done(true) : fallback())
+        watchStartLaunch(windowsStart(programs, [`--app=${target}`], { graceMs: LAUNCH_GRACE_MS }), settle, { timers: realTimers })
       } catch {
-        fallback()
+        settle('failed')
       }
     }
     // Docked first (#1084); a dock that cannot start, or a screen too narrow for one, opens as before.
-    dockLaunch(programs, target, isOpen => isOpen ? done(true) : asToday())
+    launchInOrder([settle => dockLaunch(programs, target, settle), asToday, settle => fallback(settle)], done)
     return
   }
 
   const tryCandidate = (index: number): void => {
-    if (index >= candidates.length) return fallback()
-    const bin = candidates[index]!
+    if (index >= installed.length) return fallback()
+    const bin = installed[index]!
     try {
-      if (!isInstalled(bin)) return tryCandidate(index + 1)
-      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), isOpen => isOpen ? done(true) : tryCandidate(index + 1))
+      watchLaunch(startHelper(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result))
     } catch {
       tryCandidate(index + 1)
     }
@@ -1395,7 +1683,7 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
 // JSON counts as a write caught half-way and a press never writes over the marks in it.
 const answeredAge = (file: string): number => {
   try {
-    return Date.now() - statSync(file).mtimeMs
+    return Date.now() - statKept(file).mtimeMs
   } catch {
     return 0
   }
@@ -1583,6 +1871,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     }
     // Not through view(), which may rewrite the question list and throw: a list another process holds
     // for a moment must not change what is said about an archive that has already happened.
+    let reply = s.archivedOne(action.title)
     try {
       const source = read(path)
       const after = parseProgress(source)
@@ -1590,10 +1879,10 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
       const proofs = readQuestionProofs()
       const frozen = cutOffScopes(after, cutOffSpans(source, isCutSettledAt(now)))
       const kept = latest === null || proofs === null ? 0 : keptQuestionCount(viewFor(after, [], now, 0, {}, s, parseAnswered(read(answeredPath(path))) ?? [], {}, latest, proofs, pending(), frozen), action.ref, s)
-      return done(kept > 0 ? s.archivedKeptQuestions(action.title, kept) : s.archivedOne(action.title))
-    } catch {
-      return done(s.archivedOne(action.title))
-    }
+      if (kept > 0) reply = s.archivedKeptQuestions(action.title, kept)
+    } catch {}
+    trimQuestionFiles(now)
+    return done(reply)
   }
   if (action.type === 'hide' || action.type === 'unhide') {
     // The list every pane on this machine reads too; nothing goes to the agent that asked.
@@ -1672,6 +1961,8 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
   // The blocks that ask which a try has archived, by session, with the lines they had then.
   const moved = new Map<string, string>()
   const runCache = new Map<string, boolean>()
+  // The ids among them whose history proves a run that names no parent (#2272).
+  const looseRuns = new Set<string>()
   const codexHome = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(homedir(), '.codex')))
   const cursorPath = `${path.replace(/\.md$/i, '')}-run-cursor.txt`
   const cursor = read(cursorPath).trim()
@@ -1689,9 +1980,9 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       historyDays = historyDaysOf(found.kind === 'ok' ? found.text : '')
     } catch {}
   }
-  const count = archiveOut((text, isLast) => {
+  const count = archiveOut((given, isLast) => {
     closing = []
-    const lines = text.split(/\r?\n/)
+    const lines = given.split(/\r?\n/)
     const spans = scanBlocks(lines)
     const runs = new Set<number>()
     const ids = [...new Set([...spans].sort((a, b) => b.updated - a.updated || b.start - a.start).flatMap(span => {
@@ -1707,10 +1998,27 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       if (runCache.size >= 50) break
       const file = findSessionFile(codexHome, id)
       const signal = file === null ? undefined : codexSignal(true, file, readSessionMeta(file, id))
-      runCache.set(id, signal !== undefined && isStrongRun(signal))
+      // Only a run another session started goes at once; a run with no parent stays on the board (#2272).
+      runCache.set(id, signal !== undefined && isStrongRun(signal) && signal.parent !== undefined)
+      if (signal !== undefined && isStrongRun(signal) && signal.parent === undefined) looseRuns.add(id)
       nextCursor = lookupKey(id)
     }
     for (const span of spans) if (span.isClosed && runCache.get(runLookupId(lines[span.start] ?? '') ?? '') === true) runs.add(span.start)
+    // A block its history proves a run with no parent stays, marked as a run, so the board counts it
+    // on the Background runs line instead of drawing it as a person's row (#2272). Only its marker
+    // line changes; every other byte stays.
+    const raw = given.split('\n')
+    let isMarked = false
+    for (const span of spans) {
+      const line = raw[span.start] ?? ''
+      if (!span.isClosed || !looseRuns.has(runLookupId(line) ?? '')) continue
+      const marked = runMarked(line)
+      if (marked !== line) {
+        raw[span.start] = marked
+        isMarked = true
+      }
+    }
+    const text = isMarked ? raw.join('\n') : given
     if (!isNow && counted) counted(countManualDone(parseProgress(text), now, (_key, project, task) => handKeptSeenAt(seen, project, task, now)))
     // A block that still asks goes only when the explicit archive's own check passes for it (#174).
     // A board busy enough to change on every try would skip the whole sweep, so the last try checks
@@ -1735,7 +2043,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       // Another agent's write during the question check (a new `[?]` step) is read again before
       // anything is archived. One that lands after this read is caught by `rewrite` once the
       // archive is written, and the next try starts again from it.
-      if (asking.length > 0 && read(path) !== text) return AGAIN
+      if (asking.length > 0 && read(path) !== given) return AGAIN
     }
     const blocks = takeArchivable(text, now, undefined, s, isNow, span => kept.has(span.start), span => runs.has(span.start), { staleMs: staleTimeoutMs(), gone: goneBlocksOf(parseProgress(text)) })
     const manual = !isNow && !isCleanUp && !isHandKeptMoveOn
@@ -1745,7 +2053,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
     // and moves the ones dated more than the history days ago (#922).
     const history = isNow || isCleanUp ? null : sweepHistory(manual.text, now, historyDays, s)
     const entries = [...blocks.entries, ...manual.entries, ...(history?.entries ?? [])]
-    if (entries.length === 0) return history === null || history.text === manual.text ? null : { text: history.text, entries: [] }
+    if (entries.length === 0) return history === null || history.text === manual.text ? isMarked ? { text: manual.text, entries: [] } : null : { text: history.text, entries: [] }
     // A verified run goes without keeping its questions, so they close with its block (#511); the
     // ledger would otherwise keep them open with no block left to hide them. A try that does not land
     // (another session's write, a retry) closes none.
@@ -1851,6 +2159,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
     }
     moved += taken
   }
+  if (moved > 0) trimQuestionFiles(now)
   if (moved === 0 && refused > 0) return { ok: false, note: s.tidyPartial(moved, refused) }
   return { ok: true, note: refused > 0 ? s.tidyPartial(moved, refused) : s.tidyResult(moved), count: moved }
 }
@@ -1858,7 +2167,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
 // The command line asks once and acts once: without a terminal there is no second press,
 // so a selector without one only previews and changes nothing.
 const runBulkTidy = (): boolean => {
-  const kinds = ['--stopped', '--agent', '--older'].filter(one => args.includes(one))
+  const kinds = ['--stopped', '--agent', '--older'].filter(one => hasFlag(one))
   if (kinds.length === 0) return false
   if (kinds.length > 1) {
     process.stdout.write(`${s.tidyInvalid}\n`)
@@ -1903,6 +2212,7 @@ const tidy = (isNow = true): string => {
   let finished = 0
   const count = tidyCount(isNow, false, false, count => { finished = count })
   if (!isNow) moveOldMonths()
+  if (count !== null) trimQuestionFiles(Date.now())
   if (count === null && !isNow) process.exitCode = 1
   return tidyNote(count, isNow, finished)
 }
@@ -1916,7 +2226,9 @@ const cleanUp = (): string => {
   } catch {
     return s.cleanSeenUnreadable
   }
-  return tidyNote(tidyCount(false, true, true), false)
+  const count = tidyCount(false, true, true)
+  if (count !== null) trimQuestionFiles(Date.now())
+  return tidyNote(count, false)
 }
 
 // Keys as the terminal sends them, named the way boardKey reads them. One read can hold more
@@ -1945,7 +2257,7 @@ type Send = Extract<BoardAction, { type: 'send' }>
 
 const press = (state: BoardState, key: string): { state: BoardState; isQuit: boolean; isHtml: boolean; isWrite: boolean; send?: Send } => {
   const shown = freshView()
-  const items = boardItems(shown, pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false)
+  const items = boardWatchItems(shown, pending(), state, s, queuedMessaging(), routes)
   // A bulk archive previews on the first A and confirms on the second; any other key
   // drops the pending preview and acts as usual.
   if (key === 'A') {
@@ -2020,12 +2332,17 @@ const screen = (state: BoardState): string => {
 }
 
 // What the screen shows is what the next key acts on.
-const pin = (state: BoardState): BoardState => pinned(state, boardItems(view(), pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false))
+const pin = (state: BoardState): BoardState => pinned(state, boardWatchItems(view(), pending(), state, s, queuedMessaging(), routes))
+
+const runtimeAddressFolder = (): string => {
+  const runtime = process.env.XDG_RUNTIME_DIR
+  if (runtime && process.platform === 'win32') return join(runtime, 'agent-board')
+  return runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
+}
 
 // The running page, found without making its folder: the terminal board only looks for one.
 const runningAddress = async (): Promise<Running | null> => {
-  const runtime = process.env.XDG_RUNTIME_DIR
-  const folder = process.platform === 'win32' ? (runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board')) : runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
+  const folder = runtimeAddressFolder()
   if (!existsSync(folder)) return null
   try {
     if (process.platform !== 'win32') return readRunning()
@@ -2138,21 +2455,19 @@ const readOnlyRunFolder = (folder: string, error: unknown): string => {
   return unprotectedRuntimeFolder(folder)
 }
 const runFolder = (name: string): string => {
-  const runtime = process.env.XDG_RUNTIME_DIR
+  const folder = runtimeAddressFolder()
   if (process.platform === 'win32') {
-    const folder = runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board')
     try {
       return privateRuntimeFolder(folder, [name])
     } catch (error) {
       return readOnlyRunFolder(folder, error)
     }
   }
-  if (runtime && isOwnFolder(runtime)) return runtime
-  const own = join(homedir(), '.cache', 'agent-board')
+  if (folder === process.env.XDG_RUNTIME_DIR) return folder
   try {
-    mkdirSync(own, { recursive: true, mode: 0o700 })
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
   } catch {}
-  return own
+  return folder
 }
 
 // Where a running page leaves its address, so the next `--serve` opens that page instead of a
@@ -2169,7 +2484,7 @@ const serveFile = (): string => {
   const name = addressFileName(board(path))
   return (served = join(runFolder(name), name))
 }
-const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (args.includes('--mcp') ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))
+const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (hasAnyFlag(['--mcp', '--send']) ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))
 const settingsDataDir = (): string => {
   const home = resolve(flag('--home') ?? homedir())
   return resolve(flag('--data-dir') ?? BAKED.codexRoot ?? join(home, '.agent-board'))
@@ -2180,7 +2495,7 @@ const script = process.argv[1] ?? ''
 let builtValue: string | undefined
 const built = (): string => {
   if (builtValue !== undefined) return builtValue
-  if (args.includes('--status')) return (builtValue = '')
+  if (hasFlag('--status')) return (builtValue = '')
   try {
     const text = readFileSync(script, 'utf8')
     const cut = text.indexOf('\n')
@@ -2254,7 +2569,18 @@ const requestOpenLink = async (address: string): Promise<LinkAnswer> => {
 
 // This process's one way to start a window, so a test that stands in for the browser has one place
 // to do it.
-const launchHere = (url: string, asApp: boolean): Promise<boolean> => new Promise<boolean>(done => openInBrowser(url, done, asApp))
+// A stand-in may still answer true or false, for 'started' and 'failed'.
+const launchHere = (url: string, asApp: boolean): Promise<LaunchResult> => new Promise<LaunchResult>(done => openInBrowser(url, (result: LaunchResult | boolean) => done(result === true || result === 'started' ? 'started' : result === 'unknown' ? 'unknown' : 'failed'), asApp))
+
+// The command's wait for the board's /api/open: a test shortens it, a person's environment cannot.
+const openWaitMs = (fallback: number): number => {
+  const ms = Number(process.env.AGENT_BOARD_OPEN_WAIT_MS)
+  return process.env.AGENT_BOARD_TEST_PID && Number.isInteger(ms) && ms > 0 ? ms : fallback
+}
+
+// A request the board refused never reached it; any other error came after the board may have
+// taken it and started a launcher, so the command does not launch a second window (#2141).
+const isRefused = (error: unknown): boolean => (error as { cause?: { code?: unknown } } | null)?.cause?.code === 'ECONNREFUSED'
 
 // What asking the board for a window came to. 'redeemed': the window loaded the board's code, so
 // the person sees the page. 'launched': a launcher said yes, but nothing has loaded the page (yet).
@@ -2274,8 +2600,9 @@ const launchThroughBoard = async (address: string, canLaunchHere: boolean): Prom
       method: 'POST',
       headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
       // `waitRedeem`: the board waits for the window to load its code, and says whether it did.
-      body: JSON.stringify({ asApp: true, waitRedeem: true }),
-      signal: AbortSignal.timeout(20_000),
+      // `skipIfLaunching`: a launch already under way is not doubled (#2141).
+      body: JSON.stringify({ asApp: true, waitRedeem: true, skipIfLaunching: true }),
+      signal: AbortSignal.timeout(openWaitMs(20_000)),
     })
     if (answer.ok) {
       const reply = (await answer.json()) as { isOpen?: unknown; hasTried?: unknown; isRedeemed?: unknown }
@@ -2288,33 +2615,38 @@ const launchThroughBoard = async (address: string, canLaunchHere: boolean): Prom
       return 'busy'
     } else await answer.arrayBuffer().catch(() => undefined)
   } catch (error) {
-    // The board took the request and is still waiting on its launcher: a window may be on its way.
-    if (error instanceof Error && error.name === 'TimeoutError') return 'launched'
+    // The board took the request and is still waiting on its launcher, or the answer was lost on
+    // the way: a window may be on its way.
+    if (!isRefused(error)) return 'launched'
   }
   if (!canLaunchHere) return 'failed'
   const own = await requestOpenLink(address)
   if (own.kind === 'busy') return own.isBoardBusy ? 'busy' : 'nolink'
   if (own.kind !== 'ok') return 'failed'
-  return (await launchHere(own.url, true)) ? 'launched' : 'failed'
+  return (await launchHere(own.url, true)) === 'failed' ? 'failed' : 'launched'
 }
 
 // A page from before one-use links, kept because a reply may be on its way: it opens as it did
 // before, through that board's own opener or this process's, which gets its address with the
 // token. Nothing of that address is printed.
-const launchOlderPage = async (address: string): Promise<boolean> => {
+// 'unknown': the board took the request and has not answered (still launching, or the answer was
+// lost), so this process does not open a second window.
+const launchOlderPage = async (address: string): Promise<LaunchResult> => {
   try {
     const answer = await fetch(`http://127.0.0.1:${new URL(address).port}/api/open`, {
       method: 'POST',
       headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
       body: JSON.stringify({ asApp: true }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(openWaitMs(15_000)),
     })
     if (answer.ok) {
       const reply = (await answer.json()) as { isOpen?: unknown; hasTried?: unknown }
-      if (reply.isOpen === true) return true
-      if (reply.hasTried === true) return false
+      if (reply.isOpen === true) return 'started'
+      if (reply.hasTried === true) return 'failed'
     } else await answer.arrayBuffer().catch(() => undefined)
-  } catch {}
+  } catch (error) {
+    if (!isRefused(error)) return 'unknown'
+  }
   return launchHere(address, true)
 }
 
@@ -2346,11 +2678,13 @@ const ping = async (running: Running, waitMs = 1500): Promise<Record<string, unk
   }
 }
 
-// A board page counts as an open window only if it reported itself visible within this long. A visible page keeps a
-// board request open, and the server counts a waiting page as having asked just now (#359); a hidden or minimized one
-// does not count, so opening the board then shows a window (#265). Only a test process may shorten it.
-const PAGE_OPEN_MS = (): number => (process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_PAGE_OPEN_MS) > 0 ? Math.min(Number(process.env.AGENT_BOARD_PAGE_OPEN_MS), 10_000) : 10_000)
-// 'open': a page reported itself in front lately. 'unkeyed': one did, but a host is asking for
+// A board page counts as an open window when it asked within this long, in sight or not (#2141): a page keeps a board
+// request open, and the server counts a waiting page as having asked just now (#359); a hidden one still asks. The run
+// brings it forward instead of opening a second window. A board from before #2141 reports no pageHeardAgo: there only a
+// page that reported itself visible within 10 s counts (#265). Only a test process may shorten either limit.
+const PAGE_OPEN_MS = (limit = 10_000): number => (process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_PAGE_OPEN_MS) > 0 ? Math.min(Number(process.env.AGENT_BOARD_PAGE_OPEN_MS), limit) : limit)
+const PAGE_HEARD_MS = 150_000
+// 'open': a page asked lately, in sight or not. 'unkeyed': one did, but a host is asking for
 // approvals and that page cannot answer them (opened from the printed address, or reloaded, which
 // drops its secret), so the board is asked to open one that can (D3, #1318). Over SSH the board opens
 // nothing, so an open page counts as open. 'none': no page.
@@ -2358,60 +2692,67 @@ type PageState = 'none' | 'open' | 'unkeyed'
 const openPageState = async (server: RunningServer): Promise<PageState> => {
   if (server.isNew) return 'none'
   const answer = await ping({ pid: 0, port: server.port, url: server.url, path: '', built: '' })
-  if (answer === null || answer === 'silent' || typeof answer.pageAgo !== 'number' || answer.pageAgo < 0 || answer.pageAgo >= PAGE_OPEN_MS()) return 'none'
+  if (answer === null || answer === 'silent') return 'none'
+  const isHeard = typeof answer.pageHeardAgo === 'number'
+  const ago = isHeard ? answer.pageHeardAgo : answer.pageAgo
+  if (typeof ago !== 'number' || ago < 0 || ago >= PAGE_OPEN_MS(isHeard ? PAGE_HEARD_MS : 10_000)) return 'none'
   return answer.wantsKeyedPage === true && !(process.env.SSH_CONNECTION || process.env.SSH_TTY) ? 'unkeyed' : 'open'
 }
 
 // Send to Codex is on unless the page was started with `--no-codex-send`: the live run of 2026-11-15 showed an approval in a
 // delivered turn reaching the person's own Codex window (docs/validation/2026-11-15-codex-send-default-live.md, #318).
 // `--codex-send`, the switch from before, is still accepted and changes nothing; with both, the receiver is off.
-const isCodexSendOn = (): boolean => !args.includes('--no-codex-send')
+const isCodexSendOn = (): boolean => !hasFlag('--no-codex-send')
 // The Codex program the receiver runs (#318): AGENT_BOARD_CODEX_BIN when it names one by full path (set to anything else, it
 // turns the receiver off), else the one on PATH. A test run (it sets AGENT_BOARD_TEST_PID) finds none unless it names its own,
 // so it never reaches the real ~/.codex.
 const codexReceiverExecutable = (): string | null => {
   if (!isCodexSendOn()) return null
+  // Every Codex the board starts runs in the data folder, and one it finds inside the folder it was started in, or above it, is not used (#2195).
+  useDataFolder(settingsDataDir())
   const given = process.env.AGENT_BOARD_CODEX_BIN
   if (given !== undefined) return explicitCodexExecutable(given)
-  return process.env.AGENT_BOARD_TEST_PID === undefined ? resolveCodexExecutable() : null
+  if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
+  return findProgram('codex', { searches: [[resolveCodexExecutable, {}]] }) ?? null
 }
-// The Codex desktop app conversations (#557): Codex rows the board has not read as ended whose history file names the
-// desktop app as where they began (`originator`, read by readSessionMeta), each with the folder it runs in (the row's own,
-// else the same record's `cwd`, read by readSessionFolder; nothing else of the file). Each conversation's answer is kept
-// once known; one whose file is not found or not readable is looked up again a minute later. A test run looks only in a
-// Codex home it names, never in the real ~/.codex.
-const appThreads = new Map<string, { isApp: boolean; dir: string | null; at: number }>()
-const APP_LOOKUP_AGAIN_MS = 60_000
+// The Codex home the background-resume receivers read conversations' history in. A test run looks only in one it names, never
+// in the real ~/.codex.
 const appCodexHome = (): string | null => {
   const given = flag('--codex-dir') ?? process.env.CODEX_HOME
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.codex') : null
 }
-const codexAppThread = (home: string, id: string, now: number): { isApp: boolean; dir: string | null } => {
-  const known = appThreads.get(id)
-  if (known !== undefined && (known.at < 0 || now - known.at < APP_LOOKUP_AGAIN_MS)) return known
-  const file = findSessionFile(home, id)
-  const meta = file === null ? null : readSessionMeta(file, id)
-  const isApp = meta?.originator === CODEX_APP_ORIGINATOR
-  // A file read whole settles the answer for good (at -1); a missing or unreadable one is asked again later.
-  const found = { isApp, dir: isApp && file !== null ? readSessionFolder(file, id) : null, at: meta === null ? now : -1 }
-  appThreads.set(id, found)
-  return found
-}
-const codexAppSessions = (path: string): (() => CodexAppSession[]) | undefined => {
+const codexSessions = (path: string): ReturnType<typeof createCodexSessions> | undefined => {
   const home = appCodexHome()
+  return home === null ? undefined : createCodexSessions({ home, read: () => readFileSync(path, 'utf8') })
+}
+// The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
+// anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
+// so the package's own script beside it is run by Node instead. A test run finds none unless it names its own.
+const openclawExecutable = (): string | null => {
+  const given = process.env.AGENT_BOARD_OPENCLAW_BIN
+  if (given !== undefined) return isAbsolute(given) && isRegularFile(given) ? given : null
+  if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
+  if (process.platform !== 'win32') return onPath('openclaw', [''])
+  const exe = onPath('openclaw', ['.exe'])
+  if (exe !== null) return exe
+  const cmd = onPath('openclaw', ['.cmd'])
+  const script = cmd === null ? null : join(dirname(cmd), 'node_modules', 'openclaw', 'openclaw.mjs')
+  return script !== null && isRegularFile(script) ? script : null
+}
+// The OpenClaw state folder its transcripts are in: `--openclaw-dir`, else OPENCLAW_STATE_DIR, else ~/.openclaw (a test run
+// looks only in one it names). Only a folder `--openclaw-dir` names is handed on to the runs.
+const openclawHome = (): string | null => {
+  const given = flag('--openclaw-dir') ?? process.env.OPENCLAW_STATE_DIR
+  if (given) return resolve(given)
+  return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
+}
+// The OpenClaw sessions the board has not read as ended, as the plugin's reports list them.
+const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(readFileSync(path, 'utf8'))
+const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
+  const home = openclawHome()
   if (home === null) return undefined
-  return () => {
-    const now = Date.now()
-    return parseProgress(readFileSync(path, 'utf8')).flatMap(project => project.tasks.flatMap(task => {
-      const auto = task.auto
-      if (auto?.agent !== 'codex' || auto.state === 'ended') return []
-      const id = auto.resume ?? auto.session
-      const found = codexAppThread(home, id, now)
-      const dir = auto.dir ?? found.dir
-      return found.isApp && dir ? [{ id, dir }] : []
-    }))
-  }
+  return { sessions: openclawSessions(path), executable: openclawExecutable(), home, ...(flag('--openclaw-dir') ? { stateDir: resolve(flag('--openclaw-dir') as string) } : {}) }
 }
 // The detached Windows child reports startup failures through a private file too; redirecting
 // its standard handles would make Start-Process inherit the caller's extra pipes again.
@@ -2440,12 +2781,14 @@ const storeFailureCode = (error: unknown): string => {
 }
 
 const serveChild = (): void => {
+  // The server starts Codex for the person who opened the board: from the data folder, by a file the start check allows.
+  permitStarts()
   // Resolve the protected address before asynchronous callbacks can run.
   const file = serveFile()
   // A child that could not protect the folder cannot start a page: its address file would
   // be unprotected. The parent reuses a running page itself; a child on its own refuses.
   if (runtimeUnprotected) throw runtimeFolderFailure()
-  const requestedPort = args.includes('--port') ? parseServePort(flag('--port')) : 0
+  const requestedPort = hasFlag('--port') ? parseServePort(flag('--port')) : 0
   if (requestedPort === null) {
     serveChildError(`PORT_INVALID ${flag('--port') ?? ''}\n`)
     process.exitCode = 1
@@ -2468,7 +2811,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
-      allowResume: args.includes('--allow-resume'),
+      allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
       isDefaultMessagesDirectory: flag('--messages-dir') === undefined,
@@ -2481,24 +2824,26 @@ const serveChild = (): void => {
         // names a shorter wait for its stand-in daemon (`testUnloadMs`).
         unloadMs: testUnloadMs(process.env, process.ppid),
         clients: testClients(process.env, process.ppid),
-        appSessions: codexAppSessions(path),
+        ...(() => { const lists = codexSessions(path); return lists === undefined ? {} : { appSessions: lists.app, cliSessions: lists.cli } })(),
         // Only a home `--codex-dir` names is handed on: without it the run keeps the CODEX_HOME of this environment, or none.
         ...(flag('--codex-dir') ? { appHome: resolve(flag('--codex-dir') as string) } : {}),
       },
+      ...(() => { const openclaw = openclawReceiverOptions(path); return openclaw === undefined ? {} : { openclaw } })(),
       reports: (isFresh = true) => {
         // A page snapshot follows its synchronous view read. Handoff requests
         // still read current bytes instead of accepting an older page's baseline.
-        const projects = !isFresh && progressProjectCache !== null ? progressProjectCache.projects : parseProgress(read(path))
-        return projects.flatMap(project => project.tasks.flatMap(task => task.auto === null ? [] : [{ agent: task.auto.agent, session: task.auto.resume ?? task.auto.session, updated: task.auto.updated }]))
+        const projects = !isFresh && progressProjectCache !== null ? progressProjectCache.projects : parseProgress(readFresh(path))
+        return projects.flatMap(project => project.tasks.flatMap(task => task.auto === null ? [] : [{ agent: task.auto.agent, session: task.auto.resume ?? task.auto.session, updated: task.auto.updated, ...(task.auto.dir ? { dir: task.auto.dir } : {}) }]))
       },
       get s() { return s },
       port: requestedPort,
-      ping: { path, built: built(), get lang() { return defaultLang() }, dataDirectory: settingsDataDir(), idleMs: idleMs(), staleMs: staleTimeoutMs(), allowResume: args.includes('--allow-resume'), codexSend: isCodexSendOn(), noCodexSend: args.includes('--no-codex-send'), messagesDirectory: messagesDirectory() },
+      ping: { path, built: built(), get lang() { return defaultLang() }, dataDirectory: settingsDataDir(), idleMs: idleMs(), staleMs: staleTimeoutMs(), allowResume: hasFlag('--allow-resume'), codexSend: isCodexSendOn(), noCodexSend: hasFlag('--no-codex-send'), messagesDirectory: messagesDirectory() },
       // Every page request starts by reading the board.
       view: freshView,
       // An open board request is answered when progress.md or the hooks' inbox changes (#359).
-      watch: { progress: path, inbox: join(dirname(path), 'progress-inbox') },
-      pending: (isFresh = true) => pending(undefined, isFresh),
+      watch: { progress: path, inbox: join(dirname(path), 'progress-inbox'), isOwn: isOwnWrite },
+      // The poll's second look at the inbox, after its view, reads what that view kept (#254).
+      pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,
       undo: undoLastPress,
       undoToken: () => lastUndo?.token ?? null,
@@ -2515,17 +2860,26 @@ const serveChild = (): void => {
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
-      sweep: () => { tidyCount(false, true); moveOldMonths() },
+      sweep: () => { tidyCount(false, true); moveOldMonths(); trimQuestionFiles(Date.now()) },
       // Tests can shorten the hourly interval without changing the sweep rules.
       sweepMs: Number.isInteger(Number(process.env.AGENT_BOARD_SWEEP_MS)) && Number(process.env.AGENT_BOARD_SWEEP_MS) >= 10 && Number(process.env.AGENT_BOARD_SWEEP_MS) <= 3_600_000 ? Number(process.env.AGENT_BOARD_SWEEP_MS) : 3_600_000,
       // The page names a file it could not read or write the way the terminal board does, for a
       // press and for the board it shows. The page is answered, so the exit code and stderr are
       // left alone. File labels and reasons stay the same on local and network pages.
-      failure: (error, isLan) => (error instanceof BoardFileError ? storageNote(error, isLan) : null),
+      failure: (error, isLan) => error instanceof BoardFileError
+        ? error.isSharedLockBlocked ? s.sharedLockBusy : storageNote(error, isLan)
+        : null,
+      repairLock: () => {
+        const result = repairSharedLock(doctorLockContext())
+        if (result.status === 'repaired') isSharedLockBlocked = false
+        return result
+      },
       idleMs: idleMs(),
       // The page that can answer approvals is the one the board opens itself (D3, #1318).
       // A board that opens no window where it runs says it tried nothing, so the caller opens the page.
-      open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : new Promise<boolean>(done => openInBrowser(url, done, asApp))),
+      open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : new Promise<LaunchResult>(done => openInBrowser(url, done, asApp))),
+      // A test shortens the wait for the window to load its link; a person's environment cannot.
+      openRedeemMs: process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) > 0 ? Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) : undefined,
       // An approval answered on the board: a line marked apart from finished steps, with the
       // command's hash and first words only.
       journal: entry => {
@@ -2549,6 +2903,12 @@ const serveChild = (): void => {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') serveChildError(`${error instanceof RuntimeFolderTimeoutError || isTimeout(error) ? s.serveRuntimeCheckTimeout : isDenied ? s.serveRuntimeDenied : s.serveRuntimePrivate}\n`)
           return false
         }
+        // A connector remove that takes this page's board script hands the stop to a child that looks for this record once
+        // (#2146). A page still starting writes its record after that look, so it looks for its own script now, after the record
+        // is out, and does not start when the script is gone: the remove takes the script before its child looks, so either the
+        // child finds this record or this look finds the script gone (#2415). Only a missing script counts, as for the remove; the
+        // record goes with the stop, before any address is announced.
+        if (isAbsolute(script) && isGone(script)) return false
         const ready = flag('--ready-file')
         if (process.platform === 'win32' && ready !== undefined) {
           // Only a pre-created file in this board's private folder may carry the token. A launcher
@@ -2602,7 +2962,7 @@ const routesStandIn = (): ReceiverRoutes[] | undefined => {
 }
 
 // Whether replacing this running server will listen on a different port, so the old page may stay open briefly to report the move (#1335).
-const replacementMove = (running: Running): boolean => !args.includes('--port') || parseServePort(flag('--port')) !== running.port
+const replacementMove = (running: Running): boolean => !hasFlag('--port') || parseServePort(flag('--port')) !== running.port
 
 // The page at that address is asked to close, and whether it agreed is answered. It refuses while
 // a reply is on its way (and then stops by itself once idle). Its file goes only when it agreed,
@@ -2646,7 +3006,8 @@ const keptPage = async (file: string): Promise<Running | null> => {
 // `replaced`: what one launch (`ensureServer`) learns of the pages it lets go of, in its first lookup or a retry (#318).
 // `isStopping`: `stop` takes this copy's page for this file whatever it was started with; the launch settings decide only
 // whether a new start may reuse a page, so `stop --no-codex-send` must not close a page with Send to Codex on and then
-// say none was running (#318).
+// say none was running (#318). It also takes a page of an older build for the same board file: `stays` would already ask that
+// page to close once, and `stopBoard` would then ask it again and say it did not stop (#2435).
 const runningPage = async (isStarting = false, isReplacing = false, replaced?: { isCodexSendOff: boolean }, isStopping = false): Promise<{ page: Running; isKept: boolean; idleMs?: number | undefined } | null> => {
   const running = readRunning()
   if (running === null) {
@@ -2663,9 +3024,13 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   const answer = first !== null && first !== 'silent' ? first : isRunning(running.pid) ? await ping(running, 5000) : first
   // An idle preference must not close a page that may hold an unsent reply.
   const requestedStale = staleTimeoutMs()
+  // A run that cannot read its own script cannot tell its build from the board's (#2141): an empty digest is never the
+  // same build, and the board is not asked to close for it either, or every run would replace the board while the
+  // script stays unreadable. The board that answers is kept, and the run says why.
+  if (built() === '' && answer !== null && (answer !== 'silent' || isRunning(running.pid))) return { page: running, isKept: true }
   // Send to Codex (#318): a plain command keeps a page whether its receiver is on or off, so `/agent-board` never ends a page the
   // person turned it off for; `--codex-send` asks for a page with it on, `--no-codex-send` for one with it off.
-  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && answer.built === built() && (isStopping || ((!args.includes('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === args.includes('--allow-resume') && (args.includes('--no-codex-send') ? answer.codexSend === false : !args.includes('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
+  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && (isStopping || (built() !== '' && answer.built === built() && (!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
   if (await stays(running, serveFile(), isReplacing && replacementMove(running))) return { page: running, isKept: true }
   if (replaced !== undefined && answer !== null && answer !== 'silent' && answer.noCodexSend === true) replaced.isCodexSendOff = true
   return null
@@ -2788,7 +3153,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
     }
     throw runtimeFolderFailure()
   }
-  if (args.includes('--port')) {
+  if (hasFlag('--port')) {
     const requestedPort = parseServePort(flag('--port'))
     if (requestedPort === null) {
       if (failure !== undefined) failure.invalidPort = flag('--port') ?? ''
@@ -2805,7 +3170,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
   // receiver back on (#318). It is this launch's own, so a long-running command (`--watch`) never carries it to a later
   // launch. A page of a build before #318 does not report `noCodexSend`, so its replacement has the receiver on.
   const replaced = { isCodexSendOff: false }
-  const codexSwitch = (): string[] => (args.includes('--no-codex-send') || (replaced.isCodexSendOff && !args.includes('--codex-send')) ? ['--no-codex-send'] : [])
+  const codexSwitch = (): string[] => (hasFlag('--no-codex-send') || (replaced.isCodexSendOff && !hasFlag('--codex-send')) ? ['--no-codex-send'] : [])
   const found = await runningPage(false, true, replaced)
   if (found !== null) {
     await refreshServerPackage(found.page.url)
@@ -2815,8 +3180,8 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
     const value = flag(name)
     return value === undefined ? [] : [name, value]
   })
-  if (args.includes('--allow-resume')) rest.push('--allow-resume')
-  if (args.includes('--codex-send')) rest.push('--codex-send')
+  if (hasFlag('--allow-resume')) rest.push('--allow-resume')
+  if (hasFlag('--codex-send')) rest.push('--codex-send')
   // The child runs with cwd set to the board's folder, so a relative path would resolve
   // against the board's folder instead of this command's folder. Pass the board and the
   // messages folder the parent resolved, as absolute paths, so the child serves the same
@@ -2849,6 +3214,8 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
   delete handed[MESSAGE_FOLDER_ENV]
   if (handoff !== undefined) handed[RUNTIME_FOLDER_ENV] = handoff
   if (messageHandoff !== undefined) handed[MESSAGE_FOLDER_ENV] = messageHandoff
+  // The server runs in the board's folder; the folder the person started in goes along, so the Codex it finds is checked against that one.
+  handed.AGENT_BOARD_STARTED_IN = startedIn
   const childEnv = serverMemoryEnv(handed)
   const startPage = async (): Promise<{ url: string | null; stderr: string; readyBy: number }> => {
     // In the board's own folder, not the agent's, so the server holds no project folder open.
@@ -2905,7 +3272,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         for (const name of [ready, err]) { try { unlinkSync(name) } catch {} }
       }
     }
-    const child = spawn(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', ...rest, ...codexSwitch()], { cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
+    const child = startOwnAsync(script, ['--serve-child', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-16_384) })
     // The child prints its address once it listens; it exits at once when it cannot.
@@ -2954,6 +3321,9 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
     // first, this page stopped before that one had written its address, so it is given the
     // few seconds a page takes to start.
     const storeCode = /^MESSAGE_STORE_FAILED ([A-Z][A-Z0-9_]{0,63})\r?$/m.exec(stderr)?.[1]
+    // Windows can refuse a message claim just written for longer than the claim's own waits (a virus
+    // scanner, a slow computer): that start is tried again like one that met another start (#620).
+    const isContended = storeCode === 'MESSAGE_STORE_IN_USE' || storeCode === 'MESSAGE_STORE_CLAIM_BLOCKED'
     const lock = join(messagesDirectory(), 'server.lock')
     let held = ''
     if (storeCode === 'MESSAGE_STORE_IN_USE' && flag('--messages-dir') === undefined) {
@@ -3008,15 +3378,15 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         if (settled.kind === 'unproven') unproven = pid
       }
     }
-    const until = refused !== undefined || exiting !== undefined ? performance.now() : storeCode === 'MESSAGE_STORE_IN_USE' ? Math.min(deadline, performance.now() + (held ? 10_000 : 2_000)) : readyBy
+    const until = refused !== undefined || exiting !== undefined ? performance.now() : isContended ? Math.min(deadline, performance.now() + (held ? 10_000 : 2_000)) : readyBy
     for (;;) {
       const other = await runningPage(true, false, replaced)
       // The server it reuses may predate this launcher: tell it the package before returning its URL.
       if (other !== null) { await refreshServerPackage(other.page.url); return { result: { url: other.page.url, port: other.page.port, isKept: other.isKept, isNew: false, idleMs: other.idleMs } } }
       if (performance.now() >= until) break
       // A protected Windows address may still be publishing within this launch deadline.
-      if (storeCode !== 'MESSAGE_STORE_IN_USE' && (process.platform !== 'win32' || !existsSync(file))) break
-      await new Promise(done => setTimeout(done, storeCode === 'MESSAGE_STORE_IN_USE' ? 100 : 50))
+      if (!isContended && (process.platform !== 'win32' || !existsSync(file))) break
+      await new Promise(done => setTimeout(done, isContended ? 100 : 50))
     }
     if (held === '' && storeCode === 'MESSAGE_STORE_IN_USE' && flag('--messages-dir') === undefined) {
       try { held = readFileSync(lock, 'utf8') } catch { held = '' }
@@ -3046,7 +3416,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
       // It may be gone because its hub stopped meanwhile; another --serve's page may still be starting.
       // The next try waits for that page; the same pid (put back, or never moved) is not tried again.
       if (isMoved || isTaken(lock, held)) return again()
-    } else if (storeCode === 'MESSAGE_STORE_IN_USE' && flag('--messages-dir') === undefined) {
+    } else if (isContended && flag('--messages-dir') === undefined) {
       // Collision in claims or another start is in flight: back off with randomized jitter, then retry or wait for its page
       await new Promise(done => setTimeout(done, Math.floor(Math.random() * 150) + 50))
       const afterWait = await waitForPublishedRecord(file, () => runningPage(true, false, replaced), deadline)
@@ -3079,7 +3449,7 @@ const isSshHere = (): boolean => Boolean(process.env.SSH_CONNECTION || process.e
 
 // A window may be started here unless the person asked for none, or the terminal is remote: over
 // SSH a window would open on the other computer, not in front of the person.
-const mayLaunchHere = (): boolean => !args.includes('--no-open') && !isSshHere()
+const mayLaunchHere = (): boolean => !hasFlag('--no-open') && !isSshHere()
 
 const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   const failure: ServeFailure = {}
@@ -3090,13 +3460,18 @@ const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   if (link.kind === 'busy') return { kind: 'refused', server, note: s.serveBusy, isBusy: link.isBoardBusy }
   if (link.kind === 'unsupported') {
     // A page from before one-use links is kept, never restarted: a reply may be on its way.
-    if (mayLaunch && (await launchOlderPage(server.url))) return { kind: 'opened', server }
+    // An unknown launch is not called opened: no window is known, and there is no link to print.
+    if (mayLaunch && (await launchOlderPage(server.url)) === 'started') return { kind: 'opened', server }
     return { kind: 'refused', server, note: s.serveKeptNoLink, isBusy: false }
   }
   if (!mayLaunch) return { kind: 'link', server, url: link.url, hint: 'plain' }
-  // A page in front: no second window, and the link is there in case it is not the person's.
+  // An open page: no second window, it is brought forward, and the link is there in case it is not
+  // the person's.
   const page = await openPageState(server)
-  if (page === 'open') return { kind: 'link', server, url: link.url, hint: 'already' }
+  if (page === 'open') {
+    await bringForward(server.url)
+    return { kind: 'link', server, url: link.url, hint: 'already' }
+  }
   const launch = await launchThroughBoard(server.url, page === 'none')
   if (launch === 'busy' || launch === 'nolink') return { kind: 'refused', server, note: s.serveBusy, isBusy: launch === 'busy' }
   if (launch === 'redeemed') return { kind: 'opened', server }
@@ -3104,6 +3479,47 @@ const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   if (page === 'unkeyed') return { kind: 'link', server, url: link.url, hint: 'already' }
   // A board a test started opens no window, so there is no browser to name.
   return { kind: 'link', server, url: link.url, hint: isNoWindowHere() ? 'plain' : 'none' }
+}
+
+// Brings the board's open window forward, on Windows only (#2141): macOS and Linux print the
+// already-open link and start no window. The board hands its pages a fresh mark for their title,
+// and a PowerShell run (hooks/board-dock.ts, frontWindowScript) restores the window that holds it.
+// Whether a window came forward or not, the run prints the same line with its link. A test process
+// runs no PowerShell: AGENT_BOARD_TEST_FRONT names the program that stands in for it, if any.
+const FRONT_WAIT_MS = 3000
+const bringForward = async (address: string): Promise<void> => {
+  if (process.platform !== 'win32') return
+  const isTest = Boolean(process.env.AGENT_BOARD_TEST_PID)
+  const standIn = isTest ? process.env.AGENT_BOARD_TEST_FRONT : undefined
+  if (isTest && !standIn) return
+  let mark: unknown
+  try {
+    const answer = await fetch(`http://127.0.0.1:${new URL(address).port}/api/front`, {
+      method: 'POST',
+      headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(3000),
+    })
+    // A board from before #2141 has no such route: nothing is brought forward.
+    if (answer.ok) mark = ((await answer.json()) as { mark?: unknown }).mark
+    else await answer.arrayBuffer()
+  } catch { return }
+  // A page between two requests puts the mark up with its next one, so the lookup waits for it
+  // (FRONT_WAIT_MS); one that never does (frozen, asleep) leaves the link as the way in.
+  if (typeof mark !== 'string' || !/^[0-9a-f]{12}$/.test(mark)) return
+  const shown = mark
+  const limitMs = isTest && Number(process.env.AGENT_BOARD_FRONT_MS) > 0 ? Number(process.env.AGENT_BOARD_FRONT_MS) : FRONT_WAIT_MS + 4000
+  await new Promise<void>(done => {
+    try {
+      const child = standIn
+        ? startOwnAsync(standIn, [shown], { stdio: 'ignore', windowsHide: true })
+        : startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true })
+      // A run that finds no window, fails or is stopped at the limit leaves the link as the way in.
+      watchStartLaunch(child, () => done(), { timers: realTimers, limitMs })
+    } catch {
+      done()
+    }
+  })
 }
 
 const sshHintOf = (url: string): string => s.serveSshHint(pagePortOf(url), sshTargetOf(process.env), url)
@@ -3116,19 +3532,30 @@ const linkNote = (url: string, hint: LinkHint): string =>
         : hint === 'none' ? s.serveBrowserNone(url)
           : s.boardPageLink(url)
 
+// The first line on a terminal (#2141), before the board is started or reached, so a cold start is
+// not silent. Only where a window may open; an agent's tool, a pipe or a log keeps one bare line.
+const sayOpening = (): void => {
+  if (mayLaunchHere() && process.stdout.isTTY === true) process.stdout.write(`${s.boardPageOpening}\n`)
+}
+
 // Prints the board, then the address of its page, started in the background if no page of this
 // copy is running yet (and opened in the browser then, unless --no-open). It returns at once, so
 // an agent's command tool is not left waiting on the server.
+// Why a running board was kept: a reply on its way, or this run could not read its own script to compare builds.
+const keptNote = (): string => built() === '' ? s.serveKeptUnreadable : s.serveKept
+
 const serveBoard = async (): Promise<void> => {
   const requestedIdle = idleMs()
   // A --stale-ms that is not a positive number stops here with INVALID_STALE_MS, before any page starts.
   staleTimeoutMs()
   // `--serve` is what older command files and scripts still run: it opens the page like the plain
   // command and prints no text board before the address (#868). `--quiet-board` is now a no-op.
+  sayOpening()
   const opened = await openBoard(mayLaunchHere())
   const actualIdle = opened.server?.idleMs
-  const idleNote = actualIdle !== undefined && actualIdle !== requestedIdle ? `${actualIdle === 0 ? s.serveIdle : s.serveIdleTimed(actualIdle / 60_000)}\n` : ''
-  const prefix = `\n${opened.server?.isKept === true ? `${s.serveKept}\n` : ''}${idleNote}`
+  // A running page that keeps another idle limit says so; one with no limit says nothing (#2144).
+  const idleNote = actualIdle !== undefined && actualIdle > 0 && actualIdle !== requestedIdle ? `${s.serveIdleTimed(actualIdle / 60_000)}\n` : ''
+  const prefix = `\n${opened.server?.isKept === true ? `${keptNote()}\n` : ''}${idleNote}`
   if (opened.kind === 'refused') {
     // A script that checks the exit status must not read success (#1292).
     process.exitCode = 1
@@ -3143,7 +3570,7 @@ const serveBoard = async (): Promise<void> => {
   }
   // The phone's address does not depend on a local link: an older page still hands it over. A busy
   // board hands out nothing, so the person runs the command again in a moment.
-  if (args.includes('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
+  if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
 // The terminal board's `o`: one line, so no two addresses run together on its screen.
@@ -3158,23 +3585,72 @@ const openPage = async (): Promise<{ note: string; isOpen: boolean }> => {
 }
 
 const openPageSurface = async (): Promise<void> => {
+  sayOpening()
   const opened = await openBoard(mayLaunchHere())
+  // A window on a kept page shows that page, not this copy's: say so, as --serve does. A run that cannot read its own
+  // script says so on every way in (#2141, row 31); a board reused without its address record (#1304) is not called
+  // kept on a link, as before.
+  const kept = opened.kind !== 'refused' && opened.server.isKept ? `${keptNote()}\n` : ''
+  const keptOnLink = built() === '' ? kept : ''
   if (opened.kind === 'refused') {
     process.exitCode = 1
     process.stdout.write(`${opened.note}\n`)
   } else if (opened.kind === 'opened') {
-    // A window on a kept page shows that page, not this copy's: say so, as --serve does.
-    process.stdout.write(`${opened.server.isKept ? `${s.serveKept}\n` : ''}${s.boardPageWindowOpened}\n`)
+    process.stdout.write(`${kept}${s.boardPageWindowOpened}\n`)
   } else if (isSshHere()) {
     // Over SSH the address is on the remote computer: how to forward its port comes first, so the
     // address stays the last line an agent shows (#1283).
-    process.stdout.write(`${sshHintOf(opened.url)}\n${opened.url}\n`)
+    process.stdout.write(`${keptOnLink}${sshHintOf(opened.url)}\n${opened.url}\n`)
   } else {
-    process.stdout.write(`${linkNote(opened.url, opened.hint)}\n`)
+    process.stdout.write(`${keptOnLink}${linkNote(opened.url, opened.hint)}\n`)
   }
   // `--lan` without `--serve`: the phone's address follows, whatever happened here (#868), unless
   // the board said busy.
-  if (args.includes('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
+  if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
+}
+
+// `--stop-removed-page`: the page of the board a connector remove just took away, asked to close as `agent-board stop`
+// asks (#2146). A child of the remove runs it after the remove has replied: on Windows its read of the address record checks
+// the account and the access list, which can take longer than the plugin gives the remove. It only reads: no folder is made,
+// and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left alone.
+// The token goes only to 127.0.0.1 at the record's port, never through a redirect: the close is letGo's, without following
+// one, since the board that wrote the record is gone. A page that agrees has its record removed here too if it left it, as
+// letGo does; one that says no (409 while it sends a reply) keeps running, as every page did before this.
+const stopRemovedPage = async (): Promise<void> => {
+  try {
+    const file = join(runtimeAddressFolder(), addressFileName(board(path)))
+    const found = lstatSync(file)
+    if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return
+    const running = readRunning(file)
+    if (running === null || !isRunning(running.pid)) return
+    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
+    if (answer.ok) unlinkIf(file, () => readRunning(file)?.pid === running.pid)
+  } catch {}
+}
+
+// The remove hands the stop to a child of its own, so the stop's checks never hold the remove's reply past the plugin's
+// limit (#2146). The child gets this script on its input: the board script is gone, and the plugin's staged copy goes when
+// this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before. The child
+// runs in the temp folder, not beside progress.md: on Windows a process holds its working folder, and the person may
+// delete the project folder right after the remove. It gets no NODE_OPTIONS: Node looks for a preload named there by a
+// relative path or a package name in the working folder, so in the temp folder a preload of the worker's own folder is not
+// found and the child ends before it stops anything (#2414), and a file of that name that anyone who can write the temp
+// folder put there would run as the person (#2417). The script imports only node: modules, so the child needs no option.
+const handOffStop = async (code: string, progress: string): Promise<void> => {
+  try {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => (process.platform === 'win32' ? key.toUpperCase() : key) !== 'NODE_OPTIONS'))
+    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: tmpdir(), env, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    child.on('error', () => undefined)
+    const input = child.stdin
+    if (input !== null) {
+      input.on('error', () => undefined)
+      await new Promise<void>(done => {
+        const timer = setTimeout(() => { input.destroy(); done() }, 3000)
+        input.end(code, () => { clearTimeout(timer); done() })
+      })
+    }
+    child.unref()
+  } catch {}
 }
 
 const stopBoard = async (): Promise<void> => {
@@ -3311,12 +3787,7 @@ const boardJson = (days?: number, projectFilter?: string) => {
 }
 const json = (): void => {
   try {
-    const daysIndex = args.indexOf('--days')
-    let days: number | undefined
-    if (daysIndex !== -1) {
-      const nextArg = args[daysIndex + 1]
-      days = (nextArg === undefined || nextArg.startsWith('--')) ? 7 : Number(nextArg)
-    }
+    const days = hasFlag('--days') ? Number(flag('--days') ?? '7') : undefined
     const project = flag('--project')
     process.stdout.write(`${JSON.stringify(boardJson(days, project))}\n`)
   } catch (error) { jsonFailure(error) }
@@ -3332,7 +3803,7 @@ const runWatchTerminal = async (): Promise<void> => {
     const server = await ensureServer(failure)
     sshHint = `\n${mutedLine(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env)) : serveFailureNote(failure), options())}\n`
   }
-  let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: args.includes('--all') }
+  let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: hasFlag('--all') }
   // What is on the screen now: a redraw that would show the same writes nothing.
   let drawn: string | null = null
   const paintScreen = (text: string, focus: readonly [number, number] | null = null): void => {
@@ -3344,10 +3815,12 @@ const runWatchTerminal = async (): Promise<void> => {
     try {
       const shown = freshView()
       const turns = pending()
-      state = pinned(state, boardItems(shown, turns, state.isIdleOpen ?? false, state.isOlderOpen ?? false))
+      state = pinned(state, boardWatchItems(shown, turns, state, s, queuedMessaging(), routes))
       // The window follows the selected line, so a key never acts on a line off the screen.
       const { screen, focus } = boardLayout(shown, turns, state, s, { ...options(), agents: agentsHere(shown, turns) })
       paintScreen(`${screen}${sshHint}`, focus)
+      // An answer this read settled shows at once (#2431); the next read finds nothing to settle.
+      void settleOnRead(shown).then(changed => { if (changed) draw() })
     } catch (error) {
       paintScreen(`${failureNote(error)}\n`)
     }
@@ -3409,42 +3882,522 @@ const runWatchTerminal = async (): Promise<void> => {
   void refreshRoutes().then(isChanged => { if (isChanged) draw() })
 }
 
+const samePathKey = (a: string, b: string): boolean =>
+  process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b)
+
+const hasLiveStoreLock = (root: string): boolean => {
+  try {
+    const pid = readFileSync(join(root, 'server.lock'), 'utf8').trim()
+    return /^[1-9][0-9]*$/.test(pid) && isRunning(Number(pid))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    return true
+  }
+}
+
+const runningStoreServer = async (root: string): Promise<string | null> => {
+  if (!hasLiveStoreLock(root)) return null
+  const name = addressFileName(board(path))
+  const runtime = process.env.XDG_RUNTIME_DIR
+  let folder: string
+  try {
+    folder = process.platform === 'win32'
+      ? unprotectedRuntimeFolder(runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board'))
+      : (runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board'))
+  } catch {
+    return null
+  }
+  const running = readRunning(join(folder, name))
+  if (running === null) return null
+  const answer = await ping(running, 1000)
+  if (answer === null || answer === 'silent' || typeof answer.messagesDirectory !== 'string') return null
+  return samePathKey(answer.messagesDirectory, root) ? running.url : null
+}
+
+const checkMessageDirSafe = (root: string): void => {
+  try {
+    const info = lstatSync(root)
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('UNSAFE_MESSAGE_DIRECTORY')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
+const ensurePrivateMessageFolder = (root: string): void => {
+  checkMessageDirSafe(root)
+  const isDefault = flag('--messages-dir') === undefined
+  const isCreated = mkdirSync(root, { recursive: true, mode: 0o700 }) !== undefined
+  try {
+    const info = lstatSync(root)
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('UNSAFE_MESSAGE_DIRECTORY')
+    if (process.platform === 'win32' && (isCreated || isDefault)) {
+      try {
+        privateFolder(root, !isCreated)
+      } catch (error) {
+        throw new Error(isTimeout(error) ? 'ACL_CHECK_TIMEOUT' : 'MESSAGE_STORE_ACL', { cause: error })
+      }
+    }
+  } catch (error) {
+    if (isDefault && isCreated) try { rmdirSync(root) } catch {}
+    throw error
+  }
+}
+
+const readMessageState = (root: string, now: number): MessageState => {
+  checkMessageDirSafe(root)
+  const file = join(root, 'messages.json')
+  const found = readSettings(file)
+  if (found.kind === 'missing') return { messages: [], mailboxes: [] }
+  if (found.kind !== 'ok') throw new Error('UNSAFE_MESSAGE_FILE')
+  return expireMailboxes(parseMessageStore(found.text, now), now)
+}
+
+const replaceMessageFile = (from: string, to: string): void => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '')
+      if (attempt >= 4 || !['EPERM', 'EBUSY', 'EAGAIN'].includes(code)) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1))
+    }
+  }
+}
+
+const writeMessageState = (root: string, changed: MessageState, now: number, claim: ReturnType<typeof claimMessageStore>): void => {
+  const next = pruneMessages(changed, now)
+  claim.check(root)
+  const file = join(root, 'messages.json')
+  const temp = `${file}.${process.pid}.tmp`
+  try {
+    try { unlinkSync(temp) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(next) }), { mode: 0o600, flag: 'wx' })
+    replaceMessageFile(temp, file)
+  } finally {
+    try { unlinkSync(temp) } catch {}
+  }
+}
+
+type ConnectionMeta = { project: string; title: string; updated: number; folderDigest?: string }
+
+const connectionMeta = (projects: readonly ProgressProject[]): Map<string, ConnectionMeta> => {
+  const meta = new Map<string, ConnectionMeta>()
+  for (const project of projects) {
+    for (const task of project.tasks) {
+      if (task.auto === null) continue
+      const digest = task.auto.dir ? workspaceDigest(task.auto.dir) : undefined
+      const entry: ConnectionMeta = {
+        project: project.name || s.uncategorized,
+        title: task.title || s.unnamed,
+        updated: task.auto.updated,
+        ...(digest ? { folderDigest: digest } : {}),
+      }
+      meta.set(address(task.auto.agent, task.auto.session), entry)
+      if (task.auto.resume) meta.set(address(task.auto.agent, task.auto.resume), entry)
+    }
+  }
+  return meta
+}
+
+const mergedConnections = (connections: readonly Connection[], mailboxes: readonly Connection[], meta: ReadonlyMap<string, ConnectionMeta>, now: number): Connection[] => {
+  const byAddr = new Map<string, Connection>()
+  for (const box of mailboxes) {
+    if (box.expires <= now) continue
+    const digest = box.folderDigest ?? meta.get(address(box.agent, box.session))?.folderDigest
+    byAddr.set(address(box.agent, box.session), digest && !box.folderDigest ? { ...box, folderDigest: digest } : box)
+  }
+  for (const conn of connections) {
+    if (conn.expires <= now) continue
+    const prev = byAddr.get(address(conn.agent, conn.session))
+    const digest = conn.folderDigest ?? prev?.folderDigest ?? meta.get(address(conn.agent, conn.session))?.folderDigest
+    byAddr.set(address(conn.agent, conn.session), digest && !conn.folderDigest ? { ...conn, folderDigest: digest } : conn)
+  }
+  return [...byAddr.values()]
+}
+
+const targetCandidates = (connections: readonly Connection[], meta: ReadonlyMap<string, ConnectionMeta>, now: number): SendCandidate[] =>
+  connections
+    .filter(one => one.expires > now)
+    .map(connection => {
+      const info = meta.get(address(connection.agent, connection.session))
+      return { connection, project: info?.project ?? '', title: info?.title ?? '', ...(info ? { updated: info.updated } : {}) }
+    })
+
+const savedRecipient = (saved: Message, meta: ReadonlyMap<string, ConnectionMeta>, now: number): SendCandidate | null => {
+  const split = saved.to.indexOf(':')
+  if (split < 1 || split >= saved.to.length - 1) return null
+  const agent = saved.to.slice(0, split)
+  const session = saved.to.slice(split + 1)
+  const info = meta.get(saved.to)
+  return {
+    connection: {
+      id: saved.target,
+      agent,
+      session,
+      surface: saved.surface ?? 'CLI',
+      turn: saved.turn,
+      scope: 'mailbox',
+      expires: now + 60_000,
+      ...(info?.folderDigest ? { folderDigest: info.folderDigest } : {}),
+    },
+    project: info?.project ?? '',
+    title: info?.title ?? '',
+    ...(info ? { updated: info.updated } : {}),
+  }
+}
+
+const fetchHubTargets = async (serverUrl: string): Promise<{ connections: Connection[]; mailboxes: Connection[] } | null> => {
+  try {
+    const res = await fetch(`http://127.0.0.1:${new URL(serverUrl).port}/api/messages/targets`, {
+      method: 'POST',
+      headers: { 'x-board-token': tokenOf(serverUrl), 'content-type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(3000),
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { connections?: unknown; mailboxes?: unknown }
+    return {
+      connections: Array.isArray(data.connections) ? (data.connections as Connection[]) : [],
+      mailboxes: Array.isArray(data.mailboxes) ? (data.mailboxes as Connection[]) : [],
+    }
+  } catch {
+    return null
+  }
+}
+
+const peerSendFailureNote = (code: string): string =>
+  code === 'HOP_LIMIT' ? s.cliSendHopLimit(HOP_LIMIT)
+    : code === 'PEER_PAUSED' ? s.cliSendPaused
+      : code === 'PAIR_BUDGET_EXHAUSTED' ? s.cliSendBudget
+        : code === 'TARGET_BUSY' || code === 'PAIR_BUSY' ? s.messagesBusy
+          : code === 'TEXT_REFUSED' ? s.messagesTextRefused
+            : code === 'CONTESTED' ? s.messagesContested
+              : code === 'WORKSPACE_MISMATCH' ? s.cliSendCrossProject
+                : ['OFFLINE', 'STALE_TURN', 'WORKSPACE_UNKNOWN'].includes(code) ? s.cliSendOffline
+                  : s.cliSendRefused(code)
+
+type PostActionResult = { kind: 'ok' } | { kind: 'refused'; code: string } | { kind: 'uncertain' }
+
+const postMessageAction = async (serverUrl: string, action: string, payload: Record<string, unknown>): Promise<PostActionResult> => {
+  try {
+    const res = await fetch(`http://127.0.0.1:${new URL(serverUrl).port}/api/messages/${action}`, {
+      method: 'POST',
+      headers: { 'x-board-token': tokenOf(serverUrl), 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    })
+    if (res.ok) return { kind: 'ok' }
+    const body = (await res.json().catch(() => ({}))) as { error?: unknown }
+    return { kind: 'refused', code: typeof body.error === 'string' && body.error !== '' ? body.error : `HTTP_${res.status}` }
+  } catch (error) {
+    const cause = (error as { cause?: { code?: unknown }; code?: unknown } | null)
+    const code = String(cause?.cause?.code ?? cause?.code ?? '')
+    if (code === 'ECONNREFUSED') return { kind: 'refused', code: 'OFFLINE' }
+    return { kind: 'uncertain' }
+  }
+}
+
+const scrubCli = (text: string): string => redact(text, homeOrNone(), process.platform === 'win32')
+
+const runCliSend = async (): Promise<void> => {
+  if (hasFlag('--id') && flag('--id') === undefined) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
+  const { first: targetQuery, second: rawBody } = parsedCli.sendPair
+  if (targetQuery === undefined || targetQuery.trim() === '' || rawBody === undefined || rawBody.trim() === '') {
+    process.stderr.write(`${s.cliSendMissingTarget}\n`)
+    process.exitCode = 1
+    return
+  }
+  const rawId = flag('--id')
+  let id: string
+  try {
+    id = rawId === undefined ? randomBytes(16).toString('hex') : messageId(rawId)
+  } catch {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
+  const now = Date.now()
+  const root = messagesDirectory()
+  const isCrossProject = hasFlag('--cross-project')
+  const serverUrl = await runningStoreServer(root)
+  const hubTargets = serverUrl === null ? null : await fetchHubTargets(serverUrl)
+  const projects = parseProgress(read(path))
+  const meta = connectionMeta(projects)
+  let claim: ReturnType<typeof claimMessageStore> | undefined
+  try {
+    let state = readMessageState(root, now)
+    if (serverUrl === null && existsSync(root)) {
+      ensurePrivateMessageFolder(root)
+      claim = claimMessageStore(root)
+      state = readMessageState(root, now)
+    }
+    const liveConnections = hubTargets?.connections ?? []
+    const liveMailboxes = hubTargets?.mailboxes ?? state.mailboxes ?? []
+    const pool = mergedConnections(liveConnections, liveMailboxes, meta, now)
+    // The hub cannot tell who runs this command, so a send from here is always unverified, whatever the environment holds (#1776).
+    const senderDigest = (): string | undefined => workspaceDigest(process.cwd())
+    const text = rawBody.trim()
+    const sendViaHub = async (candidate: SendCandidate): Promise<void> => {
+      const sent = await postMessageAction(serverUrl!, 'peer-send', {
+        agent: candidate.connection.agent,
+        session: candidate.connection.session,
+        text,
+        id,
+        from: 'unverified',
+        folderDigest: senderDigest() ?? '',
+        ...(isCrossProject ? { crossProject: true } : {}),
+      })
+      if (sent.kind === 'uncertain') {
+        process.stderr.write(`${s.cliSendUncertain(id)}\n`)
+        process.exitCode = 1
+        return
+      }
+      if (sent.kind === 'refused') {
+        process.stderr.write(`${peerSendFailureNote(sent.code)}\n`)
+        process.exitCode = 1
+        return
+      }
+      process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
+    }
+    const saved = rawId === undefined ? undefined : state.messages.find(one => one.id === id)
+    if (saved !== undefined) {
+      const candidate = savedRecipient(saved, meta, now)
+      if (candidate === null || resolveSendTarget(targetQuery, [candidate], now, s).kind !== 'unique') throw new Error('ID_CONFLICT')
+      if (serverUrl !== null) {
+        await sendViaHub(candidate)
+        return
+      }
+      if (hasLiveStoreLock(root)) throw new Error('MESSAGE_STORE_IN_USE')
+      queueMessage(state, { id, target: saved.target, turn: saved.turn, text }, 'unverified', undefined, now)
+      process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
+      return
+    }
+    const resolution = resolveSendTarget(targetQuery, targetCandidates(pool, meta, now), now, s)
+    if (resolution.kind === 'none') {
+      process.stderr.write(`${s.cliSendOffline}\n`)
+      process.exitCode = 1
+      return
+    }
+    if (resolution.kind === 'ambiguous') {
+      const lines = resolution.candidates.map(one => `  ${formatSendCandidate(one, now, s, scrubCli)}`)
+      process.stderr.write(`${s.cliSendAmbiguous(targetQuery)}\n${lines.join('\n')}\n`)
+      process.exitCode = 1
+      return
+    }
+    const target = resolution.candidate.connection
+    if (!isSameWorkspaceAllowed(senderDigest(), target.folderDigest, isCrossProject)) {
+      process.stderr.write(`${s.cliSendCrossProject}\n`)
+      process.exitCode = 1
+      return
+    }
+    if (serverUrl !== null) {
+      await sendViaHub(resolution.candidate)
+      return
+    }
+    if (claim === undefined) {
+      ensurePrivateMessageFolder(root)
+      claim = claimMessageStore(root)
+      state = readMessageState(root, now)
+    }
+    const existing = state.messages.find(one => one.id === id)
+    if (existing && existing.to !== address(target.agent, target.session)) throw new Error('ID_CONFLICT')
+    const liveTarget = (state.mailboxes ?? []).find(box => box.id === target.id && box.expires > now)
+    if (!existing && !liveTarget) {
+      process.stderr.write(`${s.cliSendOffline}\n`)
+      process.exitCode = 1
+      return
+    }
+    if (hasLiveStoreLock(root)) throw new Error('MESSAGE_STORE_IN_USE')
+    const deliveryTarget: Connection = liveTarget ?? {
+      id: existing!.target,
+      agent: target.agent,
+      session: target.session,
+      surface: existing!.surface ?? 'CLI',
+      turn: existing!.turn,
+      scope: 'mailbox',
+      expires: now + 60_000,
+    }
+    const queued = queueMessage(state, { id, target: existing?.target ?? deliveryTarget.id, turn: existing?.turn ?? deliveryTarget.turn, text }, 'unverified', deliveryTarget, now, 'local', randomBytes(16).toString('hex'))
+    writeMessageState(root, queued.state, now, claim)
+    process.stdout.write(`${s.cliSendSent(formatSendCandidate(resolution.candidate, now, s, scrubCli))}\n`)
+  } catch (error) {
+    const code = error instanceof Error ? error.message : 'UNKNOWN'
+    process.stderr.write(`${peerSendFailureNote(code)}\n`)
+    process.exitCode = 1
+  } finally {
+    try { claim?.release() } catch {}
+  }
+}
+
+// The options that name a file, folder or project, and of those the ones the setup, removal and hook commands read themselves.
+const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
+const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
+const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
+const optionalDoctorFile = <T>(read: () => T): T | null => {
+  try { return read() } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error }
+}
+const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
+  const owner = (pid: number) => {
+    if (test?.('owner', String(pid)) === 'unknown') return 'unknown' as const
+    try { process.kill(pid, 0); return 'alive' as const } catch (error) { return (error as { code?: string }).code === 'ESRCH' ? 'dead' as const : 'unknown' as const }
+  }
+  return { progress: path, now: Date.now(), words: s, owner, fs: {
+    read: file => {
+      const found = readSettings(file)
+      if (found.kind === 'unsafe') throw new Error()
+      return found.kind === 'ok' ? found.text : null
+    },
+    mtime: file => optionalDoctorFile(() => {
+      const stat = lstatSync(file)
+      if (!stat.isFile()) throw new Error()
+      return stat.mtimeMs
+    }),
+    list: dir => optionalDoctorFile(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
+  } }
+}
+
+const hasStuckSharedLock = (): boolean => {
+  try {
+    const state = lockState(doctorLockContext(), sharedLock(path))
+    return state.exists && isSharedLockStuck(state.owner, state.ageMs)
+  } catch { return false }
+}
+
+const doctor = async (): Promise<void> => {
+  const home = resolve(flag('--home') ?? homedir())
+  const data = settingsDataDir()
+  const codex = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')))
+  const isFix = hasFlag('--fix')
+  const test = isFix && process.env.AGENT_BOARD_TEST_PID === String(process.ppid)
+    ? (globalThis as { agentBoardDoctorTest?: DoctorTest }).agentBoardDoctorTest : undefined
+  const lockContext = doctorLockContext(test)
+  let connector: ConnectTransaction['state'] | undefined
+  const setupArgs = ['--codex-doctor', '--home', home, '--data-dir', data, '--progress-file', path, '--json']
+  for (const name of ['--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir']) {
+    const value = flag(name)
+    if (value !== undefined) setupArgs.push(name, value)
+  }
+  const context: DoctorContext = { ...lockContext, home, data,
+    claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
+    connected: () => {
+      if (!existsSync(home)) return []
+      connector = new ConnectTransaction(home, undefined).state
+      return connector.disabled ? [] : (connector.setup?.agents ?? []).filter(agent => agent.hook === 'configured').map(agent => agent.agent)
+    },
+    setup: async (agent, isConnector) => {
+      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown' } | undefined
+      await runCodexLocal([...setupArgs, '--agent', agent], path, s, undefined, {
+        output: () => { throw new Error() },
+        inspectSetup: value => { result = value },
+        connector: isConnector ? connector : undefined,
+      })
+      if (result === undefined) throw new Error()
+      return result
+    },
+    trust: async () => {
+      const file = join(codex, 'config.toml')
+      try {
+        if (!(await statAsync(file)).isFile()) throw new Error()
+        return codexTrustFromToml(await readFileAsync(file, 'utf8'))
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ENOENT') return false
+        throw error
+      }
+    },
+    versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    server: async () => {
+      const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
+      if (file === undefined) return { state: 'absent' }
+      const stamp = lstatSync(file)
+      // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
+      if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
+      const running = parseRunning(read(file))
+      if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
+      const answer = await ping(running, 500)
+      if (answer === 'silent') return { state: lockContext.owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
+      if (answer === null || typeof answer.path !== 'string' || board(answer.path) !== board(path)) return { state: 'gone' }
+      const version = typeof answer.version === 'string' ? answer.version : answer.built === built() ? boardVersion
+        : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
+      return { state: 'running', version }
+    },
+  }
+  if (isFix) {
+    process.exitCode = await fixDoctor(context, hasFlag('--json'), text => process.stdout.write(text), test)
+    return
+  }
+  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'), context.now)
+  process.stdout.write(output.text)
+  process.exitCode = output.status
+}
 const run = async (): Promise<void> => {
-  const badFlag = unknownFlag(args)
+  if (hasFlag('--doctor') || hasFlag('--fix')) {
+    if (!hasFlag('--doctor') || parsedCli.unknown !== undefined || parsedCli.valueless.size > 0 || parsedCli.positionals.length > 0 || hasFlag('--apply')) {
+      process.stderr.write(`${s.doctor.usage}\n`)
+      process.exitCode = 2
+    } else await doctor()
+    return
+  }
+  const badFlag = parsedCli.unknown
   if (badFlag !== undefined) {
     process.stderr.write(`${s.boardUnknownFlag(badFlag)}\n`)
     process.exitCode = 2
     return
   }
-  if (args.includes('--version') || args.includes('-v')) {
+  // A file, folder or project option followed by another option, or by nothing, at any of its places, has no value: the
+  // board stops with its usage line. It never falls back to the default board or folder, which a command such as --tidy
+  // would then rewrite (#1776 review). Setup, removal and hook commands read their own folders and name the missing value
+  // in their own words when an option's first place has none (MISSING_ARGUMENT), so those cases are left to them, but
+  // only when the command reaches them: --json, --mcp, --send, --status and --legacy-connect-request run first and
+  // would read the default board (#1776 review).
+  const isLocalMode = hasAnyFlag(LOCAL_MODES) && !isJsonBoard && !hasAnyFlag(['--mcp', '--send', '--status', '--legacy-connect-request'])
+  if (PATH_FLAGS.some(name => parsedCli.valueless.has(name) && !(isLocalMode && LOCAL_PATH_FLAGS.includes(name) && parsedCli.firstValueless.has(name)))) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
+  if (hasAnyFlag(['--version', '-v'])) {
     process.stdout.write(`agent-board ${boardVersion}\n`)
     return
   }
-  if (args.includes('--days')) {
-    const daysIndex = args.indexOf('--days')
-    const nextArg = args[daysIndex + 1]
-    let isValid = true
-    if (nextArg !== undefined && !nextArg.startsWith('--')) {
-      if (!/^\d+$/.test(nextArg) || Number(nextArg) < 1 || Number(nextArg) > 90) {
-        isValid = false
-      }
-    }
-    if (!isValid) {
+  if (hasFlag('--days')) {
+    const nextArg = flag('--days')
+    if (nextArg !== undefined && (!/^\d+$/.test(nextArg) || Number(nextArg) < 1 || Number(nextArg) > 90)) {
       process.exitCode = 1
       process.stderr.write(`${s.boardUsage}\n`)
       return
     }
   }
+  if (hasFlag('--id') && flag('--id') === undefined && !hasFlag('--mailbox')) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
   // Setup keeps its own --json protocol; a board read wins over every action flag.
   if (isJsonBoard) {
+    await settleOnRead()
     json()
     return
   }
-  if (args.includes('--mcp')) {
-    await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: () => { try { return boardJson() } catch (error) { return jsonFailureDocument(error) } } })
+  if (hasFlag('--mcp')) {
+    await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: async () => {
+      // Each call settles as --json does (#2431): the server stays up between reads.
+      await settleOnRead()
+      try { return boardJson() } catch (error) { return jsonFailureDocument(error) }
+    } })
     return
   }
-  if (args.includes('--status')) {
+  if (hasFlag('--send')) {
+    await runCliSend()
+    return
+  }
+  if (hasFlag('--status')) {
     const safeSidecar = (file: string): string => {
       try {
         const text = readFileSync(file, 'utf8')
@@ -3485,32 +4438,50 @@ const run = async (): Promise<void> => {
   const request = flag('--legacy-connect-request')
   if (request !== undefined) {
     const trusted = (globalThis as { AGENT_BOARD_WORKER_SOURCE?: string }).AGENT_BOARD_WORKER_SOURCE
-    const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
-    process.stdout.write(`${JSON.stringify(await legacyConnect(JSON.parse(request), bundle))}\n`)
+    const source = trusted ?? readFileSync(process.argv[1]!, 'utf8')
+    const bundle = source.replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
+    // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
+    permitStarts()
+    const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown } | null
+    const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
+    const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
+    const hadBoard = boardFile !== '' && existsSync(boardFile)
+    const done = await legacyConnect(asked, bundle)
+    // A remove that took the board script stops the page it served, as setup --remove does (#2146). The child looks for the
+    // page's address record itself, so no read of the address folder can hold this reply.
+    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    process.stdout.write(`${JSON.stringify(done)}\n`)
+    return
+  }
+  if (hasFlag('--stop-removed-page')) {
+    await stopRemovedPage()
     return
   }
   if (await runCodexLocal(args, path, s)) return
-  if ((args.includes('--help') || args.includes('-h')) && !args.includes('--chat')) {
-    process.stdout.write(args.includes('all') ? `${s.boardUsageAll}\n` : `${s.boardUsage}\n`)
-  } else if (args[0] === 'stop' || args.includes('--stop')) {
+  if (hasAnyFlag(['--help', '-h']) && !hasFlag('--chat')) {
+    process.stdout.write(parsedCli.positionals.includes('all') ? `${s.boardUsageAll}\n` : `${s.boardUsage}\n`)
+  } else if (parsedCli.positionals[0] === 'stop' || hasFlag('--stop')) {
     await stopBoard()
-  } else if (args.includes('--serve-child')) {
+  } else if (hasFlag('--serve-child')) {
     dropServerMemoryEnv(process.env)
     serveChild()
-  } else if (args.includes('--chat')) {
+  } else if (hasFlag('--chat')) {
     // Before the flags that serve, open or write: a chat reply never starts a page.
     chat()
-  } else if (args.includes('--tidy')) {
+  } else if (hasFlag('--tidy')) {
     if (!runBulkTidy()) process.stdout.write(`${tidy(false)}\n`)
-  } else if (args.includes('--serve')) {
+  } else if (hasFlag('--serve')) {
     await serveBoard()
-  } else if (args.includes('--html')) {
+  } else if (hasFlag('--html')) {
     await openPageSurface()
-  } else if (args.includes('--print')) {
-    // The explicit read-only print retains the questions and journal the old chat view showed.
+  } else if (hasFlag('--print')) {
+    // The explicit print retains the questions and journal the old chat view showed. Like every read on this computer, it
+    // may settle an answer a turn ended without taking (#2431); it writes nothing else.
+    await settleOnRead()
     const at = Date.now()
     process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)))
   } else if (flag('--keys') !== undefined) {
+    await settleOnRead()
     let state = emptyBoardState
     await refreshRoutes()
     for (const key of (flag('--keys') ?? '').split(/\s+/).filter(one => one !== '')) {
@@ -3530,29 +4501,34 @@ const run = async (): Promise<void> => {
       }
     }
     process.stdout.write(screen(pin(state)))
-  } else if (args.includes('--watch') && process.stdout.isTTY !== true) {
+  } else if (hasFlag('--watch') && process.stdout.isTTY !== true) {
     // Into a pipe or a log: the board once, as plain text with no control codes (FORCE_COLOR
     // still paints it, for `| less -R`).
+    await settleOnRead()
     try {
       process.stdout.write(boardText(view(), pending(), s, options()))
     } catch (error) {
       process.stdout.write(`${failureNote(error)}\n`)
     }
-  } else if (args.includes('--watch') && process.stdin.isTTY) {
+  } else if (hasFlag('--watch') && process.stdin.isTTY) {
     await runWatchTerminal()
-  } else if (args.includes('--watch')) {
+  } else if (hasFlag('--watch')) {
     // A terminal to draw on with no keys to read (an agent's tool): it only redraws.
     let drawn: string | null = null
     const tick = () => {
       let text: string
+      let shown: ReturnType<typeof view> | undefined
       try {
-        text = `${boardText(freshView(), pending(), s, options())}\n${s.boardWatching}\n`
+        shown = freshView()
+        text = `${boardText(shown, pending(), s, options())}\n${s.boardWatching}\n`
       } catch (error) {
         text = `${failureNote(error)}\n`
       }
       const out = frame(drawn, text, process.stdout.rows || 0)
       drawn = text
       if (out !== null) process.stdout.write(out)
+      // An answer this read settled shows at once (#2431); the next read finds nothing to settle.
+      if (shown !== undefined) void settleOnRead(shown).then(changed => { if (changed) tick() })
     }
     process.stdout.write(SCREEN_ENTER)
     process.on('exit', () => process.stdout.write(SCREEN_LEAVE))
@@ -3561,12 +4537,13 @@ const run = async (): Promise<void> => {
     setInterval(tick, 2000)
   } else {
     // `--lan` is for a phone, which only the page serves, so it picks the page everywhere.
-    const surface = args.includes('--lan') ? 'page' : pickSurface({ env: process.env, isTty: Boolean(process.stdout.isTTY && process.stdin.isTTY), platform: process.platform })
+    const surface = hasFlag('--lan') ? 'page' : pickSurface({ env: process.env, isTty: Boolean(process.stdout.isTTY && process.stdin.isTTY), platform: process.platform })
     if (surface === 'page') {
       await openPageSurface()
     } else if (surface === 'terminal' && process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
       await runWatchTerminal()
     } else {
+      await settleOnRead()
       process.stdout.write(boardText(view(), pending(), s, options()))
     }
   }
@@ -3577,35 +4554,35 @@ try {
 } catch (error) {
   if (isJsonBoard) {
     jsonFailure(error)
-  } else if (args.includes('--mcp')) {
+  } else if (hasFlag('--mcp')) {
     process.exitCode = 1
     process.stderr.write('MCP_START_FAILED\n')
   } else if (error instanceof RuntimeFolderTimeoutError) {
     process.exitCode = 1
-    if (args.includes('--serve-child')) serveChildError(`${s.serveRuntimeCheckTimeout}\n`)
+    if (hasFlag('--serve-child')) serveChildError(`${s.serveRuntimeCheckTimeout}\n`)
     else process.stdout.write(`${s.serveRuntimeCheckTimeout}\n`)
   } else if (error instanceof RuntimeFolderError) {
     process.exitCode = 1
     const message = `${error instanceof RuntimeFolderDeniedError ? s.serveRuntimeDenied : s.serveRuntimePrivate}\n`
-    if (args.includes('--serve-child')) serveChildError(message)
+    if (hasFlag('--serve-child')) serveChildError(message)
     else process.stdout.write(message)
   } else if (flag('--legacy-connect-request') !== undefined && typeof (globalThis as { AGENT_BOARD_WORKER_SOURCE?: unknown }).AGENT_BOARD_WORKER_SOURCE === 'string') {
     // The verified worker wrapper bounds data-URL errors and owns stage cleanup.
     throw error
-  } else if (args.some(arg => ['--codex-event', '--agent-status', '--codex-report', '--report', '--plan-event'].includes(arg))) {
+  } else if (hasAnyFlag(['--codex-event', '--agent-status', '--codex-report', '--report', '--plan-event'])) {
     // A plan mirror is a host's decision hook: it never fails the host, and says why on stderr only.
-    process.exitCode = args.includes('--plan-event') ? 0 : 1
+    process.exitCode = hasFlag('--plan-event') ? 0 : 1
     const raw = String((error as { code?: string })?.code ?? (error instanceof Error ? error.message : 'UNKNOWN'))
     const reason = /^[A-Z][A-Z0-9_]{0,63}$/.test(raw) ? raw : 'UNKNOWN'
     // A plan mirror's stderr only feeds the hook log, so it always names its code (#962 review).
-    process.stderr.write(`${args.includes('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
+    process.stderr.write(`${hasFlag('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
     const step = (error as { step?: unknown })?.step
-    if (reason === 'INVALID_STEP' && typeof step === 'string' && args.some(arg => ['--codex-report', '--report'].includes(arg))) {
+    if (reason === 'INVALID_STEP' && typeof step === 'string' && hasAnyFlag(['--codex-report', '--report'])) {
       process.stderr.write(`AGENT_BOARD_DETAIL ${JSON.stringify(s.reporterInvalidStep(step))}\n`)
     }
-  } else if (args.some(arg => ['--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'].includes(arg))) {
+  } else if (hasAnyFlag(['--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])) {
     process.exitCode = 1
     const failure = setupFailure(error, flag('--agent') ?? 'codex', s)
-    process.stderr.write(`${args.includes('--json') ? JSON.stringify({ error: failure }) : failure.message}\n`)
+    process.stderr.write(`${hasFlag('--json') ? JSON.stringify({ error: failure }) : failure.message}\n`)
   } else failureNote(error)
 }

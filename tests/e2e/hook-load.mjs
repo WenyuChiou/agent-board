@@ -249,7 +249,7 @@ const hookLoad = async ({ out, isStdinStop }) => {
       for (const one of expected) if (queued.has(one.id)) one.isQueued = true
     }
     const observerEnd = new AbortController()
-    const board = new URL('/api/board', server.url)
+    const board = new URL('/api/board?shelves=all', server.url)
     const observe = async () => {
       while (!observerEnd.signal.aborted) {
         if (expected.size === 0) { await sleep(OBSERVE_GAP_MS); continue }
@@ -335,7 +335,9 @@ const hookLoad = async ({ out, isStdinStop }) => {
     const codes = {}
     try {
       for (const line of readFileSync(join(world.home, '.agent-board', 'hook-errors.log'), 'utf8').split('\n')) {
-        const [, agent, code] = line.split(' ')
+        // A line may name its hook event between the agent and the code (#2392); the code is the first all-capitals word.
+        const [, agent, ...rest] = line.split(' ')
+        const code = rest.find(word => /^[A-Z][A-Z0-9_]+$/.test(word))
         if (code) codes[`${agent} ${code}`] = (codes[`${agent} ${code}`] ?? 0) + 1
       }
     } catch {}

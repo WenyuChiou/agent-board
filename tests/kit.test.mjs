@@ -1,0 +1,232 @@
+// The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { parseProgress } from '../hooks/parse.ts'
+import { EN } from '../hooks/strings-en.ts'
+import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
+import { run, serve } from './e2e/lib/surfaces.mjs'
+import { makeWorld } from './e2e/lib/world.mjs'
+import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
+import { heavyProgress } from './kit/heavy-progress.mjs'
+import { home0251, isBoardOf } from './kit/home-0251.mjs'
+import { standIn } from './kit/open-count.mjs'
+import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
+import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, readInBrowser, settledDraw } from './kit/page-measure.mjs'
+
+const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
+const execFileAsync = promisify(execFile)
+
+// Each test has worlds and a browser profile of its own and none asserts a time, so they run side by side: the file stays
+// inside its board time budget.
+describe('life-cycle kit', { concurrency: true }, () => {
+  test('the huge preset is byte-identical on two runs', async () => {
+    // Two processes, so nothing kept in one run's memory can make the next one match, one after the other, so that the time
+    // of a run cannot either. Neither blocks the tests beside this one.
+    // A run that does not exit 0 rejects, with what it wrote to stderr.
+    const once = async () => (await execFileAsync(process.execPath, [generator, '--preset', 'huge'], { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 })).stdout
+    const first = await once()
+    assert.ok(first.equals(await once()), 'two runs differ')
+    assert.ok(Math.abs(first.length - 1_500_000) <= 15_000, `${first.length} bytes`)
+    const text = first.toString('utf8')
+    const rows = text.match(/^<!-- auto session=\S+ agent=codex state=ended /gm) ?? []
+    assert.equal(rows.length, 296)
+    const blockSessions = new Set([...text.matchAll(/^<!-- auto session=(\S+) /gm)].map(match => match[1]))
+    const trailers = [...text.matchAll(/^### .* <!-- session=(\S+) -->$/gm)].map(match => match[1])
+    assert.equal(trailers.length, 74)
+    assert.deepEqual(trailers.filter(session => blockSessions.has(session)), [])
+    const tasks = parseProgress(text).flatMap(project => project.tasks)
+    assert.equal(tasks.length, 371)
+    const noted = tasks.filter(task => task.title === 'Long notes')
+    assert.equal(noted.length, 1)
+    assert.equal(noted[0].steps.filter(step => step.status === 'waiting').length, 3)
+    const noteBytes = Buffer.byteLength(text.slice(text.indexOf('### Long notes\n')).split('\n- [?]')[0], 'utf8')
+    assert.ok(Math.abs(noteBytes - 191 * 1024) <= 2048, `${noteBytes} bytes of notes`)
+  })
+
+  test('a 0.25.1 home is built from the released fixture', async () => {
+    const { world, board } = await home0251()
+    try {
+      const installed = readFileSync(board, 'utf8')
+      assert.ok(isBoardOf(installed, '0.25.1'), 'the board is the one released as 0.25.1')
+      assert.ok(!isBoardOf(installed, '0.25.0'))
+      assert.equal(JSON.parse(readFileSync(join(dirname(board), 'install-codex.json'), 'utf8')).version, '0.25.1')
+    } finally { await world.close() }
+    // A checkout without the release's tag fails by name; it is not skipped.
+    await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
+    await assert.rejects(boardScriptAt('0000000000000000000000000000000000000000'), /is not here/)
+  })
+
+  test('an update stops the board it served before its world is closed, and a failed cleanup still prints the verdict', async () => {
+    const calls = []
+    const world = { close: async () => { calls.push('close') } }
+    assert.equal(await finishWorld({ world, stop: async () => { calls.push('stop') } }), undefined)
+    assert.deepEqual(calls, ['stop', 'close'])
+    // A failed stop still closes the world, and a failed close is returned, not thrown.
+    calls.length = 0
+    const busy = new Error("EBUSY: resource busy or locked, rmdir 'home/.claude'")
+    const failing = { close: async () => { calls.push('close'); throw busy } }
+    assert.equal(await finishWorld({ world: failing, stop: async () => { calls.push('stop') } }), busy)
+    assert.deepEqual(calls, ['stop', 'close'])
+    // When both fail, both errors are kept.
+    calls.length = 0
+    const both = await finishWorld({ world: failing, stop: async () => { calls.push('stop'); throw new Error('no stop') } })
+    assert.match(String(both?.message), /stop failed: no stop; close failed: EBUSY/)
+    assert.deepEqual(calls, ['stop', 'close'])
+    const out = [], err = []
+    const passing = { status: 0, text: 'Agent Board 0.25.2', firstMs: 100, openMs: 1000, errors: '', all: '', cleanupError: busy }
+    assert.equal(reportUpdate(passing, { out: text => out.push(text), err: text => err.push(text) }), 1)
+    assert.match(out.join(''), /^PASS update /)
+    assert.match(err.join(''), /Cleanup failed after the verdict: .*EBUSY/)
+    out.length = err.length = 0
+    assert.equal(reportUpdate({ ...passing, cleanupError: undefined }, { out: text => out.push(text), err: text => err.push(text) }), 0)
+    assert.deepEqual(err, [])
+    // The run mode: the verdict line is written before the cleanup error, and a failed cleanup exits 1.
+    const order = []
+    assert.equal(await runUpdateMode({ update: async () => passing, out: text => order.push(['out', text]), err: text => order.push(['err', text]) }), 1)
+    assert.deepEqual(order.map(([kind]) => kind), ['out', 'err'])
+    assert.match(order[0][1], /^PASS update /)
+  })
+
+  test('an update stops the board of its own data folder in its world, and a stop that exits non-zero is a cleanup failure (#2246)', async () => {
+    const calls = []
+    const world = { env: { KIT: '1' }, root: 'world-root', close: async () => { calls.push(['close']) } }
+    const run = status => async (file, args, options) => { calls.push(['run', args, options]); return { status, stdout: '', stderr: status ? 'no board answered' : '' } }
+    assert.equal(await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(0) }), undefined)
+    assert.deepEqual(calls, [['run', ['launcher.mjs', '--stop', '--data-dir', 'data'], { env: { KIT: '1' }, cwd: 'world-root' }], ['close']])
+    calls.length = 0
+    const failed = await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(1) })
+    assert.match(String(failed?.message), /--stop exited 1: no board answered/)
+    assert.deepEqual(calls.map(([kind]) => kind), ['run', 'close'], 'a failed stop still closes the world')
+  })
+
+  test('an update cleans up after its launch in the same world and data folder, even when the launch fails, and the command runs through the run mode (#2246)', async () => {
+    const calls = []
+    const world = { root: 'world-root' }
+    const home = async () => ({ world, board: 'data/board.json' })
+    const cleanup = async ({ world: cleaned, launcher, dataDir }) => { calls.push(['cleanup', cleaned, launcher, dataDir]) }
+    const passing = { status: 0, text: 'Agent Board 0.25.2' }
+    const started = async ({ at }) => { at.launcher = 'launcher.mjs'; calls.push(['launch']); return passing }
+    assert.equal(await updateOf({ home, launch: started, cleanup }), passing)
+    assert.deepEqual(calls, [['launch'], ['cleanup', world, 'launcher.mjs', 'data']])
+    calls.length = 0
+    await assert.rejects(updateOf({ home, launch: async ({ at }) => { at.launcher = 'launcher.mjs'; throw new Error('no board') }, cleanup }), /no board/)
+    assert.deepEqual(calls, [['cleanup', world, 'launcher.mjs', 'data']], 'a failed launch is still cleaned up')
+    const busy = new Error('EBUSY')
+    assert.equal((await updateOf({ home, launch: async () => ({ ...passing }), cleanup: async () => busy })).cleanupError, busy)
+    // The command line: `--mode update-0251` sets the exit code from the run mode, nothing else.
+    const source = readFileSync(new URL('./kit/check-caps.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')  // a CRLF checkout reads the same
+    assert.ok(source.includes("argument('--mode') === 'update-0251') {\n  process.exitCode = await runUpdateMode({ out: "), '--mode update-0251 runs through runUpdateMode')
+  })
+
+  test('the stand-in browser counts launches and windows', async () => {
+    // The two cases run side by side, each in a world of its own.
+    await Promise.all([false, true].map(async fails => {
+      const world = makeWorld()
+      try {
+        const opened = standIn(world, { fails })
+        const first = await run(world, ['--serve'])
+        assert.equal(first.status, 0, first.stderr)
+        // Joins the board that run started, so that the world stops it.
+        const server = await serve.start(world)
+        await server.stop()
+        const { launches, windows } = opened.read()
+        if (fails) {
+          assert.ok(launches >= 1, `launches=${launches}`)
+          assert.equal(windows, 0)
+        } else {
+          assert.deepEqual({ launches, windows }, { launches: 1, windows: 1 })
+          // The board says its window opened only once that window loaded the link; until then it waits, then prints one.
+          assert.ok(first.stdout.includes(EN.boardPageWindowOpened), first.stdout)
+        }
+      } finally { await world.close() }
+    }))
+  })
+
+  test('measures of huge on main are within 20% of the owner\'s numbers', async t => {
+    const script = await boardScriptAt(KIT_BASELINE_REF)
+    const measured = await measurePage({ text: now => heavyProgress('huge', { now }), script })
+    t.diagnostic(`kit huge on ${KIT_BASELINE_REF.slice(0, 8)}: ${JSON.stringify(measured)}`)
+    for (const [name, owner] of Object.entries(KIT_OWNER_HUGE)) {
+      assert.ok(Math.abs(measured[name] - owner) <= owner * KIT_TOLERANCE, `${name}=${measured[name]}, owner ${owner}`)
+    }
+  })
+
+  test('a command that did not exit 0 is never a pass', () => {
+    for (const status of [null, 1]) {
+      for (const caps of [{ lines: 40 }, {}]) {
+        const { isPassing, line } = verdictOf('huge', 'print', { status, text: '' }, caps)
+        assert.equal(isPassing, false)
+        assert.match(line, /^FAIL /)
+      }
+    }
+    assert.equal(verdictOf('huge', 'print', { status: 0, text: 'one\n' }, { lines: 40 }).isPassing, true)
+  })
+
+  test('a request to the headless browser ends when the browser goes or does not reply', async () => {
+    const silent = () => ({ send() {} })
+    const socket = silent()
+    const closed = devtools(socket, new Promise(() => {}))('Page.navigate', {})
+    socket.onclose()
+    await assert.rejects(closed, /closed its connection/)
+    await assert.rejects(devtools(silent(), Promise.resolve())('Page.navigate', {}), /exited/)
+    await assert.rejects(devtools(silent(), new Promise(() => {}), { limitMs: 10 })('Runtime.evaluate', {}), /no reply to Runtime\.evaluate/)
+  })
+
+  test('the page frame alone is never read as a drawn board', () => {
+    const read = settledDraw()
+    const frame = { isBoardDrawn: false, elements: 215, visibleChars: 155 }
+    for (let at = 0; at < 10; at++) assert.equal(read(frame, at), undefined)
+    const drawn = { isBoardDrawn: true, elements: 24_219, visibleChars: 138_480 }
+    for (let at = 10; at < 13; at++) assert.equal(read(drawn, at), undefined)
+    assert.deepEqual(read(drawn, 13), { elements: 24_219, visibleChars: 138_480, firstDrawnMs: 10 })
+  })
+
+  test('closing the headless browser ends every process it started', async () => {
+    const done = []
+    const child = exitCode => ({ pid: 41, exitCode, kill: () => done.push('child') })
+    const send = async method => { done.push(method) }
+    const ends = { kill: (pid, signal) => done.push(`${pid} ${signal}`), killTree: pid => done.push(`tree ${pid}`) }
+    await closeBrowser(child(null), Promise.resolve(), send, { platform: 'linux', ...ends })
+    assert.deepEqual(done.splice(0), ['Browser.close', '-41 SIGKILL'])
+    // On Windows the tree is ended while its first process still runs: a closed one leaves no way to find the others.
+    await closeBrowser(child(null), Promise.resolve(), send, { platform: 'win32', ...ends })
+    assert.deepEqual(done.splice(0), ['tree 41', 'child'])
+    // A first process that already went (it handed over to another) leaves only the request to close.
+    await closeBrowser(child(0), Promise.resolve(), send, { platform: 'win32', ...ends })
+    assert.deepEqual(done.splice(0), ['Browser.close', 'child'])
+  })
+
+  test('the cold-open total runs from before the browser launch through the first drawn frame', () => {
+    assert.equal(coldOpenMs({ beforeLaunchMs: 1200, startMs: 800, firstDrawnMs: 1500 }), 3500)
+    assert.equal(coldOpenMs({ startMs: 800, firstDrawnMs: 1500 }), 2300)
+  })
+
+  test('only a browser that never started or connected is a start failure', async () => {
+    // Node refuses the browser's flags and exits at once, before any debugging port exists.
+    await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: process.execPath, limitMs: 3000, pollMs: 10 }), error => error instanceof BrowserStartError)
+    await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: '' }), error => !(error instanceof BrowserStartError))
+  })
+
+  test('the item route is the known missing one only when it answers 404 with an empty object', () => {
+    assert.equal(itemRoute({ status: 200, body: '{}' }), 'served')
+    assert.equal(itemRoute({ status: 404, body: '{}' }), 'absent')
+    for (const fault of [{ status: 500, body: '{}' }, { status: 404, body: 'Not found' }, { status: 400, body: '{}' }, null]) assert.equal(itemRoute(fault), 'error')
+    assert.doesNotMatch(itemFault({ status: 500 }), /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/)
+  })
+
+  test('the plugin worker text is read from result.text and a top-level text is refused', () => {
+    assert.equal(workerText({ state: {}, result: { text: 'done\n' } }), 'done\n')
+    for (const bad of [{ text: 'done' }, { state: {}, result: null }, { state: {}, result: {} }, null]) assert.throws(() => workerText(bad), /result\.text/)
+  })
+
+  test('the installed script is the release bytes below its header line, and not an older release', () => {
+    assert.ok(isReleaseScript('// header\nbody\n', 'body\n'))
+    assert.ok(isReleaseScript('// header\nbody\n', 'globalThis.AGENT_BOARD = {}\nbody\n'))
+    assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
+  })
+})

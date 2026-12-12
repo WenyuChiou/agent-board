@@ -23,7 +23,7 @@ const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { SURFACE_IDS, claimMessages, enrollMailbox, queueMessage, sendDecision, shownMessage } = await import('../hooks/messaging.ts')
 const { enrollMailbox: initMailbox } = await import('../hooks/hook-messages.ts')
-const { routeText, serveModel, servePage } = await import('../hooks/serve.ts')
+const { routeText, rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
 const { checkLiveResumeRecord, disallowedPermissionFlag, isLoopbackUrl, parseResumeOutput, runBackgroundResume, runSendPlan } = await import('../scripts/background-resume.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
@@ -364,40 +364,160 @@ test('an idle Codex card says its message goes in within a few seconds while a C
   const { agentLabel } = await import('../hooks/strings.ts')
   for (const s of [EN, ZH_TW, ZH_CN]) {
     // Codex's daemon receiver takes `afterWait` on idle because it watches a thread for about 10 minutes, or longer if configured (#1814).
-    assert.equal(routeText('afterWait', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon), s.serveLineSoon('Codex'))
-    assert.notEqual(s.serveLineSoon('Codex'), s.serveLineNow('Codex'))
+    assert.equal(routeText('afterWait', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon), s.serveLineSoon)
+    assert.notEqual(s.serveLineSoon, s.serveLineNow)
     // Route line `now` keeps its immediate meaning on every surface, never silently reading as ~10 minutes.
-    assert.equal(routeText('now', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon), s.serveLineNow('Codex'))
+    assert.equal(routeText('now', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon), s.serveLineNow)
     // Another Codex surface has no such watch, also when only Copy is offered (codex_389).
-    assert.equal(routeText('now', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexSession), s.serveLineNow('Codex'))
-    assert.equal(routeText('now', false, 'codex', s, 'idle', 'SURFACE_UNKNOWN', 'Synthetic Codex'), `${s.serveLineNow('Codex')} ${s.serveLineUnrecorded}`)
+    assert.equal(routeText('now', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexSession), s.serveLineNow)
+    assert.equal(routeText('now', false, 'codex', s, 'idle', 'SURFACE_UNKNOWN', 'Synthetic Codex'), `${s.serveLineNow} ${s.serveLineUnrecorded}`)
     // A turn in progress and the other agents keep their lines.
-    assert.equal(routeText('now', true, 'codex', s, 'working', undefined, SURFACE_IDS.codexDaemon), s.serveLineNowWorking('Codex'))
-    assert.equal(routeText('now', true, 'opencode', s), s.serveLineNow(agentLabel('opencode', s)))
+    assert.equal(routeText('now', true, 'codex', s, 'working', undefined, SURFACE_IDS.codexDaemon), s.serveLineNowWorking)
+    assert.equal(routeText('now', true, 'opencode', s), s.serveLineNow)
   }
   // The start waits on the receiver reading a person's Codex on the thread, so the line names that, and that the message stays
   // queued until then, in each language (codex_392, codex_393).
-  assert.ok(EN.serveLineSoon('Codex').startsWith('Codex is waiting. It goes in within a few seconds while a Codex window is open; up to about 10 minutes otherwise. Until then it stays queued here.'))
-  assert.ok(ZH_TW.serveLineSoon('Codex').includes('在那之前，這則訊息會留在看板排隊。'))
-  assert.ok(ZH_TW.serveLineSoon('Codex').includes('幾秒內'))
-  assert.ok(ZH_TW.serveLineSoon('Codex').includes('約 10 分鐘'))
-  assert.ok(ZH_CN.serveLineSoon('Codex').includes('几秒内'))
-  assert.ok(ZH_CN.serveLineSoon('Codex').includes('约 10 分钟'))
-  assert.ok(ZH_CN.serveLineSoon('Codex').includes('在那之前，这条消息会留在看板排队。'))
+  assert.ok(EN.serveLineSoon.startsWith('A message goes in within seconds while its window is open, or within about 10 minutes otherwise, waiting here until then'))
+  assert.ok(ZH_TW.serveLineSoon.includes('在那之前留在看板排隊'))
+  assert.ok(ZH_TW.serveLineSoon.includes('幾秒內'))
+  assert.ok(ZH_TW.serveLineSoon.includes('約 10 分鐘'))
+  assert.ok(ZH_CN.serveLineSoon.includes('几秒内'))
+  assert.ok(ZH_CN.serveLineSoon.includes('约 10 分钟'))
+  assert.ok(ZH_CN.serveLineSoon.includes('在那之前留在看板排队'))
+})
+
+// The hold reason a receiver's poll gives (#1511): the card names it instead of a time, in each language.
+const HOLDS = ['watching', 'cannot-tell', 'busy']
+const holdOf = (s, reason, name = 'Codex') => reason === 'busy' ? s.serveHoldBusy : reason === 'cannot-tell' ? s.serveHoldCannotTell : s.serveHoldWatching
+
+test('routeText gives a distinct line per hold reason in en, zh-TW and zh-CN, and the ordinary line with none', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const daemon = HOLDS.map(reason => routeText('afterWait', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon, reason))
+    const now = HOLDS.map(reason => routeText('now', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexSession, reason))
+    // On the daemon's wait each reason keeps the note that a turn started just as it goes in may take it.
+    assert.deepEqual(daemon, HOLDS.map(reason => `${holdOf(s, reason)} ${s.serveHoldMayJoin}`))
+    assert.deepEqual(now, HOLDS.map(reason => holdOf(s, reason)))
+    for (const lines of [daemon, now]) {
+      assert.equal(new Set(lines).size, 3)
+      for (const line of lines) assert.ok(!line.includes('Codex') && line.length > 10, line)
+    }
+    assert.ok(!daemon.includes(s.serveLineSoon) && !now.includes(s.serveLineNow))
+    // With no reason the lines are as they were.
+    assert.equal(routeText('afterWait', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon, undefined), s.serveLineSoon)
+    assert.equal(routeText('now', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexSession), s.serveLineNow)
+  }
+  for (const reason of HOLDS) {
+    assert.notEqual(holdOf(ZH_TW, reason), holdOf(EN, reason))
+    assert.notEqual(holdOf(ZH_CN, reason), holdOf(EN, reason))
+    assert.notEqual(holdOf(ZH_CN, reason), holdOf(ZH_TW, reason))
+  }
+})
+
+test('no hold reason line names a time the receiver did not give, in en, zh-TW and zh-CN', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) for (const reason of HOLDS) {
+    const line = `${holdOf(s, reason)} ${s.serveHoldMayJoin}`
+    assert.doesNotMatch(line, /[0-9]|minute|second|分鐘|分钟|秒/, line)
+  }
+})
+
+test('routeText keeps the STATE_UNKNOWN, SHADOWED and TURN_RUNNING lines when the connection also holds for a reason', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) for (const reason of HOLDS) {
+    assert.equal(routeText('afterWait', false, 'codex', s, 'idle', 'STATE_UNKNOWN', SURFACE_IDS.codexDaemon, reason), s.serveLineStateUnknown)
+    assert.equal(routeText('afterWait', false, 'codex', s, 'idle', 'SHADOWED', SURFACE_IDS.codexDaemon, reason), s.serveLineShadowed)
+    assert.equal(routeText('now', false, 'codex', s, 'working', 'TURN_RUNNING', SURFACE_IDS.codexSession, reason), s.serveSendBusy)
+    // The same route, live with no refusal, names the reason: the refusal is what keeps it off.
+    assert.equal(routeText('afterWait', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexDaemon, reason), `${holdOf(s, reason)} ${s.serveHoldMayJoin}`)
+  }
+})
+
+test('routeText gives a route not shown live its ordinary Copy-only line, whatever the hold reason, and a line that asks for something keeps its words', async () => {
+  const { agentLabel } = await import('../hooks/strings.ts')
+  for (const s of [EN, ZH_TW, ZH_CN]) for (const reason of HOLDS) {
+    assert.equal(routeText('afterWait', false, 'codex', s, 'idle', 'SURFACE_UNKNOWN', 'Synthetic Codex', reason), `${s.serveLineSoon} ${s.serveLineUnrecorded}`)
+    assert.equal(routeText('now', false, 'codex', s, 'idle', 'NO_RECORD', 'Synthetic Codex', reason), `${s.serveLineNow} ${s.serveLineUnrecorded}`)
+    assert.equal(routeText('nextTurn', false, 'codex', s, 'idle', 'SURFACE_UNKNOWN', 'Synthetic Codex', reason), s.serveCodexCopyHint)
+    // A live route that waits for the step's end, the next turn, the chat to open or a reopen says what it waits for.
+    assert.equal(routeText('stepEnd', true, 'opencode', s, 'working', undefined, undefined, reason), routeText('stepEnd', true, 'opencode', s, 'working'))
+    assert.equal(routeText('nextTurn', true, 'grok', s, 'idle', undefined, undefined, reason), routeText('nextTurn', true, 'grok', s, 'idle'))
+    assert.equal(routeText('chatOpen', true, 'grok', s, 'idle', undefined, undefined, reason), routeText('chatOpen', true, 'grok', s, 'idle'))
+    assert.equal(routeText('reopen', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexApp, reason), s.serveLineReopenCodexApp)
+    // Live, with a line that is only a time, the same reason is named: what keeps it off above is the route, not the reason.
+    assert.equal(routeText('now', true, 'opencode', s, 'working', undefined, undefined, reason), holdOf(s, reason, agentLabel('opencode', s)))
+  }
+})
+
+// A message queued on the Codex daemon's wait, and the connection it was sent to.
+const heldReceipt = (s, connection, message = {}, now = 1_000_000, routeLine) => {
+  const session = '99999999-9999-4999-8999-999999999999'
+  const one = { id: 'AB-HOLD-1', to: `codex:${session}`, target: 'conn-held', status: 'queued', updated: now - 1000, claimed: 0, error: '', reply: '', text: 'Synthetic hold.', line: 'afterWait', ...message }
+  const live = { id: 'conn-held', agent: 'codex', session, scope: 'turn', surface: SURFACE_IDS.codexDaemon, turn: 'turn1', expires: now + 10_000, contested: false, ...connection }
+  return rowReceipt('codex', session, [one], now, s, undefined, undefined, [live], undefined, routeLine).receipt
+}
+
+test('rowReceipt adds the target connection\'s hold reason after Queued, for each reason', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const plain = heldReceipt(s, {})
+    assert.ok(plain.shown.line.startsWith(s.statusQueued('')), plain.shown.line)
+    for (const reason of HOLDS) {
+      const held = heldReceipt(s, { reason })
+      assert.equal(held.shown.line, `${plain.shown.line} ${holdOf(s, reason)}`)
+      assert.deepEqual([held.shown.state, held.shown.tone, held.status, held.when, held.text], [plain.shown.state, plain.shown.tone, plain.status, plain.when, plain.text])
+    }
+  }
+})
+
+test('rowReceipt ignores a hold reason on a connection the message was not sent to, or one that is contested or expired', () => {
+  const plain = heldReceipt(EN, {})
+  for (const reason of HOLDS) {
+    assert.deepEqual(heldReceipt(EN, { reason, id: 'conn-other' }), plain, 'another connection')
+    assert.deepEqual(heldReceipt(EN, { reason, contested: true }), plain, 'contested')
+    assert.deepEqual(heldReceipt(EN, { reason, expires: 1_000_000 }), plain, 'expired')
+    // The live, uncontested connection it was sent to does give its reason.
+    assert.notDeepEqual(heldReceipt(EN, { reason }), plain, 'the target')
+  }
+})
+
+test('rowReceipt does not repeat a hold reason the task row\'s route line already names', () => {
+  const plain = heldReceipt(EN, {})
+  for (const reason of HOLDS) {
+    // A task row shows its route line above the receipt: a line that names the reason leaves the receipt as it is.
+    assert.deepEqual(heldReceipt(EN, { reason }, {}, 1_000_000, `${holdOf(EN, reason)} ${EN.serveHoldMayJoin}`), plain)
+    // A line that names another reason, or none, still leaves the receipt to say this one.
+    const other = HOLDS.find(one => one !== reason)
+    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, holdOf(EN, other)).shown.line, `${plain.shown.line} ${holdOf(EN, reason)}`)
+    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, EN.serveLineStepEnd).shown.line, `${plain.shown.line} ${holdOf(EN, reason)}`)
+  }
+})
+
+test('rowReceipt leaves a receipt that is not shown as queued unchanged, whatever the hold reason', () => {
+  const cases = {
+    delivered: { status: 'accepted' },
+    read: { status: 'acknowledged', reply: 'ACK AB-HOLD-1 Done.' },
+    refused: { status: 'rejected', error: 'REFUSED' },
+    claimed: { status: 'uncertain', claimed: 999_000, line: 'now' },
+    unsure: { status: 'queued', line: 'now', updated: 1_000_000 - 30_000 },
+    wake: { status: 'queued', wake: 'started', line: 'now' },
+  }
+  for (const [label, message] of Object.entries(cases)) {
+    const plain = heldReceipt(EN, {}, message)
+    for (const reason of HOLDS) assert.deepEqual(heldReceipt(EN, { reason }, message), plain, label)
+  }
+  // The same connection's reason does reach a receipt that reads Queued.
+  for (const reason of HOLDS) assert.ok(heldReceipt(EN, { reason }).shown.line.endsWith(holdOf(EN, reason)))
 })
 
 // Codex has no idle-only turn/start, so a turn the person starts in the same moment can take the message; the owner kept that
 // window (2026-11-18), and the card says so plainly.
 test('a Codex card says a message sent while the person starts a turn may join that turn, in en, zh-TW and zh-CN (#1370)', () => {
-  assert.ok(EN.serveLineSoon('Codex').endsWith(' If you start a turn in Codex just as it goes in, it may join your turn.'))
-  assert.ok(ZH_TW.serveLineSoon('Codex').endsWith('如果它送出的同時你在 Codex 裡開始了一輪，它可能會併進你這一輪。'))
-  assert.ok(ZH_CN.serveLineSoon('Codex').endsWith('如果它发出的同时你在 Codex 里开始了一轮，它可能会并进你这一轮。'))
+  assert.ok(EN.serveLineSoon.endsWith(', and may join a turn you start at that moment.'))
+  assert.ok(ZH_TW.serveLineSoon.endsWith('若你剛好在那時開始一輪，訊息可能併進那一輪。'))
+  assert.ok(ZH_CN.serveLineSoon.endsWith('若你刚好在那时开始一轮，消息可能并进那一轮。'))
 })
 
 test('a background-turn card says before sending to open the AI window, then shows the board\'s status line, in EN, ZH_TW, and ZH_CN', async () => {
   for (const s of [EN, ZH_TW, ZH_CN]) {
     const lineText = routeText('reopen', true, 'cursor', s)
-    assert.equal(lineText, s.serveLineReopen('Cursor'))
+    assert.equal(lineText, s.serveLineReopen)
     const now = Date.now()
     const file = `## Demo\n<!-- auto session=abcdef01 agent=cursor resume=conv-1234 state=waiting updated=${new Date(now).toISOString()} -->\n### Background wording\n- [?] Continue?\n<!-- /auto session=abcdef01 -->\n`
     const view = buildView(parseProgress(file), [], null, now, 0, {}, s)
@@ -407,7 +527,7 @@ test('a background-turn card says before sending to open the AI window, then sho
     // Before sending: card route line explains background turn and opening the AI window.
     const preModel = serveModel(view, [], s, new Set(), false, { connections, mailboxes: [], messages: [] }, false, group, RECORDED_REOPEN_ROUTES)
     const preDom = await pageDom(servePage(s, 'synthetic-nonce'), preModel, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-    assert.ok(preDom.text().includes(s.serveLineReopen('Cursor')))
+    assert.ok(preDom.text().includes(s.serveLineReopen))
 
     // Taken: the card reads Delivered, in the board's words.
     const runningMessages = [{ id: 'm-1', target: 'conn-cursor', turn: 'session', from: 'board', to: 'cursor:conv-1234', text: 'Continue', hash: '0'.repeat(64), origin: 'local', status: 'accepted', updated: now, reply: '', error: '', hops: 0, claimed: now - 10, line: 'reopen' }]

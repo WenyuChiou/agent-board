@@ -1,17 +1,20 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { boardCounts } from './board-status'
+import { boardCounts, currentBoardModel } from './board-status'
 import type { QueuedMessaging } from './board-status'
+import { formatMessageStatus, latestRowMessage } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
-import { latestMessage, messageStatus } from './message-status'
+import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusTone } from './message-status'
 import { withoutStamp } from './done-stamp'
 import { inboxOrder, isBoardTurn, isTranscriptPath, readTurn, transcriptTail, turnOrder } from './inbox'
 import { localDay, parseJournal, progressReport } from './journal'
-import { DARK, LIGHT } from './palette'
+import { DARK, LIGHT, MARK_GLYPH } from './palette'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
+import { NEEDS_SHOWN } from './question-aging'
 import type { BarRole, BarStyle } from './progress-bar'
-import type { Tone } from './palette'
+import type { MarkKind, Tone } from './palette'
+import { homeForms, redact } from './redact'
 import { sha256 } from './sha256'
 import { agentLabel } from './strings'
 import { isLiveAsk, isSameName, questionHead, relativeTime, replyHint, rowNeedsNow, rowNeedsYou } from './view'
@@ -22,6 +25,31 @@ import type { TidyPreview } from './tidy'
 // The board as plain text, for agents other than Claude Code: the standalone script that
 // `/progress connect` writes beside progress.md prints it in a terminal (once, or live with
 // --watch), and each agent's board command shows it. It reads; it never writes progress.md.
+
+export const BOARD_WAITING_SHOWN = NEEDS_SHOWN
+export const BOARD_ACTIVE_SHOWN = 5
+export const PRINT_MAX_LINES = 40
+export const WATCH_MAX_LINES = 24
+
+const cappedLists = <TAsk, TRow>(
+  asks: readonly TAsk[],
+  rows: readonly TRow[],
+  waitingCap = BOARD_WAITING_SHOWN,
+  activeCap = BOARD_ACTIVE_SHOWN,
+  askFrom = 0,
+  rowFrom = 0,
+) => {
+  const aStart = Math.min(Math.max(0, askFrom), Math.max(0, asks.length - waitingCap))
+  const rStart = Math.min(Math.max(0, rowFrom), Math.max(0, rows.length - activeCap))
+  const shownAsks = asks.slice(aStart, aStart + waitingCap)
+  const shownRows = rows.slice(rStart, rStart + activeCap)
+  return {
+    asks: shownAsks,
+    moreAsks: Math.max(0, asks.length - shownAsks.length),
+    rows: shownRows,
+    moreRows: Math.max(0, rows.length - shownRows.length),
+  }
+}
 
 // A turn another agent's hook left that no Claude Code session has summed up yet. The
 // board only peeks at it: taking it is a Claude Code session's job, so the two never race.
@@ -145,7 +173,7 @@ export const nearest256 = (hex: string): number => {
 
 // Each ink is a role of the page's palette. Secondary text is `muted`, never the terminal's own
 // dim, which turns faint grey on a light background.
-const ROLE = { waiting: 'waiting', accent: 'accent', done: 'done', alert: 'alert', quiet: 'muted', project: 'project', running: 'running', soon: 'soon', frame: 'frame' } as const
+const ROLE = { waiting: 'waiting', accent: 'accent', done: 'done', alert: 'alert', quiet: 'muted', project: 'project', running: 'running', soon: 'soon', frame: 'frame', needs: 'markNeeds', working: 'markWork', fresh: 'markNew', failed: 'markFail' } as const
 type Ink = keyof typeof ROLE | 'bold'
 
 const paint = (o: { isColor: boolean; depth?: ColorDepth; theme?: Theme }) => (ink: Ink, text: string, isBold = false): string => {
@@ -183,7 +211,7 @@ const columns = (char: string): number => (chatColumns(char) === 2 || /[\u{20000
 // Symbols of East Asian ambiguous width the board draws (● ◐ ✓ ⚑ ○ … — · ↑↓): one column in most
 // terminals, two in many set up for Chinese. The Chinese board counts them as two, so its lines
 // never run over; where they are drawn narrow a line only ends a little short.
-const AMBIGUOUS = /[§¨°±·×÷–-‖‘’“”†-•‥-‧‰※←-⇿①-⓿─-◿☀-➿]/
+const AMBIGUOUS = /[§¨°±·×÷–-‖‘’“”†-•‥-‧‰※←-⇿⊗①-⓿─-◿☀-➿]/
 const wideColumns = (char: string): number => (columns(char) === 2 || AMBIGUOUS.test(char) ? 2 : 1)
 const columnsOf = (isWide: boolean): ((char: string) => number) => (isWide ? wideColumns : columns)
 const isWideLang = (s: Strings): boolean => s.lang !== 'en'
@@ -264,9 +292,28 @@ const needsWords = (needs: { kind: 'stuck' | 'question'; reason: string }, s: St
 const TONE_INK: Readonly<Record<StatusTone, Ink>> = { wait: 'quiet', done: 'done', alert: 'alert' }
 type Messaged = { agent: string; nativeSession?: string; at?: number; questionId?: string }
 const messageLine = (view: View, item: Messaged, s: Strings, o: BoardOptions): string | null => {
-  const one = latestMessage(o.messaging?.messages ?? [], item.agent, item.nativeSession, item.questionId)
-  const status = one === undefined ? null : messageStatus(one, view.now, s, item.at)
+  const one = receiptMessage(o.messaging?.messages ?? [], item.agent, item.nativeSession, item.questionId, view.waiting)
+  const status = one === undefined ? null : receiptStatus(one, view.now, s, item.at)
   return status === null ? null : `    ${paint(o)(TONE_INK[status.tone], fit(status.line, o.width - 6, isWideLang(s)))}`
+}
+
+// A Done task's session, for the status of the last message the board sent it, as the page's Done row shows it (#2431).
+const doneMessaged = (view: View, key: string): Messaged | undefined => {
+  const one = view.finished?.find(item => item.key === key)
+  return one === undefined || one.isOwn === true || one.sessionId === undefined ? undefined : { agent: one.agent, nativeSession: one.sessionId, at: one.at }
+}
+const doneMessageLine = (view: View, key: string, s: Strings, o: BoardOptions): string | null => {
+  const done = doneMessaged(view, key)
+  return done === undefined ? null : messageLine(view, done, s, o)
+}
+
+const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptions): string | null => {
+  if (o.messaging === undefined) return null
+  const shown = receiptMessage(o.messaging.messages, row.agent, row.nativeSession)
+  const rowMessage = latestRowMessage(o.messaging.messages, row)
+  if (rowMessage === undefined || rowMessage.id === shown?.id) return null
+  const status = formatMessageStatus(rowMessage, view.now, s, row.at)
+  return status === null ? null : `    ${paint(o)('quiet', fit(status, o.width - 6, isWideLang(s)))}`
 }
 
 const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelved = false): string[] => {
@@ -285,6 +332,8 @@ const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelv
   if (message !== null) lines.push(message)
   if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
   if (row.context) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
+  const fallback = fallbackMessageLine(view, row, s, o)
+  if (fallback !== null) lines.push(fallback)
   for (const step of row.steps) {
     const tone = step.status === 'waiting' ? 'waiting' : step.status === 'blocked' ? 'alert' : step.isCurrent ? 'accent' : step.status === 'done' ? 'quiet' : null
     const line = cut(stepLine(step), o.width - 6)
@@ -305,7 +354,7 @@ const countLine = (view: View, pending: readonly PendingTurn[], s: Strings, c: R
   // An answer queued for the session's next turn is handled for the person: it leaves the waiting count and shows here.
   const queued = counts.queued > 0 ? `  ${c('quiet', `◌ ${s.boardQueuedCount(counts.queued)}`, true)}` : ''
 
-  return `${c('bold', s.paneTitle)}  ${c('waiting', `● ${waiting} ${s.countWaiting}`, true)}${queued}  ${c('accent', `▸ ${active} ${s.countActive}`, true)}  ${c('alert', `⚑ ${due} ${s.countDue}`, true)}  ${c('done', `✓ ${today} ${s.countToday}`, true)}`
+  return `${c('bold', s.paneTitle)}  ${c('needs', `${MARK_GLYPH.needs} ${waiting} ${s.countWaiting}`, true)}${queued}  ${c('working', `${MARK_GLYPH.working} ${active} ${s.countActive}`, true)}  ${c('alert', `⚑ ${due} ${s.countDue}`, true)}  ${c('done', `✓ ${today} ${s.countToday}`, true)}`
 }
 
 // The rows still live, each once: a row can be both due and in its group, and one on the idle or
@@ -316,53 +365,142 @@ const liveRows = (view: View): TaskRow[] => {
   return [...view.due, ...view.groups.flatMap(group => group.rows)].filter((row, index, all) => !shelved.has(row.key) && all.findIndex(one => one.key === row.key) === index)
 }
 
-const blockedRows = (view: View): TaskRow[] => liveRows(view).filter(row => rowNeedsYou(row)?.kind === 'stuck')
-
-// What waits on the person: the questions of the work on the board, then those in turns no
-// session has taken in yet. Questions marked answered are not in `view.waiting`. `named` says
-// how a project is told (the chat shows the home folder's name as `~`).
-const asksOf = (view: View, pending: readonly PendingTurn[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> => [
-  ...view.waiting.map(item => ({
-    source: item,
-    where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
-    text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
-    task: item.task,
-    ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
-  })),
-  ...remainingInbox(view, pending).filter(turn => turn.isQuestion).map(turn => ({ where: [named(turn.project), label(turn.agent)].filter(part => part !== '').join(' · '), text: turn.text, task: '' })),
-  ...blockedRows(view).map(row => ({
-    where: [named(row.project), label(row.agent)].filter(part => part !== '').join(' · '),
-    text: s.pgNeedsWhy(rowNeedsYou(row)!.reason),
-    task: row.title,
-  })),
-]
+// `named` describes the project as each reader sees it, including `~` in chat.
+const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> =>
+  lines.map(line => {
+    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '' }
+    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title }
+    const item = line.ask
+    return {
+      source: item,
+      where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
+      text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
+      task: item.task,
+      ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
+    }
+  })
 
 export const boardText = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, o: BoardOptions = { width: 80, isColor: false }, done: readonly string[] = []): string => {
   const c = paint(o)
   const isWide = isWideLang(s)
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
-  const lines: string[] = [countLine(view, pending, s, c, o.messaging), '']
-  if (view.warning) lines.push(c('alert', view.warning), '')
-  if (view.details) lines.push(c('quiet', view.details), '')
+  const headerLines = (): string[] => {
+    const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
+    if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
+    if (view.warning) head.push(c('alert', view.warning), '')
+    if (view.details) head.push(c('quiet', view.details), '')
+    return head
+  }
 
-  const asks = asksOf(view, pending, s, project => project, agent => agentLabel(agent, s))
-  for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
+  const shelves = boardShelves(view, pending, s, o.messaging)
+  const asks = asksOf(shelves.current, s, project => project, agent => agentLabel(agent, s))
+  const otherShelves = [
+    { title: s.boardQueuedCount(shelves.handled.length), items: shelves.handled, isHandled: true },
+    { title: s.groupOlderCount(shelves.earlier.length), items: shelves.earlier },
+    { title: s.groupWaitOthersCount(shelves.waitingOthers.length), items: shelves.waitingOthers },
+  ]
+  const recentExtra = (view.doneRows ?? []).filter(row => row.confirm != null && !view.recent.some(one => one.key === row.key))
+  const recentList = [...view.recent, ...recentExtra]
+  const groupRows = view.groups.flatMap(group => group.rows)
+  const hidden = view.hidden.length === 0 ? [] : [c('quiet', s.hiddenCount(view.hidden.length))]
+  const news = pending.filter(turn => !turn.isQuestion)
+
+  const renderCapped = (): string => {
+    const lines = headerLines()
+    const capped = cappedLists(asks, groupRows)
+    for (const { title, items } of otherShelves) {
+      if (items.length > 0) lines.push(c('quiet', `${title} · --all`))
+    }
+    if (asks.length === 0) {
+      lines.push(c('done', s.nothingForYou), ...hidden, '')
+    } else {
+      lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
+      for (const ask of capped.asks) {
+        lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+        const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
+        if (message !== null) lines.push(message)
+        if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
+      }
+      if (capped.moreAsks > 0) lines.push(`  ${c('quiet', s.groupMore(capped.moreAsks))}`)
+      lines.push(...hidden.map(line => `  ${line}`), '')
+    }
+    if ((view.stoppedAsking ?? 0) > 0) lines.push(c('quiet', s.stoppedAsking(view.stoppedAsking!)), '')
+    if (view.due.length > 0) {
+      lines.push(c('alert', `⚑ ${s.sectionDue}`))
+      for (const row of view.due.slice(0, BOARD_ACTIVE_SHOWN)) lines.push(`  ${cut(`${row.project} › ${row.title}${row.due ? ` · ${row.due.left}` : ''}`, o.width - 4)}`)
+      if (view.due.length > BOARD_ACTIVE_SHOWN) lines.push(`  ${c('quiet', s.groupMore(view.due.length - BOARD_ACTIVE_SHOWN))}`)
+      lines.push('')
+    }
+    if (capped.rows.length > 0) {
+      let currentProject: string | null = null
+      for (const row of capped.rows) {
+        if (row.project !== currentProject) {
+          if (currentProject !== null) lines.push('')
+          lines.push(c('project', cut(`▸ ${row.project}`, o.width), true))
+          currentProject = row.project
+        }
+        const name = agentOf(row.agent, row.auto !== null, s)
+        const who = name === '' ? '' : ` · ${name}`
+        const count = row.total > 0 ? `${row.done}/${row.total} ` : ''
+        const needs = boardNeeds(view, row)
+        const status = needs === null ? row.status : needsWords(needs, s)
+        lines.push(
+          `  ${c('bold', cut(row.title, o.width - 4))}`,
+          `    ${c('quiet', cut(`${count}${status}${who}${row.when ? ` · ${row.when}` : ''}`, o.width - 6))}`,
+        )
+        const message = messageLine(view, row, s, o)
+        if (message !== null) lines.push(message)
+        const fallback = fallbackMessageLine(view, row, s, o)
+        if (fallback !== null) lines.push(fallback)
+      }
+      if (capped.moreRows > 0) lines.push(`  ${c('quiet', s.groupMore(capped.moreRows))}`)
+      lines.push('')
+    }
+    for (const [rows, count] of [[view.idle, s.idleCount], [view.stopped, s.stoppedCount]] as const) {
+      if (rows.length > 0) lines.push(c('quiet', `${count(rows.length)} · --all`))
+    }
+    if (recentList.length > 0) lines.push(c('done', `${s.sectionRecent} (${recentList.length}) · --all`))
+    if (news.length > 0) {
+      lines.push(c('fresh', `${MARK_GLYPH.fresh} ${s.boardInbox}`))
+      for (const turn of news.slice(0, 2)) lines.push(`  ${cut(`${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, o.width - 4)}`)
+      if (news.length > 2) lines.push(`  ${c('quiet', s.groupMore(news.length - 2))}`)
+    }
+    if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && recentList.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents))
+    if (view.background) lines.push(c('quiet', cut(view.background, o.width)))
+    for (const line of (view.health ?? []).slice(0, 2)) lines.push(...wrapNote(line, o.width - 2, isWide).map(part => c('quiet', part)))
+    if (done.length > 0) lines.push(...done.map(words => c('done', `✓ ${cut(words, o.width - 2)}`)))
+    while (lines.at(-1) === '') lines.pop()
+    while (lines.length > PRINT_MAX_LINES) {
+      const blank = lines.indexOf('')
+      if (blank >= 0) lines.splice(blank, 1)
+      else lines.pop()
+    }
+    return `${lines.join('\n')}\n`
+  }
+
+  if (!o.isIdleOpen && (asks.length > BOARD_WAITING_SHOWN || groupRows.length > BOARD_ACTIVE_SHOWN || view.due.length > BOARD_ACTIVE_SHOWN || recentList.length > BOARD_ACTIVE_SHOWN)) {
+    return renderCapped()
+  }
+  const lines = headerLines()
+
+  for (const { title, items, isHandled } of otherShelves) {
     if (items.length === 0) continue
     const isOpen = o.isIdleOpen || o.isQuestionsOpen
-    lines.push(`${title} (${items.length})${isOpen ? '' : ' · --all'}`)
-    if (isOpen) for (const item of items) {
-      lines.push(`  ${cut(`${questionHead(item.project, item.task)} · ${item.when}`, o.width - 4)}`, `    ${cut(`${item.text}${item.note ? ` — ${item.note}` : ''}`, o.width - 6)}`)
-      // A kept question shows only the answer sent to it, as the page's card does: its session has moved on.
-      const message = messageLine(view, { ...item, nativeSession: undefined }, s, o)
+    lines.push(`${title}${isOpen ? '' : ' · --all'}`)
+    if (isOpen) for (const item of asksOf(items, s)) {
+      const head = questionHead(item.where, item.task)
+      const when = item.source?.when
+      lines.push(`  ${cut(when ? `${head} · ${when}` : head, o.width - 4)}`, `    ${cut(item.text, o.width - 6)}`)
+      const message = item.source === undefined ? null : messageLine(view, isHandled ? item.source : { ...item.source, nativeSession: undefined }, s, o)
       if (message !== null) lines.push(message)
+      if (item.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
     }
   }
   // Questions marked answered in a pane are left out, and counted so they are not lost.
-  const hidden = view.hidden.length === 0 ? [] : [c('quiet', s.hiddenCount(view.hidden.length))]
   if (asks.length === 0) {
     lines.push(c('done', s.nothingForYou), ...hidden, '')
   } else {
-    lines.push(c('waiting', `● ${s.sectionWaiting}`, true))
+    lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
     for (const ask of asks) {
       lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
       const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
@@ -399,108 +537,40 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push('')
   }
 
-  if (view.recent.length > 0) {
+  if (recentList.length > 0) {
     lines.push(c('done', s.sectionRecent))
-    for (const item of view.recent) {
+    for (const item of recentList) {
       lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
+      const message = doneMessageLine(view, item.key, s, o)
+      if (message !== null) lines.push(message)
       for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
     }
     lines.push('')
   }
-  const news = pending.filter(turn => !turn.isQuestion)
   if (news.length > 0) {
-    lines.push(c('accent', `◐ ${s.boardInbox}`))
+    lines.push(c('fresh', `${MARK_GLYPH.fresh} ${s.boardInbox}`))
     for (const turn of news) lines.push(`  ${cut(`${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, o.width - 4)}`)
     lines.push('')
   }
 
   // An empty board names the command that connects the first agent (#256). A finished
   // task counts even with no questions: `recent` holds it, not only `recentQuestions`.
-  if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && view.recent.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents), '')
+  if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && recentList.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents), '')
   // Runs agents started for themselves, with no session known: one folded line, never in the counts (#399).
   if (view.background) lines.push(c('quiet', cut(view.background, o.width)), '')
   for (const line of view.health ?? []) lines.push(...wrapNote(line, o.width - 2, isWide).map(part => c('quiet', part)))
   if (done.length > 0) lines.push('', ...done.map(words => c('done', `✓ ${cut(words, o.width - 2)}`)))
 
-  return `${lines.join('\n').replace(/\n+$/, '')}\n`
+  const full = `${lines.join('\n').replace(/\n+$/, '')}\n`
+  if (!o.isIdleOpen && full.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').length > PRINT_MAX_LINES) return renderCapped()
+  return full
 }
 
 // The board for a phone, in a chat app (`--chat`): its reply is sent as it is, so nothing in
 // it may be a link that only opens on this computer, a path that names the person's account,
-// or a credential. Every line goes through `redact`. It names the credential forms below, not
-// every secret there could be.
-const MASK = '•••'
-
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-// Every way the home folder is written: both slashes, the doubled backslashes that JSON and
-// Python error messages print, and on Windows the form Git Bash gives (/c/Users/me). A folder
-// name may hold spaces.
-const homeForms = (home: string): string[] => {
-  const folder = home.replace(/[\\/]+$/, '')
-  if (folder === '') return []
-  const slashed = folder.replace(/\\/g, '/')
-  const drive = /^([A-Za-z]):\//.exec(slashed)
-  const forms = new Set([folder, slashed, slashed.replace(/\//g, '\\'), slashed.replace(/\//g, '\\\\'), ...(drive === null ? [] : [`/${drive[1]}${slashed.slice(2)}`])])
-
-  return [...forms].sort((a, b) => b.length - a.length)
-}
-
-// Another account's folder, or this one written as this computer does not report it (WSL's
-// /mnt/c/Users/me). A name here may hold spaces ("Jane Doe"), up to three words: where it ends
-// is the slash after it, and more words than that is a sentence, not a name. A path in a link
-// (`https://site/home/x`) is not one: a word comes before its slash.
-const NAME_WORD = '[^\\\\/\\s:*?"<>|`\'()]+'
-const OTHER_HOMES = new RegExp(`(?<![\\w.-])(?:[A-Za-z]:[\\\\/]Users|\\/mnt\\/[A-Za-z]\\/Users|\\/Users|\\/home)[\\\\/]${NAME_WORD}(?: ${NAME_WORD}){0,2}(?=[\\\\/])`, 'gi')
-
-// A secret's name, then its value: quoted (it may hold spaces) or up to the next space. A quote
-// that is never closed hides the rest of the line: where the value ends is not known. The name
-// before the keyword is kept short, so a long unbroken word is not tried from every letter.
-const VALUE = `"[^"\\n]*(?:"|$)|'[^'\\n]*(?:'|$)|\\S+`
-const ASSIGNED = new RegExp(`([\\w-]{0,40}(?:key|secret|token|pass(?:word|wd)?|pwd|credentials?)["']?[ \\t]*[:=][ \\t]*)(${VALUE})`, 'gim')
-const FLAG = new RegExp(`(--(?:password|token|secret|api-key)[= ])(?:${VALUE})`, 'gim')
-const BEARER = /\b(Bearer)\s+\S+/gi
-// "Basic" is also a plain word ("Basic setup"): what follows must look like an encoded
-// value, four letters or more with a capital, a digit, + / or = after its first letter.
-const BASIC = /\b([Bb]asic)\s+(?=\S[A-Za-z0-9+/_-]*[A-Z0-9+/=])[A-Za-z0-9+/_-]{4,}={0,2}/g
-const PREFIXED = /(?<![A-Za-z0-9])(?:(?:sk-|sk_(?:live|test)_|rk_|xox[abprs]-|glpat-|AIza|hf_|npm_|gh[pousr]_|github_pat_)[\w-]+|A(?:KIA|SIA)[0-9A-Z]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)/g
-// A user may be empty (`redis://:secret@host`) and a password may hold an @ or a / (an access
-// key does): it runs to the last @ before a space, and the host follows. That also hides the @
-// of a link's own query (`http://host:3000/a?mail=a@b.com`): the safe side. `ssh://git@host`,
-// `https://a@b.com` and `mailto:` have no password.
-const USER_PASS = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@:]*:\S*@/gi
-// The board's own address carries its key as ?t=; other links carry theirs under these names.
-const KEYED = 't|token|access_token|id_token|auth|key|api_key|apikey|secret|sig|signature'
-const KEYED_LATER = new RegExp(`&(?:${KEYED})=[^&\\s#]*`, 'gi')
-const KEYED_FIRST_MORE = new RegExp(`\\?(?:${KEYED})=[^&\\s#]*&`, 'gi')
-const KEYED_FIRST = new RegExp(`\\?(?:${KEYED})=[^&\\s#]*`, 'gi')
-
-// `home` is the person's home folder (`os.homedir()`); on Windows a folder's letters may be
-// written in any case.
-export const redact = (text: string, home: string, isWindows = false): string => {
-  const forms = homeForms(home)
-  const own = forms.length === 0 ? null : new RegExp(`(?<![\\w.-])(?:${forms.map(escapeRegExp).join('|')})(?![\\w-]|\\.\\w)`, isWindows ? 'gi' : 'g')
-
-  return (own === null ? text : text.replace(own, '~'))
-    .replace(OTHER_HOMES, '~')
-    .replace(USER_PASS, `$1${MASK}@`)
-    .replace(KEYED_LATER, '')
-    .replace(KEYED_FIRST_MORE, '?')
-    .replace(KEYED_FIRST, '')
-    .replace(FLAG, `$1${MASK}`)
-    .replace(BEARER, `$1 ${MASK}`)
-    .replace(BASIC, `$1 ${MASK}`)
-    .replace(ASSIGNED, (assignment, head: string, value: string, at: number, whole: string) => {
-      // A bare key/token label can describe a quota or other ordinary work ("key: 100",
-      // "token: budget"). Only a number of up to five digits or one plain word stays, and only
-      // when the label stands alone ("api.key:", "$key:" are names). A one-time code, a value
-      // mixing letters and digits ("hunter2"), a code in capitals, an assignment, a quoted
-      // value or a long token is masked.
-      const isDescription = /^(?:key|token)[ \t]*:[ \t]*$/i.test(head) && (at === 0 || /\s/.test(whole[at - 1] ?? '')) && /^(?:\d{1,5}|[A-Za-z][a-z]{0,18})$/.test(value)
-      return isDescription ? assignment : `${head}${MASK}`
-    })
-    .replace(PREFIXED, MASK)
-}
+// or a credential. Every line goes through `redact` (hooks/redact.ts). It names the credential forms
+// there, not every secret there could be.
+export { redact }
 
 // A message in a chat app is cut off a little past this (Telegram's is 4,096).
 export const CHAT_MAX = 3500
@@ -567,17 +637,18 @@ export const chatText = (
   const folder = home.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) ?? ''
   const isHome = (name: string): boolean => folder !== '' && (isWindows ? name.toLowerCase() === folder.toLowerCase() : name === folder)
   const named = (project: string): string => (isHome(project) ? '~' : project)
-  const asks = asksOf(view, pending, s, named)
+  const asks = asksOf(boardShelves(view, pending, s, messaging).current, s, named)
   const rows = [...view.due.map(row => ({ row, mark: '⚑' })), ...view.groups.flatMap(group => group.rows.map(row => ({ row, mark: '▸' })))]
   // Each item is cut whole, never in the middle. A heading belongs to its first item.
   const items: string[] = [chatLine(countLine(view, pending, s, paint({ isColor: false }), messaging), 0, home, isWindows)]
+  if (view.isSharedLockBlocked) items[0] += `\n${s.sharedLockTerminal}`
   if (view.warning) items[0] += `\n${view.warning}`
   if (view.details) items[0] += `\n${view.details}`
   // Questions marked answered are left out and counted, as on the terminal board.
   const hidden = view.hidden.length === 0 ? null : s.hiddenCount(view.hidden.length)
   if (asks.length === 0) items.push(`\n${s.nothingForYou}${hidden === null ? '' : `\n${hidden}`}`)
   asks.forEach((ask, index) => {
-    items.push([...(index === 0 ? ['', `● ${s.sectionWaiting}`] : []), line(ask.where + (ask.task ? ` › ${ask.task}` : ''), 2), line(ask.text, 4), ...(ask.mayBeClosed === true ? [line(s.windowMayBeClosed, 4)] : [])].join('\n'))
+    items.push([...(index === 0 ? ['', `${MARK_GLYPH.needs} ${s.sectionWaiting}`] : []), line(ask.where + (ask.task ? ` › ${ask.task}` : ''), 2), line(ask.text, 4), ...(ask.mayBeClosed === true ? [line(s.windowMayBeClosed, 4)] : [])].join('\n'))
   })
   if (asks.length > 0 && hidden !== null) items.push(`  ${hidden}`)
   if ((view.stoppedAsking ?? 0) > 0) items.push(line(s.stoppedAsking(view.stoppedAsking!)))
@@ -585,7 +656,7 @@ export const chatText = (
   news.forEach((turn, index) => {
     const at = turn.sourceAt ?? turn.at
     const when = now !== undefined && Number.isFinite(at) && at > 0 && at <= now ? relativeTime(at, now, s) : ''
-    items.push([...(index === 0 ? ['', `◐ ${s.chatPendingReports}`] : []), line(`${[named(turn.project), turn.agent].filter(part => part !== '').join(' · ')} · ${s.chatReportTime(when)}`, 2), line(turn.hasSummary === false ? s.chatNoSummary : turn.text, 4)].join('\n'))
+    items.push([...(index === 0 ? ['', `${MARK_GLYPH.fresh} ${s.chatPendingReports}`] : []), line(`${[named(turn.project), turn.agent].filter(part => part !== '').join(' · ')} · ${s.chatReportTime(when)}`, 2), line(turn.hasSummary === false ? s.chatNoSummary : turn.text, 4)].join('\n'))
   })
   // The copies of a stopped row's questions (`older::`) are told once below, under their row.
   for (const [title, shelf] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, (view.older ?? []).filter(item => !item.key.startsWith('older::'))]] as const) {
@@ -614,7 +685,10 @@ export const chatText = (
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
     const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
-    items.push(`${index === 0 ? '\n' : ''}${line(words)}`)
+    const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
+    const formattedMessage = rowMessage === undefined ? null : formatMessageStatus(rowMessage, now ?? view.now, s, row.at)
+    const messageLine = formattedMessage === null ? '' : `\n${line(formattedMessage, 4)}`
+    items.push(`${index === 0 ? '\n' : ''}${line(words)}${messageLine}`)
   })
   if (asks.length === 0 && rows.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && recentQuestions.length === 0) items.push(s.empty)
   // Each starts with its project (`project · task: step`).
@@ -643,10 +717,11 @@ export const chatText = (
 // to the agent that asked. What it can do is what the pane does; the writes themselves are
 // the script's, through the same pure functions the pane uses (setManualStep, takeTask).
 
-export type BoardItem =
+export type BoardItem = (
   | { type: 'ask'; key: string; ask: WaitingItem }
   | { type: 'row'; key: string; row: TaskRow }
   | { type: 'turn'; key: string; turn: PendingTurn }
+) & { shelf?: 'earlier' | 'waitingOthers' | 'handled'; isReviewOnly?: true }
 
 // `key` is the chosen line's, so the choice stays on it when lines above it come or go. `seen`
 // holds each line's fingerprint as the last draw showed it (null before the first draw).
@@ -676,8 +751,16 @@ export const emptyBoardState: BoardState = { selected: 0, key: null, open: null,
 // The line on screen that the keys act on. A line whose key is gone was replaced under the
 // cursor since the screen was drawn; isGone stops a key from acting on a line not yet seen.
 const chosen = (state: BoardState, items: readonly BoardItem[]): number => {
-  const byKey = state.key === null ? -1 : items.findIndex(item => item.key === state.key)
-  return byKey >= 0 ? byKey : Math.min(state.selected, Math.max(0, items.length - 1))
+  // A press can change the order or remove its card. Keep its result on screen after the redraw.
+  const result = state.result?.revision === null ? state.result : undefined
+  const key = state.key ?? result?.key
+  const byKey = key === undefined ? -1 : items.findIndex(item => item.key === key)
+  if (byKey >= 0) return byKey
+  if (state.key === null && result !== undefined) {
+    const hosts = items.filter(item => item.type === 'row' && item.row.title === result.label)
+    if (hosts.length === 1) return items.indexOf(hosts[0]!)
+  }
+  return Math.min(state.selected, Math.max(0, items.length - 1))
 }
 
 // In the order the screen shows them: what waits on you, each project's work, then turns
@@ -689,7 +772,7 @@ export const olderKey = (ask: WaitingItem): string => `older:${ask.key}@${ask.qu
 
 // The full action catalog includes idle rows for the page server. Terminal callers pass
 // their shelf state so only rows the person can see are selectable.
-export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOpen = true, isOlderOpen = false): BoardItem[] => {
+export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOpen = true, isOlderOpen = false, isDoneOpen = false): BoardItem[] => {
   // The page's order: what is stuck, what is working now, then the rest by project, work due soon
   // first; a row is listed once, and each heading the screen draws comes once.
   const shelved = new Set([...view.idle, ...view.stopped].map(row => row.key))
@@ -701,10 +784,22 @@ export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOp
   const rows = [...listed.filter(isStuck), ...listed.filter(isWorking), ...[...new Set(rest.map(row => row.project))].flatMap(project => rest.filter(row => row.project === project))]
   // A visible question can belong to a collapsed idle row. Keep the whole source
   // catalog for its write proof without adding hidden rows to the drawn list.
-  const sourceRows = [...view.due, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? [])]
+  const unconfirmedDone = (view.doneRows ?? []).filter(row => row.confirm != null)
+  const doneRows = isDoneOpen ? (view.doneRows ?? []) : unconfirmedDone
+  const sourceRows = [...view.due, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? []), ...(view.doneRows ?? [])]
   const sourceItems: BoardItem[] = sourceRows.map(row => ({ type: 'row', key: `row:${row.key}`, row }))
   const guardedAsk = (ask: WaitingItem): WaitingItem => ask.step == null ? ask : { ...ask, step: guardStep(ask.step, sourceItems) }
   const guardedRow = (row: TaskRow): TaskRow => row.next == null ? row : { ...row, next: guardStep(row.next, sourceItems) }
+  const recentByKey = new Map([...(view.recentAsking ?? []), ...doneRows].map(row => [row.key, row]))
+  const recentRows = view.recent.flatMap(item => {
+    const row = recentByKey.get(item.key)
+    return row !== undefined && !listed.some(one => one.key === row.key) ? [row] : []
+  })
+  const recentSet = new Set(recentRows.map(row => row.key))
+  const extraDoneRows = [
+    ...(view.recentAsking ?? []).filter(row => !listed.some(one => one.key === row.key) && !recentSet.has(row.key)),
+    ...doneRows.filter(row => !listed.some(one => one.key === row.key) && !recentSet.has(row.key) && !(view.recentAsking ?? []).some(one => one.key === row.key)),
+  ]
 
   return [
     // A question's key holds its words, so a press made while it showed one question is refused
@@ -713,9 +808,38 @@ export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOp
     ...(isOlderOpen ? [...(view.reminder ?? []), ...(view.older ?? [])].map(ask => ({ type: 'ask' as const, key: olderKey(ask), ask: guardedAsk(ask) })) : []),
     ...rows.map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
     ...remainingInbox(view, pending).map((turn, index) => ({ type: 'turn' as const, key: `turn:${turn.agent}:${turn.project}:${index}`, turn })),
-    ...(view.recentAsking ?? []).filter(row => !listed.some(one => one.key === row.key)).map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
+    ...[...recentRows, ...extraDoneRows].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
   ]
 }
+
+// The terminal draws the same cards as the page. The original item and key still guard each press.
+const boardShelves = (view: View, pending: readonly PendingTurn[], s: Strings, messaging?: QueuedMessaging, isIdleOpen = false, routes?: BoardOptions['routes']) => {
+  const model = currentBoardModel(view, pending, s, view.now, messaging, routes === undefined ? undefined : new Set(Object.keys(routes)))
+  const needs = model.view!.needs
+  const raw = boardItems(view, pending, isIdleOpen, true)
+  const byKey = new Map(raw.map(item => [item.key, item]))
+  const cards = (refs: typeof needs.cards, shelf?: BoardItem['shelf']): BoardItem[] => refs.flatMap(ref => {
+    const item = byKey.get(ref.sourceKey ?? ref.key.replace(/^stuck:/, ''))
+    return item === undefined ? [] : [{ ...item, shelf, ...(shelf === 'earlier' && ref.isAnswerableEarlier !== true ? { isReviewOnly: true as const } : {}) }]
+  })
+  const handledKeys = new Set(needs.handled)
+  const current = cards(needs.cards.filter(ref => !handledKeys.has(ref.key)))
+  const handled = cards(needs.cards.filter(ref => handledKeys.has(ref.key)), 'handled')
+  const earlier = cards(needs.older, 'earlier')
+  const waitingOthers = cards(needs.waitingOthers, 'waitingOthers')
+  const currentKeys = new Set(current.map(item => item.key))
+  const listedKeys = new Set([...current, ...handled].map(item => item.key))
+  const rest = raw.filter(item => !listedKeys.has(item.key) && (item.type === 'row' || item.type === 'turn' && !item.turn.isQuestion))
+  return { current, handled, earlier, waitingOthers, rest, currentKeys }
+}
+
+const watchItems = ({ current, handled, earlier, waitingOthers, rest }: ReturnType<typeof boardShelves>, state: BoardState): BoardItem[] => {
+  const receipts = state.isOlderOpen || state.isIdleOpen ? handled : handled.slice(0, BOARD_WAITING_SHOWN)
+  return [...current, ...receipts, ...(state.isOlderOpen ? [...earlier, ...waitingOthers] : []), ...rest]
+}
+
+export const boardWatchItems = (view: View, pending: readonly PendingTurn[], state: BoardState, s: Strings, messaging?: QueuedMessaging, routes?: BoardOptions['routes']): BoardItem[] =>
+  watchItems(boardShelves(view, pending, s, messaging, state.isIdleOpen, routes), state)
 
 // How many hand-kept tasks and questions of `items` share this one's project and title. Two
 // such tasks have no block id to tell them apart and the second one is keyed `#2`; once the
@@ -777,7 +901,7 @@ export const guardStep = (ref: StepRef, items: readonly BoardItem[]): StepRef =>
 // draw-time proof from the rows it drew, so a queued write refuses a moved step instead of
 // ticking an identical twin now on the drawn line (#1228).
 export const guardViewStep = (ref: StepRef, view: View): StepRef =>
-  guardStep(ref, [...view.due, ...view.active, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? [])].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row })))
+  guardStep(ref, [...view.due, ...view.active, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? []), ...(view.doneRows ?? [])].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row })))
 
 // What each key does on the selected line, so the footer lists only keys that do something.
 export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
@@ -787,13 +911,13 @@ export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
 // on screen, or on nothing if that line has gone, and with every line's fingerprint as drawn.
 // The script calls it each time it draws, and only then.
 export const pinned = (state: BoardState, items: readonly BoardItem[]): BoardState => {
+  const at = chosen(state, items)
   if (state.result !== undefined) {
     const item = items.find(item => item.key === state.result?.key)
     const revision = item === undefined ? '' : fingerprint(item, items)
     if (state.result.revision === null) state = { ...state, result: { ...state.result, revision } }
     else if (state.result.revision !== revision) state = { ...state, result: undefined, note: '', copyText: undefined }
   }
-  const at = chosen(state, items)
   if (state.key !== null && items[at]?.key !== state.key) return state
 
   return {
@@ -836,16 +960,16 @@ export const boardKey = (state: BoardState, key: string, items: readonly BoardIt
   if (key === 'enter' || key === ' ') return { state: { ...state, selected: at, key: item.key, open: state.open === item.key ? null : item.key, note: state.open === item.key ? s.pressClosed : s.pressOpened, tone: 'done' }, action: null }
   if (item.type === 'ask') {
     const { ask } = item
-    if (key === 'x' && ask.step !== null) {
+    if (key === 'x' && item.isReviewOnly !== true && ask.step !== null) {
       if (state.seen !== null && state.seenTicks?.[item.key] !== fingerprint(item, items, true)) return changed
       return { state, action: { type: 'tick', ref: guardStep(ask.step, items) } }
     }
     if (key === 'h' && ask.hideKey !== '' && ask.canHide !== false) return { state, action: { type: 'hide', key: ask.hideKey, text: ask.text } }
-    if (key === 'c' && (ask.command ?? ask.link) !== null) return { state, action: { type: 'copy', text: plain((ask.command ?? ask.link) as string) } }
+    if (key === 'c' && item.isReviewOnly !== true && (ask.command ?? ask.link) !== null) return { state, action: { type: 'copy', text: plain((ask.command ?? ask.link) as string) } }
     // Copy an actionable command on demand; a raw session id is not a clipboard action.
     const back = replyHint(ask, s).reopen
-    if (key === 'c' && back !== null) return { state, action: { type: 'copy', text: plain(back) } }
-    const answers = answersOf(ask, s)
+    if (key === 'c' && item.isReviewOnly !== true && back !== null) return { state, action: { type: 'copy', text: plain(back) } }
+    const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
     const pick = ask.kind === 'confirm' ? ['y', 'n'].indexOf(key) : /^[1-9]$/.test(key) ? Number(key) - 1 : -1
     const answer = pick >= 0 ? answers[pick] : undefined
     // Where the running page can answer into the session, the key sends the answer, as the
@@ -878,12 +1002,12 @@ const keysFor = (item: BoardItem | undefined, s: Strings, routes: Readonly<Recor
   if (item === undefined) return []
   if (item.type === 'ask') {
     const { ask } = item
-    const answers = answersOf(ask, s)
+    const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
     const isSent = routes[item.key] !== undefined
     return [
-      ...(ask.step !== null ? [s.boardKeyTick] : []),
-      ...(ask.kind === 'confirm' && ask.native === undefined ? [isSent ? s.boardKeyConfirmSend : s.boardKeyConfirm] : answers.length > 0 ? [isSent ? s.boardKeyOptionsSend(answers.length) : s.boardKeyOptions(answers.length)] : []),
-      ...((ask.command ?? ask.link) !== null
+      ...(item.isReviewOnly !== true && ask.step !== null ? [s.boardKeyTick] : []),
+      ...(answers.length === 0 ? [] : ask.kind === 'confirm' ? [isSent ? s.boardKeyConfirmSend : s.boardKeyConfirm] : [isSent ? s.boardKeyOptionsSend(answers.length) : s.boardKeyOptions(answers.length)]),
+      ...(item.isReviewOnly === true ? [] : (ask.command ?? ask.link) !== null
         ? [s.boardKeyCopyCommand]
         : replyHint(ask, s).reopen !== null
           ? [s.boardKeyCopyResume]
@@ -971,7 +1095,11 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
   const cols = (text: string): number => displayColumns(text, isWide)
   const wrap = (text: string, width: number): string[] => wrapNote(text, width, isWide)
   const routes = o.routes ?? {}
-  const items = boardItems(view, pending, state.isIdleOpen ?? false, state.isOlderOpen ?? false)
+  const shelves = boardShelves(view, pending, s, o.messaging, state.isIdleOpen, routes)
+  const items = watchItems(shelves, state)
+  const counts = countLine(view, pending, s, c, o.messaging)
+  const earlier = shelves.earlier.length + view.hidden.length
+  const shelfLabels = [earlier > 0 ? s.groupOlderCount(earlier) : '', shelves.waitingOthers.length > 0 ? s.groupWaitOthersCount(shelves.waitingOthers.length) : ''].filter(Boolean)
   const shelved = new Set([...view.idle, ...view.stopped].map(row => row.key))
   const titleCounts = new Map<string, number>()
   const seenTaskTitles = new Set<string>()
@@ -991,186 +1119,294 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     }
   }
   const at = chosen(state, items)
-  const lines: string[] = [
-    countLine(view, pending, s, c, o.messaging),
-    ...(view.warning ? [c('alert', view.warning)] : []),
-    ...(view.details ? [c('quiet', view.details)] : []),
-    ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`)] : []),
-    ...(view.hidden.length === 0 ? [] : [c('quiet', `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`)]),
-    ...((view.reminder?.length ?? 0) + (view.older?.length ?? 0) === 0 ? [] : [c('quiet', `${s.sectionQuestionReminders}: ${view.reminder?.length ?? 0} · ${s.sectionOlderQuestions}: ${view.older?.length ?? 0} · ${s.boardKeyOlder}`)]),
-    ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', [
-      view.idle.length === 0 ? '' : s.idleCount(view.idle.length),
-      view.stopped.length === 0 ? '' : s.stoppedCount(view.stopped.length),
-      s.boardKeyIdle,
-    ].filter(part => part !== '').join(' · '))]),
-    ...(view.background ? [c('quiet', cut(view.background, o.width))] : []),
-    '',
-  ]
   // A title on the left and its agent and age on the right, so the ages end in one column.
-  const titled = (indent: number, title: string, meta: string, isHere: boolean, ink?: Ink): string => {
-    const room = o.width - indent - 2
-    const right = meta === '' ? '' : cut(meta, Math.max(0, Math.min(30, room - 14)))
-    const left = cut(title, room - (right === '' ? 0 : cols(right) + 2))
-    const gap = right === '' ? '' : ' '.repeat(Math.max(2, room - cols(left) - cols(right)))
-    return `${isHere ? c(ink ?? 'bold', left, true) : ink === undefined ? left : c(ink, left)}${gap}${c('quiet', right)}`
-  }
+  const titledFor = (widthOf: (text: string) => number, cutWith: (raw: string, width: number) => string) =>
+    (indent: number, title: string, meta: string, isHere: boolean, ink?: Ink): string => {
+      const room = o.width - indent - 2
+      const right = meta === '' ? '' : cutWith(meta, Math.max(0, Math.min(30, room - 14)))
+      const left = cutWith(title, room - (right === '' ? 0 : widthOf(right) + 2))
+      const gap = right === '' ? '' : ' '.repeat(Math.max(2, room - widthOf(left) - widthOf(right)))
+      return `${isHere ? c(ink ?? 'bold', left, true) : ink === undefined ? left : c(ink, left)}${gap}${c('quiet', right)}`
+    }
+  const titled = titledFor(cols, cut)
   const muted = (text: string, indent: string): string[] => wrap(text, o.width - indent.length - 2).map(part => `${indent}${c('quiet', part)}`)
   const result = state.result
   const resultItem = result === undefined ? undefined : items.find(item => item.key === result.key)
   const hasResult = result === undefined || result.revision === null || result.revision === (resultItem === undefined ? '' : fingerprint(resultItem, items))
-  const resultLines = (indent: string): void => {
-    if (!hasResult) return
-    if (state.copyText !== undefined) lines.push(`${indent}${c('alert', cut(s.boardCopyFailed(''), o.width - indent.length))}`, plain(state.copyText))
-    else if (state.note !== '') {
-      const notes = wrap(state.note, o.width - indent.length)
-      lines.push(...notes.map(line => `${indent}${c(state.tone ?? 'done', line)}`))
-    }
-  }
-  // A line that went with the press (a question hidden with h) leaves its note under its task's
-  // row when that still shows, so the task's title is not told twice.
-  const isOrphan = result !== undefined && resultItem === undefined && hasResult && state.note !== ''
-  const host = isOrphan ? items.find(item => item.type === 'row' && item.row.title === result.label)?.key ?? null : null
-  let section = ''
-  let focus: readonly [number, number] | null = null
-  const rowDetails = (row: TaskRow): void => {
-    if (row.question) lines.push(`    ${cut(row.question, o.width - 6)}`)
-    if (row.context) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
-    for (const step of row.steps) {
-      const tone = step.status === 'waiting' ? 'waiting' : step.status === 'blocked' ? 'alert' : step.isCurrent ? 'accent' : step.status === 'done' ? 'quiet' : null
-      const line = cut(stepLine(step), o.width - 6)
-      lines.push(`    ${tone === null ? line : c(tone, line)}`)
-    }
-    if (row.handoff) lines.push(`    ${c('quiet', cut(row.handoff, o.width - 6))}`)
-  }
-  const drawItem = (item: BoardItem, index: number): void => {
-    const isHere = index === at
-    const isOpen = state.open === item.key
-    const mark = isHere ? c('accent', '›', true) : ' '
-    const needs = item.type === 'row' ? boardNeeds(view, item.row, shelved.has(item.row.key)) : null
-    const isWorking = item.type === 'row' && item.row.auto === 'working' && !shelved.has(item.row.key) && needs === null
-    // A question has its own line under Waiting on you, so its row stays with its project.
-    const isStuck = needs?.kind === 'stuck'
-    const head =
-      item.type === 'ask' ? `● ${item.ask.ageStage === 'older' ? s.sectionOlderQuestions : item.ask.ageStage === 'reminder' ? s.sectionQuestionReminders : s.sectionWaiting}` : item.type === 'row' ? (isStuck ? `● ${s.pgNeeds}` : isWorking ? `▸ ${s.sectionActive}` : item.row.project) : `◐ ${s.boardInbox}`
-    const headKey = item.type === 'row' && !isWorking && !isStuck ? `project:${head}` : head
-    if (headKey !== section) {
-      if (section !== '') lines.push('')
-      lines.push(c(item.type === 'ask' || isStuck ? 'waiting' : item.type === 'row' && !isWorking ? 'project' : 'accent', cut(head, o.width), true))
-      section = headKey
-    }
-    if (item.type === 'ask') {
-      const { ask } = item
-      const name = ask.where === 'manual' ? '' : agentOf(ask.agent, true, s)
-      // An age the board does not know is left out of the column rather than said there.
-      lines.push(`${mark} ${titled(2, `${s.chip(s.ask[ask.kind])}${ask.text}`, [name, ask.when === s.questionAgeUnknown ? '' : ask.when].filter(part => part !== '').join(' · '), isHere)}`)
-      if (result?.key === item.key) resultLines('    ')
-      lines.push(`    ${c('project', cut(ask.project + (ask.task ? ` › ${ask.task}` : ''), o.width - 6))}`)
-      const message = messageLine(view, item.key.startsWith('older:') ? { ...ask, nativeSession: undefined } : ask, s, o)
-      if (message !== null) lines.push(message)
-      if (ask.task && ask.context && (titleCounts.get(ask.task) ?? 0) > 1) lines.push(`    ${c('quiet', cut(ask.context, o.width - 6))}`)
-      // A Codex card with no process to check, quiet past two minutes (#1092): `a` archives it.
-      if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
-      if (isOpen || isHere) {
-        if (ask.canHide === false) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
-        if (ask.note) lines.push(`    ${cut(ask.note, o.width - 6)}`)
-        // Answered in the agent's own window: its options are listed as plain text, with no key that sends or copies one.
-        if (ask.native !== undefined) {
-          ask.native.options.forEach(option => lines.push(`    · ${cut(option, o.width - 8)}`))
-          lines.push(...muted(s.nativeAnswerIn(agentLabel(ask.native.agent, s)), '    '))
-        }
-        const answers = answersOf(ask, s)
-        answers.forEach((answer, n) => lines.push(`    ${c('accent', ask.kind === 'confirm' ? (n === 0 ? 'y' : 'n') : String(n + 1), true)} ${cut(answer, o.width - 8)}`))
-        // Whether the key answers or only copies, said on the line: without a session that takes
-        // it, the question stays until the person answers in the agent and hides it here.
-        if (answers.length > 0) {
-          const keys = ask.kind === 'confirm' ? 'y/n' : `1–${answers.length}`
-          const route = routes[item.key]
-          lines.push(...muted(route !== undefined ? s.boardAnswerSends(keys, agentOf(route.agent, true, s)) : name === '' ? s.boardAnswerCopies(keys) : s.boardAnswerCopiesTo(keys, name), '    '))
-        }
-        if (ask.command !== null) lines.push(`    ${c('accent', cut(`$ ${ask.command}`, o.width - 6))}`)
-        // The way back to the session, never cut, with which command c copies.
-        if (ask.where === 'other' && ask.native === undefined) {
-          // Its folder and session id stay off the screen, as everywhere on the board; c copies
-          // the whole command.
-          const back = (ask.command ?? ask.link) === null ? replyHint(ask, s).reopen : null
-          lines.push(...muted(back === null || ask.resumeVia === null ? s.boardAnswerIn(name) : s.boardAnswerInCopy(name, `${plain(ask.resumeVia)} …`), '    '))
-        }
+  const unconfirmedDone = (view.doneRows ?? []).filter(row => row.confirm != null)
+  const extraDone = unconfirmedDone.filter(row => !view.recent.some(one => one.key === row.key))
+  const recentList = [...view.recent, ...extraDone.map(row => ({ key: row.key, project: row.project, title: row.title, when: row.when, questions: row.questions }))]
+  const recentRowKeys = new Set([...(view.recentAsking ?? []), ...unconfirmedDone].map(row => row.key))
+  const askItems = shelves.current
+  const rowItems = shelves.rest.filter(one => one.type === 'row' && !recentRowKeys.has(one.row.key))
+  const selectedItem = items[at]
+
+  const renderWatch = (waitingCap: number, activeCap: number, compactMode: 'none' | 'rows' | 'all', compactHeader: boolean, maxRecent: number): { lines: string[]; focus: readonly [number, number] | null } => {
+    const lines: string[] = compactHeader
+      ? [
+          counts,
+          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
+          ...(view.warning ? [c('alert', view.warning)] : []),
+          ...(view.details ? [c('quiet', view.details)] : []),
+          ...(() => {
+            const stoppedAsking = view.stoppedAsking ?? 0
+            // The counts stay visible longest, and the older questions share one key.
+            const folded = [
+              stoppedAsking > 0 ? s.stoppedAsking(stoppedAsking) : '',
+              ...shelfLabels,
+              view.hidden.length > 0 ? s.hiddenCount(view.hidden.length) : '',
+              view.idle.length > 0 ? s.idleCount(view.idle.length) : '',
+              view.stopped.length > 0 ? s.stoppedCount(view.stopped.length) : '',
+              stoppedAsking > 0 || shelfLabels.length > 0 ? s.boardKeyOlder : '',
+              view.hidden.length > 0 ? s.boardKeyShowHidden : '',
+              view.idle.length + view.stopped.length > 0 ? s.boardKeyIdle : '',
+              view.background ?? '',
+            ].map(plain).filter(part => part !== '')
+            const summary = folded.join(' · ')
+            if (cols(summary) <= o.width) return summary === '' ? [] : [c('quiet', summary)]
+            while (folded.length > 0) {
+              folded.pop()
+              const shortened = [...folded, '…'].join(' · ')
+              if (cols(shortened) <= o.width) return [c('quiet', shortened)]
+            }
+            return []
+          })(),
+          '',
+        ]
+      : [
+          counts,
+          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
+          ...(view.warning ? [c('alert', view.warning)] : []),
+          ...(view.details ? [c('quiet', view.details)] : []),
+          ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`)] : []),
+          ...(view.hidden.length === 0 ? [] : [c('quiet', `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`)]),
+          ...shelfLabels.map(label => c('quiet', cut(`${label} · ${s.boardKeyOlder}`, o.width))),
+          ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', [
+            view.idle.length === 0 ? '' : s.idleCount(view.idle.length),
+            view.stopped.length === 0 ? '' : s.stoppedCount(view.stopped.length),
+            s.boardKeyIdle,
+          ].filter(part => part !== '').join(' · '))]),
+          ...(view.background ? [c('quiet', cut(view.background, o.width))] : []),
+          '',
+        ]
+    const resultLines = (indent: string): void => {
+      if (!hasResult) return
+      if (state.copyText !== undefined) lines.push(`${indent}${c('alert', cut(s.boardCopyFailed(''), o.width - indent.length))}`, plain(state.copyText))
+      else if (state.note !== '' && !(view.isSharedLockBlocked && state.note === s.sharedLockTerminal)) {
+        const notes = wrap(state.note, o.width - indent.length)
+        lines.push(...notes.map(line => `${indent}${c(state.tone ?? 'done', line)}`))
       }
-      return
     }
-    if (item.type === 'row') {
-      const { row } = item
-      const name = agentOf(row.agent, row.auto !== null, s)
-      lines.push(`${mark} ${titled(2, row.title, [name, row.when].filter(part => part !== '').join(' · '), isHere)}`)
-      if (result?.key === item.key || host === item.key) resultLines('    ')
-      const badge = row.due ? `⚑ ${row.due.left}` : ''
-      const reserve = badge === '' ? 0 : cols(badge) + 2
-      // Under In progress a row also names its project, which has no heading there.
-      const lead = [(isWorking || isStuck) && !isSameName(row.project, row.title) ? row.project : '', row.total > 0 ? `${row.done}/${row.total}` : ''].filter(part => part !== '').map(part => `${part} · `).join('')
-      // The step it is on, in the accent colour, where its status only says that it works.
-      // An unsure row keeps its derived status: the step it is on is the lifecycle
-      // placeholder, which would hide the unsure wording with its age (#1317).
-      const isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended'
-      const step = needs === null && !isUnsureRow && row.isChatReplied !== true && (row.tone === 'quiet' || row.tone === 'accent')
-        ? row.steps.find(one => one.isCurrent && one.isReplyPending !== true && (one.status === 'doing' || one.status === 'todo')) : undefined
-      const bar = rowBar(row, o, isWide)
-      const barRoom = bar.width === 0 ? 0 : bar.width + 1
-      const status = cut(`${lead}${needs !== null ? needsWords(needs, s) : step === undefined ? row.status : `${MARK[step.status] ?? '○'} ${step.text}`}`, o.width - 6 - reserve - barRoom)
-      const quiet = status.startsWith(lead) ? lead : ''
-      lines.push(`    ${bar.width === 0 ? '' : `${bar.text} `}${c('quiet', quiet)}${c(needs === null ? toneInk(row.tone, step !== undefined) : 'waiting', status.slice(quiet.length))}${badge === '' ? '' : `  ${c('alert', badge)}`}`)
-      const message = messageLine(view, row, s, o)
-      if (message !== null) lines.push(message)
-      if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
-      if (!isOpen && row.context && (titleCounts.get(row.title) ?? 0) > 1) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
-      if (isOpen) rowDetails(row)
-      return
+    // A line that went with the press (a question hidden with h) leaves its note under its task's
+    // row when that still shows, so the task's title is not told twice.
+    const isOrphan = result !== undefined && resultItem === undefined && hasResult && state.note !== ''
+    const host = isOrphan ? items.find(item => item.type === 'row' && item.row.title === result.label)?.key ?? null : null
+    let section = ''
+    let focus: readonly [number, number] | null = null
+    const rowDetails = (row: TaskRow): void => {
+      if (row.question) lines.push(`    ${cut(row.question, o.width - 6)}`)
+      if (row.context) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
+      for (const step of row.steps) {
+        const tone = step.status === 'waiting' ? 'waiting' : step.status === 'blocked' ? 'alert' : step.isCurrent ? 'accent' : step.status === 'done' ? 'quiet' : null
+        const line = cut(stepLine(step), o.width - 6)
+        lines.push(`    ${tone === null ? line : c(tone, line)}`)
+      }
+      if (row.handoff) lines.push(`    ${c('quiet', cut(row.handoff, o.width - 6))}`)
     }
-    const { turn } = item
-    lines.push(`${mark} ${titled(2, `${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, '', isHere)}`)
-    if (result?.key === item.key) resultLines('    ')
-  }
-  items.forEach((item, index) => {
-    if (item.type === 'row' && view.recentAsking?.some(row => row.key === item.row.key)) return
-    const from = lines.length
-    drawItem(item, index)
-    if (index === at) focus = [from, lines.length - 1]
-  })
-  if (isOrphan && host === null) {
-    lines.push('', `  ${cut(result.label, o.width - 4)}`)
-    resultLines('    ')
-  }
-  // What finished, as on the page, with its Archive now: t moves all of it at once.
-  if (view.recent.length > 0) {
-    const heading = `✓ ${s.sectionRecent}`
-    if (lines.at(-1) !== '') lines.push('')
-    lines.push(`${c('done', cut(heading, o.width), true)}${c('quiet', cut(`  ${s.boardKeyArchiveDone}`, o.width - cols(heading)))}`)
-    for (const item of view.recent) {
-      const index = items.findIndex(one => one.type === 'row' && one.row.key === item.key && view.recentAsking?.some(row => row.key === one.row.key))
+    const askIdx = selectedItem === undefined ? -1 : askItems.findIndex(one => one.key === selectedItem.key)
+    const rowIdx = selectedItem === undefined ? -1 : rowItems.findIndex(one => one.key === selectedItem.key)
+    const isSelectedAsk = askIdx >= 0
+    const isSelectedActiveRow = rowIdx >= 0
+    const effWaiting = isSelectedAsk ? Math.max(1, waitingCap) : waitingCap
+    const effActive = isSelectedActiveRow ? Math.max(1, activeCap) : activeCap
+    const capped = cappedLists(askItems, rowItems, effWaiting, effActive, Math.max(0, askIdx - effWaiting + 1), Math.max(0, rowIdx - effActive + 1))
+    const shownKeys = new Set([...capped.asks.map(one => one.key), ...capped.rows.map(one => one.key)])
+    const lastAskKey = capped.asks.at(-1)?.key
+    const lastRowKey = capped.rows.at(-1)?.key
+    const drawItem = (item: BoardItem, index: number): void => {
+      const isHere = index === at
+      const isOpen = state.open === item.key
+      const mark = isHere ? c('accent', '›', true) : ' '
+      const needs = item.type === 'row' ? boardNeeds(view, item.row, shelved.has(item.row.key)) : null
+      const isWorking = item.type === 'row' && item.row.auto === 'working' && !shelved.has(item.row.key) && needs === null
+      // A question has its own line under Waiting on you, so its row stays with its project.
+      const isStuck = needs?.kind === 'stuck'
+      // Each heading leads with the status mark the page and the pane use (#2270): ⚠ needs you, ⊗ stuck,
+      // ◐ in progress, ● turns not taken in yet; a project heading has none.
+      // Waiting on others is work under way elsewhere, so it takes the in-progress ring; answers already queued take none.
+      const markKind: MarkKind | null = item.shelf === 'handled' ? null : item.shelf === 'earlier' ? 'needs' : item.shelf === 'waitingOthers' ? 'working' : shelves.currentKeys.has(item.key) ? (isStuck ? 'failed' : 'needs') : item.type === 'row' ? (isWorking || compactMode !== 'none' ? 'working' : null) : 'fresh'
+      const words =
+        item.shelf === 'handled' ? s.boardQueuedCount(shelves.handled.length) : item.shelf === 'earlier' ? s.sectionOlderQuestions : item.shelf === 'waitingOthers' ? s.groupWaitOthersCount(shelves.waitingOthers.length) : shelves.currentKeys.has(item.key) ? (isStuck ? s.pgNeeds : s.sectionWaiting) : item.type === 'row' ? (isWorking || compactMode !== 'none' ? s.sectionActive : item.row.project) : s.boardInbox
+      const head = markKind === null ? words : `${MARK_GLYPH[markKind]} ${words}`
+      const headKey = item.type === 'row' && !isWorking && !isStuck && compactMode === 'none' ? `project:${head}` : head
+      if (headKey !== section) {
+        if (section !== '' && compactMode === 'none') lines.push('')
+        lines.push(c(markKind ?? (item.shelf === 'handled' ? 'quiet' : 'project'), cut(head, o.width), true))
+        section = headKey
+      }
+      if (item.type === 'ask') {
+        const { ask } = item
+        const name = agentOf(ask.agent, ask.where !== 'manual', s)
+        // An age the board does not know is left out of the column rather than said there.
+        lines.push(`${mark} ${titled(2, `${s.chip(s.ask[ask.kind])}${ask.text}`, [name, ask.when === s.questionAgeUnknown ? '' : ask.when].filter(part => part !== '').join(' · '), isHere)}`)
+        if (result?.key === item.key) resultLines('    ')
+        if (compactMode !== 'all' || isHere || isOpen) lines.push(`    ${c('project', cut(ask.project + (ask.task ? ` › ${ask.task}` : ''), o.width - 6))}`)
+        if (compactMode !== 'all' || isHere || isOpen) {
+          const message = messageLine(view, item.key.startsWith('older:') ? { ...ask, nativeSession: undefined } : ask, s, o)
+          if (message !== null) lines.push(message)
+          if (ask.task && ask.context && (titleCounts.get(ask.task) ?? 0) > 1) lines.push(`    ${c('quiet', cut(ask.context, o.width - 6))}`)
+          // A Codex card with no process to check, quiet past two minutes (#1092): `a` archives it.
+          if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
+        }
+        if (isOpen || isHere) {
+          if (ask.canHide === false || item.isReviewOnly === true && ask.isKept !== true) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
+          if (ask.note) lines.push(`    ${cut(ask.note, o.width - 6)}`)
+          // Answered in the agent's own window: its options are listed as plain text, with no key that sends or copies one.
+          if (ask.native !== undefined) {
+            ask.native.options.forEach(option => lines.push(`    · ${cut(option, o.width - 8)}`))
+            lines.push(...muted(s.nativeAnswerIn(agentLabel(ask.native.agent, s)), '    '))
+          }
+          const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
+          answers.forEach((answer, n) => lines.push(`    ${c('accent', ask.kind === 'confirm' ? (n === 0 ? 'y' : 'n') : String(n + 1), true)} ${cut(answer, o.width - 8)}`))
+          // Whether the key answers or only copies, said on the line: without a session that takes
+          // it, the question stays until the person answers in the agent and hides it here.
+          if (answers.length > 0) {
+            const keys = ask.kind === 'confirm' ? 'y/n' : `1–${answers.length}`
+            const route = routes[item.key]
+            lines.push(...muted(route !== undefined ? s.boardAnswerSends(keys, agentOf(route.agent, true, s)) : name === '' ? s.boardAnswerCopies(keys) : s.boardAnswerCopiesTo(keys, name), '    '))
+          }
+          if (item.isReviewOnly !== true && ask.command !== null) lines.push(`    ${c('accent', cut(`$ ${ask.command}`, o.width - 6))}`)
+          // The way back to the session, never cut, with which command c copies.
+          if (item.isReviewOnly !== true && ask.where === 'other' && ask.native === undefined) {
+            // Its folder and session id stay off the screen, as everywhere on the board; c copies
+            // the whole command.
+            const back = (ask.command ?? ask.link) === null ? replyHint(ask, s).reopen : null
+            lines.push(...muted(back === null || ask.resumeVia === null ? s.boardAnswerIn(name) : s.boardAnswerInCopy(name, `${plain(ask.resumeVia)} …`), '    '))
+          }
+        }
+        return
+      }
+      if (item.type === 'row') {
+        const { row } = item
+        const name = agentOf(row.agent, row.auto !== null, s)
+        if (compactMode !== 'none' && !isHere && !isOpen) {
+          const title = isSameName(row.project, row.title) ? row.title : `${row.project} › ${row.title}`
+          lines.push(`${mark} ${titled(2, title, [name, row.when].filter(part => part !== '').join(' · '), isHere)}`)
+          if (result?.key === item.key || host === item.key) resultLines('    ')
+          return
+        }
+        lines.push(`${mark} ${titled(2, row.title, [name, row.when].filter(part => part !== '').join(' · '), isHere)}`)
+        if (result?.key === item.key || host === item.key) resultLines('    ')
+        const badge = row.due ? `⚑ ${row.due.left}` : ''
+        const reserve = badge === '' ? 0 : cols(badge) + 2
+        // Under In progress a row also names its project, which has no heading there.
+        const lead = [(isWorking || isStuck || compactMode !== 'none') && !isSameName(row.project, row.title) ? row.project : '', row.total > 0 ? `${row.done}/${row.total}` : ''].filter(part => part !== '').map(part => `${part} · `).join('')
+        // The step it is on, in the accent colour, where its status only says that it works.
+        // An unsure row keeps its derived status: the step it is on is the lifecycle
+        // placeholder, which would hide the unsure wording with its age (#1317).
+        const isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended'
+        const step = needs === null && !isUnsureRow && row.isChatReplied !== true && (row.tone === 'quiet' || row.tone === 'accent')
+          ? row.steps.find(one => one.isCurrent && one.isReplyPending !== true && (one.status === 'doing' || one.status === 'todo')) : undefined
+        const bar = rowBar(row, o, isWide)
+        const barRoom = bar.width === 0 ? 0 : bar.width + 1
+        const status = cut(`${lead}${needs !== null ? needsWords(needs, s) : step === undefined ? row.status : `${MARK[step.status] ?? '○'} ${step.text}`}`, o.width - 6 - reserve - barRoom)
+        const quiet = status.startsWith(lead) ? lead : ''
+        lines.push(`    ${bar.width === 0 ? '' : `${bar.text} `}${c('quiet', quiet)}${c(needs === null ? toneInk(row.tone, step !== undefined) : 'waiting', status.slice(quiet.length))}${badge === '' ? '' : `  ${c('alert', badge)}`}`)
+        const message = messageLine(view, row, s, o)
+        if (message !== null) lines.push(message)
+        if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
+        const fallback = fallbackMessageLine(view, row, s, o)
+        if (fallback !== null) lines.push(fallback)
+        if (!isOpen && row.context && (titleCounts.get(row.title) ?? 0) > 1) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
+        if (isOpen) rowDetails(row)
+        return
+      }
+      const { turn } = item
+      lines.push(`${mark} ${titled(2, `${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, '', isHere)}`)
+      if (result?.key === item.key) resultLines('    ')
+    }
+    items.forEach((item, index) => {
+      if (item.type === 'row' && recentRowKeys.has(item.row.key)) return
+      if (item.shelf !== 'handled' && (shelves.currentKeys.has(item.key) || item.type === 'row') && !shownKeys.has(item.key)) return
+      const from = lines.length
+      drawItem(item, index)
+      if (index === at) focus = [from, lines.length - 1]
+      if (item.key === lastAskKey && capped.moreAsks > 0) lines.push(`  ${c('quiet', s.groupMore(capped.moreAsks))}`)
+      if (item.key === lastRowKey && capped.moreRows > 0) lines.push(`  ${c('quiet', s.groupMore(capped.moreRows))}`)
+    })
+    if (isOrphan && host === null) {
+      lines.push('', `  ${cut(result.label, o.width - 4)}`)
+      resultLines('    ')
+    }
+    // What finished, as on the page, with its Archive now: t moves all of it at once.
+    const drawRecentItem = (item: (typeof recentList)[number]): void => {
+      const index = items.findIndex(one => one.type === 'row' && one.row.key === item.key)
       const selectable = items[index]
       const isHere = index >= 0 && index === at
       const from = lines.length
       lines.push(`${isHere ? c('accent', '›', true) : ' '} ${c('done', '✓')} ${titled(4, `${item.project} › ${item.title}`, item.when, isHere, 'quiet')}`)
       if (selectable !== undefined && (result?.key === selectable.key || host === selectable.key)) resultLines('    ')
+      const message = doneMessageLine(view, item.key, s, o)
+      if (message !== null) lines.push(message)
       // Open, its steps say the question themselves.
       if (selectable?.type === 'row' && state.open === selectable.key) rowDetails({ ...selectable.row, question: null })
       else for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
       if (isHere) focus = [from, lines.length - 1]
     }
+    if (recentList.length > 0) {
+      if (recentList.length > maxRecent) {
+        if (lines.at(-1) !== '') lines.push('')
+        lines.push(`${c('done', cut(`✓ ${s.sectionRecent} (${recentList.length})`, o.width), true)}${c('quiet', cut(`  ${s.boardKeyArchiveDone}`, o.width - cols(`✓ ${s.sectionRecent} (${recentList.length})`)))}`)
+        if (selectedItem?.type === 'row' && recentRowKeys.has(selectedItem.row.key)) {
+          const selectedRecent = recentList.find(one => one.key === selectedItem.row.key)
+          if (selectedRecent !== undefined) drawRecentItem(selectedRecent)
+        }
+      } else {
+        const heading = `✓ ${s.sectionRecent}`
+        if (lines.at(-1) !== '') lines.push('')
+        lines.push(`${c('done', cut(heading, o.width), true)}${c('quiet', cut(`  ${s.boardKeyArchiveDone}`, o.width - cols(heading)))}`)
+        for (const item of recentList) drawRecentItem(item)
+      }
+    }
+    if (isEmptyBoard(view, pending)) {
+      // As the page's first screen: which agents report here, and how their work comes.
+      const agents = [...new Set((o.agents ?? []).map(agent => agentLabel(agent, s)))]
+      lines.push(c('quiet', s.empty), ...muted(agents.length === 0 ? s.boardNoAgents : s.boardAgentsHere(agents.join(', ')), ''), ...muted(s.boardEmptyHow, ''))
+    }
+    // The line's own keys give way first, so the keys that move and quit always show.
+    // The bulk-archive key is not on that line: it would push the line's own keys off
+    // (the answer hints must stay complete), so it gets its own line, and only when the
+    // board has stopped rows to clean.
+    const own = keysFor(items[at], s, routes).join(' · ')
+    if (compactMode === 'none') lines.push('')
+    lines.push(c('quiet', own === '' ? cut(s.boardKeysMove, o.width) : `${fitWords(own, o.width - cols(s.boardKeysMove) - cols(' · ') - 1, isWide)} · ${s.boardKeysMove}`))
+    if (view.stopped.length > 0 && compactMode === 'none') lines.push(c('quiet', s.boardKeyBulkArchive))
+    if (result === undefined) resultLines('')
+    for (const line of (compactHeader ? (view.health ?? []).slice(0, 1) : view.health ?? [])) lines.push(...wrap(line, o.width - 2).map(part => c('quiet', part)))
+    return { lines, focus }
   }
-  if (isEmptyBoard(view, pending)) {
-    // As the page's first screen: which agents report here, and how their work comes.
-    const agents = [...new Set((o.agents ?? []).map(agent => agentLabel(agent, s)))]
-    lines.push(c('quiet', s.empty), ...muted(agents.length === 0 ? s.boardNoAgents : s.boardAgentsHere(agents.join(', ')), ''), ...muted(s.boardEmptyHow, ''))
-  }
-  // The line's own keys give way first, so the keys that move and quit always show.
-  // The bulk-archive key is not on that line: it would push the line's own keys off
-  // (the answer hints must stay complete), so it gets its own line, and only when the
-  // board has stopped rows to clean.
-  const own = keysFor(items[at], s, routes).join(' · ')
-  lines.push('', c('quiet', own === '' ? cut(s.boardKeysMove, o.width) : `${fitWords(own, o.width - cols(s.boardKeysMove) - cols(' · ') - 1, isWide)} · ${s.boardKeysMove}`))
-  if (view.stopped.length > 0) lines.push(c('quiet', s.boardKeyBulkArchive))
-  if (result === undefined) resultLines('')
-  for (const line of view.health ?? []) lines.push(...wrap(line, o.width - 2).map(part => c('quiet', part)))
 
-  return { screen: `${lines.join('\n')}\n`, focus }
+  if (state.isIdleOpen || state.isOlderOpen) {
+    const out = renderWatch(BOARD_WAITING_SHOWN, rowItems.length, 'none', false, recentList.length)
+    return { screen: `${out.lines.join('\n')}\n`, focus: out.focus }
+  }
+  const shouldCap = askItems.length > BOARD_WAITING_SHOWN || rowItems.length > BOARD_ACTIVE_SHOWN || recentList.length > BOARD_ACTIVE_SHOWN
+  if (!shouldCap) {
+    const full = renderWatch(askItems.length, rowItems.length, 'none', false, recentList.length)
+    if (full.lines.length <= WATCH_MAX_LINES || view.health?.length) return { screen: `${full.lines.join('\n')}\n`, focus: full.focus }
+  }
+  const attempts: Array<readonly [number, number, 'none' | 'rows' | 'all', boolean, number]> = [
+    [BOARD_WAITING_SHOWN, BOARD_ACTIVE_SHOWN, 'none', true, 3],
+    [BOARD_WAITING_SHOWN, BOARD_ACTIVE_SHOWN, 'rows', true, 1],
+    [BOARD_WAITING_SHOWN, BOARD_ACTIVE_SHOWN, 'all', true, 0],
+  ]
+  for (let r = BOARD_ACTIVE_SHOWN - 1; r >= 0; r--) attempts.push([BOARD_WAITING_SHOWN, r, 'all', true, 0])
+  for (let w = BOARD_WAITING_SHOWN - 1; w >= 1; w--) attempts.push([w, 0, 'all', true, 0])
+  let chosenLayout = renderWatch(1, 0, 'all', true, 0)
+  for (const [wCap, rCap, compactMode, compactHeader, maxRecent] of attempts) {
+    const next = renderWatch(wCap, rCap, compactMode, compactHeader, maxRecent)
+    chosenLayout = next
+    if (next.lines.length <= WATCH_MAX_LINES) break
+  }
+  return { screen: `${chosenLayout.lines.join('\n')}\n`, focus: chosenLayout.focus }
 }

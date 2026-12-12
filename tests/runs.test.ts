@@ -5,7 +5,7 @@ import { extractAutoBlock, removeAutoBlock, renderAutoBlock, takeTask, upsertAut
 import { applyTaskCreate, emptyMirror } from '../hooks/mirror'
 import { autoOf, parseProgress } from '../hooks/parse'
 import { emptyQuestions, observeQuestions, withCaptures } from '../hooks/questions'
-import { cleanSignal, codexSignal, foldRuns, isStrongRun, pickParent, startersOf, withRunMark, withSignal } from '../hooks/runs'
+import { cleanSignal, codexSignal, foldRuns, isCodeTabEnv, isShellChildEnv, isStrongRun, pickParent, readEntryPoint, readMarker, startersOf, withRunMark, withSignal } from '../hooks/runs'
 import { serveModel } from '../hooks/serve'
 import { STRINGS } from '../hooks/strings'
 import { buildView } from '../hooks/view'
@@ -629,4 +629,32 @@ test('foldRuns composite lookup resolves parent run among same-agent runs sharin
   expect(geminiPersonTask).toBeDefined()
   expect(codexPersonTask).toBeDefined()
   expect(folded.runs.has(geminiPersonTask!)).toBe(true)
+})
+
+test('the Code tab entry point marks the desktop app session itself, and a run started from its shell is not one (#1842)', () => {
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop' })).toBe(true)
+  // A `claude -p` from the tab's shell inherits the entry point, with the markers Claude Code gives its shells.
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop', claudeCode: '1', childSession: '1' })).toBe(false)
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop', childSession: '1' })).toBe(false)
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop', claudeCode: '1' })).toBe(false)
+  for (const entrypoint of [undefined, '', 'cli', 'sdk-ts', 'local-agent', 'claude-vscode']) expect(isCodeTabEnv({ entrypoint })).toBe(false)
+})
+
+test('a shell marker that cannot be read counts as set, so a failed read never makes a run the Code tab (#1842)', async () => {
+  const fail = (): never => { throw new Error('no env') }
+  const reject = (): Promise<never> => Promise.reject(new Error('no env'))
+  for (const read of [fail, reject]) {
+    const claudeCode = await readMarker(read)
+    expect(claudeCode).toBeDefined()
+    expect(isShellChildEnv({ claudeCode })).toBe(true)
+    expect(isCodeTabEnv({ entrypoint: 'claude-desktop', claudeCode })).toBe(false)
+    expect(await readEntryPoint(read)).toBeUndefined()
+  }
+  for (const value of [undefined, null, '']) {
+    expect(await readMarker(() => value)).toBeUndefined()
+    expect(await readEntryPoint(() => value)).toBeUndefined()
+  }
+  expect(await readMarker(() => '1')).toBe('1')
+  expect(await readEntryPoint(async () => 'claude-desktop')).toBe('claude-desktop')
+  expect(isCodeTabEnv({ entrypoint: await readEntryPoint(() => 'claude-desktop'), claudeCode: await readMarker(() => undefined), childSession: await readMarker(() => undefined) })).toBe(true)
 })

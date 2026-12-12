@@ -2,8 +2,9 @@ import type { CutBlock, ProgressAuto, ProgressMirror, ProgressProject, ProgressS
 import type { PendingTurn } from './board'
 import type { AgentTurn } from './inbox'
 import { cutOffTest, matchesSpan, scanBlocks, shortId, stepWords } from './blocks'
-import { questionToken, waitsOnYou } from './mirror'
-import { offersList } from './ask'
+import { questionToken, refusesList, waitsOnYou } from './mirror'
+import { guessBinding, offersList } from './ask'
+import { splitStepText } from './step-words'
 import { validOptions } from './parse'
 import { withoutProcessIdentity } from './session-liveness'
 import { sha256 } from './sha256'
@@ -157,7 +158,7 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
   }
 }
 export const questionScopes = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): QuestionScopeOf => scopeTables(projects, mine, ledger).scopeOf
-const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
+export const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
   // With nothing frozen, neither half can match, so the scope string is never built.
   if (frozen.size === 0) return false
   return frozen.has(record.scope) || record.source !== undefined && frozen.has(questionScope(record.source.project, record.source.agent, record.source.session))
@@ -316,6 +317,24 @@ const isOwnerOf = (source: QuestionSource, session: string | undefined): boolean
   const canonical = owner === null ? null : canonicalOf(owner)
   return canonical === null || canonical === session
 }
+// The token of the asking a board answer names, for a session that holds the record: the record's producer, when its
+// scope is this session's full-id scope, or its short-id scope with a source that names this session's full id (own
+// or block form). Only the scope, the producer and the full id the source names are read: the first two never change
+// once written, and a later pass can rewrite the source (a peer's pass turns own form into block form). Whether the
+// question still waits is the mirror's to say. A full id is compared whole, since two
+// sessions can share their first eight characters, and a record with no producer names no asking (#2015).
+export const answeredToken = (ledger: QuestionLedger, id: string, mine: ProgressMirror): string | null => {
+  const record = ledger.records.find(one => one.id === id)
+  const producer = record?.producer ?? ''
+  if (record === undefined || producer === '') return null
+  const owner = mirrorOwner(mine)
+  const me = canonicalOf(owner)
+  if (me === null) return record.scope === questionScope(mine.project, owner.agent, owner.session) ? producer : null
+  if (record.scope === questionScope(mine.project, owner.agent, me)) return producer
+  if (record.scope !== questionScope(mine.project, owner.agent, owner.session) || record.source === undefined) return null
+  const from = sourceOwner(record.source)
+  return from !== null && canonicalOf(from) === me ? producer : null
+}
 const inboxSession = (source: QuestionSource): string | undefined => {
   const data = parsedJson(source.data)
   return data !== null && typeof data === 'object' && 'session' in data && typeof data.session === 'string' ? data.session : undefined
@@ -327,6 +346,27 @@ export const inboxQuestionOrigin = (source: QuestionSource): { session: string; 
   if (data === null || typeof data !== 'object' || !('session' in data) || typeof data.session !== 'string' || data.session === '') return null
   const at = 'sourceAt' in data ? data.sourceAt : 'at' in data ? data.at : undefined
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? { session: data.session, at } : null
+}
+
+// A turn block's question reads as both its whole "label — question" line and the question after
+// the separator, while an agent block or inbox ask carries the question words alone (#463, #1829).
+export const askWords = (text: string, note: string, isNoteAsked = false): string[] => {
+  const whole = questionWords(note === '' ? text : `${text} — ${note}`)
+  const asked = isNoteAsked && note !== '' ? questionWords(note) : whole
+  return asked === whole ? [whole] : [whole, asked]
+}
+
+export const recordWords = (record: QuestionRecord): string[] => {
+  const text = record.source?.text ?? ''
+  const at = text.indexOf(' — ')
+  const isTurns = record.source?.kind === 'block' && sourceSnapshot(record.source.data)?.auto?.source === 'turns'
+  return at < 0 || !isTurns ? [record.words] : [record.words, ...askWords(text.slice(0, at).trim(), text.slice(at + 3).trim(), true).slice(1)]
+}
+
+export const isClosedInboxQuestion = (source: QuestionSource): boolean => {
+  if (source.kind !== 'inbox') return false
+  const data = parsedJson(source.data)
+  return data !== null && typeof data === 'object' && 'isClosed' in data && data.isClosed === true
 }
 // An inbox ask has no task title, so the block its session writes later is known by the full id alone.
 const isSameAsker = (source: QuestionSource | undefined, row: QuestionSource): boolean => {
@@ -393,9 +433,13 @@ export const parseQuestions = (text: string, isMissing = false): QuestionLedger 
       if (row.isUnresolved !== undefined && typeof row.isUnresolved !== 'boolean') return null
       if (row.resolvedAt !== undefined && (!Number.isFinite(row.resolvedAt) || row.resolvedAt < 0)) return null
       if (row.isArchived !== undefined && typeof row.isArchived !== 'boolean') return null
+      if (row.isDone !== undefined && typeof row.isDone !== 'boolean') return null
       if (row.producerRevisions !== undefined && (!Array.isArray(row.producerRevisions) || row.producerRevisions.some(revision => typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) return null
       if (row.producerSources !== undefined && (!Array.isArray(row.producerSources) || row.producerSources.some(source => typeof source !== 'string'))) return null
       if (row.options !== undefined && (!Array.isArray(row.options) || row.options.some(option => typeof option !== 'string'))) return null
+      // A guessed binding is derived afresh on every pass, so one a hand edit broke is dropped
+      // rather than rejecting the whole ledger for it.
+      if (row.guessed !== undefined && (row.guessed === null || typeof row.guessed !== 'object' || typeof row.guessed.producer !== 'string' || typeof row.guessed.subject !== 'string' || typeof row.guessed.note !== 'string' || !Array.isArray(row.guessed.options) || row.guessed.options.some(option => typeof option !== 'string'))) delete row.guessed
       if (row.source !== undefined && (row.source === null || typeof row.source !== 'object' || !['block', 'own', 'manual', 'inbox'].includes(row.source.kind) || ['project', 'task', 'context', 'text', 'agent', 'session', 'data'].some(key => typeof (row.source as unknown as Record<string, unknown>)[key] !== 'string'))) return null
       if (row.source !== undefined) row.source = normalizeSource(row.source)
       ids.add(row.id)
@@ -476,6 +520,7 @@ export const withCaptures = (ledger: QuestionLedger, captures: readonly Question
     if (capture.disposition === 'archived') record.isArchived = true
     if (capture.disposition === 'resolved') {
       if (capture.record.resolvedAt !== undefined) record.resolvedAt = capture.record.resolvedAt
+      if (capture.record.isDone !== undefined) record.isDone = capture.record.isDone
       record.isUnresolved = false
       record.isWaiting = false
       record.isPresent = false
@@ -683,7 +728,7 @@ export const questionStatsKey = (
   return files.some(([, , mtimeMs]) => now - mtimeMs < freshMs) ? null : files
 }
 
-type Observation = { scope: string; session: string; index: number | string; text: string; words: string; isWaiting: boolean; producer: string; producerRevisions?: string[]; producerSources?: string[]; source: QuestionSource }
+type Observation = { scope: string; session: string; index: number | string; text: string; words: string; isWaiting: boolean; isDone?: boolean; producer: string; producerRevisions?: string[]; producerSources?: string[]; source: QuestionSource }
 
 const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questionScope): Observation[] => {
   if (mine.isRun === true) return []
@@ -694,8 +739,9 @@ const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questi
     const text = stepWords(task).trim()
     // The task's own list, checked whole as it is kept: a refused one is kept as an empty list.
     // A task whose kind is not a choice (`ask: "confirm"`) keeps no valid list, as its block writes
-    // none; a refused one is kept as `[]` whatever the kind.
-    const checked = (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : undefined
+    // none; a refused one is kept as `[]` whatever the kind. A task with no list at all keeps
+    // none, so its record may bind from its words (#1500).
+    const checked = refusesList(task) ? [] : (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : undefined
     const options = checked !== undefined && (checked.length === 0 || offersList(task.ask)) ? checked : undefined
     return { scope, session: own, index, text, words: questionWords(text), isWaiting: waitsOnYou(mine, task) && task.blocked === null, producer: questionToken(task), source: { kind: 'own', project: mine.project, task: mine.title, context: mine.context, text, agent: auto.agent, session: own, data: JSON.stringify({ task, title: mine.title, context: mine.context, sessionId: mine.sessionId, resume: mine.resume, ...(options === undefined ? {} : { options }) }) } }
   })
@@ -731,7 +777,7 @@ const observations = (projects: readonly ProgressProject[], mine: ProgressMirror
       // are worked out once per task rather than once per step (#371).
       const context = task.notes.find(note => /^(?:背景|Context|Background)\s*[:：]/i.test(note))?.replace(/^(?:背景|Context|Background)\s*[:：]\s*/i, '') ?? (task.auto === null ? task.notes.join('\n') : '')
       const data = sourceData(task)
-      task.steps.forEach((step, index) => rows.push({ scope, session: task.auto?.session ?? '', index, text: step.text, words: questionWords(step.text), isWaiting: step.status === 'waiting', producer: step.questionToken ?? '', source: { kind: task.auto === null ? 'manual' : 'block', project: project.name, task: task.title, context, text: step.text, agent: task.auto?.agent ?? '', session: task.auto?.session ?? '', data } }))
+      task.steps.forEach((step, index) => rows.push({ scope, session: task.auto?.session ?? '', index, text: step.text, words: questionWords(step.text), isWaiting: step.status === 'waiting', isDone: step.status === 'done', producer: step.questionToken ?? '', source: { kind: task.auto === null ? 'manual' : 'block', project: project.name, task: task.title, context, text: step.text, agent: task.auto?.agent ?? '', session: task.auto?.session ?? '', data } }))
     }
   }
   if (mine !== null) rows.push(...ownObservations(mine, scopeOf))
@@ -895,6 +941,9 @@ export const observeQuestions = (
   // If the ledger was removed, never reuse an id still held by an acknowledgement.
   const acknowledged = answered.filter(key => /^question:[a-f0-9]{64}:\d+$/.test(key)).map(key => Number(key.slice(key.lastIndexOf(':') + 1)) + 1).filter(Number.isSafeInteger)
   let next = acknowledged.reduce((latest, value) => Math.max(latest, value), ledger.next)
+  const revisionOf = (producer: string): bigint => /^[a-f0-9]{64}:[1-9]\d*$/.test(producer) ? BigInt(producer.slice(65)) : 0n
+  // The askings each scope's sources hold on this pass.
+  const askedNow = new Set(seen.filter(row => row.producer !== '').map(row => partsKey2(row.scope, row.producer)))
   for (const alike of groups.values()) {
     const first = alike[0]
     if (first === undefined) continue
@@ -911,7 +960,11 @@ export const observeQuestions = (
       if (row.producer !== '') {
         const owner = row.producer.split(':')[0]
         for (const old of byScope.get(row.scope) ?? []) {
-          if (old.scope === row.scope && old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words)) {
+          // An older asking of the same words, by a step no longer in its source, is the question this one replaced
+          // (a summed-up turn asks under a new step id each time): it closes, so its card cannot answer this one (#2106).
+          // Only a waiting row of a later revision replaces it: an answered step kept from before is no new asking.
+          const isReplaced = row.isWaiting && old.producer !== undefined && old.producer !== '' && old.producer !== row.producer && old.words === words && !askedNow.has(partsKey2(row.scope, old.producer)) && revisionOf(row.producer) > revisionOf(old.producer)
+          if (old.scope === row.scope && (isReplaced || old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words))) {
             old.isPresent = false
             old.isWaiting = false
             old.isUnresolved = false
@@ -933,12 +986,17 @@ export const observeQuestions = (
         // A token-marked block keeps its own record, so the inbox turn that stays after that block is gone gets a new one.
         // It takes the list or refusal of the open records of the same words in this scope only when they all agree: two
         // steps of the same words with different lists could each be the one it asks, so it offers none. A record from a
-        // ledger written before the options field reads its list from its saved source (#1630).
+        // ledger written before the options field reads its list from its saved source (#1630). A guessed binding is
+        // taken the same way, and only on agreement: a first-seen inbox turn starts unbound (#1500).
         if (row.source.kind === 'inbox') {
           const held = (byScopeWords.get(partsKey2(row.scope, words)) ?? []).filter(old => old.isUnresolved !== false)
             .map(old => old.options ?? (old.source === undefined ? undefined : sourceOptions(old.source, old.occurrence)))
           if (new Set(held.map(one => JSON.stringify(one ?? null))).size > 1) record.options = []
           else if (held[0] !== undefined) record.options = [...held[0]]
+          const heldGuessed = (byScopeWords.get(partsKey2(row.scope, words)) ?? []).filter(old => old.isUnresolved !== false)
+            .map(old => old.guessed)
+          if (new Set(heldGuessed.map(one => JSON.stringify(one ?? null))).size > 1) record.guessed = undefined
+          else if (heldGuessed[0] !== undefined) record.guessed = { ...heldGuessed[0] }
         }
         records.push(record)
         indexRecord(record)
@@ -946,6 +1004,8 @@ export const observeQuestions = (
       if (record === undefined) return
       record.isWaiting = row.isWaiting
       record.isUnresolved = row.isWaiting
+      if (!row.isWaiting && row.isDone !== undefined) record.isDone = row.isDone
+      else delete record.isDone
       if (row.producerRevisions !== undefined) record.producerRevisions = [...new Set([...(record.producerRevisions ?? []), ...row.producerRevisions])]
       if (row.producerSources !== undefined) record.producerSources = [...new Set([...(record.producerSources ?? []), ...row.producerSources])]
       // The checked list stays with this incarnation when its block gives way to the matching inbox turn (#1630).
@@ -959,9 +1019,35 @@ export const observeQuestions = (
         if (saved !== undefined) record.options = saved
       }
       record.source = row.source
+      // A guessed binding is stamped fresh from this row's own shown words on every pass, never
+      // carried: a source move that changes the words starts unbound, and an explicit list
+      // always wins. An inbox turn keeps only a binding bound to its exact words — the one the
+      // creation branch inherited above — and never derives one from its own words (#1500).
+      if (!row.isWaiting || record.options !== undefined) delete record.guessed
+      else if (row.source.kind === 'inbox') {
+        const parts = splitStepText(row.text)
+        if (record.guessed === undefined || record.guessed.subject !== parts.text || record.guessed.note !== parts.note) delete record.guessed
+      } else {
+        const parts = splitStepText(row.text)
+        const binding = guessBinding(row.producer, parts.text, parts.note)
+        if (binding === undefined) delete record.guessed
+        else record.guessed = binding
+      }
       assigned.add(record.id)
       if (row.isWaiting) keys[questionSlot(row.scope, row.index)] = record.id
     })
+  }
+  // A record no current row matches keeps its question in its own stored words: stamp a binding
+  // from them, so a kept question whose saved source lost its list still offers the choices its
+  // words hold, as on main (#1277). A binding the record already holds is never re-derived, and
+  // a frozen record is left alone. The inbox rule above still governs rows that are present, and
+  // an inbox-only record stays unbound once its turn is gone: its words never derive a binding
+  // of their own, only one inherited on agreement while the turn was present (#1500).
+  for (const record of records) {
+    if (!record.isUnresolved || assigned.has(record.id) || record.guessed !== undefined || record.source === undefined || record.source.kind === 'inbox' || isFrozenQuestion(record, frozen)) continue
+    const parts = splitStepText(record.source.text)
+    const binding = guessBinding(record.id, parts.text, parts.note)
+    if (binding !== undefined) record.guessed = binding
   }
   const blockKey = (auto: ProgressAuto): string => JSON.stringify([auto.agent.toLowerCase(), auto.session, auto.resume])
   const locations = new Map<string, { project: string; scope: string; alias: string }[]>()
@@ -977,6 +1063,7 @@ export const observeQuestions = (
     locations.set(key, places)
     scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1)
   }
+  const moved = new Set<string>()
   for (const record of records) {
     const source = record.source
     if (!record.isUnresolved || assigned.has(record.id) || isFrozenQuestion(record, frozen) || source?.kind !== 'block') continue
@@ -987,6 +1074,83 @@ export const observeQuestions = (
     if (destination === undefined || destination.project === source.project || frozen.has(destination.scope) || frozen.has(destination.alias) || scopeCounts.get(destination.scope) !== 1) continue
     // A unique live block with the saved full identity proves a project move. Keep the
     // former question's evidence, without treating a missing or colliding block as an answer.
+    record.isUnresolved = false
+    record.isPresent = false
+    record.isWaiting = false
+    moved.add(record.id)
+  }
+  // A Codex or Cursor conversation writes a skill block and a hooks turn block (#1829). Once the
+  // sibling twin has answered (`[x]` step at `updated >= asked`, or a closed non-moved twin record
+  // with `resolvedAt`/`updated >= asked`), any dropped copy of that ask is settled too (#2325),
+  // so archiving or removing both blocks cannot bring the answered question back.
+  const twinAnswers = new Map<string, Map<string, number>>()
+  const noteTwinAnswer = (agent: string, resume: string | null | undefined, session: string, words: readonly string[], at: number): void => {
+    if (resume === undefined || resume === null || resume === '' || !Number.isFinite(at)) return
+    const lowerAgent = agent.toLowerCase()
+    for (const word of words) {
+      const key = partsKey3(lowerAgent, resume, word)
+      let bySession = twinAnswers.get(key)
+      if (bySession === undefined) twinAnswers.set(key, (bySession = new Map()))
+      const prev = bySession.get(session)
+      if (prev === undefined || at > prev) bySession.set(session, at)
+    }
+  }
+  for (const project of projects) for (const task of project.tasks) {
+    const auto = task.auto
+    if (auto === null || auto.isRun === true || auto.resume === null || auto.updated === null || !Number.isFinite(auto.updated)) continue
+    const scope = scopeOf(project.name, auto.agent, auto.session, auto.resume)
+    const alias = frozen.size === 0 ? '' : questionScope(project.name, auto.agent, auto.session)
+    if (frozen.has(scope) || (alias !== '' && frozen.has(alias))) continue
+    const isTurns = auto.source === 'turns'
+    for (const step of task.steps) {
+      if (step.status !== 'done') continue
+      const { text, note } = splitStepText(step.text)
+      noteTwinAnswer(auto.agent, auto.resume, auto.session, askWords(text, note, isTurns), auto.updated)
+    }
+  }
+  const nextByRank = new Map<number, number>()
+  const lastByOwner = new Map<string, number>()
+  records.map((r, rank) => ({ r, rank }))
+    .sort((a, b) => a.r.firstObserved - b.r.firstObserved || a.rank - b.rank)
+    .forEach(({ r, rank }) => {
+      const owner = (r.producer ?? '').split(':')[0] ?? ''
+      if (owner === '') return
+      const key = partsKey2(r.scope, owner)
+      const before = lastByOwner.get(key)
+      if (before !== undefined) nextByRank.set(before, rank)
+      lastByOwner.set(key, rank)
+    })
+  const openScopeWords = new Set(records.filter(r => r.isUnresolved).map(r => partsKey2(r.scope, r.words)))
+  records.forEach((other, rank) => {
+    if (other.isUnresolved || moved.has(other.id) || isFrozenQuestion(other, frozen) || other.source?.kind !== 'block') return
+    const otherSnap = sourceSnapshot(other.source.data)
+    const otherAuto = otherSnap?.auto
+    if (otherSnap === null || otherAuto === undefined || otherAuto === null || otherAuto.resume === null) return
+    let at: number
+    if (other.resolvedAt !== undefined && Number.isFinite(other.resolvedAt)) {
+      at = other.resolvedAt
+    } else {
+      const stepDone = other.isDone ?? (otherSnap.steps.length > 0 && otherSnap.steps.every(status => status === 'done'))
+      if (!stepDone || nextByRank.has(rank) || openScopeWords.has(partsKey2(other.scope, other.words)) || otherAuto.updated === null || !Number.isFinite(otherAuto.updated)) return
+      at = otherAuto.updated
+    }
+    noteTwinAnswer(otherAuto.agent, otherAuto.resume, otherAuto.session, recordWords(other), at)
+  })
+  for (const record of records) {
+    const source = record.source
+    if (!record.isUnresolved || assigned.has(record.id) || isFrozenQuestion(record, frozen) || source?.kind !== 'block') continue
+    const auto = sourceSnapshot(source.data)?.auto
+    if (auto === undefined || auto === null || auto.resume === null) continue
+    const known = auto.updated !== null && Number.isFinite(auto.updated) && auto.updated > 0 ? auto.updated : record.firstObserved
+    const asked = record.firstObserved > 0 && known > 0 ? Math.min(known, record.firstObserved) : known
+    const lowerAgent = auto.agent.toLowerCase()
+    const answered = recordWords(record).some(word => {
+      const bySession = twinAnswers.get(partsKey3(lowerAgent, auto.resume ?? '', word))
+      if (bySession === undefined) return false
+      for (const [session, at] of bySession) if (session !== auto.session && at >= asked) return true
+      return false
+    })
+    if (!answered) continue
     record.isUnresolved = false
     record.isPresent = false
     record.isWaiting = false

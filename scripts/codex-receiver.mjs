@@ -4,6 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { isAbsolute, posix, win32 } from 'node:path'
 import { ackLine, boardClient, deliveryPrompt } from './message-client.mjs'
 import { openWebSocketStdio } from './ws-stdio.mjs'
+import { permitStarts, startProgram } from './child-start.mjs'
 
 /** @type {import('./message-client.mjs').MessagingReceiverRecord} */
 export const messagingReceiver = {
@@ -35,6 +36,8 @@ const TICK_MS = 3000
 const APPROVAL_LIMIT_MS = 120_000
 // The first daemon whose unload delay the record read and ran live; an older or unnamed one is read as "nobody attached".
 const MIN_DAEMON = [0, 169, 0]
+// The same version as text: the card, the doctor and setup name it, and CODEX_LEAST_VERSION in hooks/messaging.ts is pinned to it by a test.
+export const MIN_DAEMON_VERSION = MIN_DAEMON.join('.')
 // The daemon's unload delay when its config names none (60 s), and the margin added to it for the time a request and its answer
 // take and for two clocks that do not run alike. A person can set the delay (`thread_unload_delay_secs` in Codex's config), so the
 // receiver asks the daemon for the delay of the thread's folder. A delay set for one thread only (`codex -c
@@ -214,7 +217,7 @@ export const parsePsClients = text => {
 // The process list, asked without blocking the page's server (never execFileSync), with a limit. Any error, timeout or odd output
 // rejects: the list cannot be read, and the receiver then keeps the 10-minute wait.
 const askProcesses = (program, args, options, parse) => new Promise((done, fail) => {
-  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => {
+  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => { // start-ok: the board server asks the system's own process list by full path
     if (error) { fail(error); return }
     try { done(parse(stdout)) } catch (odd) { fail(odd) }
   })
@@ -260,9 +263,11 @@ export const readCodexClients = () => process.platform === 'win32' ? readWindows
 // cannot be read; a helper that exits during a read is replaced once and asked again; a helper that cannot start sends this read
 // and every later one to a new PowerShell, as before. A helper that was stopped or replaced is never heard again, so its late
 // answer or exit changes nothing. close() stops the helper and every read after it is refused. Linux and macOS read as before.
-// `start` is how a helper is started (`spawn`); a test passes its own to reach the helper's process.
+// `start` is how a helper is started (`spawn`) and `after` schedules a read's limit timer (`setTimeout`); a test passes
+// its own to reach the helper's process or trip a read's limit after a slow start.
 const helperArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-']
-export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients, start = spawn } = {}) => {
+const defaultAfter = (run, ms) => { const timer = setTimeout(run, ms); timer.unref?.(); return () => clearTimeout(timer) }
+export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients, start = spawn, after = defaultAfter } = {}) => {
   // `onSend` is told when this read's query goes out, after the reads before it: a caller's limit counts from there.
   const sendOf = options => { try { options?.onSend?.() } catch { /* The caller's own. */ } }
   if (platform !== 'win32') return { read: (why, options) => Promise.resolve().then(() => { sendOf(options); return native() }), close: () => undefined }
@@ -297,27 +302,27 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
     one.wait?.died()
   }
   const ask = (one, marker) => new Promise((done, fail) => {
-    const timer = setTimeout(() => { one.wait = null; hold(one, false); stop(one); fail(new Error('CLIENTS_TIMEOUT')) }, limitMs)
-    timer.unref?.()
-    const end = () => { clearTimeout(timer); one.wait = null; hold(one, false) }
+    let isDone = false, cancelLimit = null
+    const end = () => { if (isDone) return false; isDone = true; cancelLimit?.(); one.wait = null; hold(one, false); return true }
     one.wait = {
       check: () => {
         const lines = one.out.split(/\r?\n/)
         const at = lines.indexOf(marker)
         if (at < 0) return
-        end()
+        if (!end()) return
         one.out = lines.slice(at + 1).join('\n')
         const answer = lines.slice(0, at)
         if (answer.some(line => line.startsWith('AB_ERR|'))) { fail(new Error('CLIENTS_UNREADABLE')); return }
         try { done(parseWindowsClients(answer.join('\n'))) } catch (odd) { fail(odd) }
       },
-      died: () => { end(); fail(Object.assign(new Error('CLIENTS_HELPER_EXITED'), { isExit: true })) },
-      closed: () => { end(); fail(new Error('CLIENTS_CLOSED')) },
+      died: () => { if (end()) fail(Object.assign(new Error('CLIENTS_HELPER_EXITED'), { isExit: true })) },
+      closed: () => { if (end()) fail(new Error('CLIENTS_CLOSED')) },
     }
     one.out = ''
     hold(one, true)
     // A query whose Get-CimInstance fails still ends with its marker, after an AB_ERR line.
     one.child.stdin.write(`try { ${WINDOWS_QUERY} } catch { 'AB_ERR|' + $_ }; '${marker}'\n`)
+    if (!isDone) cancelLimit = after(() => { if (end()) { stop(one); fail(new Error('CLIENTS_TIMEOUT')) } }, limitMs)
   })
   const readOnce = async options => {
     if (isClosed) throw new Error('CLIENTS_CLOSED')
@@ -348,8 +353,8 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
 
 // The Codex program to run, as a path that needs no shell: an `.exe` or a script Node runs. On Windows
 // the `codex.cmd` an npm install leaves is a shell script, so its Codex script is run by Node instead,
-// and a `.cmd` with no script beside it is refused (null).
-export const resolveCodexExecutable = ({ env = process.env, platform = process.platform, exists = existsSync } = {}) => {
+// and a `.cmd` with no script beside it is refused (null). A program `isRefused` names is skipped, as is its folder's other file.
+export const resolveCodexExecutable = ({ env = process.env, platform = process.platform, exists = existsSync } = {}, isRefused = () => false) => {
   // The platform asked about decides how a path is read, not the one the board runs on.
   const flavor = platform === 'win32' ? win32 : posix
   const path = env.PATH ?? env.Path ?? ''
@@ -358,13 +363,13 @@ export const resolveCodexExecutable = ({ env = process.env, platform = process.p
     const join = flavor.join
     if (platform !== 'win32') {
       const file = join(folder, 'codex')
-      if (exists(file)) return file
+      if (exists(file) && !isRefused(file)) return file
       continue
     }
     const exe = join(folder, 'codex.exe')
-    if (exists(exe)) return exe
+    if (exists(exe) && !isRefused(exe)) return exe
     const script = join(folder, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
-    if (exists(join(folder, 'codex.cmd')) && exists(script)) return script
+    if (exists(join(folder, 'codex.cmd')) && exists(script) && !isRefused(script)) return script
   }
   return null
 }
@@ -383,11 +388,13 @@ export const explicitCodexExecutable = (given, { platform = process.platform, ex
 // arguments nor in its environment.
 const childEnvironment = env => Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === 'string' && !/^AGENT_BOARD_/i.test(name)))
 
-const connectDaemon = async ({ executable, socket, env, onMessage, onClose }) => {
+const connectDaemon = async ({ executable, socket, env, onMessage, onClose, readyMs }) => {
   if (!isAbsolute(executable)) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
+  // The receiver runs for a board the person opened, and the daemon version is read only after setup's yes: a start here is allowed.
+  permitStarts()
   const args = ['app-server', 'proxy', ...(socket ? ['--sock', socket] : [])]
-  const options = { windowsHide: true, env: childEnvironment(env) }
-  const child = /\.m?js$/i.test(executable) ? spawn(process.execPath, [executable, ...args], options) : spawn(executable, args, options)
+  // The data folder and a PATH built for this Codex, never the project's (#2195).
+  const child = startProgram(executable, args, { env: childEnvironment(env) })
   const closed = new Promise(done => child.once('close', done))
   const exited = Promise.race([closed, new Promise(done => setTimeout(done, 3000).unref())])
   const requests = new Map()
@@ -432,11 +439,25 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose }) =>
   const kill = () => { lost(); websocket.close(); child.kill() }
   let info
   try {
-    await websocket.ready
-    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } })
+    // readyMs: a caller that only looks (the doctor, setup) gives up on a proxy that never answers, rather than wait for ever. It
+    // bounds the handshake and the initialize answer together, so the read takes no more than readyMs in all.
+    const until = readyMs === undefined ? undefined : performance.now() + readyMs
+    await (until === undefined ? websocket.ready : Promise.race([websocket.ready, new Promise((_, refuse) => setTimeout(() => refuse(new Error('OWNER_TIMEOUT')), readyMs).unref())]))
+    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) { kill(); await exited; throw error }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }
+}
+
+// The version the running daemon names, the one the receiver delivers through, read the way the receiver reads it: through
+// `codex app-server proxy`, then `initialize`, then closed (#2038). Null when it names none; undefined when it cannot be reached
+// within readyMs. The doctor and setup report it, since an updated Codex program leaves an older daemon running until it restarts.
+export const readDaemonVersion = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
+  let daemon
+  try {
+    daemon = await connectDaemon({ executable, socket, env, readyMs, onMessage: () => undefined, onClose: () => undefined })
+    return daemonVersionOf(daemon.info)
+  } catch { return undefined } finally { await daemon?.close() }
 }
 
 // Every thread the running daemon has loaded. A thread that is not in this list is never resumed, so a
@@ -456,12 +477,15 @@ const loadedThreads = async daemon => {
   return loaded
 }
 
+// The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none (#2038).
+export const daemonVersionOf = info => /\/(\d+\.\d+\.\d+)/.exec(String(info?.userAgent ?? ''))?.[1] ?? null
+
 // Whether the daemon unloads a thread 60 s after its last subscriber leaves, the one trace a person's client leaves. It names itself
 // in the answer to `initialize`; one that does not, or an older one, is read as not telling.
 export const hasUnloadDelay = info => {
-  const found = /\/(\d+)\.(\d+)\.(\d+)/.exec(String(info?.userAgent ?? ''))
-  if (found === null) return false
-  const version = found.slice(1).map(Number)
+  const named = daemonVersionOf(info)
+  if (named === null) return false
+  const version = named.split('.').map(Number)
   for (const [i, least] of MIN_DAEMON.entries()) if (version[i] !== least) return (version[i] ?? 0) > least
   return true
 }
@@ -476,14 +500,16 @@ export const unloadDelayOf = answer => {
   return Number.isSafeInteger(seconds) && seconds >= 0 && Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : null
 }
 
+export const testTimeoutMs = (pid, parent, value) => {
+  const given = Number(value)
+  return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
+}
+
 // How long a page started by a test watches a thread before it reads it as a person's, in place of the daemon's own delay and
 // margin: the tests' stand-in daemon unloads sooner. Only a page that the test process started itself may take it. The test names
 // its own process id (AGENT_BOARD_TEST_PID), and that must be `parent`, the id of the process that started the page. Any other
 // id, or none, gives undefined, and the page waits as long as for a real daemon.
-export const testUnloadMs = (env, parent) => {
-  const pid = env.AGENT_BOARD_TEST_PID, given = Number(env.AGENT_BOARD_CODEX_UNLOAD_MS)
-  return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
-}
+export const testUnloadMs = (env, parent) => testTimeoutMs(env.AGENT_BOARD_TEST_PID, parent, env.AGENT_BOARD_CODEX_UNLOAD_MS)
 
 // What a page started by a test finds in the process list, in place of the real one: AGENT_BOARD_CODEX_CLIENTS is `none`, `one` or
 // `unreadable`, and is taken only from a test process that named itself (AGENT_BOARD_TEST_PID) and started the page, as testUnloadMs.
@@ -532,6 +558,9 @@ export const startCodexReceiver = ({
   // The wall clock a claim's time is read on, against the board's own claim time. A test holds it, so a runner that pauses cannot
   // run a claim short or out before the test says so (#1878).
   claimNow = () => Date.now(),
+  // A thread another receiver holds: the background-resume receiver of a closed Codex window (#2037). It is not attached here
+  // while it does, so two connections never contest one card; a later tick attaches it once it is let go.
+  isTaken = () => false,
 }) => {
   if (typeof threads !== 'function' || !isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   const client = boardClient(boardUrl)
@@ -615,7 +644,7 @@ export const startCodexReceiver = ({
     if (daemon !== on) throw new Error('OWNER_DISCONNECTED')
     // A thread that any listing leaves out was unloaded, whatever a later one shows.
     for (const thread of quiet.keys()) if (!set.has(thread)) restart(thread)
-    if (sentAt >= listing.sentAt) listing = { set, sentAt }
+    if (sentAt >= listing.sentAt) listing = { set, sentAt, isRead: true }
     return set
   }
   const read = async thread => {
@@ -1173,12 +1202,15 @@ export const startCodexReceiver = ({
       one.receiver = await client.attach({
         agent: 'codex', session: thread, scope: 'session', turn: 'session', surface: SURFACE, unclaimed: true, marksStart: true, pollMs, verify, onError,
         // Nobody attached, or busy, is not a refusal: the lease stays alive and the message waits in the board, unclaimed.
-        // Why it holds goes on the poll (#1511): busy while a delivery or a start is under way; cannot-tell when the daemon gives no
-        // unload delay and the long route needs one; watching otherwise (not yet read idle with a person on it, or the wait not over).
+        // Why it holds goes on the poll (#1511): busy while a delivery or a start is under way; needs-update when the daemon is older
+        // than MIN_DAEMON or names no version, so this receiver never delivers until Codex is updated (#2038); cannot-tell when the
+        // daemon gives no unload delay and the long route needs one; watching otherwise (not yet read idle with a person on it, or
+        // the wait not over).
         canReceive: async () => {
           if (state.pending || one.deliveries !== 0 || sub.isInUse) return 'busy'
           if (await isReady(thread)) return true
-          return !canTell || holdOf(thread) !== null && quiet.get(thread)?.isDelayUnknown === true ? 'cannot-tell' : 'watching'
+          if (!canTell) return 'needs-update'
+          return holdOf(thread) !== null && quiet.get(thread)?.isDelayUnknown === true ? 'cannot-tell' : 'watching'
         },
         deliver: async (message, accepted, begin, unsent, starting) => {
           // The claim is held until a person has the thread open and it reads idle: a turn that began after the board's poll, or
@@ -1489,6 +1521,7 @@ export const startCodexReceiver = ({
         // the receiver's own subscription keeps loaded.
         const sub = subs.get(thread)
         if (sub && (sub.mayBeSubscribed || sub.isInUse)) continue
+        if (isTaken(thread)) continue
         // A session someone else holds (TARGET_CLAIMED) is tried again on a later tick: this receiver never contests it.
         try { await attach(thread) } catch (error) { if (error.message !== 'OWNER_REJECTED' && error.message !== 'TARGET_CLAIMED') onError(error) }
       }
@@ -1506,6 +1539,9 @@ export const startCodexReceiver = ({
   return {
     // The Codex session ids this receiver is attached to now.
     attached: () => [...attached.keys()],
+    // Whether the daemon lists a thread now (#2037): undefined when it cannot say, with no open connection, no listing on it yet,
+    // or a listing older than two ticks. Only false tells another receiver that the window is closed and the thread unloaded.
+    isListed: thread => daemon === null || !daemon.isOpen() || listing.isRead !== true || now() - listing.sentAt > 2 * tickMs ? undefined : listing.set.has(thread),
     // Active Codex deliveries (held claims, turn/start, or running turns) that are not waiting on an approval.
     sending: () => [...attached].filter(([thread, one]) =>
       (one.deliveries > 0 || one.receiver?.isSending?.() === true || subs.get(thread)?.isInUse === true)

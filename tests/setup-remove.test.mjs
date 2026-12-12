@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { test } from 'node:test'
+import { dirname, join, resolve } from 'node:path'
+import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const installer = fileURLToPath(new URL('../scripts/setup-agent.mjs', import.meta.url))
@@ -32,381 +33,983 @@ const makeEnv = home => {
   }
 }
 
-test('setup-agent --remove previews and applies across all touched agents with short paths and names kept data files', () => {
-  const home = mkdtempSync(join(tmpdir(), 'setup-remove-test-'))
+const runNode = async (script, args, { cwd, env, timeout = 30000 }) => {
+  let child
   try {
-    const env = makeEnv(home)
-    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, ...args], {
-      cwd: home,
-      env,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    })
-
-    // 1. Install two agents: codex and antigravity
-    const install = run('--agent', 'codex,antigravity', '--lang', 'en', '--apply')
-    assert.equal(install.status, 0, install.stderr)
-    const dataDir = join(home, '.agent-board')
-    assert.ok(existsSync(join(dataDir, 'install-codex.json')))
-    assert.ok(existsSync(join(dataDir, 'install-antigravity.json')))
-
-    // Seed data files beside progress.md
-    const dataFiles = [
-      'progress-answered.json',
-      'progress-questions.json',
-      'progress-journal-2026-11.md',
-      'progress-archive-2026-11.md',
-      'progress-sessions.json',
-    ]
-    for (const name of dataFiles) {
-      writeFileSync(join(dataDir, name), `synthetic ${name}\n`)
-    }
-
-    // 2. Preview remove: should detect all touched agents (codex and antigravity) in one run
-    const preview = run('--remove', '--lang', 'en')
-    if (preview.status !== 0) {
-      console.error('PREVIEW STDOUT:', preview.stdout)
-      console.error('PREVIEW STDERR:', preview.stderr)
-      const jsonRun = run('--remove', '--lang', 'en', '--json')
-      console.error('JSON STDOUT:', jsonRun.stdout)
-      console.error('JSON STDERR:', jsonRun.stderr)
-    }
-    assert.equal(preview.status, 0, preview.stderr)
-
-    // Must use short paths (~/...) rather than absolute home path in file listings
-    const fileListing = preview.stdout.slice(0, preview.stdout.indexOf('Next steps:') > 0 ? preview.stdout.indexOf('Next steps:') : undefined)
-    assert.ok(!fileListing.includes(home), `file listings should use short paths, found absolute home: ${fileListing}`)
-    assert.ok(fileListing.includes('~'), `file listings should contain short path ~, got: ${fileListing}`)
-
-    // Must show Shared files and name both agents in preview without count drift
-    assert.ok(preview.stdout.includes('Shared: would remove'), preview.stdout)
-    assert.ok(preview.stdout.includes('agent-board.mjs'), preview.stdout)
-    assert.ok(preview.stdout.includes('Codex:'), preview.stdout)
-    assert.ok(preview.stdout.includes('Antigravity:'), preview.stdout)
-
-    // Must list what it keeps beside progress.md and explain it is user data
-    assert.ok(preview.stdout.includes('progress.md'), preview.stdout)
-    for (const name of dataFiles) {
-      assert.ok(preview.stdout.includes(name), `preview must name kept file ${name}: ${preview.stdout}`)
-    }
-    assert.match(preview.stdout, /data|history/i, `preview must state that it keeps data/history: ${preview.stdout}`)
-
-    // Must offer the apply command
-    assert.match(preview.stdout, /--remove\s+--apply/, `preview must offer --remove --apply: ${preview.stdout}`)
-
-    // 3. Apply remove: should remove files for both agents in one run
-    const apply = run('--remove', '--lang', 'en', '--apply')
-    assert.equal(apply.status, 0, apply.stderr)
-    assert.ok(apply.stdout.includes('Shared: removed'), apply.stdout)
-    assert.ok(apply.stdout.includes('The direct node command stops working; use npx @wenyuchiou/agent-board instead.'), apply.stdout)
-
-    // install records should be gone
-    assert.ok(!existsSync(join(dataDir, 'install-codex.json')), 'install-codex.json should be removed')
-    assert.ok(!existsSync(join(dataDir, 'install-antigravity.json')), 'install-antigravity.json should be removed')
-
-    // Data files beside progress.md MUST be kept
-    assert.ok(existsSync(join(dataDir, 'progress.md')), 'progress.md must be kept')
-    for (const name of dataFiles) {
-      assert.ok(existsSync(join(dataDir, name)), `${name} must be kept`)
-    }
-
-    // 4. Repeated remove when nothing is installed
-    const none = run('--remove', '--lang', 'en')
-    assert.equal(none.status, 0, none.stderr)
-    assert.match(none.stdout, /no installed.*to remove|already/i, none.stdout)
-  } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-  }
-})
-
-test('setup-agent --remove supports traditional and simplified Chinese', () => {
-  const home = mkdtempSync(join(tmpdir(), 'setup-remove-lang-'))
-  try {
-    const env = makeEnv(home)
-    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, ...args], {
-      cwd: home,
-      env,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    })
-
-    const install = run('--agent', 'antigravity', '--lang', 'zh-TW', '--apply')
-    assert.equal(install.status, 0, install.stderr)
-
-    const dataDir = join(home, '.agent-board')
-    writeFileSync(join(dataDir, 'progress-questions.json'), '{"records":[]}\n')
-
-    // Traditional Chinese preview
-    const tw = run('--remove', '--lang', 'zh-TW')
-    assert.equal(tw.status, 0, tw.stderr)
-    const twFiles = tw.stdout.slice(0, tw.stdout.indexOf('接下來：') > 0 ? tw.stdout.indexOf('接下來：') : undefined)
-    assert.ok(!twFiles.includes(home), twFiles)
-    assert.ok(tw.stdout.includes('Antigravity') && tw.stdout.includes('移除'), tw.stdout)
-    assert.ok(tw.stdout.includes('progress-questions.json'), tw.stdout)
-    assert.ok(tw.stdout.includes('--remove') && tw.stdout.includes('--apply'), tw.stdout)
-
-    // Simplified Chinese preview
-    const cn = run('--remove', '--lang', 'zh-CN')
-    assert.equal(cn.status, 0, cn.stderr)
-    const cnFiles = cn.stdout.slice(0, cn.stdout.indexOf('接下来：') > 0 ? cn.stdout.indexOf('接下来：') : undefined)
-    assert.ok(!cnFiles.includes(home), cnFiles)
-    assert.ok(cn.stdout.includes('Antigravity') && cn.stdout.includes('移除'), cn.stdout)
-    assert.ok(cn.stdout.includes('progress-questions.json'), cn.stdout)
-  } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-  }
-})
-
-test('installed agent-board.mjs supports --remove with --agent', () => {
-  const home = mkdtempSync(join(tmpdir(), 'setup-remove-standalone-'))
-  try {
-    const env = makeEnv(home)
-    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, ...args], {
-      cwd: home,
-      env,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    })
-    const install = run('--agent', 'antigravity', '--apply')
-    assert.equal(install.status, 0, install.stderr)
-
-    const boardScript = join(home, '.agent-board', 'agent-board.mjs')
-    assert.ok(existsSync(boardScript), 'agent-board.mjs must exist after install')
-
-    const standalone = spawnSync(process.execPath, [boardScript, '--remove', '--agent', 'antigravity'], {
-      cwd: home,
-      env,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    })
-    assert.equal(standalone.status, 0, standalone.stderr)
-    assert.ok(standalone.stdout.includes('antigravity') || standalone.stdout.includes('Antigravity') || standalone.stdout.includes('progress.md'), standalone.stdout)
-  } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-  }
-})
-
-test('after removal, the commands the README and remove output point to print plain words (#1271)', () => {
-  // 1. All three READMEs point to npx @wenyuchiou/agent-board rather than the direct node script
-  for (const [name, expectedLang] of [['README.md', 'en'], ['README.zh-TW.md', 'zh-TW'], ['README.zh-CN.md', 'zh-CN']]) {
-    const text = readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
-    assert.ok(!text.includes('agent-board.mjs'), `${name} must not point to the board script that remove deletes`)
-    for (const flags of ['', ' --lan', ' --json']) {
-      assert.ok(text.includes(`\`npx @wenyuchiou/agent-board${flags}\``), `${name} must point to the npx launcher: npx @wenyuchiou/agent-board${flags}`)
-    }
-  }
-
-  // 2. After remove --apply, remove's output names the npx command and explains the direct command stops working
-  const messages = {
-    en: 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.',
-    'zh-TW': '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。',
-    'zh-CN': '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。',
-  }
-
-  for (const [lang, expectedMessage] of Object.entries(messages)) {
-    const home = mkdtempSync(join(tmpdir(), `setup-remove-words-${lang}-`))
-    try {
-      const env = makeEnv(home)
-      const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, ...args], {
-        cwd: home,
+    return await new Promise((resolveRun, rejectRun) => {
+      child = execFile(process.execPath, [script, ...args], {
+        cwd,
         env,
         encoding: 'utf8',
         windowsHide: true,
-        timeout: 30000,
+        timeout,
+      }, (error, stdout, stderr) => {
+        if (error && typeof error.code !== 'number') {
+          rejectRun(error)
+          return
+        }
+        resolveRun({
+          status: error ? error.code : 0,
+          stdout: stdout ?? '',
+          stderr: stderr ?? '',
+        })
       })
+    })
+  } finally {
+    try { child?.kill() } catch {}
+  }
+}
 
-      // Install codex
-      const install = run('--agent', 'codex', '--lang', lang, '--apply')
+// Each test uses its own isolated temp home. #1994 expanded this file from 5 to 12 tests whose serial `spawnSync` chains
+// ran over the 42 s Windows time gate (42.4 s in CI job 142601335884); async spawns with bounded concurrency keep wall time low (#2104).
+describe('setup --remove', { concurrency: 4 }, () => {
+  test('setup-agent --remove previews and applies across all touched agents with short paths and names kept data files', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-test-'))
+    try {
+      const env = makeEnv(home)
+      const run = (...args) => runNode(installer, ['--home', home, ...args], { cwd: home, env })
+
+      // 1. Install two agents: codex and antigravity
+      const install = await run('--agent', 'codex,antigravity', '--lang', 'en', '--apply')
       assert.equal(install.status, 0, install.stderr)
+      const dataDir = join(home, '.agent-board')
+      assert.ok(existsSync(join(dataDir, 'install-codex.json')))
+      assert.ok(existsSync(join(dataDir, 'install-antigravity.json')))
 
-      // Apply remove with launcher environment simulating `npx @wenyuchiou/agent-board remove --apply`
-      const applyWithLauncher = run('--remove', '--lang', lang, '--apply')
-      assert.equal(applyWithLauncher.status, 0, applyWithLauncher.stderr)
-      assert.ok(applyWithLauncher.stdout.includes(expectedMessage), `${lang} remove output must include: ${expectedMessage}, got: ${applyWithLauncher.stdout}`)
-      assert.ok(!applyWithLauncher.stdout.includes('npx @wenyuchiou/agent-board remove'), `must not append remove to suggested launcher command: ${applyWithLauncher.stdout}`)
-
-      // Also verify when AGENT_BOARD_SETUP_COMMAND is explicitly passed with remove
-      const installAgain = run('--agent', 'codex', '--lang', lang, '--apply')
-      assert.equal(installAgain.status, 0, installAgain.stderr)
-      const launcherEnv = { ...env, AGENT_BOARD_SETUP_COMMAND: 'npx @wenyuchiou/agent-board remove' }
-      const applyEnv = spawnSync(process.execPath, [installer, '--home', home, '--remove', '--lang', lang, '--apply'], {
-        cwd: home,
-        env: launcherEnv,
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 30000,
-      })
-      assert.equal(applyEnv.status, 0, applyEnv.stderr)
-      assert.ok(applyEnv.stdout.includes(expectedMessage), `${lang} remove with AGENT_BOARD_SETUP_COMMAND must include: ${expectedMessage}, got: ${applyEnv.stdout}`)
-      assert.ok(!applyEnv.stdout.includes('npx @wenyuchiou/agent-board remove'), `must not append remove to launcher command: ${applyEnv.stdout}`)
-
-      // 3. Running the launcher (bin/agent-board.mjs) with commands from the README prints plain words, no stack trace
-      const runLauncher = (...args) => spawnSync(process.execPath, [launcher, ...args], {
-        cwd: home,
-        env: { ...env, LANG: lang },
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 10000,
-      })
-
-      for (const flags of [['--lan'], ['--json'], ['--codex-doctor', '--agent', 'codex']]) {
-        const result = runLauncher(...flags)
-        assert.equal(result.status, 1, `launcher with ${flags.join(' ')} should exit 1 when not installed`)
-        const combined = `${result.stdout}\n${result.stderr}`
-        assert.ok(!combined.includes('MODULE_NOT_FOUND'), `must not contain MODULE_NOT_FOUND: ${combined}`)
-        assert.ok(!combined.includes('Cannot find module'), `must not contain Cannot find module: ${combined}`)
-        assert.ok(!combined.includes('at Module.'), `must not contain stack trace: ${combined}`)
-        assert.ok(result.stderr.includes('npx @wenyuchiou/agent-board setup'), `must contain plain words setup hint: ${result.stderr}`)
+      // Seed data files beside progress.md
+      const dataFiles = [
+        'progress-answered.json',
+        'progress-questions.json',
+        'progress-journal-2026-11.md',
+        'progress-archive-2026-11.md',
+        'progress-sessions.json',
+      ]
+      for (const name of dataFiles) {
+        writeFileSync(join(dataDir, name), `synthetic ${name}\n`)
       }
+
+      // 2. Preview remove: should detect all touched agents (codex and antigravity) in one run
+      const preview = await run('--remove', '--lang', 'en')
+      if (preview.status !== 0) {
+        console.error('PREVIEW STDOUT:', preview.stdout)
+        console.error('PREVIEW STDERR:', preview.stderr)
+        const jsonRun = await run('--remove', '--lang', 'en', '--json')
+        console.error('JSON STDOUT:', jsonRun.stdout)
+        console.error('JSON STDERR:', jsonRun.stderr)
+      }
+      assert.equal(preview.status, 0, preview.stderr)
+
+      // Must use short paths (~/...) rather than absolute home path in file listings
+      const fileListing = preview.stdout.slice(0, preview.stdout.indexOf('Next steps:') > 0 ? preview.stdout.indexOf('Next steps:') : undefined)
+      assert.ok(!fileListing.includes(home), `file listings should use short paths, found absolute home: ${fileListing}`)
+      assert.ok(fileListing.includes('~'), `file listings should contain short path ~, got: ${fileListing}`)
+
+      // Must show Shared files and name both agents in preview without count drift
+      assert.ok(preview.stdout.includes('Shared: would remove'), preview.stdout)
+      assert.ok(preview.stdout.includes('agent-board.mjs'), preview.stdout)
+      assert.ok(preview.stdout.includes('Codex:'), preview.stdout)
+      assert.ok(preview.stdout.includes('Antigravity:'), preview.stdout)
+
+      // Must list what it keeps beside progress.md and explain it is user data
+      assert.ok(preview.stdout.includes('progress.md'), preview.stdout)
+      for (const name of dataFiles) {
+        assert.ok(preview.stdout.includes(name), `preview must name kept file ${name}: ${preview.stdout}`)
+      }
+      assert.match(preview.stdout, /data|history/i, `preview must state that it keeps data/history: ${preview.stdout}`)
+
+      // Must offer the apply command
+      assert.match(preview.stdout, /--remove\s+--apply/, `preview must offer --remove --apply: ${preview.stdout}`)
+
+      // 3. Apply remove: should remove files for both agents in one run
+      const apply = await run('--remove', '--lang', 'en', '--apply')
+      assert.equal(apply.status, 0, apply.stderr)
+      assert.ok(apply.stdout.includes('Shared: removed'), apply.stdout)
+      assert.ok(apply.stdout.includes('The direct node command stops working; use npx @wenyuchiou/agent-board instead.'), apply.stdout)
+
+      // install records should be gone
+      assert.ok(!existsSync(join(dataDir, 'install-codex.json')), 'install-codex.json should be removed')
+      assert.ok(!existsSync(join(dataDir, 'install-antigravity.json')), 'install-antigravity.json should be removed')
+
+      // Data files beside progress.md MUST be kept
+      assert.ok(existsSync(join(dataDir, 'progress.md')), 'progress.md must be kept')
+      for (const name of dataFiles) {
+        assert.ok(existsSync(join(dataDir, name)), `${name} must be kept`)
+      }
+
+      // 4. Repeated remove when nothing is installed
+      const none = await run('--remove', '--lang', 'en')
+      assert.equal(none.status, 0, none.stderr)
+      assert.match(none.stdout, /no installed.*to remove|already/i, none.stdout)
     } finally {
       rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
     }
-  }
-})
+  })
 
-test('a remove that skips an agent for an edited file keeps the board script and does not say the direct command stops working (#1291)', () => {
-  const home = mkdtempSync(join(tmpdir(), 'setup-remove-conflict-'))
-  try {
-    const env = makeEnv(home)
-    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
-    const install = run('--agent', 'codex,antigravity', '--lang', 'en', '--apply')
-    assert.equal(install.status, 0, install.stderr)
-    // The person edited Antigravity's skill, so its removal is skipped and the board script stays for it.
+  test('setup-agent --remove supports traditional and simplified Chinese', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-lang-'))
+    try {
+      const env = makeEnv(home)
+      const run = (...args) => runNode(installer, ['--home', home, ...args], { cwd: home, env })
+
+      const install = await run('--agent', 'antigravity', '--lang', 'zh-TW', '--apply')
+      assert.equal(install.status, 0, install.stderr)
+
+      const dataDir = join(home, '.agent-board')
+      writeFileSync(join(dataDir, 'progress-questions.json'), '{"records":[]}\n')
+
+      const [tw, cn] = await Promise.all([
+        run('--remove', '--lang', 'zh-TW'),
+        run('--remove', '--lang', 'zh-CN'),
+      ])
+
+      // Traditional Chinese preview
+      assert.equal(tw.status, 0, tw.stderr)
+      const twFiles = tw.stdout.slice(0, tw.stdout.indexOf('接下來：') > 0 ? tw.stdout.indexOf('接下來：') : undefined)
+      assert.ok(!twFiles.includes(home), twFiles)
+      assert.ok(tw.stdout.includes('Antigravity') && tw.stdout.includes('移除'), tw.stdout)
+      assert.ok(tw.stdout.includes('progress-questions.json'), tw.stdout)
+      assert.ok(tw.stdout.includes('--remove') && tw.stdout.includes('--apply'), tw.stdout)
+
+      // Simplified Chinese preview
+      assert.equal(cn.status, 0, cn.stderr)
+      const cnFiles = cn.stdout.slice(0, cn.stdout.indexOf('接下来：') > 0 ? cn.stdout.indexOf('接下来：') : undefined)
+      assert.ok(!cnFiles.includes(home), cnFiles)
+      assert.ok(cn.stdout.includes('Antigravity') && cn.stdout.includes('移除'), cn.stdout)
+      assert.ok(cn.stdout.includes('progress-questions.json'), cn.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
+  test('installed agent-board.mjs supports --remove with --agent', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-standalone-'))
+    try {
+      const env = makeEnv(home)
+      const install = await runNode(installer, ['--home', home, '--agent', 'antigravity', '--apply'], { cwd: home, env })
+      assert.equal(install.status, 0, install.stderr)
+
+      const boardScript = join(home, '.agent-board', 'agent-board.mjs')
+      assert.ok(existsSync(boardScript), 'agent-board.mjs must exist after install')
+
+      const standalone = await runNode(boardScript, ['--remove', '--agent', 'antigravity'], { cwd: home, env })
+      assert.equal(standalone.status, 0, standalone.stderr)
+      assert.ok(standalone.stdout.includes('antigravity') || standalone.stdout.includes('Antigravity') || standalone.stdout.includes('progress.md'), standalone.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
+  // #2104: running 3 locales and 3 launcher checks sequentially plus repeating AGENT_BOARD_SETUP_COMMAND re-installs in every
+  // locale spawned 21 serial processes (10.0 s in CI job 142601335884). Run the locales and launcher checks concurrently, and
+  // verify command-override stripping of `remove` once on `en` (the stripping logic does not vary with language).
+  test('after removal, the commands the README and remove output point to print plain words (#1271)', async () => {
+    // 1. All three READMEs point to npx @wenyuchiou/agent-board rather than the direct node script
+    for (const name of ['README.md', 'README.zh-TW.md', 'README.zh-CN.md']) {
+      const text = readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
+      assert.ok(!text.includes('agent-board.mjs'), `${name} must not point to the board script that remove deletes`)
+      for (const flags of ['', ' --lan', ' --json']) {
+        assert.ok(text.includes(`\`npx @wenyuchiou/agent-board${flags}\``), `${name} must point to the npx launcher: npx @wenyuchiou/agent-board${flags}`)
+      }
+    }
+
+    // 2. After remove --apply, remove's output names the npx command and explains the direct command stops working
+    const messages = {
+      en: 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.',
+      'zh-TW': '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。',
+      'zh-CN': '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。',
+    }
+
+    await Promise.all(Object.entries(messages).map(async ([lang, expectedMessage]) => {
+      const home = mkdtempSync(join(tmpdir(), `setup-remove-words-${lang}-`))
+      try {
+        const env = makeEnv(home)
+        const run = (...args) => runNode(installer, ['--home', home, ...args], { cwd: home, env })
+
+        // Install codex
+        const install = await run('--agent', 'codex', '--lang', lang, '--apply')
+        assert.equal(install.status, 0, install.stderr)
+
+        // Apply remove with launcher environment simulating `npx @wenyuchiou/agent-board remove --apply`
+        const applyWithLauncher = await run('--remove', '--lang', lang, '--apply')
+        assert.equal(applyWithLauncher.status, 0, applyWithLauncher.stderr)
+        assert.ok(applyWithLauncher.stdout.includes(expectedMessage), `${lang} remove output must include: ${expectedMessage}, got: ${applyWithLauncher.stdout}`)
+        assert.ok(!applyWithLauncher.stdout.includes('npx @wenyuchiou/agent-board remove'), `must not append remove to suggested launcher command: ${applyWithLauncher.stdout}`)
+
+        // Verify AGENT_BOARD_SETUP_COMMAND with `remove` does not depend on language.
+        if (lang === 'en') {
+          const installAgain = await run('--agent', 'codex', '--lang', lang, '--apply')
+          assert.equal(installAgain.status, 0, installAgain.stderr)
+          const launcherEnv = { ...env, AGENT_BOARD_SETUP_COMMAND: 'npx @wenyuchiou/agent-board remove' }
+          const applyEnv = await runNode(installer, ['--home', home, '--remove', '--lang', lang, '--apply'], { cwd: home, env: launcherEnv })
+          assert.equal(applyEnv.status, 0, applyEnv.stderr)
+          assert.ok(applyEnv.stdout.includes(expectedMessage), `${lang} remove with AGENT_BOARD_SETUP_COMMAND must include: ${expectedMessage}, got: ${applyEnv.stdout}`)
+          assert.ok(!applyEnv.stdout.includes('npx @wenyuchiou/agent-board remove'), `must not append remove to launcher command: ${applyEnv.stdout}`)
+        }
+
+        // 3. Running the launcher (bin/agent-board.mjs) with commands from the README prints plain words, no stack trace
+        await Promise.all([['--lan'], ['--json'], ['--codex-doctor', '--agent', 'codex']].map(async flags => {
+          const result = await runNode(launcher, flags, { cwd: home, env: { ...env, LANG: lang }, timeout: 10000 })
+          assert.equal(result.status, 1, `launcher with ${flags.join(' ')} should exit 1 when not installed`)
+          const combined = `${result.stdout}\n${result.stderr}`
+          assert.ok(!combined.includes('MODULE_NOT_FOUND'), `must not contain MODULE_NOT_FOUND: ${combined}`)
+          assert.ok(!combined.includes('Cannot find module'), `must not contain Cannot find module: ${combined}`)
+          assert.ok(!combined.includes('at Module.'), `must not contain stack trace: ${combined}`)
+          assert.ok(result.stderr.includes('npx @wenyuchiou/agent-board setup'), `must contain plain words setup hint: ${result.stderr}`)
+        }))
+      } finally {
+        rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+      }
+    }))
+  })
+
+  test('a remove that skips an agent for an edited file keeps the board script and does not say the direct command stops working (#1291)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-conflict-'))
+    try {
+      const env = makeEnv(home)
+      const run = (...args) => runNode(installer, ['--home', home, ...args], { cwd: home, env })
+      const install = await run('--agent', 'codex,antigravity', '--lang', 'en', '--apply')
+      assert.equal(install.status, 0, install.stderr)
+      // The person edited Antigravity's skill, so its removal is skipped and the board script stays for it.
+      const find = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? find(join(dir, entry.name)) : [join(dir, entry.name)])
+      const skill = find(home).find(file => /gemini/.test(file) && file.endsWith('SKILL.md'))
+      assert.ok(skill, 'Antigravity skill installed')
+      writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nedited by the person\n`)
+      const apply = await run('--remove', '--lang', 'en', '--apply')
+      assert.equal(apply.status, 0, apply.stderr)
+      assert.ok(apply.stdout.includes('Antigravity: skipped'), apply.stdout)
+      assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), 'the board script stays for Antigravity')
+      assert.ok(!apply.stdout.includes('The direct node command stops working'), apply.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
+  // #1244: a remove preview counts and lists files only, names a folder as going only if it is left empty, names every
+  // board file that stays, and a command copied from `npx … remove` says remove once.
+  const removeHome = async (prefix, body, extraEnv = {}, agents = 'codex,cursor') => {
+    const home = mkdtempSync(join(tmpdir(), prefix))
+    let isPassed = false
+    try {
+      const env = { ...makeEnv(home), ...extraEnv }
+      const run = (...args) => runNode(installer, ['--home', home, '--lang', 'en', ...args], { cwd: home, env })
+      const install = await run('--agent', agents, '--apply')
+      assert.equal(install.status, 0, install.stderr)
+      const result = await body({ home, run })
+      isPassed = true
+      return result
+    } finally {
+      // A stop returns once the board answers its close request, before its process has ended, and on Windows that
+      // process still holds the data folder it watches (#2280). The home goes only once each board the test served has
+      // ended; one still running is named, and its home kept, rather than ended here (its number may be another
+      // process's by then).
+      const boards = startedBoards.get(home) ?? []
+      const left = await boardsLeft(boards)
+      // A waiter still running watches a board that did not end: the waiter goes, and the board is left as it is.
+      for (const board of boards) board.drop()
+      startedBoards.delete(home)
+      const isUnconfirmed = unconfirmedHomes.delete(home)
+      if (left.length === 0 && !isUnconfirmed) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+      if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
+    }
+  }
+  // The boards each test home served (serveBoard), by home, each with its process number and its own check that it has
+  // ended, and the homes with a board whose process could not be read.
+  const startedBoards = new Map()
+  const unconfirmedHomes = new Set()
+  // EPERM: the number now belongs to another account's process, so the board itself has ended. Any other answer is
+  // read as still running, and the wait goes on.
+  const hasEnded = pid => {
+    try { process.kill(pid, 0) } catch (error) { return error.code === 'ESRCH' || error.code === 'EPERM' }
+    // A Linux process that ended and is not yet reaped still answers the signal.
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
+  }
+  // Waits up to 10 s for these boards to end and returns the process numbers of those still running.
+  const boardsLeft = async boards => {
+    for (const until = Date.now() + 10_000; Date.now() < until && !boards.every(board => board.isEnded());) await new Promise(done => setTimeout(done, 100))
+    return boards.filter(board => !board.isEnded()).map(board => board.pid)
+  }
+  const succeededRun = result => {
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  }
+  // Each status line's count, by its heading (Shared, Codex, Cursor).
+  const countsOf = text => Object.fromEntries([...text.matchAll(/^(Shared|Codex|Cursor): (?:would remove|removed) (\d+) setup files?$/gm)].map(([, name, count]) => [name, Number(count)]))
+  // The paths a preview lists under each heading, up to the next heading or the kept list.
+  const listedOf = text => {
+    const listed = {}
+    let heading
+    for (const line of text.split('\n')) {
+      const head = line.match(/^(Shared|Codex|Cursor):/)
+      if (head) { heading = head[1]; listed[heading] = []; continue }
+      if (!line.startsWith('  ') || heading === undefined) { heading = undefined; continue }
+      listed[heading].push(line.trim())
+    }
+    return listed
+  }
+  const assertFilesCounted = preview => {
+    const counts = countsOf(preview), listed = listedOf(preview)
+    for (const [heading, count] of Object.entries(counts)) {
+      const files = listed[heading].filter(line => !line.includes('if it is left empty'))
+      assert.equal(count, files.length, `${heading} counts its files only: ${preview}`)
+      for (const line of files) assert.ok(!/(?:^|[\\/])(?:\.codex|\.cursor|\.agents|skills|agent-board)$/.test(line), `${heading} lists a folder as a file: ${line}\n${preview}`)
+    }
+  }
+
+  test('a folder that gains the person\'s file between the remove preview and the apply stays, and both counts name the same files', () => removeHome('setup-remove-1244-gain-', async ({ home, run }) => {
+    const preview = succeededRun(await run('--remove', '--agent', 'codex'))
+    assert.match(preview, /~[\\/]\.codex \(the folder too, if it is left empty\)/, preview)
+    writeFileSync(join(home, '.codex', 'mine.txt'), 'the person\'s own file\n')
+    const apply = succeededRun(await run('--remove', '--agent', 'codex', '--apply'))
+    assert.equal(countsOf(apply).Codex, countsOf(preview).Codex, `${preview}\n---\n${apply}`)
+    assert.ok(existsSync(join(home, '.codex', 'mine.txt')))
+  }))
+
+  test('removing one agent while another stays installed lists the session and message files that stay', () => removeHome('setup-remove-1244-stay-', async ({ home, run }) => {
+    mkdirSync(join(home, '.agent-board', 'sessions'), { recursive: true })
+    writeFileSync(join(home, '.agent-board', 'sessions', 'a.json'), '{}\n')
+    mkdirSync(join(home, '.cache', 'agent-board', 'x-messages'), { recursive: true })
+    writeFileSync(join(home, '.cache', 'agent-board', 'x-messages', 'messages.json'), '{}\n')
+    const preview = succeededRun(await run('--remove', '--agent', 'codex'))
+    const apply = succeededRun(await run('--remove', '--agent', 'codex', '--apply'))
+    for (const output of [preview, apply]) {
+      assert.match(output, /~[\\/]\.agent-board[\\/]sessions[\\/]a\.json/, output)
+      assert.match(output, /~[\\/]\.cache[\\/]agent-board[\\/]x-messages[\\/]messages\.json/, output)
+    }
+    assert.ok(existsSync(join(home, '.agent-board', 'sessions', 'a.json')))
+  }))
+
+  test('removing the last agent counts files only and lists the message files that stay', () => removeHome('setup-remove-1244-last-', async ({ home, run }) => {
+    succeededRun(await run('--remove', '--agent', 'codex', '--apply'))
+    mkdirSync(join(home, '.cache', 'agent-board', 'x-messages'), { recursive: true })
+    writeFileSync(join(home, '.cache', 'agent-board', 'x-messages', 'messages.json'), '{}\n')
+    const preview = succeededRun(await run('--remove', '--agent', 'cursor'))
+    assertFilesCounted(preview)
+    const apply = succeededRun(await run('--remove', '--agent', 'cursor', '--apply'))
+    assert.deepEqual(countsOf(apply), countsOf(preview), `${preview}\n---\n${apply}`)
+    for (const output of [preview, apply]) assert.match(output, /~[\\/]\.cache[\\/]agent-board[\\/]x-messages[\\/]messages\.json/, output)
+  }))
+
+  test('a remove of two agents in one run counts each shared and own file once, with folders not counted', () => removeHome('setup-remove-1244-both-', async ({ run }) => {
+    const preview = succeededRun(await run('--remove', '--agent', 'codex,cursor'))
+    assertFilesCounted(preview)
+    assert.equal((preview.match(/agents[\\/]skills[\\/]agent-board \(the folder too, if it is left empty\)/g) ?? []).length, 1, preview)
+    const apply = succeededRun(await run('--remove', '--agent', 'codex,cursor', '--apply'))
+    assert.deepEqual(countsOf(apply), countsOf(preview), `${preview}\n---\n${apply}`)
+  }))
+
+  test('a remove that skips one agent prints apply and retry commands with remove once', () => removeHome('setup-remove-1244-npx-', async ({ home, run }) => {
+    // The person edited Antigravity's skill, so its removal is skipped, as in #1291.
     const find = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? find(join(dir, entry.name)) : [join(dir, entry.name)])
     const skill = find(home).find(file => /gemini/.test(file) && file.endsWith('SKILL.md'))
     assert.ok(skill, 'Antigravity skill installed')
     writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nedited by the person\n`)
-    const apply = run('--remove', '--lang', 'en', '--apply')
-    assert.equal(apply.status, 0, apply.stderr)
-    assert.ok(apply.stdout.includes('Antigravity: skipped'), apply.stdout)
-    assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), 'the board script stays for Antigravity')
-    assert.ok(!apply.stdout.includes('The direct node command stops working'), apply.stdout)
-  } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    const preview = succeededRun(await run('--remove'))
+    const apply = await run('--remove', '--apply')
+    assert.match(apply.stdout, /Antigravity: skipped/, apply.stdout)
+    const commands = [...`${preview}\n${apply.stdout}`.matchAll(/npx @wenyuchiou\/agent-board remove[^\n]*/g)].map(([line]) => line)
+    assert.ok(commands.length >= 2, `${preview}\n---\n${apply.stdout}`)
+    for (const line of commands) assert.ok(!line.includes('--remove'), line)
+  }, { AGENT_BOARD_SETUP_COMMAND: 'npx @wenyuchiou/agent-board remove' }, 'codex,antigravity'))
+
+  test('the kept list after a remove names the run cursor, page state and pane files beside progress.md', () => removeHome('setup-remove-1244-kept-', async ({ home, run }) => {
+    const names = ['progress-run-cursor.txt', 'progress-page-state.json', 'progress-pane.json']
+    for (const name of names) writeFileSync(join(home, '.agent-board', name), 'synthetic\n')
+    writeFileSync(join(home, '.agent-board', 'notes.txt'), 'not the board\'s\n')
+    const apply = succeededRun(await run('--remove', '--apply'))
+    for (const name of names) assert.ok(apply.includes(name), `${name}: ${apply}`)
+    assert.ok(!apply.includes('notes.txt'), apply)
+  }))
+
+  test('the kept list after a remove names the lock file doctor moved aside (#2311)', () => removeHome('setup-remove-2311-aside-', async ({ home, run }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    writeFileSync(join(home, '.agent-board', aside), 'previous lock contents\n')
+    writeFileSync(join(home, '.agent-board', 'other.aside'), 'not the board\'s\n')
+    const preview = succeededRun(await run('--remove'))
+    const apply = succeededRun(await run('--remove', '--apply'))
+    for (const output of [preview, apply]) {
+      assert.ok(output.includes(aside), `${aside}: ${output}`)
+      assert.ok(!output.includes('other.aside'), output)
+    }
+    assert.ok(existsSync(join(home, '.agent-board', aside)), 'remove keeps the file it names')
+  }))
+
+  // #2311: the terminal path ends with the same sentence as --apply: the direct node command stops working. The Linux terminal
+  // run of 0.26.0 lacked it because only the --apply path said it.
+  test('a remove in a terminal ends with the line that the direct node command stops working (#2311)', async () => {
+    const closings = {
+      en: ['Remove now? [y/N]', 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.'],
+      'zh-TW': ['現在移除嗎？[y/N]', '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。'],
+      'zh-CN': ['现在移除吗？[y/N]', '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。'],
+    }
+    for (const [lang, [question, sentence]] of Object.entries(closings)) {
+      await removeHome(`setup-remove-2311-${lang}-`, async ({ home }) => {
+        const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+        assert.equal(result.status, 0, result.stderr + result.stdout)
+        const [, after] = splitAt(result, question)
+        assert.ok(after.includes(sentence), `${lang}: ${result.stdout}`)
+        assert.ok(after.length <= 2, `${lang}: two lines after the question\n${result.stdout}`)
+        assert.ok(!existsSync(join(home, '.agent-board', 'agent-board.mjs')), 'the board script is gone')
+      })
+    }
+  })
+
+  test('a single remove in a terminal names the lock file doctor moved aside and the direct-command sentence (#2311)', () => removeHome('setup-remove-2311-terminal-aside-', async ({ home }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const second = 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside'
+    const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
+    for (const name of [aside, second, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result)
+    const text = after.join(' ')
+    assert.ok(text.includes('The direct node command stops working'), result.stdout)
+    assert.ok(text.includes(aside) && text.includes(second), result.stdout)
+    // Both facts fit the two lines the life cycle allows after the question (#2359): the aside files are said in the removal line.
+    assert.ok(after.length <= 2, `two lines after the question\n${result.stdout}`)
+    assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
+    for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
+  }))
+
+  test('a remove in a terminal names the doctor lock files of the board it removes, not those CLAUDE_PROGRESS_FILE names (#2311)', () => removeHome('setup-remove-2311-aside-other-', async ({ home }) => {
+    const own = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const others = 'progress.md.agent-board-lock.doctor-20261202T120000000Z.aside'
+    const other = join(home, 'other', 'progress.md')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, '## Other\n')
+    writeFileSync(join(home, '.agent-board', own), 'previous lock contents\n')
+    writeFileSync(join(dirname(other), others), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, CLAUDE_PROGRESS_FILE: other }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const text = splitAt(result)[1].join(' ')
+    assert.ok(text.includes(own), result.stdout)
+    assert.ok(!text.includes(others), `the other board's lock file is not named\n${result.stdout}`)
+  }))
+
+  // A data folder setup made, named like the script: removing the empty folder is not removing the board script (#2311).
+  test('a terminal remove whose board script was already gone says nothing about the direct command when its data folder shares the script\'s name (#2311)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-2311-folder-name-'))
+    try {
+      const data = join(home, 'boards', 'agent-board.mjs')
+      const place = ['--home', home, '--lang', 'en', '--data-dir', data, '--progress-file', join(home, 'notes', 'progress.md')]
+      const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env: makeEnv(home) })
+      assert.equal(install.status, 0, install.stderr)
+      rmSync(join(data, 'agent-board.mjs'))
+      const result = await answered(installer, [...place, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.ok(!existsSync(data), `the empty data folder goes\n${result.stdout}`)
+      assert.ok(!result.stdout.includes('The direct node command stops working'), result.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
+  test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
+    try {
+      const env = makeEnv(home)
+      const progress = join(home, 'notes', 'custom.md')
+      const run = (...args) => runNode(installer, ['--home', home, '--lang', 'en', '--progress-file', progress, ...args], { cwd: home, env })
+      const install = await run('--agent', 'codex', '--apply')
+      assert.equal(install.status, 0, install.stderr)
+      mkdirSync(join(home, 'notes', 'progress-inbox'), { recursive: true })
+      for (const name of ['progress-page-state.json', 'custom-run-cursor.txt', 'custom.md']) writeFileSync(join(home, 'notes', name), 'synthetic\n')
+      const apply = succeededRun(await run('--remove', '--apply'))
+      for (const name of ['progress-inbox', 'progress-page-state.json', 'custom-run-cursor.txt']) assert.ok(apply.includes(name), `${name}: ${apply}`)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
+  // #2146: remove in a terminal. The preview is 5 lines or less with the question, the answer defaults to no, and a yes
+  // stops the board this data folder runs (when the removal takes its script), removes, and says so in 2 lines or less.
+  const TTY = { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }
+  const answered = (script, args, { env, cwd, input }) => new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, [script, ...args], { cwd, env, windowsHide: true })
+    let stdout = '', stderr = ''
+    const timer = setTimeout(() => child.kill(), 60000)
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', error => { clearTimeout(timer); rejectRun(error) })
+    // A run with EXIT_LOG set (editAtQuestion) also brings back every Node process of it that failed, since setup's own stderr
+    // only says to run again with --json (#2329).
+    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr, exits: env.EXIT_LOG && existsSync(env.EXIT_LOG) ? readFileSync(env.EXIT_LOG, 'utf8') : '' }) })
+    if (input === null) child.stdin.end()
+    else child.stdin.end(input)
+  })
+  const nonEmpty = text => text.split(/\r?\n/).filter(line => line.trim() !== '')
+  // Takes the whole run, so a remove that ends before its question shows why: its stderr goes in the message (#2329).
+  const splitAt = ({ stdout, stderr, exits = '' }, question = 'Remove now? [y/N]') => {
+    const at = stdout.indexOf(question)
+    assert.ok(at >= 0, `no question in stdout:\n${stdout}\nstderr:\n${stderr}${exits ? `\nfailed processes:\n${exits}` : ''}`)
+    return [nonEmpty(stdout.slice(0, at + question.length)), nonEmpty(stdout.slice(at + question.length))]
   }
-})
-
-// #1244: a remove preview counts and lists files only, names a folder as going only if it is left empty, names every
-// board file that stays, and a command copied from `npx … remove` says remove once.
-const removeHome = (prefix, body, extraEnv = {}, agents = 'codex,cursor') => {
-  const home = mkdtempSync(join(tmpdir(), prefix))
-  try {
-    const env = { ...makeEnv(home), ...extraEnv }
-    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, '--lang', 'en', ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
-    const install = run('--agent', agents, '--apply')
-    assert.equal(install.status, 0, install.stderr)
-    return body({ home, run })
-  } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  const setupFiles = home => ['agent-board.mjs', 'agent-board-hook.mjs', 'install-codex.json', 'install-cursor.json'].map(name => join(home, '.agent-board', name))
+  const hookFiles = home => ['.codex', '.cursor'].map(host => join(home, host, 'hooks.json'))
+  const keptBytes = home => {
+    const progress = join(home, '.agent-board', 'progress.md')
+    writeFileSync(progress, '## Home\n### Keep this task\n- [ ] A step\n')
+    writeFileSync(join(home, '.agent-board', 'progress-questions.json'), '{"synthetic":true}\n')
+    return () => Object.fromEntries(['progress.md', 'progress-questions.json'].map(name => [name, readFileSync(join(home, '.agent-board', name), 'utf8')]))
   }
-}
-const succeededRun = result => {
-  assert.equal(result.status, 0, result.stderr)
-  return result.stdout
-}
-// Each status line's count, by its heading (Shared, Codex, Cursor).
-const countsOf = text => Object.fromEntries([...text.matchAll(/^(Shared|Codex|Cursor): (?:would remove|removed) (\d+) setup files?$/gm)].map(([, name, count]) => [name, Number(count)]))
-// The paths a preview lists under each heading, up to the next heading or the kept list.
-const listedOf = text => {
-  const listed = {}
-  let heading
-  for (const line of text.split('\n')) {
-    const head = line.match(/^(Shared|Codex|Cursor):/)
-    if (head) { heading = head[1]; listed[heading] = []; continue }
-    if (!line.startsWith('  ') || heading === undefined) { heading = undefined; continue }
-    listed[heading].push(line.trim())
+  // Every file of the setup a refusal must keep, with its bytes: the data folder (progress.md included, as keptBytes writes
+  // it) and the host files the preview names (Codex's and Cursor's hooks, the skill).
+  const keptTree = home => {
+    keptBytes(home)
+    const walk = folder => { try { return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(folder, entry.name)) : [join(folder, entry.name)]) } catch { return [] } }
+    return () => Object.fromEntries(['.agent-board', '.codex', '.cursor', '.agents'].flatMap(name => walk(join(home, name))).sort().map(file => [file, readFileSync(file, 'utf8')]))
   }
-  return listed
-}
-const assertFilesCounted = preview => {
-  const counts = countsOf(preview), listed = listedOf(preview)
-  for (const [heading, count] of Object.entries(counts)) {
-    const files = listed[heading].filter(line => !line.includes('if it is left empty'))
-    assert.equal(count, files.length, `${heading} counts its files only: ${preview}`)
-    for (const line of files) assert.ok(!/(?:^|[\\/])(?:\.codex|\.cursor|\.agents|skills|agent-board)$/.test(line), `${heading} lists a folder as a file: ${line}\n${preview}`)
+  // Windows reads a process as ended by signal 0 once its exit code is set, a few milliseconds before it closes the
+  // process's handles, its current folder among them; the board runs in its data folder, so a home removed in that gap
+  // fails with EBUSY (#2387). There a waiter that holds the board's process handle tells the end instead: it ends only once
+  // Windows signals the process, after its handles are closed. It starts outside the home before the board does and takes
+  // the board's number when it is known, so PowerShell's slow start overlaps the board's. Elsewhere signal 0 is enough.
+  const endWaiter = () => {
+    if (process.platform !== 'win32') return { watch: async pid => () => hasEnded(pid), drop: () => {} }
+    const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const command = "$ErrorActionPreference = 'Stop'; $id = [Console]::In.ReadLine(); if (-not $id) { exit 2 }; $board = Get-Process -Id ([int]$id); $null = $board.Handle; [Console]::Out.WriteLine('watching'); $board.WaitForExit()"
+    const waiter = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: tmpdir(), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    waiter.stdin.on('error', () => {})
+    let isWatching = false, isEnded = false
+    const watching = new Promise(done => {
+      let out = ''
+      waiter.stdout.on('data', chunk => { out += chunk; if (!isWatching && out.includes('watching')) { isWatching = true; done(true) } })
+      // 'close' comes after the waiter's last output, so an end after 'watching' is the board's process signalled.
+      waiter.once('close', code => { isEnded = isWatching && code === 0; done(false) })
+      waiter.once('error', () => done(false))
+    })
+    const drop = () => { try { waiter.kill() } catch {} }
+    return {
+      // The board's end check, or null when nothing watches its process within 30 s.
+      watch: async pid => {
+        waiter.stdin.end(`${pid}\n`)
+        let timer
+        const isWatched = await Promise.race([watching, new Promise(done => { timer = setTimeout(() => done(false), 30_000) })])
+        clearTimeout(timer)
+        return isWatched ? () => isEnded : null
+      },
+      drop,
+    }
   }
-}
-
-test('a folder that gains the person\'s file between the remove preview and the apply stays, and both counts name the same files', () => removeHome('setup-remove-1244-gain-', ({ home, run }) => {
-  const preview = succeededRun(run('--remove', '--agent', 'codex'))
-  assert.match(preview, /~[\\/]\.codex \(the folder too, if it is left empty\)/, preview)
-  writeFileSync(join(home, '.codex', 'mine.txt'), 'the person\'s own file\n')
-  const apply = succeededRun(run('--remove', '--agent', 'codex', '--apply'))
-  assert.equal(countsOf(apply).Codex, countsOf(preview).Codex, `${preview}\n---\n${apply}`)
-  assert.ok(existsSync(join(home, '.codex', 'mine.txt')))
-}))
-
-test('removing one agent while another stays installed lists the session and message files that stay', () => removeHome('setup-remove-1244-stay-', ({ home, run }) => {
-  mkdirSync(join(home, '.agent-board', 'sessions'), { recursive: true })
-  writeFileSync(join(home, '.agent-board', 'sessions', 'a.json'), '{}\n')
-  mkdirSync(join(home, '.cache', 'agent-board', 'x-messages'), { recursive: true })
-  writeFileSync(join(home, '.cache', 'agent-board', 'x-messages', 'messages.json'), '{}\n')
-  for (const output of [succeededRun(run('--remove', '--agent', 'codex')), succeededRun(run('--remove', '--agent', 'codex', '--apply'))]) {
-    assert.match(output, /~[\\/]\.agent-board[\\/]sessions[\\/]a\.json/, output)
-    assert.match(output, /~[\\/]\.cache[\\/]agent-board[\\/]x-messages[\\/]messages\.json/, output)
+  // A board served for a data folder (the home's own unless named), and whether its address still answers. Its process is
+  // kept for the home's removal, which waits for it to end (#2280).
+  const serveBoard = async (home, env, script = join(home, '.agent-board', 'agent-board.mjs'), progress = join(home, '.agent-board', 'progress.md')) => {
+    const waiter = endWaiter()
+    let isKept = false
+    // The board runs but cannot be waited for. `stop` is tried, though it reads the same record and may not reach the
+    // board (the printed address is a one-use link that carries no close token), so the home is kept and the test fails.
+    const keepHome = async reason => {
+      unconfirmedHomes.add(home)
+      await runNode(script, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
+      assert.fail(`${reason}; it may still run, and ${home} is kept`)
+    }
+    try {
+      const started = await runNode(script, ['--home', home, '--serve', '--no-open'], { cwd: home, env })
+      const address = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
+      assert.ok(address, `${started.stdout}${started.stderr}`)
+      let pid
+      try { pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid } catch {}
+      if (!Number.isInteger(pid) || pid <= 0) await keepHome(`the board's address record names no process: ${pid}`)
+      const isEnded = await waiter.watch(pid)
+      if (isEnded === null) await keepHome(`nothing could watch the board's process ${pid} to its end`)
+      startedBoards.set(home, [...startedBoards.get(home) ?? [], { pid, isEnded, drop: waiter.drop }])
+      isKept = true
+      return address
+    } finally {
+      // A waiter for no board, or for one the home's removal will not wait for, goes now: it would keep this file running.
+      if (!isKept) waiter.drop()
+    }
   }
-  assert.ok(existsSync(join(home, '.agent-board', 'sessions', 'a.json')))
-}))
+  // Any answer from the board's port counts: the printed address is a one-use link, so a second visit is refused but answered.
+  const answers = async address => { try { await fetch(new URL('/', address), { signal: AbortSignal.timeout(3000) }); return true } catch { return false } }
+  const stopBoard = (home, env) => runNode(launcher, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
 
-test('removing the last agent counts files only and lists the message files that stay', () => removeHome('setup-remove-1244-last-', ({ home, run }) => {
-  succeededRun(run('--remove', '--agent', 'codex', '--apply'))
-  mkdirSync(join(home, '.cache', 'agent-board', 'x-messages'), { recursive: true })
-  writeFileSync(join(home, '.cache', 'agent-board', 'x-messages', 'messages.json'), '{}\n')
-  const preview = succeededRun(run('--remove', '--agent', 'cursor'))
-  assertFilesCounted(preview)
-  const apply = succeededRun(run('--remove', '--agent', 'cursor', '--apply'))
-  assert.deepEqual(countsOf(apply), countsOf(preview), `${preview}\n---\n${apply}`)
-  for (const output of [preview, apply]) assert.match(output, /~[\\/]\.cache[\\/]agent-board[\\/]x-messages[\\/]messages\.json/, output)
-}))
+  test('terminal remove previews in 5 lines or less, asks once, and a no, Enter or closed input removes nothing', () => removeHome('setup-remove-2146-no-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const read = keptBytes(home)
+    const kept = read()
+    for (const input of ['n\n', '\n', null]) {
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      const [preview, after] = splitAt(result)
+      assert.ok(preview.length <= 5, `${preview.length} lines\n${result.stdout}`)
+      assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
+      assert.match(preview.join('\n'), /Codex, Cursor/, result.stdout)
+      assert.match(preview.join('\n'), /progress\.md/, result.stdout)
+      assert.ok(preview.every(line => !line.startsWith('  ')) && !result.stdout.includes('Apply this removal'), result.stdout)
+      assert.ok(after.length <= 1, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(existsSync(file), `${file} is kept\n${result.stdout}`)
+    }
+    // Read as they are now, without writing them again.
+    assert.deepEqual(read(), kept)
+  }))
 
-test('a remove of two agents in one run counts each shared and own file once, with folders not counted', () => removeHome('setup-remove-1244-both-', ({ run }) => {
-  const preview = succeededRun(run('--remove', '--agent', 'codex,cursor'))
-  assertFilesCounted(preview)
-  assert.equal((preview.match(/agents[\\/]skills[\\/]agent-board \(the folder too, if it is left empty\)/g) ?? []).length, 1, preview)
-  const apply = succeededRun(run('--remove', '--agent', 'codex,cursor', '--apply'))
-  assert.deepEqual(countsOf(apply), countsOf(preview), `${preview}\n---\n${apply}`)
-}))
+  test('remove prints 2 lines or less after one question and keeps progress.md', () => removeHome('setup-remove-2146-yes-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const read = keptBytes(home)
+    const before = read()
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result)
+    assert.ok(after.length <= 2, `${after.length} lines\n${result.stdout}`)
+    assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
+    assert.match(after.join('\n'), /Removed from: Codex, Cursor\./, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(!existsSync(file), `${file} is removed\n${result.stdout}`)
+    assert.deepEqual(read(), before, 'progress.md and the file beside it keep their bytes')
+  }))
 
-test('a remove that skips one agent prints apply and retry commands with remove once', () => removeHome('setup-remove-1244-npx-', ({ home, run }) => {
-  // The person edited Antigravity's skill, so its removal is skipped, as in #1291.
-  const find = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? find(join(dir, entry.name)) : [join(dir, entry.name)])
-  const skill = find(home).find(file => /gemini/.test(file) && file.endsWith('SKILL.md'))
-  assert.ok(skill, 'Antigravity skill installed')
-  writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nedited by the person\n`)
-  const preview = succeededRun(run('--remove'))
-  const apply = run('--remove', '--apply')
-  assert.match(apply.stdout, /Antigravity: skipped/, apply.stdout)
-  const commands = [...`${preview}\n${apply.stdout}`.matchAll(/npx @wenyuchiou\/agent-board remove[^\n]*/g)].map(([line]) => line)
-  assert.ok(commands.length >= 2, `${preview}\n---\n${apply.stdout}`)
-  for (const line of commands) assert.ok(!line.includes('--remove'), line)
-}, { AGENT_BOARD_SETUP_COMMAND: 'npx @wenyuchiou/agent-board remove' }, 'codex,antigravity'))
+  test('--verbose brings the file list back in terminal remove, with one question', () => removeHome('setup-remove-2146-verbose-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--verbose'], { cwd: home, env, input: 'n\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [preview] = splitAt(result)
+    assert.ok(preview.some(line => line.trim() === join('~', '.codex', 'hooks.json')), result.stdout)
+    assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
+  }))
 
-test('the kept list after a remove names the run cursor, page state and pane files beside progress.md', () => removeHome('setup-remove-1244-kept-', ({ home, run }) => {
-  const names = ['progress-run-cursor.txt', 'progress-page-state.json', 'progress-pane.json']
-  for (const name of names) writeFileSync(join(home, '.agent-board', name), 'synthetic\n')
-  writeFileSync(join(home, '.agent-board', 'notes.txt'), 'not the board\'s\n')
-  const apply = succeededRun(run('--remove', '--apply'))
-  for (const name of names) assert.ok(apply.includes(name), `${name}: ${apply}`)
-  assert.ok(!apply.includes('notes.txt'), apply)
-}))
+  test('terminal remove stops the board running for that data folder before it removes the files', () => removeHome('setup-remove-2146-stop-', async ({ home }) => {
+    // A board script that ran would leave this marker: setup stops the board with its own request instead.
+    const marker = join(home, 'board-script-ran')
+    // When setup's stop ends (setup waits for it before it removes anything), how many close requests it sent and how many
+    // setup files were still there: the board is stopped first, with one request.
+    const stopped = join(home, 'stop-ended.json')
+    const preload = join(home, 'mark-board-script.cjs')
+    writeFileSync(preload, [
+      `const a = process.argv, fs = require('node:fs')`,
+      `if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) fs.appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')`,
+      `if ((a[1] || '').endsWith('setup-stop.mjs')) {`,
+      `  let posts = 0; const send = globalThis.fetch; globalThis.fetch = (...args) => { if (String(args[0]).endsWith('/api/close')) posts += 1; return send(...args) }`,
+      `  const hooks = ${JSON.stringify(hookFiles(home))}, read = file => { try { return fs.readFileSync(file, 'utf8') } catch { return null } }`,
+      `  process.on('exit', () => fs.writeFileSync(${JSON.stringify(stopped)}, JSON.stringify({ posts, files: ${JSON.stringify(setupFiles(home))}.filter(file => fs.existsSync(file)).length, hooks: hooks.map(read) })))`,
+      `}`,
+    ].join('\n'))
+    const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    const hooksBefore = hookFiles(home).map(file => readFileSync(file, 'utf8'))
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      assert.equal(await answers(address), true, 'the board answers before the remove')
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      const [, after] = splitAt(result)
+      assert.ok(after.length <= 2, result.stdout)
+      assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
+      assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
+      assert.deepEqual(JSON.parse(readFileSync(stopped, 'utf8')), { posts: 1, files: setupFiles(home).length, hooks: hooksBefore }, 'one close request, sent while every setup file and both hosts\' hooks were there as before')
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+      // The board took its address record with it, and nothing started it again.
+      await new Promise(done => setTimeout(done, 1500))
+      assert.equal(existsSync(recordOf(home)), false, 'the address record is gone')
+      assert.equal(await answers(address), false, 'no board came back on the address')
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
 
-test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', () => {
-  const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
-  try {
-    const env = makeEnv(home)
-    const progress = join(home, 'notes', 'custom.md')
-    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, '--lang', 'en', '--progress-file', progress, ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
-    const install = run('--agent', 'codex', '--apply')
-    assert.equal(install.status, 0, install.stderr)
-    mkdirSync(join(home, 'notes', 'progress-inbox'), { recursive: true })
-    for (const name of ['progress-page-state.json', 'custom-run-cursor.txt', 'custom.md']) writeFileSync(join(home, 'notes', name), 'synthetic\n')
-    const apply = succeededRun(run('--remove', '--apply'))
-    for (const name of ['progress-inbox', 'progress-page-state.json', 'custom-run-cursor.txt']) assert.ok(apply.includes(name), `${name}: ${apply}`)
-  } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  // Where the board leaves the address of the home's board (no XDG_RUNTIME_DIR in these tests), named as board-cli.ts names it.
+  const recordOf = (home, progress = join(home, '.agent-board', 'progress.md')) => {
+    const folder = join(home, '.cache', 'agent-board')
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
+    return join(folder, `agent-board-${createHash('sha256').update(resolve(progress), 'utf8').digest('hex').slice(0, 16)}.json`)
   }
+  // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
+  // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
+  // `name`: the process name the board runs under (Linux), set in /proc/self/comm before it is ready (Node 24 names its main
+  // thread MainThread whatever the program's name). `exits`: whether a 200 ends it.
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true } = {}) => {
+    const script = join(home, 'stand-in-board.cjs'), log = join(home, 'stand-in-requests.log')
+    writeFileSync(script, [
+      "const http = require('node:http'), fs = require('node:fs')",
+      "const [file, path, status, log, exits, name] = process.argv.slice(2)",
+      "if (name) fs.writeFileSync('/proc/self/comm', name)",
+      "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
+      "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
+      "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { res.writeHead(403); res.end('{}'); return }",
+      "  try { JSON.parse(body) } catch { res.writeHead(400); res.end('{}'); return }",
+      "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200' && exits === 'yes') process.exit(0) })",
+      "}) })",
+      "server.listen(0, '127.0.0.1', () => { const port = server.address().port; fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port, url: 'http://127.0.0.1:' + port + '/?t=stand-in', path, built: '' })); process.stdout.write('ready\\n') })",
+    ].join('\n'))
+    // Unreaped: a parent that never waits (a shell that became `sleep`) keeps the ended board a zombie, as a container whose
+    // first process reaps nothing does.
+    const quote = word => `'${word.replaceAll("'", "'\\''")}'`
+    const node = process.execPath
+    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name]
+    const child = isUnreaped
+      ? spawn('/bin/sh', ['-c', `${[node, ...args].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
+      : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
+    const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
+    // The stand-in itself too: under a shell it is not the child, and one left running would keep the test file open.
+    const pid = JSON.parse(readFileSync(file, 'utf8')).pid
+    return { child, requests, stop: () => { for (const one of [pid, child.pid]) { try { process.kill(one) } catch {} } } }
+  }
+  const removeYes = (home, env = {}) => answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, ...env }, input: 'y\n' })
+  const stoppedNothing = (home, result, read, before) => {
+    for (const host of ['.codex', '.cursor']) assert.ok(Object.keys(before).includes(join(home, host, 'hooks.json')), `${host} hooks are among the files checked`)
+    assert.equal(result.status, 1, result.stderr + result.stdout)
+    const [, after] = splitAt(result)
+    assert.equal(after.length, 1, result.stdout)
+    assert.match(after[0], /^The board could not be stopped, so nothing was removed\. Stop it with npx @wenyuchiou\/agent-board stop, then run remove again\.$/, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
+    assert.deepEqual(read(), before)
+  }
+
+  test('terminal remove removes nothing when the board answers that it cannot close yet, and says to stop it and run remove again', () => removeHome('setup-remove-2146-busy-', async ({ home }) => {
+    const board = await standIn(home, { status: 409 })
+    try {
+      const read = keptTree(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove removes nothing while a running process holds a record that names another board', () => removeHome('setup-remove-2146-path-', async ({ home }) => {
+    const board = await standIn(home, { path: join(home, 'other', 'progress.md') })
+    try {
+      const read = keptTree(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), [], 'no request goes to a board the record does not name')
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove counts a record whose process has ended as no board and removes the files', () => removeHome('setup-remove-2146-dead-', async ({ home }) => {
+    const ended = spawn(process.execPath, ['-e', ''], { windowsHide: true })
+    await new Promise(done => ended.once('exit', done))
+    writeFileSync(recordOf(home), JSON.stringify({ pid: ended.pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
+    const result = await removeYes(home)
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+  }))
+
+  test('terminal remove stops a board that checks only its token and JSON, as 0.25.0 does, and removes the files', () => removeHome('setup-remove-2146-old-', async ({ home }) => {
+    const board = await standIn(home)
+    try {
+      const result = await removeYes(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove counts a board that ended but is not yet reaped as stopped, and removes the files', { skip: process.platform !== 'linux' && 'reads Linux process states' }, () => removeHome('setup-remove-2146-zombie-', async ({ home }) => {
+    const board = await standIn(home, { isUnreaped: true })
+    try {
+      const result = await removeYes(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove does not count a running board as ended when its process name holds ") Z", and removes nothing', { skip: process.platform !== 'linux' && 'reads Linux process states' }, () => removeHome('setup-remove-2146-name-', async ({ home }) => {
+    // /proc/<pid>/stat reads `<pid> (a) Z b) S …`: only the state after the last ")" says the board has ended.
+    const board = await standIn(home, { name: 'a) Z b', exits: false })
+    try {
+      const pid = JSON.parse(readFileSync(recordOf(home), 'utf8')).pid
+      assert.match(readFileSync(`/proc/${pid}/stat`, 'utf8'), /^\d+ \(a\) Z b\) [RS] /, 'the stand-in runs under the odd name')
+      const read = keptTree(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), ['POST /api/close'], 'the running board is asked to close')
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove does not follow a board record that is a link, and removes nothing', { skip: process.platform === 'win32' && 'making a link needs rights a Windows runner may not have' }, () => removeHome('setup-remove-2146-link-', async ({ home }) => {
+    const real = join(home, 'elsewhere.json')
+    const board = await standIn(home, { file: real })
+    try {
+      symlinkSync(real, recordOf(home))
+      const read = keptTree(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), [])
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove stops the board in a data folder its group can write, and runs no file from that folder', { skip: process.platform === 'win32' && 'POSIX modes' }, () => removeHome('setup-remove-2146-group-', async ({ home }) => {
+    chmodSync(join(home, '.agent-board'), 0o770)
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const marker = join(home, 'board-script-ran')
+      const preload = join(home, 'mark-board-script.cjs')
+      writeFileSync(preload, `const a = process.argv; if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) require('node:fs').appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')\n`)
+      const result = await removeYes(home, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.equal(await answers(address), false, `the board is stopped\n${result.stdout}`)
+      assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      const [, after] = splitAt(result)
+      assert.ok(after.length <= 2, result.stdout)
+      assert.equal(await answers(address), true, `the board Cursor still uses keeps running\n${result.stdout}`)
+      assert.ok(!existsSync(join(home, '.agent-board', 'install-codex.json')))
+      assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')) && existsSync(join(home, '.agent-board', 'install-cursor.json')))
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  // A hook the person edits while remove waits at its question: a preload changes its timeout at the first read of the typed answer.
+  // It also logs every Node process of the run that fails, for a run that ends before its question (#2329).
+  const editAtQuestion = (home, file) => {
+    const preload = join(home, 'edit-at-question.cjs')
+    writeFileSync(preload, [
+      "const fs = require('node:fs'); const { syncBuiltinESMExports } = require('node:module')",
+      "const log = process.env.EXIT_LOG; const name = process.argv.slice(1).map(arg => require('node:path').basename(arg)).join(' ').slice(0, 200)",
+      "const say = line => { try { fs.appendFileSync(log, String(line).split(require('node:os').tmpdir()).join('<tmp>') + '\\n') } catch {} }",
+      "process.on('uncaughtExceptionMonitor', error => say(`${name} threw ${error?.stack ?? error}`)); process.on('exit', code => { if (code) say(`${name} exit ${code}`) })",
+      "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
+      "  const read = fs.readSync; let isDone = false",
+      "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; const file = process.env.EDIT_AT_QUESTION; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('\"timeout\": 3', '\"timeout\": 4')) } return read(fd, ...rest) }",
+      "  syncBuiltinESMExports()",
+      "}",
+    ].join('\n'))
+    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, EXIT_LOG: join(home, 'failed-processes.log'), NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+  }
+
+  test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays', () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
+    const hooks = join(home, '.codex', 'hooks.json')
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
+      const [, after] = splitAt(result)
+      assert.match(after.join('\n'), /Removed from: Cursor\./, result.stdout)
+      assert.match(after.join('\n'), /^Codex: skipped/m, result.stdout)
+      assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `the board script stays for Codex\n${result.stdout}`)
+      assert.equal(await answers(address), true, `the board Codex still uses keeps running\n${result.stdout}`)
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  test('terminal remove of one agent that gains an edited file during the question names the file and the retry command', () => removeHome('setup-remove-2146-only-', async ({ home }) => {
+    const hooks = join(home, '.cursor', 'hooks.json')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'cursor'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
+    assert.equal(result.status, 1, result.stderr + result.stdout)
+    const [, after] = splitAt(result)
+    assert.match(after.join('\n'), /^Cursor: skipped/m, result.stdout)
+    assert.match(after.join('\n'), /hooks\.json/, result.stdout)
+    assert.match(after.join('\n'), /^Retry .*--agent cursor .*--apply$/m, result.stdout)
+    assert.ok(readFileSync(hooks, 'utf8').includes('"timeout": 4') && existsSync(join(home, '.agent-board', 'install-cursor.json')), result.stdout)
+  }))
+
+  test('terminal remove takes only the agents its question named when another setup adds one while it waits', () => removeHome('setup-remove-2146-scope-', async ({ home }) => {
+    const preload = join(home, 'install-at-question.cjs')
+    writeFileSync(preload, [
+      "const fs = require('node:fs'); const { execFileSync } = require('node:child_process'); const { syncBuiltinESMExports } = require('node:module')",
+      "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
+      "  const read = fs.readSync; let isDone = false",
+      "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; execFileSync(process.execPath, [a[1], '--home', process.env.INSTALL_HOME, '--lang', 'en', '--agent', 'cursor', '--apply'], { env: { ...process.env, NODE_OPTIONS: '' }, stdio: 'ignore' }) } return read(fd, ...rest) }",
+      "  syncBuiltinESMExports()",
+      "}",
+    ].join('\n'))
+    const env = { ...makeEnv(home), ...TTY, INSTALL_HOME: home, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [preview, after] = splitAt(result)
+    assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
+    assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
+    assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
+  }, {}, 'codex'))
+
+  test('terminal remove with a named agent that had nothing to remove leaves the setup another run gives it while the question waits', () => removeHome('setup-remove-2146-named-', async ({ home }) => {
+    const preload = join(home, 'install-at-question.cjs')
+    writeFileSync(preload, [
+      "const fs = require('node:fs'); const { execFileSync } = require('node:child_process'); const { syncBuiltinESMExports } = require('node:module')",
+      "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
+      "  const read = fs.readSync; let isDone = false",
+      "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; execFileSync(process.execPath, [a[1], '--home', process.env.INSTALL_HOME, '--lang', 'en', '--agent', 'cursor', '--apply'], { env: { ...process.env, NODE_OPTIONS: '' }, stdio: 'ignore' }) } return read(fd, ...rest) }",
+      "  syncBuiltinESMExports()",
+      "}",
+    ].join('\n'))
+    const env = { ...makeEnv(home), ...TTY, INSTALL_HOME: home, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    // Cursor is named but has nothing to remove when the question is asked.
+    assert.ok(!existsSync(join(home, '.agent-board', 'install-cursor.json')))
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex,cursor'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [preview, after] = splitAt(result)
+    assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
+    assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
+    assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
+    assert.ok(!existsSync(join(home, '.agent-board', 'install-codex.json')), result.stdout)
+  }, {}, 'codex'))
+
+  test('terminal remove stops its own data folder\'s board, not the board CLAUDE_PROGRESS_FILE names', () => removeHome('setup-remove-2146-other-', async ({ home }) => {
+    const other = join(home, 'other', 'progress.md')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, '## Other\n')
+    // The other board runs from its own copy of the script, which this remove leaves.
+    copyFileSync(join(home, '.agent-board', 'agent-board.mjs'), join(dirname(other), 'agent-board.mjs'))
+    const own = await serveBoard(home, makeEnv(home))
+    const elsewhere = await serveBoard(home, { ...makeEnv(home), CLAUDE_PROGRESS_FILE: other }, join(dirname(other), 'agent-board.mjs'), other)
+    try {
+      assert.notEqual(own, elsewhere)
+      assert.equal(await answers(own), true)
+      assert.equal(await answers(elsewhere), true)
+      const env = { ...makeEnv(home), ...TTY, CLAUDE_PROGRESS_FILE: other }
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.equal(await answers(elsewhere), true, `the other board keeps running\n${result.stdout}`)
+      assert.equal(await answers(own), false, `the data folder's own board is stopped\n${result.stdout}`)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally {
+      await stopBoard(home, makeEnv(home))
+      await runNode(join(dirname(other), 'agent-board.mjs'), ['--home', home, 'stop'], { cwd: home, env: { ...makeEnv(home), CLAUDE_PROGRESS_FILE: other } }).catch(() => {})
+    }
+  }))
+
+  test('terminal remove removes nothing while the board\'s address record cannot be read', () => removeHome('setup-remove-2146-unread-', async ({ home }) => {
+    const address = await serveBoard(home, makeEnv(home))
+    let token = ''
+    try {
+      const folder = join(home, '.cache', 'agent-board')
+      const records = readdirSync(folder).map(name => join(folder, name)).filter(file => { try { return readFileSync(file, 'utf8').includes(`127.0.0.1:${new URL(address).port}/`) } catch { return false } })
+      assert.equal(records.length, 1, `one address record holds ${address}`)
+      token = new URL(JSON.parse(readFileSync(records[0], 'utf8')).url).searchParams.get('t')
+      writeFileSync(records[0], '{ not a record')
+      const read = keptTree(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.equal(await answers(address), true, 'the board still runs')
+    } finally {
+      await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) }).catch(() => {})
+    }
+  }))
+
+  // #2387: the board runs in its data folder. Windows reads a process as ended once its exit code is set, a few
+  // milliseconds before it closes the process's handles, its current folder among them, and a home removed in that gap
+  // fails with EBUSY. Asked as often as the event loop turns, the cleanup's end check must not count the board as ended
+  // while it still holds the folder.
+  test('a served board counts as ended for the cleanup only once it has let go of its data folder (#2387)', { skip: process.platform !== 'win32' && 'only Windows keeps a folder a process runs in from being removed' }, () => removeHome('setup-remove-2387-ended-', async ({ home }) => {
+    const address = await serveBoard(home, makeEnv(home))
+    const board = startedBoards.get(home).at(-1)
+    const token = new URL(JSON.parse(readFileSync(recordOf(home), 'utf8')).url).searchParams.get('t')
+    const closed = await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) })
+    assert.equal(closed.status, 200, 'the board agrees to close')
+    for (const until = Date.now() + 10_000; Date.now() < until && !board.isEnded();) await new Promise(done => setImmediate(done))
+    assert.ok(board.isEnded(), 'the board ended within 10 s of its close')
+    // Moving the folder needs what removing it needs: no process may hold it open as its current folder.
+    const folder = join(home, '.agent-board')
+    let held = null
+    try { renameSync(folder, `${folder}-moved`) } catch (error) { held = error.code }
+    if (held === null) renameSync(`${folder}-moved`, folder)
+    assert.equal(held, null, 'the data folder is free when the board counts as ended')
+  }))
+
+  test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const counts = {}
+    for (const [lang, question] of [['en', 'Remove now? [y/N]'], ['zh-TW', '現在移除嗎？[y/N]'], ['zh-CN', '现在移除吗？[y/N]']]) {
+      const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env, input: 'n\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      counts[lang] = splitAt(result, question)[0].length
+    }
+    assert.deepEqual([counts['zh-TW'], counts['zh-CN']], [counts.en, counts.en], JSON.stringify(counts))
+  }))
 })

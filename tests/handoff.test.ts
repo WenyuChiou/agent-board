@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import { renderAutoBlock } from '../hooks/blocks'
 import { boardText } from '../hooks/board'
 import { applyDigest, parseDigest } from '../hooks/digest'
-import { applyTaskCreate, applyTaskUpdate, completedSince, emptyMirror, fromTaskList, markAnswered, questionToken, resumeNote, stateOf } from '../hooks/mirror'
+import { applyTaskCreate, applyTaskUpdate, completedSince, emptyMirror, fromTaskList, markAnswered, questionToken, resumeNote, stateOf, waitsOnYou } from '../hooks/mirror'
 import { parseProgress } from '../hooks/parse'
 import { serveModel } from '../hooks/serve'
 import { STRINGS } from '../hooks/strings'
@@ -60,6 +60,91 @@ for (const s of Object.values(STRINGS)) test(`mixed handoff and ask metadata kee
   expect(askedAgain.tasks[1]?.questionRevision).toBe(before.tasks[1]?.questionRevision)
   expect(askedAgain.answered?.['1']).toBeUndefined()
   expect(askedAgain.answered?.['2']).toBe(before.answered?.['2'])
+})
+
+test('a waiting task whose question words change gets a new question revision, and nothing else renews it', () => {
+  let before = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Blue or green?', metadata: { waiting: 'you', why: 'Pick one' } }, '1', NOW)
+  before = applyTaskCreate(before, { subject: 'Review docs' }, '2', NOW)
+  const revision = before.tasks[0]!.questionRevision
+  const sequence = before.questionSequence
+  expect(revision).toBe(sequence)
+  const listed = (mirror: typeof before, subject: string) =>
+    fromTaskList(mirror, mirror.tasks.map(task => ({ id: task.id, subject: task.id === '1' ? subject : task.subject, status: task.status, blockedBy: [] })), NOW + 9)
+  // A heartbeat, a reload with the same words and other metadata keep the revision.
+  const kept = [
+    applyTaskUpdate(before, { taskId: '1', status: 'in_progress' }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', subject: 'Blue or green?', metadata: { why: 'Pick one' } }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', activeForm: 'Picking', metadata: { blocked: 'paint' } }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '2', subject: 'Review the docs' }, NOW + 1),
+    listed(before, 'Blue or green?'),
+  ]
+  for (const mirror of kept) {
+    expect(mirror.tasks[0]?.questionRevision).toBe(revision)
+    expect(mirror.questionSequence).toBe(sequence)
+  }
+  // A new subject, a new why, or a reload that lists a new subject asks something new.
+  const renewed = [
+    applyTaskUpdate(before, { taskId: '1', subject: 'Light or dark green?' }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', metadata: { why: 'Pick a shade' } }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', subject: 'Light or dark green?', metadata: { why: 'Pick a shade' } }, NOW + 1),
+    listed(before, 'Light or dark green?'),
+  ]
+  for (const mirror of renewed) {
+    expect(mirror.tasks[0]?.waiting).toBe('you')
+    expect(BigInt(mirror.tasks[0]!.questionRevision!)).toBe(BigInt(sequence!) + 1n)
+    expect(mirror.questionSequence).toBe(mirror.tasks[0]!.questionRevision)
+    expect(questionToken(mirror.tasks[0]!)).not.toBe(questionToken(before.tasks[0]!))
+    expect(mirror.tasks[1]?.questionRevision).toBe(before.tasks[1]?.questionRevision)
+  }
+  // A task that does not wait on the person keeps its revision when its words change.
+  const done = applyTaskUpdate(before, { taskId: '1', status: 'completed' }, NOW + 1)
+  expect(applyTaskUpdate(done, { taskId: '1', subject: 'Something else' }, NOW + 2).tasks[0]?.questionRevision).toBe(revision)
+  expect(listed(done, 'Something else').tasks[0]?.questionRevision).toBe(revision)
+})
+
+test('a waiting task whose why is cleared or set through another key gets a new question revision', () => {
+  const before = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Blue or green?', metadata: { waiting: 'you', why: 'Pick one' } }, '1', NOW)
+  const next = (BigInt(before.questionSequence!) + 1n).toString()
+  for (const metadata of [{ why: null }, { reason: 'Pick a shade' }, { question: 'Which shade?' }, { note: 'For the wall' }]) {
+    const after = applyTaskUpdate(before, { taskId: '1', metadata }, NOW + 1)
+    expect(after.tasks[0]?.waiting).toBe('you')
+    expect(after.tasks[0]?.questionRevision).toBe(next)
+  }
+})
+
+test('a status change that also changes a waiting task\'s subject gets a new question revision', () => {
+  const before = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Blue or green?', metadata: { waiting: 'you', why: 'Pick one' } }, '1', NOW)
+  const after = applyTaskUpdate(before, { taskId: '1', status: 'in_progress', subject: 'Light or dark green?' }, NOW + 1)
+  expect(after.tasks[0]).toMatchObject({ status: 'in_progress', waiting: 'you' })
+  expect(after.tasks[0]?.questionRevision).toBe((BigInt(before.questionSequence!) + 1n).toString())
+  expect(after.questionSequence).toBe(after.tasks[0]?.questionRevision)
+})
+
+test('an answered task rewritten to a new question with no new waiting waits again under a new revision', () => {
+  let before = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Blue or green?', metadata: { waiting: 'you', why: 'Pick one' } }, '1', NOW)
+  before = applyTaskCreate(before, { subject: 'Wall or door?', metadata: { waiting: 'you', why: 'Pick one' } }, '2', NOW)
+  before = markAnswered(before)
+  expect(waitsOnYou(before, before.tasks[0]!)).toBe(false)
+  const updated = applyTaskUpdate(before, { taskId: '1', subject: 'Light or dark green?', metadata: { why: 'Pick a shade' } }, NOW + 1)
+  const reloaded = fromTaskList(before, before.tasks.map(task => ({ id: task.id, subject: task.id === '1' ? 'Light or dark green?' : task.subject, status: task.status, blockedBy: [] })), NOW + 1)
+  for (const after of [updated, reloaded]) {
+    expect(waitsOnYou(after, after.tasks[0]!)).toBe(true)
+    expect(after.tasks[0]?.questionRevision).toBe((BigInt(before.questionSequence!) + 1n).toString())
+    expect(after.answered?.['2']).toBe(before.answered?.['2'])
+    expect(after.tasks[1]?.questionRevision).toBe(before.tasks[1]?.questionRevision)
+  }
+})
+
+test('a list reload that changes two waiting subjects gives each its own new revision', () => {
+  let before = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Blue or green?', metadata: { waiting: 'you' } }, '1', NOW)
+  before = applyTaskCreate(before, { subject: 'Wall or door?', metadata: { waiting: 'you' } }, '2', NOW)
+  const after = fromTaskList(before, [
+    { id: '1', subject: 'Light or dark green?', status: 'pending', blockedBy: [] },
+    { id: '2', subject: 'Front or back door?', status: 'pending', blockedBy: [] },
+  ], NOW + 1)
+  const sequence = BigInt(before.questionSequence!)
+  expect(after.tasks.map(task => task.questionRevision)).toEqual([(sequence + 1n).toString(), (sequence + 2n).toString()])
+  expect(after.questionSequence).toBe((sequence + 2n).toString())
 })
 
 test('turn digests retain an explicit handoff as a cancelled pointer without treating proposals as transfers', () => {

@@ -61,7 +61,7 @@ hook of that session can claim one message, the oldest it is allowed to take. A 
 queues is saved with the surface its route was checked on. A hook that reads another surface does
 not claim such a message; the session's own MCP pull (`board_inbox`) still can. One known gap (#1405):
 no hook of the other surface takes such a message, and nothing rejects it for that, so it can stay
-queued until the mailbox expires or, where the agent's hook reports it, the session ends (below).
+queued until, where the agent's hook reports it, the session ends (below).
 After an upgrade this can catch an agy TUI session that an earlier release's hook enrolled as `IDE`:
 a message queued for it then is saved for `IDE`, and from its next turn the hook enrolls it as
 `agy TUI`. A message saved
@@ -113,6 +113,13 @@ OpenCode's receiver asks the host whether the session is idle before each take a
 turns busy, so a long turn does not use it up. DeepSeek's receiver takes only while the session is idle and hands back
 a claim whose take lands after the session started a turn (`--mailbox release --ref`, the name its take answered); a
 give-back that fails keeps the claim for the next idle, and only while the board still holds it within its lease (#1870).
+Hermes Agent's plugin (#233, `hooks/receivers/hermes-plugin/`) runs in the classic CLI and takes the same way: only while the
+session is idle, with a named claim, giving back a claim whose take lands after a turn started. It hands the message to Hermes
+with `ctx.inject_message`, which an idle classic CLI runs as its next input; while a turn runs it calls nothing, since Hermes
+would put the text in the CLI's interrupt queue. It also reads the CLI's own running flag and injects only when that flag is
+exactly `False`: with a flag it cannot read, the claim goes back. It accepts with `--awaits-ack`, and the `ACK <nonce>` line of the injected
+turn's reply settles the card (`--mailbox ack`). It keeps a live record, `live/<process id>.json` in its own folder, from the
+CLI's start to its exit. Setup does not enable it yet, and its route has no live note, so the card keeps Copy.
 
 OpenCode's wake costs a model turn, so the board promises at most one wake per message. Its plugin tells the board a
 wake is about to start (`--mailbox attempt --ref`, answered only for the current claim) before it calls the host, and
@@ -158,6 +165,12 @@ still an active started wake; once its host accepted it, an attempt answers `CLA
 conversation to decide any of this.
 
 A mailbox normally expires 12 hours after it was last enrolled or renewed; the session's hooks and MCP tools (such as `board_inbox` and `board_status`) can renew it, and session end can remove it sooner. A session-end hook that reaches the store removes the mailbox and rejects its queued messages with `DISCONNECTED`.
+A mailbox that expires (the computer slept, or the store could not be written, so the renewal did not land) is no sign that
+the session ended: its queued messages stay queued, text and all, with no time limit, and the card says each waits for that
+session to come back. When the same session enrolls again, its hooks take them one at a time, in their turn, as any queued
+message; one whose route the board checked for another surface stays queued, as above. What the mailbox had handed out
+goes as on any disconnection, and one its hook handed back reads Unsure at a board start, as above. The person can still
+dismiss a waiting message (#1432).
 Storage and connection failures leave progress hooks running normally. Hooks never create
 the messages folder and only find the default one; a board using `--messages-dir` with another folder has no hook mailboxes.
 
@@ -169,9 +182,20 @@ are `SessionEnd` for Codex and Muse, and `sessionEnd` for Cursor.
 
 Antigravity's `Stop` hook (the end of every turn, in the app and in agy TUI) reads the model's ACK (#1416). The turn-start hook keeps the id and the `ACK` code of each message it hands over (in the board's data folder, or beside the message store when that write fails; no text); the `Stop` hook reads the first line of each reply the model gave in the turn from the conversation's own transcript, because the hook does not carry the reply. A line that is `ACK <code>` of a message handed over in that turn acknowledges it, and only that line is kept as the reply. A reply with no such line, or with another message's code, changes nothing, and neither does a turn that handed over no message. The kept code is spent at the first `Stop` after the hand-over; one the board did not take (busy or stopped) is tried again at the next `Stop`, and so is one a `Stop` could not read (no transcript path, or a transcript it cannot open), which the next `Stop` still reads only in the turn of its hand-over.
 
+agy TUI's turn-end hold (#2045, [hooks/receivers/hold-antigravity.ts](../hooks/receivers/hold-antigravity.ts)) keeps a turn that ended on a question open and hands the person's answer over the moment it is queued, however late it comes. The setup the board writes runs it as `StopHold`, with a four-hour hook timeout: it holds while a board runs, page open or not, and ends when the person types and sends anything in agy (their text then runs), stops the turn, quits agy, settles the question on the board, or when the board stops. A config written before it runs `StopWait`, which holds for up to 28 seconds and only while a board page was seen in the last 30 seconds, until the next connect rewrites it. A headless run (`agy -p`, `--print` or `--prompt` on agy's own command line) has no window to type into and a script may wait on it, so `StopHold` holds it as `StopWait` does (#2322); when agy's command line cannot be read, the hold reads the run as a window. When the person stops the turn (Esc, Ctrl+C) or sends their own text into it (alt+m) as the hold claims an answer, the hold prints nothing and gives the claim back, and tries again on a new connection while the hook has time; giving the same claim back twice changes nothing. What becomes of the answer depends on where the tries land (#2084):
+
+- **A running board applies one.** The board applies a give-back it has read even after the hook stopped waiting for it. Within the claim's 30-second lease the answer is queued again for the next turn, even when the board's reply is lost. Past the lease the give-back changes nothing, and the claim lapses as in the last item.
+- **A running board refuses one** (409, or 503 while its store is busy). Nothing is applied, and the hook tries again.
+- **No board runs.** The hook writes the give-back to the message store itself, under the same lease rule.
+- **No try is applied** (the board could not be reached, or it refused every try). The claim lapses at the end of its lease and the answer reads Unsure (`HOLDER_LOST`), never delivered. When an earlier try was applied, the answer stays queued, whatever becomes of the later tries.
+
+A board start before the next turn takes the answer makes a claim still held, and an answer handed back with its `ACK` code, read Unsure (`BOARD_RESTARTED`), as for any hook (above). The person learns of a failed give-back from that Unsure card and from nothing else: the hook's error line goes to its stderr, which the installed hook worker does not keep, and the Unsure card already offers its own next step.
+
 Codex CLI's `Stop` hook hands over one queued message when a step of a turn ends (#319). Only a `Stop` that says `stop_hook_active` is `false` takes one, and only with at least 1.3 seconds of the hook's time left; it takes only a message stored for the terminal (`CLI`), never one for the session's daemon connection or for Codex outside the terminal. The hook first writes the session's progress, as every Codex hook does; when that write is queued behind another process, nothing is taken. It then prints one JSON object, `{"decision":"block","reason":…}`, whose reason is the same text a turn start hands over, and Codex runs it as the next step of the same turn. It keeps the message's id and `ACK` code (no text) in `codex-acks` in the board's data folder, or beside the message store when that write fails, and only then marks the message accepted; a print that fails accepts nothing, so the claim reads Unsure once its 30-second lease runs out. Every `Stop` reads the first non-empty line of `last_assistant_message`: `ACK <code>` of a message handed over acknowledges it and only that line is kept, as for Antigravity above; a reply without it leaves the message Delivered. A `Stop` that a hook already continued (`stop_hook_active` `true`) reads the ACK and hands nothing over.
 
 An answer to a question waits for the turn that asked it. Each Codex turn start names its turn id on the session's mailbox, and an answer queued while that turn ran carries the id. At a step end, an answer that carries the id of an earlier turn is refused (`rejected`, `MOVED_ON`) and reads Not delivered · the conversation moved on; a message that answers no question goes in at any step end, and a turn start still hands over either. A board started before step-end takes refuses their fields; the `Stop` hook then takes nothing, while a turn start asks such a board again without them. A live run on 2026-11-26 sent a message from the page while a Codex CLI turn ran: it went in at the step end within the same turn, and the next `Stop` recorded its ACK ([docs/validation/2026-11-26-codex-cli-stop-live.md](validation/2026-11-26-codex-cli-stop-live.md)). So a working Codex CLI card offers Send with the step-end line; the desktop app, the editor and the background service keep Copy while working.
+
+An answer still queued after a turn of its session ended was not taken by that turn (#2431). Each time the board is read on this computer (the page, the terminal board, `--json`), it refuses (`rejected`, `MOVED_ON`) an answer queued before the session's block last said its turn was over (any state but `working`, or its process found gone on this computer, by the writer's own clock, not a stamp ahead of the board's), its task Done or not, once that report is 30 seconds old: a hook writes its block before it takes a message, within its time limit, so a younger report may still be followed by the take. The terminal board and `--json` ask the running board to do it (`/api/messages/settle`, the same view, settle and save as the page's read), or, with no board running, do it themselves under the store's claim. A read of the page on the local network refuses nothing. The answer then reads Not delivered · the conversation moved on, and nothing hands it to a later turn. An answer whose question still has a card (Needs you, or a kept question) stays queued, since that card still shows it; a message that answers no question stays queued for the session's next turn; a claimed, accepted or finished message is not changed. With no read on this computer before the session's next turn starts, that turn start takes the answer, as a turn start takes any answer, and its row says it was handed over. The Done row on the page, the terminal board's Done recently line and `doneRecently` in `--json` show the status of the last message to the session, as other rows do. An answer refused this way keeps its words until Done recently ends for the turn that did not take it (seven days from that turn's end, `wordsUntil`), so its row offers Copy, also on a page opened later; then the words go, as every finished message's do at once. Send again stays on the card the answer was sent from.
 
 The separate legacy `--allow-resume` option deliberately allows a local reply to
 start an ended Codex or Grok Build session. It is disabled by default, never enabled by
@@ -208,15 +232,16 @@ or calls a vendor API directly:
 | Cursor (`cursor-agent`) | Planned (`#1403`) | Pending vendor terms review, receiver wiring, and dated live record. |
 | Grok Build (`grok`) | Planned (`#1404`) | Pending vendor terms review, receiver wiring, and dated live record (separate from `--allow-resume`). |
 | Hermes Agent (`hermes`) | Planned (`#233`) | Pending vendor terms review, receiver wiring, and dated live record. |
+| OpenClaw (`openclaw chat`) | Implemented (`#2039`) | `scripts/openclaw-receiver.ts` runs `openclaw agent --session-id <id> --message-file <file>` on an idle session (no `--local`: OpenClaw picks the Gateway or its embedded runtime; no `--json`). While a chat turn holds the session's transcript lock (`<state dir>/agents/<agent>/sessions/<id>.jsonl.lock`, its process alive) it runs nothing and takes the message again 10 s later; a run that fails, OpenClaw's own lock timeout included, is `uncertain` and never runs again. An open chat shows the turn once it is opened again. Through a running Gateway, a session started before OpenClaw's daily reset (4 AM local) moves to a new session on its next turn, a board answer included: the old row reads `ended` and the answer lands in a fresh session without the earlier turns (OpenClaw's own rule; the embedded runtime does not). Record: the 2026-11-29 spike; the board's own dated live run is still to come. |
+| Codex CLI, window closed (`codex exec resume`) | Implemented (`#2037`): live on Codex CLI 0.172.0 with a stand-in model ([record](validation/2026-12-02-codex-cli-ended-resume-live.md)). The daemon runs `SessionEnd` when it unloads a closed window's thread, so the row is ended first; such a row is taken | `scripts/codex-app-receiver.ts` on the `Codex CLI resume` surface runs `codex exec resume --skip-git-repo-check <id> -` once the Codex daemon no longer lists the session's thread (its window closed and the daemon unloaded it); while the daemon lists it, or cannot say, the daemon receiver keeps the route. A refused writer sent nothing: the claim goes back as `unsent` and is tried again 30 s later, with no time limit (owner, 2026-11-29). The sessions are those whose history file names `originator` `codex-tui` and is still under `sessions`, which is looked at again at every tick, at each attach and right before a run. An ended row is one of them only when its `SessionEnd` ran under the daemon (`CODEX_DAEMON_SHUTDOWN_SOCKET` in the hook's environment, kept as `endedby=daemon` on the row), and the 20 most recently updated are taken; while there is one, the board keeps its daemon connection, whose fresh listing alone tells that the thread was unloaded. Any other ended row keeps the reconnecting hint and no message box. Codex's own line that a session is archived (exit code 1, nothing on stdout) sent nothing: the claim goes back as `unsent`, is not tried again, and ends as not sent by the 10-minute leave rule, as an answer does whose session is archived, deleted, removed or marked done while it waits. A queued answer moves between the daemon and this surface as the window opens and closes, with that surface's line; a claimed one never moves. The board starts this receiver only when its routes record the surface for an idle session, and takes ended rows only when they record it for an ended one too; the shipped routes record both. |
 
 ## Antigravity sidecar (#1396)
 
 Antigravity's desktop app runs a sidecar kept in `~/.gemini/config/sidecars/agent-board/` (`sidecar.json`
 and `sidecar.mjs`) only after the person switches it on in the app's Automations page. Setup writes
-those two files only on the person's yes (the `--antigravity-sidecar` flag, or the one question that
-defaults to no) and says that Google's terms may not cover it. In a terminal, the preview names both files
-as an optional part, and the question comes right after the main yes, before setup writes anything or
-calls any part done (#1642); it never switches the sidecar on, and an
+those two files only when the person asks for them with the `--antigravity-sidecar` flag, and says that
+Google's terms may not cover it. Setup no longer asks about the sidecar (#2146, which retired #1642's second
+question); it never switches the sidecar on, and an
 agent must not. `remove` takes both files away. The agy TUI runs no sidecars, and a closed app stops them.
 The sidecar touches no Antigravity sign-in, port or token: it uses only Antigravity's own `agentapi`,
 whose path the app gives it, and it never sees a message's text. What the board does with it is under
@@ -279,27 +304,51 @@ What each side may rely on:
   its handler ran, not the time of the event). Each conversation has a turn log in the messages folder, named by its
   mailbox id plus `.turns.log`: one append-only file whose lines are single writes. A turn-start hook appends
   `S <token>` and sends the place of that line among the log's starts with its take; a `Stop` hook reads the log's size as
-  its first act and later appends `E <size> <time> <token>`, which ends every start that begins before that size. The
+  its first act and later appends `E <size> <time> <token>`, which ends every start that begins before that size (the
+  time is read only by boards older than #1890). The
   board only reads the log, and keeps the highest number a take sent. A wake is due only when the turn that started last,
-  by the log and by every take the board saw, has had its `Stop`, 10 s after that `Stop`, and once per `Stop`. So a
-  failed take, a failed log write, a waiting report, a repeated event or a clock set back starts no wake into a running
-  turn. No log, or one that does not read, holds every wake; nothing is appended until a board has made the folder.
-- **Turn log lines.** There is no lock and no record file. A line has a newline on each side and is one write on a
-  descriptor opened for append, so a line that was cut stands apart from its neighbours: a start is 36 bytes and a stop at
-  most 70. An `E` line counts only if it has the exact shape, ends in a newline and names a size no larger than its own
-  offset; any other line starting with `E` is ignored, and every other non-empty line is a start, so a cut start still
-  holds the wake. Each append is tried three times, 10 ms and 25 ms apart, with a new token. A start the hook worker could
-  not append is appended by the board script; a `Stop` the worker could not append hands the size it read to the board
-  script, which appends it only if it is a whole number no larger than the log's size now; a `Stop` hand-on with no usable
-  size appends nothing. A log that is a link or has a second name is never written through, by the worker or the board
-  script. A `Stop` that dies before its line leaves the turn open until the next `Stop`. No rule compares a date, so a clock set back or forward changes nothing.
+  by the log and by every take the board saw, has had its `Stop`, once per `Stop`, and after the idle wait below. So a
+  failed take, a failed log write, a waiting report, a repeated event or a clock set back or forward starts no wake into
+  a running turn. No log, or one that does not read, holds every wake; nothing is appended until a board has made the
+  folder.
+- **Idle wait.** As its last act the `Stop` hook's worker appends the end mark `ER <size> <token>`, with the size and
+  the token of its own `Stop` line. The board keeps time on a monotonic clock of its own, so a wall clock set back or
+  forward neither delays nor hurries a wake. A `Stop` line is settled at the first `wake-poll` that read an end mark with
+  its token, and at the latest 3 s (the `Stop` hook's timeout) after the first poll that read the line: an older worker,
+  a worker stopped before its last act and a mark that could not be written leave no mark. A wake is due only when every
+  `Stop` line in the log is settled and 10 s have passed since the last of them was. No line is picked as the one that
+  ended the turn, since lines and marks land in an order that says nothing of which worker returns last. Each poll reads
+  every app conversation's log, with a message queued or not, so a message sent long after a `Stop` goes at the next
+  poll. A board started again has read no line and waits again: 10 s, or 13 s when any `Stop` line in the log has no
+  mark, as every line written before the marks has none. The wait stays 10 s: with 1 s a live run saw every send start a
+  new turn, but not every such turn take the message (`docs/validation/2026-12-02-antigravity-wake-delay-live.md`).
+- **Turn log lines.** There is no lock and no record file. Each append is one write on a descriptor opened for append,
+  and each write is read from its own bytes only: nothing appended after it changes how it reads. A start's write is the
+  line `S <token>` with its newline, 35 bytes; a stop's and an end mark's are the line with a newline on each side, at
+  most 70 and 54 bytes. No other write holds the letter `S`, so every `S` in the log is one start, where it stands: a
+  start that put even its first byte in the log still holds the wake. A stop or an end mark counts once its text is
+  whole through the 32nd character of its token, with or without the newline after it, and one cut inside its text never
+  counts, since no write begins with a character that could continue it. A stop must also name a size no larger than its
+  own offset, and an end mark counts only for a stop line before it that carries its token. Any other line starting with
+  `E` is ignored, as an older board ignores an end mark, and any other non-empty line with no `S` is a start too, so
+  unknown bytes hold the wake. Each append is tried three times, 10 ms and 25 ms apart, a start with a new token each time
+  and the hook worker's `Stop` and end mark with the one token of that `Stop`. A start the hook worker could not append
+  is appended by the board script; a `Stop` the worker could not append hands the size it read and its token to the
+  board script, which appends the line only if that size is a whole number no larger than the log's size now; a `Stop`
+  hand-on with no usable size appends nothing. A log that is a link or has a second name is never written through, by
+  the worker or the board script. A `Stop` that dies before its line leaves the turn open until the next `Stop`. No
+  rule compares a date.
 - **Not covered.** Between the board's yes and the sidecar's `send-message` call the person may start a turn; a `Stop`
   hook that starts after the next turn's start reads that turn's number and ends it while it runs (only a turn number
   in the `Stop` input, or the app waiting for its `Stop` hook, closes that); a turn whose turn-start hook never ran
-  leaves no mark. What the app does with `send-message` into a running turn, and whether it waits for its `Stop` hook,
-  are the live run's to record. Turn logs are kept and never truncated, one per conversation; the board reads at most
-  16 MB of one (about 440,000 model calls), and a log over that, a file or folder in its place, or a read error holds
-  every wake. Old `.turns.json`, lock and `.turns.open.*` files from earlier builds are neither read nor removed.
+  leaves no mark; on a busy computer a woken turn's turn-start hook can miss its take, so the message waits for a later
+  turn (#2175). In a live run on 2026-12-02 (`docs/validation/2026-12-02-antigravity-wake-delay-live.md`) the app took
+  every `send-message` made 0 to 5 s after a `Stop` hook returned as a new turn, and started none while a slowed `Stop`
+  hook ran; what it does with `send-message` into a turn that runs outside its hooks is still not recorded. Turn logs
+  are kept and never truncated, one per conversation; the board reads at most 16 MiB of one (a model call adds a 35-byte
+  start and a turn's end at most 124 bytes more: about 100,000 turns of one call each, up to 470,000 calls in long
+  turns), and a log over that, a file or folder in its place, or a read error holds every wake. Old `.turns.json`, lock
+  and `.turns.open.*` files from earlier builds are neither read nor removed.
 - **Attempt.** The board saves the start (`woke`, a field of its own; OpenCode's `attempted` rules never read it) before
   it answers `{"ok":true}`. The `nonce` is worked out from the message, so the board keeps none. The hook mailbox hands the
   message over in the turn the wake starts; a hook that hands its claim back puts the message back in the queue at once,
@@ -339,7 +388,8 @@ keeps its permissions; make that folder private yourself.
 `/api/ping` reports the actual `messagesDirectory`.
 
 The directory holds `messages.json` (the text of open messages, a hash of each finished
-one's text, target binding, id and receipts) and a
+one's text, target binding, id and receipts; an answer refused because a turn ended without
+taking it keeps its text until its `wordsUntil`, above) and a
 `server.lock` containing the owning PID. It also holds `server.owner`, the address of the
 hub of the default folder, written once it listens and removed when it stops. A hub that
 takes the lock first removes any `server.owner` left from before, so a hub never starts
@@ -393,7 +443,7 @@ activity timer, so polling cannot prevent an opted-in idle shutdown.
 
 | State | Evidence |
 | --- | --- |
-| queued | Stored locally and not handed out since. A message an automatic Codex receiver left behind stays queued with the time it was left (see Codex daemon receiver), and one whose claim the Codex daemon receiver gave back with an `unsent` receipt before asking Codex for anything is queued again with its text (#1578), as is one whose claim it never said `starting` for when its connection ended (#1507). One whose claim the Codex desktop app's receiver gave back with a `held` receipt (Codex refused a second writer while the app holds the conversation) is queued again with the time of the first such refusal, and from 30 minutes after it is never handed out again and is refused as not sent (`APP_STILL_OPEN`); a receiver of another surface that takes it over starts no such time (#557). A message a hook handed back may already have been shown to its host: an earlier hook may have written it without its acceptance being recorded, or a later receipt may have made an accepted one uncertain; a board start makes it `uncertain` / `BOARD_RESTARTED` (#1407) |
+| queued | Stored locally and not handed out since. A message whose hook mailbox expired stays queued, with no time limit, until the same session enrolls again or ends (#1432). A message an automatic Codex receiver left behind stays queued with the time it was left (see Codex daemon receiver), and one whose claim the Codex daemon receiver gave back with an `unsent` receipt before asking Codex for anything is queued again with its text (#1578), as is one whose claim it never said `starting` for when its connection ended (#1507). One whose claim the Codex desktop app's receiver gave back with a `held` receipt (Codex refused a second writer while the app holds the conversation) is queued again with the time of the first such refusal, and from 30 minutes after it is never handed out again and is refused as not sent (`APP_STILL_OPEN`); a receiver of another surface that takes it over starts no such time (#557). A message a hook handed back may already have been shown to its host: an earlier hook may have written it without its acceptance being recorded, or a later receipt may have made an accepted one uncertain; a board start makes it `uncertain` / `BOARD_RESTARTED` (#1407) |
 | uncertain | Claimed durably with no acceptance on record: before delivery, or after a disconnect or timeout. Also an accepted message that a later receipt reports uncertain (for a hook's message, #1407), or that expired or was dismissed |
 | accepted | Adapter reports transport acceptance; no session ACK yet. Stays accepted across a disconnect (marked disconnected) and is not sent again while it stays accepted |
 | acknowledged | Adapter supplies the current session's actual `ACK <nonce>` line |
@@ -414,10 +464,15 @@ out of Needs you; the receipt still distinguishes delivery from a confirmed mode
 
 ### The status line
 
-The page, the terminal board (`--watch`), `--print` and `--json` give the last message the board sent to
-a session one status line, read from its stored receipt alone (`hooks/message-status.ts`, #1843). Every
-agent gets the same words, and the server words the page's line, so two pages show the same one. A kept
-question shows only the answer sent to it, never another message to its session.
+The page, the terminal board (`--watch`), `--print`, `--json` and the Claude pane give the last message the
+board sent to a session one status line, read from its stored receipt alone (`hooks/message-status.ts`, #1843).
+Every agent gets the same words, and the server words the page's line, so two pages show the same one. A kept
+question shows only the answer sent to it, never another message to its session. Each surface reads a message
+by the same rules (`hooks/receipt-view.ts`, #2150): a message that ended its turn uncertain, was refused, lost
+its surface or timed out before anything took it failed, and the page offers Send again for it; a message held
+for a running app turn (the Codex desktop app, a Codex terminal session's resume, an OpenClaw turn) reads
+Delivered; and a board message tied to no question is a question card's receipt only while its session has that
+one question open.
 
 | Line | When |
 | --- | --- |
@@ -432,8 +487,10 @@ question shows only the answer sent to it, never another message to its session.
 | Not delivered · why | `rejected` (refused, stopped, the app stayed open, the conversation moved on, taken back); a queued mailbox message whose session now reads another surface; one given up at the open limit before anything took it |
 
 The 20 seconds count from the receipt's last change, so the line reads the same with or without a live
-connection, and reading it changes nothing in the store. The one exception is a Codex app turn the receiver
-still holds: the page reads it as delivered while the receiver keeps its connection. A route that waits on a step, a turn or the
+connection, and reading it changes nothing in the store. The one exception is a running background turn (Codex app,
+Codex CLI resume or OpenClaw): the hub records the receiver's hold expiry (`holdUntil`) on the message and clears it if
+another receiver contests the session or the connection goes away, so every surface reads Delivered while the hold lasts
+and Unsure once it is lost. A route that waits on a step, a turn or the
 app has no such clock. A message taken back after it was handed out shows no line. When a message on that clock turns
 Unsure with no event of its own, the server wakes every page waiting on the board, so each shows the line as it turns.
 
@@ -459,7 +516,11 @@ open is refused with "Another answer went first" and the first answer's line.
   board answers a press with an id it already stored with that message, before it checks the
   card, so a receiver that connected again under a new connection gets no second message. The
   same id on another session's card, or on another agent's, is refused; a press whose card has
-  left the board since gets the stored message (#1843).
+  left the board since gets the stored message (#1843). The page keeps that id only while the
+  message still holds the session on the board; once it is acknowledged, refused, expired,
+  dismissed, ended uncertain, handed over by a hook that expects no ACK, or an OpenCode wake that
+  reads "sent, not confirmed", the page lets the id go — even if a newer message already sits on
+  the card — so the same words sent later start a new message.
 - A question has one open answer at a time. A second answer to it under another id, from another
   page or the terminal board, is refused (`409`) with the first answer's receipt, so it shows
   what came of the first one, while the first still holds the session: queued, handed out,
@@ -547,19 +608,20 @@ missing prompt with `PROMPT_REQUIRED`. The envelope is exactly:
 
 ```text
 <who line>
-It cannot approve tools, grant hook trust, merge, or change settings.
-Reply first with this line alone: ACK <nonce>
+It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.
+If you have already answered message <nonce>, reply only ACK <nonce> and do nothing else.
+<ack line>
 <<<AB-<nonce>
 <the text>
 AB-<nonce>>>>
 ```
 
-Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.`
-With a source, it is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.`
+Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.` and the ack line is `Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`
+With a source (or `'unverified'`), the who line is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.` and the ack line is the neutral `Reply first with this line alone: ACK <nonce>`.
 Only the source's agent name appears, never its session id. A line beginning with optional
 whitespace and `Agent Board message,` or `Agent Board message from ` is refused. Ordinary
 text such as `Please check the Agent Board message hub logs.` is allowed. Text containing
-`reply first with this line alone`, an opening `<<<` followed by optional whitespace and
+`reply first with this line alone` or `start your reply with the line ack`, an opening `<<<` followed by optional whitespace and
 `AB-`, or `AB-` plus six hex digits, optional whitespace and `>>>`, is refused with
 `TEXT_REFUSED`, case-insensitively.
 
@@ -576,7 +638,8 @@ omits nonces; only the receiver's claimed delivery supplies one. Receipts cannot
 hub's reserved `EXPIRED` or `DISMISSED` errors. Send and claim still require the current turn.
 A restart hands out nothing by itself; a later hook can still claim, as "Next-turn mailbox" says.
 It applies the age limit, and it marks disconnected, as a disconnect would, the open messages whose
-target is gone: a live receiver's connection, or a mailbox whose session ended or which expired.
+target is gone: a live receiver's connection, or a mailbox whose session ended. A queued message of a
+mailbox that expired stays queued for that session's return (#1432); what that mailbox had handed out is marked.
 Messages of a mailbox that is still enrolled get no disconnected mark; what a hook was handed before
 the start reads Unsure, as "Next-turn mailbox" says. A restart or a disconnect gives an
 uncertain message no extra time. After expiry or dismissal that message no longer stops the card from sending.
@@ -648,14 +711,16 @@ Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. 
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Antigravity | 2.0 Desktop App | 3 | Unknown | Verified | [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | [hooks/receivers/hook-mailbox-antigravity.ts](../hooks/receivers/hook-mailbox-antigravity.ts) | nextTurn · [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | nextTurn · [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | none · no live note |
 | Antigravity | 2.0 Desktop App | 1 | Unknown | Implemented | Not tested | [hooks/receivers/sidecar-antigravity.ts](../hooks/receivers/sidecar-antigravity.ts) | now · [docs/validation/2026-11-17-antigravity-wake-live.md](../docs/validation/2026-11-17-antigravity-wake-live.md) | nextTurn · [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | none · no live note |
-| Antigravity | agy TUI | 3 | Unknown | Verified | [docs/validation/2026-11-12-antigravity-tui-mailbox-live.md](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md) | [hooks/receivers/hook-mailbox-antigravity.ts](../hooks/receivers/hook-mailbox-antigravity.ts) | nextTurn · [docs/validation/2026-11-12-antigravity-tui-mailbox-live.md](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md) | nextTurn · no live note | none · no live note |
+| Antigravity | agy TUI | 1 | Unknown | Verified | [docs/validation/2026-11-26-antigravity-agy-stop-route-live.md](../docs/validation/2026-11-26-antigravity-agy-stop-route-live.md) | [hooks/receivers/hold-antigravity.ts](../hooks/receivers/hold-antigravity.ts) | now · [docs/validation/2026-11-26-antigravity-agy-stop-route-live.md](../docs/validation/2026-11-26-antigravity-agy-stop-route-live.md) | nextTurn · [docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md](../docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md) | none · no live note |
+| Antigravity | agy TUI | 3 | Unknown | Verified | [docs/validation/2026-11-12-antigravity-tui-mailbox-live.md](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md) | [hooks/receivers/hook-mailbox-antigravity.ts](../hooks/receivers/hook-mailbox-antigravity.ts) | nextTurn · [docs/validation/2026-11-12-antigravity-tui-mailbox-live.md](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md) | nextTurn · [docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md](../docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md) | none · no live note |
 | Antigravity | Exclusive-owner Stream CLI (stdin) | 1 | Unknown | Implemented | Earlier run, not counted: [docs/validation/2026-10-19-native-hooks.md](../docs/validation/2026-10-19-native-hooks.md) | [scripts/antigravity-session-connector.mjs](../scripts/antigravity-session-connector.mjs) | now · no live note | stepEnd · no live note | none · no live note |
 | Antigravity | IDE | 3 | Unknown | Implemented | Not tested | [hooks/receivers/hook-mailbox-antigravity.ts](../hooks/receivers/hook-mailbox-antigravity.ts) | nextTurn · [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | nextTurn · [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | none · no live note |
 | Antigravity | IDE | 1 | Unknown | Implemented | Not tested | [hooks/receivers/sidecar-antigravity.ts](../hooks/receivers/sidecar-antigravity.ts) | now · [docs/validation/2026-11-17-antigravity-wake-live.md](../docs/validation/2026-11-17-antigravity-wake-live.md) | nextTurn · [docs/validation/2026-11-13-antigravity-app-mailbox-live.md](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) | none · no live note |
 | Claude Code | CLI | 1 | &#91;P1&#93; | Verified | [docs/validation/2026-11-16-send-to-claude-live.md](../docs/validation/2026-11-16-send-to-claude-live.md) | [hooks/receiver-record.ts](../hooks/receiver-record.ts) | now · [docs/validation/2026-11-16-send-to-claude-live.md](../docs/validation/2026-11-16-send-to-claude-live.md) | stepEnd · [docs/validation/2026-11-16-send-to-claude-live.md](../docs/validation/2026-11-16-send-to-claude-live.md) | none · no live note |
-| Claude Code | Desktop Code | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
+| Claude Code | Desktop Code | 1 | &#91;P1&#93; | Verified | [docs/validation/2026-12-02-claude-code-desktop-tab-live.md](../docs/validation/2026-12-02-claude-code-desktop-tab-live.md) | [hooks/receiver-record.ts](../hooks/receiver-record.ts) | now · [docs/validation/2026-12-02-claude-code-desktop-tab-live.md](../docs/validation/2026-12-02-claude-code-desktop-tab-live.md) | stepEnd · [docs/validation/2026-12-02-claude-code-desktop-tab-live.md](../docs/validation/2026-12-02-claude-code-desktop-tab-live.md) | none · no live note |
 | Claude Desktop | Chat | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Codex | CLI | 3 | Unknown | Verified | [docs/validation/2026-11-12-codex-cli-mailbox-live.md](../docs/validation/2026-11-12-codex-cli-mailbox-live.md) | [hooks/receivers/hook-mailbox-codex.ts](../hooks/receivers/hook-mailbox-codex.ts) | nextTurn · [docs/validation/2026-11-12-codex-cli-mailbox-live.md](../docs/validation/2026-11-12-codex-cli-mailbox-live.md) | stepEnd · [docs/validation/2026-11-26-codex-cli-stop-live.md](../docs/validation/2026-11-26-codex-cli-stop-live.md) | none · no live note |
+| Codex | CLI, window closed | 2 | Unknown | Verified | [docs/validation/2026-12-02-codex-cli-ended-resume-live.md](../docs/validation/2026-12-02-codex-cli-ended-resume-live.md) | [hooks/receivers/codex-cli.ts](../hooks/receivers/codex-cli.ts) | reopen · [docs/validation/2026-12-02-codex-cli-ended-resume-live.md](../docs/validation/2026-12-02-codex-cli-ended-resume-live.md) | stepEnd · no live note | reopen · [docs/validation/2026-12-02-codex-cli-ended-resume-live.md](../docs/validation/2026-12-02-codex-cli-ended-resume-live.md) |
 | Codex | Daemon | 1 | &#91;P1&#93; | Verified | [docs/validation/2026-11-13-codex-cli-wake-live.md](../docs/validation/2026-11-13-codex-cli-wake-live.md) | [scripts/codex-receiver.mjs](../scripts/codex-receiver.mjs) | afterWait · [docs/validation/2026-11-13-codex-cli-wake-live.md](../docs/validation/2026-11-13-codex-cli-wake-live.md) | stepEnd · no live note | none · no live note |
 | Codex | Desktop App | 2 | Unknown | Verified | [docs/validation/2026-11-22-codex-app-reopen-live.md](../docs/validation/2026-11-22-codex-app-reopen-live.md) | [hooks/receivers/codex-app.ts](../hooks/receivers/codex-app.ts) | reopen · [docs/validation/2026-11-22-codex-app-reopen-live.md](../docs/validation/2026-11-22-codex-app-reopen-live.md) | stepEnd · no live note | none · no live note |
 | Codex | Exclusive-owner app-server | 1 | &#91;P1&#93; | Implemented | Earlier run, not counted: [docs/validation/2026-10-19-native-hooks.md](../docs/validation/2026-10-19-native-hooks.md) | [scripts/codex-session-connector.mjs](../scripts/codex-session-connector.mjs) | now · no live note | stepEnd · no live note | none · no live note |
@@ -672,10 +737,11 @@ Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. 
 | dot / Web Chats | dot | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | dot / Web Chats | Grok Web | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Gemini | Web | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
-| Grok Build | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
+| Grok Build | CLI | 3 | Unknown | Verified | [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | [hooks/receivers/hook-mailbox-grok.ts](../hooks/receivers/hook-mailbox-grok.ts) | stepEnd · [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | stepEnd · [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | none · no live note |
 | Hermes Agent | Chat Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
-| Hermes Agent | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
+| Hermes Agent | CLI | 1 | &#91;P1&#93; | Implemented | Not tested | [hooks/receivers/hermes.ts](../hooks/receivers/hermes.ts) | now · no live note | stepEnd · no live note | none · no live note |
 | Muse Code | CLI | 3 | Unknown | Implemented | Not tested | [hooks/receivers/hook-mailbox-muse.ts](../hooks/receivers/hook-mailbox-muse.ts) | nextTurn · no live note | nextTurn · no live note | none · no live note |
+| OpenClaw | CLI | 2 | Unknown | Implemented | Earlier run, not counted: [docs/validation/2026-11-29-openclaw-session-id-spike.md](../docs/validation/2026-11-29-openclaw-session-id-spike.md) | [hooks/receivers/openclaw.ts](../hooks/receivers/openclaw.ts) | reopen · [docs/validation/2026-11-29-openclaw-session-id-spike.md](../docs/validation/2026-11-29-openclaw-session-id-spike.md) | none · no live note | none · no live note |
 | OpenClaw | Desktop Control UI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | OpenClaw | Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | OpenClaw | WebChat | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
@@ -699,7 +765,7 @@ This table is written by hand and covers progress reporting too. Its runs have n
 | Gemini CLI (retired) | No longer offered by setup; Google's CLI is Antigravity CLI. An install from an earlier release still reports | The board no longer routes messages to it; its card offers Copy |
 | OpenCode | Independent setup, session-context progress tool and plugin events | Its plugin receives in the session (#724). The later terminal run of a board send has its own record, in the matrix above |
 | OpenClaw | Independent metadata lifecycle plugin and native skill; separate optional Claude reporter | Its native session tools are not yet integrated into this hub; no real bidirectional acceptance |
-| Grok Build | Existing reporter hooks; optional legacy resume requires `--allow-resume` | No live receiving adapter acceptance |
+| Grok Build | Existing reporter hooks and the Stop hold (`#1404`); optional legacy resume requires `--allow-resume` | The CLI's Stop hold has its own record, in the matrix above; the resume of an ended session is not built yet |
 | DeepSeek Harness | Independent Cordis lifecycle plugin and native skill | Generic client contract checked; no DeepSeek-native receiver or model ACK acceptance |
 | dot / other UIs | Explicit progress relay where documented | No native receiving connector or real ACK established |
 
@@ -761,6 +827,8 @@ const receiver = await boardClient(privateBoardUrl).attach({
 await receiver.send({ id, target: targetConnectionId, turn: targetTurnId, text })
 await receiver.close()
 ```
+
+The client also closes the connection itself (a lost lease, lost ownership, a refused poll). Every `close()` returns the first one's goodbye, so a call made while another is under way resolves only once that goodbye has settled: the board has it, or the `/disconnect` request failed or timed out (a failed goodbye is not retried); only the first call's `ended` reaches the board (#2037).
 
 `host` above is the integrating application's API, not a built-in connector. The
 API is agent-neutral; Claude Code, Cursor and other UI adapters still need their
@@ -1012,7 +1080,7 @@ availability tradeoff, not permission to retry an uncertain message.
 
 Run the board with `--mcp` for newline-delimited JSON-RPC on stdin and stdout.
 It offers `board_status`, `board_inbox`, `board_ack` and `board_send`.
-`board_status` returns the document `--json` prints ([BOARD-JSON.md](BOARD-JSON.md)); the caller's level is in the result's `_meta`.
+`board_status` returns the document `--json` prints ([BOARD-JSON.md](BOARD-JSON.md)); the caller's level is in the result's `_meta`. Like `--json`, each call first marks an answer a finished turn did not take as not delivered (#2431).
 It uses an existing message folder and creates none.
 A named caller verified against its parent's PID and start time holds a 60-second lease.
 Each tool call renews it; after inactivity, verification runs again.
@@ -1023,6 +1091,13 @@ Sending requires the running board hub (`BOARD_NOT_RUNNING`) and a target enroll
 in the same workspace (`WORKSPACE_UNKNOWN` or `WORKSPACE_MISMATCH` otherwise).
 Contested owners, peer pause, hop limit and pair budget can refuse delivery. Peer pause and pair budget
 also apply to a connected adapter's own sends. An unverified sender's message cannot be passed on.
+Nothing proves who a sender is: every caller of `peer-send` holds the same token, so the sender it names is a claim,
+and `source` and `secret` are refused (`UNKNOWN_FIELD`). A new message keeps the sender it names only when the session
+has no live connection, its mailbox was enrolled by MCP with a folder digest of its own, that digest is the caller's,
+and the send is not `--cross-project`; otherwise it is sent as unverified. A folder digest taken from a progress report
+may let a message in, never a name. `agent-board --send` always sends as unverified, whatever its environment holds.
+A retry of a saved id never works the sender out again: with the same recipient and text it returns the saved message
+when the saved sender is unverified or is the name the retry claims, and otherwise is refused (`ID_CONFLICT`).
 A message holds its session while it is open (not acknowledged, rejected, expired or dismissed) and
 either uncertain (except an OpenCode wake that reads "sent, not confirmed", which keeps its text and holds nothing), or accepted when a live receiver's connection claimed it last, or accepted when its
 mailbox claimed it last and an ACK is marked as awaited on it. An accept request that carries

@@ -1,8 +1,10 @@
 // The Codex desktop app receiver (#557): a board reply to an idle Codex app conversation runs that conversation's next
 // turn in the background with Codex's own resume command, once the app no longer holds it. Synthetic data only: a stand-in
-// board client and a stand-in run, so no Codex program, Codex home or board server is touched.
+// board client (or, where its timing matters, the real one against a stand-in board on 127.0.0.1) and a stand-in run, so no
+// Codex program, Codex home or board server is touched.
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 
@@ -26,6 +28,7 @@ const { routeText } = await import('../hooks/serve.ts')
 const { checkLiveResumeRecord, disallowedPermissionFlag, runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { CODEX_APP_ORIGINATOR, isWriterHeld, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
 const { messagingReceiver } = await import('../hooks/receivers/codex-app.ts')
+const { boardClient } = await import('../scripts/message-client.mjs')
 
 const THREAD = '11111111-2222-4333-8444-555555555555'
 const OTHER = '66666666-7777-4888-8999-aaaaaaaaaaaa'
@@ -135,13 +138,13 @@ test('the card for a Codex app conversation says the turn runs in the background
   for (const s of [EN, ZH_TW, ZH_CN]) {
     const text = routeText('reopen', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexApp)
     assert.equal(text, s.serveLineReopenCodexApp)
-    assert.notEqual(text, s.serveLineReopen('Codex'))
+    assert.notEqual(text, s.serveLineReopen)
     assert.ok(text.length > 20)
   }
   assert.match(EN.serveLineReopenCodexApp, /background/)
   assert.match(EN.serveLineReopenCodexApp, /quit/i)
   // Other surfaces keep the shared wording.
-  assert.equal(routeText('reopen', true, 'codex', EN, 'idle', undefined, SURFACE_IDS.codexDaemon), EN.serveLineReopen('Codex'))
+  assert.equal(routeText('reopen', true, 'codex', EN, 'idle', undefined, SURFACE_IDS.codexDaemon), EN.serveLineReopen)
 })
 
 // Live run 2026-11-22: a reply sent while the app still held the conversation sat queued, and the card said the turn was
@@ -171,14 +174,14 @@ test('a Codex app card says a sent reply waits here until the app is fully quit,
     await new Promise(done => setImmediate(done))
     // In flight it reads Sending, as every route does (#1843, B4); never that the turn already runs.
     assert.ok(press.text().includes(s.statusSending), press.text())
-    assert.ok(!press.text().includes(s.serveReopenRunning('Codex')), press.text())
+    assert.ok(!press.text().includes(s.serveReopenRunning), press.text())
     release({ ok: true, json: async () => ({ ok: true, receipt: { id: 'AB-APP-2', status: 'queued', line: 'reopen', isMailbox: false } }) })
     await press.flush()
     assert.ok(press.text().includes(s.serveReopenWaitingCodexApp), press.text())
     // The receipt after a redraw, in the board's words (hooks/message-status.ts): queued waits for the app to quit; taken (accepted) reads delivered.
     const queued = (await pageDom(servePage(s, 'synthetic-nonce'), model(sent('queued')), ok)).text()
     assert.ok(queued.includes(s.statusQueued(s.statusWhenReopen)), queued)
-    assert.ok(!queued.includes(s.serveReopenRunning('Codex')), queued)
+    assert.ok(!queued.includes(s.serveReopenRunning), queued)
     const accepted = (await pageDom(servePage(s, 'synthetic-nonce'), model(sent('accepted')), ok)).text()
     assert.ok(accepted.includes(s.statusDelivered('')), accepted)
     assert.ok(!accepted.includes(s.statusQueued('')), accepted)
@@ -206,15 +209,15 @@ test('while the receiver runs a Codex app turn past the 20-second clock, the car
     const claimed = now - 25_000
     const taken = (over = {}) => [{ id: 'AB-APP-3', target: 'conn-app', turn: 'session', from: 'board', to: `codex:${THREAD}`, text: 'Teal', hash: '0'.repeat(64), origin: 'local', status: 'uncertain', updated: claimed, reply: '', error: '', hops: 1, claimed, line: 'reopen', surface: SURFACE_IDS.codexApp, ...over }]
     const card = async (messages, expires = now + 60_000) => {
-      const connections = [{ id: 'conn-app', agent: 'codex', session: THREAD, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session', expires }]
-      const model = serveModel(view, [], s, new Set(), false, { connections, mailboxes: [], messages: shownMessages({ messages, mailboxes: [] }) }, false, group, RECEIVER_ROUTES)
+      const held = messages.map(one => ({ ...one, ...('holdUntil' in one ? {} : { holdUntil: expires }) }))
+      const model = serveModel(view, [], s, new Set(), false, { connections: [], mailboxes: [], messages: shownMessages({ messages: held, mailboxes: [] }) }, false, group, RECEIVER_ROUTES)
       return { text: (await pageDom(servePage(s, 'synthetic-nonce'), model, ok)).text(), shown: model.asks[0]?.receipt?.shown }
     }
     const running = await card(taken())
     assert.equal(running.shown?.state, 'delivered')
     assert.ok(running.text.includes(running.shown.line), running.text)
     // A claim the receiver never said `starting` for was not run here, and a receiver that let go no longer vouches for the turn.
-    for (const { text, shown } of [await card(taken({ awaitsStart: true })), await card(taken(), now - 1)]) {
+    for (const { text, shown } of [await card(taken({ awaitsStart: true })), await card(taken({ holdUntil: undefined })), await card(taken(), now - 1)]) {
       assert.equal(shown?.state, 'unsure')
       assert.ok(text.includes(shown.line), text)
       assert.ok(!text.includes(running.shown.line), text)
@@ -533,6 +536,50 @@ test('a board that stops during a run lets go of its connections, leaves the Cod
   assert.equal(await reply, `ACK ${NONCE} Blue it is.`)
   assert.equal(app.sending(), 0)
   assert.deepEqual(cb.said, ['starting', 'begin'])
+})
+
+// #2037, Greptile on c8966dd6: a registration can take over a queued answer before board.attach() returns. A board that stops
+// then must still say goodbye on that connection, and its stop waits for that goodbye, so the next board keeps the answer.
+test('a board that stops while a conversation is being attached waits for that attach, and stops only once the board has its goodbye', async () => {
+  // The real board client, since its own first poll is what overlaps the receiver's goodbye (round 3 on #2131): that poll
+  // finds the receiver stopped and closes the connection, so the receiver's close comes second and must wait for the first.
+  const said = []
+  let open, called
+  const gate = new Promise(done => { open = done })
+  const isRegistering = new Promise(done => { called = done })
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', chunk => { raw += chunk })
+    req.on('end', async () => {
+      const action = new URL(req.url, 'http://127.0.0.1').pathname.split('/').pop()
+      const answer = body => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
+      // The board took the registration; its answer is still on the way when the board stops.
+      if (action === 'register') { called(); await gate; said.push('registered'); return answer({ id: 'conn-app', secret: 'synthetic-secret', expires: Date.now() + 60_000 }) }
+      // The goodbye takes a moment to save, as a store write does.
+      if (action === 'disconnect') { said.push('goodbye asked'); await new Promise(done => setTimeout(done, 200)); said.push('goodbye saved'); return answer({ ok: true }) }
+      if (action === 'poll') return answer({ messages: [], leaseMs: 60_000 })
+      answer({ ok: true })
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/?t=synthetic`
+    const app = startCodexAppReceiver({
+      boardUrl: url, client: boardClient(url), executable: EXE, tickMs: 60_000, sessions: () => [{ id: THREAD, dir: DIR }], stateOf: () => 'idle', env: {},
+      run: async () => answered,
+    })
+    const ticked = app.tick()
+    await isRegistering
+    const stopped = app.kill().then(() => { said.push('stopped') })
+    open()
+    await stopped
+    await ticked
+    // Once on the board, never twice, and the stop is over only after the board saved it.
+    assert.deepEqual(said, ['registered', 'goodbye asked', 'goodbye saved', 'stopped'])
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise(done => server.close(done))
+  }
 })
 
 test('a conversation that leaves the board\'s list with no run in flight is let go, not read as ended', async () => {

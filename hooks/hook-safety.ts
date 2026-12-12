@@ -6,12 +6,29 @@ export const HOOK_VERSION = 1
 // The board's own background turn of a Codex desktop app conversation (#557): the board sets this to 1 for that `codex exec`
 // run only, whose SessionEnd ends the run and not the conversation.
 export const BACKGROUND_TURN_ENV = 'AGENT_BOARD_BACKGROUND_TURN'
-// Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the background-turn mark above for Codex.
+// Codex's daemon has this in the environment of every hook it runs, and a Codex that runs its own session does not (live on
+// 0.172.0, #2037): a SessionEnd with it is the daemon unloading a thread, which a background resume may still reach. Only that
+// it is there and not empty is kept (the same test the hook read at once makes, scripts/codex-local.ts), never its value.
+export const CODEX_DAEMON_ENV = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
+// Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the two marks above for Codex.
 // Other lifecycle identities come from stdin; configuration and credentials stay out.
 export const HOOK_SESSION_ENV: Record<string, string[]> = {
-  codex: [BACKGROUND_TURN_ENV],
+  codex: [BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV],
   grok: ['GROK_SESSION_ID'],
 }
+// In an installed hook the board script's stdout is the hook worker's buffer, which reaches the agent only when the worker
+// writes it. A worker that sets HOOK_ACCEPTS_ENV on the board script accepts a hand-over itself, after that write succeeded
+// within its deadline; the script then names the claim it printed on a HOOK_CLAIM stderr line instead of accepting it (#1886).
+// A script started without it (an older worker, a direct call) accepts as before, and a worker that reads no such line from
+// an older script does nothing more.
+export const HOOK_ACCEPTS_ENV = 'AGENT_BOARD_HOOK_ACCEPTS'
+export const HOOK_CLAIM = 'AGENT_BOARD_HOOK_CLAIM'
+// Grok's Stop hold says why it took nothing, or what it could not save, on a stderr line of its own that starts with HOOK_CODE;
+// the worker keeps only a code from this fixed set in the hook log, so no other text from the script reaches it (#1404).
+export const HOOK_CODE = 'AGENT_BOARD_HOOK_CODE'
+export const GROK_HOLD_CODES = ['GROK_NOT_OWNER', 'GROK_OWNER_UNKNOWN', 'GROK_HOLD_NO_BOARD', 'GROK_MAILBOX_FAILED', 'GROK_ACCEPT_FAILED',
+  'BOARD_OLDER', 'ACK_CLAIM_UNSAVED', 'GROK_GONE_GIVEN_BACK', 'GROK_GONE_NOT_GIVEN_BACK'] as const
+export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 // Let the worker reap its reporter before an SDK caller applies its outer backstop.
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
@@ -21,10 +38,12 @@ export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<st
   codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
-  grok: { timeout: 5000, events: { Stop: 10000 } },
+  // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).
+  grok: { timeout: 5000, events: { Stop: 10000, StopHold: 14_400_000 } },
   muse: { timeout: 5000, events: { Stop: 10000 } },
   hermes: { timeout: 10000 },
-  antigravity: { timeout: 3000, events: { StopWait: 30000 } },
+  // StopHold (#2045) is agy's long turn-end hold, hours as Grok's; StopWait, the 30 s hold, stays for a config written before it.
+  antigravity: { timeout: 3000, events: { StopWait: 30000, StopHold: 14_400_000 } },
   opencode: { timeout: 3000 },
   openclaw: { timeout: 3000 },
   deepseek: { timeout: 3000 },
@@ -56,7 +75,10 @@ const HOOK_LOG_SWEEP = `    try {
 // Only fixed diagnostic codes reach this file, the board's own refusal code among them, never a
 // payload, other stderr text, session id or path.
 // Read a bounded tail and replace atomically; a failed log cannot block a host hook.
-export const hookLogSource = (home: string, agent: string, sweep = false): string => `const fs = require('node:fs'), path = require('node:path')
+// `event`, when given, is source for an expression a run evaluates when it logs: the event word that goes between the
+// agent and the code, or a falsy value for none (#2392). Left out, the source is byte for byte what it was before: the
+// compact hook commands embed it, and they must stay under Windows' command limit and match the released commands.
+export const hookLogSource = (home: string, agent: string, sweep = false, event?: string): string => `const fs = require('node:fs'), path = require('node:path')
 const hookError = code => {
   let temporary, owned = false
   try {
@@ -75,7 +97,7 @@ const hookError = code => {
         if (size > length) previous = previous.slice(previous.indexOf('\\n') + 1)
       } finally { fs.closeSync(fd) }
     } catch (error) { if (error.code !== 'ENOENT') throw error }
-    const line = new Date().toISOString() + ' ' + ${JSON.stringify(agent)} + ' ' + code
+    const line = new Date().toISOString() + ' ' + ${JSON.stringify(agent)} + ' ' + ${event === undefined ? '' : `(${event} ? ${event} + ' ' : '') + `}code
     const lines = [...previous.trimEnd().split('\\n').filter(Boolean).slice(-199), line]
     temporary = file + '.' + process.pid + '.tmp'
     const output = fs.openSync(temporary, 'wx', 0o600)
@@ -175,20 +197,27 @@ export const HERMES_PREFIX_SOURCE = String.raw`const hermesPrefix = text => {
 `
 
 // The turn log's lines and the one write that appends one (D2, #1396), as source the hook worker carries below. Each line is
-// one write on a descriptor opened with the append flag, with a newline on each side, so a cut line is cut apart from its
-// neighbours: a start is 36 bytes and a stop at most 70. The write's return is checked, since a short one would leave a cut
-// line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
-// through: it is refused before it is opened, and the opened file must be the one the folder names, with one name, before
-// the write (codex_788). It uses the worker's fs and randomUUID, and the multi-process append test builds it with its own.
+// one write on a descriptor opened with the append flag, and each write is read from its own bytes only (#1890;
+// turnsOfLog in hooks/hook-messages.ts). A start's write begins with its S, so one cut after any byte still reads as a
+// start; it ends with a newline and is 35 bytes. A stop's and an end mark's writes have a newline on each side, so they
+// stand apart from a line cut before them, and count once their text is whole. A stop is at most 70 bytes. The write's
+// return is checked, since a short one would leave a cut line, and no line over 512 bytes, one sector, is ever built. A
+// log that is a link or has a second name is never written through: it is refused before it is opened, and the opened file
+// must be the one the folder names, with one name, before the write (codex_788). It uses the worker's fs and randomUUID,
+// and the multi-process append test builds it with its own.
 export const TURN_LOG_SOURCE = `const turnToken = () => randomUUID().replace(/-/g, '')
 const isTurnToken = token => typeof token === 'string' && /^[0-9a-f]{32}$/.test(token)
 const startLine = token => {
   if (!isTurnToken(token)) throw Error('INVALID_TOKEN')
-  return '\\nS ' + token + '\\n'
+  return 'S ' + token + '\\n'
 }
 const stopLine = (size, at, token) => {
   if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(at) || at < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
   return '\\nE ' + size + ' ' + at + ' ' + token + '\\n'
+}
+const endMarkLine = (size, token) => {
+  if (!Number.isSafeInteger(size) || size < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
+  return '\\nER ' + size + ' ' + token + '\\n'
 }
 const appendTurnLine = (file, line) => {
   const bytes = Buffer.from(line, 'latin1')
@@ -218,21 +247,29 @@ const agent = value('--agent')
 ${HERMES_PREFIX_SOURCE}
 const policies = ${JSON.stringify(HOOK_TIMEOUTS)}
 const safeAgent = Object.hasOwn(policies, agent) ? agent : 'unknown'
-${hookLogSource(home, '__AGENT__', true).replace(JSON.stringify('__AGENT__'), 'safeAgent')}
+// A wait, hold or deliver-only run names itself on its hook-errors.log lines, so doctor reads its timeout or failure as an
+// answer that may not have reached the agent rather than a failed report (#2392). Other runs write no event, as before.
+const hookLogEvent = () => args.includes('--deliver-only') ? 'Deliver' : ['StopWait', 'StopHold'].includes(value('--hook-event')) ? value('--hook-event') : undefined
+${hookLogSource(home, '__AGENT__', true, 'hookLogEvent()').replace(JSON.stringify('__AGENT__'), 'safeAgent')}
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
 const isPlan = args.includes('--plan-event')
-const isWait = value('--hook-event') === 'StopWait'
+// A deliver-only run (Codex's connector, #1838) is held to its own deadline like a hold: a copy queued for replay would write the block it leaves to another hook.
+const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.includes('--deliver-only')
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
 // reads the size of every turn log as its first act, before its input, and later appends the line E size at token, which
-// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times
-// with a new token, as a start's record was. A start that no try could append is appended by the board script, and a Stop
-// that could not append hands it the size it read, which the board script appends if it is no larger than the log.
+// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times,
+// a start with a new token each time, a Stop with the one token of that Stop. A start that no try could append is appended
+// by the board script, and a Stop that could not append hands it the size it read and its token, which the board script
+// appends if the size is no larger than the log. As its last act, after the board script and its output, a Stop's worker
+// appends the end mark ER size token with the size and the token of its own Stop line (#1890): the board counts its idle
+// wait from it, and without it from the hook's timeout.
 ${TURN_LOG_SOURCE}
+let endTurn
 const turnMarks = { SessionStart: 'start', PreInvocation: 'start', Stop: 'stop' }
 const turnHash = text => createHash('sha256').update(text).digest('hex')
 // The mark this hook writes, from its own arguments, so a Stop knows it is one before it reads its input.
@@ -272,7 +309,7 @@ const markTurn = (payload, sizes) => {
   const name = 'mailbox_' + turnHash('antigravity:' + session).slice(0, 24) + '.turns.log'
   const file = path.join(root, name)
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut line it left reads as a start.
+  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut start it left reads as a start.
   const append = makeLine => {
     for (const wait of [10, 25, undefined]) {
       const token = turnToken()
@@ -295,8 +332,12 @@ const markTurn = (payload, sizes) => {
   // script is told so, since the turn then stays open until the next Stop.
   const size = sizes === undefined ? undefined : sizes.has(name) ? sizes.get(name) : 0
   if (size === undefined) return { file, mark, none: true }
-  const token = append(made => stopLine(size, Date.now(), made))
-  return token === undefined ? { file, mark, size } : { file, mark, token }
+  // This Stop's own token: its line carries it, so does the line the board script appends for it, and so does its end
+  // mark. Two workers that read one size are told apart by it, so a mark never counts for the other's line.
+  const own = turnToken()
+  const isAppended = append(() => stopLine(size, Date.now(), own)) !== undefined
+  endTurn = () => append(() => endMarkLine(size, own))
+  return isAppended ? { file, mark, token: own } : { file, mark, size, id: own }
 }
 const run = async () => {
   const sizes = readTurnSizes()
@@ -357,17 +398,19 @@ const run = async () => {
       }
       // Concurrent workers can pass 64 by a few because the count and write are separate.
       if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')
-      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string').map(name => [name, process.env[name]]))
+      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
-      // state, prompt_submitted, cwd and the first of workspace_roots (for the
-      // session's folder name, #246). Classify the prompt before discarding its text.
+      // state, prompt_submitted, cwd, workspaceRoot and the first of workspace_roots (for the
+      // session's folder name, #246, #2044). Classify the prompt before discarding its text.
       const kept = Object.fromEntries(['session_id', 'sessionId', 'sessionID', 'conversationId', 'conversation_id', 'generation_id', 'turn_id', 'hook_event_name', 'hookEventName', 'state', 'prompt_submitted'].filter(name => typeof payload[name] === 'string' && payload[name].length <= 4096 || name === 'prompt_submitted' && typeof payload[name] === 'boolean').map(name => [name, payload[name]]))
       kept.board_request = payload.board_request === true || isBoardRequest(payload)
       // A message the board delivered keeps the prompt from answering a question, but is no board turn (#1334).
       if (!kept.board_request && (payload.delivery_request === true || typeof isDeliveryRequest === 'function' && isDeliveryRequest(payload))) kept.delivery_request = true
       // A bounded folder path: replay must not stall on an oversized one.
       if (typeof payload.cwd === 'string' && payload.cwd.length <= 4096) kept.cwd = payload.cwd
+      // Grok names its folder workspaceRoot (#2044).
+      if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
@@ -388,6 +431,9 @@ const run = async () => {
   const childArgs = [...reporterArgs, ...(!isReport && !isPlan && !isWait ? ['--hook-recovery-parent'] : []), '--hook-deadline', String(deadline), '--hook-started', String(started), '--home', ${JSON.stringify(home)}]
   // OpenCode starts this worker from its own process, so the parent here is OpenCode: the board script puts it on the row,
   // and the board ends the row once that process is gone, whether or not OpenCode's exit reached the plugin (#1595).
+  // Grok starts it in a shell: the board script's Stop hold ends once that shell is gone, as when Grok stops the hook (#1404).
+  // agy starts it through cmd on Windows (elsewhere directly or through a shell): its long Stop hold ends once that process or
+  // its parent, agy, is gone, as when agy is killed outright and logs nothing (#2045).
   // An environment variable, not a flag: a board script older than this worker ignores it instead of refusing the event.
   const childEnv = { ...process.env }
   delete childEnv.AGENT_BOARD_HOOK_PARENT
@@ -396,22 +442,58 @@ const run = async () => {
   if (turn !== undefined) childEnv.AGENT_BOARD_TURN_MARK = JSON.stringify(turn)
   delete childEnv.AGENT_BOARD_HOOK_QUEUE_ID
   if (!isReport && !isPlan && !isWait) childEnv.AGENT_BOARD_HOOK_QUEUE_ID = queueId = randomUUID()
-  if (agent === 'opencode' && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
+  delete childEnv.${HOOK_ACCEPTS_ENV}
+  if (!isReport && !isPlan) childEnv.${HOOK_ACCEPTS_ENV} = '1'
+  if ((agent === 'opencode' || agent === 'grok' || agent === 'antigravity') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
   const result = spawnSync(process.execPath, [${JSON.stringify(script)}, ...childArgs], {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
+  // Grok's Stop hold says on stderr why it took nothing, or what it could not save: keep those fixed codes in the hook log (#1404).
+  const isGrokHold = agent === 'grok' && isWait
+  if (isGrokHold) for (const code of [...new Set((result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CODE + ' ')})).map(line => line.slice(${HOOK_CODE.length + 1}).trim()).filter(code => ${JSON.stringify(GROK_HOLD_CODES)}.includes(code)))].slice(0, 3)) hookError(code)
   const hasContinue = text => {
-    try { const parsed = JSON.parse(text); return Boolean(parsed && parsed.decision === 'continue' && typeof parsed.reason === 'string') }
+    try { const parsed = JSON.parse(text); return Boolean(parsed && (parsed.decision === 'continue' || agent === 'grok' && parsed.decision === 'block') && typeof parsed.reason === 'string') }
     catch { return false }
+  }
+  // Writes the script's output to the agent, then accepts the one hand-over the script named, only when the script ended
+  // cleanly, the write succeeded and the deadline has not passed (#1886). Anything else leaves the claim unaccepted: it reads
+  // Unsure after its lease and Read at the agent's ACK, never Delivered for a message the agent may not have.
+  const forward = async () => {
+    // A pipe the agent closed also emits 'error' (EPIPE): without a listener the worker would die before it logs (#2030).
+    const isWritten = await new Promise(done => { try { process.stdout.on('error', () => done(false)); process.stdout.write(result.stdout ?? '', error => done(!error)) } catch { done(false) } })
+    const claims = (result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CLAIM + ' ')}))
+    if (claims.length === 0) return
+    let claim
+    try { claim = JSON.parse(claims[0].slice(${HOOK_CLAIM.length + 1})) } catch {}
+    const isClaim = claims.length === 1 && claim && claim.agent === agent && typeof claim.session === 'string' && /^[^-\\s][^\\s]{0,511}$/.test(claim.session)
+      && typeof claim.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(claim.id) && typeof claim.nonce === 'string' && /^[0-9a-f]{6}$/.test(claim.nonce)
+    if (!isClaim) return hookError('HOOK_CLAIM_INVALID')
+    // The agent may not have the message: it reads Unsure after its lease, and the log says why (#2030).
+    if (!isWritten) return hookError('HOOK_WRITE_FAILED')
+    if (result.error || result.signal || result.status !== 0) return
+    const left = deadline - Date.now()
+    if (left <= 0) return
+    const passed = name => { const at = reporterArgs.indexOf(name); return at < 0 || typeof reporterArgs[at + 1] !== 'string' ? [] : [name, reporterArgs[at + 1]] }
+    const env = { ...childEnv }
+    delete env.${HOOK_ACCEPTS_ENV}
+    delete env.AGENT_BOARD_HOOK_QUEUE_ID
+    delete env.AGENT_BOARD_TURN_MARK
+    const accepted = spawnSync(process.execPath, [${JSON.stringify(script)}, '--mailbox', 'accept', '--agent', agent, '--session', claim.session, '--id', claim.id, '--nonce', claim.nonce, ...passed('--progress-file'), ...passed('--data-dir'), '--hook-deadline', String(deadline), '--home', ${JSON.stringify(home)}], {
+      encoding: 'utf8', windowsHide: true, env, timeout: left, killSignal: 'SIGKILL', maxBuffer: 65536,
+    })
+    let isAccepted = false
+    try { isAccepted = !accepted.error && accepted.status === 0 && JSON.parse(accepted.stdout).ok === true } catch {}
+    if (!isAccepted) hookError('HOOK_ACCEPT_FAILED')
   }
   if (isWait && hasContinue(result.stdout ?? '')) {
     if (result.error?.code === 'ETIMEDOUT' || result.signal || (result.error || result.status !== 0) && Date.now() >= deadline) hookError('REPORTER_TIMEOUT')
     else if (result.error || result.status !== 0) {
       const reason = /[(（]([A-Z][A-Z0-9_]{2,63})[)）]/.exec(result.stderr ?? '')?.[1]
-      hookError(reason ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED')
+      // A Grok hold's reason is a fixed code or nothing: the script's own words never reach the log.
+      hookError(reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED')
     }
-    process.stdout.write(result.stdout)
+    await forward()
     return true
   }
   // A plan that failed in the board script exits 0 there; its code is only logged here.
@@ -432,7 +514,7 @@ const run = async () => {
       const detail = reason === 'INVALID_STEP' ? /^AGENT_BOARD_DETAIL (".*")$/m.exec(result.stderr ?? '')?.[1] : undefined
       if (detail && detail.length <= 1024) process.stderr.write('AGENT_BOARD_DETAIL ' + detail + '\\n')
     }
-    const failure = reason ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
+    const failure = reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
     // A report is answered to its agent, never queued. Any other event that failed is saved, so a failure nobody
     // foresaw (#241) costs a retry, not the event. A refusal of the event itself (INVALID_SESSION, say) would refuse
     // its replay too, and replay drops such an entry, so it is only logged. A refusal missing here is saved and dropped
@@ -441,11 +523,16 @@ const run = async () => {
     return queue(failure)
   }
   if (!isReport && !isWait && result.stderr?.split(/\\r?\\n/).includes('AGENT_BOARD_HOOK_PENDING')) requestRecovery()
-  process.stdout.write(result.stdout)
+  if (isReport) process.stdout.write(result.stdout)
+  else await forward()
   return true
 }
 if (args.includes('--recover-pending')) recoverPending()
-else await run().catch(() => fail('REPORTER_FAILED'))
+else {
+  await run().catch(() => fail('REPORTER_FAILED'))
+  // Last: nothing of this Stop is left to do, however the run above ended. A worker the host stops first writes none.
+  endTurn?.()
+}
 `
 
 // What a report tool hands back to the model: 'OK', or, when the board left steps out (over 40) or shortened

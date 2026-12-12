@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -14,9 +14,8 @@ const start = source.indexOf('const summaries = ') + 'const summaries = '.length
 export const bootstrap = JSON.parse(source.slice(start, source.indexOf('\nconst summary = ', start)))
 export const locales = ['en', 'zh-TW', 'zh-CN']
 
-// A child the setup started can still hold the folder for a moment on Windows, so the
-// folder is removed with removeTree, which retries EPERM and EBUSY (#1766).
-export const fixture = (run, { removeFolder = rmSync } = {}) => {
+// One synthetic world: every home and config folder inside a new temp folder, and a PATH with only Node and the system.
+const world = () => {
   const root = mkdtempSync(join(tmpdir(), 'agent-board-setup-guidance-'))
   const env = { ...process.env }
   for (const name of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG_DIR', 'HERMES_HOME', 'GROK_HOME', 'OPENCLAW_STATE_DIR', 'DSH_HOME', 'TMP', 'TEMP', 'TMPDIR']) {
@@ -28,7 +27,15 @@ export const fixture = (run, { removeFolder = rmSync } = {}) => {
   for (const name of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'AGENT_BOARD_AGENT', 'AGENT_BOARD_SESSION_ID', 'AGENT_BOARD_SETUP_TTY', 'AGENT_BOARD_TEST_CODEX_FAIL', 'AGENT_BOARD_TEST_CLAUDE_FAIL']) delete env[name]
   for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
   env.PATH = [dirname(process.execPath), ...(process.platform === 'win32' ? [join(process.env.SystemRoot || 'C:\\Windows', 'System32'), process.env.SystemRoot || 'C:\\Windows'] : ['/usr/bin', '/bin'])].join(delimiter)
-  const invoke = (file, prefix, args, input) => spawnSync(process.execPath, [file, ...prefix, '--home', env.HOME, '--data-dir', join(root, 'data'), '--progress-file', env.CLAUDE_PROGRESS_FILE, ...args], { env, input, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+  const argsOf = (file, prefix, args) => [file, ...prefix, '--home', env.HOME, '--data-dir', join(root, 'data'), '--progress-file', env.CLAUDE_PROGRESS_FILE, ...args]
+  return { root, env, argsOf }
+}
+
+// A child the setup started can still hold the folder for a moment on Windows, so the
+// folder is removed with removeTree, which retries EPERM and EBUSY (#1766).
+export const fixture = (run, { removeFolder = rmSync } = {}) => {
+  const { root, env, argsOf } = world()
+  const invoke = (file, prefix, args, input) => spawnSync(process.execPath, argsOf(file, prefix, args), { env, input, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
   const runCommand = (file, prefix, args) => {
     const child = invoke(file, prefix, args)
     assert.equal(child.status, 0, 'synthetic setup failed: ' + JSON.stringify({ status: child.status, signal: child.signal, code: child.error?.code }))
@@ -39,13 +46,45 @@ export const fixture = (run, { removeFolder = rmSync } = {}) => {
   try { return run(setup, { launch, env, root, invoke: (args, input = '\n') => invoke(installer, [], args, input) }) } finally { removeTree(root, { remove: removeFolder }) }
 }
 
-export const terminal = (run, programs) => fixture((setup, f) => {
+// A world as a terminal sees it: the profile folder is the home, setup has a terminal, and the synthetic programs are there.
+const asTerminal = (f, programs) => {
   f.env.USERPROFILE = f.env.HOME
   f.env.AGENT_BOARD_SETUP_TTY = '1'
   f.env.AGENT_BOARD_TEST_PID = String(process.pid)
   const commands = setupPrograms(f.root, f.env, programs)
-  return run({ ...f, commands })
+  return { ...f, commands }
+}
+export const terminal = (run, programs) => fixture((setup, f) => run(asTerminal(f, programs)))
+
+// Node with `args`, as spawnSync runs it above (same result fields, input and 30 s limit), without blocking the test, so
+// a test can run several worlds side by side (#2402).
+export const runNode = (args, { env, input }) => new Promise(resolve => {
+  const child = spawn(process.execPath, args, { env, windowsHide: true })
+  let stdout = ''
+  let stderr = ''
+  let error
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  const timer = setTimeout(() => { error = Object.assign(new Error('synthetic setup timed out'), { code: 'ETIMEDOUT' }); child.kill() }, 30_000)
+  child.on('error', failure => { error = failure })
+  child.on('close', (status, signal) => { clearTimeout(timer); resolve({ status, signal, stdout, stderr, error }) })
+  child.stdin.on('error', () => {})
+  child.stdin.end(input)
 })
+// fixture and terminal for worlds that run side by side: setup and invoke return promises.
+export const fixtureAsync = async (run, { removeFolder = rmSync } = {}) => {
+  const { root, env, argsOf } = world()
+  const invoke = (file, prefix, args, input) => runNode(argsOf(file, prefix, args), { env, input })
+  const runCommand = async (file, prefix, args) => {
+    const child = await invoke(file, prefix, args)
+    assert.equal(child.status, 0, 'synthetic setup failed: ' + JSON.stringify({ status: child.status, signal: child.signal, code: child.error?.code }))
+    return child.stdout
+  }
+  const setup = (...args) => runCommand(installer, [], args)
+  const launch = (...args) => runCommand(launcher, ['setup'], args)
+  try { return await run(setup, { launch, env, root, invoke: (args, input = '\n') => invoke(installer, [], args, input) }) } finally { removeTree(root, { remove: removeFolder }) }
+}
+export const terminalAsync = (run, programs) => fixtureAsync((setup, f) => run(asTerminal(f, programs)))
 // Runs setup and answers yes (or `answer`), with `change` (Node code, `fs` in scope) done once as setup reads the answer:
 // after its plans and reads, before the answer. `run` is how setup is started, by default with the fixture's progress file.
 export const invokeChanging = (f, args, change, run = f.invoke, answer = 'yes\n') => {
@@ -65,9 +104,10 @@ export const succeeded = result => {
 }
 export const claudeCalls = f => f.commands.calls().filter(call => call.program === 'claude').map(call => call.args)
 export const pluginCommands = [['plugin', 'marketplace', 'add', 'WenyuChiou/agent-board'], ['plugin', 'install', 'agent-board@agent-board']]
-export const assertTrusted = f => {
-  const calls = f.commands.calls().filter(call => call.method === 'config/batchWrite')
-  assert.equal(calls.length, 1)
+export const assertTrusted = (f, stdout = '') => {
+  const methods = f.commands.calls().filter(call => call.program === 'codex' && call.method)
+  const calls = methods.filter(call => call.method === 'config/batchWrite')
+  assert.equal(calls.length, 1, `Codex requests: ${methods.map(call => call.method).join(', ') || '(none)'}\n${stdout}`)
   assert.equal(calls[0].params.edits[0].keyPath, 'hooks.state')
   assert.equal(Object.keys(calls[0].params.edits[0].value).length, 7)
   assert.equal((readFileSync(join(f.env.CODEX_HOME, 'config.toml'), 'utf8').match(/trusted_hash/g) ?? []).length, 7)

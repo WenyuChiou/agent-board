@@ -2,7 +2,7 @@
 // requests, and Claude Code's PermissionRequest hook (scripts/claude-approval.mjs) run as the host
 // would run it, with a synthetic request on its input. No model, no browser.
 import childProcess, { execFileSync, spawn } from 'node:child_process'
-import { createServer, request as httpRequest } from 'node:http'
+import { Agent, createServer, request as httpRequest } from 'node:http'
 import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
+import { pause } from './helpers/wait.mjs'
 
 // The server and page modules use the host's extensionless imports; resolve only those local
 // paths, as tests/messaging.test.mjs does.
@@ -37,7 +38,6 @@ const hook = await import('../scripts/claude-approval.mjs')
 
 const HOOK = fileURLToPath(new URL('../scripts/claude-approval.mjs', import.meta.url))
 const isWindows = process.platform === 'win32'
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const roots = []
 const boards = []
 after(async () => {
@@ -104,7 +104,7 @@ const startBoard = async ({ port = 0, drawMs = 3_000, pressMs = 8_000, secretMs 
   const board = {
     ...place, place, address, origin, token, opened, journal, call,
     // The key the board last opened its page with.
-    lastKey: () => /#k=([\w-]+)$/.exec(opened.at(-1) ?? '')?.[1],
+    lastKey: () => /[#&]k=([\w-]+)$/.exec(opened.at(-1) ?? '')?.[1],
     close: async () => {
       await call('/api/close', {}).catch(() => undefined)
       await isStopped
@@ -193,9 +193,15 @@ const runHook = (place, input, args = PAST_THE_CHECK) => {
 
 // The board's etag counts minutes, so a minute turning is a change that answers a waiting request. These tests check
 // which board answers one, so they start at least their own length before the next minute (the server shares this clock).
-const clearOfMinute = async ms => {
-  const left = 60_000 - (Date.now() % 60_000)
-  if (left < ms) await pause(left + 100)
+// With less than that left, the clock this process reads moves on by what is left, as the wait for the minute did, without
+// the wait (#2402; tests/serve-watch.test.mjs moves it the same way, #2168). It moves before the board starts, which keeps
+// the clock it was given (`o.now ?? Date.now`), and moves back when the test ends.
+const clearOfMinute = (t, ms) => {
+  const realNow = Date.now
+  const left = 60_000 - (realNow.call(Date) % 60_000)
+  if (left >= ms) return
+  Date.now = () => realNow.call(Date) + left + 100
+  t.after(() => { Date.now = realNow })
 }
 
 // The page's board request, holding the board it drew (its etag) and waiting on it, as the shipped page asks (#359).
@@ -209,13 +215,16 @@ const waitOn = async (board, page) => {
 }
 
 // These two run with a shorter watching window (the tests' `pageMs`, like `drawMs`) than the board's APPROVAL_PAGE_MS of
-// 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more.
-const PAGE_MS = 1500
+// 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more. 800 ms keeps
+// each test within the file's CI time budget (#2402); each waits a second past it, and starts no hook inside it. The one step
+// that must come inside it, the second test's ask after its hold ran out, took at most 40 ms on Windows CI.
+const PAGE_MS = 800
 
-test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async () => {
+test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async t => {
+  // 10 s: the test's 5 s, and the board and page starting first.
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: 30_000, isWatched: true })
   const page = await openPage(board)
-  await clearOfMinute(5_000)
   const { waiting, isOpen } = await waitOn(board, page)
   // Longer than the window a page's last request counts as watching: on main the page asked every 2 s, inside it.
   await pause(PAGE_MS + 1000)
@@ -232,12 +241,12 @@ test('a page in sight whose board request is waiting still counts as watching pa
   assert.equal((await hook.done).decision?.hookSpecificOutput?.decision?.behavior, 'deny')
 })
 
-test('a page whose board request has just run out still counts as watching until it asks again (#359)', { timeout: 60_000 }, async () => {
+test('a page whose board request has just run out still counts as watching until it asks again (#359)', { timeout: 60_000 }, async t => {
   // The hold runs out past the watching window; the approval then arrives before the page asks again. It is the hook's
   // own request, sent here directly: starting a hook process can take longer than the window on a slow runner.
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: PAGE_MS + 1000, isWatched: true })
   const page = await openPage(board)
-  await clearOfMinute(5_000)
   const { waiting } = await waitOn(board, page)
   const ended = await waiting
   assert.equal(ended.status, 304, 'the hold ran out with nothing changed')
@@ -638,7 +647,9 @@ test('a page in the background makes the hook fall back at once', async () => {
 
 test('a page secret no page asked with past its window is dropped and refused', async () => {
   assert.equal(APPROVAL_SECRET_MS, 90_000)
-  const board = await startBoard({ secretMs: 600, pressMs: 3_000 })
+  // The first request waits 2.5 s for a press: from its ask to the second request's answer, which must come while it
+  // still waits, took at most 1.15 s on Windows CI (#2402).
+  const board = await startBoard({ secretMs: 600, pressMs: 2_500 })
   const page = await openPage(board)
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
   const waiting = runHook(board, request('npm run synthetic-before-expiry'))
@@ -716,7 +727,7 @@ test('a pairing key used twice turns approvals off, and neither page can press',
   // Off until the board restarts: a new request falls back at once, a new page opens with no key.
   assert.equal((await runHook(board, request('npm run synthetic-after-off')).done).decision, null)
   assert.equal((await board.call('/api/open', { asApp: true })).body.isOpen, true)
-  assert.doesNotMatch(board.opened.at(-1), /#k=/)
+  assert.doesNotMatch(board.opened.at(-1), /[#&]k=/)
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
 })
 
@@ -821,6 +832,28 @@ test('a page secret is dropped on page-gone (persisted or not), ignores restore,
   assert.equal((await board.call('/api/board', undefined, restoredHeaders)).body.moved, true)
 })
 
+// `count` pages leave the board, 64 at a time, as `board.call` would send it: the board's token, the page's origin, its page
+// id and an empty body. node:http over kept-alive sockets costs less a request than fetch, and this sends thousands (#2402).
+const retireMany = async (board, prefix, count) => {
+  const agent = new Agent({ keepAlive: true, maxSockets: 64 })
+  const port = Number(new URL(board.origin).port)
+  const leave = id => new Promise((resolve, reject) => {
+    const headers = { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': 2, origin: board.origin, 'x-board-page': id }
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/api/page-gone', method: 'POST', agent, headers }, res => {
+      res.resume()
+      res.once('end', () => resolve(res.statusCode))
+    })
+    req.once('error', reject)
+    req.end('{}')
+  })
+  try {
+    for (let start = 0; start < count; start += 64) {
+      const statuses = await Promise.all(Array.from({ length: Math.min(64, count - start) }, (_, offset) => leave(`${prefix}${start + offset}`)))
+      assert.ok(statuses.every(status => status === 200), `page-gone answered ${statuses.find(status => status !== 200)}`)
+    }
+  } finally { agent.destroy() }
+}
+
 test('a late poll from a retired page that the server has forgotten never displaces a newer keyed page (#1474)', async () => {
   const board = await startBoard({ secretMs: APPROVAL_SECRET_MS })
 
@@ -828,11 +861,7 @@ test('a late poll from a retired page that the server has forgotten never displa
   const pPlain = { origin: board.origin, 'x-board-page': 'p-plain-retired', 'x-board-visible': '1' }
   assert.equal((await board.call('/api/board', undefined, pPlain)).status, 200)
   assert.equal((await board.call('/api/page-gone', { persisted: true }, { origin: board.origin, 'x-board-page': 'p-plain-retired' })).status, 200)
-  for (let start = 0; start < 4100; start += 64) {
-    const batch = Math.min(64, 4100 - start)
-    await Promise.all(Array.from({ length: batch }, (_, offset) =>
-      board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': `r-plain-${start + offset}` })))
-  }
+  await retireMany(board, 'r-plain-', 4100)
   const qFirst = await openPage(board, { pageId: 'q-after-256', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qFirst.headers)).body.moved, undefined)
   assert.equal((await board.call('/api/board', undefined, pPlain)).body.moved, true)
@@ -847,11 +876,7 @@ test('a late poll from a retired page that the server has forgotten never displa
   const pKeyed = await openPage(board, { pageId: 'p-keyed-forgotten', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).status, 200)
   assert.equal((await board.call('/api/page-gone', { persisted: true }, { origin: board.origin, 'x-board-page': 'p-keyed-forgotten' })).status, 200)
-  for (let start = 0; start < 4100; start += 64) {
-    const batch = Math.min(64, 4100 - start)
-    await Promise.all(Array.from({ length: batch }, (_, offset) =>
-      board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': `r-keyed-${start + offset}` })))
-  }
+  await retireMany(board, 'r-keyed-', 4100)
   const qSecond = await openPage(board, { pageId: 'q-after-evict', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qSecond.headers)).body.moved, undefined)
   assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).body.moved, true)
@@ -865,7 +890,8 @@ test('a late poll from a retired page that the server has forgotten never displa
 
 test('a page paired a moment ago cannot press until the grace window has passed', async () => {
   assert.equal(APPROVAL_GRACE_MS, 10_000)
-  const board = await startBoard({ graceMs: 3_000 })
+  // 1 s: from before the page pairs to the answer to its early press took at most 140 ms on Windows CI (#2402).
+  const board = await startBoard({ graceMs: 1_000 })
   const page = await openPage(board)
   const paired = Date.now()
   const waiting = runHook(board, request('npm run synthetic-grace'))
@@ -874,7 +900,7 @@ test('a page paired a moment ago cannot press until the grace window has passed'
   assert.equal(early.status, 425)
   assert.match(early.body.note, /^This page has just opened: press again in [123] seconds\.$/)
   assert.equal(waiting.isRunning(), true)
-  await pause(Math.max(0, paired + 3_200 - Date.now()))
+  await pause(Math.max(0, paired + 1_200 - Date.now()))
   assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 200)
   assert.equal((await waiting.done).decision.hookSpecificOutput.decision.behavior, 'allow')
 })
@@ -896,7 +922,7 @@ test('a key used though no window opened turns approvals off, so whoever paired 
   let stolen = ''
   const board = await startBoard({
     open: async (url, self) => {
-      const key = /#k=([\w-]+)$/.exec(url)?.[1]
+      const key = /[#&]k=([\w-]+)$/.exec(url)?.[1]
       stolen = (await self.call('/api/approvals/pair', { key }, { origin: self.origin, 'x-board-page': 'p-stolen' })).body.secret ?? ''
       return false
     },
@@ -971,18 +997,27 @@ test('the card shows every field of the tool input but its description, after th
 test('a request the page never draws, or never presses, falls back to the host prompt', async () => {
   assert.equal(APPROVAL_PRESS_MS, 30_000)
   assert.equal(APPROVAL_DRAW_MS, 5_000)
-  const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
-  const page = await openPage(board)
-  const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
-  assert.equal(undrawn.decision, null)
-  assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
-  const waiting = runHook(board, request('npm run synthetic-unpressed'))
-  const card = await page.show('npm run synthetic-unpressed')
-  const unpressed = await waiting.done
-  assert.equal(unpressed.decision, null)
-  assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
-  assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
-  assert.equal((await page.card('npm run synthetic-unpressed')).note, EN.approvalAskedInWindow)
+  // Each request has a board, a home and a page of its own, and its hook passes over the check of who is listening, so the
+  // two run side by side and neither sees the other's request (#2402).
+  const undrawnRun = (async () => {
+    const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
+    await openPage(board)
+    const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
+    assert.equal(undrawn.decision, null)
+    assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
+  })()
+  const unpressedRun = (async () => {
+    const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
+    const page = await openPage(board)
+    const waiting = runHook(board, request('npm run synthetic-unpressed'))
+    const card = await page.show('npm run synthetic-unpressed')
+    const unpressed = await waiting.done
+    assert.equal(unpressed.decision, null)
+    assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
+    assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
+    assert.equal((await page.card('npm run synthetic-unpressed')).note, EN.approvalAskedInWindow)
+  })()
+  await Promise.all([undrawnRun, unpressedRun])
 })
 
 test('the hook gives up within seconds on a board that hangs, answers wrongly or has stopped', async () => {
@@ -1837,6 +1872,20 @@ test('the moment between the check and the request is named in SECURITY.md', () 
   assert.match(readFileSync(new URL('../SECURITY.md', import.meta.url), 'utf8'), /take the port in the moment between the check and the request/)
 })
 
+// #1380: OpenCode's plugin reads the last assistant reply itself, so SECURITY.md may not say the reporters read no conversations.
+test('SECURITY.md says which reporters read the last reply and what the board keeps of it', () => {
+  const text = readFileSync(new URL('../SECURITY.md', import.meta.url), 'utf8')
+  assert.doesNotMatch(text, /model replies and permission decisions, read no conversations/)
+  assert.match(text, /OpenCode's plugin asks the client for the session's messages when a session goes idle and reads the last assistant reply/)
+  assert.match(text, /Codex, Grok Build and Cursor CLI hooks receive the reply on their input/)
+  assert.match(text, /keeps only the reply's closing question/)
+  assert.doesNotMatch(text, /ignore prompts, tool inputs/)
+  assert.match(text, /read only to tell a board command or a board delivery from the person's own words/)
+  assert.match(text, /only if those text parts, with the status, fit in 1 MB/)
+  assert.doesNotMatch(text, /whole message fits in 1 MB/)
+  assert.match(text, /until a later work event closes it or the session ends/)
+})
+
 test('the check stops at the discovery deadline when that comes before its 2 s', () => {
   let at = 1_000
   const given = []
@@ -2240,9 +2289,9 @@ test('two files that report one file number are taken as one, and SECURITY.md na
 
 test('every line that starts the page server writes the board script directly before --serve-child', () => {
   const source = readFileSync(new URL('../scripts/board-cli.ts', import.meta.url), 'utf8')
-  const starts = source.split('\n').filter(line => /\b(?:windowsStart|spawn)\(/.test(line) && line.includes("'--serve-child'"))
+  const starts = source.split('\n').filter(line => /\b(?:windowsStart|spawn|startOwnAsync)\(/.test(line) && line.includes("'--serve-child'"))
   assert.equal(starts.length, 2, starts.join('\n'))
-  for (const line of starts) assert.match(line, /\bscript, '--serve-child'/, line)
+  for (const line of starts) assert.match(line, /\bscript, \[?'--serve-child'/, line)
   // The two words as those lines write them are what the hook accepts.
   const place = homeFor()
   const { script } = boardAt(place)
@@ -2603,7 +2652,11 @@ const denyRead = file => {
   return () => { execFileSync(join(system, 'icacls.exe'), [file, '/remove:d', `*${sid}`], options) }
 }
 
-const approvalPageDom = async ({ html, approvals, post }) => {
+// `boardAnswer`: what the board answers the page's board request instead of the board, when it returns one (a real
+// server's answer, #2141). The page's window.close() calls are counted; this window refuses them, as a browser tab with
+// history does, so the page stays to be read.
+const approvalPageDom = async ({ html, approvals, post, boardAnswer }) => {
+  let closes = 0
   const nodes = new Map()
   const matches = (node, selector) => {
     if (selector.includes(',')) return selector.split(',').some(part => matches(node, part.trim()))
@@ -2701,12 +2754,14 @@ const approvalPageDom = async ({ html, approvals, post }) => {
     URLSearchParams,
     navigator: {},
     crypto: { randomUUID: () => 'synthetic-page-id' },
-    window: { confirm: () => true, isSecureContext: true, location: { reload: () => {} } },
+    window: { confirm: () => true, isSecureContext: true, location: { reload: () => {} }, close: () => { closes += 1 } },
     Date: { now: () => 1 },
     setTimeout: (run, ms) => { if (run.name === 'refresh') scheduled = run; return 1 },
     clearTimeout: () => {},
     fetch: (target, options = {}) => {
       const task = (async () => {
+        const told = target.startsWith('/api/board') ? boardAnswer?.() : undefined
+        if (told) return { ok: true, status: 200, headers: { get: () => '' }, json: async () => told }
         if (target.startsWith('/api/board')) return { ok: true, status: 200, headers: { get: () => 'W/"s"' }, json: async () => ({ model, approvals: currentApprovals, now: 1 }) }
         if (target === '/api/agents') return { ok: true, status: 200, json: async () => ({ rows: [] }) }
         const req = { path: target, method: options.method, body: options.body ? JSON.parse(options.body) : {} }
@@ -2729,9 +2784,173 @@ const approvalPageDom = async ({ html, approvals, post }) => {
     node: get,
     requests,
     board: () => get('board'),
+    closes: () => closes,
     redraw: async nextApprovals => { currentApprovals = nextApprovals; scheduled?.(); await settle() },
   }
 }
+
+// #2141 rows 24, 25, 27 to 29: a tab that another page took over closes itself; nothing else is told it moved falsely.
+const plainPage = (board, id) => ({ origin: board.origin, 'x-board-page': id, 'x-board-visible': '1' })
+const NO_SUCH_CARD = { id: 'synthetic-no-card', turn: 't', state: 'shown' }
+
+test('a superseded tab closes itself', { timeout: 60_000 }, async t => {
+  // The page markup: the browser offers no translation of the board, so its words stay its own.
+  for (const isLan of [false, true]) {
+    const html = servePage(EN, 'synthetic', isLan)
+    assert.match(html, /<html\b[^>]*\btranslate="no"/, 'the html element says translate="no"')
+    assert.ok(html.includes('<meta name="google" content="notranslate">'), 'the notranslate meta is in the head')
+  }
+  clearOfMinute(t, 10_000)
+  const board = await startBoard({ holdMs: 30_000, isWatched: true })
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-older'))).status, 200)
+  // The older page's request is waiting when a newer page asks: it is told at once that it was superseded.
+  const { waiting } = await waitOn(board, { headers: plainPage(board, 'p-older') })
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-newer'))).body.moved, undefined)
+  const told = await (await waiting).json()
+  assert.deepEqual(told, { moved: true, superseded: true })
+  // Its next request is told the same.
+  assert.deepEqual((await board.call('/api/board', undefined, plainPage(board, 'p-older'))).body, { moved: true, superseded: true })
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-newer'))).body.moved, undefined)
+  // The page told so calls window.close() once; the browser refuses here, and the moved line stays.
+  const dom = await approvalPageDom({ html: servePage(EN, 'synthetic', false), boardAnswer: () => told })
+  await dom.redraw(undefined)
+  assert.equal(dom.closes(), 1)
+  assert.ok(dom.node('main').textContent.includes(EN.serveMoved), dom.node('main').textContent)
+})
+
+test('a tab of a replaced board server stays open', async () => {
+  const board = await startBoard()
+  const tab = plainPage(board, 'p-replaced-server')
+  assert.equal((await board.call('/api/board', undefined, tab)).status, 200)
+  // A newer build asks this server to close for it: the open tab is told the board moved, with no word of a newer page.
+  assert.equal((await board.call('/api/close', { moved: true })).status, 200)
+  const told = (await board.call('/api/board', undefined, tab)).body
+  assert.deepEqual(told, { moved: true })
+  // The page shows the moved line and does not close itself: #2146 reloads it in place.
+  const dom = await approvalPageDom({ html: servePage(EN, 'synthetic', false), boardAnswer: () => told })
+  await dom.redraw(undefined)
+  assert.equal(dom.closes(), 0)
+  assert.ok(dom.node('main').textContent.includes(EN.serveMoved), dom.node('main').textContent)
+})
+
+test('a late poll from a page that left is told it was superseded, and a newer page keeps its place and secret', async () => {
+  const board = await startBoard()
+  const left = await openPage(board, { pageId: 'p-left' })
+  assert.equal((await board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': 'p-left' })).status, 200)
+  // Its late poll: told it was superseded, so a page restored under that id closes rather than takes the board.
+  assert.deepEqual((await board.call('/api/board', undefined, left.headers)).body, { moved: true, superseded: true })
+  const newer = await openPage(board, { pageId: 'p-after-left' })
+  assert.deepEqual((await board.call('/api/board', undefined, left.headers)).body, { moved: true, superseded: true })
+  assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined)
+  assert.equal((await newer.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409)
+})
+
+test('a page this board never saw, holding an unknown secret, is told it was superseded and leaves the keyed page in place', async () => {
+  const board = await startBoard()
+  const keyed = await openPage(board, { pageId: 'p-keyed' })
+  const stranger = { ...plainPage(board, 'p-never-seen'), 'x-board-approve': 'synthetic-unknown-secret-0000000000' }
+  assert.deepEqual((await board.call('/api/board', undefined, stranger)).body, { moved: true, superseded: true })
+  assert.equal((await board.call('/api/board', undefined, keyed.headers)).body.moved, undefined)
+  assert.equal((await keyed.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409)
+})
+
+test('a tab of a replaced server stays open while a tab another page took over closes itself', async () => {
+  const board = await startBoard()
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-taken-over'))).status, 200)
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-current'))).status, 200)
+  // The older tab, taken over by a newer one on the same board, closes itself.
+  const superseded = (await board.call('/api/board', undefined, plainPage(board, 'p-taken-over'))).body
+  const taken = await approvalPageDom({ html: servePage(EN, 'synthetic', false), boardAnswer: () => superseded })
+  await taken.redraw(undefined)
+  assert.equal(taken.closes(), 1)
+  // Then a newer build replaces this server: the current tab is told the board moved, and stays.
+  assert.equal((await board.call('/api/close', { moved: true })).status, 200)
+  const replaced = (await board.call('/api/board', undefined, plainPage(board, 'p-current'))).body
+  assert.deepEqual(replaced, { moved: true })
+  const stays = await approvalPageDom({ html: servePage(EN, 'synthetic', false), boardAnswer: () => replaced })
+  await stays.redraw(undefined)
+  assert.equal(stays.closes(), 0)
+  assert.ok(stays.node('main').textContent.includes(EN.serveMoved), stays.node('main').textContent)
+})
+
+// The board's clock moved ahead, as across a computer's sleep: the forget pass and the secrets read Date.now, and
+// this in-process board shares it, so the 5-minute forget window needs no wait and no test option (#2141).
+const withClockAhead = async body => {
+  const realNow = Date.now
+  let ahead = 0
+  Date.now = () => realNow() + ahead
+  try { return await body(ms => { ahead += ms }) } finally { Date.now = realNow }
+}
+// More pages than the forget pass's bound of 32, and longer asleep than its 5 minutes.
+const FILLER_PAGES = 33
+const ASLEEP_MS = 6 * 60_000
+const fillerPages = async board => {
+  for (let at = 0; at < FILLER_PAGES; at++) assert.equal((await board.call('/api/board', undefined, plainPage(board, `p-old-${at}`))).status, 200)
+}
+
+// The Allow and Deny buttons a page draws for its approvals.
+const approvalButtons = dom => {
+  const walk = node => [node, ...node.childNodes.flatMap(walk)]
+  return walk(dom.board()).filter(node => node.tag === 'button' && [EN.approvalAllow, EN.approvalDeny].includes(node.textContent)).map(node => node.textContent)
+}
+
+test('a page back from sleep after its approval secret lapsed is not told it moved', async () => {
+  // The secret lapses after 60 s, well inside the sleep; the request stays on the board throughout.
+  const board = await startBoard({ secretMs: 60_000, drawMs: 30_000, pressMs: 60_000 })
+  const html = servePage(EN, 'synthetic', false)
+  const command = 'npm run synthetic-asleep'
+  await withClockAhead(async sleep => {
+    await fillerPages(board)
+    const slept = await openPage(board, { pageId: 'p-slept' })
+    runHook(board, request(command))
+    // Before the sleep the newest keyed page draws the request with its Allow and Deny.
+    assert.equal((await slept.show(command)).canPress, true)
+    assert.deepEqual(approvalButtons(await approvalPageDom({ html, approvals: await slept.look() })), [EN.approvalAllow, EN.approvalDeny])
+    sleep(ASLEEP_MS)
+    // An older tab wakes first: it is told it moved, and its request runs the forget pass over the silent pages.
+    assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-0'))).body.moved, true)
+    // The newest page comes back with its lapsed secret: it is still the board's page and gets the board, and the
+    // request is drawn without Allow or Deny, since its secret no longer answers.
+    const back = await board.call('/api/board', undefined, slept.headers)
+    assert.equal(back.status, 200)
+    assert.equal(back.body.moved, undefined, JSON.stringify(back.body))
+    assert.ok(back.body.model, 'the page gets the board')
+    const card = back.body.approvals?.cards?.find(one => one.command === command)
+    assert.ok(card, JSON.stringify(back.body.approvals))
+    assert.equal(card.canPress, false)
+    assert.equal(card.note, EN.approvalNoSecret)
+    const asleep = await approvalPageDom({ html, approvals: back.body.approvals })
+    assert.ok(asleep.board().textContent.includes(command), 'the request is drawn')
+    assert.deepEqual(approvalButtons(asleep), [])
+    assert.equal((await board.call('/api/board', undefined, slept.headers)).body.moved, undefined)
+  })
+})
+
+test('a dropped page that comes back after a newer one is still superseded', async () => {
+  for (const isNewerSince of [true, false]) {
+    // Secrets outlive the sleep here, so only the order of the pages decides.
+    const board = await startBoard({ secretMs: 60 * 60_000 })
+    await withClockAhead(async sleep => {
+      await fillerPages(board)
+      const dropped = await openPage(board, { pageId: 'p-dropped' })
+      // Already older: the newer page asked before the dropped one fell silent.
+      let newer = isNewerSince ? null : await openPage(board, { pageId: 'p-newer' })
+      sleep(ASLEEP_MS)
+      // The forget pass runs on a request: an older tab's (told it moved), or the newer page's own.
+      if (newer === null) assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-0'))).body.moved, true)
+      else assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined)
+      // A newer page asked since.
+      newer ??= await openPage(board, { pageId: 'p-newer' })
+      // The dropped page comes back, without a secret and then with its old one: moved both times.
+      const label = isNewerSince ? 'a newer page asked since' : 'it was already older'
+      assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-dropped'))).body.moved, true, label)
+      assert.equal((await board.call('/api/board', undefined, dropped.headers)).body.moved, true, label)
+      // The newer page keeps its place and its secret.
+      assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined, label)
+      assert.equal((await newer.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409, label)
+    })
+  }
+})
 
 test('switching approvals off writes the off marker, sets isOff and stops the hook', async () => {
   const board = await startBoard()

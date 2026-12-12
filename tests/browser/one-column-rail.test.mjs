@@ -58,6 +58,7 @@ test('at 1280x800 there is one work column and no summary column', { timeout: 18
     const board = new BoardPage(page)
     await page.setViewportSize({ width: 1280, height: 800 })
     await board.open(await startServer())
+    await board.openView('all')
     await board.question('Retry upload with backoff').waitFor({ state: 'visible' })
     await board.task('Build export worker').waitFor({ state: 'visible' })
 
@@ -100,6 +101,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     const board = new BoardPage(page)
     await page.setViewportSize({ width: 1440, height: 900 })
     await board.open(await startServer())
+    await board.openView('all')
     await board.question('Retry upload with backoff').waitFor({ state: 'visible' })
     await board.task('Build export worker').waitFor({ state: 'visible' })
 
@@ -307,7 +309,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     await page.setViewportSize({ width: 1440, height: 900 })
 
     // Shrinking from 1440px to 1300px moves the selected task inline and preserves draft, focus, and caret.
-    await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+    await board.openView('all', 'stopped')
     await board.openTask('Verify stopped draft persistence')
     await page.locator('#detail-rail textarea[data-key]').waitFor({ state: 'visible' })
     await page.locator('#detail-rail textarea[data-key]').fill('draft keep caret')
@@ -338,7 +340,7 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
     const md = FIXTURE_MD()
     writeProgress(progress, md)
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.route('**/api/board', async route => {
+    const allowSend = async route => {
       let response
       try { response = await route.fetch({ maxRetries: 0 }) } catch (error) {
         if (/disposed|closed|aborted/i.test(String(error?.message ?? error))) return
@@ -346,11 +348,13 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
       }
       if (response.status() === 304) { await route.fulfill({ response }).catch(() => undefined); return }
       const body = await response.json()
-      for (const row of [...(body.model?.stopped ?? []), ...(body.model?.idle ?? []), ...(body.model?.groups ?? []).flatMap(group => group.rows)]) {
+      for (const row of [...(body.items ?? []), ...(body.model?.stopped ?? []), ...(body.model?.idle ?? []), ...(body.model?.groups ?? []).flatMap(group => group.rows)]) {
         if (row.title === 'Verify stopped draft persistence') row.send = 'send'
       }
       await route.fulfill({ response, json: body }).catch(() => undefined)
-    })
+    }
+    await page.route('**/api/board', allowSend)
+    await page.route('**/api/item?shelf=stopped', allowSend)
     const sends = []
     await page.route('**/api/act', async route => {
       const payload = route.request().postDataJSON()
@@ -360,7 +364,7 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
     })
     const board = new BoardPage(page)
     await board.open(await startServer())
-    await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+    await board.openView('all', 'stopped')
     await board.openTask('Verify stopped draft persistence')
     const box = page.locator('#detail-rail textarea[data-key]')
     await box.waitFor({ state: 'visible' })

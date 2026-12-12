@@ -1,5 +1,6 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
+import { boardItems } from './board'
 import type { PendingTurn } from './board'
 import { parseProgress, STALE_MS } from './parse'
 import { parseQuestions } from './questions'
@@ -18,12 +19,13 @@ export type BoardCounts = {
 // What the store holds for the board to count queued answers by; the page builds the same shape from its server.
 export type QueuedMessaging = NonNullable<Parameters<typeof serveModel>[5]>
 
-const pageView = (view: View, pending: readonly PendingTurn[], s: Strings, now: number, messaging?: QueuedMessaging) =>
+export const currentBoardModel = (view: View, pending: readonly PendingTurn[], s: Strings, now: number, messaging?: QueuedMessaging, sendable?: ReadonlySet<string>) =>
   serveModel(view, pending, s, new Set(), false, messaging, false, {
     now,
     repoOf: () => null,
     versions: { board: '', package: null },
     unreadable: [],
+    sendable,
   })
 
 // Single counting source for Needs you and Working now across the page, the terminal board and --status (#832).
@@ -34,12 +36,12 @@ export const boardCounts = (
   now = view.now,
   messaging?: QueuedMessaging,
 ): BoardCounts => {
-  const model = pageView(view, pending, s, now, messaging)
+  const model = currentBoardModel(view, pending, s, now, messaging)
 
   const queued = model.view!.needs.handled.length
 
   return {
-    needs: Math.max(0, model.view!.n - queued),
+    needs: model.view!.needs.cards.filter(card => !model.view!.needs.handled.includes(card.key)).length,
     queued,
     working: model.view!.working.length,
   }
@@ -70,13 +72,22 @@ export const boardStatus = (
   return s.boardStatusLine(counts.needs, counts.working) + (counts.queued > 0 ? ` · ${s.boardQueuedCount(counts.queued)}` : '')
 }
 
-// The Claude Code pane's view with the questions whose answer is queued for the session's next turn taken out of its
-// waiting count and counted as queued (#1296): the same question cards the page lists as handled. The pane counts
-// questions only, so a stuck row the page counts is left as it was. With nothing queued the view is returned as it is.
+// Project the shared card order and shelves back onto the pane's native question controls.
 export const withQueuedAnswers = (view: View, pending: readonly PendingTurn[], s: Strings, messaging: QueuedMessaging | undefined): View => {
-  if (messaging === undefined || !messaging.messages.some(one => one.from === 'board')) return view
-  const page = pageView(view, pending, s, view.now, messaging).view!
+  const page = currentBoardModel(view, pending, s, view.now, messaging).view!
   const handled = new Set(page.needs.handled)
-  const queued = page.needs.cards.filter(card => card.kind === 'question' && handled.has(card.key)).length
-  return queued === 0 ? view : { ...view, overview: { ...view.overview, waiting: Math.max(0, view.overview.waiting - queued), queued } }
+  const asks = new Map(boardItems(view, pending, false, true).flatMap(item => item.type === 'ask' ? [[item.key, item.ask] as const] : []))
+  const waiting = page.needs.cards.flatMap(ref => asks.get(ref.key) ?? [])
+  const older = page.needs.older.flatMap(ref => {
+    const ask = asks.get(ref.key)
+    return ask === undefined ? [] : ref.isAnswerableEarlier === true ? [ask] : [{ ...ask, ageStage: 'older' as const }]
+  })
+  const waitingOthers = page.needs.waitingOthers.flatMap(ref => asks.get(ref.key) ?? [])
+  const handledQuestions = page.needs.cards.filter(ref => handled.has(ref.key)).flatMap(ref => asks.get(ref.key)?.key ?? [])
+  const top = waiting.find(item => !handledQuestions.includes(item.key))
+  const focus = view.focus?.type === 'ask' || view.focus === null || top?.isApproval === true
+    ? (top === undefined ? null : { type: 'ask' as const, item: top })
+    : view.focus
+  const queued = [...handled].filter(key => asks.has(key)).length
+  return { ...view, focus, waiting, waitingOthers, ...(handledQuestions.length > 0 ? { handledQuestions } : {}), reminder: [], older, overview: { ...view.overview, waiting: waiting.length - queued, ...(queued > 0 ? { queued } : {}) } }
 }

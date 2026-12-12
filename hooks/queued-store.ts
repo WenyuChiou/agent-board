@@ -1,4 +1,4 @@
-import { expireMailboxes, MAILBOX_CAP, mailboxId, shownWake } from './hook-messages'
+import { expireMailboxes, heldWakes, MAILBOX_CAP, mailboxId, shownWake, type TurnsOfSession } from './hook-messages'
 import { FINISHED_KEEP_COUNT, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageId, messageText, OPEN_CAP, pruneMessages, ROUTE_LINES, shownMessage, STORED_LINE_OF, SURFACE_IDS, textHash } from './messaging'
 import type { Connection, Message, MessageState, RouteLine } from './messaging'
 import { addressKey } from './receiver'
@@ -11,6 +11,8 @@ import { sha256 } from './sha256'
 export const isClaimRef = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{12}$/.test(value)
 // A turn number an Antigravity hook counted for its conversation (#1396).
 export const isTurnNumber = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0
+// A Stop count saved on a woken message: positive turn number, or 0 for a pre-folder Stop with no start line (#2116).
+export const isWakeStop = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 // The message store as it is written to disk (#1860): a route line 0.25.1 cannot read is saved as the older line it replaces,
 // with the line itself in `routeLine` (STORED_LINE_OF), so a typed install of 0.25.1 still reads the store.
 export const storedMessageState = (state: MessageState): MessageState => ({
@@ -37,12 +39,15 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
   for (const one of messages) {
     messageId(one.id)
     if (one.framingNonce !== undefined && (typeof one.framingNonce !== 'string' || !/^[0-9a-f]{32}$/.test(one.framingNonce)) || one.awaitsAck !== undefined && typeof one.awaitsAck !== 'boolean') throw new Error('INVALID_MESSAGE_STORE')
-    if (one.attempted !== undefined && !(Number.isFinite(one.attempted) && one.attempted > 0) || one.woke !== undefined && !(Number.isFinite(one.woke) && one.woke > 0) || one.wakeAfter !== undefined && !isTurnNumber(one.wakeAfter)) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.attempted !== undefined && !(Number.isFinite(one.attempted) && one.attempted > 0) || one.woke !== undefined && !(Number.isFinite(one.woke) && one.woke > 0) || one.wakeAfter !== undefined && !isWakeStop(one.wakeAfter)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.ref !== undefined && !isClaimRef(one.ref) || one.redelivered !== undefined && !(Number.isInteger(one.redelivered) && one.redelivered >= 1 && one.redelivered <= MAILBOX_REDELIVERIES)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.answers !== undefined && !isAnswersId(one.answers) || one.boundTurn !== undefined && !isHostTurn(one.boundTurn)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.hasAccepted !== undefined && typeof one.hasAccepted !== 'boolean' || one.awaitsStart !== undefined && one.awaitsStart !== true) throw new Error('INVALID_MESSAGE_STORE')
-    if (one.leftAt !== undefined && !Number.isFinite(one.leftAt) || one.heldSince !== undefined && !Number.isFinite(one.heldSince)) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.wordsUntil !== undefined && !(Number.isFinite(one.wordsUntil) && one.wordsUntil > 0)) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.leftAt !== undefined && !Number.isFinite(one.leftAt) || one.lapsedAt !== undefined && !Number.isFinite(one.lapsedAt) || one.heldSince !== undefined && !Number.isFinite(one.heldSince) || one.holdUntil !== undefined && !(Number.isFinite(one.holdUntil) && one.holdUntil > 0)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.line !== undefined && !ROUTE_LINES.includes(one.line) || one.wake !== undefined && one.wake !== 'sent' && one.wake !== 'failed') throw new Error('INVALID_MESSAGE_STORE')
+    if (one.wakeError !== undefined && (one.wake !== 'failed' || typeof one.wakeError !== 'string')) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.wakeError !== undefined) messageId(one.wakeError)
     if (one.surface !== undefined && (typeof one.surface !== 'string' || one.surface === '' || /[\r\n]/.test(one.surface))) throw new Error('INVALID_MESSAGE_STORE')
     messageId(one.target)
     messageId(one.turn)
@@ -64,6 +69,7 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
       if (one.hostTurn !== undefined && !isHostTurn(one.hostTurn)) throw new Error('INVALID_MESSAGE_STORE')
       if (one.folderDigest !== undefined && (typeof one.folderDigest !== 'string' || !/^[0-9a-f]{64}$/.test(one.folderDigest)) || one.mcpOwner !== undefined && (typeof one.mcpOwner !== 'string' || !/^[1-9][0-9]*:[^\r\n\0]{1,100}$/.test(one.mcpOwner)) || one.mcpLeaseUntil !== undefined && !Number.isFinite(one.mcpLeaseUntil) || one.contested !== undefined && typeof one.contested !== 'boolean') throw new Error('INVALID_MESSAGE_STORE')
       if (one.busySeq !== undefined && !isTurnNumber(one.busySeq)) throw new Error('INVALID_MESSAGE_STORE')
+      if (one.isBusyUnknown !== undefined && one.isBusyUnknown !== true) throw new Error('INVALID_MESSAGE_STORE')
     }
     if (new Set(saved.mailboxes.map(one => one.id)).size !== saved.mailboxes.length) throw new Error('INVALID_MESSAGE_STORE')
   }
@@ -74,16 +80,20 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
 // running page has those), the mailboxes still open at `now`, and each message as anyone but its receiver sees it.
 // The surface itself stays off the page; a message to a Codex desktop app conversation is marked, since it runs only once the
 // app has let go of the conversation and the page says so while it waits (#557).
-// isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows.
-export const shownMessages = (state: Pick<MessageState, 'messages' | 'mailboxes'>, isSidecarOn?: boolean) =>
+// A message to a closed Codex terminal session is marked too: its resume runs in the background until the receipt (#2037).
+// isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows; held: the ids an earlier wake
+// keeps waiting for the next turn (heldWakes), which needs the conversations' turn logs.
+export const shownMessages = (state: Pick<MessageState, 'messages' | 'mailboxes'>, isSidecarOn?: boolean, held: ReadonlySet<string> = new Set()) =>
   state.messages.map(one => {
     const { wake: _wake, ...shown } = shownMessage(one)
-    const wake = shownWake(one, isSidecarOn)
-    return { ...shown, ...(wake === undefined ? {} : { wake }), ...(isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true as const } : {}), ...(one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }
+    const wake = shownWake(one, isSidecarOn, held.has(one.id))
+    return { ...shown, ...(wake === undefined ? {} : { wake }), ...(isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true as const } : {}), ...(one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(one.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
   })
-export const queuedMessagingOf = (text: string, now: number) => {
+// turnsOfSession: the turn log reader, where the caller can read the messages folder, so a held message reads as held there
+// too (#1609); without it no message reads as held.
+export const queuedMessagingOf = (text: string, now: number, turnsOfSession?: TurnsOfSession) => {
   const state = expireMailboxes(parseMessageStore(text, now), now)
-  return { connections: [] as Connection[], mailboxes: state.mailboxes ?? [], messages: shownMessages(state) }
+  return { connections: [] as Connection[], mailboxes: state.mailboxes ?? [], messages: shownMessages(state, undefined, turnsOfSession === undefined ? undefined : heldWakes(state, now, turnsOfSession)) }
 }
 
 // The page's own messages folder for this progress.md, named by the rule of scripts/runtime-folder.ts

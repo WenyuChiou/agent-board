@@ -1,12 +1,13 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import { test as nodeTest } from 'node:test'
+import { after, test as nodeTest } from 'node:test'
+import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
 import { bundleFromDir, bundleFromRef } from '../scripts/bundle-text.mjs'
@@ -68,6 +69,17 @@ test('a malformed remembered Codex approval makes the connect state invalid', ()
     assert.match(result.stderr, /INVALID_CONNECT_STATE/)
     assert.deepEqual(JSON.parse(readFileSync(f.control, 'utf8')).codexApproval, approval)
   }
+}))
+
+test('a connect record with a flat Codex worker list loads as no record', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: ['synthetic-worker-command'] }))
+  assert.equal(f.run(f.request('status')).state.codexCommands, undefined)
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { 'relative/hooks.json': ['synthetic-worker-command'] } }))
+  const result = f.command(f.request('status'))
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /INVALID_CONNECT_STATE/)
 }))
 
 const dataRootHosts = f => {
@@ -152,7 +164,8 @@ const setupThenProbe = agent => withSetup(agent, ({ f, run, owned, before }) => 
     assert.equal(state.agents.find(one => one.agent === agent).hook, 'setup')
     const { text } = run('connect', lang).result
     assert.match(text, /managed by setup|由 setup 管理/)
-    assert.match(text, /Connected by the plugin: |由(?:外掛|插件)連?连?接：/)
+    // The plugin's own agents are named by the first line, so the reply does not list them again (#2359).
+    assert.doesNotMatch(text, /Connected by the plugin: |由(?:外掛|插件)連?连?接：/)
     assert.equal(state.problems.some(one => one.key === `missingBoard:${agent}` || agent === 'codex' && one.key === 'codex:approval'), false)
   }
   if (agent === 'grok') {
@@ -1411,6 +1424,295 @@ test('bundled tagged board adoption: exact seeded prior ownership still updates 
   assert.ok(!result.output.result.problems.some(problem => problem.key === `preserved:${result.board}`))
 }))
 
+// #2432: setup 0.25.1 wrote a board skill and a board script in its data folder for Codex and Antigravity. After the plugin
+// updated, the connect left both, so those agents' board command started the 0.25.1 build on a page of its own beside the
+// plugin's. Setup's skill stays setup's (#285); its unedited script takes the current build, so every copy runs one board.
+const SETUP_0_25_1 = ['0.25.1', '8ccb458bfde41ac5745ed10f3f1dad8e610462c4']
+const digest = text => createHash('sha256').update(text).digest('hex')
+const setupBoard = f => {
+  const script = join(f.home, '.agent-board', 'agent-board.mjs')
+  const current = readFileSync(script, 'utf8')
+  const cut = current.indexOf('\n') + 1
+  return { script, current, head: current.slice(0, cut), body: current.slice(cut) }
+}
+for (const [agent, skillPath] of [['codex', ['.agents', 'skills']], ['antigravity', ['.gemini', 'config', 'skills']]]) test(`after setup 0.25.1, a connect brings setup's board script to the current build, so the ${agent} skill runs it`, () => withSetup(agent, ({ f, run, setup }) => {
+  const { script, current, head, body } = setupBoard(f)
+  assert.equal(digest(body), digest(bundle), 'setup from this tree writes the current build')
+  const skillFile = join(f.home, ...skillPath, 'agent-board', 'SKILL.md')
+  const skill = readFileSync(skillFile, 'utf8')
+  assert.ok(skill.includes(script), "setup's skill runs setup's own script")
+  for (const mode of ['auto', 'connect']) {
+    writeFileSync(script, head + taggedBoard(...SETUP_0_25_1))
+    const output = run(mode)
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(current), `${mode}: setup's script now runs the current build`)
+    assert.equal(readFileSync(skillFile, 'utf8'), skill, `${mode}: setup's skill stays setup's`)
+    assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false, mode)
+    assert.equal(output.state.owned[script], undefined, `${mode}: the plugin does not take setup's script as its own`)
+  }
+  // Setup's next run reads the script as its own, and the plugin's remove leaves it.
+  setup('apply')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's next run")
+  run('remove')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "the plugin's remove")
+  assert.equal(readFileSync(skillFile, 'utf8'), skill)
+}))
+
+test("after setup 0.25.1 and a connect that updates its board script, setup's removal takes the script and nothing of the person's", () => withSetup('codex', ({ f, run, setup, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  // Setup 0.25.1's install: its script, and its record naming those bytes, in setup's own form.
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  writeFileSync(recordFile, `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`)
+  const notes = join(f.home, '.agent-board', 'my-notes.txt')
+  writeFileSync(notes, 'the person\'s own file in setup\'s folder\n')
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), 'the connect updates the script')
+  assert.equal(JSON.parse(readFileSync(recordFile, 'utf8')).files[script], digest(current), "setup's record names the bytes the connect wrote")
+  assert.equal(output.state.owned[script], undefined)
+  // Setup's removal may take the files its record lists and the record, and take its own hooks out of the config it names.
+  const saved = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const key = file => resolve(file).toLowerCase()
+  const setups = new Set([...Object.keys(saved.files), recordFile].map(key))
+  const before = snapshot(f.home)
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+  const after = snapshot(f.home)
+  assert.deepEqual(Object.keys(before).filter(file => !(file in after) && !setups.has(key(file))), [], "setup's removal takes no file of the person's")
+  assert.deepEqual(Object.keys(before).filter(file => file in after && after[file] !== before[file] && key(file) !== key(saved.config ?? '')), [], "setup's removal changes no other file")
+  assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
+}))
+
+test("a connect leaves setup's edited board script as it is and names it in one line", () => withSetup('codex', ({ f, run }) => {
+  const { script, head } = setupBoard(f)
+  const old = taggedBoard(...SETUP_0_25_1)
+  const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  const edits = [
+    head + old + '\n// Synthetic personal edit\n',
+    `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, port: 4000 })}\n${old}`,
+    `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, codexRoot: join(f.home, 'elsewhere') })}\n${old}`,
+    // A newer setup's hook version: hook workers of this build would refuse its hooks, so the copy is not this build's to take.
+    `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, hookVersion: 2 })}\n${old}`,
+  ]
+  for (const edited of edits) {
+    writeFileSync(script, edited)
+    const output = run('connect')
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(edited), 'the edited copy stays')
+    const named = output.result.problems.filter(problem => problem.key === `setupBoardKept:${script}`)
+    assert.deepEqual(named.map(problem => [problem.message, problem.args]), [['connectSetupBoardKept', [script]]])
+    assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
+  }
+}))
+
+test("a second setup writer that changes setup's board script while a connect updates it keeps its copy, and the next connect updates that copy", () => withSetup('codex', ({ f, env, run, recordFile }) => {
+  const { script, head, body } = setupBoard(f)
+  const old = taggedBoard(...SETUP_0_25_1)
+  const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
+  writeFileSync(script, head + old)
+  writeFileSync(recordFile, recorded(head + old))
+  // The second writer: setup 0.25.1 run again in Traditional Chinese, landing right after the connect read the script.
+  // Like setup, it writes the script and then its record.
+  const other = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${old}`
+  const intercept = join(f.home, 'intercept-second-setup-writer.mjs')
+  writeFileSync(intercept, `
+import fs from 'node:fs'
+import { resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ script, other, recordFile, record: recorded(other) })}
+const read = fs.readFileSync
+let held = false
+fs.readFileSync = function (file, ...rest) {
+  const text = read.call(this, file, ...rest)
+  if (!held && typeof file === 'string' && resolve(file).toLowerCase() === resolve(options.script).toLowerCase()) {
+    held = true
+    fs.writeFileSync(options.script, options.other)
+    fs.writeFileSync(options.recordFile, options.record)
+  }
+  return text
+}
+syncBuiltinESMExports()
+`)
+  const raced = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+  assert.equal(raced.status, 0, raced.stderr + raced.stdout)
+  const output = JSON.parse(raced.stdout)
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(other), "the second writer's copy stays")
+  const named = output.result.problems.filter(problem => problem.args?.includes(script))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${script}`, 'connectBoardFailed']])
+  assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
+  assert.equal(output.state.owned[script], undefined)
+  assert.equal(output.state.pending, undefined, 'no step is left for a later run to recover')
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(other), "the second writer's record stays")
+  const next = run('connect')
+  const updated = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${body}`
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(updated), "the next connect brings the second writer's copy to the current build, in its language")
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(updated), "and setup's record names it")
+  assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
+test("a connect that cannot read or write setup's board script names it in one line, and the next connect updates it", () => withSetup('codex', ({ f, env, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
+  // A preload refuses the connect's read of the script, or its write over the script, as a denied disk would.
+  for (const [failure, key, message] of [['read', 'unreadable', 'connectBoardReadFailed'], ['write', 'writeFailed', 'connectBoardFailed']]) {
+    writeFileSync(script, old)
+    writeFileSync(recordFile, recorded(old))
+    const intercept = join(f.home, `intercept-setup-board-${failure}.mjs`)
+    writeFileSync(intercept, `
+import fs from 'node:fs'
+import { resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ script, failure })}
+const isScript = file => typeof file === 'string' && resolve(file).toLowerCase() === resolve(options.script).toLowerCase()
+const denied = () => Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+const read = fs.readFileSync, rename = fs.renameSync
+fs.readFileSync = function (file, ...rest) {
+  if (options.failure === 'read' && isScript(file)) throw denied()
+  return read.call(this, file, ...rest)
+}
+fs.renameSync = function (from, to) {
+  if (options.failure === 'write' && isScript(to)) throw denied()
+  return rename.call(this, from, to)
+}
+syncBuiltinESMExports()
+`)
+    const failed = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+    assert.equal(failed.status, 0, failed.stderr + failed.stdout)
+    const output = JSON.parse(failed.stdout)
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(old), `${failure}: the script stays as it was`)
+    const named = output.result.problems.filter(problem => problem.args?.includes(script))
+    assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`${key}:${script}`, message]], failure)
+    assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, `${failure}: one line names it`)
+    assert.equal(output.state.pending, undefined, `${failure}: no step is left for a later run to recover`)
+    assert.deepEqual(readdirSync(join(f.home, '.agent-board')).filter(name => name.endsWith('.tmp')), [], `${failure}: no temporary file is left`)
+    // Setup's record takes the new bytes before the script does, and gets its own bytes back when the script's write fails.
+    assert.equal(readFileSync(recordFile, 'utf8'), recorded(old), `${failure}: setup's record names the old script again`)
+    const next = run('connect')
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(current), `${failure}: the next connect brings the script to the current build`)
+    assert.equal(readFileSync(recordFile, 'utf8'), recorded(current), `${failure}: setup's record names it`)
+    assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false, failure)
+  }
+}))
+
+// A preload that refuses the rename over `refused`, or writes `text` into `changed` right after the connect's first read of it.
+const recordIntercept = (f, name, { refused, changed, text }) => {
+  const file = join(f.home, `intercept-${name}.mjs`)
+  writeFileSync(file, `
+import fs from 'node:fs'
+import { resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ refused, changed, text })}
+const same = (file, other) => typeof file === 'string' && typeof other === 'string' && resolve(file).toLowerCase() === resolve(other).toLowerCase()
+const read = fs.readFileSync, rename = fs.renameSync
+let held = false
+fs.readFileSync = function (file, ...rest) {
+  const result = read.call(this, file, ...rest)
+  if (!held && same(file, options.changed)) { held = true; fs.writeFileSync(options.changed, options.text) }
+  return result
+}
+fs.renameSync = function (from, to) {
+  if (same(to, options.refused)) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+  return rename.call(this, from, to)
+}
+syncBuiltinESMExports()
+`)
+  return `--import=${pathToFileURL(file).href}`
+}
+
+test("a connect whose write of setup's record or script fails leaves setup's record as it was, so setup's removal still takes the old script", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
+  const { script, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const saved = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`
+  const another = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) }, note: 'another writer' }, null, 2)}\n`
+  const cases = [
+    ['the record write fails', { refused: recordFile }, recordFile, saved],
+    ['another writer changes the record after the connect read it', { changed: recordFile, text: another }, recordFile, another],
+    ['the script write fails', { refused: script }, script, saved],
+  ]
+  for (const [name, options, failed, expected] of cases) {
+    writeFileSync(script, old)
+    writeFileSync(recordFile, saved)
+    const result = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: recordIntercept(f, name.replace(/\W+/g, '-'), options) } })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const output = JSON.parse(result.stdout)
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(old), `${name}: the script stays as it was`)
+    assert.equal(readFileSync(recordFile, 'utf8'), expected, `${name}: setup's record holds its bytes as they were`)
+    const named = output.result.problems.filter(problem => problem.args?.some(arg => arg === script || arg === recordFile))
+    assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${failed}`, 'connectBoardFailed']], name)
+    assert.equal(output.state.pending, undefined, `${name}: no step is left for a later run to recover`)
+  }
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the old script")
+}))
+
+test("a connect whose script write lands but whose state save then fails keeps setup's record on the new bytes, so setup's removal takes the script", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
+  writeFileSync(script, old)
+  writeFileSync(recordFile, recorded(old))
+  // The rename over the script lands; the connect's next save of its own state (legacy-connect.json) is refused once.
+  const intercept = join(f.home, 'intercept-save-after-script.mjs')
+  writeFileSync(intercept, `
+import fs from 'node:fs'
+import { basename, resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ script })}
+const rename = fs.renameSync
+let isLanded = false, isRefused = false
+fs.renameSync = function (from, to) {
+  if (isLanded && !isRefused && typeof to === 'string' && basename(to) === 'legacy-connect.json') {
+    isRefused = true
+    throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+  }
+  const result = rename.call(this, from, to)
+  if (typeof to === 'string' && resolve(to).toLowerCase() === resolve(options.script).toLowerCase()) isLanded = true
+  return result
+}
+syncBuiltinESMExports()
+`)
+  const result = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const output = JSON.parse(result.stdout)
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), 'the script write landed')
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(current), "setup's record keeps the new bytes")
+  const named = output.result.problems.filter(problem => problem.args?.some(arg => arg === script || arg === recordFile))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${script}`, 'connectBoardFailed']], 'one line names the failed save')
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+}))
+
+test("a connect changes only the script's hash in setup's record, and changes nothing when the record names the script under another spelling", () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
+  const written = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`
+  // The person's own spacing and a number above JavaScript's safe range: a parse and a rewrite would change both.
+  const odd = written.replace('{\n', '{   "count" :  12345678901234567890123,\n\n').replace('\n}\n', '\n   }  \n')
+  writeFileSync(script, old)
+  writeFileSync(recordFile, odd)
+  run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), 'the script takes the current build')
+  assert.equal(readFileSync(recordFile, 'utf8'), odd.replace(entry(script, old), entry(script, current)), "only the script's hash changes")
+  // The same path with a `.` folder in it: setup's removal looks up the exact path, so this entry would not take the script.
+  const other = `${dirname(script)}${script.includes('\\') ? '\\' : '/'}.${script.includes('\\') ? '\\' : '/'}agent-board.mjs`
+  const spelled = written.replace(JSON.stringify(script), JSON.stringify(other))
+  writeFileSync(script, old)
+  writeFileSync(recordFile, spelled)
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(old), 'the script stays as it was')
+  assert.equal(readFileSync(recordFile, 'utf8'), spelled, 'the record stays as it was')
+  const named = output.result.problems.filter(problem => problem.args?.includes(script))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`setupBoardKept:${script}`, 'connectSetupBoardKept']])
+  assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
+}))
+
 const waitFor = async file => {
   const until = Date.now() + 8000
   while (!existsSync(file)) {
@@ -1637,7 +1939,8 @@ for (const phase of ['disable', 'intent']) test(`remove intent survives interrup
     assert.equal(existsSync(join(f.home, 'data-a', 'agent-board.mjs')), false)
     const enabled = f.run(f.request('connect'))
     assert.equal(enabled.state.disabled, false)
-    assert.ok(readFileSync(f.config, 'utf8').includes('progress-report.'))
+    // The connector's Codex hooks run the hook worker, whose SessionStart hook is only ours (#1838).
+    assert.ok(Object.hasOwn(JSON.parse(readFileSync(f.config, 'utf8')).hooks, 'SessionStart'))
   } finally {
     for (const held of [original, removing]) if (held && held.process.exitCode === null && held.process.signalCode === null) { held.process.kill('SIGKILL'); await held.exited }
   }
@@ -1702,7 +2005,7 @@ test('concurrent native connect and remove serialize their ownership and disable
   assert.equal(state.revision, 2)
   assert.equal(state.pending, undefined)
   const config = readFileSync(f.config, 'utf8')
-  assert.equal(config.includes('progress-report.'), !state.disabled)
+  assert.equal(Object.hasOwn(JSON.parse(config).hooks ?? {}, 'SessionStart'), !state.disabled)
   assert.equal(JSON.parse(config).private, f.foreign.private)
 }))
 
@@ -1744,9 +2047,9 @@ test('antigravity connect: the legacy connector writes the Antigravity report ho
     for (const part of [worker, f.progress, '--agent-status', 'antigravity', states[event], '--hook-event', event]) assert.ok(command.includes(part), `${event} lacks ${part}: ${command}`)
     if (event === 'Stop') {
       assert.equal(entries[1].type, 'command')
-      assert.equal(entries[1].timeout, 30)
+      assert.equal(entries[1].timeout, 14400)
       const waitCommand = generatedHookCommand(entries[1].command).text
-      for (const part of [worker, f.progress, '--agent-status', 'antigravity', 'waiting', '--hook-event', 'StopWait']) assert.ok(waitCommand.includes(part), `StopWait lacks ${part}: ${waitCommand}`)
+      for (const part of [worker, f.progress, '--agent-status', 'antigravity', 'waiting', '--hook-event', 'StopHold']) assert.ok(waitCommand.includes(part), `StopHold lacks ${part}: ${waitCommand}`)
     }
   }
   assert.ok(existsSync(join(f.home, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')))
@@ -1757,4 +2060,897 @@ test('antigravity connect: the legacy connector writes the Antigravity report ho
   assert.equal(removed['agent-board'], undefined)
   assert.deepEqual(removed['someone-else'], foreign['someone-else'])
   assert.ok(!existsSync(worker))
+}))
+
+// The connector's Codex hooks must hand a queued board message over at the turn start, as setup's do (#1838).
+const importTs = async path => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  try { return await import(path) } finally { resolver.deregister() }
+}
+
+test('a connector-wired Codex home hands a queued message over at its next turn start', () => fixture(async f => {
+  const session = 'synthetic-codex-connector-session'
+  const text = 'Synthetic connector hand-over text'
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  const commandOf = event => hooks[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+  const prompt = commandOf('UserPromptSubmit')
+  assert.ok(prompt, 'the connector wrote a UserPromptSubmit hook')
+
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
+    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'codex', session, 'cli', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'codex' && one.session === session)
+  const queued = queueMessage(enrolled, { id: 'SYNTHETIC-CODEX-1', target: target.id, turn: 'session', text }, 'board', target, now).state
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
+  const status = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8')).messages.find(one => one.id === 'SYNTHETIC-CODEX-1').status
+
+  const call = turn => spawnSync(prompt, { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: session, turn_id: turn, hook_event_name: 'UserPromptSubmit', cwd: f.home, prompt: 'Synthetic prompt', transcript_path: null, model: 'synthetic', permission_mode: 'default' }) })
+  // The board's store is in use at the first turn start: its lock names a live process (this test's), so the
+  // hand-over is deferred (#902). The worker keeps the board's stderr in its own log, so only the result shows it.
+  const lock = join(directory, 'server.lock')
+  writeFileSync(lock, String(process.pid))
+  const busy = call('synthetic-turn-1')
+  rmSync(lock)
+  assert.equal(busy.status, 0, busy.stderr)
+  assert.ok(!busy.stdout.includes(text), `a deferred turn start prints nothing of the message: ${busy.stdout}`)
+  assert.equal(status(), 'queued')
+  // The next turn starts with the store free. A slow store may defer it as well, by design; the turn after it then hands the message over.
+  let result = call('synthetic-turn-2')
+  assert.equal(result.status, 0, result.stderr)
+  if (status() !== 'accepted') {
+    assert.ok(!result.stdout.includes(text), `a deferred turn start prints nothing of the message: ${result.stdout}`)
+    result = call('synthetic-turn-3')
+    assert.equal(result.status, 0, result.stderr)
+  }
+  assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}`)
+  assert.equal(status(), 'accepted')
+  // The worker only delivers: the reporter beside it writes the session's block, so these runs wrote none (#1838).
+  assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
+  assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
+}))
+
+// A Codex home the connector wired before this change has the reporter alone on three events. After the upgrade the
+// worker runs first and the reporter still runs after it, so every turn still reaches the inbox and its summary (#1838).
+test('a Codex home the connector wired with the reporter alone keeps it beside the worker after an upgrade, and a turn end still reaches the inbox', () => fixture(async f => {
+  const { agentHooks } = await importTs('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32', folder = dirname(f.progress)
+  const old = agentHooks({ home: f.home, sep: isWindows ? '\\' : '/', isWindows, script: join(folder, isWindows ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), codexHome: join(f.home, '.codex'), grokHome: '', hermesHome: '', openclawHome: '' }).find(one => one.agent === 'codex' && one.label !== '')
+  writeFileSync(f.config, old.edit(JSON.stringify(f.foreign), false))
+  const reporters = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  for (const event of ['Stop', 'SessionEnd', 'UserPromptSubmit']) {
+    const reporter = reporters[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+    const group = hooks[event].find(one => one.hooks.some(hook => hook.command === reporter))
+    assert.ok(group, `${event} still runs the reporter`)
+    const commands = group.hooks.map(hook => hook.command)
+    assert.equal(commands.length, 2, `${event}: the worker, then the reporter`)
+    assert.match(commands[0], /progress-hook\.mjs|-EncodedCommand/, `${event}: the worker runs first`)
+    assert.equal(commands[1], reporter)
+    assert.equal(hooks[event].flatMap(one => one.hooks).filter(hook => hook.command === reporter).length, 1, `${event}: the reporter once`)
+  }
+  assert.deepEqual(Object.keys(hooks).sort(), ['SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'], 'the worker runs on the delivery events only: no plan list, no permission or interrupt event')
+  const stop = hooks.Stop.flatMap(group => group.hooks).map(hook => hook.command)
+  const ended = spawnSync(stop[stop.length - 1], { shell: true, cwd: f.home, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: 'synthetic-codex-upgrade-session', turn_id: 'synthetic-turn-1', hook_event_name: 'Stop', cwd: f.home, last_assistant_message: 'Synthetic answer', transcript_path: null }) })
+  assert.equal(ended.status, 0, ended.stderr)
+  assert.ok(readdirSync(join(folder, 'progress-inbox')).length > 0, 'the turn end left its record in the inbox')
+}))
+
+test('a hook of the person\'s own that runs a progress-hook.mjs of theirs stays through a Codex connect and its removal', () => fixture(async f => {
+  const own = 'node ./tools/progress-hook.mjs --hook-version 1 --hook-event UserPromptSubmit --agent codex --progress-file ./synthetic-progress.md'
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: own }] }] } }
+  writeFileSync(f.config, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const commands = JSON.parse(readFileSync(f.config, 'utf8')).hooks.UserPromptSubmit.flatMap(group => group.hooks).map(hook => hook.command)
+  assert.ok(commands.includes(own), 'connect keeps the person\'s hook')
+  assert.ok(commands.length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), mine)
+}))
+
+test('connecting a Codex home twice changes nothing, and removing it takes every hook of ours out', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const first = readFileSync(f.config, 'utf8')
+  f.run(f.request('connect'))
+  assert.equal(readFileSync(f.config, 'utf8'), first)
+  assert.ok(Object.keys(JSON.parse(first).hooks).length > 1)
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+}))
+
+// A personal hook is told from ours by what the connector wrote (its record, or what it would write now), never by its text (#1838).
+const lookalike = (agent, event) => `node ./tools/progress-hook.mjs eval(Buffer.from('eA==','base64').toString('utf8')) --hook-version 1 --hook-event ${event} --codex-event --agent ${agent} --progress-file ./synthetic-progress.md`
+
+test('a personal Codex hook carrying every worker mark and its own progress-hook.mjs stays through a Codex connect and its removal', () => fixture(async f => {
+  const prompt = lookalike('codex', 'UserPromptSubmit'), stop = lookalike('codex', 'Stop')
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: prompt }] }], Stop: [...f.foreign.hooks.Stop, { hooks: [{ type: 'command', command: stop }] }] } }
+  writeFileSync(f.config, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const connected = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  for (const [event, own] of [['UserPromptSubmit', prompt], ['Stop', stop]]) assert.ok(connected[event].flatMap(group => group.hooks).some(hook => hook.command === own), `${event}: the person's hook is kept`)
+  assert.ok(connected.UserPromptSubmit.flatMap(group => group.hooks).length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), mine)
+}))
+
+test('a Gemini hook that runs a progress-hook.mjs of the person\'s own is never touched by a connect or its removal', () => fixture(async f => {
+  mkdirSync(join(f.home, '.gemini'))
+  const settings = join(f.home, '.gemini', 'settings.json')
+  const own = lookalike('gemini', 'BeforeAgent')
+  const mine = { theme: 'synthetic', hooks: { BeforeAgent: [{ hooks: [{ type: 'command', command: own }] }] } }
+  writeFileSync(settings, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const connected = JSON.parse(readFileSync(settings, 'utf8')).hooks.BeforeAgent.flatMap(group => group.hooks).map(hook => hook.command)
+  assert.ok(connected.includes(own), 'connect keeps the person\'s hook')
+  assert.ok(connected.length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), mine)
+}))
+
+// Codex's hooks.json as an earlier connect that ran another Node would have left it, with the commands it would have recorded.
+const earlierConnect = async f => {
+  const { agentHooks, codexWorkerCommands } = await importTs('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32', folder = dirname(f.progress)
+  const context = { home: f.home, sep: isWindows ? '\\' : '/', isWindows, script: join(folder, isWindows ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), board: join(folder, 'agent-board.mjs'), codexHome: join(f.home, '.codex'), grokHome: '', hermesHome: '', openclawHome: '', node: isWindows ? 'C:\\synthetic\\other\\node.exe' : '/synthetic/other/node', progress: f.progress }
+  const earlier = agentHooks(context).find(one => one.agent === 'codex' && one.label !== '')
+  const workers = codexWorkerCommands(context)
+  assert.equal(workers.length, 4)
+  return { workers, config: earlier.edit(JSON.stringify(f.foreign), false) }
+}
+const commandsOf = config => Object.values(JSON.parse(config).hooks).flatMap(groups => groups.flatMap(group => group.hooks.map(hook => hook.command)))
+// The key the connect record holds a hooks.json under: the home's real path, with slashes, lower case on Windows.
+const recordKey = file => {
+  let folder = dirname(file)
+  try { folder = realpathSync.native(folder) } catch {}
+  const key = join(folder, basename(file)).replace(/\\/g, '/')
+  return process.platform === 'win32' ? key.toLowerCase() : key
+}
+// A second path to the same program: a hard link is nothing new for a virus scanner to read; a copy where the folders are on different drives.
+// The programs live outside the fixture folders, one private set for this run of the file. On a GitHub Windows runner
+// provjobd.exe opens the program file of each process that starts and still held the node.exe under node-c after that process
+// had ended, so the fixture's rmSync failed with EPERM (#2127, run 47011467715). after() removes the set; if the last test
+// ran one of them a moment before, the hold can make that fail too, and the folder is left for the runner's own cleanup.
+let nodeRoot
+const nodePrograms = new Set()
+after(() => {
+  if (nodeRoot === undefined) return
+  try { rmSync(nodeRoot, { recursive: true, force: true }) } catch (error) { if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error }
+})
+const nodeCopy = folder => {
+  nodeRoot ??= mkdtempSync(join(tmpdir(), 'legacy-connect-node-'))
+  const path = join(nodeRoot, folder, basename(process.execPath))
+  if (nodePrograms.has(path)) return path
+  mkdirSync(dirname(path))
+  try { linkSync(process.execPath, path) } catch { copyFileSync(process.execPath, path) }
+  nodePrograms.add(path)
+  return path
+}
+// A copied program can take a virus scanner more than a minute the first time it runs the connector.
+const runWithNode = (f, node, value) => {
+  const result = spawnSync(node, [f.script, '--legacy-connect-request', JSON.stringify(value)], { encoding: 'utf8', windowsHide: true, timeout: 240000, env: { ...process.env, HERMES_HOME: join(f.home, '.hermes') } })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  return JSON.parse(result.stdout)
+}
+// On Windows a command is PowerShell's encoded launch, so the worker's name is looked for in its decoded text too.
+const workersOf = file => commandsOf(readFileSync(file, 'utf8')).filter(command => command.replace(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/, (_, encoded) => Buffer.from(encoded, 'base64').toString('utf16le')).includes('progress-hook.mjs'))
+
+test('a Codex removal takes out a worker command an earlier connect recorded, though this connect would write it with another Node path', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  assert.deepEqual(Object.keys(state.codexCommands), [recordKey(f.config)], 'the record is kept per hooks.json')
+  assert.equal(state.codexCommands[recordKey(f.config)].length, 4, 'the connect recorded the four worker commands it wrote')
+  const earlier = await earlierConnect(f)
+  assert.ok(earlier.workers.every(command => !state.codexCommands[recordKey(f.config)].includes(command)), 'the earlier commands differ from today\'s')
+  writeFileSync(f.config, earlier.config)
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { [recordKey(f.config)]: earlier.workers } }))
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record goes with the hooks')
+}))
+
+test('with the connect record missing, a Codex worker command that differs from today\'s is left in place with its worker and board files', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const { codexCommands: _record, ...state } = JSON.parse(readFileSync(f.control, 'utf8'))
+  const earlier = await earlierConnect(f)
+  writeFileSync(f.config, earlier.config)
+  writeFileSync(f.control, JSON.stringify(state))
+  const { result } = f.run(f.request('remove'))
+  const left = commandsOf(readFileSync(f.config, 'utf8')).filter(command => command !== 'foreign-command')
+  assert.deepEqual([...left].sort(), [...earlier.workers].sort(), 'the reporters came out, the workers no record names stayed')
+  // The commands left still run these files, so they stay too, and the person is told.
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')), 'the worker file stays')
+  assert.ok(existsSync(join(folder, 'agent-board.mjs')), 'the board file stays')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
+test('reconnecting a Codex home after a second home connected with another Node replaces its old worker, and removal leaves none', () => fixture(async f => {
+  const other = join(f.home, 'node-b', basename(process.execPath))
+  mkdirSync(dirname(other))
+  // A hard link is a second path to the same program, with nothing new for a virus scanner to read; a copy where the folders are on different drives.
+  try { linkSync(process.execPath, other) } catch { copyFileSync(process.execPath, other) }
+  const homeB = join(f.home, 'codex-b'), configB = join(homeB, 'hooks.json')
+  mkdirSync(homeB)
+  writeFileSync(configB, JSON.stringify(f.foreign))
+  // A copied program can take a virus scanner more than a minute the first time it runs the connector.
+  const runWith = (node, value) => {
+    const result = spawnSync(node, [f.script, '--legacy-connect-request', JSON.stringify(value)], { encoding: 'utf8', windowsHide: true, timeout: 240000, env: { ...process.env, HERMES_HOME: join(f.home, '.hermes') } })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  // On Windows a command is PowerShell's encoded launch, so the worker's name is looked for in its decoded text too.
+  const decodedOf = command => command.replace(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/, (_, encoded) => Buffer.from(encoded, 'base64').toString('utf16le'))
+  const workersIn = file => commandsOf(readFileSync(file, 'utf8')).filter(command => decodedOf(command).includes('progress-hook.mjs'))
+  const folder = dirname(f.progress), worker = join(folder, 'progress-hook.mjs'), board = join(folder, 'agent-board.mjs')
+  const records = () => JSON.parse(readFileSync(f.control, 'utf8')).codexCommands
+  f.run(f.request('connect'))
+  runWith(other, f.request('connect', { dirs: { codex: homeB } }))
+  assert.deepEqual(Object.keys(records()).sort(), [recordKey(f.config), recordKey(configB)].sort(), 'each home has an entry of its own')
+  const first = workersIn(f.config)
+  runWith(other, f.request('connect'))
+  const second = workersIn(f.config)
+  assert.equal(second.length, 4, 'one worker command per event, no second set')
+  assert.ok(second.every(command => !first.includes(command)), 'the old workers are replaced by the new Node\'s')
+  assert.deepEqual(Object.keys(records()).sort(), [recordKey(f.config), recordKey(configB)].sort())
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the first home holds only the person\'s hooks')
+  assert.deepEqual(Object.keys(records()), [recordKey(configB)], 'the second home is still recorded')
+  assert.ok(existsSync(worker) && existsSync(board), 'the files the second home runs stay')
+  f.run(f.request('remove', { dirs: { codex: homeB } }))
+  assert.deepEqual(JSON.parse(readFileSync(configB, 'utf8')), f.foreign)
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record is gone')
+  assert.equal(existsSync(worker) || existsSync(board), false, 'with no hook left the files go')
+}))
+
+test('a person\'s hook that names our worker path keeps the worker files on removal and is never taken', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const worker = join(dirname(f.progress), 'progress-hook.mjs')
+  const mine = `node "${worker}" --personal`
+  const config = JSON.parse(readFileSync(f.config, 'utf8'))
+  config.hooks.Stop.push({ hooks: [{ type: 'command', command: mine }] })
+  writeFileSync(f.config, JSON.stringify(config))
+  f.run(f.request('connect'))
+  assert.ok(commandsOf(readFileSync(f.config, 'utf8')).includes(mine), 'connect keeps the person\'s hook')
+  const { result } = f.run(f.request('remove'))
+  assert.deepEqual(commandsOf(readFileSync(f.config, 'utf8')).filter(command => command !== 'foreign-command'), [mine], 'only the person\'s hook is left')
+  assert.ok(existsSync(worker) && existsSync(join(dirname(f.progress), 'agent-board.mjs')), 'the files the hook runs stay')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')))
+}))
+
+test('a removal keeps both files when the old hooks sit under a path with an apostrophe and the record is lost', () => fixture(async f => {
+  // A POSIX shell quotes an apostrophe as '\'' so the worker's path never appears in the command as one piece.
+  const progress = join(f.home, 'it\'s-data', 'progress.md')
+  f.run(f.request('connect', { progress }))
+  const { codexCommands: _record, ...state } = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify(state))
+  const { result } = runWithNode(f, nodeCopy('node-b'), f.request('remove', { progress }))
+  assert.equal(workersOf(f.config).length, 4, 'the workers no record names stayed')
+  const folder = dirname(progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')), 'the worker file stays')
+  assert.ok(existsSync(join(folder, 'agent-board.mjs')), 'the board file stays')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
+test('the same Codex home under another spelling reuses its record', () => fixture(async f => {
+  const home = join(f.home, '.codex')
+  // A link where there are links; on Windows the same folder in capitals.
+  let alias = home.toUpperCase()
+  if (process.platform !== 'win32') { alias = join(f.home, 'codex-link'); symlinkSync(home, alias) }
+  f.run(f.request('connect'))
+  runWithNode(f, nodeCopy('node-b'), f.request('connect', { dirs: { codex: alias } }))
+  assert.equal(workersOf(f.config).length, 4, 'one worker command per event, no second set')
+  assert.equal(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).length, 1, 'one entry for the one home')
+  runWithNode(f, nodeCopy('node-c'), f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'no worker is left')
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record is gone')
+}))
+
+test('a connect past the home limit fails Codex and leaves the state loadable', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const seed = (name, isLive) => Object.fromEntries(Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, name, `h${index}`, 'hooks.json'), command = `synthetic-worker-${index}`
+    if (isLive) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } }))
+    }
+    return [recordKey(file), [command]]
+  }))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  const homeNew = join(f.home, 'codex-new'), configNew = join(homeNew, 'hooks.json')
+  mkdirSync(homeNew)
+  writeFileSync(configNew, JSON.stringify(f.foreign))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: seed('live', true) }))
+  const { result } = f.run(f.request('connect', { dirs: { codex: homeNew } }))
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${configNew}`), 'Codex is named as not connected')
+  assert.equal(readFileSync(configNew, 'utf8'), JSON.stringify(f.foreign), 'its hooks.json is unwritten')
+  assert.equal(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).length, 64, 'no entry was dropped')
+  f.run(f.request('status'))
+  // With every file gone the same limit leaves room: the stale entries are cleared first.
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: seed('gone', false) }))
+  const again = f.run(f.request('connect', { dirs: { codex: homeNew } }))
+  assert.equal(again.result.problems.some(one => one.key === `writeFailed:${configNew}`), false)
+  assert.equal(workersOf(configNew).length, 4, 'Codex is connected')
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [recordKey(configNew)], 'the stale entries are gone')
+}))
+
+test('a reconnect of a hand-wired Codex home with the same Node, past the home limit, leaves the state loadable (#2118)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const wired = readFileSync(f.config, 'utf8')
+  assert.equal(workersOf(f.config).length, 4, 'the home holds today\'s worker commands')
+  const live = Object.fromEntries(Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, 'live', `h${index}`, 'hooks.json'), command = `synthetic-worker-${index}`
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } }))
+    return [recordKey(file), [command]]
+  }))
+  // The home is wired as a connect would wire it, but the record has no entry for it: 64 other live homes fill it.
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: live }))
+  const { result } = f.run(f.request('connect'))
+  assert.equal(readFileSync(f.config, 'utf8'), wired, 'the same Node leaves the hooks.json as it was')
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${f.config}`), 'Codex is named as not recorded')
+  f.run(f.request('status'))
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).sort(), Object.keys(live).sort(), 'no 65th entry was saved')
+}))
+
+test('a hand-wired Codex home the full record could not take keeps the worker and board files after the recorded homes are removed (#2118)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const live = Object.fromEntries(Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, 'live', `h${index}`, 'hooks.json'), command = `synthetic-worker-${index}`
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } }))
+    return [recordKey(file), [command]]
+  }))
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: live }))
+  const { result } = f.run(f.request('connect'))
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${f.config}`), 'the full record could not take the home')
+  // All but one recorded home are taken out (by hand, as their removals would leave the record), then the last one is removed.
+  const [lastKey, lastCommands] = Object.entries(live)[0]
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: { [lastKey]: lastCommands } }))
+  const removed = f.run(f.request('remove', { dirs: { codex: dirname(lastKey) } }))
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'no recorded home is left')
+  assert.equal(workersOf(f.config).length, 4, 'the unrecorded home still runs the worker')
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+  assert.ok(removed.result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+  // Once its own removal takes its hooks out, nothing runs the files and they go.
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'its hooks are taken out')
+  assert.equal(existsSync(join(folder, 'progress-hook.mjs')) || existsSync(join(folder, 'agent-board.mjs')), false, 'with no hook left the files go')
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexUnrecorded, undefined, 'the mark is gone')
+}))
+
+test('a hand-wired Codex home that neither the full record nor the full mark could take keeps the worker and board files after every known home is removed (#2118)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const homes = (name, command) => Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, name, `h${index}`, 'hooks.json')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: command(index) }] }] } }))
+    return file
+  })
+  const live = Object.fromEntries(homes('live', index => `synthetic-worker-${index}`).map((file, index) => [recordKey(file), [`synthetic-worker-${index}`]]))
+  // 64 other hand-wired homes already fill the mark: each still runs a progress-hook.mjs.
+  const marked = homes('marked', index => `node ./synthetic-${index}/progress-hook.mjs`).map(recordKey)
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: live, codexUnrecorded: marked }))
+  const { result } = f.run(f.request('connect'))
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${f.config}`), 'the full record could not take the home')
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexUnrecorded.length, 64, 'the mark stays within its limit')
+  // Every known home is taken out (by hand, as their removals would leave the state), then the last recorded one is removed.
+  const [lastKey, lastCommands] = Object.entries(live)[0]
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: { [lastKey]: lastCommands }, codexUnrecorded: undefined }))
+  const removed = f.run(f.request('remove', { dirs: { codex: dirname(lastKey) } }))
+  assert.equal(workersOf(f.config).length, 4, 'the home known nowhere still runs the worker')
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+  assert.ok(removed.result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
+const unreadableSkip = { skip: process.platform === 'win32' ? 'a test cannot deny a folder read on Windows without changing its access list' : process.getuid?.() === 0 ? 'root ignores the unreadable folder this test needs' : false }
+
+test('a recorded Codex home whose folder cannot be read keeps its entry through a connect and a removal of another home (#2119)', unreadableSkip, () => fixture(async f => {
+  const parent = join(f.home, 'locked'), homeA = join(parent, 'codex-a'), configA = join(homeA, 'hooks.json')
+  mkdirSync(homeA, { recursive: true })
+  writeFileSync(configA, JSON.stringify(f.foreign))
+  f.run(f.request('connect', { dirs: { codex: homeA } }))
+  const keyA = recordKey(configA)
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the first home is recorded')
+  assert.equal(workersOf(configA).length, 4, 'its hooks run the worker')
+  const folder = dirname(f.progress)
+  // Beside it, an entry whose folder is gone: that one clears.
+  const gone = join(f.home, 'gone', 'codex-g', 'hooks.json')
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { ...state.codexCommands, [gone]: ['synthetic-worker-gone'] } }))
+  chmodSync(parent, 0o000)
+  try {
+    f.run(f.request('connect'))
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).sort(), [keyA, recordKey(f.config)].sort(), 'the unreadable home keeps its entry beside the new one, and the gone one clears')
+    f.run(f.request('remove'))
+    assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the other home is taken out')
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the unreadable home is still recorded')
+    assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+  } finally {
+    chmodSync(parent, 0o755)
+  }
+}))
+
+test('a Codex home whose folder cannot be read keeps its own entry and the files its hooks run through its connect and its removal (#2119)', unreadableSkip, () => fixture(async f => {
+  const parent = join(f.home, 'locked'), homeA = join(parent, 'codex-a'), configA = join(homeA, 'hooks.json')
+  mkdirSync(homeA, { recursive: true })
+  writeFileSync(configA, JSON.stringify(f.foreign))
+  const dirs = { codex: homeA }
+  f.run(f.request('connect', { dirs }))
+  const keyA = recordKey(configA)
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the home is recorded')
+  const folder = dirname(f.progress)
+  chmodSync(parent, 0o000)
+  try {
+    f.run(f.request('connect', { dirs }))
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'a connect keeps its entry')
+    const { result } = f.run(f.request('remove', { dirs }))
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands ?? {}), [keyA], 'a removal keeps its entry')
+    assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+    assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+  } finally {
+    chmodSync(parent, 0o755)
+  }
+  assert.equal(workersOf(configA).length, 4, 'its hooks still run the worker')
+}))
+
+test('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const config = JSON.parse(readFileSync(f.config, 'utf8'))
+  const copied = workersOf(f.config)[0]
+  config.hooks.PostToolUse = [{ hooks: [{ type: 'command', command: copied }] }]
+  writeFileSync(f.config, JSON.stringify(config))
+  runWithNode(f, nodeCopy('node-b'), f.request('connect'))
+  const after = JSON.parse(readFileSync(f.config, 'utf8'))
+  assert.deepEqual(after.hooks.PostToolUse.flatMap(group => group.hooks).map(hook => hook.command), [copied], 'the copy stays under its own event')
+  assert.ok(!after.hooks.Stop.flatMap(group => group.hooks).some(hook => hook.command === copied), 'the reconnect replaced the managed events')
+  assert.ok(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands[recordKey(f.config)].includes(copied), 'the record keeps the copy the file still holds')
+  runWithNode(f, nodeCopy('node-c'), f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'no worker is left')
+}))
+
+test('a removal keeps the worker and board files while a Codex hook names the worker with escapes (#2120)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const folder = dirname(f.progress), worker = join(folder, 'progress-hook.mjs')
+  // The person rewrote the file by hand: our hooks are gone, and their own hook spells the worker's name with an escape.
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: `node ${worker} --personal` }] }] } }
+  const text = JSON.stringify(mine).replace('progress-hook.mjs --personal', 'progress-hook\\u002emjs --personal')
+  assert.ok(!text.includes('progress-hook.mjs') && JSON.stringify(JSON.parse(text)).includes('progress-hook.mjs'), 'only the parsed file names the worker')
+  writeFileSync(f.config, text)
+  const { result } = f.run(f.request('remove'))
+  assert.equal(readFileSync(f.config, 'utf8'), text, 'the person\'s file is left as it is')
+  assert.ok(existsSync(worker) && existsSync(join(folder, 'agent-board.mjs')), 'the files the hook runs stay')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
+test('a removal of a malformed hooks.json with recorded workers says Codex failed', () => withSetup('codex', async ({ f, run, recordFile }) => {
+  const record = readFileSync(recordFile, 'utf8')
+  unlinkSync(recordFile)
+  run('connect')
+  const earlier = await earlierConnect(f)
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { [recordKey(f.config)]: earlier.workers } }))
+  // Text that is not JSON and names neither the reporter nor the worker: only the record says it holds workers.
+  writeFileSync(f.config, 'not json {{{')
+  writeFileSync(recordFile, record)
+  const { result } = run('remove')
+  assert.ok(result.problems.some(one => one.key === `removeFailed:${f.config}`), 'the file is named as not taken out')
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [recordKey(f.config)], 'the entry is kept')
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'both files stay')
+}))
+
+test('failed connects never forget installed workers', lockSkip, () => fixture(async f => {
+  f.run(f.request('connect'))
+  const installed = workersOf(f.config)
+  assert.equal(installed.length, 4)
+  const lock = isLocked => process.platform === 'win32'
+    ? execFileSync('attrib', [isLocked ? '+R' : '-R', f.config])
+    : chmodSync(join(f.home, '.codex'), isLocked ? 0o555 : 0o755)
+  lock(true)
+  try {
+    for (const name of ['node-b', 'node-c', 'node-d', 'node-e']) runWithNode(f, nodeCopy(name), f.request('connect'))
+  } finally {
+    lock(false)
+  }
+  const kept = JSON.parse(readFileSync(f.control, 'utf8')).codexCommands[recordKey(f.config)]
+  assert.ok(installed.every(command => kept.includes(command)), 'the installed workers are still recorded')
+  assert.ok(kept.length <= 8, 'the failed connects\' commands do not pile up')
+  runWithNode(f, nodeCopy('node-f'), f.request('remove'))
+  assert.equal(workersOf(f.config).length, 0, 'none of the first connect\'s workers remain')
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+}))
+
+test('a setup takeover over a malformed Codex hooks.json keeps the connect record', () => withSetup('codex', async ({ f, run, recordFile }) => {
+  const record = readFileSync(recordFile, 'utf8')
+  unlinkSync(recordFile)
+  run('connect')
+  const earlier = await earlierConnect(f)
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { [recordKey(f.config)]: earlier.workers } }))
+  // Broken JSON that holds a worker and no reporter, while setup takes Codex over.
+  writeFileSync(f.config, `{"hooks": {"Stop": [{"hooks": [{"command": ${JSON.stringify(earlier.workers[0])}`)
+  writeFileSync(recordFile, record)
+  run('connect')
+  assert.deepEqual(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, { [recordKey(f.config)]: earlier.workers }, 'the entry is kept')
+  writeFileSync(f.config, earlier.config)
+  run('remove')
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the recorded workers came out with the other Node path')
+}))
+
+test('a connector-wired Codex turn start hands the message over and writes no block of its own, and its Stop reads the ACK', () => fixture(async f => {
+  const session = 'synthetic-codex-ack-session'
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  const workerOf = event => hooks[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
+    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'codex', session, 'cli', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'codex' && one.session === session)
+  mkdirSync(directory, { recursive: true })
+  const store = join(directory, 'messages.json')
+  writeFileSync(store, JSON.stringify({ version: 2, ...enrolled }))
+  const enqueue = id => writeFileSync(store, JSON.stringify({ version: 2, ...queueMessage(JSON.parse(readFileSync(store, 'utf8')), { id, target: target.id, turn: 'session', text: `Synthetic text of ${id}` }, 'board', target, Date.now()).state }))
+  const message = id => JSON.parse(readFileSync(store, 'utf8')).messages.find(one => one.id === id)
+  // Codex in a terminal: the first record of its history names the codex-tui originator, the only surface a Stop hands over on.
+  const transcript = join(f.home, `rollout-2026-11-26T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui' } }) + '\n')
+  const call = (event, input) => spawnSync(workerOf(event), { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: session, hook_event_name: event, cwd: f.home, transcript_path: null, ...input }) })
+  // A slow store may defer a hand-over by design; a later try hands the message over.
+  const handOver = (id, event, input) => {
+    let last
+    for (let attempt = 1; attempt <= 3 && message(id).status !== 'accepted'; attempt++) {
+      last = call(event, { turn_id: `synthetic-${id}-${attempt}`, ...input })
+      assert.equal(last.status, 0, last.stderr)
+    }
+    assert.equal(message(id).status, 'accepted', `${id} was handed over`)
+    return last
+  }
+  enqueue('SYNTHETIC-CODEX-START-1')
+  const started = handOver('SYNTHETIC-CODEX-START-1', 'UserPromptSubmit', { prompt: 'Synthetic prompt' })
+  assert.ok(started.stdout.includes('Synthetic text of SYNTHETIC-CODEX-START-1'), `the turn start prints the message: ${started.stdout}`)
+  // The next Stop continues the turn with a message of its own, and the Stop after it reads that message's ACK.
+  enqueue('SYNTHETIC-CODEX-STOP-1')
+  const stopped = handOver('SYNTHETIC-CODEX-STOP-1', 'Stop', { stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Synthetic answer' })
+  assert.ok(stopped.stdout.includes('Synthetic text of SYNTHETIC-CODEX-STOP-1'), `the Stop prints the message: ${stopped.stdout}`)
+  const acked = call('Stop', { turn_id: 'synthetic-ack-turn', stop_hook_active: true, transcript_path: transcript, last_assistant_message: `ACK ${message('SYNTHETIC-CODEX-STOP-1').nonce}
+Synthetic answer` })
+  assert.equal(acked.status, 0, acked.stderr)
+  assert.equal(message('SYNTHETIC-CODEX-STOP-1').status, 'acknowledged', 'the Stop read the ACK')
+  assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
+  assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
+}))
+
+// The Claude Code plugin's removal is /progress connect remove. When it takes the board script away, the page that script
+// served stops with it, as agent-board remove stops it, so no window is left on a board that is gone (#2146).
+test('a connector remove that takes the board script also stops the page that board served (#2146)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  const run = value => {
+    const result = f.command(value, { env })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  run(f.request('connect'))
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  // An ended page that no parent has reaped (a container whose first process reaps nothing) still takes signal 0; its
+  // state in /proc says it has ended.
+  const isAlive = () => {
+    try { process.kill(pid, 0) } catch { return false }
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
+  }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    const progress = readFileSync(f.progress, 'utf8')
+    run(f.request('remove'))
+    assert.ok(!existsSync(board), 'remove took the board script')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A child of the remove asks the page to close after the remove has replied.
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    assert.ok(!isAlive(), 'the page it served has stopped')
+    assert.ok(!existsSync(record), 'and its address record is gone')
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+  }
+}))
+
+// The remove's stop child runs in the temp folder, so a preload that the person's NODE_OPTIONS names by a relative path or a
+// bare package name must not be looked for there: it would fail the child before any board code runs (#2414), or load a file
+// that anyone who can write the temp folder put there (#2417). The worker runs in `work` and the temp folder is `tmp`, both
+// the test's own; `work` holds a harmless preload of each name, and `setup` puts into `tmp` what the child would find.
+const removeWithPreloads = async (f, options, setup) => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  const work = join(f.home, 'work')
+  const tmp = join(f.home, 'tmp')
+  mkdirSync(join(work, 'node_modules', 'synthetic-preload'), { recursive: true })
+  mkdirSync(tmp)
+  writeFileSync(join(work, 'preload.cjs'), ';\n')
+  writeFileSync(join(work, 'node_modules', 'synthetic-preload', 'index.js'), ';\n')
+  setup(tmp)
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  const isAlive = () => {
+    try { process.kill(pid, 0) } catch { return false }
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
+  }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    // Only the remove call has the person's options and the test's temp folder; the page started without them.
+    const removed = f.command(f.request('remove'), { env: { ...env, NODE_OPTIONS: options, TMPDIR: tmp, TMP: tmp, TEMP: tmp }, cwd: work })
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.ok(!existsSync(board), 'remove took the board script')
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    return { stopped: !isAlive(), recordGone: !existsSync(record) }
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+    // On Windows the stop child holds the temp folder as its working folder until it ends, so it is removed once it has.
+    for (const until = Date.now() + 30000; Date.now() < until;) { try { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(tmp)) break } catch {} await delay(200) }
+  }
+}
+
+test('a connector remove stops the board\'s page when NODE_OPTIONS names a relative preload that exists only in the worker\'s folder (#2414)', () => fixture(async f => {
+  const { stopped, recordGone } = await removeWithPreloads(f, '--require ./preload.cjs -r synthetic-preload', () => undefined)
+  assert.ok(stopped, 'the page it served has stopped')
+  assert.ok(recordGone, 'and its address record is gone')
+}))
+
+test('a connector remove\'s page stop loads no preload that its options name from a file in the temp folder (#2417)', () => fixture(async f => {
+  const marker = name => join(f.home, `marker-${name}`)
+  const plant = (file, name) => writeFileSync(file, `require('node:fs').writeFileSync(${JSON.stringify(marker(name))}, 'ran')\n`)
+  const { stopped, recordGone } = await removeWithPreloads(f, '--require ./preload.cjs -r synthetic-preload', tmp => {
+    plant(join(tmp, 'preload.cjs'), 'relative')
+    mkdirSync(join(tmp, 'node_modules', 'synthetic-preload'), { recursive: true })
+    plant(join(tmp, 'node_modules', 'synthetic-preload', 'index.js'), 'package')
+  })
+  assert.ok(stopped, 'the page it served has stopped')
+  assert.ok(recordGone, 'and its address record is gone')
+  assert.equal(existsSync(marker('relative')), false, 'a relative preload in the temp folder did not run')
+  assert.equal(existsSync(marker('package')), false, 'a package preload in the temp folder did not run')
+}))
+
+// The page stop that a connector remove hands to its child reads the removed board's address record and asks that port to
+// close. A record past 16 KiB is no record this board wrote and gets no request; the close goes only to the recorded port,
+// never through a redirect; a page that agreed to close but left its record has it removed. On Windows a record written by
+// hand fails the account and access list check (#2146).
+test('the removed board\'s page stop closes only a record of at most 16 KiB, never through a redirect, and removes the record a closed page left (#2146)', { skip: process.platform === 'win32' && 'a hand-written record fails the Windows access list check' }, () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  // The recorded port answers its first close with a redirect to a second port and later ones with 200, leaving the record
+  // in place; each request either one gets is printed.
+  const ports = spawn(process.execPath, ['-e', [
+    "const { createServer } = require('node:http')",
+    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\\n'); res.end('{}') })",
+    "other.listen(0, '127.0.0.1', () => {",
+    "  let closes = 0",
+    "  const page = createServer((req, res) => {",
+    "    process.stdout.write('page ' + req.method + ' ' + req.url + '\\n')",
+    "    if (closes++ === 0) { res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() } else res.end('{}')",
+    '  })',
+    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\\n'))",
+    '})',
+  ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+  try {
+    let seen = ''
+    ports.stdout.setEncoding('utf8').on('data', text => { seen += text })
+    for (const until = Date.now() + 10000; !/ready \d+/.test(seen) && Date.now() < until;) await delay(50)
+    const port = Number(/ready (\d+)/.exec(seen)?.[1])
+    assert.ok(port > 0, `the synthetic page listens: ${seen}`)
+    const folder = join(f.home, '.cache', 'agent-board')
+    mkdirSync(folder, { recursive: true })
+    const record = join(folder, `agent-board-${createHash('sha256').update(resolve(f.progress), 'utf8').digest('hex').slice(0, 16)}.json`)
+    const running = { pid: ports.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-token`, path: f.progress, built: '' }
+    const stop = () => {
+      const result = spawnSync(process.execPath, [f.script, '--progress-file', f.progress, '--stop-removed-page'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+    }
+    writeFileSync(record, JSON.stringify({ ...running, built: 'x'.repeat(17000) }))
+    stop()
+    await delay(300)
+    assert.doesNotMatch(seen, /page |other /, 'a record past 16 KiB gets no request')
+    writeFileSync(record, JSON.stringify(running))
+    stop()
+    for (const until = Date.now() + 2000; !/page POST/.test(seen) && Date.now() < until;) await delay(50)
+    assert.match(seen, /page POST \/api\/close/, 'the stop asked the recorded port to close')
+    await delay(200)
+    assert.doesNotMatch(seen, /other /, 'and did not follow its redirect')
+    assert.ok(existsSync(record), 'a close that was not answered keeps the record')
+    stop()
+    for (const until = Date.now() + 2000; (seen.match(/page POST/g) ?? []).length < 2 && Date.now() < until;) await delay(50)
+    assert.equal((seen.match(/page POST/g) ?? []).length, 2, 'the stop asked again')
+    assert.ok(!existsSync(record), 'a page that agreed to close has the record it left removed')
+  } finally {
+    ports.kill()
+  }
+}))
+
+// A connector remove that takes the board script hands the page's stop to a child that looks for the page's address record
+// once (#2146). A page that is still starting writes its record after that look, so the page looks for its own board script
+// right after its record is out, and a page whose script is gone stops there (#2415). A preload in the page's own process
+// (`--serve-child`) acts once Node has read the page's script and before any board code runs: `unlink` deletes that script,
+// as the remove does, and `lock` makes its folder unreadable. So the script is gone, or unreadable, before the page writes its
+// record, however long the rest of the start takes.
+const afterScriptLoads = home => {
+  const file = join(home, 'after-script-loads.mjs')
+  writeFileSync(file, [
+    "import { registerHooks } from 'node:module'",
+    "import { chmodSync, realpathSync, unlinkSync } from 'node:fs'",
+    "import { dirname } from 'node:path'",
+    "import { fileURLToPath } from 'node:url'",
+    "if (process.argv.includes('--serve-child')) {",
+    '  const script = realpathSync.native(process.argv[1])',
+    '  const action = process.env.SYNTHETIC_AFTER_SCRIPT_LOADS',
+    '  const hooks = registerHooks({ load(url, context, next) {',
+    '    const loaded = next(url, context)',
+    "    if (url.startsWith('file:') && realpathSync.native(fileURLToPath(url)) === script) {",
+    '      hooks.deregister()',
+    "      if (action === 'unlink') unlinkSync(script)",
+    "      if (action === 'lock') chmodSync(dirname(script), 0o000)",
+    '    }',
+    '    return loaded',
+    '  } })',
+    '}',
+  ].join('\n'))
+  return pathToFileURL(file).href
+}
+
+// The page prints its address once it has written its record, and exits at once when it does not start: whichever comes
+// first settles the start.
+const pageStart = (f, script, env) => {
+  const page = spawn(process.execPath, ['--import', afterScriptLoads(f.home), script, '--progress-file', f.progress, '--serve-child'], { cwd: f.home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  let out = ''
+  let err = ''
+  page.stderr.setEncoding('utf8').on('data', text => { err += text })
+  const settled = new Promise(done => {
+    page.stdout.setEncoding('utf8').on('data', text => {
+      out += text
+      const url = /http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+/.exec(out)?.[0]
+      if (url !== undefined) done({ url })
+    })
+    page.once('exit', code => done({ code, out, err }))
+  })
+  return { page, settled }
+}
+
+const pageRecords = f => {
+  const folder = join(f.home, '.cache', 'agent-board')
+  return existsSync(folder) ? readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name)).map(name => join(folder, name)) : []
+}
+
+test('a page stops itself when its own board script is gone as it writes its address record, and only then (#2415)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes'), AGENT_BOARD_TEST_PID: String(process.pid) }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const progress = readFileSync(f.progress, 'utf8')
+  // Another install's board script for the same progress.md, in a folder of its own.
+  const other = join(f.home, 'other')
+  mkdirSync(other)
+  copyFileSync(board, join(other, 'agent-board.mjs'))
+  const pages = []
+  const stopPage = async page => {
+    if (page.exitCode === null && page.signalCode === null) {
+      page.kill()
+      await once(page, 'exit')
+    }
+    for (const record of pageRecords(f)) rmSync(record, { force: true })
+  }
+  try {
+    // The page's own board script is taken before it writes its record: it announces nothing, leaves no record and ends.
+    const gone = pageStart(f, board, { ...env, SYNTHETIC_AFTER_SCRIPT_LOADS: 'unlink' })
+    pages.push(gone.page)
+    const goneStart = await gone.settled
+    assert.ok(!existsSync(board), 'the page\'s board script was taken while it started')
+    assert.equal(goneStart.url, undefined, `the page announced no address: ${goneStart.url}`)
+    assert.equal(goneStart.code, 0, `the page ended by itself: ${goneStart.err}`)
+    assert.deepEqual(pageRecords(f), [], 'and left no address record')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A page whose own script is elsewhere serves, though agent-board.mjs beside progress.md is gone.
+    const elsewhere = pageStart(f, join(other, 'agent-board.mjs'), env)
+    pages.push(elsewhere.page)
+    const elsewhereStart = await elsewhere.settled
+    assert.ok(elsewhereStart.url, `a page whose script is elsewhere announced its address: ${elsewhereStart.err}`)
+    const [record] = pageRecords(f)
+    assert.ok(record, 'and wrote its record')
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).pid, elsewhere.page.pid, 'its record names it')
+    assert.equal(elsewhere.page.exitCode, null, 'and it keeps running')
+    await stopPage(elsewhere.page)
+    // A page whose script is still there but cannot be read is not counted as gone (POSIX; root reads any folder).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const locked = pageStart(f, join(other, 'agent-board.mjs'), { ...env, SYNTHETIC_AFTER_SCRIPT_LOADS: 'lock' })
+      pages.push(locked.page)
+      try {
+        const lockedStart = await locked.settled
+        assert.ok(lockedStart.url, `a page whose script cannot be read announced its address: ${lockedStart.err}`)
+        assert.equal(locked.page.exitCode, null, 'and it keeps running')
+      } finally {
+        chmodSync(other, 0o700)
+      }
+      await stopPage(locked.page)
+    }
+  } finally {
+    try { chmodSync(other, 0o700) } catch {}
+    for (const page of pages) await stopPage(page)
+  }
+}))
+
+test('a --serve whose page loses its board script before the page writes its address record prints no link and fails (#2415)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes'), AGENT_BOARD_TEST_PID: String(process.pid) }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  // The launcher hands NODE_OPTIONS to the page it starts, so the preload acts in the page's process only.
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${afterScriptLoads(f.home)}`, SYNTHETIC_AFTER_SCRIPT_LOADS: 'unlink' }, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  try {
+    assert.ok(!existsSync(board), 'the page\'s board script was taken while it started')
+    assert.doesNotMatch(started.stdout, /http:\/\/127\.0\.0\.1:\d+\//, `no link to a page that is gone: ${started.stdout}`)
+    assert.equal(started.status, 1, `the command says the page did not start: ${started.stdout}${started.stderr}`)
+    assert.deepEqual(pageRecords(f), [], 'no address record is left')
+  } finally {
+    for (const record of pageRecords(f)) {
+      try { process.kill(JSON.parse(readFileSync(record, 'utf8')).pid) } catch {}
+    }
+  }
 }))

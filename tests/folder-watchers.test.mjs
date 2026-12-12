@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { recentInboxFiles } from '../scripts/inbox-files.ts'
 import { immutableQuestionFiles } from '../scripts/question-files.ts'
+import { watchBoard } from '../scripts/board-watch.ts'
 
 const kinds = [
   { name: 'inbox', create: options => recentInboxFiles(options), value: result => result[0]?.body },
@@ -129,3 +130,60 @@ for (const kind of kinds) {
     }
   })
 }
+
+test('board watch marked deaf is armed again with doubling delay and resets after a good stretch (#2153)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-board-watch-rearm-'))
+  const progress = join(root, 'progress.md')
+  const inbox = join(root, 'progress-inbox')
+  writeFileSync(progress, '# Project\n')
+  const watchers = []
+  let throwNext = false
+  let fails = 0
+  let rearms = 0
+  const boardWatch = watchBoard({
+    progress,
+    inbox,
+    deafMs: 25,
+    rearmMinMs: 50,
+    rearmMaxMs: 200,
+    rearmResetMs: 140,
+    onChange: () => {},
+    onFail: () => { fails += 1 },
+    onRearm: () => { rearms += 1 },
+    watch: directory => {
+      if (!existsSync(directory)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      if (throwNext) {
+        throwNext = false
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      }
+      const current = Object.assign(new EventEmitter(), { isClosed: false, close() { this.isClosed = true }, unref() {} })
+      watchers.push(current)
+      return current
+    },
+  })
+  try {
+    assert.equal(boardWatch.isWatching(), true)
+    assert.equal(watchers.length, 1)
+    // Stamp changes with no watch event -> fails after deafMs, then schedules first re-arm (will throw once and double).
+    throwNext = true
+    writeFileSync(progress, '# Project\nChanged\n')
+    boardWatch.probe()
+    await until(() => fails === 1 && !boardWatch.isWatching(), 'watch marked deaf after silence')
+    // Failed first re-arm keeps onFail count at 1 and doubles delay before second re-arm succeeds.
+    await until(() => rearms === 1 && boardWatch.isWatching(), 'watch armed again on doubled backoff')
+    assert.equal(fails, 1)
+    assert.equal(watchers.length, 2)
+    // Stay healthy past rearmResetMs, probe to record the good stretch, then fail again and confirm re-arm.
+    await new Promise(done => setTimeout(done, 170))
+    boardWatch.probe()
+    watchers[1].emit('error', new Error('ENOSPC'))
+    assert.equal(fails, 2)
+    assert.equal(boardWatch.isWatching(), false)
+    await until(() => rearms === 2 && boardWatch.isWatching(), 'watch armed again after good stretch reset')
+    boardWatch.close()
+    assert.equal(boardWatch.isWatching(), false)
+  } finally {
+    boardWatch.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

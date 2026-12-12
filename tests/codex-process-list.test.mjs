@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createCodexClientsReader, startCodexReceiver } from '../scripts/codex-receiver.mjs'
+import { pause as delay } from './helpers/wait.mjs'
 
 // #1898: on Windows the Codex receiver keeps one PowerShell open for the process-list read. A stand-in program takes the
 // PowerShell's place (tests/helpers/powershell-stand-in.mjs), so these run anywhere.
 const standIn = fileURLToPath(new URL('./helpers/powershell-stand-in.mjs', import.meta.url))
-const delay = ms => new Promise(done => setTimeout(done, ms))
 const isAlive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
 // Waits, up to a bound, until the stand-in's log shows what a test needs, so a slow start does not race the test.
 const until = async (check, ms = 10_000) => { const end = Date.now() + ms; while (!check()) { assert.ok(Date.now() < end, 'the stand-in did not get there in time'); await delay(10) } }
@@ -32,6 +32,57 @@ const withReader = async (mode, run, options = {}) => {
   }
 }
 const numbers = rows => rows.map(row => /--n (\d+)/.exec(row.argv)?.[1]).map(Number)
+
+// Holds each read's limit callback (`after`) until the test trips it, so a runner's pause cannot fire a read's limit before its helper starts or answers.
+const limitClock = () => {
+  const pending = []
+  return {
+    pending,
+    after: (run, ms) => {
+      const entry = { run, ms, cancelled: false }
+      pending.push(entry)
+      return () => { entry.cancelled = true }
+    },
+    fire: index => { const entry = pending[index]; if (entry && !entry.cancelled) entry.run() },
+  }
+}
+
+const runWaitingReadAfterLimit = (extra = {}) => {
+  const clock = limitClock()
+  return withReader('never-first', async ({ reader, starts, queries }) => {
+    const first = reader.read(), second = reader.read()
+    await until(() => queries().length === 1)
+    clock.fire(0)
+    const [a, b] = await Promise.allSettled([first, second])
+    assert.equal(a.status, 'rejected')
+    assert.equal(a.reason?.message, 'CLIENTS_TIMEOUT')
+    assert.equal(b.status, 'fulfilled')
+    assert.deepEqual(numbers(b.value), [2])
+    assert.equal(starts().length, 2)
+    assert.deepEqual(clock.pending.map(one => one.ms), [200, 200])
+    assert.equal(clock.pending[1].cancelled, true)
+  }, { limitMs: 200, after: clock.after, ...extra })
+}
+
+// Delays selected helper boots past `bootMs` so slow cold starts hit before `start` is logged or before the replacement answers.
+const withSlowBoot = async (bootMs, which, run) => {
+  const children = []
+  let started = 0
+  const start = (shell, args, opts) => {
+    const n = ++started
+    const child = which(n)
+      ? spawn(shell, ['-e', `setTimeout(() => import(${JSON.stringify(pathToFileURL(args[0]).href)}), ${bootMs})`, '--', ...args], opts)
+      : spawn(shell, args, opts)
+    children.push(child)
+    return child
+  }
+  try {
+    return await run(start)
+  } finally {
+    for (const child of children) { try { child.kill('SIGKILL') } catch { /* Already gone. */ } }
+    for (const child of children) { if (child.pid !== undefined) await gone(child.pid) }
+  }
+}
 
 test('a Windows process-list read answers from one kept-open helper, and the next read sends the same query to the same helper', () => withReader('answer', async ({ reader, starts, queries }) => {
   const first = await reader.read()
@@ -56,14 +107,25 @@ test('a helper that exits on every start makes the read read as cannot be read a
   assert.equal(starts().length, 2)
 }))
 
-test('a helper that does not answer within the limit is stopped and replaced, and that read reads as cannot be read', () => withReader('never', async ({ reader, starts }) => {
-  const asked = performance.now()
-  await assert.rejects(reader.read())
-  assert.ok(performance.now() - asked < 1500, 'the read gave up at its limit')
-  assert.ok(await gone(starts()[0]), 'the helper that did not answer was stopped')
-  await assert.rejects(reader.read())
-  assert.equal(starts().length, 2)
-}, { limitMs: 200 }))
+// The reader's own starts are counted, not the stand-in's `start` lines: a replacement that boots slower than the 200 ms limit is
+// stopped before it can write its line, and on Windows a stop ends it at once (#2234).
+test('a helper that does not answer within the limit is stopped and replaced, and that read reads as cannot be read', async () => {
+  const children = []
+  const start = (...given) => { const child = spawn(...given); children.push(child); return child }
+  try {
+    await withReader('never', async ({ reader, starts }) => {
+      const asked = performance.now()
+      await assert.rejects(reader.read())
+      assert.ok(performance.now() - asked < 1500, 'the read gave up at its limit')
+      assert.ok(await gone(starts()[0]), 'the helper that did not answer was stopped')
+      await assert.rejects(reader.read())
+      assert.equal(children.length, 2, 'one replacement was started')
+    }, { limitMs: 200, start })
+  } finally {
+    for (const child of children) { try { child.kill('SIGKILL') } catch { /* Already gone. */ } }
+    for (const child of children) { if (child.pid !== undefined) await gone(child.pid) }
+  }
+})
 
 test('an answer a stopped helper writes late is not taken as the next read\'s answer', () => withReader('late', async ({ reader, starts }) => {
   await assert.rejects(reader.read())
@@ -82,13 +144,12 @@ test('two reads at the same time are answered one after the other by the same he
   assert.equal(queries().length, 2)
 }))
 
-test('a read waiting behind one that passes the limit answers from the new helper', () => withReader('never-first', async ({ reader, starts }) => {
-  const [first, second] = await Promise.allSettled([reader.read(), reader.read()])
-  assert.equal(first.status, 'rejected')
-  assert.equal(second.status, 'fulfilled')
-  assert.deepEqual(numbers(second.value), [2])
-  assert.equal(starts().length, 2)
-}, { limitMs: 200 }))
+test('a read waiting behind one that passes the limit answers from the new helper', () => runWaitingReadAfterLimit())
+
+test('a read waiting behind one that passes the limit still answers when either helper starts slower than the limit (#2058)', async () => {
+  await withSlowBoot(260, n => n === 2, start => runWaitingReadAfterLimit({ start }))
+  await withSlowBoot(260, n => n === 1, start => runWaitingReadAfterLimit({ start }))
+})
 
 test('a helper that exited between reads is replaced at the next read, which answers', () => withReader('exit-after', async ({ reader, starts }) => {
   assert.deepEqual(numbers(await reader.read()), [1])

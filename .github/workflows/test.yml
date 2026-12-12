@@ -47,7 +47,8 @@ jobs:
       # run every pair, so a failure only one pair shows is still caught before a release.
       node_matrix: ${{ (github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22},{"os":"windows-latest","node":24}]' || '[{"os":"ubuntu-latest","node":22},{"os":"ubuntu-latest","node":24},{"os":"windows-latest","node":22},{"os":"windows-latest","node":24}]' }}
       # The board, journeys and local exchange matrices come from the planner, which starts only the parts that get a test
-      # file, never more than the counts below (#1917); a base planner that names none, or the bootstrap, keeps them.
+      # file, never more than the counts below (#1917); a base planner that names none, or the bootstrap, keeps them, and so
+      # does a full plan, so a pull request that changes a count runs with its own count at once (#1912).
       # The same pairs for the board job and the journeys. On Windows each part runs its files one at a
       # time (CI_TEST_SERIAL): three spawn-heavy files side by side on a 4-vCPU runner slowed every test
       # about 1.35x and failed the tightest timing budgets in turn (#910). The board set takes about
@@ -57,19 +58,26 @@ jobs:
       # minutes; l3c-message-store-ownership took up to 294.4 s of such a part and now has one to itself (#1722). The board set went to seven parts when part 5 of six ran 479.7-489.5 s
       # of its 480 s with every test passing, on pull requests and on main's own push (#1718), and to ten when a part of
       # seven ran over its 480 s in 4 of 11 runs: a slower runner takes every test up to 1.6x longer, and seven parts left
-      # 308 s a part at best (#1762). Ubuntu runs files side by side, but Node runs one file's tests one
+      # 308 s a part at best (#1762), and to thirteen when part 6 of ten ran 484-501 s in four main runs in a row and the
+      # table, refreshed from main's full run 46369269634, put ten parts at 368 s each, 588 s at 1.6x (#1912), and to fourteen when the
+      # table put each of thirteen parts at 299 s and one new 16 s file took a part past 300 s, 481 s at 1.6x (#2263), and to fifteen when
+      # the table, refreshed from main's full run 48246137114, gave antigravity-stop-route its real 116 s (it had 16 s) and put
+      # fourteen parts at 291-301 s, 482 s at 1.6x (#1912). Ubuntu runs files side by side, but Node runs one file's tests one
       # after another, so one Ubuntu part ran about as long as codex-local alone: 449.9 s of that
       # file in a 498.5 s run on main 11eabfae, over the 480 s part budget. In two parts each runs
       # half of codex-local's tests (#1130), and in three since a part of two took 483.6 s on main
-      # 68980f8c, where its tests had taken 358.7 s on the pull request's own run (#1764).
-      board_matrix: ${{ steps.plan.outputs.board_matrix || ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22,"part":"1/3"},{"os":"ubuntu-latest","node":22,"part":"2/3"},{"os":"ubuntu-latest","node":22,"part":"3/3"},{"os":"windows-latest","node":24,"part":"1/10"},{"os":"windows-latest","node":24,"part":"2/10"},{"os":"windows-latest","node":24,"part":"3/10"},{"os":"windows-latest","node":24,"part":"4/10"},{"os":"windows-latest","node":24,"part":"5/10"},{"os":"windows-latest","node":24,"part":"6/10"},{"os":"windows-latest","node":24,"part":"7/10"},{"os":"windows-latest","node":24,"part":"8/10"},{"os":"windows-latest","node":24,"part":"9/10"},{"os":"windows-latest","node":24,"part":"10/10"}]' || '[{"os":"ubuntu-latest","node":22,"part":"1/3"},{"os":"ubuntu-latest","node":22,"part":"2/3"},{"os":"ubuntu-latest","node":22,"part":"3/3"},{"os":"ubuntu-latest","node":24,"part":"1/3"},{"os":"ubuntu-latest","node":24,"part":"2/3"},{"os":"ubuntu-latest","node":24,"part":"3/3"},{"os":"windows-latest","node":22,"part":"1/10"},{"os":"windows-latest","node":22,"part":"2/10"},{"os":"windows-latest","node":22,"part":"3/10"},{"os":"windows-latest","node":22,"part":"4/10"},{"os":"windows-latest","node":22,"part":"5/10"},{"os":"windows-latest","node":22,"part":"6/10"},{"os":"windows-latest","node":22,"part":"7/10"},{"os":"windows-latest","node":22,"part":"8/10"},{"os":"windows-latest","node":22,"part":"9/10"},{"os":"windows-latest","node":22,"part":"10/10"},{"os":"windows-latest","node":24,"part":"1/10"},{"os":"windows-latest","node":24,"part":"2/10"},{"os":"windows-latest","node":24,"part":"3/10"},{"os":"windows-latest","node":24,"part":"4/10"},{"os":"windows-latest","node":24,"part":"5/10"},{"os":"windows-latest","node":24,"part":"6/10"},{"os":"windows-latest","node":24,"part":"7/10"},{"os":"windows-latest","node":24,"part":"8/10"},{"os":"windows-latest","node":24,"part":"9/10"},{"os":"windows-latest","node":24,"part":"10/10"}]') }}
-      journeys_matrix: ${{ steps.plan.outputs.journeys_matrix || ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22,"part":"1/1"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]' || '[{"os":"ubuntu-latest","node":22,"part":"1/1"},{"os":"ubuntu-latest","node":24,"part":"1/1"},{"os":"windows-latest","node":22,"part":"1/3"},{"os":"windows-latest","node":22,"part":"2/3"},{"os":"windows-latest","node":22,"part":"3/3"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]') }}
+      # 68980f8c, where its tests had taken 358.7 s on the pull request's own run (#1764), and in four since part 3 of three
+      # ran 481-495 s in five main runs on 12-09 with every test passing (#1912).
+      board_matrix: ${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22,"part":"1/4"},{"os":"ubuntu-latest","node":22,"part":"2/4"},{"os":"ubuntu-latest","node":22,"part":"3/4"},{"os":"ubuntu-latest","node":22,"part":"4/4"},{"os":"windows-latest","node":24,"part":"1/15"},{"os":"windows-latest","node":24,"part":"2/15"},{"os":"windows-latest","node":24,"part":"3/15"},{"os":"windows-latest","node":24,"part":"4/15"},{"os":"windows-latest","node":24,"part":"5/15"},{"os":"windows-latest","node":24,"part":"6/15"},{"os":"windows-latest","node":24,"part":"7/15"},{"os":"windows-latest","node":24,"part":"8/15"},{"os":"windows-latest","node":24,"part":"9/15"},{"os":"windows-latest","node":24,"part":"10/15"},{"os":"windows-latest","node":24,"part":"11/15"},{"os":"windows-latest","node":24,"part":"12/15"},{"os":"windows-latest","node":24,"part":"13/15"},{"os":"windows-latest","node":24,"part":"14/15"},{"os":"windows-latest","node":24,"part":"15/15"}]' || '[{"os":"ubuntu-latest","node":22,"part":"1/4"},{"os":"ubuntu-latest","node":22,"part":"2/4"},{"os":"ubuntu-latest","node":22,"part":"3/4"},{"os":"ubuntu-latest","node":22,"part":"4/4"},{"os":"ubuntu-latest","node":24,"part":"1/4"},{"os":"ubuntu-latest","node":24,"part":"2/4"},{"os":"ubuntu-latest","node":24,"part":"3/4"},{"os":"ubuntu-latest","node":24,"part":"4/4"},{"os":"windows-latest","node":22,"part":"1/15"},{"os":"windows-latest","node":22,"part":"2/15"},{"os":"windows-latest","node":22,"part":"3/15"},{"os":"windows-latest","node":22,"part":"4/15"},{"os":"windows-latest","node":22,"part":"5/15"},{"os":"windows-latest","node":22,"part":"6/15"},{"os":"windows-latest","node":22,"part":"7/15"},{"os":"windows-latest","node":22,"part":"8/15"},{"os":"windows-latest","node":22,"part":"9/15"},{"os":"windows-latest","node":22,"part":"10/15"},{"os":"windows-latest","node":22,"part":"11/15"},{"os":"windows-latest","node":22,"part":"12/15"},{"os":"windows-latest","node":22,"part":"13/15"},{"os":"windows-latest","node":22,"part":"14/15"},{"os":"windows-latest","node":22,"part":"15/15"},{"os":"windows-latest","node":24,"part":"1/15"},{"os":"windows-latest","node":24,"part":"2/15"},{"os":"windows-latest","node":24,"part":"3/15"},{"os":"windows-latest","node":24,"part":"4/15"},{"os":"windows-latest","node":24,"part":"5/15"},{"os":"windows-latest","node":24,"part":"6/15"},{"os":"windows-latest","node":24,"part":"7/15"},{"os":"windows-latest","node":24,"part":"8/15"},{"os":"windows-latest","node":24,"part":"9/15"},{"os":"windows-latest","node":24,"part":"10/15"},{"os":"windows-latest","node":24,"part":"11/15"},{"os":"windows-latest","node":24,"part":"12/15"},{"os":"windows-latest","node":24,"part":"13/15"},{"os":"windows-latest","node":24,"part":"14/15"},{"os":"windows-latest","node":24,"part":"15/15"}]') }}
+      journeys_matrix: ${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22,"part":"1/1"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]' || '[{"os":"ubuntu-latest","node":22,"part":"1/1"},{"os":"ubuntu-latest","node":24,"part":"1/1"},{"os":"windows-latest","node":22,"part":"1/3"},{"os":"windows-latest","node":22,"part":"2/3"},{"os":"windows-latest","node":22,"part":"3/3"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]') }}
       # The local exchange job: on Windows it used 75-80% of its ten-minute limit and one run hit it (#1445),
       # so it ran in two parts there. With the Codex delivery tests (#1496) the whole Ubuntu run took 92-94% and
       # each Windows part up to 67% on main, so Ubuntu runs in two parts and Windows in three.
-      messaging_matrix: ${{ steps.plan.outputs.messaging_matrix || ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22,"part":"1/2"},{"os":"ubuntu-latest","node":22,"part":"2/2"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]' || '[{"os":"ubuntu-latest","node":22,"part":"1/2"},{"os":"ubuntu-latest","node":22,"part":"2/2"},{"os":"ubuntu-latest","node":24,"part":"1/2"},{"os":"ubuntu-latest","node":24,"part":"2/2"},{"os":"windows-latest","node":22,"part":"1/3"},{"os":"windows-latest","node":22,"part":"2/3"},{"os":"windows-latest","node":22,"part":"3/3"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]') }}
+      messaging_matrix: ${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && '[{"os":"ubuntu-latest","node":22,"part":"1/2"},{"os":"ubuntu-latest","node":22,"part":"2/2"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]' || '[{"os":"ubuntu-latest","node":22,"part":"1/2"},{"os":"ubuntu-latest","node":22,"part":"2/2"},{"os":"ubuntu-latest","node":24,"part":"1/2"},{"os":"ubuntu-latest","node":24,"part":"2/2"},{"os":"windows-latest","node":22,"part":"1/3"},{"os":"windows-latest","node":22,"part":"2/3"},{"os":"windows-latest","node":22,"part":"3/3"},{"os":"windows-latest","node":24,"part":"1/3"},{"os":"windows-latest","node":24,"part":"2/3"},{"os":"windows-latest","node":24,"part":"3/3"}]') }}
       # An empty planner output (the base selector predates plugin_os) falls through to both systems.
       plugin_os: ${{ (github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && steps.plan.outputs.plugin_os || '["ubuntu-latest","windows-latest"]' }}
+      # Split Windows plugin tests across 3 heaviest-first parts (#2173) so every part fits inside the 17-minute budget; keep Ubuntu as one job.
+      plugin_matrix: ${{ ((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && steps.plan.outputs.plugin_os == '["ubuntu-latest"]') && '[{"os":"ubuntu-latest","part":"1/1"}]' || (((github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')) && steps.plan.outputs.plugin_os == '["windows-latest"]') && '[{"os":"windows-latest","part":"1/3"},{"os":"windows-latest","part":"2/3"},{"os":"windows-latest","part":"3/3"}]' || '[{"os":"ubuntu-latest","part":"1/1"},{"os":"windows-latest","part":"1/3"},{"os":"windows-latest","part":"2/3"},{"os":"windows-latest","part":"3/3"}]') }}
       bundle: ${{ steps.plan.outputs.bundle }}
       released: ${{ steps.plan.outputs.released }}
       board: ${{ steps.plan.outputs.board }}
@@ -151,7 +159,7 @@ jobs:
         # 22.18 and in 24. Both lines run so an import Node cannot load fails here.
         include: ${{ fromJSON(needs.impact.outputs.board_matrix) }}
     runs-on: ${{ matrix.os }}
-    # Split board and messaging, the Windows board set in ten serial parts and the Ubuntu set in three, so each job keeps the ten-minute budget.
+    # Split board and messaging, the Windows board set in fifteen serial parts and the Ubuntu set in four, so each job keeps the ten-minute budget.
     # A Windows board job has two minutes more, one for each of the sampler's two steps, so they never take time its tests had (#1249).
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 12 || 10 }}
     steps:
@@ -383,11 +391,11 @@ jobs:
   plugin:
     needs: impact
     if: ${{ needs.impact.outputs.full == 'true' || needs.impact.outputs.plugin == 'true' }}
-    name: plugin (${{ matrix.os }})
+    name: plugin (${{ matrix.os }}${{ matrix.part != '1/1' && format(', part {0}', matrix.part) || '' }})
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.impact.outputs.plugin_os) }}
+        include: ${{ fromJSON(needs.impact.outputs.plugin_matrix) }}
     runs-on: ${{ matrix.os }}
     # A Windows plugin job has two minutes more, one for each of the sampler's two steps, so they never take time its tests had (#1249).
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 17 || 15 }}
@@ -428,6 +436,8 @@ jobs:
         run: claude plugin validate --strict .
 
       - name: Pane and hook tests
+        env:
+          CI_TEST_PART: ${{ matrix.part }}
         run: node scripts/plugin-tests.mjs
       # A summary and the largest gaps, here in the log (#1249).
       - name: Windows runner sampler record
@@ -561,6 +571,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          # The life-cycle rehearsal reads the pinned 0.25.1 release.
+          fetch-tags: true
       # Records what the runner did when it stalls for over a second: a 250 ms ticker (#1249).
       - name: Windows runner sampler
         if: runner.os == 'Windows'

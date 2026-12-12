@@ -13,9 +13,13 @@ registerHooks({ resolve(specifier, context, next) {
 const { DELIVERY_EVENTS, DELIVERY_STATES, DELIVERY_TABLE, SAMPLE_NOW, SUSPECT_CELLS, applyEvent, observe, observeHolds, rowOf, sampleBinding, sampleOf, shapesOf, stateOf } = await import('../hooks/delivery-states.ts')
 const { FINISHED_KEEP_MS, MAILBOX_LEASE_MS, MCP_SURFACE, OPEN_LIMIT_MS, claimMessages, disconnectMessages, dismissMessage, isMailboxSurfaceLost, isMailboxTarget, isOpen, messageReceipt, pruneMessages, queueMessage, rebindMessages, shownMessage } = await import('../hooks/messaging.ts')
 const { releaseMailboxMessage } = await import('../hooks/hook-messages.ts')
-const { restartMessages } = await import('../hooks/messaging.ts')
+const { restartMessages, SURFACE_IDS } = await import('../hooks/messaging.ts')
+const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+const { parseProgress } = await import('../hooks/parse.ts')
+const { buildView } = await import('../hooks/view.ts')
+const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 const { mailboxAction } = await import('../scripts/board-messaging.ts')
-const { rowReceipt, servePage } = await import('../hooks/serve.ts')
+const { handledOnly, rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
 const { STRINGS } = await import('../hooks/strings.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -58,7 +62,7 @@ const pageFunction = name => {
   return page.slice(start, page.indexOf('\n  }\n', start) + 4)
 }
 const selector = page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0]
-  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'receiptFailed', 'shownLine', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
+  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
 const node = (tag, cls, text) => {
   const one = { tag, cls, text, children: [], attributes: {} }
   one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -66,7 +70,7 @@ const node = (tag, cls, text) => {
 }
 const pageScope = {
   el: node, add: (parent, ...kids) => { parent.children.push(...kids.filter(Boolean)); return parent }, w: key => key, button: () => node('button'),
-  dismissButton: () => node('button'), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent, sentLast: {}, messageAttempts: {},
+  dismissButton: () => node('button'), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent, sentLast: {}, messageAttempts: {}, sentText: {},
 }
 runInNewContext(selector, pageScope)
 // The card's receipt element, and its line: the element's text.
@@ -508,4 +512,96 @@ test('short random event orders never lose a message, never send one twice, neve
   // hands a claim out again now (#1870).
   assert.deepEqual(DELIVERY_STATES.filter(name => !reached.has(name)), ['leaseSpent'])
   assert.ok(handOuts > 300, `only ${handOuts} hand-outs`)
+})
+
+test('page holding and attempt release match holdsSend across all 27 delivery states including mailbox awaitsAck and lost surface', async () => {
+  const wrong = []
+  const now = SAMPLE_NOW
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  for (const name of DELIVERY_STATES) {
+    for (const shape of shapeNames(name)) {
+      const where = label(name, shape)
+      const expectedHold = rowOf(name, shape).holdsSend
+      const { message, binding, state } = sampleOf(name, shape)
+      const agent = message.to.split(':')[0]
+      const session = 'sample-s1'
+      const surface = agent === 'opencode' ? SURFACE_IDS.cli : agent === 'deepseek' ? SURFACE_IDS.web : agent === 'claude' ? SURFACE_IDS.claude : binding.scope === 'mailbox' ? SURFACE_IDS.cli : SURFACE_IDS.codexDaemon
+      const liveBinding = { ...binding, session, surface, expires: now + 120_000 }
+      const messaging = {
+        connections: binding.scope !== 'mailbox' ? [liveBinding] : [],
+        mailboxes: binding.scope === 'mailbox' ? [liveBinding] : [],
+        messages: [{ ...shownMessage(message), to: `${agent}:${session}`, ...(isMailboxSurfaceLost(message, state.mailboxes) ? { isSurfaceLost: true } : {}) }],
+      }
+      const askFile = `## Synthetic\n<!-- auto session=ab154301 agent=${agent} resume=${session} state=waiting updated=${new Date(now).toISOString()} -->\n### Ask ${where}\n- [?] Continue?\n<!-- /auto session=ab154301 -->\n`
+      const rowFile = `## Synthetic\n<!-- auto session=ab154302 agent=${agent} resume=${session} state=waiting updated=${new Date(now).toISOString()} -->\n### Row ${where}\n- [ ] Step\n<!-- /auto session=ab154302 -->\n`
+      const askView = buildView(parseProgress(askFile), [], null, now, 0, {}, EN)
+      const rowView = buildView(parseProgress(rowFile), [], null, now, 0, {}, EN)
+      const localAsk = serveModel(askView, [], EN, new Set(), false, messaging, false, group, RECEIVER_ROUTES)
+      const lanAsk = serveModel(askView, [], EN, new Set(), true, handledOnly(messaging), false, group, RECEIVER_ROUTES)
+      const localRow = serveModel(rowView, [], EN, new Set(), false, messaging, false, group, RECEIVER_ROUTES)
+      if (!Array.isArray(localAsk.holdingIds) || localAsk.holdingIds.includes(message.id) !== expectedHold) wrong.push(`${where} holdingIds=${JSON.stringify(localAsk.holdingIds)} expected=${expectedHold}`)
+      if (lanAsk.holdingIds !== undefined) wrong.push(`${where} lan holdingIds=${JSON.stringify(lanAsk.holdingIds)} expected=undefined`)
+      if (localAsk.asks[0]?.isSending !== expectedHold) wrong.push(`${where} localAsk.isSending=${localAsk.asks[0]?.isSending} expected=${expectedHold}`)
+      if (localRow.groups[0]?.rows[0]?.isSending !== expectedHold) wrong.push(`${where} localRow.isSending=${localRow.groups[0]?.rows[0]?.isSending} expected=${expectedHold}`)
+      if ((localAsk.view.needs.handled.length > 0) !== (lanAsk.view.needs.handled.length > 0)) wrong.push(`${where} handled local/LAN mismatch`)
+
+      const receipt = receiptOf(name, shape, EN)
+      pageScope.messageAttempts.k = { id: receipt.id, text: message.text || 'hello' }
+      pageScope.releaseFinishedAttempt(receipt, agent === 'claude', agent)
+      const kept = pageScope.messageAttempts.k?.id === receipt.id
+      delete pageScope.messageAttempts.k
+      if (kept !== expectedHold) wrong.push(`${where} releaseFinishedAttempt(${agent}) kept=${kept} expected=${expectedHold}`)
+      if (name === 'handed' || name === 'handedLost') {
+        pageScope.messageAttempts.k = { id: receipt.id, text: message.text || 'hello' }
+        pageScope.releaseFinishedAttempt(receipt, true, 'claude')
+        const claudeKept = pageScope.messageAttempts.k?.id === receipt.id
+        delete pageScope.messageAttempts.k
+        if (claudeKept) wrong.push(`${where} releaseFinishedAttempt(claude) kept=true expected=false`)
+      }
+    }
+  }
+  assert.deepEqual(wrong, [], wrong.join('\n'))
+
+  // queuedForHook.otherSurface across two sendable surfaces (IDE -> agy TUI): Send stays disabled until Take back frees the slot.
+  const box = { id: sampleBinding('antigravity', 'mailbox').id, agent: 'antigravity', session: 's-agy-01', surface: SURFACE_IDS.antigravityIde, turn: 'session', scope: 'mailbox', expires: now + 120_000 }
+  const agyFile = `## Synthetic\n<!-- auto session=ab154303 agent=antigravity resume=s-agy-01 state=waiting updated=${new Date(now).toISOString()} -->\n### Agy switch\n- [ ] Step\n<!-- /auto session=ab154303 -->\n`
+  const agyView = buildView(parseProgress(agyFile), [], null, now, 0, {}, EN)
+  let agyStore = { messages: [], mailboxes: [box] }
+  const agyModelOf = currentStore => serveModel(agyView, [], EN, new Set(), false, { connections: [], mailboxes: currentStore.mailboxes, messages: currentStore.messages.map(one => ({ ...shownMessage(one), ...(isMailboxSurfaceLost(one, currentStore.mailboxes) ? { isSurfaceLost: true } : {}) })) }, false, group, RECEIVER_ROUTES)
+  const agyPage = await pageDom(servePage(EN, 'synthetic'), agyModelOf(agyStore), async request => {
+    if (request.path === '/api/messages/dismiss') {
+      agyStore = dismissMessage(agyStore, request.body.id, now + 5)
+      return { ok: true, json: async () => ({ ok: true }) }
+    }
+    const { id, text, connection: target, turn } = request.body
+    const currentBox = agyStore.mailboxes[0]
+    const existing = agyStore.messages.find(one => one.id === id)
+    if (existing) return { ok: true, json: async () => ({ ok: true, note: EN.serveQueuedNextTurn, receipt: shownMessage(existing) }) }
+    agyStore = queueMessage(agyStore, { id, target, turn, text }, 'board', currentBox, now, 'local', undefined, 'nextTurn', currentBox.surface).state
+    return { ok: true, json: async () => ({ ok: true, note: EN.serveQueuedNextTurn, receipt: shownMessage(agyStore.messages.find(one => one.id === id)) }) }
+  })
+  openBoardView(agyPage, 'all', EN.pgOthers)
+  const card0 = agyPage.cards().find(one => agyPage.inputs(one).length)
+  agyPage.inputs(card0)[0].value = 'Continue'
+  agyPage.buttons(card0).find(one => one.textContent === EN.serveQueueNextTurn('Antigravity')).click()
+  await agyPage.flush()
+  const agyFirstId = agyPage.requests[0].body.id
+  // Surface moves from IDE to agy TUI while M1 is queued.
+  agyStore = { ...agyStore, mailboxes: [{ ...box, surface: SURFACE_IDS.antigravityTui }] }
+  const movedModel = agyModelOf(agyStore)
+  assert.equal(movedModel.groups[0].rows[0].isSending, true)
+  assert.equal(movedModel.groups[0].rows[0].receipt?.isSurfaceLost, true)
+  await agyPage.redraw(movedModel)
+  const movedCard = agyPage.cards().find(one => agyPage.inputs(one).length)
+  assert.equal(agyPage.buttons(movedCard).find(one => one.textContent === EN.serveQueueNextTurn('Antigravity')).disabled, true)
+  agyPage.buttons(movedCard).find(one => one.textContent === EN.messageTakeBack).click()
+  await agyPage.flush()
+  await agyPage.redraw(agyModelOf(agyStore))
+  const freedCard = agyPage.cards().find(one => agyPage.inputs(one).length)
+  const sendAgain = agyPage.buttons(freedCard).find(one => one.textContent === EN.serveQueueNextTurn('Antigravity'))
+  assert.equal(sendAgain.disabled, false)
+  agyPage.inputs(freedCard)[0].value = 'Continue'
+  sendAgain.click()
+  await agyPage.flush()
+  assert.notEqual(agyPage.requests.at(-1).body.id, agyFirstId)
 })

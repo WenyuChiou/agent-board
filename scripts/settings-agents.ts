@@ -7,11 +7,12 @@ import { hermesHome } from '../hooks/hermes-home'
 import type { Strings } from '../hooks/i18n'
 import { settingsAgentState } from '../hooks/settings-agents'
 import type { SettingsAgentRow } from '../hooks/settings-agents'
+import { findProgram } from './child-start.mjs'
 import { discoverCodexBinary } from './codex-host'
 import { runCodexLocal, setupFailure } from './codex-local'
 import type { LocalPlan } from './codex-local'
 import { ConnectTransaction } from './connect-transaction'
-import { discoverSetupAgents, findOnPath, hasBoardPlugin, isBoardPluginDisabled, retiredAgents, setupAgents, setupRecordChanges } from './setup-discovery.mjs'
+import { discoverSetupAgents, hasBoardPlugin, isBoardPluginDisabled, retiredAgents, setupAgents, setupRecordChanges } from './setup-discovery.mjs'
 
 type AgentPlan = LocalPlan & { data: string; installed?: boolean; hooksTrusted?: boolean | 'unknown'; managedBy?: string }
 type AgentResult = { status: number; note: string; count?: number }
@@ -44,10 +45,11 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
   const execute = async (agent: string, mode: string, isApplying = false): Promise<AgentPlan> => {
     let result: unknown
     const binary = agent === 'codex' && mode === '--codex-trust'
-      ? flag('--codex-bin') ?? discoverCodexBinary() ?? findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) : undefined
+      ? findProgram('codex', { named: flag('--codex-bin'), searches: [[discoverCodexBinary, process.env, process.platform, process.arch], 'path'] }) : undefined
     const extra = binary === undefined ? [] : ['--codex-bin', binary]
     await runCodexLocal([...context, mode, '--agent', agent, ...extra, ...(isApplying ? ['--apply'] : [])], o.progress, o.words(), undefined, {
       output: value => { result = value },
+      inspectTrust: mode === '--codex-doctor',
       // This guard runs inside the installer's lock, after it checks its observed files.
       beforeApply: mode === '--codex-remove' ? plan => protectRemoval(agent, plan) : undefined,
     })
@@ -72,12 +74,13 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     }))
     if (isLast || removesNeeded) throw Object.assign(new Error('BOARD_RUNNING'), { note: refusal(agent) })
   }
-  let cached: { at: number; installed: Set<string>; broken: Set<string>; connected: Set<string>; found: Set<string>; hasClaude: boolean; isUntrusted: boolean } | null = null
-  let reading: Promise<void> | null = null
+  type Snapshot = { at: number; installed: Set<string>; broken: Set<string>; connected: Set<string>; found: Set<string>; hasClaude: boolean; hooksTrusted: boolean | 'unknown' }
+  let cached: Snapshot | null = null
+  let reading: Promise<Snapshot | null> | null = null
   let isBusy = false
   let generation = 0
-  const detect = async (): Promise<void> => {
-    if (cached !== null && Date.now() - cached.at < 10_000) return
+  const detect = async (): Promise<Snapshot | null> => {
+    if (cached !== null && Date.now() - cached.at < 10_000) return cached
     if (reading !== null) return reading
     const observed = generation
     reading = (async () => {
@@ -109,25 +112,30 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const claudeDirectory = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
       // Installed and not turned off, as setup reads it: copied settings alone are not an install (#1203).
       const hasClaude = hasBoardPlugin(claudeDirectory) && !isBoardPluginDisabled(claudeDirectory) && connector?.disabled !== true
-      let isUntrusted = false
+      let hooksTrusted: Snapshot['hooksTrusted'] = true
       if (installed.has('codex') || connected.has('codex')) {
         // An unavailable Codex check must not hide the other agents.
-        try { isUntrusted = (await execute('codex', '--codex-doctor')).hooksTrusted === false } catch { isUntrusted = false }
+        try { hooksTrusted = (await execute('codex', '--codex-doctor')).hooksTrusted ?? 'unknown' } catch { hooksTrusted = 'unknown' }
       }
-      if (observed === generation) cached = { at: Date.now(), installed, broken, connected, found, hasClaude, isUntrusted }
+      if (observed !== generation) return null
+      const snapshot = { at: Date.now(), installed, broken, connected, found, hasClaude, hooksTrusted }
+      if (hooksTrusted !== 'unknown') cached = snapshot
+      return snapshot
     })().finally(() => { reading = null })
     return reading
   }
   const rows = async (): Promise<SettingsAgentRow[]> => {
-    do { await detect() } while (cached === null)
-    const snapshot = cached!
+    let snapshot: Snapshot | null
+    do { snapshot = await detect() } while (snapshot === null)
+    const { hooksTrusted } = snapshot
     const lines = o.readProgress().split('\n')
     const onBoard = new Set(scanBlocks(lines).map(span => span.agent))
     const setUp = new Set([...snapshot.installed, ...snapshot.connected])
     const agents: string[] = [...setupAgents, ...retiredAgents.filter(agent => setUp.has(agent)), ...(snapshot.hasClaude ? ['claude'] : [])]
     return agents.map(agent => {
       const isSetUp = agent === 'claude' || setUp.has(agent)
-      const state = settingsAgentState(isSetUp, onBoard.has(agent), agent === 'codex' && snapshot.isUntrusted, snapshot.found.has(agent), o.words())
+      const state = settingsAgentState(isSetUp, onBoard.has(agent), agent === 'codex' && hooksTrusted === false, snapshot.found.has(agent), o.words())
+      if (isSetUp && agent === 'codex' && hooksTrusted === 'unknown') state.state = o.words().localSummary.trustUnknown
       const name = o.words().agentNames[agent] ?? agent
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json` }), agent, o.words()).message
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? o.words().settingsAgentConnector(name)

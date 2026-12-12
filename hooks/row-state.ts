@@ -69,8 +69,7 @@ export type RowStateInput = {
   // Ledger-resolved: an open [?] step the person has not answered. The caller
   // works this out from the question ledger (`isAsked` in view.ts); a [?]
   // step alone does not say it, since the person may have marked it answered.
-  // An open ask keeps its card in Needs you even on an unsure session (Q5):
-  // 'unsure' is not confirmed ended, so the ask is never folded by it.
+  // The row can record an unresolved ask while the board files its card under Earlier.
   hasOpenAsk: boolean
   // A pending approval from the host's permission event only (D3, #1318).
   // False until D3 wires it; reply text never counts as an approval.
@@ -91,19 +90,22 @@ export const deriveRowState = (input: RowStateInput): RowState => {
   const { auto, steps, mirror, events, liveness, now, hasOpenAsk } = input
   const staleMs = input.staleMs ?? STALE_MS
   if (auto === null) return 'manual'
-  // A session-end event, or a block that already says ended, is ended whatever
-  // else the row holds — including an open ask, which then leaves Needs you
-  // by the confirmed-ended rule (M7), not by the unsure rule.
-  if (events.hasSessionEnd || auto.state === 'ended') return 'ended'
-  // A claimed process proven gone is ended too (except a task already state=done, #1832).
-  if (liveness === 'dead' && auto.state !== 'done') return 'ended'
-  // The configured stale backstop, unchanged in shape: a working or waiting
-  // row quiet past staleMs already displays as ended today (`isStale`), and
-  // its open ask already leaves Needs you for the Older shelf — so 'ended'
-  // wins here too, before the answer branch below. It also bounds 'unsure':
-  // a placeholder row is unsure from 30 min to staleMs, and ended past that,
-  // as today.
-  if ((auto.state === 'working' || auto.state === 'waiting') && events.lastEventAt > 0 && now - events.lastEventAt > staleMs) return 'ended'
+  const isFinished = auto.state !== 'working' && steps.length > 0 && isWorkDone(steps)
+  if (!isFinished || hasOpenAsk) {
+    // A session-end event, or a block that already says ended, is ended whatever
+    // else the row holds — including an open ask, which then leaves Needs you
+    // by the confirmed-ended rule (M7), not by the unsure rule.
+    if (events.hasSessionEnd || auto.state === 'ended') return 'ended'
+    // A claimed process proven gone is ended too (except a task already state=done, #1832).
+    if (liveness === 'dead' && auto.state !== 'done') return 'ended'
+    // The configured stale backstop, unchanged in shape: a working or waiting
+    // row quiet past staleMs already displays as ended today (`isStale`), and
+    // its open ask already leaves Needs you for the Older shelf — so 'ended'
+    // wins here too, before the answer branch below. It also bounds 'unsure':
+    // a placeholder row is unsure from 30 min to staleMs, and ended past that,
+    // as today.
+    if ((auto.state === 'working' || auto.state === 'waiting') && events.lastEventAt > 0 && now - events.lastEventAt > staleMs) return 'ended'
+  }
   if (input.hasApproval === true) return 'approval'
   if (mirror !== null && mirror.tasks.some(task => waitsOnYou(mirror, task))) return 'answer'
   if (hasOpenAsk) return 'answer'

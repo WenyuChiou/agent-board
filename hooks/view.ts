@@ -10,19 +10,22 @@ import { isLifecycleStep } from './codex'
 import { isWorkDone } from './lifecycle-steps'
 import { recordStepWords } from './digest'
 import { ciWords, prWords } from './github'
-import { doingTask, fallbackTitle, isAnswered, waitsOnYou } from './mirror'
+import { doingTask, fallbackTitle, isAnswered, questionToken, refusesList, waitsOnYou } from './mirror'
+import { MARK_GLYPH } from './palette'
 import type { Tone } from './palette'
+import { DONE_RECENT_MS } from './messaging'
 import { countSteps, currentStepIndex, doneKey, FUTURE_SKEW_MS, futureTimeKey, isHereProject, isMarksComplete, isMaybeClosed, isStopped, isTaskComplete, observedTime, parseProgress, RESUME, STALE_MS, validOptions } from './parse'
 import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
 import { sha256 } from './sha256'
-import { inboxQuestionOrigin, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
+import { splitStepText } from './step-words'
+import { emptyQuestions, inboxQuestionOrigin, isClosedInboxQuestion, isFrozenQuestion, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
 import type { QuestionLedger, QuestionProofs } from './questions'
-import { questionAge } from './question-aging'
+import { questionAge, questionTime } from './question-aging'
 import { identity, isSilenceTask, isWorkingTask } from './grouping'
 import { deriveRowState, livenessOf } from './row-state'
 import type { RowState } from './row-state'
-import { closedCopies, mergeCopies, recordFolder } from './question-merge'
+import { askWords, closedCopies, folderOf, mergeCopies, recordFolder, recordWords } from './question-merge'
 import { foldRuns, mergeGroups, sessionIdentity, startersOf } from './runs'
 import type { RunGroup } from './runs'
 import type { PendingTurn } from './board'
@@ -91,6 +94,8 @@ const targetOf = (auto: ProgressAuto | null): AgentTarget | null =>
 export const questionHead = (project: string, task: string): string => task === '' ? project : `${project} › ${task}`
 
 export type WaitingItem = {
+  askedAt?: number
+  isApproval?: true
   questionId?: string
   ageStage?: 'pending' | 'reminder' | 'older'
   nativeSession?: string
@@ -112,6 +117,8 @@ export type WaitingItem = {
   link: string | null
   // Answered in the agent's own window (a native prompt, a tool approval): the options are listed, and no reply is offered.
   native?: NativeAsk
+  // From an agent's hook turn block (`source=turns`): its note is the question as asked (#1829).
+  isNoteAsked?: true
   // here: this session's, answered from the pane · other: another live session's, answered
   // there · manual: a hand-kept step, ticked from the pane
   where: 'here' | 'other' | 'manual'
@@ -145,8 +152,8 @@ export type WaitingItem = {
   // The state of that session's block as the row shows it (a stopped or silent one is ended), so the
   // receiver's route is read for the state the session is in, not always for idle (#1351).
   auto?: 'working' | 'waiting' | 'ended'
-  // A Codex card with no process record, quiet past two minutes (#1092): it says the window may be
-  // closed and offers Archive of its task, the only way the person can see to clear it. It still counts.
+  isAnswerableEarlier?: true
+  // A quiet Codex session without a process record (#1092) keeps its answers and Archive in Earlier.
   mayBeClosed?: true
   archive?: TaskRef
 }
@@ -265,13 +272,14 @@ export type RowGroup = { project: string; isHere: boolean; rows: TaskRow[]; summ
 export type Overview = { waiting: number; active: number; due: number; today: number; idle: number; stopped: number; queued?: number }
 
 export type View = {
+  waitingOthers?: WaitingItem[]
+  handledQuestions?: string[]
   now: number
   warning?: string
-  // The size warning's numbers and finished hand-kept tasks Clean up can archive (#464).
+  isSharedLockBlocked?: true
+  // The finished hand-kept tasks Clean up can archive (#464).
   details?: string
-  // The size warning is up.
-  isLarge?: true
-  // A size warning or due finished tasks make Clean up available on the page and pane.
+  // Due finished tasks make Clean up available on the page and pane.
   isCleanable?: true
   // What the board cleared in the last 7 days (retention.ts); absent when it cleared nothing.
   pruned?: string
@@ -300,7 +308,12 @@ export type View = {
   groups: RowGroup[]
   recent: DoneItem[]
   recentAsking?: TaskRow[]
+  doneRows?: TaskRow[]
   finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
+  // Each agent session whose block last said its turn was over (not at work, or its process found gone), Done or not, with that
+  // time by the writer's own clock; none for a stamp ahead of the board's. The board refuses an answer queued before it, that
+  // no turn took, as moved on (#2431, settleDone in hooks/messaging.ts).
+  turnEnds?: Array<{ agent: string; session: string; at: number }>
   unreadable?: string[]
   health?: string[]
 }
@@ -315,6 +328,8 @@ const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 export const IDLE_MS = 7 * DAY
 export const OLDER_SHOWN = 10
+// Under each project the most recent blocks show; the rest fold under one "+N more" that opens in place (#922).
+export const PROJECT_SHOWN = 5
 
 // A session titled by its folder has its project's name for a title; a row then names it once.
 // Case and the path separator do not make two names (#612). The page's script keeps a copy.
@@ -360,10 +375,7 @@ const dueLabel = (days: number, s: Strings): { left: string; tone: Tone } => {
 }
 
 // `推薦信 — 等教授回覆` is the step 推薦信 with the note 等教授回覆.
-export const splitNote = (text: string): { text: string; note: string } => {
-  const at = text.indexOf(' — ')
-  return at < 0 ? { text, note: '' } : { text: text.slice(0, at).trim(), note: text.slice(at + 3).trim() }
-}
+export const splitNote = (text: string): { text: string; note: string } => splitStepText(text)
 
 const DUE_WORDS = /(?:截止|\bdue)[:：\s]*(?:\d{4}[-/])?\d{1,2}[-/]\d{1,2}/gi
 // A block's background note, in any language the pane writes: 背景： / Context: / Background:
@@ -673,6 +685,7 @@ const ownWaiting = (mine: ProgressMirror, stable?: Readonly<Record<string, strin
     .filter(({ task }) => waitsOnYou(mine, task))
     .map(({ task, hideKey }) => ({
       key: `mine::${task.id}`,
+      ...(task.id === 'approval' ? { isApproval: true as const } : {}),
       project: mine.project,
       dir: mine.cwd || null,
       task: title,
@@ -684,9 +697,15 @@ const ownWaiting = (mine: ProgressMirror, stable?: Readonly<Record<string, strin
         ask: task.ask ?? undefined,
         // A list the task gave and the board refuses is its own state: `askOf` then offers no
         // answer buttons, neither choices nor a yes and no read from the question's words (#1277).
-        options: (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
+        // An explicitly refused list routes through the same refusal, so the gate never falls
+        // through to a wait action for a refused "Wait for…" subject (#1500).
+        options: refusesList(task) ? optionsGiven([]) : (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
         command: task.command ?? undefined,
         link: task.link ?? undefined,
+        // Choices guessed from the task's own words, bound to them: without the binding the
+        // question gets the reply box, never buttons read from its words (#1500).
+        guessed: task.guessed,
+        producer: questionToken(task),
       }),
       ...(task.native === undefined ? {} : { native: task.native }),
       where: 'here' as const,
@@ -937,15 +956,20 @@ export const buildView = (
   // keys built by blockKey(auto), worked out per read by the shell and passed
   // in as data.
   gone: ReadonlySet<string> = new Set(),
+  // Block questions a Hide on their folded card acknowledged (#1829): read as hidden, as if the block's own
+  // card had been hidden. Only buildView's second pass passes these.
+  alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.
   const folded = foldRuns(projects, { now, staleMs, gone, seen })
   const twinsByWinner = new Map<ProgressTask, Array<{ project: ProgressProject; task: ProgressTask }>>()
+  const winnerProjects = new Map<ProgressTask, ProgressProject>()
   const extraByProject = new Map<string, ProgressTask[]>()
   for (const dup of folded.duplicates) {
     if (dup.winner === undefined) continue
     const list = twinsByWinner.get(dup.winner.task)
+    winnerProjects.set(dup.winner.task, dup.winner.project)
     if (list === undefined) twinsByWinner.set(dup.winner.task, [{ project: dup.project, task: dup.task }])
     else list.push({ project: dup.project, task: dup.task })
     if (dup.winner.task.auto?.state !== 'done' && !isTaskComplete(dup.winner.task) && dup.task.steps.some(step => step.status === 'waiting')) {
@@ -960,9 +984,48 @@ export const buildView = (
   ]
   const observed = questions === undefined ? null : observe(questions, observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
   const scopeOf = questionScopes(projects, mine, observed?.ledger ?? questions)
-  const marked = new Set(proofs === null ? [] : observed?.marked ?? answered)
+  // A kept copy of a question its block has since dropped is answered when another block of the
+  // twin pair ticked it in a write at or after the question was asked (#1829). An older tick
+  // answers no later ask. A question a block still asks is never hidden by a twin's tick: the board
+  // has no time for the tick itself, only for the block's last write (#2102).
+  const twinAnswered = new Map<string, Map<string, number>>()
+  for (const [winner, losers] of twinsByWinner) {
+    const winnerProject = winnerProjects.get(winner)
+    if (winnerProject === undefined) continue
+    const pair = [{ project: winnerProject, task: winner }, ...losers]
+    const done = new Map<string, number>()
+    for (const { task } of pair) {
+      const at = task.auto?.updated
+      if (at === undefined || !Number.isFinite(at)) continue
+      for (const step of task.steps) {
+        if (step.status !== 'done') continue
+        const parts = splitNote(step.text)
+        for (const words of askWords(parts.text, parts.note, task.auto?.source === 'turns')) done.set(words, Math.max(done.get(words) ?? at, at))
+      }
+    }
+    if (done.size === 0) continue
+    for (const { project, task } of pair) {
+      if (task.auto === null) continue
+      twinAnswered.set(scopeOf(project.name, task.auto.agent, task.auto.session, task.auto.resume), done)
+    }
+  }
+  // When a question was asked: its block's write time in the saved copy, else when the board first saw it.
+  const askedAt = (record: QuestionRecord): number => {
+    const source = record.source
+    const written = source?.kind === 'block' ? sourceSnapshot(source.data)?.auto?.updated : undefined
+    const sourceAt = source === undefined ? undefined : inboxQuestionOrigin(source)?.at
+    const known = questionTime(written ?? sourceAt, record.firstObserved)
+    return record.firstObserved > 0 ? Math.min(known, record.firstObserved) : known
+  }
+  const marked = new Set([...(proofs === null ? [] : observed?.marked ?? answered), ...alsoHidden])
   const records = observed?.ledger.records ?? []
   const recordsById = new Map(records.map(record => [record.id, record]))
+  // Bindings only: with no saved ledger, one more pass over an empty one supplies the guessed
+  // bindings the ask sites read, and nothing else reads it — keys, counts and the hidden list
+  // keep the ledger-less shape they always had, keyed by the block's own words (#1500).
+  const bound = observed ?? observe(emptyQuestions(), observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
+  const boundById = new Map(bound.ledger.records.map(record => [record.id, record]))
+  const guessedFor = (key: string | undefined) => key === undefined ? undefined : (recordsById.get(key) ?? boundById.get(key))?.guessed
   if (counts !== undefined) counts.indexRecords += records.length
   // The frozen-scope lookup, built once: filtering the whole ledger for every frozen task
   // rescanned the ledger once per task (#192). Scope, like the other record keys, never
@@ -980,7 +1043,9 @@ export const buildView = (
   const due: Array<TaskRow & { days: number }> = []
   const active: Array<TaskRow & { rank: number; order: number }> = []
   const recent: Array<DoneItem & { at: number }> = []
-  const finished: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }> = []
+  const finished: NonNullable<View['finished']> = []
+  const turnEnds: NonNullable<View['turnEnds']> = []
+  const doneRows: TaskRow[] = []
   const idle: TaskRow[] = []
   const stopped: Array<{ row: TaskRow; updated: number }> = []
   const completed: Array<{ row: TaskRow; updated: number; recent: DoneItem & { at: number } | null }> = []
@@ -1030,11 +1095,13 @@ export const buildView = (
       twins.set(twin, (twins.get(twin) ?? 0) + 1)
     }
   }
-  // The AI that wrote a hand-kept task: its `<!-- session=<id> -->` trailer, matched to the block with
-  // that session (or its full resume id). A trailer that matches no block names no one, and so does a
-  // task with none: both stay '' and show only in Needs you and the full list (#1866). A Claude block
-  // gives 'claude', not '', because '' on a hand-kept task means no writer. An id that blocks of two
-  // different AIs carry names no one either, so the task stays in Needs you under no AI (#1916).
+  // The AI that wrote a hand-kept task: the trailer's `agent=` when it has one (#2142), else its
+  // `<!-- session=<id> -->` matched to the block with that session (or its full resume id). A Claude
+  // block gives 'claude', not '', because '' on a hand-kept task means no writer. An id that blocks of
+  // two different AIs carry names no one, so the task stays in Needs you under no AI (#1916). A plain id
+  // that matches no block was written before `agent=` existed, when only Claude Code wrote trailers by
+  // hand, so it reads as Claude Code (#2142); nothing more is guessed, and a task with no trailer names
+  // no one. The name only places the task in a group: it gives no AI a way to deliver to it.
   const writerAgents = new Map<string, string>()
   for (const project of projects) {
     for (const task of project.tasks) {
@@ -1047,7 +1114,7 @@ export const buildView = (
     }
   }
   const agentOf = (task: ProgressTask): string =>
-    task.auto === null ? (task.writer === undefined ? '' : writerAgents.get(task.writer) ?? '') : task.auto.agent === 'claude' ? '' : task.auto.agent
+    task.auto === null ? (task.writer === undefined ? '' : task.writerAgent ?? writerAgents.get(task.writer) ?? 'claude') : task.auto.agent === 'claude' ? '' : task.auto.agent
 
   for (const project of folded.projects) {
     const name = project.name || s.uncategorized
@@ -1070,10 +1137,15 @@ export const buildView = (
       const updated = clock.updated
       const when = clock.isFuture ? updated > now ? s.futureTimeUnknown : s.futureTime(relativeTime(updated, now, s)) : relativeTime(updated, now, s)
       // A hook-written block still holds its own placeholder step open at turn end (state=waiting), so its finished work
-      // counts without it (#1839). One at work keeps its row (the agent may tick the last step and carry on), and one that
-      // ended, went quiet past the stale time or lost its process keeps its Stopped row, which holds its Archive and resume.
+      // counts without it (#1839). Ended, stale, and process-gone blocks whose work is finished also move to Done
+      // rather than Stopped, where Done offers Archive, Confirm done, and resume. One at work keeps its row.
       const isGone = isStopped(task.auto, now, updated, staleMs, gone)
-      const isWorkFinished = task.auto !== null && task.auto.state === 'waiting' && !isGone && isWorkDone(task.steps)
+      // A block at work counts only when the board found its process gone: one quiet past the stale time may still be
+      // running its turn, which can still take the answer (#2431).
+      if (task.auto !== null && (task.auto.state !== 'working' || livenessOf(task.auto, gone) === 'dead') && !clock.isFuture && Number.isFinite(updated) && updated > 0) {
+        turnEnds.push({ agent: agentOf(task), session: task.auto.resume ?? task.auto.session, at: updated })
+      }
+      const isWorkFinished = task.auto !== null && (task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps)
       const isComplete = isTaskComplete(task) || task.auto?.state === 'done' || isWorkFinished
       const isManual = task.auto === null
       const scope = scopeOf(project.name, task.auto?.agent ?? 'manual', task.auto?.session ?? task.title, task.auto?.resume)
@@ -1084,6 +1156,9 @@ export const buildView = (
       const isDue = task.due !== null && days !== null && days <= 14
       const isIdle = !isComplete && !isDue && hasTime(lastActive) && now - lastActive > IDLE_MS
       const context = contextOf(task)
+      // A task's confirm key hashes its notes and steps; its row asks for it twice, so it is worked out once (#2143).
+      let expected: string | undefined
+      const expectedKey = (): string => expected ??= confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0)
       // Questions travel with an inactive or gone session rather than asking for a live reply.
       const isSilence = task.auto?.state === 'working' && isSilenceTask(task.steps, hasTime(lastActive) ? lastActive : 0, now)
       const isInactive = !isManual && (isComplete || isGone || isSilence || task.auto?.state === 'ended')
@@ -1180,7 +1255,8 @@ export const buildView = (
         }
         const id = observed?.keys[slotAt(index)]
         if (counts !== undefined) counts.indexLookups += 1
-        const stage = questionAge(recordsById.get(id ?? '')?.firstObserved ?? 0, now).stage
+        const record = recordsById.get(id ?? '')
+        const stage = questionAge(record === undefined ? updated : askedAt(record), now).stage
         stageMemo[index] = stage
         return stage
       }
@@ -1200,6 +1276,7 @@ export const buildView = (
       const effectiveDir = task.auto === null ? null : task.auto.dir ?? losers.find(one => one.task.auto?.dir !== null)?.task.auto?.dir ?? null
       const effectiveTarget = targetOf(task.auto === null ? null : { ...task.auto, dir: effectiveDir })
       const taskSteps = task.steps.some(step => step.status === 'waiting') ? rowSteps(task, s, isRepliedTask) : undefined
+      const lastProgressIndex = isManual ? task.steps.findLastIndex(step => step.status === 'doing' || step.status === 'done' || step.status === 'running') : -1
       task.steps.forEach((step, index) => {
         if (step.status !== 'waiting') return
         if (isFrozen && savedAt(index) !== undefined) return
@@ -1212,10 +1289,12 @@ export const buildView = (
           ...parts,
           when,
           ...(lastActive === undefined ? {} : { at: lastActive }),
+          ...(updated > 0 && updated <= now ? {} : { askedAt: 0 }),
           dir: effectiveDir,
           ...(taskSteps !== undefined && taskSteps.length > 0 ? { steps: taskSteps } : {}),
-          ...askOf(parts.text, parts.note, step.options === undefined ? undefined : { options: optionsGiven(validOptions(step.options)) }),
+          ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(bound.keys[slotAt(index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
           ...(step.native === undefined ? {} : { native: step.native }),
+          ...(task.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}),
           where: isManual ? 'manual' : 'other',
           agent: agentOf(task),
           // Another agent's block id is a hash of its session; its own id is what its session
@@ -1231,6 +1310,7 @@ export const buildView = (
           questionId: isFrozen ? undefined : observed?.keys[slotAt(index)],
           step: isManual ? { project: name, title, step: step.text, line: step.line, raw: step.raw } : null,
           target: effectiveTarget,
+          ...(index < lastProgressIndex ? { isAnswerableEarlier: true as const } : {}),
           ...(task.auto === null ? {} : { auto: task.auto.state === 'done' || isComplete || isGone || isSilence ? 'ended' as const : task.auto.state, nativeSession: task.auto.resume ?? task.auto.session }),
           ...(mayBeClosed && task.auto !== null ? { mayBeClosed: true as const, archive: { project: name, title: task.title, line: task.line, session: task.auto.session } } : {}),
           // An ended session's question archives its task where it is shown, as the row's Archive
@@ -1242,7 +1322,12 @@ export const buildView = (
       const carriedUnresolvedItems: WaitingItem[] = []
       let firstCarriedText: string | null = null
       if (!isComplete && !isManual && task.auto !== null && losers.length > 0) {
-        const winnerWords = new Set(task.steps.filter(step => step.status === 'waiting').map(step => questionWords(step.text)))
+        // One turn's question in a skill report and in the hooks' turn block is one card (#1829).
+        const stepAsk = (text: string, auto: { source?: string }): string[] => {
+          const parts = splitNote(text)
+          return askWords(parts.text, parts.note, auto.source === 'turns')
+        }
+        const winnerWords = new Set(task.steps.filter(step => step.status === 'waiting').flatMap(step => stepAsk(step.text, task.auto ?? {})))
         const winnerAuto = task.auto
         const winnerReplied = winnerAuto.replied !== undefined && Number.isFinite(winnerAuto.replied) ? winnerAuto.replied : null
         for (const { project: loserProject, task: loser } of losers) {
@@ -1260,8 +1345,9 @@ export const buildView = (
           loser.steps.forEach((step, index) => {
             if (step.status !== 'waiting') return
             const words = questionWords(step.text)
-            if (winnerWords.has(words)) return
-            winnerWords.add(words)
+            const asked = stepAsk(step.text, loserAuto)
+            if (asked.some(one => winnerWords.has(one))) return
+            for (const one of asked) winnerWords.add(one)
             if (isLoserFrozen && observed !== null && (recordsByScope?.get(loserScope) ?? []).some(r => r.words === words)) return
             const questionId = isLoserFrozen ? undefined : observed?.keys[questionSlot(loserScope, index)]
             const hideKey = isLoserFrozen ? '' : (fallbackKeys !== null ? fallbackKeys[index] : questionId) ?? ''
@@ -1269,8 +1355,8 @@ export const buildView = (
             const item: WaitingItem = {
               key: `${key}::twin-${loserAuto.session}-${index}`, project: name, task: title, context, ...parts, when: loserWhen,
               ...(loserLastActive === undefined ? {} : { at: loserLastActive }), dir: effectiveDir,
-              ...askOf(parts.text, parts.note, step.options === undefined ? undefined : { options: optionsGiven(validOptions(step.options)) }),
-              ...(step.native === undefined ? {} : { native: step.native }), where: 'other', agent: agentOf(task),
+              ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(isLoserFrozen ? undefined : bound.keys[questionSlot(loserScope, index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
+              ...(step.native === undefined ? {} : { native: step.native }), ...(loserAuto.source === 'turns' ? { isNoteAsked: true as const } : {}), where: 'other', agent: agentOf(task),
               session: loserAuto.agent !== 'claude' && loserAuto.resume !== null ? sessionName(loserAuto.resume) : loserAuto.session,
               sessionId: winnerAuto.resume ?? (winnerAuto.agent === 'claude' && RESUME.test(winnerAuto.session) ? winnerAuto.session : null),
               resumeVia: winnerAuto.resume ? resumeVia(winnerAuto.agent) : null, reopen: winnerAuto.resume ? resumeCommand(winnerAuto.resume, effectiveDir, winnerAuto.agent) : null,
@@ -1311,10 +1397,13 @@ export const buildView = (
       }
 
       let completion: DoneItem & { at: number } | null = null
+      let inFinished = false
+      const isUnconfirmedDone = task.auto !== null && task.auto.state !== 'done' && (task.auto.state === 'ended' || isGone || isWorkFinished)
       if (isComplete) {
         const doneAt = doneSeen[doneKey(name, title)]
         const seen = isManual ? doneAt === null ? null : doneAt ?? now : updated
-        if (seen !== null && now - seen < 7 * DAY) {
+        if (seen !== null && (now - seen < DONE_RECENT_MS || isUnconfirmedDone)) {
+          inFinished = true
           finished.push({
             key,
             project: name,
@@ -1332,10 +1421,12 @@ export const buildView = (
           completion = { key, project: name, title, when: clock.isFuture ? when : relativeTime(seen, now, s), at: seen, questions: isInactive ? unresolved : [] }
           recent.push(completion)
         }
-        if (!isInactive || (unresolved.length === 0 && !task.steps.some(step => step.status === 'waiting'))) continue
       }
+      const isCompletedAsking = isComplete && isInactive && (unresolved.length > 0 || task.steps.some(step => step.status === 'waiting'))
+      if (isComplete && !isCompletedAsking && !inFinished) continue
 
-      const auto = task.auto === null ? null : task.auto.state === 'done' || isComplete || isGone || isSilence ? 'ended' : task.auto.state
+      const isDoneRow = isComplete && !isCompletedAsking
+      const auto = task.auto === null ? null : (isDoneRow ? task.auto.state === 'done' || task.auto.state === 'ended' || isGone || isSilence || isWorkFinished : task.auto.state === 'done' || isComplete || isGone || isSilence) ? 'ended' : task.auto.state
       // The row's one derived state (#1317). The mirror is this session's own
       // list, so another session's row carries none. The open ask is the
       // ledger-resolved one: an open ask keeps its card in Needs you even on
@@ -1399,7 +1490,7 @@ export const buildView = (
         auto,
         rowState: derivedRowState,
         steps: rowSteps(shown, s, isRepliedTask),
-        ...(isManual ? { stepLines: task.steps.map(step => step.line), stepTask: { project: name, title: task.title, line: task.line, session: null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) } } : {}),
+        ...(isManual || isDoneRow ? { ...(isManual ? { stepLines: task.steps.map(step => step.line) } : {}), stepTask: { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: expectedKey() } } : {}),
         cells: rowCells(shown, isRepliedTask),
         left: task.steps.filter(step => step.status !== 'done' && step.status !== 'cancelled').map(step => step.text),
         questions: isInactive ? allUnresolved : [],
@@ -1417,15 +1508,17 @@ export const buildView = (
         // The process check proved the session's process gone (#1092, #1595): it is closed, as one whose block says ended.
         ...(livenessOf(task.auto, gone) === 'dead' ? { isProcessGone: true as const } : {}),
         // Only an agent whose resume by id is known gets a command.
-        resume: auto === 'ended' && task.auto?.resume ? resumeCommand(task.auto.resume, effectiveDir, task.auto.agent) : null,
+        resume: task.auto?.resume && (isDoneRow ? task.auto.state === 'ended' || task.auto.state === 'done' || isGone : auto === 'ended') ? resumeCommand(task.auto.resume, effectiveDir, task.auto.agent) : null,
         handoff: handoffOf(task),
         // A hand-kept task with no open step has nothing to confirm: confirmTask refuses it,
         // so the press could only say the line changed (#142). Nor does a row whose block state is
         // already done offer confirm (#876).
-        // A silence row past the stale time is accepted by both write guards (blocks.ts),
-        // so it offers what they accept instead of nothing (#898).
-        confirm: (task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled') && ((isManual && task.line >= 0) || (task.auto !== null && task.auto.state !== 'done' && auto === 'ended' && (!isSilence || isGone))))
-          ? { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) }
+        // A finished auto block with all steps already ticked still confirms `state=done` (#1839),
+        // and a silence row past the stale time is accepted by both write guards (blocks.ts, #898).
+        confirm: ((isManual && task.line >= 0 && task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled'))
+          || (task.auto !== null && task.auto.state !== 'done' && auto === 'ended' && (!isSilence || isGone)
+            && (isDoneRow ? task.steps.length > 0 : task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled'))))
+          ? { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: expectedKey() }
           : null,
         archive:
           isManual && task.line >= 0
@@ -1445,6 +1538,12 @@ export const buildView = (
         ...(group === undefined ? {} : { runs: runsText(group, now, s) }),
       }
 
+      if (isDoneRow) {
+        // Done-row metadata never carries nativeSession, so sessionRows in serve.ts never reads it as session liveness.
+        const { nativeSession: _nativeSession, ...doneRow } = row
+        doneRows.push(doneRow)
+        continue
+      }
       if (isComplete) {
         completed.push({ row, updated, recent: completion })
         continue
@@ -1484,6 +1583,7 @@ export const buildView = (
   active.sort((a, b) => a.rank - b.rank || a.order - b.order)
   recent.sort((a, b) => b.at - a.at)
   finished.sort((a, b) => b.at - a.at)
+  doneRows.sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
   const shownRecent = recent.slice(0, 3)
   for (const item of completed) {
     if (item.recent === null || !shownRecent.includes(item.recent)) stopped.push({ row: item.row, updated: item.updated })
@@ -1506,18 +1606,83 @@ export const buildView = (
     }
   }
 
+  // A turn block's open question and its own session's inbox capture of it are one question: the
+  // block's card has the task and the label, so the capture adds no second card, and the card's Hide
+  // acknowledges the newer of the two records, as a merged card's does, so neither comes back once the
+  // block moves on. Copies of different sessions merge later, in mergeCopies (#1829).
+  // Only copies in one folder fold: a closed copy covers the other by agent, folder and words, read from
+  // each record's own source, while a card is keyed by its own folder. So the block's card, the block's
+  // record, the capture and its record all name the same folder, or one Hide could not close both, and the
+  // copies stay two cards, as copies with no folder do (a row can take its folder from a twin).
+  type Seen = { scope: string; folder: string | null; at: number; rank: number }
+  const folderKey = (dir: string | null | undefined): string | null => dir === null || dir === undefined || dir.trim() === '' ? null : folderOf(dir)
+  const seenAt = (record: QuestionRecord, rank: number): Seen => ({ scope: record.scope, folder: folderKey(recordFolder(record)), at: record.firstObserved, rank })
+  const seenOf = (id: string): Seen | undefined => {
+    const records = observed?.ledger.records ?? []
+    const rank = records.findIndex(record => record.id === id)
+    const record = records[rank]
+    return record === undefined ? undefined : seenAt(record, rank)
+  }
+  const isNewer = (a: Seen, b: Seen): boolean => a.at > b.at || (a.at === b.at && a.rank > b.rank)
+  const blockIds = new Set(waiting.flatMap(item => item.where === 'other' && item.questionId !== undefined ? [item.questionId] : []))
+  const blockSeen = new Map<string, Seen>()
+  for (const [rank, record] of blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
+    if (blockIds.has(record.id) && !blockSeen.has(record.id) && record.isUnresolved) blockSeen.set(record.id, seenAt(record, rank))
+  }
+  const blockAsking = (seen: Seen, dir: string | undefined, words: readonly string[]): WaitingItem | undefined =>
+    blockSeen.size === 0 || seen.folder === null || folderKey(dir) !== seen.folder ? undefined : waiting.find(item => {
+      const own = item.questionId === undefined ? undefined : blockSeen.get(item.questionId)
+      return own !== undefined && own.scope === seen.scope && own.folder === seen.folder && folderKey(item.dir) === seen.folder && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked))
+    })
+  const shownInBlock = new Set<string>()
+  const foldedHide = new Map<string, Seen & { id: string }>()
+  const pendingIdOf = (turn: PendingTurn): string | undefined => {
+    const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
+    return observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
+  }
+  // Every pending question's record, read once: one the inbox loop skips as replied or superseded is still the
+  // inbox's, so the pass for captures that have left the inbox leaves it alone.
+  const pendingIds = new Map(pending.flatMap(turn => turn.isQuestion && turn.id !== undefined ? [[turn, pendingIdOf(turn)] as const] : []))
+  const inboxIds = new Set([...pendingIds.values()].filter(id => id !== undefined))
+  const foldInto = (block: WaitingItem, seen: Seen, id: string): void => {
+    shownInBlock.add(id)
+    const newest = foldedHide.get(block.questionId ?? '') ?? blockSeen.get(block.questionId ?? '')
+    if (block.questionId !== undefined && newest !== undefined && isNewer(seen, newest)) foldedHide.set(block.questionId, { ...seen, id })
+  }
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
     if (replyFor(turn.agent, turn.id!, turn.session, turn.sourceAt ?? turn.at) !== undefined) return []
     const updated = inactiveScopes.get(questionScope(turn.project, turn.agent, turn.id ?? ''))
     if (updated !== undefined && turn.at <= updated) return []
-    const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
-    const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
+    const id = pendingIds.get(turn)
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
+    const seen = seenOf(id)
+    const block = seen === undefined ? undefined : blockAsking(seen, turn.dir, askWords(parts.text, parts.note))
+    if (block?.questionId !== undefined && seen !== undefined) {
+      foldInto(block, seen, id)
+      return []
+    }
     // The list or refusal its block gave stays with the question after the block is gone (#1630).
-    const kept = observed?.ledger.records.find(record => record.id === id)?.options
-    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, ...askOf(parts.text, parts.note, kept === undefined ? undefined : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
+    // Without one, only a guessed binding the ledger holds for these exact words offers buttons;
+    // a first-seen inbox turn gets the reply box (#1500).
+    const keptRecord = observed?.ledger.records.find(record => record.id === id)
+    const kept = keptRecord?.options
+    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, askedAt: turn.sourceAt ?? turn.at, ...(turn.isClosed === true ? { auto: 'ended' as const } : {}), ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
   })
+  // A capture that has left the inbox keeps its open record, which the block's card still shows: it folds
+  // as the live capture did, or the record would come back under Older as a second card.
+  const checked = new Set<string>()
+  for (const [rank, record] of blockSeen.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
+    if (checked.has(record.id)) continue
+    checked.add(record.id)
+    if (!record.isUnresolved || record.source?.kind !== 'inbox' || inboxIds.has(record.id) || blockSeen.has(record.id)) continue
+    // A stopped capture is listed as stopped under Older; folded, it would lend its time to a live card.
+    if (record.isArchived === true || inactiveScopes.has(record.scope) || isClosedInboxQuestion(record.source)) continue
+    const parts = splitNote(record.source.text)
+    const seen = seenAt(record, rank)
+    const block = blockAsking(seen, recordFolder(record) ?? undefined, askWords(parts.text, parts.note))
+    if (block !== undefined) foldInto(block, seen, record.id)
+  }
   const isRepliedMine = mine !== null && mine.replied !== undefined && Number.isFinite(mine.replied) && (mine.updated === null || mine.replied >= (mine.updated ?? 0))
   const own = mine === null || mine.isRun === true ? [] : ownWaiting(mine, observed?.keys, scopeOf(mine.project, mine.agent || 'claude', shortId(mine.sessionId), mine.resume ?? (mine.sessionId.length > 8 ? mine.sessionId : null))).flatMap(item => {
     if (!isRepliedMine || item.native !== undefined) return [{ ...item, questionId: item.hideKey }]
@@ -1536,20 +1701,29 @@ export const buildView = (
     rankOf.set(record.id, index)
   }
   const isResolved = (item: WaitingItem): boolean => recordOf.get(item.questionId ?? '')?.isUnresolved === false
-  const firstSeen = (item: WaitingItem): number => recordOf.get(item.questionId ?? '')?.firstObserved ?? 0
   const recordScopeOf = (item: WaitingItem): string => recordOf.get(item.questionId ?? '')?.scope ?? ''
-  const seenAs = (item: WaitingItem) => ({ at: firstSeen(item), rank: rankOf.get(item.questionId ?? '') ?? -1, scope: recordScopeOf(item) })
+  // A folded card is its session's newest ask: the merge with other sessions reads the capture's record.
+  const foldedIds = new Set([...foldedHide.values()].map(fold => fold.id))
+  const seenAs = (item: WaitingItem) => {
+    const id = item.hideKey !== '' && foldedIds.has(item.hideKey) ? item.hideKey : item.questionId ?? ''
+    return { at: recordOf.get(id)?.firstObserved ?? 0, rank: rankOf.get(id) ?? -1, scope: recordScopeOf(item) }
+  }
   const aged = (item: WaitingItem): WaitingItem => {
     const record = recordOf.get(item.questionId ?? '')
-    const age = questionAge(firstSeen(item), now)
-    // The page cannot have seen a question before its block's last write, so a question is never
-    // shown as newer than the block's own time (the same cap the Older list uses below). The
-    // aging stage keeps reading the ledger's first sighting.
-    const first = firstSeen(item)
-    const askedAt = item.at !== undefined && item.at > 0 && item.at < first ? item.at : first
-    return { ...item, ageStage: age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(askedAt, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }
+    const own = record === undefined ? questionTime(item.askedAt ?? item.at) : questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, askedAt(record))
+    // A folded card is the question as last asked: a newer copy gives it its time, so words asked again today are not
+    // filed under Older by the block's first ask (#1829).
+    const capture = item.hideKey !== '' && foldedIds.has(item.hideKey) ? recordOf.get(item.hideKey) : undefined
+    const at = capture === undefined ? own : Math.max(own, askedAt(capture))
+    const age = questionAge(at, now)
+    // Waiting on others has its own shelf in the shared board model.
+    return { ...item, askedAt: at, ageStage: item.kind === 'wait' ? 'pending' : age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }
   }
-  const all = [...own, ...waiting, ...inbox].filter(item => !isResolved(item)).map(aged).sort(
+  const blockCards = waiting.map(item => {
+    const hideKey = foldedHide.get(item.questionId ?? '')?.id
+    return hideKey === undefined ? item : { ...item, hideKey }
+  })
+  const all = [...own, ...blockCards, ...inbox].filter(item => !isResolved(item)).map(aged).sort(
     (a, b) => whereRank(a) - whereRank(b) || askRank(a.kind) - askRank(b.kind),
   )
   const isMarked = (item: WaitingItem): boolean => item.hideKey !== '' && marked.has(item.hideKey)
@@ -1561,14 +1735,15 @@ export const buildView = (
   }
   for (const item of shownRecent) item.questions = item.questions?.filter(question => question.questionId === undefined || !liveQuestions.has(question.questionId))
   const onShelf = new Set([...stopped.flatMap(({ row }) => row.questions ?? []), ...shownRecent.flatMap(item => item.questions ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
-  const shownQuestions = new Set([...all, ...hidden].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
+  // A capture its block's card shows is shown, so it is not listed again under Older.
+  const shownQuestions = new Set([...shownInBlock, ...[...all, ...hidden].flatMap(item => item.questionId === undefined ? [] : [item.questionId])])
   const retained: WaitingItem[] = []
   const stoppedQuestions = new Set<string>()
   const keptSessions = new Set([...keptTasks].flatMap(task => task.auto === null ? [] : [sessionIdentity(task.auto)]).filter(identity => identity !== null))
   const runSessions = new Set(projects.flatMap(project => project.tasks.flatMap(task => task.auto?.isRun === true ? [sessionIdentity(task.auto)] : [])).filter(identity => identity !== null))
   const starterOf = startersOf(projects)
   for (const record of observed?.ledger.records ?? []) {
-    if (!record.isUnresolved || record.source === undefined || onShelf.has(record.id) || shownQuestions.has(record.id) || foldedScopes.has(record.scope) || repliedQuestions.has(record.id)) continue
+    if (!record.isUnresolved || record.source === undefined || onShelf.has(record.id) || shownQuestions.has(record.id) || foldedScopes.has(record.scope) || repliedQuestions.has(record.id) || recordWords(record).some(words => (twinAnswered.get(record.scope)?.get(words) ?? -Infinity) >= askedAt(record))) continue
     const source = record.source
     const saved = source.kind === 'block' ? sourceSnapshot(source.data) : null
     let agent = source.agent
@@ -1584,7 +1759,8 @@ export const buildView = (
       if (starter !== null) agent = starter.agent
     }
     const parts = splitNote(source.text)
-    const age = questionAge(record.firstObserved, now)
+    const at = askedAt(record)
+    const age = questionAge(at, now)
     // A source copy still knows a stopped session after its block was removed or replaced.
     // Keep that orphaned copy for review without offering it as a live question again.
     let isInactiveSource = false
@@ -1592,11 +1768,14 @@ export const buildView = (
       // Unknown historical source shapes retain the existing review behavior.
       isInactiveSource = saved !== null && saved.auto !== null && (saved.auto.state === 'ended' || saved.auto.state === 'done' || isStopped(saved.auto, now, observedTime(saved.auto, now, seen).updated, staleMs, gone) || isMarksComplete(saved.steps))
     }
-    const rowStopped = record.isArchived || isInactiveSource || inactiveScopes.has(record.scope)
-    const stage = rowStopped ? 'older' : age.stage
+    // The task loop leaves matching frozen questions to their saved copies.
+    const isFrozen = isFrozenQuestion(record, frozen)
+    const isMissingManualAsk = !isFrozen && source.kind === 'manual'
+    const rowStopped = record.isArchived || isInactiveSource || inactiveScopes.has(record.scope) || isClosedInboxQuestion(source)
+    const stage = rowStopped || isMissingManualAsk ? 'older' : age.stage
     // An inbox turn carries no list, so its card reads the one its block gave (#1630); any other source reads its own.
     const retainedOptions = sourceOptions(source, record.occurrence) ?? (source.kind !== 'inbox' || record.options === undefined ? undefined : validOptions(record.options) ?? [])
-    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(record.firstObserved, now, s), at: record.firstObserved, ...askOf(parts.text, parts.note, retainedOptions === undefined ? undefined : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
+    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), at: record.firstObserved, askedAt: at, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
     // The inbox file can be gone while its ledger copy still waits for the report.
     // Require the full binding and a newer source clock before moving its Resolve action.
     const origin = replyRows.size > 0 && !rowStopped ? inboxQuestionOrigin(source) : null
@@ -1623,16 +1802,17 @@ export const buildView = (
   for (const { questions, updated } of askedOn) {
     for (const question of questions) {
       const id = question.questionId
-      if (id === undefined || marked.has(id)) continue
+      if (marked.has(id ?? question.hideKey)) continue
       if (counts !== undefined) counts.indexLookups += 1
-      const record = recordsById.get(id)
+      const record = recordsById.get(id ?? '')
       if (record?.isUnresolved === false) continue
-      stoppedQuestions.add(id)
-      if (olderIds.has(id)) continue
-      const first = record?.firstObserved ?? 0
-      const askedAt = updated > 0 && updated < first ? updated : first
-      onRows.push({ ...question, dir: question.dir ?? recordFolder(record), key: `older::${question.key}`, ageStage: 'older', when: questionAge(first, now).age === null ? s.questionAgeUnknown : relativeTime(askedAt, now, s) })
-      olderIds.add(id)
+      if (id !== undefined) {
+        stoppedQuestions.add(id)
+        if (olderIds.has(id)) continue
+        olderIds.add(id)
+      }
+      const at = record === undefined ? questionTime(question.at, updated) : askedAt(record)
+      onRows.push({ ...question, dir: question.dir ?? recordFolder(record), key: `older::${question.key}`, ageStage: 'older', askedAt: at, when: record?.firstObserved ? relativeTime(at, now, s) : s.questionAgeUnknown })
     }
   }
   // The same question asked in several blocks or captures is one card (#463): the newest copy that
@@ -1692,6 +1872,10 @@ export const buildView = (
     const record = recordsById.get(item.questionId ?? '')
     return record?.isUnresolved === true && record.source !== undefined
   })
+  // A Hide on a folded card marks the capture's record, the newer copy. The block's own question is hidden too,
+  // so the task's row comes back as on a Hide of the block alone: read the board again with it hidden.
+  const acked = [...foldedHide].flatMap(([block, fold]) => marked.has(fold.id) && !marked.has(block) ? [block] : [])
+  if (acked.length > 0) return buildView(projects, here, mine, now, today, doneSeen, s, answered, seen, questions, proofs, pending, frozen, observe, staleMs, counts, gone, new Set([...alsoHidden, ...acked]))
   return {
     now,
     current,
@@ -1715,7 +1899,9 @@ export const buildView = (
     // A finished task reaches `completed` only with a step that still asks, even a hidden one. It has
     // nothing left to confirm, so it offers Archive alone. In the order Done recently draws them, so the cursor moves down the list.
     recentAsking: shownRecent.flatMap(recent => completed.filter(item => item.recent === recent && item.row.archive !== null)).map(item => ({ ...item.row, confirm: null })),
+    ...(doneRows.length === 0 ? {} : { doneRows }),
     finished,
+    ...(turnEnds.length === 0 ? {} : { turnEnds }),
     ...(unreadable.size === 0 ? {} : { unreadable: [...unreadable] }),
   }
 }
@@ -1749,7 +1935,7 @@ export const statusLine = (view: View, s: Strings = ZH_TW): string | undefined =
   const current = view.current
   const urgent = view.overview.due
   const parts = [
-    view.overview.waiting > 0 ? `● ${s.statusWaiting(view.overview.waiting)}` : '',
+    view.overview.waiting > 0 ? `${MARK_GLYPH.needs} ${s.statusWaiting(view.overview.waiting)}` : '',
     urgent > 0 ? s.statusDue(urgent) : '',
     (view.overview.queued ?? 0) > 0 ? s.boardQueuedCount(view.overview.queued ?? 0) : '',
     current === null || current.state === 'done' ? '' : currentPart(current),

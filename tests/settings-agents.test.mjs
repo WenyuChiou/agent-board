@@ -77,13 +77,15 @@ syntheticSync()
 ` : ''
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, codexRoot: data, lang: 'en' })}\n${lanPrelude}${BOARD_SCRIPT}`)
   const common = ['--home', home, '--data-dir', data, '--progress-file', progress, '--lang', 'en', '--json']
+  // Started from the home folder, as a person's own start is: no folder above it is refused, so a runner whose temporary folder
+  // lies beside the checkout cannot make the synthetic installs look like a project's.
   const command = (file, args) => {
-    const result = spawnSync(process.execPath, [file, ...args], { env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+    const result = spawnSync(process.execPath, [file, ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
     assert.equal(result.status, 0, result.stderr || String(result.error))
     return JSON.parse(result.stdout)
   }
   const start = async (...args) => {
-    const child = spawn(process.execPath, [script, '--serve-child', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const child = spawn(process.execPath, [script, '--serve-child', ...args], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     let stderr = ''
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => { stderr += chunk })
@@ -128,8 +130,14 @@ const nativeCodex = f => {
   writeFileSync(executable, 'synthetic executable')
   const prelude = `import syntheticChild from 'node:child_process'
 import { syncBuiltinESMExports as syncSyntheticChild } from 'node:module'
+import { realpathSync as syntheticReal } from 'node:fs'
 const spawnSyntheticChild = syntheticChild.spawn
-syntheticChild.spawn = (file, args, options) => file === ${JSON.stringify(executable)}
+// The board starts the real file (links and 8.3 short names resolved), so the stand-in is matched by its real path too.
+const isSyntheticExecutable = file => {
+  if (file === ${JSON.stringify(executable)}) return true
+  try { return typeof file === 'string' && syntheticReal.native(file) === syntheticReal.native(${JSON.stringify(executable)}) } catch { return false }
+}
+syntheticChild.spawn = (file, args, options) => isSyntheticExecutable(file)
   ? spawnSyntheticChild(process.execPath, [${JSON.stringify(standIn)}, ...args], options)
   : spawnSyntheticChild(file, args, options)
 syncSyntheticChild()
@@ -149,7 +157,9 @@ const claudePlugin = (f, { installed, enabled }) => {
 
 test('Settings agent states follow their order in all three languages', () => {
   for (const words of [EN, ZH_TW, ZH_CN]) {
-    assert.deepEqual(settingsAgentState(true, true, true, true, words), { state: words.settingsAgentOnBoard, button: 'remove' })
+    // Hooks Codex has not approved wait for approval even when an old Codex card is in progress.md (#2433).
+    assert.deepEqual(settingsAgentState(true, true, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
+    assert.deepEqual(settingsAgentState(true, true, false, true, words), { state: words.settingsAgentOnBoard, button: 'remove' })
     assert.deepEqual(settingsAgentState(true, false, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
     assert.deepEqual(settingsAgentState(true, false, false, false, words), { state: words.settingsAgentStart, button: 'remove' })
     assert.deepEqual(settingsAgentState(false, true, false, true, words), { state: words.settingsAgentNotSetUp, button: 'setup' })
@@ -176,30 +186,34 @@ test('Settings setup confirmations describe files and hook approval', () => {
   assert.equal(ZH_CN.settingsAgentSetupConfirm('Codex', 0, true), '要批准 Codex 使用看板的 hooks 吗？')
 })
 
-test('Settings keeps every agent and caches detection when the Codex hooks check fails', { timeout: 30_000 }, async () => {
-  for (const isExplicit of [false, true]) {
-    const f = fixture()
-    const programs = setupPrograms(f.root, f.env, ['codex'])
-    const executable = nativeCodex(f)
-    const standIn = process.platform === 'win32' ? join(f.root, 'synthetic bin', 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : executable
-    const source = readFileSync(standIn, 'utf8')
-    const hookCheck = "if (message.method === 'hooks/list') {"
-    assert.ok(source.includes(hookCheck))
-    writeFileSync(standIn, source.replace(hookCheck, `if (message.method === 'hooks/list') {
+test('two Settings reads with unknown hook trust start no Codex program', { timeout: 30_000 }, async () => {
+  // One home and one setup serve both starts: only how the board finds Codex differs between them (#2008).
+  const f = fixture()
+  const programs = setupPrograms(f.root, f.env, ['codex'])
+  const executable = nativeCodex(f)
+  const standIn = process.platform === 'win32' ? join(f.root, 'synthetic bin', 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : executable
+  const source = readFileSync(standIn, 'utf8')
+  const hookCheck = "if (message.method === 'hooks/list') {"
+  assert.ok(source.includes(hookCheck))
+  writeFileSync(standIn, source.replace(hookCheck, `if (message.method === 'hooks/list') {
     process.stdout.write(JSON.stringify({ id: message.id, error: { code: -1, message: 'synthetic hooks failure' } }) + '\\n')
     return
   }
   ${hookCheck}`), { mode: 0o755 })
-    f.local('--codex-setup', '--agent', 'codex', '--apply')
+  f.local('--codex-setup', '--agent', 'codex', '--apply')
+  writeFileSync(join(f.env.CODEX_HOME, 'config.toml'), '[hooks.state.synthetic-0]\ntrusted_hash = "sha256:' + 'a'.repeat(64) + '"\n')
+  for (const isExplicit of [false, true]) {
     programs.clear()
     const board = await f.start(...(isExplicit ? ['--codex-bin', executable] : []))
     try {
       for (let i = 0; i < 2; i++) {
         const result = await board.call('GET', '/api/agents')
         assert.equal(result.status, 200, result.text)
-        assert.deepEqual(result.json().rows.map(row => row.agent), setupAgents)
+        const { rows } = result.json()
+        assert.deepEqual(rows.map(row => row.agent), setupAgents)
+        assert.equal(rows.find(row => row.agent === 'codex').state, EN.localSummary.trustUnknown)
       }
-      assert.equal(programs.calls().filter(call => call.method === 'hooks/list').length, 1, 'a failing check is cached')
+      assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
     } finally { await board.close() }
   }
 })
@@ -216,7 +230,7 @@ test('Settings keeps every agent when the Codex doctor itself throws', { timeout
     const result = await board.call('GET', '/api/agents')
     assert.equal(result.status, 200, result.text)
     assert.deepEqual(result.json().rows.map(row => row.agent), setupAgents)
-    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentStart)
+    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.localSummary.trustUnknown)
   } finally { await board.close() }
 })
 
@@ -354,11 +368,11 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(codexPreview.json().note, EN.settingsAgentSetupConfirm('Codex', codexPreview.json().count, true))
     const checks = () => programs.calls().filter(call => call.method === 'hooks/list').length
     const before = checks()
-    assert.equal(before, 1)
+    assert.equal(before, 0)
     await getRows()
     writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex', 'b2c3d4e5'))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentOnBoard, 'an old block wins over untrusted hooks without waiting for detection')
-    assert.equal(checks(), before, 'polling uses the ten-second detection cache')
+    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentApproval, 'untrusted hooks wait for approval even with an old Codex block, without waiting for detection (#2433)')
+    assert.equal(checks(), before, 'polling does not query Codex')
     writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode'))
     const setup = board.call('POST', '/api/agents/setup', { agent: 'codex' })
     const deadline = Date.now() + 5000
@@ -370,7 +384,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentStart)
+    assert.equal(row(await getRows(), 'codex').state, EN.localSummary.trustUnknown)
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)
@@ -664,21 +678,32 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
 
 // A held settings lock: the local page names its full path, a phone on the network only its file name
 // (the page's path-privacy rule; codex_166 finding 6). The held lock stays as it was.
+// A refused save waits out the whole lock wait (2 s, scripts/settings-file.ts) and holds its board while it waits, so the
+// local page and the phone each ask a board of their own at the same time: one wait instead of two back to back (#2008).
 test('a held settings lock names its full path on the local page and only its file name on the network page (#1276)', { timeout: 30_000 }, async () => {
-  const f = fixture(true)
-  const lock = join(realpathSync.native(f.data), 'progress-settings.json.agent-board.lock')
-  writeFileSync(lock, 'synthetic held lock\n')
-  const board = await f.start()
+  const [home, network] = [fixture(), fixture(true)]
+  const lockOf = f => join(realpathSync.native(f.data), 'progress-settings.json.agent-board.lock')
+  for (const f of [home, network]) writeFileSync(lockOf(f), 'synthetic held lock\n')
+  // A board that started is closed even when the other did not, so no child outlives the test.
+  const started = await Promise.allSettled([home.start(), network.start()])
+  const failed = started.find(one => one.status === 'rejected')
+  if (failed) {
+    await Promise.all(started.filter(one => one.status === 'fulfilled').map(one => one.value.close()))
+    throw failed.reason
+  }
+  const [board, lanBoard] = started.map(one => one.value)
   try {
-    const local = await board.call('POST', '/api/style', { style: 'blue' })
-    assert.equal(local.status, 409, local.text)
-    assert.equal(local.json().note, EN.settingsLocked(lock))
-    const opened = await board.call('POST', '/api/lan', { address: '192.168.42.2' })
+    const opened = await lanBoard.call('POST', '/api/lan', { address: '192.168.42.2' })
     assert.equal(opened.status, 200, opened.text)
-    const phone = await transport(new URL(opened.json().url), 'POST', '/api/style', { style: 'blue' })
+    const [local, phone] = await Promise.all([
+      board.call('POST', '/api/style', { style: 'blue' }),
+      transport(new URL(opened.json().url), 'POST', '/api/style', { style: 'blue' }),
+    ])
+    assert.equal(local.status, 409, local.text)
+    assert.equal(local.json().note, EN.settingsLocked(lockOf(home)))
     assert.equal(phone.status, 409, phone.text)
     assert.equal(phone.json().note, EN.settingsLocked('progress-settings.json.agent-board.lock'))
-    assert.ok(!phone.text.includes(f.data), 'the network page never shows the data folder')
-    assert.equal(readFileSync(lock, 'utf8'), 'synthetic held lock\n')
-  } finally { await board.close() }
+    assert.ok(!phone.text.includes(network.data), 'the network page never shows the data folder')
+    for (const f of [home, network]) assert.equal(readFileSync(lockOf(f), 'utf8'), 'synthetic held lock\n')
+  } finally { await Promise.all([board.close(), lanBoard.close()]) }
 })

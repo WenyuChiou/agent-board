@@ -2,9 +2,10 @@ import { boardItems, clipped, plain, redact } from './board'
 import type { PendingTurn } from './board'
 import { stampOf, withoutStamp } from './done-stamp'
 import type { Lang, Strings } from './i18n'
-import { latestMessage, messageStatus } from './message-status'
+import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusState } from './message-status'
 import { localDay, parseJournal } from './journal'
+import { isLifecycleStep, isWorkDone } from './lifecycle-steps'
 import { isTaskComplete, parseProgress } from './parse'
 import { foldRuns } from './runs'
 import type { FoldOptions } from './runs'
@@ -72,7 +73,7 @@ export type BoardDocument = {
   working: BoardRow[]
   waiting: BoardRow[]
   stopped: BoardRow[]
-  doneRecently: Array<{ project: string; title: string; agent: string; age: string }>
+  doneRecently: Array<{ project: string; title: string; agent: string; age: string; message?: BoardMessage }>
   doneToday: string[]
   notices: string[]
   finished?: FinishedTask[]
@@ -150,7 +151,8 @@ export const collectFinished = (
         const title = clean(task.title)
         const key = keyOf(proj, title)
         if (task.auto !== null) {
-          if (task.auto.state === 'done' || isTaskComplete(task)) {
+          const isFinishedBlock = task.auto.state === 'done' || isTaskComplete(task) || ((task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps))
+          if (isFinishedBlock) {
             const taskDate = localDay(task.auto.updated || now)
             if (taskDate >= fromDay && taskDate <= toDay) {
               const held = tasks.get(key) ?? {
@@ -163,6 +165,7 @@ export const collectFinished = (
               if (!held.agent && task.auto.agent) held.agent = clean(task.auto.agent)
               if (taskDate > held.date) held.date = taskDate
               for (const step of task.steps) {
+                if ((step.status !== 'done' && step.status !== 'cancelled') || isLifecycleStep(step.text)) continue
                 const stText = clean(withoutStamp(step.text))
                 const stDate = stampOf(step.raw) ?? taskDate
                 if (stDate >= fromDay && stDate <= toDay) {
@@ -308,8 +311,8 @@ export const boardDocument = (
   // A question card's session, keyed as the page keys its cards (`ask:<key>@<hideKey>`, and the older ones' own keys).
   const asked = new Map(boardItems(view, pending, true, true).flatMap(item => item.type === 'ask' ? [[item.key, item.ask] as const] : []))
   const messageOf = (agent: string, session: string | undefined, reportedAt: number | undefined, answers?: string): { message?: BoardMessage } => {
-    const one = latestMessage(messaging?.messages ?? [], agent, session, answers)
-    const status = one === undefined ? null : messageStatus(one, now, s, reportedAt)
+    const one = receiptMessage(messaging?.messages ?? [], agent, session, answers, view.waiting)
+    const status = one === undefined ? null : receiptStatus(one, now, s, reportedAt)
     return status === null ? {} : { message: { state: status.state, line: clean(status.line), updatedAt: iso(status.updatedAt) } }
   }
   const row = (ref: Ref): BoardRow => {
@@ -337,9 +340,7 @@ export const boardDocument = (
       ...(mine === undefined ? {} : messageOf(mine.agent, mine.nativeSession, mine.at)),
     }
   }
-  const needsRefs: Ref[] = group === undefined ? grouped.asks.map(ask => page.needs.cards.find(ref => ref.key === ask.key) ?? {
-    key: ask.key, kind: 'question', agent: ask.agent, project: ask.project, repo: ask.project, at: ask.at ?? 0,
-  }) : page.needs.cards
+  const needsRefs = group === undefined ? page.needs.cards.filter(ref => ref.kind === 'question') : page.needs.cards
   // An answer queued for the session's next turn is handled for the person, as on the page: it is listed under
   // `queued`, not under `needs`, and `counts.needs` leaves it out (#1296).
   const handled = new Set(page.needs.handled)
@@ -357,7 +358,7 @@ export const boardDocument = (
       text: clean(isStuck ? one.title || '' : one.text || ''),
       note: note ? clean(note) : null,
       options: (isStuck ? [] : one.answers ?? []).map(clean),
-      askedAt: iso(one.at ?? ref.at),
+      askedAt: iso(ref.at),
       age: age(ref),
       mayBeClosed: !isStuck && one.mayBeClosed === true,
       // A question's card shows what the page's does: the answer sent to it, or the last message to its session that
@@ -372,12 +373,18 @@ export const boardDocument = (
   const working = page.working.map(row)
   const waiting = page.all.open.filter(ref => !workingKeys.has(ref.key)).sort(byTime).map(row)
   const stopped = page.all.stopped.slice().sort(byTime).map(row)
-  const doneRecently = page.all.done.slice().sort(byTime).map(ref => ({
-    project: named(ref.repo || source(ref).project || ref.project),
-    title: clean(source(ref).title || ''),
-    agent: clean(ref.agent),
-    age: age(ref),
-  }))
+  // A Done task's session keeps the status of the last message the board sent it, as the page's Done row does (#2431).
+  const finishedByKey = new Map((view.finished ?? []).map(one => [`row:${one.key}`, one]))
+  const doneRecently = page.all.done.slice().sort(byTime).map(ref => {
+    const done = finishedByKey.get(ref.sourceKey ?? ref.key)
+    return {
+      project: named(ref.repo || source(ref).project || ref.project),
+      title: clean(source(ref).title || ''),
+      agent: clean(ref.agent),
+      age: age(ref),
+      ...(done === undefined || done.isOwn === true || done.sessionId === undefined ? {} : messageOf(done.agent, done.sessionId, done.at)),
+    }
+  })
 
   return {
     schemaVersion: BOARD_JSON_SCHEMA,

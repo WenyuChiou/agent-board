@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { makeWorld } from './lib/world.mjs'
 import { block, hook, hookHosts } from './lib/writers.mjs'
-import { inspectSurfaces, terminal, seenPageWithin, serve, run } from './lib/surfaces.mjs'
+import { inspectSurfaces, terminal, seenPageWithin, serve, run, openBoardView } from './lib/surfaces.mjs'
 import { noMachineIds } from './lib/expect.mjs'
 import { PANE_MS, PAGE_EVENT_MS, PAGE_EVENT_SAMPLES, PAGE_MS } from './lib/budget.mjs'
 
@@ -38,6 +38,7 @@ describe('L1 first run', () => {
       const rows = (await server.get('/api/board')).json().model.groups.flatMap(group => group.rows)
       assert.equal(rows.length, 1)
       assert.equal(rows[0].title, expectedTitle)
+      await server.openView('working')
       for (const [surface, text] of Object.entries({ terminal: await terminal.screen(world), page: await server.page() })) {
         noMachineIds(text, world)
         assert.ok(text.includes(expectedTitle), `${surface}: ${text}`)
@@ -184,7 +185,7 @@ describe('L1 first run', () => {
       const observing = (async () => {
         while (isObserving) {
           try {
-            const response = await fetch(new URL('/api/board', address), { headers: { 'x-board-token': token, 'x-board-page': 'p-l1-latency', 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }) }, signal: AbortSignal.any([AbortSignal.timeout(30_000), observerEnd.signal]) })
+            const response = await fetch(new URL('/api/board?shelves=all', address), { headers: { 'x-board-token': token, 'x-board-page': 'p-l1-latency', 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }) }, signal: AbortSignal.any([AbortSignal.timeout(30_000), observerEnd.signal]) })
             answers += 1
             if (response.status !== 200) { await response.arrayBuffer(); continue }
             etag = response.headers.get('etag') ?? undefined
@@ -244,7 +245,12 @@ describe('L1 first run', () => {
       server = await serve.start(world)
       assert.match(await server.page(), EMPTY_PAGE)
       block(world, { title: 'First gateway route' })
-      const elapsed = await seenPageWithin(server, text => text.includes('First gateway route'), PAGE_MS)
+      const read = async () => {
+        await server.page()
+        if (server.dom.node('shell').getAttribute('data-empty') !== '1') openBoardView(server.dom, 'working')
+        return server.dom.text()
+      }
+      const elapsed = await seenPageWithin(server, text => text.includes('First gateway route'), PAGE_MS, { read })
       assert.ok(elapsed <= PAGE_MS)
       await inspectSurfaces(world, server)
     } finally {

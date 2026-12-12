@@ -13,19 +13,19 @@ import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { deliveryTargets } from '../hooks/hook-messages'
 import { placeOf } from '../hooks/board-dock'
-import type { Rect } from '../hooks/board-dock'
+import type { LaunchResult, Rect } from '../hooks/board-dock'
 import { boardItems } from '../hooks/board'
 import type { BoardAction, PendingTurn } from '../hooks/board'
 import type { Strings } from '../hooks/i18n'
 import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
-import { address, agentOf, isRecordedRoute } from '../hooks/messaging'
+import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, handledOnly, isSame, lanAddress, localHosts, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
-import { isFolder, runSendPlan } from './background-resume'
+import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
 import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
 import { watchBoard } from './board-watch'
@@ -33,7 +33,9 @@ import { IDLE_RETRY_MS, idleStep } from './board-idle'
 import type { IdleWatch } from './board-idle'
 import type { BoardWatch, WatchFn } from './board-watch'
 import { startCodexReceiver } from './codex-receiver.mjs'
-import { startCodexAppReceiver } from './codex-app-receiver'
+import { isDaemonsThread, startCodexAppReceiver } from './codex-app-receiver'
+import { startOpenclawReceiver } from './openclaw-receiver'
+import type { OpenclawSession } from './openclaw-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
 import { setupAgents } from './setup-discovery.mjs'
 import { repoLookup } from './repo-lookup'
@@ -46,6 +48,8 @@ import type { SettingsAgentControl } from './settings-agents'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
+import type { LockRepair } from './doctor-fix'
+
 export type ServeOptions = {
   allowResume?: boolean
   // The receivers' records in place of the built-in ones (the tests' stand-in, see board-cli.ts).
@@ -55,14 +59,20 @@ export type ServeOptions = {
   // The Codex receiver (#318): the Codex session ids the board knows, the Codex program to run (null: none found,
   // so nothing runs). A running turn is never steered (#1409). appSessions: the Codex desktop app conversations, for the
   // receiver that runs their next turn in the background once the app has let go of them (#557); none, no such receiver.
+  // cliSessions: the Codex terminal sessions a background resume may reach, with the ended ones or without (#2037).
   // appHome: the Codex home `--codex-dir` named, where they were found, which those runs read too.
-  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; appHome?: string }
+  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; cliSessions?: (withEnded: boolean) => CodexAppSession[]; appHome?: string }
+  // The OpenClaw terminal receiver (#2039): the sessions the board lists, the OpenClaw program by full path (none: no
+  // receiver), the state folder its transcripts are in, and the one to hand its runs when the board was given one.
+  openclaw?: { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string }
   reports?: (isFresh?: boolean) => ProgressBinding[]
   s: Strings
   port: number
   // What the server answers a second `--serve` with, so it can tell it is the same board.
   ping: Record<string, unknown>
-  view: () => View
+  // `isPoll` only for the page's board request: it may answer from what the idle poll kept (#254).
+  // Every press, send and session lookup reads the files fresh, so a kept copy never decides an action.
+  view: (isPoll?: boolean) => View
   pending: (isFresh?: boolean) => PendingTurn[]
   // A tick or an archive, written the way the terminal board writes one: the line to show.
   act: (action: BoardAction) => string
@@ -94,6 +104,7 @@ export type ServeOptions = {
   // write (the note the terminal board shows), or null for an error of any other kind. A phone
   // on the network is told the file's name only, as it is never told progress.md's path.
   failure: (error: unknown, isLan: boolean) => string | null
+  repairLock?: () => LockRepair
   // False when the server cannot be found again (its address file could not be written): it
   // stops then, rather than run on where no one can reach it.
   onReady: (url: string, port: number) => boolean
@@ -106,7 +117,8 @@ export type ServeOptions = {
   // says whether a window opened. Absent: the board script opens the page itself, and that page
   // cannot answer approvals. `null`: this board opens no window where it runs (over SSH, a test's
   // board) and tried nothing. A rejection counts as tried, so the caller does not try again.
-  open?: (url: string, asApp: boolean) => Promise<boolean | null>
+  // true and false are 'started' and 'failed', as older stand-ins send them.
+  open?: (url: string, asApp: boolean) => Promise<LaunchResult | boolean | null>
   // A journal line for an approval answered on the board: its hash and first words only.
   journal?: (entry: { project: string; task: string; step: string }) => void
   // The tests' shorter waits; the board uses APPROVAL_DRAW_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS,
@@ -116,7 +128,7 @@ export type ServeOptions = {
   movedGraceMs?: number
   // progress.md and its inbox folder, watched so an open board request is answered as soon as either changes (#359).
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
-  watch?: { progress: string; inbox: string; fs?: WatchFn }
+  watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
   boardTimes?: { holdMs?: number; fallbackMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
@@ -128,6 +140,8 @@ export type ServeOptions = {
   openRedeemMs?: number
   // The tests' smaller cap on one-use open links kept at once; the board keeps OPEN_LINK_MAX.
   openLinkMax?: number
+  // The tests' shorter time a launch stays under way with no window; the board uses OPENING_MS.
+  openingMs?: number
 }
 
 type Result = { ok: boolean; note: string }
@@ -148,6 +162,12 @@ const BOARD_HOLD_MS = 10_000
 const BOARD_FALLBACK_MS = 2000
 // Changes within this long of each other wake the waiting requests once.
 const BOARD_WAKE_MS = 25
+// Once more than PAGE_FORGET_OVER pages are known, pages silent for PAGE_FORGET_MS are forgotten.
+const PAGE_FORGET_MS = 300_000
+const PAGE_FORGET_OVER = 32
+// What a page a newer page took over is told. Only that page closes itself (#2141): a tab of a server that a newer
+// build replaced is told `{ moved: true }` alone and stays, so #2146 can reload it in place.
+const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
@@ -163,6 +183,11 @@ const PAGE_SESSION_MAX = 64
 // After its opener says yes, /api/open waits this long for the window to load the page, so a board
 // command says "opened" only when the page really was (#1650).
 const OPEN_REDEEM_MS = 5000
+// A launcher that said yes or could not tell (#2141): until its window loads its link, or this long
+// after, the launch is under way and a command that asks starts no second window.
+const OPENING_MS = 30_000
+// How long the pages are handed the mark that brings their window forward (#2141, /api/front).
+const FRONT_MARK_MS = 10_000
 
 type RawRefusal = { reason: ApprovalRefusalReason; at: string } | 'unreadable' | null
 
@@ -372,6 +397,8 @@ const text = (value: unknown): string => (typeof value === 'string' ? value : ''
 const lineOf = (value: unknown): number | undefined => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined)
 
 export const startServer = (o: ServeOptions): void => {
+  // Whether a closed Codex terminal window's session may still be resumed, read now (#2037); set once that receiver starts.
+  let isCliResumable: ((session: string) => boolean) | null = null
   const messaging = (() => {
     try {
       return createMessaging(o.messagesDirectory, o.isDefaultMessagesDirectory, {
@@ -380,6 +407,10 @@ export const startServer = (o: ServeOptions): void => {
         turnsOfSession: (agent, session) => readTurnLog(o.messagesDirectory, agent, session),
         // Read only when the board sends an answer to a question (#1843, B3.2).
         reportedAt: (agent, session) => Math.max(-1, ...(o.reports?.() ?? []).filter(one => one.agent === agent && one.session === session).map(one => one.updated)),
+        // A resume connection is offered only while its session is still one the receiver may resume, looked up at this moment:
+        // one archived or deleted since the receiver's last look is offered no box and takes no send (#2037). One with a turn
+        // running stays, so that turn's receipt still reads as the page reads it; its row is working and takes no send then.
+        isOffered: one => one.agent !== 'codex' || one.surface !== SURFACE_IDS.codexCli || isCliResumable === null || codexCliReceiver?.isRunning(one.session) === true || isCliResumable(one.session),
       })
     }
     // The code (EACCES, EPERM) goes along, so the person gets advice that fits the cause.
@@ -412,6 +443,20 @@ export const startServer = (o: ServeOptions): void => {
       wakeTimer = null
       for (const one of [...waiters]) one.wake()
     }, BOARD_WAKE_MS)
+  }
+  // An agy TUI turn-end hold changes its card's line with no write (#2045): the pages that wait on the board are woken when a
+  // hold starts or ends, and when its looks stop, once HOLD_ALIVE_MS has passed since the last one. One timer per live hold.
+  const holdTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const watchHold = (id: string, wasOn: boolean, now: number): void => {
+    const old = holdTimers.get(id)
+    if (old !== undefined) clearTimeout(old)
+    holdTimers.delete(id)
+    const until = messaging.holdUntil(id, now)
+    if ((until !== null) !== wasOn) wakeAll()
+    if (until === null) return
+    // A timer can fire before Date.now() reads its due time (the event loop keeps its own clock): a hold that still
+    // reads alive then is watched again for the time left, so its end still wakes the pages (#2121).
+    holdTimers.set(id, setTimeout(() => watchHold(id, true, Date.now()), Math.max(0, until - now) + 1))
   }
   // A message on a route that goes in now reads Unsure 20 s after its last event, with no write to wake the pages that
   // wait on the board: a timer wakes them then, and is set again from the store (#1843, B4).
@@ -499,7 +544,7 @@ export const startServer = (o: ServeOptions): void => {
         if (isMoved || isSuperseded) {
           if (isMoved && id !== '') movedWaiting.delete(id)
           if (isMoved) res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
-          json(res, 200, { moved: true })
+          json(res, 200, isSuperseded ? SUPERSEDED : { moved: true })
         } else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
@@ -516,7 +561,8 @@ export const startServer = (o: ServeOptions): void => {
   // Which board pages are open (#265). A page names itself in x-board-page on every poll; loading the page counts until its
   // first poll. The terminal board and other scripts read GET /api/board without that header and do not count. A page that
   // says it left is dropped alone, so another page that is still open stays counted. Only a page that reported itself visible
-  // counts as a window the person can see; a hidden or minimized one does not. When a newer page has asked, an older page is
+  // counts as a window the person can see (pageAgo); the board command counts a hidden one that still asks as open too
+  // (pageHeardAgo, #2141). When a newer page has asked, an older page is
   // told it was replaced and stops asking.
   const pages = new Map<string, { seq: number; at: number; visible: boolean }>()
   let loadedAt = 0
@@ -572,6 +618,26 @@ export const startServer = (o: ServeOptions): void => {
     let latest = loadedAt
     for (const one of pages.values()) if (one.visible && one.at > latest) latest = one.at
     return latest === 0 ? null : now - latest
+  }
+  // How long ago any page, in sight or not, last loaded or asked (#2141): the board command counts
+  // it as open, and brings it forward, for PAGE_STALE_MS. pageAgo keeps its meaning for hooks.
+  const pageHeardAgo = (now: number): number | null => {
+    touchWaiting(now)
+    let latest = loadedAt
+    for (const one of pages.values()) if (one.at > latest) latest = one.at
+    return latest === 0 ? null : now - latest
+  }
+  // The mark the pages put into their title while a command brings their window forward.
+  let front: { mark: string; until: number } | null = null
+  // Launches under way, by open link: until when each counts (Infinity while its launcher has not answered). Each
+  // request keeps its own, so an overlapping one that fails does not end another still under way.
+  const launching = new Map<string, number>()
+  const isLaunching = (now: number): boolean => {
+    for (const [code, until] of launching) {
+      if (now < until) return true
+      launching.delete(code)
+    }
+    return false
   }
   let isStopping = false
   let isMoved = false
@@ -635,6 +701,31 @@ export const startServer = (o: ServeOptions): void => {
     pageSessions.delete(candidate)
     pageSessions.set(candidate, now)
     return candidate
+  }
+  // One use of a one-use code, by GET /open/<code> or POST /api/redeem (#2273): the page session it
+  // mints, or '' for a code used, expired or never made. A used code with a key is a replay of the
+  // board's own window's code, and turns approvals off.
+  const redeemOpenCode = (code: string): string => {
+    if (!/^[\w-]{16,128}$/.test(code)) return ''
+    const now = clockNow()
+    const entry = openLinks.get(code)
+    if (entry === undefined) return ''
+    if (entry.until < now) {
+      openLinks.delete(code)
+      return ''
+    }
+    if (entry.used) {
+      if (entry.pairKey !== '') turnApprovalsOff()
+      return ''
+    }
+    if (entry.pairKey !== '') entry.used = true
+    else openLinks.delete(code)
+    redeemWaiters.get(code)?.()
+    launching.delete(code)
+    const session = mintPageSession(now)
+    loadedAt = Date.now()
+    lastSeen = loadedAt
+    return session
   }
   // A host asked for an approval since the board started: only then does an open page that cannot
   // answer one make the board script open another.
@@ -711,7 +802,9 @@ export const startServer = (o: ServeOptions): void => {
 
   let codexReceiver: ReturnType<typeof startCodexReceiver> | null = null
   let codexAppReceiver: ReturnType<typeof startCodexAppReceiver> | null = null
-  const isBusySending = (): boolean => sending.size > 0 || (codexReceiver?.sending() ?? 0) > 0 || (codexAppReceiver?.sending() ?? 0) > 0
+  let codexCliReceiver: ReturnType<typeof startCodexAppReceiver> | null = null
+  let openclawReceiver: ReturnType<typeof startOpenclawReceiver> | null = null
+  const isBusySending = (): boolean => sending.size > 0 || (codexReceiver?.sending() ?? 0) > 0 || (codexAppReceiver?.sending() ?? 0) > 0 || (codexCliReceiver?.sending() ?? 0) > 0 || (openclawReceiver?.sending() ?? 0) > 0
 
   const closeNonServer = (): void => {
     // A lock a scanner holds for a moment must not stop the page from closing; the next start recovers the pid once this process is gone.
@@ -731,6 +824,8 @@ export const startServer = (o: ServeOptions): void => {
     try { approvalWatcher?.close() } catch {}
     approvalWatcher = null
     if (wakeTimer !== null) clearTimeout(wakeTimer)
+    for (const one of holdTimers.values()) clearTimeout(one)
+    holdTimers.clear()
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
@@ -751,6 +846,12 @@ export const startServer = (o: ServeOptions): void => {
     isStopping = true
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
+    // A closed Codex terminal window's receiver says goodbye before the store closes (#2037): a queued answer of a connection
+    // that left keeps its text for the next board, and one with no saved goodbye would be refused there.
+    const cliGoodbye = codexCliReceiver?.kill()
+    openclawReceiver?.kill()
+    const hasGoodbyes = codexReceiver !== null || cliGoodbye !== undefined
+    const goodbyes = (): Promise<unknown> => Promise.race([Promise.all([codexReceiver?.close().catch(() => undefined), cliGoodbye?.catch(() => undefined)]), new Promise(done => setTimeout(done, 1500))])
     for (const id of [...approvals.keys()]) settleApproval(id, null)
     for (const one of approvals.values()) one.timers.forEach(clearTimeout)
     approvals.clear()
@@ -769,16 +870,17 @@ export const startServer = (o: ServeOptions): void => {
         closeNonServer()
         if (!isMoved || movedWaiting.size === 0) finish()
       }
-      if (codexReceiver === null) released()
-      else void Promise.race([codexReceiver.close().catch(() => undefined), new Promise(done => setTimeout(done, 1500))]).then(released)
+      if (!hasGoodbyes) released()
+      else void goodbyes().then(released)
       return
     }
-    if (codexReceiver === null) {
+    if (!hasGoodbyes) {
       finish()
       return
     }
-    // The receiver says goodbye to the board before it goes, and the Codex program it runs is ended; the wait is short.
-    void Promise.race([codexReceiver.close().catch(() => undefined), new Promise(done => setTimeout(done, 1500))]).then(finish)
+    // The receivers say goodbye to the board before they go, and the Codex program the daemon receiver runs is ended; the wait
+    // is short.
+    void goodbyes().then(finish)
   }
 
   // On the same port as the computer's page when it is free there, else on any.
@@ -833,7 +935,7 @@ export const startServer = (o: ServeOptions): void => {
     const label = `${agentLabel(target.agent, o.s)} · ${title}`
     if (plan.cwd !== null && !isFolder(plan.cwd)) return { status: 409, note: o.s.serveSendFailed(label, o.s.serveFolderGone(basename(plan.cwd))) }
     const key = sendKey(target)
-    if (sending.has(key)) return { status: 409, note: o.s.serveSendBusy(agentLabel(target.agent, o.s)) }
+    if (sending.has(key)) return { status: 409, note: o.s.serveSendBusy }
     sending.add(key)
     sending.add(cardSendKey(cardKey))
     replies.delete(key)
@@ -851,6 +953,25 @@ export const startServer = (o: ServeOptions): void => {
     const side = isLan ? lan : null
     if (isLan && side === null) return json(res, 404, {})
     const hosts = side === null ? localHosts(port) : [side.host]
+    // The board's own window carries its one-use code after the # (`/#o=<code>`, #2273), so no title
+    // shows it: the page trades it here for its session. Before the token check, as the page holds
+    // none yet; a browser page always sends its Origin with a POST. A refusal for the request's shape
+    // uses nothing up.
+    if (url.pathname === '/api/redeem') {
+      if (isLan) return json(res, 403, {})
+      if (!hosts.includes((req.headers.host ?? '').toLowerCase())) return json(res, 421, {})
+      if (req.method !== 'POST') return json(res, 405, {})
+      const origin = text(req.headers.origin)
+      if (origin === '' || !hosts.some(host => origin.toLowerCase() === `http://${host}`)) return json(res, 403, {})
+      if (!/^application\/json\s*(?:;|$)/i.test(text(req.headers['content-type']))) return json(res, 415, {})
+      if (isMoved) return json(res, 410, { moved: true })
+      const body = await readBody(req)
+      // The board may have moved while the body arrived: a moved board uses no code.
+      if (isMoved) return json(res, 410, { moved: true })
+      if (body === null) return json(res, 400, {})
+      const session = redeemOpenCode(text(body.code))
+      return session === '' ? json(res, 403, {}) : json(res, 200, { session })
+    }
     if (!isLan && url.pathname.startsWith('/open/')) {
       if (!hosts.includes((req.headers.host ?? '').toLowerCase())) return json(res, 421, {})
       if (req.method !== 'GET') return json(res, 405, {})
@@ -868,25 +989,8 @@ export const startServer = (o: ServeOptions): void => {
         })
         res.end(servePage(o.s, nonce, false, o.idleMs, o.language?.(), o.isLangOverridden?.() ?? false, ''))
       }
-      const code = url.pathname.slice('/open/'.length)
-      if (!/^[\w-]{16,128}$/.test(code)) return deadLink()
-      const now = clockNow()
-      const entry = openLinks.get(code)
-      if (entry === undefined) return deadLink()
-      if (entry.until < now) {
-        openLinks.delete(code)
-        return deadLink()
-      }
-      if (entry.used) {
-        if (entry.pairKey !== '') turnApprovalsOff()
-        return deadLink()
-      }
-      if (entry.pairKey !== '') entry.used = true
-      else openLinks.delete(code)
-      redeemWaiters.get(code)?.()
-      const session = mintPageSession(now)
-      loadedAt = Date.now()
-      lastSeen = loadedAt
+      const session = redeemOpenCode(url.pathname.slice('/open/'.length))
+      if (session === '') return deadLink()
       const nonce = randomBytes(16).toString('base64')
       res.writeHead(200, {
         ...HEADERS,
@@ -927,14 +1031,22 @@ export const startServer = (o: ServeOptions): void => {
     )
     if (problem !== null) return json(res, problem, {})
     // A press, a send, a message or a tidy can change the board: an open board request looks again once it is answered.
-    // A connector's poll comes every 2 s per connector; only one that hands out a message wakes it (replyMessage).
+    // A connector's poll comes every 2 s per connector; only one that hands out a message, or changes its hold reason, wakes it (replyMessage).
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
     const replyMessage = (action: string, payload: Record<string, unknown>): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
-        const result = messaging.act(action, payload, Date.now(), action === 'expect' ? o.reports?.() : undefined)
-        if (action === 'poll' && ((result as { messages?: unknown[] }).messages?.length ?? 0) > 0) res.once('finish', wakeAll)
+        // A read on this computer outside the page (the terminal board, --json) settles the answers a turn ended without
+        // taking, with the board's own view and save, as the page's read does (#2431). The page on the network never gets here.
+        if (action === 'settle') {
+          messaging.snapshot(Date.now(), o.reports?.(false), doneSettle(o.view()))
+          return json(res, 200, { ok: true })
+        }
+        const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
+        const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined)
+        // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
+        if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {
@@ -1014,8 +1126,17 @@ export const startServer = (o: ServeOptions): void => {
         held.seen = now
         if (req.headers['x-board-visible'] !== '0') held.watched = now
       }
-      // Pages that stopped asking long ago (a crashed window) are forgotten.
-      if (pages.size > 32) for (const [other, one] of pages) if (now - one.at > 300_000) pages.delete(other)
+      // Pages that stopped asking long ago (a crashed window) are forgotten, but never the newest: a page back from
+      // sleep must find its board, not be told it moved and close itself (#2141). A page forgotten is retired, so an
+      // older one that comes back is still superseded and never takes the newest page's place.
+      if (pages.size > PAGE_FORGET_OVER) {
+        for (const [other, one] of pages) {
+          if (now - one.at <= PAGE_FORGET_MS || one.seq >= activeMaxSeq) continue
+          pages.delete(other)
+          retirePage(other)
+          dropPageSecrets(other)
+        }
+      }
     }
     // A hidden tab waiting on the board (#359) is not someone using it: a tab left open behind others does not keep an idle
     // server, or the address a phone was given, alive. A tab in sight still counts while it waits, so the server does not
@@ -1047,23 +1168,27 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, { moved: true })
+        if (isReplaced) return json(res, 200, SUPERSEDED)
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
+        // Readers that compare complete snapshots can explicitly request the older, unfolded representation.
+        const projectModel = url.searchParams.get('shelves') === 'all' ? listModel : pageListModel
         // Answers with the board, or with the note of a file it could not read; an unchanged board is
         // answered (304) only when isLast, and otherwise left waiting. Says whether it answered.
         const answer = (isLast: boolean): boolean => {
           try {
             const now = Date.now()
-            const view = o.view()
-            const state = messaging.snapshot(now, o.reports?.(false))
+            const view = o.view(true)
+            // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
+            // messaging, and its reads change no message.
+            const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
             const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1096,13 +1221,57 @@ export const startServer = (o: ServeOptions): void => {
         holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answer(false), () => answer(true))
         return
       }
+      // One item whole, by its key, when the page opens it (#2143): the list carries one line of its notes.
+      if (url.pathname === '/api/item') {
+        if (isReplaced) return json(res, 200, { moved: true })
+        try {
+          const now = Date.now()
+          const view = o.view(true)
+          const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
+          const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
+          const shelf = url.searchParams.get('shelf')
+          if (shelf !== null) {
+            const rows = shelfOf(model, shelf)
+            return rows === null ? json(res, 404, {}) : json(res, 200, rows)
+          }
+          // A search asks for every note the list cut, at once.
+          if (url.searchParams.get('notes') === 'cut') return json(res, 200, { notes: cutNotes(model) })
+          const item = itemOf(model, url.searchParams.get('key') ?? '')
+          return item === null ? json(res, 404, {}) : json(res, 200, { item })
+        } catch (error) {
+          const note = o.failure(error, isLan)
+          if (note === null) {
+            process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
+            return json(res, 500, { note: o.s.pressFailed })
+          }
+          return json(res, 409, { note })
+        }
+      }
       // Only the board script on the computer asks; the answer names progress.md's path.
       // wantsKeyedPage: approvals are in use and no open page can answer them, so the board script
       // opens one with a key rather than pointing at a page that cannot. A paired page that is only
       // hidden still can; before any host asked, the page that is open is enough.
       if (url.pathname === '/api/ping' && !isLan) {
         if (!isClientToken) return json(res, 403, {})
-        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
+        // An agy TUI turn-end hold names its session's mailbox with each look (#2045); the board remembers it for a few seconds, in memory only,
+        // and forgets it at once when the hold's last look says it ended.
+        const hold = req.headers['x-board-hold']
+        if (typeof hold === 'string') {
+          const now = Date.now()
+          const wasOn = messaging.holdUntil(hold, now) !== null
+          const wasLong = messaging.holdIsLong(hold, now)
+          // The hook's own hold (#2045): an old hold's end word leaves a newer hold of the same session reading `now`.
+          const runHeader = req.headers['x-board-hold-run']
+          const run = typeof runHeader === 'string' && /^[0-9a-f]{1,32}$/.test(runHeader) ? runHeader : ''
+          if (req.headers['x-board-hold-end'] === '1') messaging.holdEnd(hold, run)
+          else messaging.holdLook(hold, now, req.headers['x-board-hold-long'] === '1', run)
+          watchHold(hold, wasOn, now)
+          // Two holds of one session, one long and one not, can look for a moment: when the newest live one changes kind, the
+          // line stays `now` but the card's text changes, so the pages that wait are woken too.
+          if (messaging.holdIsLong(hold, now) !== wasLong) wakeAll()
+        }
+        return json(res, 200, { ...o.ping, version: boardVersion, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), pageHeardAgo: pageHeardAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})
     }
@@ -1113,6 +1282,14 @@ export const startServer = (o: ServeOptions): void => {
       const code = mintOpenLink(clockNow())
       if (code === null) return json(res, 503, { error: 'busy' })
       return json(res, 200, { url: `http://127.0.0.1:${port}/open/${code}` })
+    }
+    // A board command brings this board's window forward (#2141): a fresh mark goes to the pages
+    // with the board (the answer to any POST wakes the waiting ones), and the command looks for it
+    // in the windows' titles.
+    if (url.pathname === '/api/front') {
+      if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+      front = { mark: randomBytes(6).toString('hex'), until: Date.now() + FRONT_MARK_MS }
+      return json(res, 200, { mark: front.mark })
     }
     if (url.pathname === '/api/page-gone' && !isLan) {
       // The page is gone for good: a poll of it that was already on its way must not bring it back as an open page.
@@ -1192,6 +1369,9 @@ export const startServer = (o: ServeOptions): void => {
         // Only the board script on the computer asks the board to open its page.
         if (o.open === undefined) return json(res, 404, {})
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+        // A launch under way (#2141): a command that asks starts no second window, and hears that a
+        // window was started.
+        if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
         // in two minutes, or with approvals off, the page opens with no key.
@@ -1204,8 +1384,14 @@ export const startServer = (o: ServeOptions): void => {
         }
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
-        const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
-        const isOpen = tried === true
+        launching.set(openCode, Infinity)
+        const tried = await o.open(`http://127.0.0.1:${port}/#o=${openCode}${key === '' ? '' : `&k=${key}`}`, body.asApp === true).catch(() => false)
+        // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
+        // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
+        // launches no second window (#2141).
+        const isOpen = tried === true || tried === 'started' || tried === 'unknown'
+        if (isOpen && !isRedeemed) launching.set(openCode, Date.now() + (o.openingMs ?? OPENING_MS))
+        else launching.delete(openCode)
         // A launcher that said yes is no proof of a window: a caller that asks (`waitRedeem`) hears
         // "opened" only when this window loaded its page, and prints a link otherwise. One that does
         // not ask gets the answer at once.
@@ -1338,6 +1524,11 @@ export const startServer = (o: ServeOptions): void => {
     // A press that met a file the board could not read or write is answered with why; any other
     // error stays a bare server error.
     try {
+      if (url.pathname === '/api/repair-lock') {
+        if (isLan || !req.headers.origin) return json(res, 403, {})
+        const result = o.repairLock?.() ?? { status: 'failed', note: o.s.sharedLockRepairFailed }
+        return json(res, result.status === 'repaired' ? 200 : result.status === 'busy' ? 409 : 500, { note: result.note })
+      }
       if (url.pathname === '/api/agents/setup' || url.pathname === '/api/agents/remove') {
         if (isLan) return json(res, 403, {})
         if (o.agents === undefined) return json(res, 400, { note: o.s.settingsAgentInvalid })
@@ -1389,7 +1580,10 @@ export const startServer = (o: ServeOptions): void => {
         // Hiding a question on the reminder or Older shelf, or archiving an ended session's task from there (#155), names a line
         // of that shelf; no other press needs it, and its fingerprints stay as drawn.
         const isShelf = text(body.type) === 'hide' || text(body.type) === 'archive' && text(body.key).startsWith('older:')
-        const action = serveAction(boardItems(view, o.pending(), true, isShelf), { key: text(body.key), type: text(body.type), text: text(body.text), session: text(body.session), asked: text(body.asked), fp: text(body.fp), line: lineOf(body.line), connection: text(body.connection), turn: text(body.turn) }, o.s, isLan, targets, true, o.allowResume, o.routes)
+        const baseItems = boardItems(view, o.pending(), true, isShelf)
+        const isDoneRowAction = (text(body.type) === 'archive' || text(body.type) === 'done') && !baseItems.some(one => one.key === text(body.key))
+        const actionItems = isDoneRowAction ? boardItems(view, o.pending(), true, isShelf, true) : baseItems
+        const action = serveAction(actionItems, { key: text(body.key), type: text(body.type), text: text(body.text), session: text(body.session), asked: text(body.asked), fp: text(body.fp), line: lineOf(body.line), connection: text(body.connection), turn: text(body.turn) }, o.s, isLan, targets, true, o.allowResume, o.routes, view.hidden.map(item => item.hideKey))
         if (action.type === 'refuse') return json(res, 409, { note: action.note || o.s.pressNothing })
         if (action.type === 'message') {
           if (isLan) return json(res, 403, {})
@@ -1461,13 +1655,14 @@ export const startServer = (o: ServeOptions): void => {
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
+      if (url.pathname === '/api/repair-lock') return json(res, 500, { note: o.s.sharedLockRepairFailed })
       if (url.pathname === '/api/act' && body.type === 'message' && ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
       const note = o.failure(error, isLan)
       if (note === null) {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
         return json(res, 500, { note: o.s.pressFailed })
       }
-      return json(res, 409, { note })
+      return json(res, 409, { note, ...((error as { isSharedLockBlocked?: boolean } | null)?.isSharedLockBlocked === true ? { isSharedLockBlocked: true } : {}) })
     }
     // Only the board script on the computer opens the page to the network: it asks with the
     // computer's token and no Origin, which a script on a web page always sends.
@@ -1536,8 +1731,8 @@ export const startServer = (o: ServeOptions): void => {
     }
     messaging.markPublished()
     if (o.watch !== undefined) {
-      const { progress, inbox, fs } = o.watch
-      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }) })
+      const { progress, inbox, fs, isOwn } = o.watch
+      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch
@@ -1561,13 +1756,21 @@ export const startServer = (o: ServeOptions): void => {
     // Preparing a private address can block; inactivity starts once that address is ready.
     lastSeen = Date.now()
     if (o.codex?.executable) {
+      // A Codex terminal session whose window closed (#2037): once the daemon no longer lists its thread, its reply runs in the
+      // background the same way. Only when the board's routes record that surface, so no reply is sent on a route never run live.
+      // An ended row is resumed only with a record of its own; then the daemon connection is kept for it as for an open one,
+      // since only its listing tells that the daemon has let go.
+      const { threads: openThreads, cliSessions } = o.codex
+      const isRecorded = (state: 'idle' | 'ended'): boolean => checkLiveResumeRecord('codex', state, o.routes ?? RECEIVER_ROUTES, SURFACE_IDS.codexCli, 'live').ok
+      const cliList = cliSessions !== undefined && isRecorded('idle') ? () => cliSessions(isRecorded('ended')) : undefined
+      const threads = (): string[] => [...openThreads(), ...(cliList === undefined ? [] : cliList().map(one => one.id))]
       // The address and token stay in this process: the Codex program is given neither.
       // What the receiver reports (UNLOAD_DELAY_UNKNOWN, CLIENTS_UNKNOWN: each once per daemon connection, #1511) goes to the page's
       // log, in the page's language, by its code alone: never a stack or a message's text.
-      codexReceiver = startCodexReceiver({ boardUrl: url, threads: o.codex.threads, executable: o.codex.executable, onError: (error: unknown) => {
+      codexReceiver = startCodexReceiver({ boardUrl: url, threads, executable: o.codex.executable, onError: (error: unknown) => {
         const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'CODEX_RECEIVER_ERROR'
         process.stderr.write(`${o.s.codexReceiverReport(code)}\n`)
-      }, ...(o.codex.clients === undefined ? {} : { clients: o.codex.clients }), ...(o.codex.unloadMs === undefined ? {} : { unloadMs: o.codex.unloadMs, unloadMarginMs: o.codex.unloadMs }) })
+      }, isTaken: (id: string) => codexCliReceiver?.holds(id) === true, ...(o.codex.clients === undefined ? {} : { clients: o.codex.clients }), ...(o.codex.unloadMs === undefined ? {} : { unloadMs: o.codex.unloadMs, unloadMarginMs: o.codex.unloadMs }) })
       // A process that exits another way (Windows sends no SIGTERM) still ends the Codex program it started.
       process.once('exit', () => codexReceiver?.kill())
       if (o.codex.appSessions !== undefined) {
@@ -1582,6 +1785,24 @@ export const startServer = (o: ServeOptions): void => {
         })
         process.once('exit', () => codexAppReceiver?.kill())
       }
+      if (cliList !== undefined) {
+        isCliResumable = session => { try { return cliList().some(one => one.id === session) } catch { return false } }
+        codexCliReceiver = startCodexAppReceiver({
+          boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
+          ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
+          stateOf: id => sessionState(o.view(), 'codex', id),
+          isTaken: id => isDaemonsThread(codexReceiver, id),
+        })
+        process.once('exit', () => codexCliReceiver?.kill())
+      }
+    }
+    if (o.openclaw?.executable) {
+      const { sessions, executable, home, stateDir } = o.openclaw
+      openclawReceiver = startOpenclawReceiver({
+        boardUrl: url, executable, sessions, openclawHome: home, ...(stateDir === undefined ? {} : { stateDir }),
+        stateOf: id => sessionState(o.view(), 'openclaw', id),
+      })
+      process.once('exit', () => openclawReceiver?.kill())
     }
     // The idle timer starts only once the server is listening: a listen failure
     // throws before this point, and a timer made earlier would keep the failed

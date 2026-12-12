@@ -30,6 +30,10 @@ npx @wenyuchiou/agent-board@next
 - 在新对话里输入 `/agent-board`（Codex 是 `$agent-board`；Hermes 让它执行 Agent Board skill），或运行第二个命令（Cursor 没有这种命令）。
 - 各 agent 的步骤、语言、选项和其他安装方式：[安装指南](docs/SETUP.md#after-setup-per-agent)（英文）。
 
+回答 `要设置这些吗？[Y/n]` 即可安装。用 setup 安装的，要更新时再运行一次第二个命令；只有需要你选择时才会问。
+
+如果你安装的是 Claude Code 插件，请在 Claude Code 里更新插件并重新加载，再运行 `/progress connect`。
+
 ## 你会得到什么
 
 - **提问排最前面。** 不管是哪个 agent 问的，在等你回复的提问都会排到最上面；每个选项一个按钮：选项来自 agent 交给看板的选项，或一个简短的「A 还是 B？」提问的两边（`24 小时还是 7 天？`）。回复里的编号或列点清单不会变成按钮。你随时都可以自己输入回复。
@@ -49,19 +53,19 @@ npx @wenyuchiou/agent-board@next
 |:-:|---|---|---|
 | <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board` | 它空下来就发出 |
 | <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | `$agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | 在回合进行中发出时，最晚下一轮收到（常在该轮结束时就带入），除非显示“不确定”；提问后最多保留等待 28 秒，超过则留到下一轮；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | 快速开始的第二个命令 | 你自己粘贴 |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | `/agent-board` | 它空下来就发出 |
-| <img src="docs/images/agents/grok-build.svg" width="28" alt="Grok Build"> | Grok Build | `/agent-board` | 你自己粘贴 |
+| <img src="docs/images/agents/grok-build.svg" width="28" alt="Grok Build"> | Grok Build | `/agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
 | <img src="docs/images/agents/hermes-agent.svg" width="28" alt="Hermes Agent"> | Hermes Agent | 让它执行 Agent Board skill | 你自己粘贴 |
 
 ### 在桌面 app 或 IDE
 
 | | Agent | 打开看板 | 你的回复怎么送到 |
 |:-:|---|---|---|
-| <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board`（看板网页） | 暂不支持 |
+| <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board`（看板网页） | 它空下来就发出 |
 | <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | 看板网页 | Codex app 完全退出后（只关窗口不算），在后台执行；回复最多等 30 分钟。实际跑过 |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | 看板网页 | 在 Antigravity 的 Automations 页面开着它的 sidecar 时，看板会替它开始新的一轮；没开时，卡片有“排入”时可排给它。桌面 app：排入实际跑过，开始新的一轮还没跑过；IDE：没有单独跑过，它的 hook 把它报告成 app 的界面时，跟 app 一样处理；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | 看板网页 | 在回合进行中发出的消息会等它的下一轮；两轮之间，在 Antigravity 的 Automations 页面开着它的 sidecar 时，看板会替它开始新的一轮，没开则留到下一轮。桌面 app：排入实际跑过，开始新的一轮还没跑过；IDE：没有单独跑过，它的 hook 把它报告成 app 的界面时，跟 app 一样处理；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | 看板网页 | 尚未测试 |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | 看板网页 | 它空下来就发出。没有单独跑过；它的插件把它报告成终端，所以跟终端一样处理 |
 

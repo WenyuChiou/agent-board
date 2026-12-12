@@ -5,6 +5,9 @@ import { emptyMirror } from '../hooks/mirror'
 import { blockKey, hostHashOf } from '../hooks/session-liveness'
 import type { ProgressAuto, ProgressStep } from '../types'
 import { parseProgress } from '../hooks/parse'
+import { boardItems } from '../hooks/board'
+import { confirmTask, takeTask } from '../hooks/blocks'
+import { serveAction, serveModel } from '../hooks/serve'
 import { buildView } from '../hooks/view'
 import { EN } from '../hooks/strings-en'
 
@@ -228,31 +231,77 @@ test('a finished waiting block is Done, not Stopped, and leaves no live row to r
   expect(view.stopped).toEqual([])
   expect(view.idle).toEqual([])
   expect(view.groups.flatMap(group => group.rows)).toEqual([])
-  // A block that still has real work open keeps its row, a block at work keeps it even with its steps ticked,
-  // and an ended block keeps its Stopped row, which carries its Archive (see the next test for stale and gone ones).
+  // Done offers both Archive and Confirm done for the finished waiting block.
+  const model = serveModel(view, [], EN, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] })
+  expect(model.finished).toHaveLength(1)
+  expect(model.finished![0]?.canArchive).toBe(true)
+  expect(model.finished![0]?.canConfirm).toBe(true)
+  expect(typeof model.finished![0]?.fp).toBe('string')
+  // A block that still has real work open keeps its row, and a block at work keeps it even with its steps ticked.
   const live = viewOf('waiting', ['- [ ] Waiting for the next instruction', '- [x] Read the file', '- [ ] Count the lines'])
   expect(live.finished ?? []).toEqual([])
   expect(live.groups.flatMap(group => group.rows)[0]?.auto).toBe('waiting')
   expect(viewOf('working').finished ?? []).toEqual([])
+  // A finished ended block derives toCheck, moves to Done instead of Stopped, and never reads Still running.
+  const endedProgress = antigravityFile('ended', TICKED)
   const ended = viewOf('ended')
-  expect(ended.finished ?? []).toEqual([])
-  expect(ended.stopped).toHaveLength(1)
-  expect(ended.stopped[0]?.archive).not.toBeNull()
+  expect(deriveRowState(input({ auto: auto('ended', NOW - 5 * MIN), steps: [placeholder, step('Read the file', 'done'), step('Count the lines', 'done')], events: { hasSessionEnd: true, lastEventAt: NOW - 5 * MIN, host: 'antigravity' } }))).toBe('toCheck')
+  expect(ended.finished).toHaveLength(1)
+  expect(ended.stopped).toEqual([])
+  const endedModel = serveModel(ended, [], EN, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] })
+  expect(endedModel.finished![0]?.canArchive).toBe(true)
+  expect(endedModel.finished![0]?.canConfirm).toBe(true)
+  const endedDoneItems = boardItems(ended, [], true, false, true)
+  const endedDone = endedDoneItems.find(one => one.type === 'row')
+  if (endedDone?.type !== 'row') throw new Error('Missing Done row')
+  expect(confirmTask(endedProgress, endedDone.row.confirm!, NOW, EN)?.text).toContain('state=done')
 })
 
-test('a finished waiting block whose session went quiet or lost its process stays Stopped, with its Archive', () => {
-  // As on main: a stale or process-gone block is Stopped, and Done has no Archive until the write side lands.
-  const old = buildView(parseProgress(antigravityFile('waiting', TICKED).replace(/updated=\S+/, `updated=${new Date(NOW - 13 * 60 * MIN).toISOString()}`)), [], null, NOW, 0, {}, EN)
-  expect(old.finished ?? []).toEqual([])
-  expect(old.stopped).toHaveLength(1)
-  expect(old.stopped[0]?.archive).not.toBeNull()
-  const projects = parseProgress(antigravityFile('waiting', TICKED))
+test('a finished waiting block whose session went quiet or lost its process stays on Done, not Stopped', () => {
+  const staleProgress = antigravityFile('waiting', TICKED).replace(/updated=\S+/, `updated=${new Date(NOW - 13 * 60 * MIN).toISOString()}`)
+  const old = buildView(parseProgress(staleProgress), [], null, NOW, 0, {}, EN)
+  expect(deriveRowState(input({ auto: auto('waiting', NOW - 13 * 60 * MIN), steps: [placeholder, step('Read the file', 'done'), step('Count the lines', 'done')], events: { hasSessionEnd: false, lastEventAt: NOW - 13 * 60 * MIN, host: 'antigravity' } }))).toBe('toCheck')
+  expect(old.finished).toHaveLength(1)
+  expect(old.stopped).toEqual([])
+  const staleModel = serveModel(old, [], EN, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] })
+  expect(staleModel.finished![0]?.canArchive).toBe(true)
+  expect(staleModel.finished![0]?.canConfirm).toBe(true)
+
+  const goneProgress = antigravityFile('waiting', TICKED)
+  const projects = parseProgress(goneProgress)
   const block = projects[0]?.tasks[0]?.auto ?? null
   expect(block).not.toBeNull()
-  const lost = buildView(projects, [], null, NOW, 0, {}, EN, [], {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, new Set(block === null ? [] : [blockKey(block)]))
-  expect(lost.finished ?? []).toEqual([])
-  expect(lost.stopped).toHaveLength(1)
-  expect(lost.stopped[0]?.archive).not.toBeNull()
+  const goneSet = new Set(block === null ? [] : [blockKey(block)])
+  const lost = buildView(projects, [], null, NOW, 0, {}, EN, [], {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, goneSet)
+  expect(deriveRowState(input({ auto: auto('waiting', NOW - 5 * MIN), steps: [placeholder, step('Read the file', 'done'), step('Count the lines', 'done')], liveness: 'dead' }))).toBe('toCheck')
+  expect(lost.finished).toHaveLength(1)
+  expect(lost.stopped).toEqual([])
+  const goneModel = serveModel(lost, [], EN, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] })
+  expect(goneModel.finished![0]?.canArchive).toBe(true)
+  expect(goneModel.finished![0]?.canConfirm).toBe(true)
+  const doneKeyName = goneModel.finished![0]!.key!
+  const doneFp = goneModel.finished![0]!.fp!
+  const doneItems = boardItems(lost, [], true, false, true)
+  expect(serveAction(doneItems, { key: doneKeyName, type: 'archive', text: '', session: '', fp: doneFp }, EN).type).toBe('archive')
+  expect(serveAction(doneItems, { key: doneKeyName, type: 'done', text: '', session: '', fp: doneFp }, EN).type).toBe('done')
+  expect(takeTask(goneProgress, doneItems.find(one => one.type === 'row')!.row.archive!, NOW, EN, {}, undefined, goneSet)).not.toBeNull()
+})
+
+test('an all-ticked waiting block with no placeholder confirms state=done and Done offers Archive and Confirm done', () => {
+  const noPlaceholder = antigravityFile('waiting', ['- [x] Read the file', '- [x] Count the lines'])
+  const view = buildView(parseProgress(noPlaceholder), [], null, NOW, 0, {}, EN)
+  expect(view.finished).toHaveLength(1)
+  expect(view.stopped).toEqual([])
+  const model = serveModel(view, [], EN, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] })
+  expect(model.finished![0]?.canArchive).toBe(true)
+  expect(model.finished![0]?.canConfirm).toBe(true)
+  const items = boardItems(view, [], true, false, true)
+  const row = items.find(one => one.type === 'row')
+  if (row?.type !== 'row' || row.row.confirm == null) throw new Error('Missing Done confirm ref')
+  const confirmed = confirmTask(noPlaceholder, row.row.confirm, NOW, EN)
+  expect(confirmed?.text).toContain('state=done')
+  expect(confirmed?.entries).toEqual([])
+  expect(takeTask(noPlaceholder, row.row.archive!, NOW, EN)).not.toBeNull()
 })
 
 test('a done block holding only its ticked placeholder still reads toCheck', () => {

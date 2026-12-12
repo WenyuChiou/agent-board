@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { BoardPage } from './board-page.mjs'
 import { artifacts, chromium } from './fixture.mjs'
 
 const loader = registerHooks({ resolve(specifier, context, next) {
@@ -38,16 +39,16 @@ test('a stopped Codex card shows the reconnect prompt beside its resume action i
             else if (path === '/api/board') await route.fulfill({ json: { ok: true, model } })
             else await route.fulfill({ status: 404, body: '' })
           })
-          await page.goto('https://agent-board.example.test/?t=synthetic')
-          await page.locator('.shelf-head').first().waitFor({ state: 'visible' })
+          const board = new BoardPage(page)
+          await board.open('https://agent-board.example.test/?t=synthetic')
+          await board.openView('all', 'stopped')
           assert.deepEqual(errors, [], 'the synthetic page runs without script errors')
-          await page.locator('.shelf-head').filter({ hasText: s.pgStopped }).click()
           const row = page.locator('.row').filter({ has: page.getByText(title, { exact: true }) })
           await row.locator('.row-btn').click()
           const detail = width >= 1440 ? page.locator('#detail-rail') : row
           await detail.getByText(s.serveCodexResumePrompt, { exact: true }).waitFor({ state: 'visible' })
           await detail.getByRole('button', { name: s.serveCopyResume, exact: true }).waitFor({ state: 'visible' })
-          for (const name of [s.serveSend('Codex'), s.serveQueueNextTurn('Codex'), s.serveQueueNextOpen('Codex')]) {
+          for (const name of [s.serveSend('Codex'), s.serveQueueNextTurn('Codex'), s.serveQueueNextOpen]) {
             assert.equal(await detail.getByRole('button', { name, exact: true }).count(), 0, 'an ended task does not offer an unverified send action')
           }
           await detail.getByRole('button', { name: s.pgCopyAnswer, exact: true }).waitFor({ state: 'visible' })

@@ -2,9 +2,9 @@ import type { ProgressAuto, ProgressMirror, ProgressProject, ProgressTask } from
 import { isStale, isTaskComplete, observedTime, parseAttrs, RESUME, STALE_MS } from './parse'
 import { blockKey } from './session-liveness'
 
-// Only a conversation a person started is a row (#501). Strong host signals suppress new run
-// blocks; legacy blocks and weak hints still fold into the row of the session that started
-// them, or the "Background runs" line when no session is known.
+// Only a conversation a person started is a row (#501). A strong host signal that names a parent
+// suppresses the run's block; a run with no parent (#2272), legacy blocks and weak hints still fold
+// into the row of the session that started them, or the "Background runs" line when none is known.
 // Everything here is pure: the writers decide what a host's signals mean, the readers fold.
 
 export type RunGroup = { count: number; agents: string[]; last: number }
@@ -345,6 +345,24 @@ export const cleanSignal = (value: unknown): RunSignal | undefined => {
 export const isStrongRun = (value: { origin?: unknown; isWeak?: unknown }): boolean =>
   value.origin === 'run' && value.isWeak !== true
 
+// The Claude desktop app's Code tab starts Claude Code through the SDK: session.start names no surface and says
+// isInteractive false, as a `claude -p` run does, and its surface list shows desktop only now and then, and not again
+// after the app restarts the session (the #1842 sitting). What every start keeps is the app's entry point. A `claude -p`
+// started from that tab's shell inherits the entry point, but Claude Code gives its shells CLAUDECODE and
+// CLAUDE_CODE_CHILD_SESSION, which the tab's own session does not carry.
+export type SessionEnv = { entrypoint?: string | undefined; claudeCode?: string | undefined; childSession?: string | undefined }
+// Whether Claude Code started this process from one of its shells: such a run is never the tab's own session, whatever
+// surface it reports.
+export const isShellChildEnv = (env: SessionEnv): boolean => Boolean(env.claudeCode) || Boolean(env.childSession)
+export const isCodeTabEnv = (env: SessionEnv): boolean => env.entrypoint === 'claude-desktop' && !isShellChildEnv(env)
+
+// One read of the environment. A shell marker that cannot be read counts as set and an entry point that cannot be read
+// as unset, so a failed read keeps a run a run. A missing or empty value is unset.
+export const UNREADABLE = 'unreadable'
+const envValue = (value: unknown): string | undefined => value === undefined || value === null || value === '' ? undefined : String(value)
+export const readMarker = (read: () => unknown): Promise<string | undefined> => Promise.resolve().then(read).then(envValue, () => UNREADABLE)
+export const readEntryPoint = (read: () => unknown): Promise<string | undefined> => Promise.resolve().then(read).then(envValue, () => undefined)
+
 // The marker alone cannot distinguish a hint from a host statement; tidy must check history.
 export const runLookupId = (marker: string): string | null => {
   const attrs = parseAttrs(marker)
@@ -364,7 +382,8 @@ export const withSignal = (kept: Origin | null | undefined, seen: RunSignal | un
     ...(kept?.isWeak === true ? { isWeak: true as const } : {}),
   }
   if (seen === undefined || seen.isWeak === true && kept?.origin !== undefined && kept.isWeak !== true) return before
-  const parent = seen.origin === 'run' ? seen.parent ?? (kept?.origin === 'run' ? kept.parent : undefined) : undefined
+  // A hint's parent was only a guess (pickParent): a host's statement that names none does not keep it (#2272).
+  const parent = seen.origin === 'run' ? seen.parent ?? (kept?.origin === 'run' && (kept.isWeak !== true || seen.isWeak === true) ? kept.parent : undefined) : undefined
 
   return { origin: seen.origin, ...(parent === undefined ? {} : { parent }), ...(seen.isWeak === true ? { isWeak: true as const } : {}) }
 }

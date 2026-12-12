@@ -13,13 +13,19 @@ import type { PressOutcome, ProgressAnswer, ProgressPressResult, ProgressStepSta
 import type { Strings } from './i18n'
 import { ZH_TW } from './i18n'
 import { displayColumns } from './board'
+import { NEEDS_SHOWN } from './question-aging'
 import { agentLabel } from './strings'
-import { askColor, stepColor, toneColor } from './palette'
+import { askColor, MARK_GLYPH, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
-import { isLiveAsk, OLDER_SHOWN, questionHead, replyHint } from './view'
+import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, questionHead, replyHint } from './view'
+import { receiptMessage, receiptStatus } from './receipt-view'
+import type { StatusMessage, StatusTone } from './message-status'
+import type { Message } from './messaging'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarStyle, Cell } from './progress-bar'
 import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem } from './view'
+
+const shortContext = (text: string): string => text.length <= 400 ? text : `${text.slice(0, 399).trimEnd()}…`
 
 // The pane's drawing, from the view and a set of actions; it never touches the engine,
 // so every press goes through an action register.tsx wires up.
@@ -34,6 +40,10 @@ import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem
 //                               each folded to one line until opened
 // Secondary text takes the palette's `muted`, never the terminal's dim, so it stays
 // readable on a light background.
+
+export const PANE_WAITING_SHOWN = NEEDS_SHOWN
+export const PANE_ACTIVE_SHOWN = 5
+export const PANE_MAX_LINES = 5
 
 export type PaneUi = {
   Box: ElementConstructor<BoxProps>
@@ -102,6 +112,13 @@ export type PaneModel = {
   palette: Palette
   // The progress bar's style, from the board's settings file (#1085); absent means Ink.
   barStyle?: BarStyle
+  // The messages the board sent, from the page's message store as the last look read it (#232); absent with no store.
+  // A message held for a running app turn carries its turn and route, so it reads accepted here as on the page (#2150).
+  messages?: readonly (StatusMessage & Pick<Message, 'to'> & Partial<Pick<Message, 'turn' | 'awaitsStart'>> & { isAfterAppQuit?: boolean })[]
+  // The clock at this draw, which the store was read at and which times those messages; the view's own time when absent.
+  messagesAt?: number
+  // This pane's own session, as the board addresses it, for the status line on its card (#232); absent with none.
+  ownSession?: { agent: string; session: string; at?: number }
   s: Strings
 }
 
@@ -115,22 +132,26 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   if (button === 'section::stopped') return { key: button, revision: '', label: s.stoppedCount(view.stopped.length) }
   if (button === 'section::steps') return { key: button, revision: '', label: view.current?.title ?? '' }
   if (button === 'section::waiting') return { key: button, revision: '', label: s.sectionWaiting }
+  if (button === 'section::waitingAll') return { key: button, revision: '', label: s.sectionWaiting }
+  if (button === 'section::waitingOthers') return { key: button, revision: '', label: s.groupWaitOthersCount(view.waitingOthers?.length ?? 0) }
   if (button === 'section::due') return { key: button, revision: '', label: s.sectionDue }
   if (button === 'section::recent') return { key: button, revision: '', label: s.sectionRecent }
+  if (button.startsWith('section::more:project:')) return { key: button, revision: '', label: button.slice('section::more:project:'.length) }
   if (button === 'section::health') return { key: button, revision: '', label: s.sectionHealth }
   if (button === 'section::reminder') return { key: button, revision: '', label: s.sectionQuestionReminders }
   if (button === 'section::older') return { key: button, revision: '', label: s.sectionOlderQuestions }
   if (button === 'section::stoppedAsking') return { key: button, revision: '', label: s.stoppedAsking(view.stoppedAsking ?? 0) }
   if (button === 'section::olderAll') return { key: button, revision: '', label: s.showAllQuestions(view.older?.length ?? 0) }
   if (button === 'section::others') return { key: button, revision: '', label: view.current === null ? s.sectionActive : s.sectionOther }
+  if (button === 'section::othersAll') return { key: button, revision: '', label: view.current === null ? s.sectionActive : s.sectionOther }
   if (button === 'focus::more') return { key: button, revision: '', label: s.moreWaiting(view.waiting.length - (view.focus?.type === 'ask' ? 1 : 0)) }
   if (button === 'continue' && view.current !== null) return { key: button, revision: JSON.stringify([view.current.title, view.current.steps]), label: view.current.title }
   if (button === 'clean') return { key: button, revision: '', label: s.cleanUp }
   if (button === 'archive') return { key: button, revision: '', label: view.recent.map(item => item.title).join(', ') }
-  const asks = [...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])]
+  const asks = [...view.waiting, ...view.hidden, ...(view.waitingOthers ?? []), ...(view.reminder ?? []), ...(view.older ?? [])]
   const ask = asks.sort((a, b) => b.key.length - a.key.length).find(item => button === `ask::${item.key}` || button.startsWith(`${item.key}::`))
   if (ask !== undefined) return { key: ask.key, revision: JSON.stringify([ask.questionId, ask.text, ask.note]), label: ask.task }
-  const rows = [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows)]
+  const rows = [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows), ...(view.doneRows ?? []).filter(row => row.confirm != null)]
   const row = rows.find(item => button === item.key)
     ?? rows.sort((a, b) => b.key.length - a.key.length).find(item => button.startsWith(`${item.key}::`))
   if (row !== undefined) return { key: row.key, revision: JSON.stringify([row.title, row.steps]), label: row.title }
@@ -188,6 +209,14 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
   const color = (tone: Tone): string => toneColor(palette, tone)
   const isOpen = (id: string): boolean => model.opened.includes(id)
+  // #922: under each project the most recent blocks show, in their own order; the rest fold under one
+  // "+N more" that opens them in place, as the page does.
+  const projectRows = (rows: readonly TaskRow[], project: string): TaskRow[] => {
+    if (rows.length <= PROJECT_SHOWN || isOpen(`more:project:${project}`)) return [...rows]
+    const newest = new Set([...rows].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, PROJECT_SHOWN))
+    return rows.filter(row => newest.has(row))
+  }
+  const foldedCount = (rows: readonly TaskRow[], project: string): number => rows.length - projectRows(rows, project).length
   // A question kept only for review (#155) shows its Resolve result in its own card, and once it is
   // closed and gone, on a line of its own where the question lists were.
   const isReviewResult = model.resolveResult?.key.startsWith('retained::') === true
@@ -228,6 +257,27 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
 
   const spacer = () => <Box flexGrow={1} />
+
+  // The status of the last message the board sent to a session, or of the answer to a question, in the words the
+  // terminal board and the page use (#232, plan-0.26.0.md B4): read from the stored receipt alone, timed by the clock at
+  // this draw (the view's own time moves only on its tick, so a message past its 20 s would still read Queued).
+  // A kept question shows only the answer sent to it, as the terminal board's does: its session has moved on.
+  // A Read line on the terminal board carries the session's reply, which may name a file or an id: the pane says Read
+  // alone, with no reply text, so it shows no id or path by construction.
+  const statusTone: Readonly<Record<StatusTone, string>> = { wait: palette.muted, done: palette.done, alert: palette.alert }
+  const messageLine = (item: { agent: string; nativeSession?: string; at?: number; questionId?: string; ageStage?: WaitingItem['ageStage'] }, indent = 0) => {
+    if (model.messages === undefined || model.messages.length === 0) return null
+    const isKept = item.ageStage === 'reminder' || item.ageStage === 'older'
+    const one = receiptMessage(model.messages, item.agent, isKept ? undefined : item.nativeSession, item.questionId, view.waiting)
+    const status = one === undefined ? null : receiptStatus(one, model.messagesAt ?? view.now, s, item.at)
+    if (status === null) return null
+    const line = status.state === 'read' ? s.statusRead('') : status.line
+    return (
+      <Box paddingLeft={indent}>
+        <Text color={statusTone[status.tone]} wrap="wrap">{line}</Text>
+      </Box>
+    )
+  }
   const muted = (text: string, wrap: 'wrap' | 'truncate-end' = 'wrap') => (
     <Text color={palette.muted} wrap={wrap}>
       {text}
@@ -451,13 +501,13 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const askDetail = (item: WaitingItem) => (
     <Box flexDirection="column">
       <Text color={palette.project} wrap="truncate-end">
-        {`${questionHead(item.project, item.task)}${item.where === 'manual' ? '' : ` · ${agentLabel(item.agent || 'claude', s)}`}`}
+        {`${questionHead(item.project, item.task)}${item.agent !== '' || item.where !== 'manual' ? ` · ${agentLabel(item.agent || 'claude', s)}` : ''}`}
       </Text>
       {item.note !== '' && <Text wrap="wrap">{item.note}</Text>}
-      {item.note === '' && item.context !== '' && muted(s.contextLine(item.context))}
+      {item.note === '' && item.context !== '' && muted(s.contextLine(shortContext(item.context)))}
       {item.when !== '' && muted(item.when)}
       {item.canHide === false ? muted(s.questionReviewOnly) : isLiveAsk(item) && muted(s.archiveLive)}
-      {askActions(item)}
+      {item.ageStage !== 'older' && askActions(item)}
       {item.canHide === false && item.questionId !== undefined && item.key.startsWith('retained::') && (
         <Box marginTop={1} flexDirection="column">
           <Button key={`${item.key}::resolve`} onPress={() => actions.resolve(item)}>{s.resolveQuestion}</Button>
@@ -552,7 +602,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {row.project}
       </Text>
       <Text wrap="wrap">{row.status}</Text>
-      {row.context !== '' && muted(s.contextLine(row.context))}
+      {row.context !== '' && muted(s.contextLine(shortContext(row.context)))}
       {row.handoff !== '' && muted(s.handoffLine(row.handoff))}
       {rowActions(row)}
       {cardResult(row.key)}
@@ -570,7 +620,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         </Box>
       )
     }
-    const more = view.waiting.length - (it.type === 'ask' ? 1 : 0)
+    const more = view.overview.waiting - (it.type === 'ask' ? 1 : 0)
 
     return (
       <Box flexDirection="column" marginTop={1}>
@@ -579,15 +629,14 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           <Box flexDirection="column">
             <Box flexDirection="row">
               {chip(it.item)}
-              <Text bold wrap="wrap">
-                {it.item.text}
-              </Text>
+              {it.item.native !== undefined ? <Text bold wrap="wrap">{it.item.text}</Text> : (
+                <Button key={`ask::${it.item.key}`} plain onPress={buttonPress(`ask::${it.item.key}`, () => actions.toggle(it.item.key), true)}>
+                  <Text bold wrap="wrap">{it.item.text}</Text>
+                </Button>
+              )}
             </Box>
-            {!(model.expanded === it.item.key && (
-              isOpen('waiting') && view.waiting.some(item => item.key === it.item.key) ||
-              isOpen('reminder') && (view.reminder ?? []).some(item => item.key === it.item.key) ||
-              isOpen('older') && (view.older ?? []).some(item => item.key === it.item.key)
-            )) && askDetail(it.item)}
+            {messageLine(it.item)}
+            {askDetail(it.item)}
           </Box>
         )}
         {it.type === 'due' && rowFocus(it.row, `⚑ ${it.row.due?.left ?? ''}`, 'alert')}
@@ -609,7 +658,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const taskRow = (row: TaskRow, showProject: boolean) => {
     const isRowOpen = model.expanded === row.key
     const tail = row.due?.left ?? ''
-    const meta = [row.due === null ? '' : row.due.date, showProject ? row.project : '', row.auto === null ? '' : agentLabel(row.agent || 'claude', s), row.status, row.pr, row.when].filter(
+    const meta = [row.due === null ? '' : row.due.date, showProject ? row.project : '', row.agent !== '' || row.auto !== null ? agentLabel(row.agent || 'claude', s) : '', row.status, row.pr, row.when].filter(
       part => part !== '',
     )
 
@@ -631,6 +680,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
             {meta.join(' · ')}
           </Text>
         </Box>
+        {messageLine(row, 2)}
         {row.runs !== undefined && (
           <Box paddingLeft={2}>
             <Text color={palette.muted} wrap="truncate-end">{row.runs}</Text>
@@ -640,7 +690,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {isRowOpen && (
           <Box paddingLeft={2} flexDirection="column" marginTop={1}>
             {row.due !== null && bar(row.cells ?? [], row.done, row.total, 12)}
-            {row.context !== '' && muted(s.contextLine(row.context))}
+            {row.context !== '' && muted(s.contextLine(shortContext(row.context)))}
             {row.handoff !== '' && muted(s.handoffLine(row.handoff))}
             {steps(row.steps)}
             {repliedQuestions(row.key)}
@@ -654,20 +704,27 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
 
   // A waiting step folded to a line; opened, the same detail the focus shows. Folded, a failed
   // fold says why beside its line, since there is no open card to hold it.
-  const waitingRow = (item: WaitingItem) => (
-    <Box flexDirection="column" marginTop={1}>
-      <Box flexDirection="row">
-        {chip(item)}
-        <Button key={`ask::${item.key}`} plain onPress={buttonPress(`ask::${item.key}`, () => actions.toggle(item.key), true)}>
-          {item.text}
-        </Button>
-        {spacer()}
-        <Text color={palette.muted} wrap="truncate-end">{` ${item.project}`}</Text>
+  const isMainWait = (item: WaitingItem): boolean =>
+    item.where === 'manual' && item.step !== null || view.focus === null && view.waitingOthers?.[0]?.key === item.key
+  const waitingRow = (item: WaitingItem) => {
+    const isMain = view.waitingOthers?.includes(item) === true && isMainWait(item)
+    const isCardOpen = isMain || model.expanded === item.key
+    return (
+      <Box flexDirection="column" marginTop={1}>
+        <Box flexDirection="row">
+          {chip(item)}
+          <Button key={`ask::${item.key}`} plain onPress={buttonPress(`ask::${item.key}`, () => actions.toggle(item.key), true)}>
+            {isMain ? <Text>{item.text}</Text> : item.text}
+          </Button>
+          {spacer()}
+          <Text color={palette.muted} wrap="truncate-end">{` ${item.project}`}</Text>
+        </Box>
+        {messageLine(item, 2)}
+        {!isCardOpen && cardResult(item.key)}
+        {isCardOpen && <Box paddingLeft={2}>{askDetail(item)}</Box>}
       </Box>
-      {model.expanded !== item.key && cardResult(item.key)}
-      {model.expanded === item.key && <Box paddingLeft={2}>{askDetail(item)}</Box>}
-    </Box>
-  )
+    )
+  }
 
   // A question marked answered, muted, with the way to list it again.
   const hiddenRow = (item: WaitingItem) => (
@@ -687,8 +744,9 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const overview = () => {
     const { waiting, active, due, today, queued = 0 } = view.overview
     const counts = [
-      { id: 'waiting', glyph: '●', n: waiting, word: s.countWaiting, hue: palette.waiting },
-      { id: 'others', glyph: '▸', n: active, word: s.countActive, hue: palette.accent },
+      // Waiting and in progress lead with the board's status marks (#2270).
+      { id: 'waiting', glyph: MARK_GLYPH.needs, n: waiting, word: s.countWaiting, hue: palette.markNeeds },
+      { id: 'others', glyph: MARK_GLYPH.working, n: active, word: s.countActive, hue: palette.markWork },
       { id: 'due', glyph: '⚑', n: due, word: s.countDue, hue: palette.soon },
       { id: 'recent', glyph: '✓', n: today, word: s.countToday, hue: palette.done },
     ]
@@ -742,13 +800,14 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         </Text>
         {current.context !== '' && (
           <Text color={palette.muted} wrap={showAll ? 'wrap' : 'truncate-end'}>
-            {s.contextLine(current.context)}
+            {s.contextLine(shortContext(current.context))}
           </Text>
         )}
         {bar(current.cells ?? [], current.done, current.total, model.width)}
         <Text color={current.tone === 'quiet' ? palette.muted : color(current.tone)} wrap="wrap">
           {current.status}
         </Text>
+        {model.ownSession !== undefined && messageLine({ agent: model.ownSession.agent, nativeSession: model.ownSession.session, at: model.ownSession.at })}
         {repliedQuestions('mine')}
         {current.runs !== undefined && muted(current.runs, 'truncate-end')}
         {showAll ? (
@@ -779,6 +838,16 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
 
   const nearest = view.due[0]
+  const unconfirmedDoneByKey = new Map((view.doneRows ?? []).filter(row => row.confirm != null).map(row => [row.key, row]))
+  const extraDone = [...unconfirmedDoneByKey.values()].filter(row => !view.recent.some(one => one.key === row.key))
+  const recentCount = view.recent.length + extraDone.length
+  const hasBulkArchivableRecent = view.recent.some(item => !unconfirmedDoneByKey.has(item.key))
+  const focusedAsk = view.focus?.type === 'ask' ? view.focus.item.key : undefined
+  const handled = new Set(view.handledQuestions ?? [])
+  const additionalWaiting = view.waiting.filter(item => item.key !== focusedAsk && !handled.has(item.key))
+  const waitingLimit = PANE_WAITING_SHOWN - Number(focusedAsk !== undefined)
+  const earlierCount = view.older?.length ?? 0
+
   const isEmpty =
     view.current === null &&
     view.waiting.length === 0 &&
@@ -786,11 +855,141 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
     view.active.length === 0 &&
     view.idle.length === 0 &&
     view.stopped.length === 0 &&
-    view.recent.length === 0
+    recentCount === 0
+
+  const isLargePane =
+    view.groups.length > PANE_ACTIVE_SHOWN ||
+    view.waiting.length > PANE_WAITING_SHOWN ||
+    view.stopped.length > 50 ||
+    view.active.length > 50
+  const isCompactLarge =
+    isLargePane &&
+    !isEmpty &&
+    model.opened.length === 0 &&
+    model.expanded === '' &&
+    model.answer === null &&
+    !model.isLegendOpen &&
+    view.current === null &&
+    Object.keys(model.results ?? {}).length === 0
+
+  if (isCompactLarge) {
+    const { waiting, active, due, today, queued = 0 } = view.overview
+    const top = view.focus
+    const more = Math.max(0, view.overview.waiting - (top?.type === 'ask' ? 1 : 0))
+    const othersLabel = view.current === null ? s.sectionActive : s.sectionOther
+    const alerts = [
+      view.isSharedLockBlocked ? s.sharedLockTerminal : undefined,
+      view.warning,
+      model.hasPendingQuestionsProblem ? s.inboxQuestionNotKept : undefined,
+      model.hasQuestionsProblem ? s.questionsUnreadable() : undefined,
+    ]
+      .filter((one): one is string => Boolean(one))
+      .map(one => one.replace(/\s+/g, ' ').trim())
+    const hasAlertRow = alerts.length > 0 || Boolean(view.isCleanable)
+    const othersButton = (
+      <Button key="section::others" plain onPress={buttonPress('section::others', () => actions.toggleSection('others'), true)}>
+        {`▸ ${othersLabel} (${view.active.length})`}
+      </Button>
+    )
+    const hasShelves = view.due.length > 0 || view.stopped.length > 0 || view.idle.length > 0 || recentCount > 0 || view.hidden.length > 0 || (view.older?.length ?? 0) > 0
+    const shelfButtons = [
+      view.stopped.length > 0 ? (
+        <Button key="section::stopped" plain onPress={buttonPress('section::stopped', () => actions.toggleSection('stopped'), true)}>
+          {`▸ ${s.stoppedCount(view.stopped.length)}`}
+        </Button>
+      ) : null,
+      view.idle.length > 0 ? (
+        <Button key="section::idle" plain onPress={buttonPress('section::idle', () => actions.toggleSection('idle'), true)}>
+          {`▸ ${s.idleCount(view.idle.length)}`}
+        </Button>
+      ) : null,
+      view.due.length > 0 ? (
+        <Button key="section::due" plain onPress={buttonPress('section::due', () => actions.toggleSection('due'), true)}>
+          {`▸ ${s.sectionDue} (${view.due.length})`}
+        </Button>
+      ) : null,
+      recentCount > 0 ? (
+        <Button key="section::recent" plain onPress={buttonPress('section::recent', () => actions.toggleSection('recent'), true)}>
+          {`▸ ${s.sectionRecent} (${recentCount})`}
+        </Button>
+      ) : null,
+      earlierCount > 0 ? (
+        <Button key="section::older" plain onPress={buttonPress('section::older', () => actions.toggleSection('older'), true)}>
+          {`▸ ${s.groupOlderCount(earlierCount)}`}
+        </Button>
+      ) : null,
+      view.hidden.length > 0 ? (
+        <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
+          {`▸ ${s.hiddenCount(view.hidden.length)}`}
+        </Button>
+      ) : null,
+    ]
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" columnGap={2}>
+          <Text bold>{s.paneTitle}</Text>
+          {([
+            ['waiting', MARK_GLYPH.needs, waiting],
+            ['others', MARK_GLYPH.working, active],
+            ['due', '⚑', due],
+            ['recent', '✓', today],
+          ] as const).map(([id, glyph, n]) => (
+            <Button key={`count::${id}`} plain onPress={buttonPress(`count::${id}`, () => actions.toggleSection(id), true)}>
+              {`${glyph} ${n}`}
+            </Button>
+          ))}
+          {queued > 0 && <Text color={palette.muted}>{`◌ ${queued}`}</Text>}
+        </Box>
+        {hasAlertRow && (
+          <Box flexDirection="row" columnGap={2}>
+            {alerts.length > 0 && <Text color={palette.alert}>{alerts.join(' · ')}</Text>}
+            {view.isCleanable && (
+              <Button key="clean" plain onPress={buttonPress('clean', actions.cleanUp)}>
+                {s.cleanUp}
+              </Button>
+            )}
+          </Box>
+        )}
+        <Box flexDirection="row" columnGap={1}>
+          {top === null ? (
+            <Text color={palette.done}>{s.nothingForYou}</Text>
+          ) : top.type === 'ask' ? [
+            chip(top.item),
+            <Button key="section::waiting" plain onPress={buttonPress('section::waiting', () => actions.toggleSection('waiting'), true)}>
+              {top.item.text}
+            </Button>,
+            ...(more > 0 ? [
+              <Button key="focus::more" plain onPress={buttonPress('focus::more', () => actions.toggleSection('waiting'), true)}>
+                {s.moreWaiting(more)}
+              </Button>,
+            ] : []),
+          ] : (
+            <Button key="section::waiting" plain onPress={buttonPress('section::waiting', () => actions.toggleSection('waiting'), true)}>
+              {`${top.type === 'due' ? '⚑' : '!'} ${top.row.title}`}
+            </Button>
+          )}
+        </Box>
+        {!hasAlertRow && <Box flexDirection="row">{othersButton}</Box>}
+        {(hasAlertRow || hasShelves) && (
+          <Box flexDirection="row" columnGap={2}>
+            {hasAlertRow && othersButton}
+            {shelfButtons}
+          </Box>
+        )}
+        <Box flexDirection="row" gap={2}>
+          {actions.openPage !== undefined && <Button key="page" plain onPress={buttonPress('page', actions.openPage)}>{s.boardOpenPage}</Button>}
+          <Button key="report" plain onPress={buttonPress('report', press => actions.report(press.surface))}>{s.report}</Button>
+          <Button key="notify" plain onPress={buttonPress('notify', actions.toggleNotify, true)}>{model.isNotifyOn ? s.notifyOnButton : s.notifyOffButton}</Button>
+          <Button key="legend" plain onPress={buttonPress('legend', actions.toggleLegend, true)}>{s.legend}</Button>
+        </Box>
+      </Box>
+    )
+  }
 
   return (
     <Box flexDirection="column">
       <Text bold>{s.paneTitle}</Text>
+      {view.isSharedLockBlocked && <Text color={palette.alert}>{s.sharedLockTerminal}</Text>}
       {view.warning && <Text color={palette.alert}>{view.warning}</Text>}
       {view.isCleanable && (
         <Box flexDirection="column">
@@ -838,8 +1037,26 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       {card()}
       {view.current === null && view.pr !== null && <Box marginTop={1}>{prLine(view.pr)}</Box>}
 
-      {view.waiting.length > 0 && fold('waiting', s.sectionWaiting, view.waiting.length, 'warn', '')}
-      {isOpen('waiting') && view.waiting.map(waitingRow)}
+      {view.overview.waiting > 0 && fold('waiting', s.sectionWaiting, view.overview.waiting, 'warn', '')}
+      {isOpen('waiting') && (isOpen('waitingAll') ? additionalWaiting : additionalWaiting.slice(0, waitingLimit)).map(waitingRow)}
+      {isOpen('waiting') && !isOpen('waitingAll') && additionalWaiting.length > waitingLimit && (
+        <Box flexDirection="column" paddingLeft={1}>
+          <Button key="section::waitingAll" plain onPress={buttonPress('section::waitingAll', () => actions.toggleSection('waitingAll'), true)}>
+            {s.groupMore(additionalWaiting.length - waitingLimit)}
+          </Button>
+          {cardResult('section::waitingAll')}
+        </Box>
+      )}
+      {handled.size > 0 && <Box flexDirection="column">
+        {muted(s.boardQueuedCount(handled.size))}
+        {view.waiting.filter(item => handled.has(item.key)).map(waitingRow)}
+      </Box>}
+      {(view.waitingOthers?.length ?? 0) > 0 && <Box flexDirection="column">
+        <Button key="section::waitingOthers" plain onPress={buttonPress('section::waitingOthers', () => actions.toggleSection('waitingOthers'), true)}>
+          {s.groupWaitOthersCount(view.waitingOthers!.length)}
+        </Button>
+        {view.waitingOthers?.filter(item => isOpen('waitingOthers') || isMainWait(item)).map(waitingRow)}
+      </Box>}
       {(view.stoppedAsking ?? 0) > 0 && <Box flexDirection="column">
         <Button key="section::stoppedAsking" plain onPress={buttonPress('section::stoppedAsking', () => actions.toggleSection('older'), true)}>
           {`${isOpen('older') ? '▾' : '▸'} ${s.stoppedAsking(view.stoppedAsking!)}`}
@@ -848,9 +1065,10 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       </Box>}
       {(['reminder', 'older'] as const).map(id => {
         const items = view[id] ?? []
+        const count = id === 'older' ? earlierCount : items.length
         const shownItems = id === 'older' && !isOpen('olderAll') ? items.slice(0, OLDER_SHOWN) : items
-        return items.length === 0 ? null : <Box flexDirection="column">
-          {fold(id, id === 'reminder' ? s.sectionQuestionReminders : s.sectionOlderQuestions, items.length, 'quiet', s.questionAgingHint)}
+        return count === 0 ? null : <Box flexDirection="column">
+          {fold(id, id === 'reminder' ? s.sectionQuestionReminders : s.sectionOlderQuestions, count, 'quiet', items.length === 0 ? '' : s.questionAgingHint)}
           {isOpen(id) && shownItems.map(item => <Box flexDirection="column">{waitingRow(item)}{muted(item.when)}</Box>)}
           {isOpen(id) && shownItems.length < items.length && <Button key="section::olderAll" plain onPress={buttonPress('section::olderAll', () => actions.toggleSection('olderAll'), true)}>{s.showAllQuestions(items.length)}</Button>}
           {cardResult('section::olderAll')}
@@ -927,44 +1145,90 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           view.current === null ? s.sectionActive : s.sectionOther,
           view.active.length,
           'accent',
-          view.groups.map(group => group.project).join(s.listSep),
+          view.groups.length > PANE_ACTIVE_SHOWN ? '' : view.groups.map(group => group.project).join(s.listSep),
         )}
-      {isOpen('others') &&
-        view.groups.map(group => (
-          <Box flexDirection="column" marginTop={1} paddingLeft={1}>
-            <Box flexDirection="row">
-              <Text color={palette.project} bold wrap="truncate-end">
-                {group.isHere ? s.thisProject(group.project) : group.project}
-              </Text>
-              {spacer()}
-              <Text color={palette.muted}>{` ${group.summary}`}</Text>
+      {isOpen('others') && (() => {
+        const capAll = view.groups.length > 1 && view.active.length > PANE_ACTIVE_SHOWN && !isOpen('othersAll')
+        let budget = capAll ? PANE_ACTIVE_SHOWN : Infinity
+        const groupsShown = view.groups.flatMap(group => {
+          if (budget <= 0) return []
+          const rows = capAll ? group.rows.slice(0, budget) : projectRows(group.rows, group.project)
+          budget -= rows.length
+          return [{ group, rows, folded: capAll ? 0 : foldedCount(group.rows, group.project) }]
+        })
+        return [
+          ...groupsShown.map(({ group, rows, folded }) => (
+            <Box flexDirection="column" marginTop={1} paddingLeft={1}>
+              <Box flexDirection="row">
+                <Text color={palette.project} bold wrap="truncate-end">
+                  {group.isHere ? s.thisProject(group.project) : group.project}
+                </Text>
+                {spacer()}
+                <Text color={palette.muted}>{` ${group.summary}`}</Text>
+              </Box>
+              <Box flexDirection="column" paddingLeft={1}>
+                {rows.map(row => taskRow(row, false))}
+              </Box>
+              {folded > 0 && (
+                <Box flexDirection="column" paddingLeft={1}>
+                  <Button key={`section::more:project:${group.project}`} plain onPress={buttonPress(`section::more:project:${group.project}`, () => actions.toggleSection(`more:project:${group.project}`), true)}>
+                    {s.groupMore(folded)}
+                  </Button>
+                  {cardResult(`section::more:project:${group.project}`)}
+                </Box>
+              )}
             </Box>
-            <Box flexDirection="column" paddingLeft={1}>
-              {group.rows.map(row => taskRow(row, false))}
-            </Box>
-          </Box>
-        ))}
+          )),
+          ...(capAll ? [
+            <Box flexDirection="column" paddingLeft={1} marginTop={1}>
+              <Button key="section::othersAll" plain onPress={buttonPress('section::othersAll', () => actions.toggleSection('othersAll'), true)}>
+                {s.groupMore(view.active.length - PANE_ACTIVE_SHOWN)}
+              </Button>
+              {cardResult('section::othersAll')}
+            </Box>,
+          ] : []),
+        ]
+      })()}
 
-      {view.recent.length > 0 && fold('recent', s.sectionRecent, view.recent.length, 'done', '')}
+      {recentCount > 0 && fold('recent', s.sectionRecent, recentCount, 'done', '')}
       {isOpen('recent') && (
         <Box flexDirection="column" paddingLeft={1}>
-          {view.recent.map(item => (
-            <Box key={item.key} flexDirection="column">
-              <Box flexDirection="row">
-                <Text color={palette.done}>✓ </Text>
-                <Text color={palette.muted} wrap="truncate-end">
-                  {[item.project, item.title, item.when].filter(part => part !== '').join(' · ')}
-                </Text>
+          {view.recent.map(item => {
+            const doneRow = unconfirmedDoneByKey.get(item.key)
+            if (doneRow !== undefined) {
+              return (
+                <Box key={item.key} flexDirection="column" marginTop={1}>
+                  {taskRow(doneRow, true)}
+                  {shelfQuestions(item.questions ?? [], item.key)}
+                </Box>
+              )
+            }
+            return (
+              <Box key={item.key} flexDirection="column">
+                <Box flexDirection="row">
+                  <Text color={palette.done}>✓ </Text>
+                  <Text color={palette.muted} wrap="truncate-end">
+                    {[item.project, item.title, item.when].filter(part => part !== '').join(' · ')}
+                  </Text>
+                </Box>
+                {shelfQuestions(item.questions ?? [], item.key)}
               </Box>
-              {shelfQuestions(item.questions ?? [], item.key)}
+            )
+          })}
+          {extraDone.map(doneRow => (
+            <Box key={doneRow.key} flexDirection="column" marginTop={1}>
+              {taskRow(doneRow, true)}
+              {shelfQuestions(doneRow.questions ?? [], doneRow.key)}
             </Box>
           ))}
-          <Box>
-            <Button key="archive" plain onPress={buttonPress('archive', actions.archive)}>
-              {s.archiveNow}
-            </Button>
-          </Box>
-          {cardResult('archive')}
+          {hasBulkArchivableRecent && (
+            <Box>
+              <Button key="archive" plain onPress={buttonPress('archive', actions.archive)}>
+                {s.archiveNow}
+              </Button>
+            </Box>
+          )}
+          {hasBulkArchivableRecent && cardResult('archive')}
         </Box>
       )}
 

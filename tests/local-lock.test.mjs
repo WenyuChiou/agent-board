@@ -95,6 +95,42 @@ if (options.recoverReached) {
   }
   syncBuiltinESMExports()
 }
+if (options.writeReached) {
+  // A claimer paused after it creates its lock and before it writes its record.
+  const open = fs.openSync, write = fs.writeFileSync
+  const created = new Set()
+  fs.openSync = (file, ...args) => {
+    const fd = open(file, ...args)
+    if (file === options.lock && args[0] === 'wx') created.add(fd)
+    return fd
+  }
+  fs.writeFileSync = (file, ...args) => {
+    if (created.delete(file)) {
+      write(options.writeReached, '')
+      const until = Date.now() + 10000
+      while (!existsSync(options.writeRelease)) {
+        if (Date.now() > until) throw new Error('FIXTURE_WRITE_TIMEOUT')
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      }
+    }
+    return write(file, ...args)
+  }
+  syncBuiltinESMExports()
+}
+if (options.swapAtGate !== undefined) {
+  // The lock is replaced after recovery first read it and before recovery takes its gate.
+  const open = fs.openSync
+  let swapped = false
+  fs.openSync = (file, ...args) => {
+    if (file === options.lock + '.recover' && args[0] === 'wx' && !swapped) {
+      swapped = true
+      fs.unlinkSync(options.lock)
+      fs.writeFileSync(options.lock, options.swapAtGate)
+    }
+    return open(file, ...args)
+  }
+  syncBuiltinESMExports()
+}
 try {
   withLocalLock(options.lock, () => {
     if (options.reached) writeFileSync(options.reached, String(process.pid))
@@ -106,7 +142,7 @@ try {
       }
     }
     if (options.result) writeFileSync(options.result, 'written')
-  }, { waitMs: options.waitMs ?? 2000, staleMs: options.staleMs ?? 0 })
+  }, { waitMs: options.waitMs ?? 2000, staleMs: options.staleMs ?? 0, reclaimGone: options.reclaimGone })
 } catch (error) {
   process.stderr.write(error.message)
   process.exitCode = 1
@@ -142,13 +178,31 @@ const fixture = async action => {
   }
 }
 
-const deadLock = lock => {
+const exitedPid = () => {
   const gone = spawnSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8', windowsHide: true })
   assert.equal(gone.status, 0)
-  const record = JSON.stringify({ version: 1, pid: Number(gone.stdout.trim()), token: 'a'.repeat(32) })
+  return Number(gone.stdout.trim())
+}
+
+const deadLock = lock => {
+  const record = JSON.stringify({ version: 1, pid: exitedPid(), token: 'a'.repeat(32) })
   writeFileSync(lock, record)
   utimesSync(lock, new Date(0), new Date(0))
   return record
+}
+
+// What a machine reset can leave of a lock: its length reached the disk, its data did not (#2134).
+const NUL_RECORD = '\0'.repeat(92)
+
+const nulLock = lock => {
+  writeFileSync(lock, NUL_RECORD)
+  utimesSync(lock, new Date(0), new Date(0))
+  return NUL_RECORD
+}
+
+const aged = (lock, ms) => {
+  const at = new Date(Date.now() - ms)
+  utimesSync(lock, at, at)
 }
 
 test('a paused live native writer cannot be displaced by an expired lock', async () => fixture(async ({ root, lock, start }) => {
@@ -193,6 +247,118 @@ test('a killed native holder is recovered only after the stale bound', async () 
   assert.equal(existsSync(lock), false)
 }))
 
+// #2251: the question-file lock asks for reclaimGone. Only a complete record whose pid no longer runs skips the age rule.
+test('reclaimGone takes back at once only a young lock whose complete record names an exited process (#2251)', async () => fixture(async ({ lock }) => {
+  const young = (text, ageMs) => {
+    writeFileSync(lock, text)
+    const at = new Date(Date.now() - ageMs)
+    utimesSync(lock, at, at)
+    return text
+  }
+  const kept = (record, bounds) => {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, ...bounds }), /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), record)
+    unlinkSync(lock)
+  }
+  const exited = () => JSON.stringify({ version: 1, pid: exitedPid(), started: Date.now(), token: 'c'.repeat(32) })
+  // A writer paused between creating the lock and writing its record, for longer than the five-second floor.
+  kept(young('', 6000), { reclaimGone: true })
+  // A running owner, and the default rule for an exited one.
+  kept(young(JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'b'.repeat(32) }), 6000), { reclaimGone: true })
+  kept(young(exited(), 1000), {})
+  young(exited(), 1000)
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 50, reclaimGone: true })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+}))
+
+// A complete record of a process that has exited, dated now, so it is young under the default stale bound.
+const goneRecord = () => JSON.stringify({ version: 1, pid: exitedPid(), started: Date.now(), token: 'c'.repeat(32) })
+
+// The record of a live owner that took the path after the earlier owner left it.
+const successorRecord = () => JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'd'.repeat(32) })
+
+// Replaces process.kill so that the first probe made while the recovery gate exists runs `during` and then answers
+// with `code`. That is the only way to fix the order of events inside the gate. Returns the function that restores it.
+const probeInGate = (lock, during, code) => {
+  const original = process.kill
+  let isDone = false
+  process.kill = (pid, signal) => {
+    if (!isDone && existsSync(`${lock}.recover`)) {
+      isDone = true
+      during()
+      throw Object.assign(new Error(code), { code })
+    }
+    return original.call(process, pid, signal)
+  }
+  return () => { process.kill = original }
+}
+
+test('reclaimGone keeps a young lock whose record is cut short or whose process cannot be signalled (#2251)', async () => fixture(async ({ lock }) => {
+  const whole = goneRecord()
+  const torn = whole.slice(0, Math.floor(whole.length / 2))
+  writeFileSync(lock, torn)
+  aged(lock, 6000)
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  assert.equal(readFileSync(lock, 'utf8'), torn)
+  assert.equal(existsSync(`${lock}.recover`), false)
+  // The probe answers EPERM for a pid that exists but belongs to someone else: that is a process that runs.
+  writeFileSync(lock, whole)
+  aged(lock, 1000)
+  const original = process.kill
+  process.kill = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) }
+  try {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  } finally {
+    process.kill = original
+  }
+  assert.equal(readFileSync(lock, 'utf8'), whole)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('reclaimGone keeps a lock that was released and taken again while its earlier owner was probed (#2251)', async () => fixture(async ({ lock }) => {
+  writeFileSync(lock, goneRecord())
+  aged(lock, 1000)
+  const successor = successorRecord()
+  const restore = probeInGate(lock, () => { unlinkSync(lock); writeFileSync(lock, successor) }, 'ESRCH')
+  try {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  } finally {
+    restore()
+  }
+  assert.equal(readFileSync(lock, 'utf8'), successor)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('reclaimGone takes a lock path that was freed while its earlier owner was probed (#2251)', async () => fixture(async ({ lock }) => {
+  writeFileSync(lock, goneRecord())
+  aged(lock, 1000)
+  const restore = probeInGate(lock, () => unlinkSync(lock), 'ESRCH')
+  let calls = 0
+  try {
+    withLocalLock(lock, () => { calls += 1 }, { waitMs: 50, staleMs: 30000, reclaimGone: true })
+  } finally {
+    restore()
+  }
+  assert.equal(calls, 1)
+  assert.equal(existsSync(lock), false)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('an old lock released and taken again while its owner was probed is kept (#2251)', async () => fixture(async ({ lock }) => {
+  deadLock(lock)
+  const successor = successorRecord()
+  const restore = probeInGate(lock, () => { unlinkSync(lock); writeFileSync(lock, successor) }, 'ESRCH')
+  try {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 0 }), /LOCK_BUSY/)
+  } finally {
+    restore()
+  }
+  assert.equal(readFileSync(lock, 'utf8'), successor)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
 test('a stale lock whose pid is reused by a live process is recovered after the stale bound (#1089)', async () => fixture(async ({ root, lock }) => {
   const ready = join(root, 'unrelated-ready')
   const unrelated = spawn(process.execPath, ['-e', 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 10000)', ready], { windowsHide: true, stdio: 'ignore' })
@@ -229,16 +395,15 @@ test('a stale lock whose pid is reused by a live process is recovered after the 
   }
 }))
 
-test('two simultaneous reclaimers cannot replace the successor of a dead native owner', async () => fixture(async ({ root, lock, start }) => {
-  deadLock(lock)
+const twoReclaimers = async ({ root, lock, start }, extra = {}) => {
   const reached = join(root, 'reached'), release = join(root, 'release')
   const recoverReached = join(root, 'recover-reached'), recoverRelease = join(root, 'recover-release')
-  const first = start({ lock, reached, release, recoverReached, recoverRelease, waitMs: 500 })
+  const first = start({ lock, reached, release, recoverReached, recoverRelease, waitMs: 500, ...extra })
   await until(() => existsSync(recoverReached))
   // The first reclaimer has observed the old owner and pauses before deletion.
   // The second sees that same dead owner while the exclusive recovery gate stays held.
   const busyObserved = join(root, 'busy-observed')
-  const second = start({ lock, reached, release, busyObserved, waitMs: 500 })
+  const second = start({ lock, reached, release, busyObserved, waitMs: 500, ...extra })
   await until(() => existsSync(busyObserved))
   writeFileSync(recoverRelease, '')
   await until(() => existsSync(reached))
@@ -253,20 +418,158 @@ test('two simultaneous reclaimers cannot replace the successor of a dead native 
   const results = await Promise.all([first.done, second.done])
   assert.deepEqual(results.map(one => one.code).sort(), [0, 1])
   assert.equal(existsSync(lock), false)
+}
+
+test('two simultaneous reclaimers cannot replace the successor of a dead native owner', async () => fixture(async context => {
+  deadLock(context.lock)
+  await twoReclaimers(context)
 }))
 
-test('unknown owners and abandoned recovery gates are retained without running a native mutation', async () => fixture(async ({ lock }) => {
-  for (const record of ['', '{bad', JSON.stringify({ version: 1, pid: 0, token: 'a'.repeat(32) })]) {
+test('two simultaneous reclaimers cannot replace the successor of an unreadable lock (#2134)', async () => fixture(async context => {
+  nulLock(context.lock)
+  await twoReclaimers(context)
+}))
+
+test('two simultaneous reclaimers cannot replace the successor of a young lock whose owner has exited (#2251)', async () => fixture(async context => {
+  writeFileSync(context.lock, goneRecord())
+  await twoReclaimers(context, { reclaimGone: true, staleMs: 30000 })
+}))
+
+test('an abandoned recovery gate also blocks reclaimGone until it is removed (#2251)', async () => fixture(async ({ lock }) => {
+  const record = goneRecord()
+  writeFileSync(lock, record)
+  writeFileSync(`${lock}.recover`, 'abandoned')
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+  assert.equal(readFileSync(`${lock}.recover`, 'utf8'), 'abandoned')
+  unlinkSync(`${lock}.recover`)
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 30000, reclaimGone: true })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+}))
+
+test('an abandoned recovery gate is kept and blocks recovery of a dead or an unreadable lock until it is removed', async () => fixture(async ({ lock }) => {
+  for (const seed of [deadLock, nulLock]) {
+    const record = seed(lock)
+    writeFileSync(`${lock}.recover`, 'abandoned')
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs: 0 }), /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), record)
+    assert.equal(readFileSync(`${lock}.recover`, 'utf8'), 'abandoned')
+    unlinkSync(`${lock}.recover`)
+    let called = false
+    withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 0 })
+    assert.equal(called, true)
+    assert.equal(existsSync(lock), false)
+  }
+}))
+
+test('a lock left as NUL bytes by a machine reset is recovered once it is older than the stale bound (#2134)', async () => fixture(async ({ lock }) => {
+  writeFileSync(lock, NUL_RECORD)
+  aged(lock, 60_000)
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 100 })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('an old lock whose owner record cannot be read is recovered whatever the record holds (#2134)', async () => fixture(async ({ lock }) => {
+  const gone = exitedPid()
+  const records = ['', NUL_RECORD, '{"version":1,"pid":', '{bad', 'null', '7', JSON.stringify({ version: 1, pid: 0, token: 'a'.repeat(32) }), JSON.stringify({ version: 2, token: 'a'.repeat(32) }), JSON.stringify({ version: 2, pid: gone, token: 'synthetic' }), JSON.stringify({ version: 2, pid: 2 ** 40, token: 'synthetic' }), JSON.stringify({ version: 1, pid: 2 ** 31, token: 'a'.repeat(32) })]
+  for (const record of records) {
+    writeFileSync(lock, record)
+    utimesSync(lock, new Date(0), new Date(0))
+    let called = false
+    withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 0 })
+    assert.equal(called, true, JSON.stringify(record))
+    assert.equal(existsSync(lock), false)
+    assert.equal(existsSync(`${lock}.recover`), false)
+  }
+}))
+
+test('an unreadable lock is kept while it is younger than the stale bound, and never for less than five seconds (#2134)', async () => fixture(async ({ lock }) => {
+  // [record, age in ms (negative: dated ahead of the clock), stale bound]
+  for (const [record, ageMs, staleMs] of [[NUL_RECORD, 10_000, 30_000], ['', 0, 0], ['', 3_000, 0], ['', -3_600_000, 0]]) {
+    writeFileSync(lock, record)
+    aged(lock, ageMs)
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs }), /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), record)
+    assert.equal(existsSync(`${lock}.recover`), false)
+  }
+  aged(lock, 6_000)
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 0 })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+}))
+
+test('an old lock whose unreadable record names a process is kept while that process runs and recovered once it has exited (#2134)', async () => fixture(async ({ lock }) => {
+  // A newer release's record, and one with a token this version does not read, each naming this live process.
+  for (const record of [JSON.stringify({ version: 2, pid: process.pid, token: 'synthetic' }), JSON.stringify({ version: 1, pid: process.pid, token: 'synthetic' })]) {
     writeFileSync(lock, record)
     utimesSync(lock, new Date(0), new Date(0))
     assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs: 0 }), /LOCK_BUSY/)
     assert.equal(readFileSync(lock, 'utf8'), record)
   }
-  const record = deadLock(lock)
-  writeFileSync(`${lock}.recover`, 'abandoned')
-  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs: 0 }), /LOCK_BUSY/)
-  assert.equal(readFileSync(lock, 'utf8'), record)
-  assert.equal(readFileSync(`${lock}.recover`, 'utf8'), 'abandoned')
+  writeFileSync(lock, JSON.stringify({ version: 2, pid: exitedPid(), token: 'synthetic' }))
+  utimesSync(lock, new Date(0), new Date(0))
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 0 })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+}))
+
+test('a claimer paused before it writes its record keeps its fresh empty lock, and the empty lock it leaves when it dies there is recovered once old (#2134)', async () => fixture(async ({ root, lock, start }) => {
+  const writeReached = join(root, 'write-reached'), writeRelease = join(root, 'write-release'), result = join(root, 'result')
+  const first = start({ lock, writeReached, writeRelease, result })
+  await until(() => existsSync(writeReached))
+  assert.equal(readFileSync(lock, 'utf8'), '')
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 100, staleMs: 0 }), /LOCK_BUSY/)
+  assert.equal(readFileSync(lock, 'utf8'), '')
+  writeFileSync(writeRelease, '')
+  const finished = await first.done
+  assert.equal(finished.code, 0, finished.stderr)
+  assert.equal(readFileSync(result, 'utf8'), 'written')
+  assert.equal(existsSync(lock), false)
+  assert.equal(existsSync(`${lock}.recover`), false)
+  // A claimer that dies at the same point leaves the empty lock behind for good unless age recovers it.
+  const diedReached = join(root, 'died-reached')
+  const second = start({ lock, writeReached: diedReached, writeRelease: join(root, 'never') })
+  await until(() => existsSync(diedReached))
+  second.running.kill()
+  await second.done
+  assert.equal(readFileSync(lock, 'utf8'), '')
+  aged(lock, 10_000)
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 0 })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+}))
+
+test('an unreadable lock replaced before recovery takes its gate is judged again and kept when it is fresh or names a live owner (#2134)', async () => fixture(async ({ lock, start }) => {
+  const live = JSON.stringify({ version: 1, pid: process.pid, token: 'c'.repeat(32) })
+  for (const swapAtGate of [live, '']) {
+    nulLock(lock)
+    const skipped = await start({ lock, swapAtGate, waitMs: 100 }).done
+    assert.equal(skipped.code, 1)
+    assert.match(skipped.stderr, /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), swapAtGate)
+    assert.equal(existsSync(`${lock}.recover`), false)
+  }
+}))
+
+test('a young lock of an exited process replaced before recovery takes its gate is judged again and kept (#2251)', async () => fixture(async ({ lock, start }) => {
+  const live = JSON.stringify({ version: 1, pid: process.pid, token: 'c'.repeat(32) })
+  for (const swapAtGate of [live, '']) {
+    writeFileSync(lock, goneRecord())
+    const skipped = await start({ lock, swapAtGate, waitMs: 100, staleMs: 30000, reclaimGone: true }).done
+    assert.equal(skipped.code, 1)
+    assert.match(skipped.stderr, /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), swapAtGate)
+    assert.equal(existsSync(`${lock}.recover`), false)
+    unlinkSync(lock)
+  }
 }))
 
 test('native lock cleanup preserves a replacement and releases after an action failure', async () => fixture(async ({ lock }) => {

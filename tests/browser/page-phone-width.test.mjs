@@ -83,13 +83,77 @@ test('at phone widths nothing on the page runs past its edge', { timeout: 180_00
     // Picking a view from the phone drawer closes the drawer and hides the other sections.
     await page.evaluate(() => scrollTo(0, 0))
     await page.locator('#drawer-btn').click()
-    await page.locator('#view-done').waitFor({ state: 'visible' })
-    await page.locator('#view-done').click()
+    await page.locator('#view-working').waitFor({ state: 'visible' })
+    await page.locator('#view-working').click()
     await page.locator('#drawer-btn[aria-expanded="false"]').waitFor({ state: 'attached' })
     await page.locator('[data-sec="needs"]').waitFor({ state: 'hidden' })
     await page.locator('#drawer-btn').click()
-    await page.locator('#view-all').click()
+    await page.locator('#view-needs').click()
     await page.locator('[data-sec="needs"]').waitFor({ state: 'visible' })
+  })
+})
+
+test('pressing a waiting question opens its sheet with its answers', { timeout: 120_000 }, async () => {
+  await browserFixture('phone-question-sheet', async ({ page, progress, startServer }) => {
+    writeProgress(progress, [
+      '## Synthetic phone review',
+      `<!-- auto session=47710101 agent=codex state=waiting updated=${new Date().toISOString()} -->`,
+      '### Choose the launch window',
+      '- [?] Which window works?',
+      '<!-- options=["Morning","Afternoon","Evening"] -->',
+      '<!-- /auto session=47710101 -->',
+    ].join('\n'))
+    await page.setViewportSize({ width: 375, height: 812 })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    const question = board.question('Which window works?').getByRole('button', { name: 'Which window works?', exact: true })
+    await question.click()
+
+    const sheet = page.getByRole('dialog', { name: 'Which window works?' })
+    await sheet.waitFor({ state: 'visible' })
+    const bounds = await sheet.boundingBox()
+    assert.equal(await sheet.evaluate(node => getComputedStyle(node).position), 'fixed')
+    assert.ok(bounds.y > 0 && Math.abs(bounds.y + bounds.height - 812) <= 1, JSON.stringify(bounds))
+    for (const name of ['Morning', 'Afternoon', 'Evening']) {
+      const answer = sheet.getByRole('button', { name, exact: true })
+      await answer.waitFor({ state: 'visible' })
+      const target = await answer.boundingBox()
+      assert.ok(target.height >= 44, `${name}: ${target.height}px`)
+    }
+  })
+})
+
+test('below 640 px the three views are tabs', { timeout: 120_000 }, async () => {
+  await browserFixture('phone-view-tabs', async ({ page, progress, startServer }) => {
+    writeProgress(progress, block(0, 'codex'))
+    await page.setViewportSize({ width: 639, height: 812 })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+
+    const tablist = page.getByRole('tablist')
+    const tabs = tablist.getByRole('tab')
+    await tablist.waitFor({ state: 'visible' })
+    assert.equal(await tabs.count(), 3)
+    // Each tab keeps its label; Needs you shows its count and a named mark, In progress at 0 neither (#2270).
+    assert.deepEqual(await tabs.allTextContents(), ['Needs you1', 'In progress', 'All'])
+    assert.equal(await tablist.getByRole('img', { name: 'Needs your input' }).count(), 1)
+    assert.equal(await tablist.getByRole('img', { name: 'Working' }).count(), 0)
+    const panel = page.getByRole('tabpanel')
+    const needs = tablist.getByRole('tab', { name: 'Needs you' })
+    assert.equal(await needs.getAttribute('aria-selected'), 'true')
+    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
+    const working = tablist.getByRole('tab', { name: 'In progress' })
+    await working.click()
+    assert.equal(await working.getAttribute('aria-selected'), 'true')
+    assert.equal(await needs.getAttribute('aria-selected'), 'false')
+    assert.equal(await panel.getAttribute('aria-labelledby'), 'tab-working')
+    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'hidden' })
+    await tablist.getByRole('tab', { name: 'All', exact: true }).click()
+    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
+
+    await page.setViewportSize({ width: 640, height: 812 })
+    await tablist.waitFor({ state: 'hidden' })
+    await page.locator('#side-views').waitFor({ state: 'visible' })
   })
 })
 
@@ -175,7 +239,10 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
       await page.setViewportSize({ width: 480, height: 900 })
       await page.locator('#hud-filter-btn').waitFor({ state: 'visible' })
       assert.equal(await page.locator('#filter-bar').isVisible(), false, '480px HUD hides idle #filter-bar')
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in Overview')
+      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in Needs you')
+      await page.locator('#drawer-btn').click()
+      await page.locator('#view-all').click()
+      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in All')
       await page.locator('[data-sec="done"] .shelf').waitFor({ state: 'visible' })
       assert.equal(await page.locator('[data-sec="done"] .shelf.open').count(), 0, '480px HUD keeps Done collapsed on initial load to preserve Working rows')
       await page.locator('[data-sec="done"] .shelf-head').click()
@@ -198,7 +265,7 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
 
       await page.setViewportSize({ width: 560, height: 900 })
       await page.locator('#side').waitFor({ state: 'visible' })
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '560px HUD hides #tidy-bulk in Overview')
+      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '560px HUD hides #tidy-bulk in All')
       const hud560 = await page.evaluate(pastTheEdge)
       assert.equal(hud560.page <= 0, true, JSON.stringify(hud560))
       assert.deepEqual(hud560.out, [])

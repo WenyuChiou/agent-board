@@ -7,10 +7,12 @@ import { createServer as createNetServer } from 'node:net'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { runInNewContext } from 'node:vm'
+import { pause as delay } from './helpers/wait.mjs'
+import { BROWSER_LOAD, openParts, redeem } from './helpers/open-code.mjs'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -43,7 +45,6 @@ const SSH = { SSH_CONNECTION: '203.0.113.5 50000 203.0.113.9 2222', SSH_TTY: '/d
 const SSH_TARGET = '-p 2222 203.0.113.9'
 const LAN_URL = 'http://192.0.2.10:45678/?t=synthetic-lan'
 const TTY_SHIM = 'process.stdout.isTTY = true; process.stdin.isTTY = true; process.stdin.setRawMode = () => process.stdin;\n'
-const delay = ms => new Promise(done => setTimeout(done, ms))
 // A terminal screen read as words: control codes become spaces, so a wrapped note reads as one line.
 const flat = text => String(text).replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ' ').replace(/\s+/g, ' ')
 const openLinksIn = text => [...String(text).matchAll(new RegExp(OPEN_LINK_RE.source, 'g'))].map(match => match[0])
@@ -84,17 +85,28 @@ const isolatedEnv = (root, run, extra = {}) => {
 
 // The board script with a stand-in browser: it notes each address it is handed, and with `redeem` it
 // loads that address as a browser window would, which uses the one-use code the board gave it.
-const patchedBoardScript = ({ progress, openResult, openLog, envSetup, redeem = false }) => {
+const patchedBoardScript = ({ progress, openResult, openLog, envSetup, redeem = false, openRedeemMs = redeem ? 5000 : 200, openLinkTimeoutMs }) => {
   const opening = BOARD_SCRIPT.indexOf('var openInBrowser =')
   const opened = BOARD_SCRIPT.indexOf('var isRegularFile =', opening)
   assert.ok(opening > 0 && opened > opening, 'locates openInBrowser in BOARD_SCRIPT')
+  assert.ok(BOARD_SCRIPT.includes('var OPEN_REDEEM_MS = 5000;'), 'locates OPEN_REDEEM_MS in BOARD_SCRIPT')
   const logHook = openLog
     ? `process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(openLog)}, target + '\\n'); `
     : ''
-  const load = redeem ? 'fetch(String(target).split("#")[0]).then(res => res.text()).catch(() => {}); ' : ''
+  const load = redeem ? `${BROWSER_LOAD}.then(res => res.text()).catch(() => {}); ` : ''
   const envPatch = envSetup ? `${envSetup}\n` : ''
   const stub = `var openInBrowser = (target, done) => { if (isNoWindowHere()) return done(false); ${logHook}${load}done(${JSON.stringify(openResult)}) }\n`
-  return `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${envPatch}${BOARD_SCRIPT.slice(0, opening)}${stub}${BOARD_SCRIPT.slice(opened)}`
+  let script = (`globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${envPatch}${BOARD_SCRIPT.slice(0, opening)}${stub}${BOARD_SCRIPT.slice(opened)}`)
+    .replace('var OPEN_REDEEM_MS = 5000;', `var OPEN_REDEEM_MS = ${JSON.stringify(openRedeemMs)};`)
+  if (openLinkTimeoutMs !== undefined) {
+    const reqStart = script.indexOf('var requestOpenLink = async')
+    const reqEnd = script.indexOf('var launchHere =', reqStart)
+    assert.ok(reqStart > 0 && reqEnd > reqStart, 'locates requestOpenLink in BOARD_SCRIPT')
+    const reqSlice = script.slice(reqStart, reqEnd)
+    assert.ok(reqSlice.includes('AbortSignal.timeout(5000)'), 'locates requestOpenLink timeout in BOARD_SCRIPT')
+    script = script.slice(0, reqStart) + reqSlice.replace('AbortSignal.timeout(5000)', `AbortSignal.timeout(${JSON.stringify(openLinkTimeoutMs)})`) + script.slice(reqEnd)
+  }
+  return script
 }
 
 const findRecords = run => {
@@ -150,10 +162,10 @@ const closeRuntimeServers = async run => {
       } catch {}
     }
     if (Number.isInteger(record.pid) && record.pid !== process.pid) {
-      for (let i = 0; i < 40 && isAlive(record.pid); i++) await delay(100)
+      for (let i = 0; i < 200 && isAlive(record.pid); i++) await delay(20)
       if (isAlive(record.pid)) {
         try { process.kill(record.pid) } catch {}
-        for (let i = 0; i < 20 && isAlive(record.pid); i++) await delay(100)
+        for (let i = 0; i < 100 && isAlive(record.pid); i++) await delay(20)
       }
     }
   }
@@ -193,7 +205,7 @@ const driveWatch = async (script, env, shim, steps, waitMs = 20_000) => {
   }
 }
 
-const withCliFixture = async ({ openResult = true, recordOpen = false, redeem = false, extraEnv = {} } = {}, runTest) => {
+const withCliFixture = async ({ openResult = true, recordOpen = false, redeem = false, openRedeemMs, openLinkTimeoutMs, extraEnv = {} } = {}, runTest) => {
   const root = mkdtempSync(join(tmpdir(), 'board-one-use-cli-'))
   const run = join(root, 'run')
   const env = isolatedEnv(root, run, extraEnv)
@@ -202,7 +214,7 @@ const withCliFixture = async ({ openResult = true, recordOpen = false, redeem = 
   const script = join(root, 'agent-board.mjs')
   const shim = join(root, 'tty-shim.cjs')
   writeFileSync(progress, '# Progress\n## Demo\n### Synthetic task\n- [ ] Task 1\n')
-  writeFileSync(script, patchedBoardScript({ progress, openResult, openLog, redeem }))
+  writeFileSync(script, patchedBoardScript({ progress, openResult, openLog, redeem, openRedeemMs, openLinkTimeoutMs }))
   writeFileSync(shim, TTY_SHIM)
   let failed = false
   try {
@@ -372,8 +384,8 @@ const assertOneUse = async link => {
 }
 
 test('a window this run opened and the board saw redeemed prints no link', { timeout: 60_000 }, async () => {
-  await withCliFixture({ openResult: true, recordOpen: true, redeem: true }, async ({ run, env, script, openLog }) => {
-    for (const args of [['--html'], [], ['--serve']]) {
+  await Promise.all([['--html'], [], ['--serve']].map(args =>
+    withCliFixture({ openResult: true, recordOpen: true, redeem: true }, async ({ run, env, script, openLog }) => {
       const label = args.join(' ') || 'plain'
       const result = await runCli(script, args, env)
       assert.equal(result.status, 0, `${label}: ${result.stderr}`)
@@ -381,17 +393,20 @@ test('a window this run opened and the board saw redeemed prints no link', { tim
       assert.equal(result.stdout.trim(), EN.boardPageWindowOpened, `${label}: ${result.stdout}`)
       assert.doesNotMatch(result.stdout, /http|\/open\/|\?t=/)
       // The window used its code, so the address the browser holds opens nothing more.
-      const handed = readFileSync(openLog, 'utf8').trim().split(/\r?\n/).at(-1)
-      assert.match(handed, /^http:\/\/127\.0\.0\.1:\d+\/open\/[\w-]+#k=[\w-]+$/)
-      assert.equal((await fetch(handed.split('#')[0])).status, 403, label)
+      const lines = readFileSync(openLog, 'utf8').trim().split(/\r?\n/)
+      assert.equal(lines.length, 1, `${label}: one window for each run`)
+      const handed = lines[0]
+      assert.match(handed, /^http:\/\/127\.0\.0\.1:\d+\/#o=[\w-]+&k=[\w-]+$/)
+      const { origin, code } = openParts(handed)
+      assert.equal((await redeem(origin, code)).status, 403, label)
       assert.equal(findRecords(run).length, 1)
-      // The page that window loaded now counts as open, so the next entry point starts from none.
+      // Check --stop cleans up the server this window left running, as sequential runs did.
       assert.equal((await runCli(script, ['--stop'], env)).status, 0, label)
-    }
-    assert.equal(readFileSync(openLog, 'utf8').trim().split(/\r?\n/).length, 3, 'one window for each run, since each window loaded its page')
-  })
+    })
+  ))
 })
 
+describe('page one-use open CLI entry points', { concurrency: 2 }, () => {
 test('an opener that reports success with no redemption still prints a one-use link', { timeout: 60_000 }, async () => {
   await withCliFixture({ openResult: true, recordOpen: true }, async ({ env, script, openLog }) => {
     const serve = await runCli(script, ['--serve'], env)
@@ -431,21 +446,22 @@ test('already open always comes with a fresh one-use link', { timeout: 60_000 },
     }
 
     await markVisible(records[0].url)
-    const serve = await runCli(script, ['--serve'], env)
+    const [serve, html, keys] = await Promise.all([
+      runCli(script, ['--serve'], env),
+      runCli(script, ['--html'], env),
+      runCli(script, ['--keys', 'o'], env),
+    ])
+
     assert.equal(serve.status, 0, serve.stderr)
     const serveLink = fresh(openLinksIn(serve.stdout).at(-1))
     assert.equal(serve.stdout.trim().split(/\r?\n/).at(-1), EN.serveAt(serveLink))
     assert.equal(serve.stderr.trim(), EN.boardPageAlreadyOpenLink(serveLink))
 
-    await markVisible(records[0].url)
-    const html = await runCli(script, ['--html'], env)
     assert.equal(html.status, 0, html.stderr)
     assert.equal(html.stderr, '')
     const htmlLink = fresh(openLinksIn(html.stdout).at(-1))
     assert.equal(html.stdout.trim(), EN.boardPageAlreadyOpenLink(htmlLink))
 
-    await markVisible(records[0].url)
-    const keys = await runCli(script, ['--keys', 'o'], env)
     assert.equal(keys.status, 0, keys.stderr)
     const keysLink = fresh(openLinksIn(keys.stdout).at(-1))
     assert.ok(flat(keys.stdout).includes(flat(EN.boardPageAlreadyOpenLink(keysLink))), keys.stdout)
@@ -558,20 +574,21 @@ test('over SSH every open prints a fresh one-use link', { timeout: 60_000 }, asy
 
     // A page open on the remote computer: the person at the SSH client still needs the forward and a link.
     await markVisible(records[0].url)
-    const serve = await runCli(script, ['--serve'], sshEnv)
+    const [serve, html, keys] = await Promise.all([
+      runCli(script, ['--serve'], sshEnv),
+      runCli(script, ['--html'], sshEnv),
+      runCli(script, ['--keys', 'o'], sshEnv),
+    ])
+
     assert.equal(serve.status, 0, serve.stderr)
     const serveLink = fresh(openLinksIn(serve.stdout).at(-1))
     assert.equal(serve.stdout.trim().split(/\r?\n/).at(-1), EN.serveAt(serveLink))
     assert.equal(serve.stderr.trim(), EN.serveSshHint(port, SSH_TARGET, serveLink))
 
-    await markVisible(records[0].url)
-    const html = await runCli(script, ['--html'], sshEnv)
     assert.equal(html.status, 0, html.stderr)
     const htmlLink = fresh(openLinksIn(html.stdout).at(-1))
     assert.deepEqual(html.stdout.trim().split(/\r?\n/), [EN.serveSshHint(port, SSH_TARGET, htmlLink), htmlLink])
 
-    await markVisible(records[0].url)
-    const keys = await runCli(script, ['--keys', 'o'], sshEnv)
     assert.equal(keys.status, 0, keys.stderr)
     const keysLink = fresh(openLinksIn(keys.stdout).at(-1))
     assert.ok(flat(keys.stdout).includes(flat(EN.serveSshHint(port, SSH_TARGET, keysLink))), keys.stdout)
@@ -619,10 +636,9 @@ test('the SSH watcher shows no stored link and o mints a new one', { timeout: 60
 
 test('a kept older server opens through the launcher and prints no token', { timeout: 60_000 }, async () => {
   await withLegacyBoard({ openResult: true, recordOpen: true }, async ({ env, script, openLog, stale }) => {
-    const serve = await runCli(script, ['--serve'], env)
+    const [serve, html] = await Promise.all([runCli(script, ['--serve'], env), runCli(script, ['--html'], env)])
     assert.equal(serve.status, 0, serve.stderr)
     assert.deepEqual(serve.stdout.trim().split(/\r?\n/), [EN.serveKept, EN.boardPageWindowOpened])
-    const html = await runCli(script, ['--html'], env)
     assert.equal(html.status, 0, html.stderr)
     assert.deepEqual(html.stdout.trim().split(/\r?\n/), [EN.serveKept, EN.boardPageWindowOpened])
     for (const out of [serve, html]) {
@@ -633,6 +649,7 @@ test('a kept older server opens through the launcher and prints no token', { tim
     // The older page's address goes only to the browser, as on main.
     assert.deepEqual(readFileSync(openLog, 'utf8').trim().split(/\r?\n/), [stale, stale])
   })
+})
 })
 
 const assertRefused = (label, out, status, note) => {
@@ -677,7 +694,7 @@ test('a kept older server that cannot make a link refuses with the next step', {
 test('a failed link request says the same thing at every entry point', { timeout: 90_000 }, async () => {
   // A page of this very board that answers its ping but never answers for a link (a busy disk, a stuck
   // event loop): not an older page, so nothing about keeping one.
-  const runBusy = () => withCliFixture({ extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script, shim }) => {
+  const runBusy = () => withCliFixture({ openLinkTimeoutMs: 600, extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script, shim }) => {
     const held = new Set()
     const busy = createHttpServer((req, res) => {
       if (req.url === '/api/ping') {
@@ -718,7 +735,7 @@ test('a failed link request says the same thing at every entry point', { timeout
     }
   })
   // Something that takes the connection and says nothing at all, kept because its process still runs.
-  const runSilent = () => withCliFixture({ extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script }) => {
+  const runSilent = () => withCliFixture({ openLinkTimeoutMs: 600, extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script }) => {
     const sockets = new Set()
     const silent = createNetServer(socket => {
       sockets.add(socket)
@@ -739,14 +756,18 @@ test('a failed link request says the same thing at every entry point', { timeout
       await new Promise(done => silent.close(done))
     }
   })
-  await Promise.all([runBusy(), runSilent()])
+  await runBusy()
+  await runSilent()
 })
 
+describe('page one-use open legacy LAN and fallback', { concurrency: 2 }, () => {
 test('a kept older server still hands the phone its LAN address', { timeout: 60_000 }, async () => {
   await withLegacyBoard({ lan: true }, async ({ env, script }) => {
-    for (const args of [['--serve', '--lan', '--no-open'], ['--lan', '--no-open']]) {
+    const argSets = [['--serve', '--lan', '--no-open'], ['--lan', '--no-open']]
+    const results = await Promise.all(argSets.map(args => runCli(script, args, env)))
+    argSets.forEach((args, index) => {
       const label = args.join(' ')
-      const result = await runCli(script, args, env)
+      const result = results[index]
       const all = `${result.stdout}${result.stderr}`
       assert.equal(result.status, 1, `${label}: ${all}`)
       assert.ok(result.stdout.includes(EN.serveKeptNoLink), `${label}: ${all}`)
@@ -755,7 +776,7 @@ test('a kept older server still hands the phone its LAN address', { timeout: 60_
       assert.doesNotMatch(all, LOCAL_ADDRESS_RE, `${label}: nothing local to reuse`)
       assert.equal(all.includes('synthetic-quiet'), false, label)
       for (const claim of [EN.serveKept, EN.boardPageWindowOpened, EN.boardPageAlreadyOpen, 'already open']) assert.equal(all.includes(claim), false, `${label}: ${claim}`)
-    }
+    })
   })
 })
 
@@ -818,6 +839,7 @@ test('failed browser opener prints a one-use link whose second GET is refused', 
     assert.equal((await fetch(serveOutUrl)).status, 200)
     assert.equal((await fetch(serveOutUrl)).status, 403)
   })
+})
 })
 
 test('concurrent and non-GET requests against a one-use link consume it at most once', { timeout: 20_000 }, async () => {
@@ -922,11 +944,11 @@ test('page session cannot call client-only control routes, and /api/open uses a 
     const opened = await board.call('/api/open', { asApp: true })
     assert.equal(opened.status, 200)
     assert.equal(board.opened.length, 1)
-    assert.match(board.opened[0], /^http:\/\/127\.0\.0\.1:\d+\/open\/[\w-]+#k=[\w-]+$/)
+    assert.match(board.opened[0], /^http:\/\/127\.0\.0\.1:\d+\/#o=[\w-]+&k=[\w-]+$/)
     assert.doesNotMatch(board.opened[0], REUSABLE_LINK_RE)
 
-    const [openUrl, fragment] = board.opened[0].split('#')
-    const pairKey = /^k=([\w-]+)$/.exec(fragment)?.[1]
+    // The board's window trades its code by POST (#2273); a GET of /open/<code> is the same one use.
+    const { openPath: openUrl, key: pairKey } = openParts(board.opened[0])
     assert.ok(pairKey)
 
     const redeemed = await fetch(openUrl)
@@ -965,7 +987,7 @@ test('page session cannot call client-only control routes, and /api/open uses a 
       const failedOpened = await failingOpenBoard.call('/api/open', { asApp: true })
       assert.equal(failedOpened.status, 200)
       assert.equal(failingOpenBoard.opened.length, 1)
-      const [failedOpenUrl] = failingOpenBoard.opened[0].split('#')
+      const failedOpenUrl = openParts(failingOpenBoard.opened[0]).openPath
       assert.match(failedOpenUrl, OPEN_LINK_RE)
       assert.equal((await fetch(failedOpenUrl)).status, 403, 'failed /api/open deletes unused code immediately')
     } finally {
@@ -1013,8 +1035,8 @@ test('replaying a keyed one-use open link after attacker pairs #k revokes the at
   try {
     const opened = await board.call('/api/open', { asApp: true })
     assert.equal(opened.status, 200)
-    const [openUrl, fragment] = board.opened[0].split('#')
-    const pairKey = /^k=([\w-]+)$/.exec(fragment)?.[1]
+    // The board's window trades its code by POST (#2273); a GET of /open/<code> is the same one use.
+    const { openPath: openUrl, key: pairKey } = openParts(board.opened[0])
     assert.ok(pairKey)
 
     const attackerGet = await fetch(openUrl)
@@ -1080,6 +1102,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     remove() { this.parentNode?.removeChild(this) },
     setAttribute(k, v) { this.attributes[k] = v; if (k === 'id') nodes.set(v, this) },
     getAttribute(k) { return this.attributes[k] ?? null },
+    removeAttribute(k) { delete this.attributes[k] },
     addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn) },
     querySelectorAll() { return [] },
     querySelector() { return makeEl('div') },
@@ -1118,6 +1141,10 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
   const firstBoardPoll = new Promise(resolve => { boardPollResolve = resolve })
   const timers = new Map()
   let timerSeq = 0
+  // Each delay the page asked for, in order.
+  const delays = []
+  // Each answer the page got: its path, status and the token the call sent.
+  const answers = []
   const document = {
     body: get('body'),
     getElementById: id => nodes.get(id) ?? get(id),
@@ -1136,7 +1163,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     crypto: { randomUUID },
     window: windowObject,
     navigator: {},
-    setTimeout: fn => { timerSeq += 1; timers.set(timerSeq, fn); return timerSeq },
+    setTimeout: (fn, ms) => { timerSeq += 1; timers.set(timerSeq, fn); delays.push(ms); return timerSeq },
     clearTimeout: id => { timers.delete(id) },
     fetch: async (target, init = {}) => {
       fetched.push(String(target))
@@ -1145,6 +1172,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
         headers: { ...(init.headers ?? {}), origin: url.origin },
       })
       if (String(target).startsWith('/api/board')) boardPollResolve({ status: res.status, tokenSent: init.headers?.['x-board-token'] ?? '' })
+      answers.push({ path: String(target), status: res.status, token: init.headers?.['x-board-token'] ?? '' })
       return res
     },
   }
@@ -1185,8 +1213,11 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     click: node => { for (const fn of node.listeners.click ?? []) fn({ preventDefault() {} }) },
     // The wide-window detail panel: whether it is hidden, what it holds, and the shell's `data-detail`.
     detailPanel: () => ({ isHidden: get('detail-rail').hidden === true, text: textOf(get('detail-rail')), detail: get('shell').getAttribute('data-detail') }),
+    sheetState: () => ({ sheet: get('shell').getAttribute('data-sheet'), inert: get('stage').inert, role: get('detail-rail').getAttribute('role') }),
     press: id => { for (const fn of get(id).listeners.click ?? []) fn({ preventDefault() {} }) },
     currentPath: () => currentPath,
+    delays: () => [...delays],
+    answers: () => [...answers],
     offlineText: () => textOf(get('offline')),
     mainText: () => textOf(mainEl),
   }
@@ -1292,7 +1323,7 @@ test('a used or expired link shows how to get a new one', { timeout: 25_000 }, a
     // A keyed link a stranger used first: the person's own window gets the same page, and approvals go off.
     const keyed = await board.call('/api/open', { asApp: true })
     assert.equal(keyed.status, 200)
-    const [keyedUrl] = board.opened[0].split('#')
+    const keyedUrl = openParts(board.opened[0]).openPath
     assert.equal((await (await fetch(keyedUrl)).text()).includes('id="page-session"'), true)
 
     for (const [label, link] of [['a used link', used], ['an expired link', expired], ['an unknown link', unknown], ['a keyed link opened twice', keyedUrl]]) {
@@ -1429,7 +1460,7 @@ test('a full table of unused codes keeps the one an open waits on and the comman
     assert.equal(board.opened.length, 1, 'the refused open started no window')
 
     // The window the request waits on loads its code within the wait; its answer says so.
-    const [waitedUrl] = board.opened[0].split('#')
+    const waitedUrl = openParts(board.opened[0]).openPath
     assert.equal((await fetch(waitedUrl)).status, 200, 'the waited-on code still redeems')
     const answer = await waiting
     assert.equal(answer.status, 200)
@@ -1453,8 +1484,8 @@ test('a replay record of a keyed link survives a full table, so its replay still
   try {
     const opened = await board.call('/api/open', { asApp: true })
     assert.equal(opened.status, 200)
-    const [openUrl, fragment] = board.opened[0].split('#')
-    const pairKey = /^k=([\w-]+)$/.exec(fragment)?.[1]
+    // The board's window trades its code by POST (#2273); a GET of /open/<code> is the same one use.
+    const { openPath: openUrl, key: pairKey } = openParts(board.opened[0])
     assert.ok(pairKey)
     // The table fills with unused codes, then the keyed link is used by someone who pairs with it.
     assert.equal((await board.call('/api/open-link', {})).status, 200)
@@ -1568,9 +1599,9 @@ test('/api/open waits for the window to load its code only when the request asks
   const board = await startDirectBoard({
     openRedeemMs: 2_000,
     open: async url => {
-      const [link] = url.split('#')
-      if (mode === 'later') setTimeout(() => { fetch(link).then(res => res.text()).catch(() => {}) }, 100)
-      if (mode === 'inside') await (await fetch(link)).text()
+      const { origin, code } = openParts(url)
+      if (mode === 'later') setTimeout(() => { redeem(origin, code).then(res => res.text()).catch(() => {}) }, 100)
+      if (mode === 'inside') await (await redeem(origin, code)).text()
       return true
     },
   })
@@ -1637,23 +1668,27 @@ test('a page opened with its token in the address, as main does, still loads and
 test("the plugin keeps the board's ssh -L forwarding note beside the one-use link (en, zh-TW, zh-CN)", { timeout: 90_000 }, async () => {
   await withCliFixture({ openResult: true, recordOpen: true }, async ({ run, env, script, openLog }) => {
     const sshEnv = { ...env, ...SSH }
+    const cases = []
     for (const [code, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-      for (const isInteractive of [false, true]) {
-        const label = `${code}${isInteractive ? ' (an explicit open)' : ' (no window wanted)'}`
-        const result = await runCli(script, liveBoardArgv('agent-board.mjs', code, isInteractive).slice(2), sshEnv)
-        assert.equal(result.status, 0, `${label}: ${result.stderr}`)
-        const page = liveBoardPage(result.stdout, s)
-        assert.ok(page !== null && page.url !== '', `${label}: the plugin reads a link from ${result.stdout}`)
-        assert.match(page.url, new RegExp(`^${OPEN_LINK_RE.source}$`), label)
-        const port = findRecords(run)[0].port
-        const hint = s.serveSshHint(port, SSH_TARGET, page.url)
-        assert.ok(result.stderr.split(/\r?\n/).includes(hint), `${label}: the board wrote the forwarding hint on stderr:\n${result.stderr}`)
-        assert.equal(liveBoardNote(result.stderr, page.url, s), hint, `${label}: the plugin keeps the hint`)
-        // Only the board's whole line for this very link counts, with one host token in the middle.
-        assert.equal(liveBoardNote(s.serveSshHint(port, SSH_TARGET, 'http://127.0.0.1:45678/open/another-synthetic-code'), page.url, s), null, `${label}: a hint for another link`)
-        assert.equal(liveBoardNote(`${hint} and more`, page.url, s), null, `${label}: extra words after the hint`)
-        assert.equal(liveBoardNote(s.serveSshHint(port, '203.0.113.9 then run something else', page.url), page.url, s), null, `${label}: words in place of the host`)
-      }
+      for (const isInteractive of [false, true]) cases.push({ code, s, isInteractive })
+    }
+    const runCase = async one => ({ one, result: await runCli(script, liveBoardArgv('agent-board.mjs', one.code, one.isInteractive).slice(2), sshEnv) })
+    const outcomes = [await runCase(cases[0])]
+    for (const batch of [cases.slice(1, 4), cases.slice(4)]) outcomes.push(...(await Promise.all(batch.map(runCase))))
+    const port = findRecords(run)[0].port
+    for (const { one: { code, s, isInteractive }, result } of outcomes) {
+      const label = `${code}${isInteractive ? ' (an explicit open)' : ' (no window wanted)'}`
+      assert.equal(result.status, 0, `${label}: ${result.stderr}`)
+      const page = liveBoardPage(result.stdout, s)
+      assert.ok(page !== null && page.url !== '', `${label}: the plugin reads a link from ${result.stdout}`)
+      assert.match(page.url, new RegExp(`^${OPEN_LINK_RE.source}$`), label)
+      const hint = s.serveSshHint(port, SSH_TARGET, page.url)
+      assert.ok(result.stderr.split(/\r?\n/).includes(hint), `${label}: the board wrote the forwarding hint on stderr:\n${result.stderr}`)
+      assert.equal(liveBoardNote(result.stderr, page.url, s), hint, `${label}: the plugin keeps the hint`)
+      // Only the board's whole line for this very link counts, with one host token in the middle.
+      assert.equal(liveBoardNote(s.serveSshHint(port, SSH_TARGET, 'http://127.0.0.1:45678/open/another-synthetic-code'), page.url, s), null, `${label}: a hint for another link`)
+      assert.equal(liveBoardNote(`${hint} and more`, page.url, s), null, `${label}: extra words after the hint`)
+      assert.equal(liveBoardNote(s.serveSshHint(port, '203.0.113.9 then run something else', page.url), page.url, s), null, `${label}: words in place of the host`)
     }
     assert.equal(existsSync(openLog), false, 'over SSH nothing is launched')
   })
@@ -1720,9 +1755,11 @@ test('a 503 busy from the board on either open route prints serveBusy, opens not
       await new Promise(done => stub.close(done))
     }
   })
-  await Promise.all([runBusy('/api/open-link'), runBusy('/api/open')])
+  await runBusy('/api/open-link')
+  await runBusy('/api/open')
 })
 
+describe('page one-use open LAN fallback and kept line', { concurrency: 2 }, () => {
 // Only the board's own busy answer stops the phone's handoff. A link request that fails some other
 // way (an error status, no answer in time) still says serveBusy here, and --lan hands the phone its
 // address as before, since that does not depend on a local link.
@@ -1749,16 +1786,18 @@ test('a link request that fails without a busy answer still hands the phone its 
     const { port } = stub.address()
     writeAddressFile(run, progress, JSON.stringify({ pid: process.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-local`, path: progress, built: String(statSync(script).mtimeMs) }))
     try {
-      for (const args of [['--serve', '--lan'], ['--html', '--lan']]) {
+      const argSets = [['--serve', '--lan'], ['--html', '--lan']]
+      const results = await Promise.all(argSets.map(args => runCli(script, args, env)))
+      argSets.forEach((args, index) => {
         const label = args.join(' ')
-        const result = await runCli(script, args, env)
+        const result = results[index]
         const all = `${result.stdout}${result.stderr}`
         assert.equal(result.status, 1, `${label}: ${all}`)
         assert.ok(result.stdout.includes(EN.serveBusy), `${label}: ${all}`)
         assert.ok(result.stdout.includes(EN.serveLanAt(`http://192.0.2.10:${port}/?t=synthetic-lan`)), `${label}: the phone's address follows: ${all}`)
         assert.ok(result.stdout.includes(EN.serveLanWarn), label)
         assert.equal(all.includes('synthetic-local'), false, `${label}: the local page's token is not printed`)
-      }
+      })
       assert.equal(calls.filter(url => url === '/api/lan').length, 2, 'each run asked for the phone address once')
       assert.equal(calls.includes('/api/open'), false, 'no window is asked for without a link')
       assert.equal(existsSync(openLog), false)
@@ -1791,6 +1830,7 @@ test('the kept-server line names the board server in each language and says noth
     assert.doesNotMatch(`${serve.stdout}${serve.stderr}`, words[0][2])
   })
 })
+})
 
 // The page restored from the browser's cache after its tab's session went: on a wide window the
 // detail panel sits outside `main`, so wiping `main` left the panel, and its reply controls, showing.
@@ -1803,6 +1843,11 @@ test('the session-lost screen closes the wide-window detail panel and a resize d
     const store = new Map()
     const page = await runServedPageInOrigin(html, link, new Map([[board.origin, store]]), { innerWidth: 1600 })
     assert.equal((await page.firstBoardPoll).status, 200)
+    await waitUntil(() => page.findByClass('shelf-head').length > 0, 'the board draws the Other work fold')
+    page.press('view-all')
+    const otherWork = page.findByClass('shelf-head')[0]
+    assert.equal(otherWork?.childNodes[1]?.textContent, EN.pgOthers)
+    page.click(otherWork)
     await waitUntil(() => page.findByClass('row-btn').length > 0, 'the board draws its rows')
     // The person opens a row's detail panel, as a click on the row does in a window this wide.
     page.click(page.findByClass('row-btn')[0])
@@ -1829,5 +1874,427 @@ test('the session-lost screen closes the wide-window detail panel and a resize d
     throw error
   } finally {
     try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
+for (const reason of ['session is lost', 'page is moved']) test(`the phone leaves its question sheet when the ${reason}`, { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  try {
+    writeFileSync(join(board.root, 'progress.md'), [
+      '## Demo',
+      `<!-- auto session=abcdef01 agent=codex state=waiting updated=${new Date().toISOString()} -->`,
+      '### Synthetic task',
+      '- [?] Check the routes?',
+      '<!-- /auto session=abcdef01 -->',
+    ].join('\n') + '\n')
+    const link = (await board.call('/api/open-link', {})).body.url
+    const html = await (await fetch(link)).text()
+    const store = new Map()
+    const page = await runServedPageInOrigin(html, link, new Map([[board.origin, store]]), { innerWidth: 375 })
+    assert.equal((await page.firstBoardPoll).status, 200)
+    await waitUntil(() => page.findByClass('q-toggle').length === 1, 'the board draws the question')
+    page.click(page.findByClass('q-toggle')[0])
+    assert.deepEqual(page.sheetState(), { sheet: '1', inert: true, role: 'dialog' })
+    assert.match(page.detailPanel().text, /Check the routes\?/)
+
+    if (reason === 'session is lost') {
+      store.delete('agent_board_session')
+      page.fireWindow('pageshow', { persisted: true })
+      assert.ok(page.mainText().includes(EN.serveSessionLost), page.mainText())
+    } else {
+      assert.equal((await board.call('/api/close', { moved: true })).status, 200)
+      page.runTimers()
+      await waitUntil(() => page.mainText().includes(EN.serveMoved), 'the old page shows the moved notice')
+    }
+    assert.deepEqual(page.sheetState(), { sheet: '', inert: false, role: null })
+    assert.deepEqual(page.detailPanel(), { isHidden: true, text: '', detail: '' })
+    page.setWidth(1600)
+    page.fireWindow('resize')
+    assert.deepEqual(page.detailPanel(), { isHidden: true, text: '', detail: '' })
+  } finally {
+    await board.close()
+  }
+})
+
+// #2273: the board's own window opens at `/#o=<code>` (with `&k=<key>`), so no title shows the code,
+// and the page trades it by POST /api/redeem.
+const OPENED_RE = /^http:\/\/127\.0\.0\.1:\d+\/#o=[\w-]{16,128}(?:&k=[\w-]+)?$/
+const isLockedDown = async board => (await board.call('/api/board')).body.approvals?.isLockdown === true
+// A live session in a tab's storage, from a link the command printed.
+const liveStore = async board => {
+  const link = (await board.call('/api/open-link', {})).body.url
+  const session = sessionFromHtml(await (await fetch(link)).text())
+  return { session, store: new Map([['agent_board_session', session]]) }
+}
+
+test('the board opens its window at an address with no code in its path, and the page trades the code after # for its session', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  let failed = false
+  try {
+    assert.equal((await board.call('/api/open', { asApp: true })).status, 200)
+    const address = board.opened[0]
+    assert.match(address, OPENED_RE)
+    assert.doesNotMatch(address, /\/open\//, 'no code in the path, so none in the window title')
+    const { origin, code, key } = openParts(address)
+    assert.ok(key, 'approvals are on: the key follows the code')
+    // A docked window: the place goes in the query, before the #.
+    const docked = `${origin}/?dock=1#o=${code}&k=${key}`
+    const shell = await fetch(new URL('/?dock=1', origin))
+    assert.equal(shell.status, 200)
+    const html = await shell.text()
+    assert.equal(html.includes('id="page-session"'), false, 'the plain address serves no session')
+    // The tab holds an older live session: the code wins, and the old one is not used.
+    const { session: older, store } = await liveStore(board)
+    const page = await runServedPageInOrigin(html, docked, new Map([[origin, store]]))
+    const poll = await page.firstBoardPoll
+    assert.equal(poll.status, 200)
+    assert.notEqual(poll.tokenSent, older, 'the page polls with the traded session, not the stored one')
+    assert.equal(store.get('agent_board_session'), poll.tokenSent, 'the traded session is the tab\'s session now')
+    assert.deepEqual(page.fetched().slice(0, 3), ['/api/redeem', '/api/approvals/pair', '/api/board'], 'trade, then pair, then poll')
+    // The key pairs, and with the traded session.
+    const pairing = page.answers().find(one => one.path === '/api/approvals/pair')
+    assert.deepEqual(pairing, { path: '/api/approvals/pair', status: 200, token: poll.tokenSent }, 'the key pairs with the traded session')
+    assert.equal(await isLockedDown(board), false, 'one use of the key')
+    assert.equal(page.currentPath(), '/?dock=1', 'the code and key leave the address')
+
+    // A reload: no hash, so no trade and no pairing; the tab's session still polls.
+    const reload = await runServedPageInOrigin(html, `${origin}/?dock=1`, new Map([[origin, store]]))
+    assert.equal((await reload.firstBoardPoll).status, 200)
+    assert.equal(reload.fetched().includes('/api/redeem'), false)
+    assert.equal(reload.fetched().includes('/api/approvals/pair'), false)
+
+    // Past 16 live keys the board opens with no key: the code alone, traded once, and approvals stay as they were.
+    for (let index = 0; index < 15; index += 1) await board.call('/api/open', { asApp: true })
+    assert.equal((await board.call('/api/open', { asApp: true })).status, 200)
+    const plain = openParts(board.opened.at(-1))
+    assert.match(board.opened.at(-1), /\/#o=[\w-]+$/, `no key: ${board.opened.at(-1)}`)
+    const plainPage = await runServedPageInOrigin(html, board.opened.at(-1), new Map([[origin, new Map()]]))
+    assert.equal((await plainPage.firstBoardPoll).status, 200)
+    assert.equal(plainPage.fetched().includes('/api/approvals/pair'), false, 'nothing to pair')
+    assert.equal((await redeem(origin, plain.code)).status, 403)
+    assert.equal(await isLockedDown(board), false, 'a second use of a code with no key leaves approvals on')
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
+test('a page whose code is refused or whose redeem fails ends on the session-lost screen, pairs nothing and does not poll', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  let failed = false
+  try {
+    const html = await (await fetch(new URL('/', board.origin))).text()
+    // Refused: a code the board never made, in a tab that holds a live session.
+    const refused = await liveStore(board)
+    const unknown = `${board.origin}/#o=${'x'.repeat(32)}&k=${'y'.repeat(32)}`
+    const page = await runServedPageInOrigin(html, unknown, new Map([[board.origin, refused.store]]))
+    // A page shown again from the cache while the trade is under way waits for it. No timer runs, so the
+    // refusal itself, not the trade's limit, ends the page.
+    page.fireWindow('pageshow', { persisted: true })
+    await waitUntil(() => page.mainText().includes(EN.serveSessionLost), `a refused code: ${page.mainText()}`)
+    assert.deepEqual(page.answers().map(one => [one.path, one.status]), [['/api/redeem', 403]], 'the refusal arrived')
+    for (let round = 0; round < 5; round += 1) { page.runTimers(); await delay(20) }
+    assertSessionLostScreen(page, refused.store, 'a refused code')
+    assert.deepEqual(page.fetched(), ['/api/redeem'], 'one trade, then nothing: no pair, no poll, no second try')
+    assert.equal(page.currentPath(), '/', 'the code leaves the address')
+    assert.equal(await isLockedDown(board), false, 'an unknown code changes nothing')
+
+    // No answer: the board is gone. The same screen, and nothing more is tried.
+    const gone = await new Promise(done => { const one = createNetServer().listen(0, '127.0.0.1', () => { const { port } = one.address(); one.close(() => done(port)) }) })
+    const goneOrigin = `http://127.0.0.1:${gone}`
+    const lost = await liveStore(board)
+    const away = await runServedPageInOrigin(html, `${goneOrigin}/#o=${'z'.repeat(32)}`, new Map([[goneOrigin, lost.store]]))
+    await waitUntil(() => away.mainText().includes(EN.serveSessionLost), `no answer: ${away.mainText()}`)
+    for (let round = 0; round < 5; round += 1) { away.runTimers(); await delay(20) }
+    assertSessionLostScreen(away, lost.store, 'no answer')
+    assert.deepEqual(away.fetched(), ['/api/redeem'], 'no answer: no pair, no poll, no retry')
+
+    // A board that takes the trade and does not answer in time: the page gives up when its limit passes, on the
+    // same screen, and nothing more is tried; the session the board sends after that is not taken.
+    const heldAnswers = []
+    const silent = createHttpServer((req, res) => { req.resume(); heldAnswers.push(res) })
+    await new Promise(done => silent.listen(0, '127.0.0.1', done))
+    const silentOrigin = `http://127.0.0.1:${silent.address().port}`
+    try {
+      const held = await liveStore(board)
+      const stuck = await runServedPageInOrigin(html, `${silentOrigin}/#o=${'s'.repeat(32)}&k=${'t'.repeat(32)}`, new Map([[silentOrigin, held.store]]))
+      await waitUntil(() => stuck.fetched().length === 1, 'the trade is sent')
+      await delay(100)
+      assert.equal(stuck.mainText().includes(EN.serveSessionLost), false, 'still waiting for its answer')
+      // Its limit is ten seconds, set before the trade starts (a limit read too early would be no wait at all).
+      assert.ok(stuck.delays().includes(10_000), `the trade's limit: ${JSON.stringify(stuck.delays())}`)
+      assert.equal(stuck.delays().some(ms => ms === undefined || ms === 0), false, `no timer without a wait: ${JSON.stringify(stuck.delays())}`)
+      // The page's limit passes.
+      await waitUntil(() => { stuck.runTimers(); return stuck.mainText().includes(EN.serveSessionLost) }, `an answer that never comes: ${stuck.mainText()}`)
+      for (let round = 0; round < 5; round += 1) { stuck.runTimers(); await delay(20) }
+      assertSessionLostScreen(stuck, held.store, 'an answer that never comes')
+      assert.deepEqual(stuck.fetched(), ['/api/redeem'], 'an answer that never comes: no pair, no poll, no retry')
+      // The late answer: a good session, after the limit.
+      assert.equal(heldAnswers.length, 1)
+      heldAnswers[0].writeHead(200, { 'content-type': 'application/json' })
+      heldAnswers[0].end(JSON.stringify({ session: 'late'.repeat(8) }))
+      await waitUntil(() => stuck.answers().length === 1, 'the late answer reaches the page')
+      await delay(50)
+      for (let round = 0; round < 5; round += 1) { stuck.runTimers(); await delay(20) }
+      assertSessionLostScreen(stuck, held.store, 'a late answer')
+      assert.deepEqual(stuck.fetched(), ['/api/redeem'], 'a late answer: no pair, no poll')
+    } finally {
+      silent.closeAllConnections()
+      await new Promise(done => silent.close(done))
+    }
+
+    // A board that moved to a newer one: the moved line, and nothing more.
+    const moving = await startDirectBoard()
+    try {
+      await moving.call('/api/open', { asApp: true })
+      assert.equal((await moving.call('/api/board', undefined, { 'x-board-page': 'p-tab', 'x-board-visible': '1' })).status, 200)
+      assert.equal((await moving.call('/api/close', { moved: true })).status, 200)
+      const movedPage = await runServedPageInOrigin(html, moving.opened[0], new Map([[moving.origin, new Map()]]))
+      await waitUntil(() => movedPage.mainText().includes(EN.serveMoved), `a moved board: ${movedPage.mainText()}`)
+      assert.deepEqual(movedPage.fetched(), ['/api/redeem'], 'a moved board: no pair, no poll')
+    } finally {
+      await moving.close().catch(() => {})
+    }
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
+test('concurrent, repeated and mixed GET and POST uses of one code give one session', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  const other = await startDirectBoard()
+  const third = await startDirectBoard()
+  let failed = false
+  try {
+    // Codes the command printed, with no key: either order, one use, and approvals stay on.
+    const first = new URL((await board.call('/api/open-link', {})).body.url)
+    const got = await fetch(first)
+    assert.equal(got.status, 200)
+    sessionFromHtml(await got.text())
+    assert.equal((await redeem(board.origin, first.pathname.slice('/open/'.length))).status, 403, 'GET, then POST')
+    const second = new URL((await board.call('/api/open-link', {})).body.url)
+    const traded = await redeem(board.origin, second.pathname.slice('/open/'.length))
+    assert.equal(traded.status, 200, 'POST first')
+    assert.equal(typeof (await traded.json()).session, 'string')
+    const late = await fetch(second)
+    assert.equal(late.status, 403, 'POST, then GET')
+    assert.equal((await late.text()).includes('id="page-session"'), false)
+    assert.equal(await isLockedDown(board), false)
+
+    // The board's window's code, eight trades at once: one session, and the rest are replays.
+    await board.call('/api/open', { asApp: true })
+    const { code } = openParts(board.opened.at(-1))
+    const answers = await Promise.all(Array.from({ length: 8 }, () => redeem(board.origin, code).then(async res => ({ status: res.status, body: await res.json() }))))
+    assert.equal(answers.filter(one => one.status === 200).length, 1, JSON.stringify(answers))
+    assert.equal(answers.filter(one => one.status === 403).length, 7)
+    assert.equal(answers.filter(one => typeof one.body.session === 'string').length, 1)
+    assert.equal(await isLockedDown(board), true, 'a keyed code used again turns approvals off')
+
+    // A keyed code used by GET first, then by the window's POST.
+    await other.call('/api/open', { asApp: true })
+    const keyed = openParts(other.opened.at(-1))
+    const keyedGet = await fetch(keyed.openPath)
+    assert.equal(keyedGet.status, 200)
+    sessionFromHtml(await keyedGet.text())
+    assert.equal((await redeem(other.origin, keyed.code)).status, 403)
+    assert.equal(await isLockedDown(other), true, 'GET, then POST of a keyed code turns approvals off')
+
+    // A keyed code used by the window's POST first, then by GET.
+    await third.call('/api/open', { asApp: true })
+    const posted = openParts(third.opened.at(-1))
+    const firstPost = await redeem(third.origin, posted.code)
+    assert.equal(firstPost.status, 200)
+    assert.equal(typeof (await firstPost.json()).session, 'string')
+    assert.equal(await isLockedDown(third), false)
+    const thenGet = await fetch(posted.openPath)
+    assert.equal(thenGet.status, 403)
+    assert.equal((await thenGet.text()).includes('id="page-session"'), false)
+    assert.equal(await isLockedDown(third), true, 'POST, then GET of a keyed code turns approvals off')
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+    try { await other.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+    try { await third.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
+test('replaying a keyed code through /api/redeem turns approvals off, and an expired or unknown code only gets a 403', { timeout: 30_000 }, async () => {
+  let clock = 1_000_000
+  const board = await startDirectBoard()
+  const timed = await startDirectBoard({ now: () => clock, openLinkMs: 5_000 })
+  const paired = await startDirectBoard()
+  let failed = false
+  try {
+    // Another program read the code and key from the browser's command line and used both first.
+    await board.call('/api/open', { asApp: true })
+    const { code, key } = openParts(board.opened[0])
+    const stolen = await redeem(board.origin, code)
+    assert.equal(stolen.status, 200)
+    const stranger = (await stolen.json()).session
+    const asStranger = (path, body, extra = {}) => fetch(new URL(path, board.origin), { method: 'POST', headers: { 'x-board-token': stranger, 'x-board-page': 'p-stranger', origin: board.origin, 'content-type': 'application/json', ...extra }, body: JSON.stringify(body) })
+    const pair = await asStranger('/api/approvals/pair', { key })
+    assert.equal(pair.status, 200)
+    const { secret } = await pair.json()
+    // The person's window trades second: refused, and approvals go off.
+    const mine = await redeem(board.origin, code)
+    assert.equal(mine.status, 403)
+    assert.deepEqual(await mine.json(), {})
+    assert.equal(await isLockedDown(board), true, 'the replay locks approvals off')
+    assert.equal((await asStranger('/api/approvals/switch', { enabled: false }, { 'x-board-approve': secret })).status, 403, 'the stranger\'s secret no longer works')
+
+    // Expired, unknown and malformed codes: a 403 that changes nothing, even for a keyed code.
+    await timed.call('/api/open', { asApp: true })
+    const expired = openParts(timed.opened[0])
+    clock += 6_000
+    for (const [label, one] of [['expired', expired.code], ['unknown', 'u'.repeat(32)], ['too short', 'abc'], ['not a string', 42]]) {
+      const res = await redeem(timed.origin, one)
+      assert.equal(res.status, 403, label)
+      assert.deepEqual(await res.json(), {}, label)
+    }
+    assert.equal(await isLockedDown(timed), false, 'no lockdown for codes that were never live')
+
+    // The key was used by another page first: the window's trade works, its pairing is the key's second use.
+    await paired.call('/api/open', { asApp: true })
+    const early = openParts(paired.opened[0])
+    const { session: otherSession } = await liveStore(paired)
+    const first = await fetch(new URL('/api/approvals/pair', paired.origin), { method: 'POST', headers: { 'x-board-token': otherSession, 'x-board-page': 'p-other', origin: paired.origin, 'content-type': 'application/json' }, body: JSON.stringify({ key: early.key }) })
+    assert.equal(first.status, 200)
+    const traded = await redeem(paired.origin, early.code)
+    assert.equal(traded.status, 200)
+    const session = (await traded.json()).session
+    const second = await fetch(new URL('/api/approvals/pair', paired.origin), { method: 'POST', headers: { 'x-board-token': session, 'x-board-page': 'p-window', origin: paired.origin, 'content-type': 'application/json' }, body: JSON.stringify({ key: early.key }) })
+    assert.equal(second.status, 403)
+    assert.equal((await second.json()).note, EN.approvalOff)
+    assert.equal(await isLockedDown(paired), true)
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    for (const one of [board, timed, paired]) { try { await one.close() } catch (cleanupError) { if (!failed) throw cleanupError } }
+  }
+})
+
+test('a redeem the board refuses for its method, host, origin, content type or a moved board does not use up the code', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  const moving = await startDirectBoard({ openRedeemMs: 1_500 })
+  let failed = false
+  try {
+    await board.call('/api/open', { asApp: true })
+    const { origin, code } = openParts(board.opened[0])
+    const port = Number(new URL(origin).port)
+    // A name rebound to this computer: the Host is not the board's.
+    const rebound = await new Promise((done, fail) => {
+      const req = httpRequest({ host: '127.0.0.1', port, path: '/api/redeem', method: 'POST', headers: { host: `rebound.example:${port}`, origin: `http://rebound.example:${port}`, 'content-type': 'application/json' } }, res => { res.resume(); done(res.status ?? res.statusCode) })
+      req.on('error', fail)
+      req.end(JSON.stringify({ code }))
+    })
+    assert.equal(rebound, 421, 'another Host')
+    for (const [label, status, headers, method] of [
+      ['GET', 405, { origin }, 'GET'],
+      ['no Origin', 403, { 'content-type': 'application/json' }],
+      ['another Origin', 403, { origin: 'http://192.0.2.7:8080', 'content-type': 'application/json' }],
+      ['text, not JSON', 415, { origin, 'content-type': 'text/plain' }],
+      ['a JSON sequence, not JSON', 415, { origin, 'content-type': 'application/json-seq' }],
+    ]) {
+      const res = await redeem(origin, code, headers, method)
+      assert.equal(res.status, status, label)
+      await res.arrayBuffer()
+    }
+    assert.equal(await isLockedDown(board), false, 'no refusal is a use')
+    assert.equal((await redeem(origin, code)).status, 200, 'the code still works for the window')
+
+    // A board that moved to a newer one says so, and its code stays unused: the open that waits for it never
+    // hears it used. One trade already under way when the board moves, its body still on the way, is refused too.
+    const waited = moving.call('/api/open', { asApp: true, waitRedeem: true })
+    await waitUntil(() => moving.opened.length === 1, 'the moving board started its window')
+    const before = openParts(moving.opened[0])
+    const movingPort = Number(new URL(before.origin).port)
+    let slowReq = null
+    const slow = new Promise((done, fail) => {
+      slowReq = httpRequest({ host: '127.0.0.1', port: movingPort, path: '/api/redeem', method: 'POST', headers: { origin: before.origin, 'content-type': 'application/json' } }, res => {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { text += chunk })
+        res.on('end', () => done({ status: res.statusCode, text }))
+      })
+      slowReq.on('error', fail)
+      slowReq.flushHeaders()
+    })
+    await delay(100)
+    // An open tab keeps the moved board answering until it is told.
+    assert.equal((await moving.call('/api/board', undefined, { 'x-board-page': 'p-tab', 'x-board-visible': '1' })).status, 200)
+    assert.equal((await moving.call('/api/close', { moved: true })).status, 200)
+    slowReq.end(JSON.stringify({ code: before.code }))
+    const slowAnswer = await slow
+    assert.equal(slowAnswer.status, 410, `a trade whose body came after the move: ${slowAnswer.text}`)
+    assert.deepEqual(JSON.parse(slowAnswer.text), { moved: true })
+    const told = await redeem(before.origin, before.code)
+    assert.equal(told.status, 410)
+    assert.deepEqual(await told.json(), { moved: true })
+    assert.equal((await waited).body.isRedeemed, false, 'the moved board\'s refusals used no code')
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+    try { await moving.close() } catch {}
+  }
+})
+
+test('/api/open hears a redeem by POST while it waits, and a redeem after it stopped waiting still loads the page', { timeout: 30_000 }, async () => {
+  const waiting = await startDirectBoard({ openRedeemMs: 5_000 })
+  const late = await startDirectBoard({ openRedeemMs: 200 })
+  let mode = 'fails'
+  const failing = await startDirectBoard({
+    open: async url => {
+      const { origin, code } = openParts(url)
+      if (mode === 'loads then fails') await (await redeem(origin, code)).arrayBuffer()
+      return false
+    },
+  })
+  let failed = false
+  try {
+    // The window trades its code while /api/open waits: the answer comes at once.
+    const startedAt = Date.now()
+    const asked = waiting.call('/api/open', { asApp: true, waitRedeem: true })
+    await waitUntil(() => waiting.opened.length === 1, 'the board started its window')
+    const { origin, code } = openParts(waiting.opened[0])
+    assert.equal((await redeem(origin, code)).status, 200)
+    const answer = await asked
+    assert.equal(answer.body.isRedeemed, true, 'the open heard the trade')
+    assert.ok(Date.now() - startedAt < 4_000, 'without waiting out its limit')
+
+    // The window trades after /api/open stopped waiting: it still gets its page, and the launch is over.
+    const missed = await late.call('/api/open', { asApp: true, waitRedeem: true })
+    assert.equal(missed.body.isRedeemed, false)
+    assert.equal((await late.call('/api/open', { asApp: true, skipIfLaunching: true })).body.isRedeemed, false)
+    assert.equal(late.opened.length, 1, 'a launch under way: no second window')
+    const lateCode = openParts(late.opened[0])
+    assert.equal((await redeem(lateCode.origin, lateCode.code)).status, 200, 'the late window gets its session')
+    await late.call('/api/open', { asApp: true, skipIfLaunching: true })
+    assert.equal(late.opened.length, 2, 'the window loaded, so the launch is over and a new open starts one')
+
+    // The opener failed first: the code is gone, and a trade of it changes nothing.
+    mode = 'fails'
+    assert.equal((await failing.call('/api/open', { asApp: true })).body.isOpen, false)
+    const dead = openParts(failing.opened[0])
+    assert.equal((await redeem(dead.origin, dead.code)).status, 403)
+    assert.equal(await isLockedDown(failing), false)
+    // The code was traded, then the opener failed: someone else's page has it, and approvals go off.
+    mode = 'loads then fails'
+    assert.equal((await failing.call('/api/open', { asApp: true })).body.isOpen, false)
+    assert.equal(await isLockedDown(failing), true)
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    for (const one of [waiting, late, failing]) { try { await one.close() } catch (cleanupError) { if (!failed) throw cleanupError } }
   }
 })

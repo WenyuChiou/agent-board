@@ -7,7 +7,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { mock, test } from 'node:test'
+import { after, describe, mock, test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { EN } from '../hooks/strings-en.ts'
@@ -27,6 +27,18 @@ sourceLoader.deregister()
 
 // The plugin's write script: the file and the kind on its command line, the two texts as JSON on stdin (never in the arguments).
 const writeScript = (file, next, kind, base, node = []) => spawnSync(process.execPath, [...node, '-e', SETTINGS_WRITE, '--', file, kind], { input: JSON.stringify({ next, base: kind === 'ok' ? base : null }), timeout: 5000, encoding: 'utf8' })
+// The same run without blocking this process, for a test that has other work to do while the script waits out a lock.
+// It settles once the script has its input, so the caller can then block in a wait of its own while the script runs.
+const writeScriptLater = (file, next, kind, base) => new Promise((started, reject) => {
+  const child = spawn(process.execPath, ['-e', SETTINGS_WRITE, '--', file, kind], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  let stdout = '', stderr = ''
+  const timer = setTimeout(() => child.kill('SIGKILL'), 5000)
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  child.once('error', error => { clearTimeout(timer); reject(error) })
+  const done = new Promise(resolve => child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }) }))
+  child.stdin.end(JSON.stringify({ next, base: kind === 'ok' ? base : null }), () => started({ done }))
+})
 
 const post = (port, token, path, body, host = '127.0.0.1') => new Promise((resolve, reject) => {
   const req = request({
@@ -718,17 +730,27 @@ import { replaceSettings, withSettingsLock } from ${JSON.stringify(settingsModul
 const file = process.argv[1], lockPath = file + '.agent-board.lock'
 try { ${body} } catch (error) { console.error(error.message); process.exitCode = 1 }
 `
+// Each lock child writes how long it ran, on its own clock, as it exits. This process's clock can stop for seconds while a
+// child that already finished waits to be read: on a loaded Windows runner, the 5 s guard below then ran before the close it
+// was waiting for and killed a child that had exited on time (#2187). The child's own time and its own exit decide instead.
+const childClock = mkdtempSync(join(tmpdir(), 'settings-lock-clock-'))
+const exitClock = join(childClock, 'exit-clock.cjs')
+writeFileSync(exitClock, "process.on('exit', () => { require('node:fs').writeFileSync(process.env.AGENT_BOARD_TEST_EXIT_CLOCK, String(performance.now())) })\n")
+after(() => rmSync(childClock, { recursive: true, force: true }))
+let lockChildren = 0
 const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => new Promise((resolve, reject) => {
   const body = callback === undefined
     ? `if (replaceSettings(file, ${JSON.stringify(lockBase)}, ${JSON.stringify(lockNext)}) !== 'ok') throw new Error('save failed')`
     : `withSettingsLock(file, () => { ${callback} })`
   const plugin = callback === undefined ? SETTINGS_WRITE : SETTINGS_WRITE.replace('withSettingsLock(finish)', `withSettingsLock(() => { const lockPath = lockFile; ${callback} })`)
   const source = writer === 'plugin' ? plugin : cliLockScript(body)
-  const args = [...(preload ? ['--require', preload] : []), ...(writer === 'cli' ? ['--input-type=module'] : []), '-e', source, '--', file, 'ok']
+  const args = ['--require', exitClock, ...(preload ? ['--require', preload] : []), ...(writer === 'cli' ? ['--input-type=module'] : []), '-e', source, '--', file, 'ok']
+  const clock = join(childClock, `exit-${++lockChildren}`)
   const started = performance.now()
-  const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  const child = spawn(process.execPath, args, { env: { ...process.env, AGENT_BOARD_TEST_EXIT_CLOCK: clock }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   let stdout = '', stderr = '', timedOut = false, waiting = false
-  const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, 5000)
+  // A child that wrote its exit time has ended by itself, however late this process looks.
+  const timer = setTimeout(() => { if (!existsSync(clock)) { timedOut = true; child.kill('SIGKILL') } }, 5000)
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
   child.stdout.on('data', chunk => {
@@ -739,7 +761,9 @@ const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => ne
   child.once('error', error => { clearTimeout(timer); reject(error) })
   child.once('close', status => {
     clearTimeout(timer)
-    resolve({ status, stdout, stderr, timedOut, waiting, elapsed: performance.now() - started })
+    // From the child's own start to its exit, as the child timed it; a killed child wrote none.
+    const elapsed = existsSync(clock) ? Number(readFileSync(clock, 'utf8')) : performance.now() - started
+    resolve({ status, stdout, stderr, timedOut, waiting, elapsed })
   })
   child.stdin.end(JSON.stringify({ next: lockNext, base: lockBase }))
 })
@@ -791,37 +815,42 @@ require('node:module').syncBuiltinESMExports()
 }
 
 for (const writer of ['cli', 'plugin']) {
-  for (const [shape, skip] of [
-    ['dead pid', false], ['live pid', false], ['empty', false], ['garbage', false],
-    ['FIFO', noFifo], ['folder', false], ['dangling link', noLinks],
-    ['link to a FIFO', noFifo || noLinks], ['link to a regular file', noLinks],
-  ]) {
-    test(`${writer} leaves a 60-second-old ${shape} lock untouched and reports its path`, { skip }, async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'settings-lock-shape-'))
-      try {
-        const { file, lock, named, target } = oldLock(dir, shape)
-        const before = lockSnapshot(lock)
-        const targetBefore = existsSync(target) ? lockSnapshot(target) : null
-        const ran = await runLockChild(writer, file, { preload: noLockReads(dir) })
-        assert.ok(!ran.stderr.includes('FORBIDDEN_LOCK_READ'), ran.stderr)
-        assert.equal(ran.timedOut, false, ran.stderr)
-        assert.ok(ran.elapsed < 3000, `save took ${ran.elapsed} ms`)
-        assert.notEqual(ran.status, 0)
-        if (!(process.platform === 'win32' && shape === 'folder')) {
-          assert.match(ran.stderr, /another save of the settings file is in progress.*if none is running, delete/)
-          if (writer === 'plugin') {
-            assert.equal(ran.status, SETTINGS_LOCKED)
-            // /progress style names this path: exactly the lock, with no line end (codex_166 finding 5).
-            assert.equal(ran.stdout, named)
+  // Each of these writers waits out the whole 2 s lock wait before it gives up. Run one after another they took about
+  // 29 s of the file's 48.6 s on Windows (#2009), so they run three at a time: each has its own folder and its own child,
+  // and three children starting together still leave each one's start inside the 3 s it is given (codex review on #2095).
+  describe(`${writer} with a 60-second-old lock`, { concurrency: 3 }, () => {
+    for (const [shape, skip] of [
+      ['dead pid', false], ['live pid', false], ['empty', false], ['garbage', false],
+      ['FIFO', noFifo], ['folder', false], ['dangling link', noLinks],
+      ['link to a FIFO', noFifo || noLinks], ['link to a regular file', noLinks],
+    ]) {
+      test(`${writer} leaves a 60-second-old ${shape} lock untouched and reports its path`, { skip }, async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'settings-lock-shape-'))
+        try {
+          const { file, lock, named, target } = oldLock(dir, shape)
+          const before = lockSnapshot(lock)
+          const targetBefore = existsSync(target) ? lockSnapshot(target) : null
+          const ran = await runLockChild(writer, file, { preload: noLockReads(dir) })
+          assert.ok(!ran.stderr.includes('FORBIDDEN_LOCK_READ'), ran.stderr)
+          assert.equal(ran.timedOut, false, ran.stderr)
+          assert.ok(ran.elapsed < 3000, `save took ${ran.elapsed} ms`)
+          assert.notEqual(ran.status, 0)
+          if (!(process.platform === 'win32' && shape === 'folder')) {
+            assert.match(ran.stderr, /another save of the settings file is in progress.*if none is running, delete/)
+            if (writer === 'plugin') {
+              assert.equal(ran.status, SETTINGS_LOCKED)
+              // /progress style names this path: exactly the lock, with no line end (codex_166 finding 5).
+              assert.equal(ran.stdout, named)
+            }
           }
-        }
-        assert.ok(ran.stderr.includes(named), ran.stderr)
-        assert.deepEqual(readFileSync(file), Buffer.from(lockBase))
-        assert.deepEqual(lockSnapshot(lock), before)
-        if (targetBefore !== null) assert.deepEqual(lockSnapshot(target), targetBefore)
-      } finally { rmSync(dir, { recursive: true, force: true }) }
-    })
-  }
+          assert.ok(ran.stderr.includes(named), ran.stderr)
+          assert.deepEqual(readFileSync(file), Buffer.from(lockBase))
+          assert.deepEqual(lockSnapshot(lock), before)
+          if (targetBefore !== null) assert.deepEqual(lockSnapshot(target), targetBefore)
+        } finally { rmSync(dir, { recursive: true, force: true }) }
+      })
+    }
+  })
 
   test(`${writer} saves after a lock is removed while it waits`, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'settings-lock-release-'))
@@ -909,8 +938,9 @@ test('a path through a link and .. takes the same lock as the plain path (codex_
     const spelled = `${near}/link/../progress-settings.json`
     writeFileSync(real, lockBase)
     writeFileSync(`${real}.agent-board.lock`, '')
-    for (const writer of ['cli', 'plugin']) {
-      const ran = await runLockChild(writer, spelled)
+    // Both writers wait out the 2 s lock wait, side by side (#2009).
+    const runs = await Promise.all(['cli', 'plugin'].map(async writer => [writer, await runLockChild(writer, spelled)]))
+    for (const [writer, ran] of runs) {
       assert.equal(ran.timedOut, false, ran.stderr)
       assert.notEqual(ran.status, 0, `${writer} saved past a lock held on the same file`)
       assert.match(ran.stderr, /another save of the settings file is in progress/)
@@ -931,7 +961,7 @@ test('each language names the lock path and tells the person when to delete it',
 // as given. Through a linked folder (and, where the system keeps the link before a double-dot step, `link/..`) those are
 // different locks, and deleting the named one leaves the blocking lock in place.
 for (const [label, via, isWindowsSkipped] of [['a linked folder', 'link', false], ['a linked folder and a double-dot step', 'link/..', true]]) {
-  test(`#1339: both writers name the lock that blocks them through ${label}`, { skip: isWindowsSkipped && process.platform === 'win32' ? 'Windows resolves a double-dot step in the path text before the file system sees it, so there is no second lock to name' : false }, t => {
+  test(`#1339: both writers name the lock that blocks them through ${label}`, { skip: isWindowsSkipped && process.platform === 'win32' ? 'Windows resolves a double-dot step in the path text before the file system sees it, so there is no second lock to name' : false }, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'settings-lock-name-'))
     try {
       const outside = join(dir, 'outside')
@@ -945,10 +975,12 @@ for (const [label, via, isWindowsSkipped] of [['a linked folder', 'link', false]
       const held = join(realpathSync.native(folder), 'progress-settings.json.agent-board.lock')
       writeFileSync(held, 'someone else\n')
       assert.equal(existsSync(held), true)
+      // Both writers wait out the 2 s lock wait: the plugin's child waits while this process waits in the CLI's, not after (#2009).
+      const pluginRun = await writeScriptLater(file, lockNext, 'missing', null)
       const cli = (() => { try { updateSettings(file, () => lockNext); return null } catch (error) { return error } })()
+      const plugin = await pluginRun.done
       assert.equal(cli?.code, 'SETTINGS_LOCKED', String(cli))
       assert.ok(cli.message.endsWith(`delete ${held}`), cli.message)
-      const plugin = writeScript(file, lockNext, 'missing', null)
       assert.equal(plugin.status, SETTINGS_LOCKED, plugin.stderr)
       assert.equal(plugin.stdout, held)
       assert.ok(plugin.stderr.includes(`delete ${held}`), plugin.stderr)

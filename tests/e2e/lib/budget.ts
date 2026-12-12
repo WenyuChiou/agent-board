@@ -16,10 +16,14 @@ export const RECEIPT_SLACK_MS = 2000
 // progress.md, the answered file, the settings file, the seen file, the ledger and the folder,
 // and the inbox listing. The page server's check shares the number and stays under it.
 export const IDLE_POLL_FILE_OPS = 7
+// The page server's own ceiling, #254's: six per idle poll at D24's scale, one under the pane's.
+export const PAGE_IDLE_POLL_FILE_OPS = 6
 // D24, the plan's scale budget: 100 live sessions, 300 blocks, 1,000 question records.
 export const LIVE_SESSIONS = 100
 export const BLOCKS = 300
 export const LEDGER_RECORDS = 1000
+// D24's journal, as #254 lists it: 1,000 lines.
+export const JOURNAL_LINES = 1000
 export const BUILD_VIEW_MS = 50
 // #192: the inbox drain scale target — 50 queued turns handled in one pure drain pass,
 // with no model call for the ones that are not questions. The engine's per-poll file cap
@@ -59,4 +63,22 @@ export const RETIREMENT_INBOX_FILES = 3 * 2 + 1
 export const SETUP_PREVIEW_MS = 10_000
 export const BOARD_OPEN_MS = 5000
 export const PAGE_OPEN_MS = 5000
+// #2148 step 2 on a shared CI runner: the board's launch, a real browser's start and its first drawn frame, more than the
+// page-open time above (the command to the page's HTML). Windows runners took 3,400 to 5,555 ms, launch 1.1 to 1.8 s of it,
+// with the first world of a run the slowest (up to 9,056 ms once, with other Windows jobs timing out in the same run).
+// #2443: the first world of a run took 5.6 to 18.4 s on the Windows runner before a warm-up draw (tests/e2e/lifecycle.test.mjs)
+// and the others 3.2 to 4.8 s, so the limit stays at 8,000 ms and the one-time cost moved out of the timed draw.
+// The owner's computer keeps G3's 4,000 ms (#2190).
+export const COLD_DRAW_CI_MS = 8000
 export const STARTUP_RUNS = 5
+// #2140: what the owner's computer showed on 2026-12-02 with a 1.46 MB progress file. tests/kit.test.mjs holds the
+// synthetic huge preset, read by the board of the commit below, within this share of each size. The 1.6 to 3.1 s per
+// request is one computer's time: the kit prints its own and no run asserts it.
+export const KIT_OWNER_HUGE = { apiBytes: 3_070_000, elements: 23_800, visibleChars: 129_000 }
+export const KIT_TOLERANCE = 0.2
+export const KIT_BASELINE_REF = '1bf341fdc29c2bd7537acbd93b9b1304258d3db4'
+// The board page's first answer on the huge preset (#2291), its middle time over three warm requests, and
+// --json's middle time over three runs.
+export const SERVE_FIRST_BYTES = 200 * 1024
+export const SERVE_LIST_MS = 300
+export const SERVE_JSON_MS = 1000

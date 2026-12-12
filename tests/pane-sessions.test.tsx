@@ -488,7 +488,7 @@ test('a closed Claude session question folds into Older unanswered when its sess
   // v1-v4), so no dead-pid staging reaches the pane in this harness — the
   // alive leg cannot be staged either (a fake kill patched in the test's
   // realm never reaches the plugin probe, round 3). The dead-pid probe
-  // path itself is covered by the pure tests (1317-repro, question-aging,
+  // path itself is covered by the pure tests (gone-sessions, question-aging,
   // row-states-surfaces), and the alive status rendering by
   // pane.test.tsx:3074.
   const recentAt = Date.parse('2026-10-16T11:55:00Z')
@@ -659,7 +659,7 @@ test('a question marked answered leaves Waiting on you until that session asks s
   expect(world.files.get(FILE)).toBe(board)
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}')).toEqual({ answered: [storedQuestion(world, 'Keep the old table, OK?')] })
   expect(await ui.find({ type: 'Button', key: `${key}::hide` })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'section::hidden', text: '▸ 已回覆、隱藏的 1 項' })).toBeDefined()
 
   // Listed again on request.
@@ -1525,7 +1525,7 @@ test('the live page model and reminders remain available when inboxDone is malfo
   expect(inNeeds(page, 'Ship the demo build, OK?')).toBe(true)
   expect(world.storeReads).toContain('told')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '● 2' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1539,7 +1539,7 @@ test('the live page model and reminders remain available when reading inboxDone 
   expect(inNeeds(page, 'Ship the demo build, OK?')).toBe(true)
   expect(world.storeReads).toContain('told')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '● 2' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1656,7 +1656,7 @@ test('on the phone (no input box) the pane still draws, focus first, with its bu
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
   const ui = await $.ui.mount({ ...PANE, surface: 'mobile', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '現在最需要你' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'section::waitingOthers' })).toBeDefined()
   expect(await ui.find({ type: 'Input' })).toBeUndefined()
   await ui.press({ key: '求職::Google 暑期實習::1::done' })
   expect(world.files.get(FILE)).toContain('- [x] 推薦信 — 等教授回覆')
@@ -1688,6 +1688,7 @@ test('another agent’s question is answered there, but its command can be copie
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
 
+  await ui.press({ key: "ask::data-pipeline::Backfill last year's events::1" })
   expect(await ui.find({ type: 'Text', text: '$ gcloud auth login' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /到「Backfill last year's events」那個對話（Gemini CLI）回覆/ })).toBeDefined()
   // A block that left no session id offers none to copy, and says there is no way back.
@@ -1730,6 +1731,7 @@ test('another session shows its task without ids and copies only an actionable r
 
   // Two sessions in one folder: the folder alone would send the person to either.
   expect(await ui.find({ type: 'Text', text: /到 data-pipeline 的對話/ })).toBeUndefined()
+  await ui.press({ key: "ask::data-pipeline::Backfill last year's events::0" })
   expect(await ui.find({ type: 'Text', text: /到「Backfill last year's events」那個對話回覆，這裡回不了/ })).toBeDefined()
   await ui.press({ key: 'ask::data-pipeline::Rename the export job::0' })
   expect(await ui.find({ type: 'Text', text: /到「Rename the export job」那個對話回覆，這裡回不了/ })).toBeDefined()
@@ -1905,7 +1907,8 @@ test('without a Task list, a turn that changed something is summed up into steps
   const written = world.files.get(FILE) ?? ''
   expect(written).toContain('source=turns')
   expect(written).toContain('### 幫 API 加上限流\n> 等你回覆')
-  expect(written).toContain('> 背景：公開端點被刷爆，要擋掉濫用\n- [x] 加好限流中介層\n- [?] 每把金鑰的上限 — 一分鐘 100 還是 300？\n- [ ] 寫限流測試\n')
+  // The summed-up question carries its own revision line (#2106).
+  expect(written).toMatch(/> 背景：公開端點被刷爆，要擋掉濫用\n- \[x\] 加好限流中介層\n- \[\?\] 每把金鑰的上限 — 一分鐘 100 還是 300？\n<!-- question=[0-9a-f]{64}:[1-9]\d* -->\n- \[ \] 寫限流測試\n/)
   expect(seen.notified).toContain('需要你：每把金鑰的上限')
 
   // The reply leaves the question open until the next turn reports what it did.
@@ -1919,7 +1922,8 @@ test('without a Task list, a turn that changed something is summed up into steps
   await clock.advance(10)
   const after = world.files.get(FILE) ?? ''
   expect(after).toContain('state=done')
-  expect(after).toContain('- [x] 加好限流中介層\n- [x] 每把金鑰的上限 — 一分鐘 100 還是 300？\n- [x] 寫好限流測試\n')
+  // The answered question keeps its revision line, which tells a later asking of the same words apart (#2106).
+  expect(after).toMatch(/- \[x\] 加好限流中介層\n- \[x\] 每把金鑰的上限 — 一分鐘 100 還是 300？\n<!-- question=[0-9a-f]{64}:[1-9]\d* -->\n- \[x\] 寫好限流測試\n/)
   expect(world.messageReads).toBe(1)
 
   // Claude starting a real list replaces the summed-up steps.
@@ -2742,7 +2746,7 @@ test('a review Claude marked as waiting on you stops waiting once you write in t
   const after = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   expect(await after.find({ type: 'Text', text: '〔看一下〕' })).toBeUndefined()
   expect(await after.find({ type: 'Button', key: 'mine::2::沒問題' })).toBeUndefined()
-  expect(await after.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await after.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await after.unmount()
 
   // Claude moving on with other steps, or this one, does not ask again.
@@ -2792,7 +2796,7 @@ test('only your own message settles this session’s waiting steps: not a backgr
   await clock.advance(10)
   expect(world.files.get(FILE) ?? '').toContain(asked)
   const before = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await before.find({ type: 'Text', text: '● 2' })).toBeDefined()
+  expect(await before.find({ type: 'Text', text: '⚠ 2' })).toBeDefined()
   await before.unmount()
 
   // The person's own message, as an app hosting Claude Code sends it, behind a reminder.
@@ -2804,7 +2808,7 @@ test('only your own message settles this session’s waiting steps: not a backgr
   // The other session's block is its own to change: every line of it is still there.
   expect(text).toContain(other.replace('# 專案進度\n\n', ''))
   const after = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await after.find({ type: 'Text', text: '● 1' })).toBeDefined()
+  expect(await after.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
   await after.unmount()
 })
 
@@ -2920,7 +2924,7 @@ test('a reply typed during an active Claude turn leaves its durable question ope
   expect(world.files.get(FILE) ?? '').toContain(' replied=')
   expect(record()?.isUnresolved).toBe(true)
   const pending = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await pending.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await pending.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await pending.unmount()
 
   await $.turn.complete({ answer: '會等 CI。', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
@@ -2946,13 +2950,13 @@ test('pressing Resolve on a provisional Claude question closes its saved record 
   expect(unresolved()).toBe(true)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'mine::1::resolve', text: ZH_TW.resolveQuestion })).toBeDefined()
   await ui.press({ key: 'mine::1::resolve' })
   await clock.advance(10)
   expect(unresolved()).toBe(false)
   expect(await ui.find({ type: 'Button', key: 'mine::1::resolve' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -4490,7 +4494,7 @@ test('a fresh separate inbox board lookup cannot undo a provisional chat reply',
   expect(world.files.get(FILE)).toContain(' replied=')
   expect(storedQuestion(world, 'Database — Use staging?')).toBe(original)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await ui.unmount()
 })
 

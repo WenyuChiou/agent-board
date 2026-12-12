@@ -192,6 +192,180 @@ export const clientLocationFromPath = (rawPath: unknown): { kind: ClientKind; cl
   return null
 }
 
+// agy's own database of one conversation (`conversations/<id>.db` and its write-ahead log, in the CLI's folder): agy writes it
+// about a second after the person stops a turn (Esc, Ctrl+C; 1.0 to 1.3 s live), and not while a turn-end
+// hook waits (#2045 A2). The mark is each file's size and write time, so any write changes it; null when neither file is there.
+export const antigravityConversationMark = (transcriptPath: unknown, home: string, conversationId: string): string | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const dir = fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli')
+  const parts = ['.db', '.db-wal'].map(ext => {
+    try {
+      const stat = lstatSync(join(dir, 'conversations', `${conversationId}${ext}`))
+      return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : ''
+    } catch { return '' }
+  })
+  return parts.every(part => part === '') ? null : parts.join('|')
+}
+
+// agy's own log (`cli.log` in the CLI's folder, written anew each time agy starts) says at once that the person stopped a
+// turn (Esc, Ctrl+C: about a second before the conversation's database changes) or sent their own text into it (alt+m, which
+// does not change the database while the hold waits), live in #2045. A watch starts at the log's end and reads, at each look,
+// every line written since, in chunks, carrying a line not yet ended to the next look. Only a whole line in agy's own form
+// counts (`I1130 19:56:34.114635  6103 conversation_manager.go:2194] <message>`), with this conversation's id ending the
+// message or followed by ` (`. A look answers null, not known, when the log cannot be read as a plain file, was written anew
+// (another agy started, so what it says is not about this turn), has more new lines than one look reads, or ends on a line agy
+// has not finished that could still take the turn.
+const LOG_CHUNK = 1_048_576
+const LOG_READS_PER_LOOK = 16
+const LOG_LINE_MAX = 4096
+// The longest prefix agy writes before a message (`I1130 19:56:34.114635  6103 conversation_manager.go:2194] `), with room.
+const LOG_PREFIX_MAX = 128
+// How much of the log just before where the watch read to it keeps, to tell the same file from one written anew.
+const LOG_TAIL = 64
+const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
+// A message that takes the turn: how it starts, and what may follow that start in a line `taken` matches: nothing (`line`),
+// anything (`any`), or a signal's name and `, shutting down` (`signal`).
+type TakenStart = [string, 'line' | 'any' | 'signal']
+// A look's answer: whether the turn was taken, or null when the log cannot tell (the hold then ends).
+export type AntigravityLogWatch = () => boolean | null
+// null when the id is not a plain id or there is no log, so there is nothing to watch (the hook then works as before the
+// watch). A log that is there but cannot be read as a plain file gives a watch whose every look cannot tell.
+// `isLong`: the long hold (#2045), which a person must never wait on, also counts as taken, live on agy 1.5.20, anything the
+// person types and sends (Enter queues it behind the hold, which agy logs at once as `HandleUserInput called with text: …`) and
+// agy quitting. Neither line names a conversation; the log is this agy's own. The person's text then runs, and an answer waits
+// for the next turn. The 30 s hold lets Enter queue the person's text behind it, as before.
+export const antigravityLogWatch = (transcriptPath: unknown, home: string, conversationId: string, isLong = false): AntigravityLogWatch | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
+  const typedOrQuit = isLong ? '|HandleUserInput called with text: |Got signal \\w+, shutting down$|CLI program exited, shutting down$' : ''
+  const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\(${typedOrQuit})`)
+  // How each message that takes the turn starts, and what `taken` lets follow it.
+  const takenStarts: TakenStart[] = [[`Cancelling in-progress response for conversation ${conversationId}`, 'line'], [`Cancelling conversation ${conversationId} (`, 'any'], [`Forwarding mid-turn user message immediately to conversation ${conversationId} (`, 'any'], ...(isLong ? [['HandleUserInput called with text: ', 'any'], ['Got signal ', 'signal'], ['CLI program exited, shutting down', 'line']] as TakenStart[] : [])]
+  const prefix = new RegExp(LOG_PREFIX)
+  // Whether a line agy has not finished writing could still become one `taken` matches (#2171): a line not yet past agy's
+  // prefix, or whose message so far could still be finished into one of them, a carriage return before the line's end
+  // included. A look that ends on such a line cannot tell, since agy may be writing the rest of an Esc line as the hold
+  // decides. A cancel that names a longer id, one that only begins with this conversation's, can never match, and reads quiet.
+  const couldTake = (line: string): boolean => {
+    const found = prefix.exec(line)
+    if (found === null) return !line.includes('] ') && line.length <= LOG_PREFIX_MAX
+    const message = line.slice(found[0].length)
+    return takenStarts.some(([start, end]) => {
+      if (start.startsWith(message)) return true
+      if (!message.startsWith(start)) return false
+      const rest = message.slice(start.length)
+      if (end === 'any') return true
+      if (end === 'line') return rest === '\r'
+      const name = /^\w*/.exec(rest)?.[0] ?? ''
+      const after = rest.slice(name.length)
+      return after === '' || name !== '' && (', shutting down'.startsWith(after) || after === ', shutting down\r')
+    })
+  }
+  // A FIFO or device opened without O_NONBLOCK can wait for ever, so only a plain file is opened, and without waiting.
+  const readFrom = (each: (fd: number, stat: { size: number, identity: string }) => boolean | null): boolean | null => {
+    let fd: number | undefined
+    try {
+      if (!lstatSync(file).isFile()) return null
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+      const stat = fstatSync(fd)
+      // Not the birth time: where a system has none, Node may give the last change time, which every write moves.
+      return stat.isFile() ? each(fd, { size: stat.size, identity: `${stat.dev}:${stat.ino}` }) : null
+    } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+  }
+  const readAt = (fd: number, at: number, length: number): string => {
+    const buffer = Buffer.alloc(length)
+    return buffer.toString('latin1', 0, Math.max(0, readSync(fd, buffer, 0, length, at)))
+  }
+  let offset = 0
+  let carry = ''
+  let isCut = false
+  let tail = ''
+  let identity = ''
+  const isStarted = readFrom((fd, stat) => {
+    identity = stat.identity
+    // A watch that starts inside a line agy is still writing reads that line from its start, so a cancel written as the hook
+    // starts is read whole and the end of another line is never read as one; a line longer than agy's lines is skipped.
+    const back = readAt(fd, Math.max(0, stat.size - LOG_LINE_MAX), Math.min(stat.size, LOG_LINE_MAX))
+    const lineStart = back.lastIndexOf('\n') + 1
+    offset = stat.size - back.length + lineStart
+    if (lineStart === 0 && back.length < stat.size) { offset = stat.size; isCut = true }
+    tail = readAt(fd, Math.max(0, offset - LOG_TAIL), Math.min(offset, LOG_TAIL))
+    return false
+  }) !== null
+  if (!isStarted) {
+    let isThere = true
+    try { lstatSync(file) } catch (error) { isThere = (error as NodeJS.ErrnoException).code !== 'ENOENT' }
+    return isThere ? () => null : null
+  }
+  return () => readFrom((fd, stat) => {
+    if (stat.identity !== identity || stat.size < offset) return null
+    if (tail !== '' && readAt(fd, offset - tail.length, tail.length) !== tail) return null
+    // Past the size taken as the look began, the look reads on, in the same chunks, until a read finds nothing, so a line agy
+    // wrote while the hook stalled after taking that size is read too (#2171): the log is the hold's last read, and only a line
+    // begun after the look's last read is left to the next look.
+    for (let reads = 0; reads < LOG_READS_PER_LOOK; reads++) {
+      const text = readAt(fd, offset, offset < stat.size ? Math.min(stat.size - offset, LOG_CHUNK) : LOG_CHUNK)
+      if (text === '') return offset < stat.size || !isCut && carry !== '' && couldTake(carry) ? null : false
+      offset += text.length
+      tail = (tail + text.slice(-LOG_TAIL)).slice(-LOG_TAIL)
+      const lines = (carry + text).split('\n')
+      carry = lines.pop() ?? ''
+      for (const line of lines) {
+        // The rest of a line longer than any line agy writes for a turn is never read as one of them.
+        if (isCut) { isCut = false; continue }
+        if (taken.test(line.endsWith('\r') ? line.slice(0, -1) : line)) return true
+      }
+      if (carry.length > LOG_LINE_MAX) {
+        // A long line agy is still writing that could take the turn (text the person typed, as a rule) cannot be told yet.
+        if (!isCut && couldTake(carry)) return null
+        carry = ''
+        isCut = true
+      }
+    }
+    return null
+  })
+}
+
+// Whether the person typed and sent text that agy has queued and not yet sent to this conversation (#2045, live on agy 1.5.20):
+// text sent with Enter while the model still writes waits in agy until the turn's end hooks are done, so a long hold would keep
+// it waiting. agy logs each send as `HandleUserInput called with text: …` and each one it passes on as `Forwarding user message
+// to conversation <id> (`, `Forwarding mid-turn user message immediately to conversation <id> (` or `Auto-flush: sending …`;
+// a send after the last of these is still queued. Read from the last LOG_CHUNK of the log only; null when the log cannot be
+// read as a plain file, or when that part shows neither a send nor a pass-on, so it cannot tell. A slash command is a send agy never forwards, so it reads as queued too, and the long hold then does
+// not start: the answer waits for the next turn.
+export const antigravityLogHasQueuedInput = (transcriptPath: unknown, home: string, conversationId: string): boolean | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
+  const sent = new RegExp(`${LOG_PREFIX}HandleUserInput called with text: `)
+  const passed = new RegExp(`${LOG_PREFIX}(?:Forwarding (?:mid-turn )?user message (?:immediately )?to conversation ${conversationId} \\(|Auto-flush: sending )`)
+  let fd: number | undefined
+  try {
+    if (!lstatSync(file).isFile()) return null
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return null
+    const length = Math.min(stat.size, LOG_CHUNK)
+    const buffer = Buffer.alloc(length)
+    const text = buffer.toString('latin1', 0, Math.max(0, readSync(fd, buffer, 0, length, stat.size - length)))
+    const lines = text.split('\n')
+    // A read that starts inside a line skips that line.
+    if (length < stat.size) lines.shift()
+    // Known once the part read holds the whole log or a pass-on line (each turn's own prompt is one); a part that shows
+    // neither a send nor a pass-on cannot tell, as when agy logged more than LOG_CHUNK after the person's send.
+    let isQueued = false
+    let isKnown = length === stat.size
+    for (const raw of lines) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+      if (sent.test(line)) isQueued = true
+      else if (passed.test(line)) { isQueued = false; isKnown = true }
+    }
+    return isQueued ? true : isKnown ? false : null
+  } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+}
+
 const candidateDirs = (transcriptPath: unknown, artifactPath: unknown, home: string): Array<{ kind: ClientKind; dir: string }> => {
   const fromPath = clientLocationFromPath(transcriptPath) ?? clientLocationFromPath(artifactPath)
   const result: Array<{ kind: ClientKind; dir: string }> = []

@@ -54,7 +54,12 @@ const FINISHED_CAP = 1000
 const HELD = 30
 const JUMP = '25h'
 
-const AGENTS = ['codex', 'antigravity', 'hermes', 'grok', 'gemini', 'cursor', 'opencode', 'muse']
+// Since #1354 the page sends only on a route the receivers' record holds (tests/helpers/recorded-routes.json,
+// through AGENT_BOARD_ROUTES). Codex is the one agent with a recorded route for a turn connection, the kind every
+// session here registers, so every session is a Codex one (#2390).
+const AGENTS = ['codex']
+// A surface the record lists for that route; a name it does not list is refused NO_RECORDED_ROUTE.
+const SURFACE = 'CLI'
 const PROJECTS = ['api-gateway', 'docs-site', 'research-hub', 'billing-core', 'mobile-app', 'infra-tools', 'data-pipeline', 'search-service']
 const TOPICS = ['routes', 'cache', 'invoices', 'login', 'exports', 'search index', 'retries', 'metrics', 'templates', 'queue', 'backups', 'rate limits']
 const HOOKS = [['codex', 'SessionStart'], ['codex', 'UserPromptSubmit'], ['grok', 'SessionStart'], ['grok', 'UserPromptSubmit'], ['antigravity', 'SessionStart'], ['antigravity', 'PreInvocation']]
@@ -421,7 +426,7 @@ const soak = async ({ minutes, out }) => {
       const session = {
         number, agent: AGENTS[number % AGENTS.length], id: `${String(number + 1).padStart(8, '0')}-2222-4333-8444-555555555555`, blockId: (0xc3000000 + number).toString(16),
         turn: `turn-${number + 1}`, project: PROJECTS[number % PROJECTS.length], title: `Messaging soak task ${number + 1}: ${TOPICS[number % TOPICS.length]}`,
-        state: 'new', conn: undefined, contested: false, stuck: false, open: new Set(), openFrom: new Map(), busy: 0, lastHops: 0,
+        state: 'new', conn: undefined, contested: false, stuck: false, open: new Set(), openFrom: new Map(), busy: 0, lastHops: 0, isTakeHeld: false, isPolling: false,
         registeredAt: 0, leaseFloor: 0, lastPollEnd: 0, endedAt: 0, endBeginAt: 0, endKind: undefined, receiver: undefined, dropOnClaim: false, hasDropped: false,
       }
       sessions[number] = session
@@ -430,7 +435,9 @@ const soak = async ({ minutes, out }) => {
     const writeBlock = (session, state) => {
       try {
         block(sw, {
-          project: session.project, agent: session.agent, session: session.blockId, state, title: session.title,
+          // `resume=` is how a row names its conversation (`nativeSession`), so the page finds the session's state by
+          // the id its receiver registered with.
+          project: session.project, agent: session.agent, session: session.blockId, resume: session.id, state, title: session.title,
           steps: [state === 'working' ? '- [~] Answer the synthetic message' : '- [ ] Answer the synthetic message'],
         })
       } catch (error) { problem(`A writer failed: ${String(error.message).split('\n')[0]}`) }
@@ -515,13 +522,32 @@ const soak = async ({ minutes, out }) => {
       handle.done = (async () => {
         await sleep(between(300, 2000))
         while (isRunning() && !handle.isStopped) {
+          // While the soak provokes refusals at this session it takes nothing: a message taken and
+          // finished between two of those sends would leave room for the one that must be refused (#2399).
+          // It still renews its lease, claiming nothing, as a busy connector does with `receive: false`,
+          // so slow sends cannot let the lease run out and turn an expected refusal into OFFLINE.
+          if (session.isTakeHeld) {
+            if (Date.now() - session.leaseFloor < 2000) { await sleep(50); continue }
+            const started = Date.now()
+            const renewed = await timed('receiver poll', () => hub('poll', { connection: conn.id, secret: conn.secret, turn: session.turn, receive: false }))
+            if (renewed.status !== 200) { unexpected('poll', renewed, session); await sleep(between(300, 800)) }
+            else if ((renewed.json?.messages?.length ?? 0) > 0) unexpected('poll', { status: 200, cause: 'a held poll was given a message' }, session)
+            else { session.leaseFloor = started; session.lastPollEnd = Date.now() }
+            continue
+          }
           const started = Date.now()
-          const answer = await timed('receiver poll', () => hub('poll', { connection: conn.id, secret: conn.secret, turn: session.turn }))
-          if (answer.status !== 200) unexpected('poll', answer, session)
-          else {
-            session.leaseFloor = started
-            session.lastPollEnd = Date.now()
-            for (const message of answer.json.messages) await respond(session, conn, message)
+          session.isPolling = true
+          let answer
+          try {
+            answer = await timed('receiver poll', () => hub('poll', { connection: conn.id, secret: conn.secret, turn: session.turn }))
+            if (answer.status !== 200) unexpected('poll', answer, session)
+            else {
+              session.leaseFloor = started
+              session.lastPollEnd = Date.now()
+              for (const message of answer.json.messages) await respond(session, conn, message)
+            }
+          } finally {
+            session.isPolling = false
           }
           // An idle receiver asks again in 2 to 5 seconds; one that was just given a message asks
           // sooner, as a connector draining its queue does.
@@ -587,7 +613,7 @@ const soak = async ({ minutes, out }) => {
 
     // One registration with the hub; the connection and its secret come back (undefined when refused).
     const register = async session => {
-      const answer = await hub('register', { agent: session.agent, session: session.id, surface: 'Synthetic soak receiver', turn: session.turn })
+      const answer = await hub('register', { agent: session.agent, session: session.id, surface: SURFACE, turn: session.turn })
       if (answer.status !== 200) { unexpected('register', answer); return undefined }
       return { id: answer.json.id, secret: answer.json.secret, contested: answer.json.contested === true }
     }
@@ -858,10 +884,19 @@ const soak = async ({ minutes, out }) => {
       const free = liveSessions().filter(one => !one.contested && !one.isContesting && !one.stuck && one.open.size === 0 && one.busy === 0 && Date.now() - one.registeredAt > 1500)
       const target = pick(free)
       if (target !== undefined) {
-        await sendMessage(undefined, target, 'ack')
-        await sendMessage(undefined, target, 'ack', 'PAIR_BUSY')
-        const agents = liveSessions().filter(one => one !== target && !one.contested && !one.stuck && canForward(one) && one.busy === 0)
-        for (let one = 0; one < TARGET_CAP && agents.length > 0; one += 1) await sendMessage(agents.splice(Math.floor(random() * agents.length), 1)[0], target, 'ack', one === TARGET_CAP - 1 ? 'TARGET_BUSY' : undefined)
+        // The target takes nothing until the last of these sends has its answer, and the sends start once
+        // a poll it already has under way is over, so the messages it holds are the ones sent here (#2399).
+        target.isTakeHeld = true
+        try {
+          if (await until(() => !target.isPolling, 10000)) {
+            await sendMessage(undefined, target, 'ack')
+            await sendMessage(undefined, target, 'ack', 'PAIR_BUSY')
+            const agents = liveSessions().filter(one => one !== target && !one.contested && !one.stuck && canForward(one) && one.busy === 0)
+            for (let one = 0; one < TARGET_CAP && agents.length > 0; one += 1) await sendMessage(agents.splice(Math.floor(random() * agents.length), 1)[0], target, 'ack', one === TARGET_CAP - 1 ? 'TARGET_BUSY' : undefined)
+          }
+        } finally {
+          target.isTakeHeld = false
+        }
       }
       const contested = pick(sessions.filter(one => one?.contested && one.conn !== undefined && one.state === 'live'))
       if (contested !== undefined) await sendMessage(undefined, contested, 'ack', 'CONTESTED')

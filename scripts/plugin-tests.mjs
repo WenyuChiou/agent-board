@@ -11,10 +11,63 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const AT_ONCE = 2
+export const DEFAULT_FILE_WEIGHT_MS = 5_000
+// Measured Windows plugin test durations (run 47060370950) used for heaviest-first LPT sharding so parts finish in parallel without changing tests or timeouts (#2173).
+export const PLUGIN_FILE_WEIGHTS_MS = Object.freeze({
+  'tests/pane.test.tsx': 506_600,
+  'tests/pane-sessions.test.tsx': 372_300,
+  'tests/pane-connect.test.tsx': 172_900,
+  'tests/ledger-reads.test.tsx': 141_600,
+  'tests/storage.test.tsx': 105_700,
+  'tests/storage-days.test.tsx': 70_900,
+  'tests/inbox-backlog.test.tsx': 65_600,
+  'tests/receiver-wiring.test.tsx': 62_000,
+  'tests/pane-tick-identity.test.tsx': 34_500,
+  'tests/page-open.test.tsx': 33_500,
+  'tests/claude-questions.test.tsx': 31_800,
+  'tests/journeys.test.tsx': 27_500,
+  'tests/start-queue.test.tsx': 23_400,
+  'tests/start-gap.test.tsx': 16_600,
+  'tests/ledger-size.test.tsx': 16_500,
+  'tests/inbox-backlog-repro.test.tsx': 15_000,
+  'tests/claude-desktop-surface.test.tsx': 12_000,
+  'tests/progress-bar-pane.test.tsx': 11_000,
+  'tests/old-months.test.tsx': 11_000,
+  'tests/step-history.test.tsx': 10_000,
+})
+const PART_RE = /^([1-9]\d*)\/([1-9]\d*)$/
 // Letters and digits of any script, space and _ . / - ( ) only: on Windows the name goes inside double quotes to a
 // shell, where these stay literal; a quote, %, !, ^, &, |, <, > or ; would not, so such a name is refused.
 export const SAFE_NAME = /^[\p{L}\p{N} _./()-]+$/u
 const REPORT = 'claude-plugin-test-report '
+
+export const parsePart = (part = '') => {
+  const trimmed = String(part).trim()
+  if (!trimmed) return { index: 1, total: 1 }
+  const match = PART_RE.exec(trimmed)
+  if (!match) throw new Error(`Invalid CI_TEST_PART "${part}": expected "<index>/<total>" with 1 <= index <= total`)
+  const index = Number(match[1])
+  const total = Number(match[2])
+  if (index > total) throw new Error(`Invalid CI_TEST_PART "${part}": expected 1 <= index <= total`)
+  return { index, total }
+}
+
+// Greedy LPT assignment sorted by weight desc, then path asc, keeping each part's files heaviest-first so slow files start immediately with AT_ONCE = 2.
+export const selectPartFiles = (files, part = '', weights = PLUGIN_FILE_WEIGHTS_MS) => {
+  const { index, total } = parsePart(part)
+  if (total === 1) return [...files]
+  const ordered = [...files].sort((a, b) => (weights[b] ?? DEFAULT_FILE_WEIGHT_MS) - (weights[a] ?? DEFAULT_FILE_WEIGHT_MS) || a.localeCompare(b))
+  const buckets = Array.from({ length: total }, () => ({ load: 0, files: [] }))
+  for (const file of ordered) {
+    let target = buckets[0]
+    for (let i = 1; i < buckets.length; i++) {
+      if (buckets[i].load < target.load) target = buckets[i]
+    }
+    target.files.push(file)
+    target.load += weights[file] ?? DEFAULT_FILE_WEIGHT_MS
+  }
+  return buckets[index - 1].files
+}
 
 export const listTestFiles = (root = '.', dir = '') => {
   const found = []
@@ -89,10 +142,18 @@ export const failureReason = (file, { code, output }) => {
   return null
 }
 
-export const main = async (argv = process.argv.slice(2), run = runChild) => {
-  const files = argv.length ? argv : listTestFiles()
+export const main = async (argv = process.argv.slice(2), run = runChild, part = argv.length ? '' : (process.env.CI_TEST_PART ?? '')) => {
+  let parsedPart
+  try {
+    parsedPart = parsePart(part)
+  } catch (error) {
+    console.error(`plugin-tests: ${error.message}`)
+    return 1
+  }
+  const allFiles = argv.length ? argv : listTestFiles()
+  const files = selectPartFiles(allFiles, part)
   if (!files.length) {
-    console.error('plugin-tests: no test files found')
+    console.error(`plugin-tests: no test files found${parsedPart.total > 1 ? ` for part ${parsedPart.index}/${parsedPart.total}` : ''}`)
     return 1
   }
   const started = Date.now()
@@ -103,7 +164,8 @@ export const main = async (argv = process.argv.slice(2), run = runChild) => {
     },
   })
   const failed = results.filter(result => failureReason(result.file, result) !== null)
-  console.log(`plugin-tests: ${results.length - failed.length}/${results.length} files passed, ${AT_ONCE} at a time, ${((Date.now() - started) / 1000).toFixed(1)} s${failed.length ? `; failed: ${failed.map(r => r.file).join(', ')}` : ''}`)
+  const label = parsedPart.total > 1 ? `plugin-tests (part ${parsedPart.index}/${parsedPart.total})` : 'plugin-tests'
+  console.log(`${label}: ${results.length - failed.length}/${results.length} files passed, ${AT_ONCE} at a time, ${((Date.now() - started) / 1000).toFixed(1)} s${failed.length ? `; failed: ${failed.map(r => r.file).join(', ')}` : ''}`)
   return failed.length ? 1 : 0
 }
 

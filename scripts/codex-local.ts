@@ -1,17 +1,18 @@
-import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { findOnPath, isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { findProgram, permitStarts, selectCodex, startProgramSync, useDataFolder } from './child-start.mjs'
+import { isNewer, newestUse } from './setup-discovery.mjs'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
-import { agentHooks, BOARD_FOR, editHermesSetup, isReleased, readConfig } from '../hooks/connect-pure'
+import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
 import type { Strings } from '../hooks/i18n'
 import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
@@ -25,19 +26,21 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { BACKGROUND_TURN_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
-import { discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
+import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
+import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
+import { readDaemonVersion } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, isBoardRequest } from '../hooks/board-commands'
 import { PROMPT_EVENTS } from '../hooks/inbox'
+import { approvalWords as maskedWords } from '../hooks/redact'
 import { hookProgram, windowsHookNode } from './windows-hook-node'
 import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
-import { deliveryText, SURFACE_IDS } from '../hooks/messaging'
-import { antigravitySurface, deliverAntigravityStopWait, deliverTurnEvent } from './hook-delivery'
+import { CODEX_LEAST_VERSION, deliveryText, SURFACE_IDS } from '../hooks/messaging'
+import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent } from './hook-delivery'
 import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
@@ -84,6 +87,81 @@ export const removeCodexTrustEntries = (text: string, keys: string[]): { text: s
     for (const section of sections) if (section.header === '[hooks.state]' && lines.slice(section.start + 1, section.end).every(line => line.trim() === '')) drop(section)
   }
   return { text: lines.filter((_, index) => !deleted.has(index)).join(''), removed }
+}
+
+// The trust Codex keeps in config.toml, read as text, never as TOML (#2212): each `[hooks.state.<key>]` table's trusted_hash
+// and enabled flag, the shape Codex writes and removeCodexTrustEntries removes. A key written twice, or any other shape, is
+// left out, so the hook it names reads as unknown. Lines are not parsed as TOML: a table written inside a multi-line string,
+// or a syntax error elsewhere, is not seen. Codex itself stops on a config.toml it cannot parse, and the string case needs
+// the exact key and hash written there by hand.
+export const codexHookStates = (text: string): Map<string, { hash?: string; enabled?: boolean }> => {
+  const states = new Map<string, { hash?: string; enabled?: boolean }>(), seen = new Set<string>()
+  let current: { hash?: string; enabled?: boolean } | undefined
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('[')) {
+      const match = /^\[\s*hooks\.state\.(?:([A-Za-z0-9_-]+)|'([^']*)'|"((?:[^"\\]|\\[\\"])*)")\s*\]\s*(?:#.*)?$/.exec(trimmed)
+      const key = match === null ? undefined : match[1] ?? match[2] ?? match[3]!.replace(/\\([\\"])/g, '$1')
+      current = undefined
+      if (key === undefined) continue
+      if (seen.has(key)) { states.delete(key); continue }
+      seen.add(key)
+      current = {}
+      states.set(key, current)
+      continue
+    }
+    if (current === undefined || trimmed === '' || trimmed.startsWith('#')) continue
+    const hashLine = /^trusted_hash\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$/.exec(trimmed)
+    const enabledLine = /^enabled\s*=\s*(true|false)\s*(?:#.*)?$/.exec(trimmed)
+    // A key set twice is no TOML Codex reads, and any other line (a quoted key, another field) is one this reader does not
+    // understand: either way the hash then matches nothing, and the hook reads as unknown.
+    if (hashLine !== null && current.hash === undefined) current.hash = hashLine[1] ?? hashLine[2]
+    else if (enabledLine !== null && current.enabled === undefined) current.enabled = enabledLine[1] === 'true'
+    else current.hash = ''
+  }
+  return states
+}
+
+// What a Codex is, as the trust record keeps it (#2212), read from files only and never by starting it. npm's @openai/codex (its
+// bin/codex.js, reached through a PATH link or npm's Windows shim, codexLaunchTarget) runs a native program from the platform
+// package for this system, or from its own vendor folder, found the way bin/codex.js finds it: the launcher, the package's real folder and version, the
+// platform package's version, and that program's real path, size and time. Any other file is itself: real path, size and time.
+// Undefined when any of it cannot be read, so the trust is then unknown.
+const CODEX_TARGETS: Record<string, [string, string]> = {
+  'linux-x64': ['x86_64-unknown-linux-musl', '@openai/codex-linux-x64'], 'linux-arm64': ['aarch64-unknown-linux-musl', '@openai/codex-linux-arm64'],
+  'android-x64': ['x86_64-unknown-linux-musl', '@openai/codex-linux-x64'], 'android-arm64': ['aarch64-unknown-linux-musl', '@openai/codex-linux-arm64'],
+  'darwin-x64': ['x86_64-apple-darwin', '@openai/codex-darwin-x64'], 'darwin-arm64': ['aarch64-apple-darwin', '@openai/codex-darwin-arm64'],
+  'win32-x64': ['x86_64-pc-windows-msvc', '@openai/codex-win32-x64'], 'win32-arm64': ['aarch64-pc-windows-msvc', '@openai/codex-win32-arm64'],
+}
+type CodexFile = { path: string; size: number; mtimeMs: number }
+type CodexIdentity = CodexFile & { npm?: { root: string; version: string; platformVersion: string | null; native: CodexFile } }
+const codexFile = (file: string): CodexFile | undefined => {
+  const path = realpathSync.native(file), stat = statSync(path)
+  return stat.isFile() ? { path, size: stat.size, mtimeMs: stat.mtimeMs } : undefined
+}
+const versionOf = (file: string): string | undefined => {
+  const version = (JSON.parse(readFileSync(file, 'utf8')) as Json).version
+  return typeof version === 'string' && version !== '' ? version : undefined
+}
+const codexIdentity = (executable: string): CodexIdentity | undefined => {
+  try {
+    const launcher = codexFile(codexLaunchTarget(executable))
+    if (launcher === undefined) return undefined
+    const root = dirname(dirname(launcher.path)), rootFile = join(root, 'package.json')
+    const isNpm = basename(launcher.path) === 'codex.js' && basename(dirname(launcher.path)) === 'bin' && existsSync(rootFile)
+      && (JSON.parse(readFileSync(rootFile, 'utf8')) as Json).name === '@openai/codex'
+    if (!isNpm) return launcher
+    const [triple, platformPackage] = CODEX_TARGETS[`${process.platform}-${process.arch}`] ?? []
+    const version = versionOf(rootFile)
+    if (triple === undefined || platformPackage === undefined || version === undefined) return undefined
+    // As bin/codex.js: the platform package when it resolves, else the package's own vendor folder (a bundled install), whose
+    // program the package's version covers (platformVersion null). A platform package that resolves but has no version is unknown.
+    let platformFile: string | undefined
+    try { platformFile = createRequire(launcher.path).resolve(`${platformPackage}/package.json`) } catch { platformFile = undefined }
+    const platformVersion = platformFile === undefined ? null : versionOf(platformFile)
+    const native = codexFile(join(platformFile === undefined ? root : dirname(platformFile), 'vendor', triple, 'bin', process.platform === 'win32' ? 'codex.exe' : 'codex'))
+    return platformVersion === undefined || native === undefined ? undefined : { ...launcher, npm: { root, version, platformVersion, native } }
+  } catch { return undefined }
 }
 
 const hash = (text: string | Buffer): string => createHash('sha256').update(text).digest('hex')
@@ -338,9 +416,9 @@ const isYamlMapping = (text: string): boolean => {
 // A name that was free when setup planned (`isFresh`) is created, never written over (#1693): a rename would replace a
 // file that landed there after the last check. A hard link of the finished temporary file places it whole in one step
 // and fails when the name is taken, and setup then stops as busy. Where a link is refused for any other reason, as on a
-// disk with no hard links, setup checks once more and renames, as for any other file: a file that lands between that
-// check and the rename is written over there, a stated limit.
-const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, retryRecord = false, isFresh = false): void => {
+// disk with no hard links, setup checks again before falling back to a rename. A file that lands between that check
+// and the rename can be written over, a stated limit.
+const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
@@ -362,7 +440,8 @@ const atomic = (file: string, text: string | Buffer, current: () => void = () =>
           isFree = false
           continue
         }
-        if (!retryRecord || process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(String((error as { code?: string }).code)) || waited >= 250) throw error
+        // Windows can briefly refuse a rename while another program holds the file open.
+        if (!isRenameRetryEnabled || process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(String((error as { code?: string }).code)) || waited >= 250) throw error
         const wait = Math.min(delay, 250 - waited)
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
         waited += wait
@@ -476,6 +555,13 @@ export type LocalPlan = {
   // How the person opens the board in this agent, and the file that way rests on (#1698).
   opens?: { way: string; file: string }
   applied?: boolean
+  // The version the Codex that setup or the doctor reached names, or null when it names none; absent when no Codex was
+  // reached. codexLeast is the version messages from the board need (#2038).
+  codexVersion?: string | null
+  codexLeast?: string
+  // The version the running Codex daemon names, which the receiver delivers through, or null when it names none; absent when it
+  // could not be reached. It can be older than the program until the daemon restarts (#2038).
+  daemonVersion?: string | null
 }
 
 const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] => [
@@ -484,6 +570,32 @@ const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] 
   ...(result.keptHeld ?? []).map(one => words.keptHeld(one.file, one.by)),
   ...(result.missingHeld ?? []).map(one => words.heldMissing(one.file, one.by)),
 ]
+
+// The line for the version Codex named against the one the receiver delivers from (#2038): null is a Codex that named none.
+const isCodexCurrent = (version: string | null | undefined): version is string => typeof version === 'string' && !isNewer(CODEX_LEAST_VERSION, version)
+const codexVersionLine = (version: string | null, words: Strings['localSummary']): string => version === null ? words.codexVersionUnnamed(CODEX_LEAST_VERSION)
+  : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
+// The running daemon's version counts when it was reached, since the receiver delivers through it; an older daemon in front of a
+// current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on;
+// a current one says the running service was not read.
+const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion'>, words: Strings['localSummary']): string[] => {
+  const { daemonVersion, codexVersion } = result
+  if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
+  // A current program in front of a daemon the probe could not reach is not called current outright: an older daemon may still run.
+  return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
+}
+// The Codex the person named, else the one found on PATH or, on Windows, in %LOCALAPPDATA% (never one in the folder setup was started in).
+export const codexProgram = (named?: string): string | undefined => findProgram('codex', { named, searches: [[discoverCodexBinary, process.env, process.platform, process.arch]] })
+// Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
+// codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.
+const daemonVersionThrough = async (executable: string | undefined, codexHome: string): Promise<string | null | undefined> => {
+  let target: string
+  try {
+    if (executable === undefined || !isAbsolute(executable)) return undefined
+    target = codexLaunchTarget(executable)
+  } catch { return undefined }
+  return readDaemonVersion({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
+}
 
 export const codexDoctorOutput = (result: LocalPlan & {
   installed: boolean
@@ -504,6 +616,7 @@ export const codexDoctorOutput = (result: LocalPlan & {
   const isPending = result.capabilities.lifecycle === 'adapter-pending'
   if (isPending) lines.push(words.pending)
   if (result.agent === 'codex' && result.installed) lines.push(result.hooksTrusted === true ? words.trusted : result.hooksTrusted === false ? words.untrusted : words.trustUnknown)
+  if (result.agent === 'codex') lines.push(...codexVersionLines(result, words))
   lines.push(s.codexDoctor)
   lines.push(result.conflicts.length ? words.review(command)
     : !hasHook ? words.setup(command)
@@ -541,6 +654,7 @@ export const codexSetupOutput = (result: LocalPlan, s: Strings, command: string,
   const lines = [words.removal(host, isApplied ? words.setupApplied : result.conflicts.length ? words.setupBlocked : result.changes.length ? words.setupPreview : words.setupCurrent)]
   for (const change of result.changes) lines.push(isApplied ? words.setupWritten(change.file) : words.setupFile(change.file))
   lines.push(...keptLines(result, words))
+  if (result.agent === 'codex') lines.push(...codexVersionLines(result, words))
   for (const file of result.conflicts) lines.push(words.conflict(file))
   lines.push(result.conflicts.length ? words.review(command)
     : isApplied || !result.changes.length ? words.setupCheck(check)
@@ -587,16 +701,20 @@ const saveReporterTail = (progress: string, fragment: Buffer): string => {
   }
 }
 
-// Codex and Cursor events name the session's folder. Of the status hooks, only OpenCode's plugin
-// (#217) and DeepSeek's (#1118) send one for that; the others keep their agent's heading.
-const filesByFolder = (mode: string, agent: string): boolean => mode === '--codex-event' || mode === '--agent-status' && (agent === 'opencode' || agent === 'deepseek')
+// Codex and Cursor events name the session's folder. Of the status hooks, OpenCode's plugin (#217),
+// DeepSeek's (#1118), Grok's (workspaceRoot) and Hermes's (cwd, #2044) file by it; Gemini (retired)
+// and Muse (frozen) keep their agent's heading.
+const filesByFolder = (mode: string, agent: string): boolean => mode === '--codex-event' || mode === '--agent-status' && (agent === 'opencode' || agent === 'deepseek' || agent === 'grok' || agent === 'hermes')
 
 // `planInput` is a plan the --plan-event step already turned into a report's input: the report then
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
-export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void }): Promise<boolean> => {
+export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: { installed: boolean | null; hermesTrust?: boolean | 'unknown' }) => void; inspectTrust?: boolean; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
-  const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
+  const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
+  const isInspectOnly = mode === '--codex-doctor' && (local?.inspectSetup !== undefined || local?.inspectTrust === true)
+  // Setup can explicitly ask for a Codex probe after the person's yes.
+  if (!isInspectOnly && (mode === '--codex-trust' || mode === '--codex-version' || mode === '--codex-doctor' || args.includes('--read-trust') || args.includes('--apply'))) permitStarts()
   const flag = (name: string): string | undefined => {
     const index = args.indexOf(name)
     if (index < 0) return undefined
@@ -616,11 +734,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (plan === null) return true
     // A plan with no block yet files like this agent's own status events: by the session's folder
     // for the agents that name one, else under the agent's own heading (never Codex's for another agent).
-    const planProject = ['codex', 'cursor', 'opencode'].includes(agent) ? folderProject(rawPlan.cwd) || agent : agent
+    const planProject = ['codex', 'cursor', 'opencode', 'grok', 'hermes'].includes(agent) ? folderProject(rawPlan.cwd || rawPlan.workspaceRoot) || agent : agent
     return runCodexLocal([...args.filter(arg => arg !== '--plan-event'), '--codex-report', '--session', plan.session], boardPath, s, { ...plan.input, planProject })
   }
   const home = resolve(flag('--home') ?? homedir())
   const root = resolve(flag('--data-dir') ?? baked?.codexRoot ?? join(home, '.agent-board'))
+  useDataFolder(root)
   const before = new Map<string, Snap>()
   const initial = (file: string): string | null => {
     if (!before.has(file)) before.set(file, take(file))
@@ -698,7 +817,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // Last line of defence: whatever the plan, a path holding bytes that are not valid UTF-8 is not written over (#1607).
     if (now.bytes !== null && !isPlain(now.bytes)) throw new Error('INSTALL_CHANGED')
     if (isOurs(target, now, text)) return
-    atomic(target, text, () => unchanged(file, text), false, target.endsWith('.new') && (before.get(file) ?? NO_PATH).kind === 'none')
+    atomic(target, text, () => unchanged(file, text), true, target.endsWith('.new') && (before.get(file) ?? NO_PATH).kind === 'none')
     written(target, text)
     const real = realOf(target)
     if (real !== null) ours.add(real)
@@ -728,7 +847,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const isAsPlanned = (file: string): boolean => same(take(file), before.get(file) ?? NO_PATH)
   // A board run (a report, a hook event, a status, a hook recovery, the mailbox) only reads where the board is from the
   // install records and writes none of them, so it reads them as main does (#1607).
-  const isInstallRun = mode === '--codex-setup' || mode === '--codex-remove' || mode === '--codex-trust' || mode === '--hermes-trust' || mode === '--codex-doctor'
+  const isInstallRun = mode === '--codex-setup' || mode === '--codex-remove' || mode === '--codex-trust' || mode === '--hermes-trust' || mode === '--codex-doctor' || mode === '--codex-version'
   const jsonInitial = (file: string): Json => {
     try {
       // An install record that is not valid UTF-8 stops setup, removal, trust and doctor, another agent's record too:
@@ -785,7 +904,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const activeConnection = connection?.disabled === false ? connection : undefined
   const connectorProgress = activeConnection === undefined ? undefined : activeConnection.connectedProgress ?? join(process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'progress.md')
   const storedProgress = loaded.progress ?? otherManifests.find(one => typeof one.progress === 'string')?.progress ?? connectorProgress
-  const progress = localProgressPath(flag('--progress-file'), mode === '--codex-setup' ? join(root, 'progress.md') : boardPath, storedProgress)
+  // An update stays on the board the install was made for, as it stays in the folder it was made in (#1314, #1785): the
+  // record's board comes before CLAUDE_PROGRESS_FILE, and only --progress-file on the call moves it.
+  const isRecordedBoard = mode === '--codex-setup' && args.includes('--update') && flag('--progress-file') === undefined && typeof storedProgress === 'string'
+  const progress = isRecordedBoard ? resolve(storedProgress) : localProgressPath(flag('--progress-file'), mode === '--codex-setup' ? join(root, 'progress.md') : boardPath, storedProgress)
   // DeepSeek's plugin runs in the dsh process and hands a board message to its idle session itself (#725):
   // it takes the session's next message here (which also keeps the session's mailbox open, so its card
   // has a Send box), gives it to the session, then marks it delivered here. `watch` is the folder whose
@@ -796,15 +918,21 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // open (OpenCode's too) opens or renews the mailbox of a session that is busy, where the plugin takes nothing (#1366).
     // verify (OpenCode's too) answers whether the board accepts its messages file as it is now, and writes nothing (#1366).
     // release (DeepSeek's too) hands a claim back: DeepSeek's plugin gives back what it took for a session that is working (#1870).
-    if (agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
+    // The hook worker's accept (#1886): a hook agent may only accept, within the deadline the worker passes, with a hook's short waits.
+    // Hermes's plugin (#233) takes with a named claim as DeepSeek's does, and accepts awaiting the ACK and acknowledges as OpenCode's does.
+    const hookDeadline = flag('--hook-deadline')
+    const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'grok', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
+    if (isHookAccept && !Number.isSafeInteger(Number(hookDeadline))) throw new Error('INVALID_HOOK_DEADLINE')
+    if (!isHookAccept && agent !== 'deepseek' && agent !== 'opencode' && agent !== 'hermes' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : agent === 'hermes' ? ['ack'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
     const directory = defaultMessagesDirectory(progress, home, process.env, process.platform)
+    if (isHookAccept && Number(hookDeadline) - Date.now() <= 0) { process.stdout.write(`${JSON.stringify({ ok: false, code: 'HOOK_TIMEOUT' })}\n`); return true }
     // This path runs in the plugin's own process with seconds to spare, so it waits for a busy board or store (a turn-start hook cannot).
-    const mailbox = hookMailbox(directory, 5000, 2000, 2000)
+    const mailbox = isHookAccept ? hookMailbox(directory, Number(hookDeadline) - Date.now()) : hookMailbox(directory, 5000, 2000, 2000)
     const answer = (value: unknown): void => { process.stdout.write(`${JSON.stringify(value)}\n`) }
     // A failed call answers ok false with the board's own code, never a bare failure and never ok true.
     const codeOf = (error: unknown): string => error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'BOARD_NOT_RUNNING'
     // The surface a take or an open records for the mailbox.
-    const surfaceOf = (surface: string | undefined): string => surface === SURFACE_IDS.web || surface === SURFACE_IDS.tui || agent === 'opencode' && surface === SURFACE_IDS.cli ? surface : SURFACE_IDS.unknown
+    const surfaceOf = (surface: string | undefined): string => surface === SURFACE_IDS.web || surface === SURFACE_IDS.tui || (agent === 'opencode' || agent === 'hermes') && surface === SURFACE_IDS.cli ? surface : SURFACE_IDS.unknown
     if (action === 'take') {
       const surface = flag('--surface'), ref = flag('--ref')
       // OpenCode's plugin names the claim (12 hex), so it can release it again.
@@ -839,8 +967,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const line = message === null ? '' : message.text.replace(/\s+/g, ' ').trim()
       const summary = line.length > 120 ? `${line.slice(0, 119)}…` : line
       // deferred: the board's store was busy, so null here is "not checked", not "nothing waiting"; the plugin asks again (#1429).
-      // ref: the name the board gave DeepSeek's claim, which its plugin passes to release when the session is working (#1870).
-      const claim = agent === 'deepseek' && typeof message?.ref === 'string' ? { ref: message.ref } : {}
+      // ref: the name the board gave DeepSeek's or Hermes's claim, which the plugin passes to release when the session is working (#1870).
+      const claim = (agent === 'deepseek' || agent === 'hermes') && typeof message?.ref === 'string' ? { ref: message.ref } : {}
       answer({ watch: directory, message: message === null ? null : { id: message.id, nonce: message.nonce, text: deliveryText(message, s), summary, ...claim }, deferred: message === null && taker.hasDeferred })
     } else if (action === 'open') {
       // OpenCode's plugin only. It claims nothing, and the plugin reads the board's file to see whether it worked. The answer
@@ -872,7 +1000,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       } catch (error) {
         answer({ ok: false, code: codeOf(error) })
       }
-    } else if (action === 'accept' && agent !== 'opencode') {
+    } else if (action === 'accept' && agent !== 'opencode' && agent !== 'hermes') {
       const id = flag('--id'), nonce = flag('--nonce')
       if (id === undefined || nonce === undefined) throw new Error('INVALID_MAILBOX_CALL')
       answer({ ok: await mailbox.accept(agent, session, id, nonce, Date.now()) })
@@ -894,7 +1022,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       } catch (error) {
         answer({ ok: false, code: codeOf(error) })
       }
-    } else if (agent === 'opencode') {
+    } else if (agent === 'opencode' || agent === 'hermes') {
       // A write that failed is not an end: the plugin asks again. With no board folder at all there is no mailbox to end.
       try {
         await mailbox.endOrThrow(agent, session, Date.now())
@@ -914,7 +1042,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     codex: resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')), 'hooks.json'),
     cursor: join(home, '.cursor', 'hooks.json'),
     gemini: join(home, '.gemini', 'settings.json'),
-    grok: join(flag('--grok-dir') ?? (process.env.GROK_HOME || join(home, '.grok')), 'hooks', 'agent-board-local.json'),
+    // Resolved as Codex's is, so a relative --grok-dir is recorded as an absolute folder (#1785, V-U2).
+    grok: resolve(flag('--grok-dir') ?? (process.env.GROK_HOME || join(home, '.grok')), 'hooks', 'agent-board-local.json'),
     muse: join(home, '.config', 'muse', 'settings.json'),
     hermes: join(hermesDir, 'config.yaml'),
     antigravity: join(home, '.gemini', 'config', 'hooks.json'),
@@ -935,6 +1064,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const opencodeDir = resolve(flag('--opencode-dir') ?? (process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode')))
   const openclawDir = resolve(flag('--openclaw-dir') ?? (process.env.OPENCLAW_STATE_DIR || join(home, '.openclaw')))
   const deepseekDir = resolve(flag('--deepseek-dir') ?? (process.env.DSH_HOME || join(home, '.dsh')))
+  // The host folder this setup used, for each host with a folder flag of its own, so an update finds it again (#1785).
+  const hostDirs: Record<string, string> = {
+    codex: dirname(configs.codex!), grok: dirname(dirname(configs.grok!)), hermes: hermesDir,
+    opencode: opencodeDir, openclaw: openclawDir, deepseek: deepseekDir,
+  }
+  const hostDir: string | undefined = Object.hasOwn(hostDirs, agent) ? hostDirs[agent] : undefined
   const skill = join(home, '.agents', 'skills', 'agent-board', 'SKILL.md')
   // The sidecar's own record (see runSidecarOnly): where it exists, this install keeps and removes those files too.
   const sidecarRecord = join(root, 'install-antigravity-sidecar.json')
@@ -1055,6 +1190,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // Read once and taken out of the environment: no board run started from here names its own copy the same.
     const suppliedQueueId = process.env.AGENT_BOARD_HOOK_QUEUE_ID
     delete process.env.AGENT_BOARD_HOOK_QUEUE_ID
+    // The hook worker writes this run's output to the agent and accepts its hand-over after that write (#1886); read once and
+    // taken out of the environment, so no board run started from here hands its accept to a worker that is not there.
+    const workerAccepts = process.env[HOOK_ACCEPTS_ENV] === '1'
+    delete process.env[HOOK_ACCEPTS_ENV]
     const queueId = typeof suppliedQueueId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(suppliedQueueId) ? suppliedQueueId : undefined
     const value = flag('--hook-deadline')
     const suppliedDeadline = value === undefined ? Infinity : Number(value)
@@ -1117,7 +1256,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const status = flag('--state') ?? payload.state
       if (mode === '--agent-status' && !['working', 'waiting', 'ended'].includes(String(status))) throw new Error('INVALID_STATE')
       const event = agent === 'antigravity' && mode === '--agent-status' ? flag('--event') : undefined
-      if (event !== undefined && (event === 'StopWait' ? 'waiting' : statusEvents.antigravity?.[event]) !== status) throw new Error('INVALID_EVENT_STATE')
+      if (event !== undefined && (event === 'StopWait' || event === 'StopHold' ? 'waiting' : statusEvents.antigravity?.[event]) !== status) throw new Error('INVALID_EVENT_STATE')
       // Classify before Cursor's adapter drops prompt text; retain lifecycle
       // ordering without treating a board lookup as an answer to the question.
       const isPromptLike = isPromptEvent(raw) || raw.prompt_submitted === true
@@ -1139,10 +1278,19 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const message = typeof raw.last_assistant_message === 'string' ? raw.last_assistant_message : typeof raw.lastAssistantMessage === 'string' ? raw.lastAssistantMessage : typeof hermesReply === 'string' ? hermesReply : ''
       const hasResponse = agent === 'codex' && raw.hook_event_name === 'Stop' && message.trim() !== ''
         || agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' && typeof raw.text === 'string' && raw.text.trim() !== ''
-      const question = mode === '--codex-event' && agent === 'codex' && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
+      const question = mode === '--codex-event' && (agent === 'codex' || agent === 'openclaw') && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
         : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
           : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
             : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
+      // The one tool input a Codex approval keeps (#1798): the command and its description, with secrets and the home folder
+      // masked before they are queued or written. Any other field of the tool input is dropped, as before.
+      const toolInput = typeof raw.tool_input === 'object' && raw.tool_input !== null && !Array.isArray(raw.tool_input) ? raw.tool_input as Json : {}
+      const approvalWords: Json = agent === 'codex' && mode === '--codex-event' && raw.hook_event_name === 'PermissionRequest' && typeof toolInput.command === 'string'
+        ? {
+            approval_command: maskedWords(toolInput.command, home, process.platform === 'win32', 2000),
+            ...(typeof toolInput.description === 'string' ? { approval_description: maskedWords(toolInput.description, home, process.platform === 'win32', 500) } : {}),
+          }
+        : {}
       const antigravityTitle = mode === '--agent-status' && agent === 'antigravity'
         ? resolveAntigravityTitle(session, raw.transcriptPath, raw.artifactDirectoryPath, home)
         : null
@@ -1157,7 +1305,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           ...(hasResponse ? { has_response: true } : {}),
           // The end of a `codex exec` run the board started for a Codex app conversation (#557), told by the board's mark.
           ...(agent === 'codex' && payload.hook_event_name === 'SessionEnd' && env[BACKGROUND_TURN_ENV] === '1' ? { background_turn: true } : {}),
+          // The daemon's unload of a thread (#2037), told from an in-process end by what is in the hook's environment.
+          ...(agent === 'codex' && payload.hook_event_name === 'SessionEnd' && Boolean(env[CODEX_DAEMON_ENV]) ? { daemon_end: true } : {}),
           ...(question === null ? {} : { question }),
+          ...approvalWords,
         } : {
           ...(antigravityTitle === null ? {} : antigravityTitle),
           ...(question === null ? {} : { question }),
@@ -1168,8 +1319,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // The OpenCode process this event ran under (#1595), only for this process's own event from the hook worker.
     // The Codex terminal (#1092): only a live opening event from the hook walks to it, and only on Linux.
     const isLiveHook = current !== undefined && flag('--hook-deadline') !== undefined
+    // The connector's Codex worker (#1838) only delivers: the reporter beside it writes the session's block, so this run
+    // takes no lock, applies no event and walks to no terminal. A run with no deadline is never a live hook, so it is no delivery.
+    const isDeliverOnly = agent === 'codex' && mode === '--codex-event' && args.includes('--deliver-only') && isLiveHook
     const codexEventName = agent === 'codex' && mode === '--codex-event' ? String(current?.payload.hook_event_name ?? '') : undefined
-    const liveClaim = !isLiveHook ? null
+    const liveClaim = !isLiveHook || isDeliverOnly ? null
       : agent === 'opencode' ? hookParentClaim(process.env.AGENT_BOARD_HOOK_PARENT, readingHostHash())
         : codexEventName === 'SessionStart' || codexEventName === 'UserPromptSubmit' ? codexProcessClaim() : null
     // A Codex opening event keeps what its walk found, so a replay from the pending queue applies the same record.
@@ -1238,12 +1392,38 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const isLockedRename = process.platform === 'win32' && failure?.code === 'EPERM' && failure.syscall === 'rename' && typeof failure.dest === 'string' && resolve(failure.dest) === progress && isWritable()
       return failure?.code === 'EBUSY' || failure?.code === 'EAGAIN' || isLockedRename || error instanceof Error && error.message === 'LOCK_BUSY'
     }
-    const withdrawRunBlock = (owner: string): void => {
-      const before = readBytes(progress)
-      if (before === null) return
-      const next = Buffer.from(dropCodexBlock(before.toString('latin1'), owner), 'latin1')
-      if (!next.equals(before)) atomic(progress, next, checkDeadline)
+    // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock: read
+    // the file again just before the replace and after it, and change the fresh bytes when it moved, so
+    // their write survives. Marking and withdrawing are idempotent, and checkDeadline bounds the retries.
+    const rewriteRunBlock = (change: (text: string) => string): void => {
+      const changed = new Error('PROGRESS_CHANGED')
+      let hasRaced = false
+      for (;;) {
+        checkDeadline()
+        const before = readBytes(progress)
+        if (before === null) return
+        const next = Buffer.from(change(before.toString('latin1')), 'latin1')
+        if (next.equals(before)) return
+        // Test-only seam: lands one line from another writer between this read and the replace.
+        const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE
+        if (racing !== undefined && !hasRaced) {
+          hasRaced = true
+          writeFileSync(progress, Buffer.concat([before, Buffer.from(racing, 'latin1')]))
+        }
+        try {
+          atomic(progress, next, () => {
+            checkDeadline()
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
+          })
+        } catch (error) {
+          if (error === changed) continue
+          throw error
+        }
+        if ((readBytes(progress) ?? Buffer.alloc(0)).equals(next)) return
+      }
     }
+    const withdrawRunBlock = (owner: string): void => rewriteRunBlock(text => dropCodexBlock(text, owner))
+    const markRunBlock = (owner: string): void => rewriteRunBlock(text => markCodexRunBlock(text, owner))
     let isFirstSessionEvent = false
     let reportCut = 0
     let reportDropped = 0
@@ -1277,18 +1457,23 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (mode !== '--codex-report' && original !== null && sourceAt < (original.appliedAt ?? Date.parse(original.updated))) {
         const signal = cleanSignal(run)
         // A newer explicit person statement is never undone by older run proof.
-        if (signal === undefined || !isStrongRun(signal) || isStrongRun(original) || original.origin === 'person' && original.isWeak !== true) return original
-        // Origin proof can arrive late without reopening an older lifecycle event.
-        const { isWeak: _isWeak, ...kept } = original
+        // A strong record with no parent still takes a late proof that names one (#2272).
+        if (signal === undefined || !isStrongRun(signal) || isStrongRun(original) && (original.parent !== undefined || signal.parent === undefined) || original.origin === 'person' && original.isWeak !== true) return original
+        // Origin proof can arrive late without reopening an older lifecycle event. A hint's parent was a guess.
+        const { isWeak: _isWeak, parent: _parent, ...kept } = original
         const report = { ...kept, origin: 'run' as const, ...(signal.parent === undefined ? {} : { parent: signal.parent }) }
-        withdrawRunBlock(owner)
+        // A run that names no parent keeps its block, marked as a run, so it counts with the background runs.
+        if (signal.parent === undefined) markRunBlock(owner)
+        else withdrawRunBlock(owner)
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
       const history = agent === 'codex' && mode === '--codex-report' && original === null ? findSessionFile(dirname(configs.codex!), session) : null
       const meta = history === null ? null : readSessionMeta(history, session)
       const origin = withSignal(original, cleanSignal(run) ?? (meta === null ? undefined : codexSignal(true, history, meta)))
-      const isRun = isStrongRun(origin)
+      // A run another session started writes no block: its parent's row counts it. A run that names
+      // no parent writes one, marked as a run, and shows in the Background runs line (#2272).
+      const isRun = isStrongRun(origin) && origin.parent !== undefined
       const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
       const text = bytes.toString('utf8')
       const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
@@ -1356,8 +1541,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           : 'report' as const,
       } : base
       const priorActivity = previous?.activity ?? []
-      // Only a weak hint needs a parent; a strong run keeps its record without a block.
-      const parent = origin.origin !== 'run' ? undefined : isRun ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+      // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
+      const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
       const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
       const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
       const directory = agent === 'codex' && mode === '--codex-event' && name !== ''
@@ -1416,7 +1601,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         // A lazy history file can prove that a block written from a hint is a run.
         // Once the record is strong, later reports still never read the board.
         saveFullText()
-        if (original !== null && !isStrongRun(original)) withdrawRunBlock(owner)
+        if (original !== null && (!isStrongRun(original) || original.parent === undefined)) withdrawRunBlock(owner)
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
@@ -1431,7 +1616,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
           : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
       const namedHostOnly = named === null ? namedHost : null
-      if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
+      if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
         if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
         return report
       }
@@ -1520,8 +1705,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           const token = marked?.token ?? appendTurnStart(messages, 'antigravity', current.session)
           turnSeq = startSeq(messages, 'antigravity', current.session, token)
         } else if (marked?.token === undefined && marked?.none !== true) {
-          // A Stop the worker did not mark, or could not append, ends the turns before the size it read first.
-          appendTurnStop(messages, 'antigravity', current.session, marked?.size)
+          // A Stop the worker did not mark, or could not append, ends the turns before the size it read first. It carries
+          // that worker's token, so that worker's end mark is its own (#1890).
+          appendTurnStop(messages, 'antigravity', current.session, marked?.size, marked?.id)
         }
       } catch {}
     }
@@ -1589,11 +1775,16 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         atomic(offsetFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)
       } catch {}
     }
-    if (mode === '--agent-status' && agent === 'antigravity' && current?.event === 'StopWait') {
+    if (mode === '--agent-status' && agent === 'antigravity' && (current?.event === 'StopWait' || current?.event === 'StopHold')) {
       const delivered = await deliverAntigravityStopWait({
-        session: current.session, raw, progress, home, root, hookDeadline, s, hash, readLocal, atomic, checkDeadline,
-      })
+        session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline,
+      }, current.event === 'StopHold')
       if (!delivered) output({})
+      return true
+    }
+    // Grok's Stop hold (#1404): a second Stop command of the same hook list; it writes no row, the reporter before it did.
+    if (mode === '--agent-status' && agent === 'grok' && current !== undefined && flag('--event') === 'StopHold') {
+      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline })
       return true
     }
     if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)
@@ -1601,6 +1792,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     let processed = 0
     let report: CodexReport | undefined
     for (;;) {
+      // Delivery reads the mailbox and the ACK only (deliverTurnEvent): no block is written, so no board file is held here.
+      if (isDeliverOnly) break
       try {
         checkDeadline()
         report = withLocalLock(`${progress}.agent-board-lock`, () => {
@@ -1708,14 +1901,16 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const event = String(agent === 'antigravity' ? current.event ?? '' : raw.hook_event_name ?? raw.hookEventName ?? '')
     const isStart = current.event === 'SessionStart'
     const isFirst = current.event === 'PreInvocation' && (raw.invocationNum === 0 || isFirstSessionEvent)
-    const base = agent === 'codex' ? codexStartNote(raw, current.run, session, progress, s) : agent === 'antigravity' && (isStart || isFirst) ? s.localAgentAntigravityContext(boardRun(process.argv[1] ?? script, [
+    const base = agent === 'codex' ? isDeliverOnly ? null : codexStartNote(raw, current.run, session, progress, s) : agent === 'antigravity' && (isStart || isFirst) ? s.localAgentAntigravityContext(boardRun(process.argv[1] ?? script, [
       '--codex-report', '--agent', 'antigravity', '--session', session,
       '--progress-file', progress, '--home', home, '--data-dir', root,
     ])) : null
     if (await deliverTurnEvent({
-      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq,
+      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq, workerAccepts, isDeliverOnly,
       hash, readLocal, atomic, checkDeadline, hereNames,
     })) return true
+    // A delivery that had nothing to hand over has nothing to print: the host reads no note from a run that wrote no block.
+    if (isDeliverOnly) return true
     if (mode === '--codex-report' && planInput !== undefined) return true
     if (mode === '--codex-report') output({ session, block: hash(`${agent}:${session}`).slice(0, 8), state: report!.state, updated: report!.updated, progress, cut: reportCut, dropped: reportDropped })
     else if (agent === 'cursor') output(raw.hook_event_name === 'sessionStart' ? { env: { AGENT_BOARD_SESSION_ID: session, AGENT_BOARD_AGENT: agent } } : {})
@@ -1774,6 +1969,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // rewriting a command would drop the approval its host bound to it (#1662). Every path asked
   // about here comes from setup's own records, so it was a working Node by any name when written.
   const keptNodes = new Map<string, boolean>()
+  let needsNodeProbe = false
   const isKeptNode = (path: string): boolean => {
     if (!isAbsolute(path)) return false
     const known = keptNodes.get(path)
@@ -1784,9 +1980,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         if (!kept.isFile()) return false
         if (kept.ino > 0n && kept.dev === running.dev && kept.ino === running.ino) return true
       } catch { return false }
+      if (isInspectOnly) {
+        if (realOf(path) === realOf(process.execPath)) return true
+        needsNodeProbe = true
+        return true
+      }
       // Another program in that place is not kept. A probe that runs out of time keeps it, so a
-      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM.
-      const probe = spawnSync(path, ['-p', 'process.release.name'], { encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
+      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM. This is the one start
+      // allowed before the yes (`beforeYes`): its path is setup's own record, and it runs from the data folder with a built PATH (#2215).
+      const probe = startProgramSync(path, ['-p', 'process.release.name'], { beforeYes: 'recorded-node', encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
       if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return true
       return probe.error === undefined && probe.status === 0 && probe.stdout.trim() === 'node'
     }
@@ -1852,7 +2054,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const eventCommand = isPowerShellHost ? windowsHookCommand(argv, quote, hostNode) : isQuoteFreeHost ? antigravityCommand(argv, true, quote, hostNode) : argv.map(quote).join(' ')
     // The plan mirror's group carries its tool matcher on the group, not on the hook inside it.
     const matcher = planEvents[agent]?.event === event ? planEvents[agent].matcher : undefined
-    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }] }
+    // Grok's Stop hold (#1404) is a second command in the same Stop list, after the reporter: Grok runs them one at a time, in order.
+    const hold = agent === 'grok' && event === 'Stop' ? [{ type: 'command', command: hookArgs('StopHold', 'waiting').map(quote).join(' '), timeout: hostHookTimeout(agent, 'StopHold') }] : []
+    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }, ...hold] }
     if (hooks[event] !== undefined && !Array.isArray(hooks[event])) throw new Error('INVALID_HOOK_GROUP')
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]
@@ -2209,7 +2413,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     else if (remove && isReadable && isEmptyCreatedConfig) changes.push({ file: nativeConfig, action: 'remove' })
     else if (!isHeld && !isConfigKept && (agent === 'deepseek' || agent === 'hermes' ? initial(nativeConfig) !== nextConfigText : !isSame(hookConfig, nextConfig))) changes.push({ file: nativeConfig, action: initial(nativeConfig) === null || hasMissingGroup ? 'create' : 'update' })
   }
-  if (!remove && readLocal(progress) === null) { before.set(progress, NO_PATH); changes.push({ file: progress, action: 'create' }) }
+  // Doctor reads the shared progress contents once, during the crash check.
+  if (!remove && (local?.inspectSetup === undefined ? readLocal(progress) === null : !existsSync(progress))) {
+    before.set(progress, NO_PATH)
+    changes.push({ file: progress, action: 'create' })
+  }
   const createdDirs = new Set(Array.isArray(loaded.createdDirs) ? loaded.createdDirs.filter((value): value is string => typeof value === 'string') : [])
   const folderKey = (folder: string): string => process.platform === 'win32' ? resolve(folder).toLowerCase() : resolve(folder)
   const isBelow = (folder: string, parent: string): boolean => folderKey(folder).startsWith(`${folderKey(parent)}${process.platform === 'win32' ? '\\' : '/'}`)
@@ -2242,46 +2450,64 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
     : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
   // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
-  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
-  // Whether the record itself is rewritten, decided from the record as the plan found it, before any Codex starts:
-  // an approval an update's trust read adds is the update's own, so it does not count here. A repair that only
-  // rewrites the record — compacted JSON, or a missing final newline — reads no trust through a program found
-  // on PATH, as a repair with other pending changes reads none (round-4 P1, #1806).
-  const approvalBeforeRead = agent !== 'codex' && agent !== 'hermes' ? {} : loaded.approved === true || args.includes('--hooks-approved') ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
-  const isRecordRewrite = remove ? initial(manifestFile) !== null : initial(manifestFile) !== manifestText(approvalBeforeRead)
-  // Whether the host trusts the board's hooks now, as an update reads it before it asks (#1314): Hermes from its trust
-  // file, Codex from Codex itself, never from config.toml. A Codex setup cannot ask is 'unknown', never trusted.
+  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval, ...(agent === 'codex' && loaded.codexTrust !== undefined ? { codexTrust: loaded.codexTrust } : {}) }, null, 2)}\n`
+  // Whether the host trusts the board's hooks now, as an update reads it (#1314): Hermes from its trust file, Codex from
+  // Codex itself after the person's yes, or before it from the record an earlier yes left (#2212). Else 'unknown', never trusted.
   const hermesTrust = (): boolean | 'unknown' => {
     const approvals = readAllowlist(initial(allowlistFile), isUnreadable(allowlistFile))
     // An entry the person removed is not asked about, as for Codex; with every entry removed there is nothing left to approve.
     const recordedHooks = Object.entries(object(manifest.groups.hooks ?? {})), wanted = recordedHooks.filter(([event]) => !removedByPerson.has(event))
     return approvals === null ? 'unknown' : recordedHooks.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
   }
+  // Codex's trust as the files show it, before any program starts (#2212): the hashes Codex reported to the last yes that asked
+  // it, recorded with the Codex it asked, the bytes of hooks.json and what that program is (codexIdentity). All still as
+  // recorded, and config.toml holding each hash as trusted_hash of a hook not turned off: trusted. Anything missing, unreadable
+  // or different is 'unknown', never untrusted: only Codex can say no. Codex's hash is never computed here, only compared.
+  const recordedTrust = (): true | 'unknown' => {
+    try {
+      const record = object(loaded.codexTrust)
+      const hooks = object(record.hooks)
+      const pairs = Object.entries(hooks)
+      if (typeof record.codex !== 'string' || !isAbsolute(record.codex) || typeof record.hooksJson !== 'string' || pairs.length === 0 || pairs.length !== Object.keys(manifest.groups).length || pairs.some(([, one]) => typeof one !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(one))) return 'unknown'
+      // Codex's keys name the hooks.json they are for: a home moved elsewhere keeps the bytes and the hashes, but not the keys.
+      if (record.hooksFile !== resolve(config)) return 'unknown'
+      // The record speaks only for the Codex setup uses now (selectCodex, as setup-agent.mjs picks it): the same file, and still
+      // the same program by codexIdentity. Another one named, or PATH's once the recorded one cannot run, may hash otherwise.
+      const selected = selectCodex({ named: args.includes('--codex-bin') ? flag('--codex-bin') : undefined, recorded: record.codex })
+      if (selected === undefined || realOf(selected) === null || realOf(selected) !== realOf(record.codex)) return 'unknown'
+      const now = codexIdentity(selected)
+      const hooksText = readBytes(config)
+      if (hooksText === null || hash(hooksText) !== record.hooksJson || now === undefined || !isSame(now, record.program)) return 'unknown'
+      const bytes = readBytes(trustConfig)
+      if (bytes === null || !isPlain(bytes)) return 'unknown'
+      const states = codexHookStates(bytes.toString('utf8'))
+      return pairs.every(([key, one]) => states.get(key)?.hash === one && states.get(key)?.enabled !== false) ? true : 'unknown'
+    } catch { return 'unknown' }
+  }
+  // Both uses ask this one question (#2212): the record holds for the Codex setup uses now, and this plan leaves hooks.json as it
+  // is. A plan that rewrites hooks.json gives Codex definitions it has not seen, so the trust is then unknown.
+  const isTrustKept = (): boolean => recordedTrust() === true && !changes.some(change => change.file === nativeConfig)
   let trustNow: boolean | 'unknown' | undefined
-  // A plain setup preview asks the same of Codex (--read-trust, #1799), so its next steps name the trust step only when needed.
-  // A plan setup skips for a conflict is never asked about: setup did not start Codex for one before.
-  const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
-  if (isTrustRead && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
-    // A preview reads Codex's trust only through a path the person named, or through a Codex found on PATH when the
-    // whole plan writes nothing: an unchanged install, where the doctor already started one. A repair that only
-    // rewrites the record counts as writing: the record is added to the plan below, after this read, so the gate
-    // checks it above, before any Codex starts (round-4 P1, #1806). With pending changes and no named path there
-    // is no read, so the trust step stays: starting a PATH-found program before the person's yes, for a repair,
-    // is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged. The well-known-location
-    // discovery runs only for a plain preview: in an update it would return a trust the approval step cannot run,
-    // since setup never learns the path (round-4 P1, #1806; Greptile, "Update promises an unavailable approval").
-    // The doctor's discovery accepts only an npm-shaped codex.cmd; an unchanged install reads through any Codex on
-    // PATH, as setup's --codex-bin pass-through did before this change — a plain codex.cmd shim answers the read,
-    // and without the fallback the preview lists the approval and asks again (#1806, Windows CI).
-    let discovered: string | undefined
-    if (agent === 'codex' && changes.length === 0 && !isRecordRewrite) {
-      if (!isUpdate) {
-        try { discovered = discoverCodexBinary() } catch { discovered = undefined }
+  // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
+  let codexVersion: string | null | undefined, daemonVersion: string | null | undefined
+  // An update's preview starts no program before the person's yes (#2195): Codex's trust is read only when setup says the yes
+  // came (--read-trust), through the one Codex it named (--codex-bin), and is otherwise not known. Hermes's is a file.
+  if (isUpdate && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
+    const executable = args.includes('--read-trust') ? flag('--codex-bin') : undefined
+    try {
+      if (agent === 'hermes') trustNow = hermesTrust()
+      else if (!executable) trustNow = isTrustKept() ? true : 'unknown'
+      else {
+        const read = await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)
+        trustNow = read.hooks.every(hook => hook.trust === 'trusted')
+        codexVersion = read.codexVersion
       }
-      if (discovered === undefined) discovered = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
+    } catch (error) {
+      trustNow = 'unknown'
+      codexVersion = codexVersionOfError(error)
     }
-    const executable = flag('--codex-bin') ?? discovered
-    try { trustNow = agent === 'hermes' ? hermesTrust() : executable ? (await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)).hooks.every(hook => hook.trust === 'trusted') : 'unknown' } catch { trustNow = 'unknown' }
+    // The running daemon, through the same Codex this read reached (#2038).
+    if (codexVersion !== undefined) daemonVersion = await daemonVersionThrough(executable, dirname(configs.codex!))
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2342,12 +2568,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     hooks: [...new Set([...wasHooks.keys(), ...nowHooks.keys()])].filter(event => !isSame(wasHooks.get(event) ?? [], nowHooks.get(event) ?? [])).map(event => ({ event, before: wasHooks.get(event) ?? [], after: nowHooks.get(event) ?? [] })),
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
-  // What a plain preview read (#1799): Codex trusts the hooks now and this plan leaves their definitions as they are, so the
-  // trust holds after the apply. A plan that rewrites hooks.json gives Codex definitions it has not seen: that is unknown.
-  const previewTrust = isUpdate || trustNow === undefined ? undefined
-    : trustNow === true ? (changes.some(change => change.file === nativeConfig) ? 'unknown' : 'kept') : trustNow === false ? 'untrusted' : 'unknown'
+  // A plain setup's preview (#1799, #2212): the trust holds after the apply when isTrustKept says so, as for an update.
+  const previewTrust = agent !== 'codex' || remove || isUpdate || mode !== '--codex-setup' ? undefined : isTrustKept() ? 'kept' : 'unknown'
+  // The Codex the last yes asked, which setup takes after --codex-bin and before PATH (#2212).
+  // A record of another shape names no Codex: it only makes the trust unknown (recordedTrust), never stops setup.
+  const trustRecord = loaded.codexTrust !== null && typeof loaded.codexTrust === 'object' && !Array.isArray(loaded.codexTrust) ? loaded.codexTrust as Json : {}
+  const codexRecorded = agent === 'codex' && !remove && typeof trustRecord.codex === 'string' && isAbsolute(trustRecord.codex) ? trustRecord.codex : undefined
   const plan = {
-    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }), ...(previewTrust === undefined ? {} : { previewTrust }),
+    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
+    ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
+    // setup's Codex line names it against the version messages from the board need (#2038).
+    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }),
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }
@@ -2370,10 +2601,31 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (agent !== 'codex' || conflicts.length || changes.length || readLocal(manifestFile) === null) throw new Error('OWNED_CODEX_INSTALL_REQUIRED')
     const executable = flag('--codex-bin')
     if (!executable) throw new Error('CODEX_BINARY_REQUIRED')
+    const hooksBefore = readBytes(config), programBefore = codexIdentity(executable)
     const result = await trustCodex(executable, config, manifest.groups, args.includes('--apply'))
-    if (args.includes('--apply')) markApproved()
+    if (args.includes('--apply')) {
+      // The hashes Codex reported for hooks it now trusts, with the Codex asked and the hooks.json it read, so the next setup can
+      // tell an unchanged install from files alone (#2212). A hooks.json or a Codex that changed during the read (an upgrade in
+      // place) records nothing: the answer may be the old program's.
+      const hooksAfter = readBytes(config)
+      const program = codexIdentity(executable)
+      const isRecorded = isAbsolute(executable) && program !== undefined && isSame(program, programBefore) && hooksBefore !== null && hooksAfter !== null && hooksBefore.equals(hooksAfter) && result.hooks.length > 0
+        && result.hooks.every(hook => (result.applied || hook.trust === 'trusted') && /^sha256:[a-f0-9]{64}$/.test(hook.hash))
+      const codexTrust = isRecorded ? { codex: executable, program, hooksFile: resolve(config), hooksJson: hash(hooksBefore!), hooks: Object.fromEntries(result.hooks.map(hook => [hook.key, hook.hash])) } : undefined
+      if (loaded.approved !== true || !isSame(loaded.codexTrust, codexTrust)) withInstallLock(home, () => {
+        if (!isAsPlanned(manifestFile)) throw new Error('INSTALL_CHANGED')
+        const { codexTrust: _was, ...rest } = loaded
+        put(manifestFile, `${JSON.stringify({ ...rest, approved: true, ...(codexTrust === undefined ? {} : { codexTrust }) }, null, 2)}\n`)
+      })
+    }
     if (local) output(result)
-    else process.stdout.write(codexTrustOutput(result, s, args.includes('--json'), home))
+    else if (args.includes('--json')) process.stdout.write(codexTrustOutput(result, s, true, home))
+    else {
+      // The trust step is where a first setup, which reaches no Codex before it (#1806), first hears the version (#2038).
+      const daemonVersion = result.codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(config))
+      const versions = codexVersionLines({ codexVersion: result.codexVersion, daemonVersion }, s.localSummary)
+      process.stdout.write(codexTrustOutput(result, s, false, home) + versions.map(line => `${line}\n`).join(''))
+    }
     return true
   }
   if (mode === '--hermes-trust') {
@@ -2398,42 +2650,92 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     output({ mode: 'trust', agent, file: allowlistFile, entries: wanted.map(([event, command]) => ({ event, command, trusted: isApplied || !missing.some(one => one[0] === event) })), changes: missing.length, ...(isApplied ? { applied: true } : {}) })
     return true
   }
+  // Only the versions, read-only, for setup's line after it applied (#2038): the program's and the running daemon's. No hook is
+  // listed, so a hook turned off cannot hide them, as it would end the doctor's own read through a named Codex.
+  if (mode === '--codex-version') {
+    const executable = agent === 'codex' ? codexProgram(flag('--codex-bin')) : undefined
+    const codexHome = dirname(configs.codex!)
+    const codexVersion = executable === undefined || !isAbsolute(executable) ? undefined : await readCodexVersion(executable, codexHome)
+    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, codexHome)
+    output({ agent, ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }) })
+    return true
+  }
+  const connectorContext = (connectorProgress: string, codexCommands?: readonly string[]) => {
+    const connectorFolder = dirname(connectorProgress)
+    return {
+      home, sep, isWindows: process.platform === 'win32',
+      script: join(connectorFolder, `progress-report.${process.platform === 'win32' ? 'ps1' : 'sh'}`), inbox: join(connectorFolder, 'progress-inbox'),
+      codexHome: dirname(configs.codex!), grokHome: dirname(dirname(configs.grok!)), hermesHome: hermesDir,
+      openclawHome: openclawDir, opencodeHome: opencodeDir, board: join(connectorFolder, 'agent-board.mjs'),
+      node: process.execPath, progress: connectorProgress, codexCommands,
+      ...(typeof hermesConnected === 'string' && isAbsolute(hermesConnected) ? { previousProgress: hermesConnected } : {}),
+    }
+  }
   if (mode === '--codex-doctor') {
     const installed = conflicts.length === 0 && changes.length === 0 && readLocal(manifestFile) !== null
+    if (local?.inspectSetup !== undefined) {
+      const connector = local.connector
+      if (connector === undefined) {
+        local.inspectSetup({ installed: installed && needsNodeProbe ? null : installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : {}) })
+      } else {
+        const connectedPath = (agent === 'hermes' ? connector.hermesProgress : undefined) ?? connector.connectedProgress ?? progress
+        const ctx = connectorContext(connectedPath, connector.codexCommands?.[configs.codex!])
+        const hooks = agentHooks(ctx).filter(one => one.agent === agent && one.label !== '')
+        let needsWorker = agent === 'codex' || agent === 'hermes'
+        const isConfigured = hooks.length > 0 && hooks.every(hook => {
+          const text = readLocal(hook.file)
+          if (text === null) return false
+          const now = withoutBom(text)
+          if (agent === 'antigravity' && !hasInstallerAntigravityHook(now)) needsWorker = true
+          return hook.edit(now, false) === now
+        })
+        const dir = dirname(connectedPath)
+        const board = readLocal(join(dir, 'agent-board.mjs'))
+        const reporter = readLocal(join(dir, `progress-report.${process.platform === 'win32' ? 'ps1' : 'sh'}`))
+        const worker = needsWorker ? statSync(join(dir, HOOK_WORKER), { throwIfNoEntry: false }) : undefined
+        const isInstalled = isConfigured && Boolean(board) && Boolean(reporter) && (!needsWorker || worker !== undefined && worker.isFile() && worker.size > 0)
+        let connectorTrust: boolean | 'unknown' | undefined
+        if (isInstalled && agent === 'hermes') {
+          const approvals = readAllowlist(initial(allowlistFile), isUnreadable(allowlistFile))
+          connectorTrust = approvals === null ? 'unknown' : connectorHermesEvents(ctx).every(([event, command]) =>
+            approvals.list.some(entry => entry.event === event && entry.command === command))
+        }
+        local.inspectSetup({ installed: isInstalled, hermesTrust: connectorTrust })
+      }
+      return true
+    }
     const configToml = join(dirname(configs.codex!), 'config.toml')
     const explicitBin = flag('--codex-bin')
-    const executable = installed && agent === 'codex' ? (explicitBin ?? discoverCodexBinary()) : undefined
-    let host: { hooks: { trust: string }[] } | null = null
+    const executable = !isInspectOnly && installed && agent === 'codex' ? codexProgram(explicitBin) : undefined
+    let host: { hooks: { trust: string }[]; codexVersion: string | null } | null = null
+    // The version Codex named, kept when only its hook check failed afterwards (#2038).
+    let codexVersion: string | null | undefined
     if (executable) {
       if (explicitBin) {
         host = await trustCodex(executable, config, manifest.groups, false)
       } else {
         try {
           host = await trustCodex(executable, config, manifest.groups, false)
-        } catch {
+        } catch (error) {
           host = null
+          codexVersion = codexVersionOfError(error)
         }
       }
     }
+    if (host) codexVersion = host.codexVersion
+    // The daemon the receiver delivers through, asked only once this check has reached the Codex program (#2038).
+    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(configs.codex!))
     let hooksTrusted: boolean | 'unknown' = 'unknown'
     if (agent === 'hermes' && installed) hooksTrusted = hermesTrust()
     if (host) {
       hooksTrusted = host.hooks.every(hook => hook.trust === 'trusted')
     } else if (installed && agent === 'codex') {
-      hooksTrusted = inspectCodexConfigToml(configToml)
+      hooksTrusted = isInspectOnly ? codexTrustFromToml(readLocal(configToml) ?? '') : inspectCodexConfigToml(configToml)
     }
     // /progress connect may have hooked the host instead, or left only its skill (#285).
     // Exact Hermes attribution needs the connection's actual data path even in this read-only check.
     const connectorProgress = typeof connected === 'string' && isAbsolute(connected) ? connected : progress
-    const connectorFolder = dirname(connectorProgress)
-    const connectedHooks = agentHooks({
-      home, sep: process.platform === 'win32' ? '\\' : '/', isWindows: process.platform === 'win32',
-      script: join(connectorFolder, `progress-report.${process.platform === 'win32' ? 'ps1' : 'sh'}`), inbox: join(connectorFolder, 'progress-inbox'),
-      codexHome: dirname(configs.codex!), grokHome: dirname(dirname(configs.grok!)), hermesHome: hermesDir,
-      openclawHome: openclawDir, opencodeHome: opencodeDir, board: join(connectorFolder, 'agent-board.mjs'),
-      node: process.execPath, progress: connectorProgress,
-      ...(typeof hermesConnected === 'string' && isAbsolute(hermesConnected) ? { previousProgress: hermesConnected } : {}),
-    })
+    const connectedHooks = agentHooks(connectorContext(connectorProgress))
     const hasConnectHook = connectedHooks.some(one => {
       if (one.agent !== agent || one.label === '') return false
       const original = readLocal(one.file)
@@ -2447,7 +2749,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const skills = [...Object.keys(files).filter(file => file.endsWith('SKILL.md') && (file !== skill || BOARD_FOR.skills!.includes(agent))), ...connectedHooks.filter(one => one.label === '' && BOARD_FOR[one.agent]?.includes(agent)).map(one => one.file)]
     const reportHook = installed ? 'installer' : hasConnectHook ? 'connect' : 'none'
     const isSkillOnly = reportHook === 'none' && skills.some(file => readLocal(file) !== null)
-    const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook, ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
+    const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook,
+      // What the Codex this check reached names itself, against the version messages from the board need (#2038).
+      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
     if (args.includes('--json')) output(result)
     // Name the Codex this check just reached: on Windows, command -v and where.exe's first line can be an npm shim that cannot start.
     else {

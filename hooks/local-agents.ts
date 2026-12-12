@@ -66,14 +66,15 @@ export const lifecycleCapability = (_agent: LocalAgent): string => 'adapter-inst
 
 // Antigravity groups events under a named definition, rather than hooks.<event>.
 // Stop ends an execution loop, not the conversation. No session-end event is invented.
-// Route H (#1841) runs a second sequential Stop command (`StopWait`, 30 s) after the 3 s reporter.
+// Route H (#1841) runs a second sequential Stop command after the 3 s reporter: `StopHold` (#2045), which holds a turn that
+// ended on a question for hours, so an answer given late still goes in. A config written before it runs `StopWait`, 30 s.
 export const antigravityHooks = (command: (event: string, state: string) => string): Record<string, unknown> =>
   Object.fromEntries(Object.entries(statusEvents.antigravity!).map(([event, state]) => [
     event,
     event === 'Stop'
       ? [
           { type: 'command', command: command('Stop', state), timeout: hostHookTimeout('antigravity', 'Stop') },
-          { type: 'command', command: command('StopWait', state), timeout: hostHookTimeout('antigravity', 'StopWait') },
+          { type: 'command', command: command('StopHold', state), timeout: hostHookTimeout('antigravity', 'StopHold') },
         ]
       : [{ type: 'command', command: command(event, state), timeout: hostHookTimeout('antigravity', event) }],
   ]))
@@ -82,13 +83,16 @@ export const antigravityHooks = (command: (event: string, state: string) => stri
 // the board script within the host's limit (#241). The installer and /progress connect write
 // the same commands (#285). Two encoding layers amplify indentation enough to exceed cmd.exe's
 // command limit.
-export const hookCommandArgs = (node: string, home: string, agent: LocalAgent, worker: string, progress: string, event: string, state?: string): string[] => [
+// `isDeliverOnly` (Codex's connector, #1838) makes the worker hand a board message over and read its ACK without
+// writing a progress block: another hook of the same session writes that.
+export const hookCommandArgs = (node: string, home: string, agent: LocalAgent, worker: string, progress: string, event: string, state?: string, isDeliverOnly = false): string[] => [
   node, '--input-type=commonjs', '-e',
   `eval(Buffer.from('${base64(new TextEncoder().encode(hookBootstrap(home, agent).split('\n').map(line => line.trim()).join('\n')))}','base64').toString('utf8'))`,
   worker, '--hook-version', String(HOOK_VERSION), '--hook-event', event,
   planEvents[agent]?.event === event ? '--plan-event' : state === undefined ? '--codex-event' : '--agent-status', '--agent', agent,
   ...(state === undefined ? [] : ['--state', state]),
-  ...(agent === 'antigravity' ? ['--event', event] : []), '--progress-file', progress,
+  ...(agent === 'antigravity' || agent === 'grok' && event === 'StopHold' ? ['--event', event] : []), '--progress-file', progress,
+  ...(isDeliverOnly ? ['--deliver-only'] : []),
 ]
 
 // Decode data only: ownership checks need the worker path inside the direct Windows command.

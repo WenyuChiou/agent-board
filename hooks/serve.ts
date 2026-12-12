@@ -1,27 +1,30 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
 import { groupBoard } from './grouping'
+import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
-import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, themeHead } from './page-look'
+import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
+import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
-import { agentLabel } from './strings'
+import { agentLabel, STRINGS } from './strings'
+import { sha256 } from './sha256'
 import type { Tone } from './palette'
 import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
-import { isLiveAsk, OLDER_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
+import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
-import type { Connection, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
+import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -37,12 +40,15 @@ export type SendMode = 'send' | 'connected' | 'mailbox' | 'open' | 'claude' | 'n
 // isAfterAppQuit: the connection is a Codex desktop app conversation, whose message waits for the app to be quit (#557).
 type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true }
 // isAfterAppQuit: a message to a Codex desktop app conversation, which runs only once the app has let go of it (#557).
+// isCliResume: a message to a closed Codex terminal session, whose resume runs in the background until the receipt (#2037).
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
-type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
+type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
-type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
+type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
-type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean }
+// holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
+// when the person types in agy (`StopHold`).
+type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[]; longHolds?: readonly string[] }
 
 const liveTarget = (agent: string, session: string | undefined, connections: readonly Connection[]): Connection | undefined => {
   const matches = session === undefined ? [] : connections.filter(one => address(one.agent, one.session) === address(agent || 'claude', session))
@@ -53,28 +59,24 @@ const reachable = (agent: string, session: string | undefined, target: AgentTarg
   const found = liveTarget(agent, session, targets)
   return found?.scope === 'mailbox' && target?.isClosed === true ? undefined : found
 }
-// A Codex desktop app turn the receiver said `starting` for runs in the background for as long as the model takes, and the
-// receiver keeps its connection until the receipt is in: while it does, the turn is running, not unconfirmed (#557).
-const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[], now: number): boolean =>
-  one.isAfterAppQuit === true && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
-  && one.claimed > 0 && one.awaitsStart !== true
-  && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.
-export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number): { receipt?: Receipt } => {
-  // A kept question (no live session here) is found by the one message the board sent to answer it; a message
-  // with no such link is no receipt for it. Only the board sets that link, so the question id alone names the
-  // message. On a live question's card, an answer to another question is no receipt for this one (#725), while
-  // a message that answers no question still is.
-  const to = session === undefined ? undefined : address(agent || 'claude', session)
-  const one = to === undefined
-    ? answers === undefined ? undefined : messages.filter(message => message.answers === answers).at(-1)
-    : messages.filter(message => message.to === to && (answers === undefined || message.answers === undefined || message.answers === answers)).at(-1)
+export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = '', waiting: readonly WaitingItem[] = []): { receipt?: Receipt } => {
+  // A kept question (no live session here) is found by the one message the board sent to answer it. On a live question's
+  // card, an answer to another question is no receipt for this one (#725), and a message that answers no question is one
+  // only while its session has this question alone open (hooks/receipt-view.ts, #2150).
+  const one = receiptMessage(messages, agent, session, answers, waiting)
   if (one === undefined) return {}
-  // A claim reads from its stored receipt alone, live connection or not (owner, #1843 answer 2); a Codex app turn the
-  // receiver still holds is the one reading only the page makes.
-  const status = isAppTurnRunning(one, connections, now) ? 'accepted' : one.status
-  const shown = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
-  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+  // A claim reads from its stored receipt alone (owner, #1843 answer 2); a running background turn keeps `holdUntil` in
+  // the store while its receiver holds it, so `viewedStatus` reads it identically on every surface (#2221).
+  const status = viewedStatus(one, now)
+  const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
+  // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
+  // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
+  // routeLine: the line a task row shows above its receipt; a reason that line already names is not said twice.
+  const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
+  const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
+  const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
+  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -96,40 +98,69 @@ const sessionRows = (value: unknown, found: Record<string, unknown>[] = [], seen
   return found
 }
 // Conflicting rows cannot establish a session's state, even if one happens to appear first.
-export const sessionState = (view: View, agent: string, session: string): RowState | undefined => {
-  const name = agent || 'claude'
-  const states = sessionRows(view)
-    .filter(one => ((one.agent as string | undefined) || 'claude') === name && one.nativeSession === session)
-    // A task row has steps; a question has only the state its session was in when it asked.
-    .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
-  return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+// The view is walked once, and each session's rows are kept under its agent and id (#2143): walking the
+// whole view for every row made a board of a few hundred rows spend most of an answer here.
+export const sessionStates = (view: View): ((agent: string, session: string) => RowState | undefined) => {
+  const bySession = new Map<string, Record<string, unknown>[]>()
+  for (const one of sessionRows(view)) {
+    const id = `${(one.agent as string | undefined) || 'claude'}\n${one.nativeSession as string}`
+    const held = bySession.get(id)
+    if (held === undefined) bySession.set(id, [one])
+    else held.push(one)
+  }
+  return (agent, session) => {
+    const states = (bySession.get(`${agent || 'claude'}\n${session}`) ?? [])
+      // A task row has steps; a question has only the state its session was in when it asked.
+      .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
+    return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+  }
+}
+export const sessionState = (view: View, agent: string, session: string): RowState | undefined => sessionStates(view)(agent, session)
+// What the board's store needs to refuse an answer that a turn ended without taking (#2431, settleDone in
+// hooks/messaging.ts): each agent session, its task Done or not, with the time its block said the turn was over, and whether
+// a question still has a card that shows its answer's status (Needs you, or the kept shelves, which carry it by question id).
+// A hidden card counts too: hiding a card (the page on the local network can) does not stop its question asking (#2445).
+export const doneSettle = (view: View): { reports: DoneReport[]; isShown: (questionId: string) => boolean } => {
+  const reports = view.turnEnds ?? []
+  const shown = new Set([...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
+  return { reports, isShown: questionId => shown.has(questionId) }
 }
 const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : ''
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
 
+const holdText = (hold: HoldReason, s: Strings): string => hold === 'busy' ? s.serveHoldBusy : hold === 'cannot-tell' ? s.serveHoldCannotTell : hold === 'needs-update' ? s.serveHoldNeedsUpdate(CODEX_LEAST_VERSION) : s.serveHoldWatching
 // One honest line for a route: when the message arrives, chosen from the receiver's record (#1351). A route
 // the record has not shown live also says only Copy is offered.
-export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string): string => {
-  const name = isClaudeAgent(agent) ? 'Claude' : agentLabel(agent, s)
+// hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
+// route whose line is only a time (now, afterWait); a line that asks for something (step end, next turn, reopen) keeps its words.
+export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason, isLongHold = false): string => {
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
-  if (reason === 'TURN_RUNNING') return s.serveSendBusy(name)
+  if (reason === 'TURN_RUNNING') return s.serveSendBusy
+  // A Codex that needs an update starts nothing until it is updated, so no turn of the person's can be joined (#2038).
+  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' && hold !== 'needs-update' ? `${holdText(hold, s)} ${s.serveHoldMayJoin}` : holdText(hold, s)
   if (!canSend && line === 'nextTurn' && codexCopyHint(agent, state, s)) return s.serveCodexCopyHint
   if (line === 'none' && !canSend && agent === 'codex' && state === 'ended') return codexResumeHint(agent, state, s)
   // Codex's daemon receiver takes `afterWait` on idle because it starts a message within seconds with a Codex window open,
   // after a watch of up to about 10 minutes without one, before starting a message (#1578, #1814, #1652). Each route line maps cleanly to its own text.
   // The Antigravity app has no "send only if idle": a wake the board hands out just as the person starts a turn may
   // land in that turn, a window the owner accepted on 2026-11-18 on the condition that the card says so (#1396).
-  const idleNow = agent === 'antigravity' ? `${s.serveLineNow(name)} ${s.agyMayJoin}` : s.serveLineNow(name)
-  const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking(name) : idleNow)
-    : line === 'afterWait' ? s.serveLineSoon(name)
-    : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd(name))
-    : line === 'nextTurn' ? s.serveNextTurnHint(name)
+  const idleNow = agent === 'antigravity' ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow
+  // `now` on the agy TUI comes only from its turn-end hold (#2045); the long one ends when the person types in agy, while the 30 s
+  // one of an older config lets typed text wait, so only the long one says so.
+  if (line === 'now' && canSend && isLongHold && agent === 'antigravity' && surface === SURFACE_IDS.antigravityTui) return s.agyHoldWaiting
+  const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : idleNow)
+    : line === 'afterWait' ? s.serveLineSoon
+    : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd)
+    : line === 'nextTurn' ? s.serveNextTurnHint
     : line === 'chatOpen' ? s.serveNextOpenHint
     // The Codex desktop app receiver runs the turn only once the app has let go of the conversation (#557): its card says so.
-    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : s.serveLineReopen(name))
-    : s.serveLineNone(name)
+    // An OpenClaw chat that is open does not show a background turn until it is opened again (#2039).
+    // A Codex terminal session whose window closed is resumed the same way, and its reply waits while Codex holds it (#2037).
+    // One the daemon ended says what Send does, not that its window is closed, which the board cannot know.
+    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
+    : s.serveLineNone
   return canSend || line === 'none' ? text : `${text} ${s.serveLineUnrecorded}`
 }
 
@@ -197,6 +228,10 @@ export type ServeStep = {
 }
 
 export type ServeAsk = {
+  askedAt?: number
+  isApproval?: true
+  isAnswerableEarlier?: true
+  isUnsure?: true
   at?: number
   dir?: string | null
   when?: string
@@ -259,6 +294,7 @@ export type ServeAsk = {
   // The command that reopens that session once it is closed, in its folder; never to a phone.
   reopen: string | null
   isSending: boolean
+  isAskReset?: true
   // That session has ended, as its progress record says: the page shows its agent as offline when no other
   // session of it is open.
   isClosed?: true
@@ -325,6 +361,7 @@ export type ServeRow = {
   canSend: boolean
   lineText: string
   isSending: boolean
+  isAskReset?: true
   // On the local network, where a reply that would be sent here is written and copied instead.
   hasCopyBox: boolean
   isClosed?: true
@@ -336,11 +373,11 @@ export type ServeHidden = { key: string; project: string; agent: string; isOwn?:
 // canArchive, fp: an ended session's question archives its task from the shelf, checked against the line as drawn (#155).
 export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string; canArchive?: true; fp?: string; project: string; agent: string; isOwn?: true; surface?: string; task: string; text: string; note: string; context: string; contextLine?: string; when: string; questionId?: string; at?: number; dir?: string | null; receipt?: Receipt }
 
-export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number }
+export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
-export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; fp?: string }
-type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true }
+export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt }
+type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
   now: number
@@ -349,8 +386,6 @@ type PageView = {
   stuck: number
   versions: GroupOptions['versions']
   agents: Array<PageBucket & { agent: string; name: string; icon: string; last: number; isUnreadable: boolean }>
-  // handled: the cards whose answer is on its way (sent, or queued for the session's next turn). They stay on the
-  // sheet with their line and leave the count, on the page and on every other surface (#1296).
   needs: { n: number; questions: number; stuck: number; cards: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string; handled: string[] }
   working: PageRef[]
   // Rows whose derived state is 'unsure' (#1317). They stay on their shelf in
@@ -385,10 +420,11 @@ export const worktreeRepoName = (dir: string, gitFile: string, commonDir: string
 
 export type ServeModel = {
   warning?: string
+  isSharedLockBlocked?: true
+  canRepairSharedLock?: true
   details?: string
   pruned?: string
   health?: string[]
-  isLarge?: true
   isCleanable?: true
   // Runs agents started for themselves that no session is known for, as one folded line (#399).
   background?: string
@@ -406,6 +442,7 @@ export type ServeModel = {
   recent: ServeDone[]
   finished?: ServeDone[]
   agents?: Array<{ agent: string; unreadable?: true }>
+  holdingIds?: string[]
   view?: PageView
 }
 
@@ -466,26 +503,31 @@ const retainedOf = (item: WaitingItem, receipt: { receipt?: Receipt } = {}): Ser
   ...(item.questionId === undefined ? {} : { questionId: item.questionId }),
 })
 
-// `handledOnly` collapses exact turn-ended codes to 'ENDED_UNCERTAIN' so LAN stays in sync with local state without exposing adapter codes.
-const isUncertainEnded = (one: Pick<Message, 'status' | 'error'>): boolean =>
-  isEndedUncertain(one) || one.status === 'uncertain' && one.error === 'ENDED_UNCERTAIN'
 // An answer that was sent, or queued for the session's next turn, no longer waits for the person (#1296). A message
-// that timed out, was refused, or ended its turn uncertain waits again. The page, the terminal board, --status and --json all count from this.
-const isFailedReceipt = (receipt: (Pick<Message, 'status' | 'error' | 'hasAccepted'> & { isSurfaceLost?: boolean }) | undefined): boolean =>
-  receipt !== undefined && (receipt.isSurfaceLost === true || receipt.status === 'rejected' || isUncertainEnded(receipt) || receipt.status === 'uncertain' && receipt.hasAccepted !== true && /TIMEOUT/.test(receipt.error))
+// that timed out, was refused, or ended its turn uncertain waits again (isFailedReceipt, hooks/receipt-view.ts).
 // A question counts as handled by the message bound to it, not by any message to its session (#1296): with two
 // questions in one session, one queued answer hands over one. `holder` is true when a message still held for
 // the session's next turn answers this question. A message bound to no question answers one only when the session
 // has exactly one open question (`openInSession`); with two or more it answers none, and the card keeps waiting.
+const isUnconfirmedWake = (one: Pick<ShownMessage, 'status' | 'error' | 'to'>): boolean =>
+  one.status === 'uncertain' && one.error === UNCONFIRMED && one.to.startsWith('opencode:')
+const isHookHanded = (one: Pick<ShownMessage, 'status' | 'target' | 'awaitsAck'>): boolean =>
+  one.status === 'accepted' && isMailboxTarget(one.target) && one.awaitsAck !== true
+const holdsSession = (one: Pick<ShownMessage, 'status' | 'error' | 'to' | 'target' | 'awaitsAck'>): boolean =>
+  isOpen(one) && !isUncertainEnded(one) && !isUnconfirmedWake(one) && !isHookHanded(one)
 const answersQuestion = (one: ShownMessage, to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
-  to !== undefined && one.from === 'board' && one.to === to && (one.answers === undefined ? openInSession === 1 : one.answers === questionId)
+  to !== undefined && one.from === 'board' && one.to === to && boundAnswers(one, questionId, openInSession)
 const holdsAnswer = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
-  messages.some(one => answersQuestion(one, to, questionId, openInSession) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)))
+  messages.some(one => answersQuestion(one, to, questionId, openInSession) && holdsSession(one))
 // Whether the board's latest message for this very question failed. A later message to the same session from
 // anyone else says nothing about the answer being counted.
 const answerFailed = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true): boolean => {
   const last = messages.filter(one => answersQuestion(one, to, questionId, openInSession)).at(-1)
   return last !== undefined && (isFailedReceipt(last) || isSurfaceLost(last))
+}
+const answerReset = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number, isClaude: boolean, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true): boolean => {
+  const last = messages.filter(one => answersQuestion(one, to, questionId, openInSession)).at(-1)
+  return last !== undefined && (isSurfaceLost(last) || !holdsSession(last) && (last.error === 'DISMISSED' || !isClaude && (last.status === 'rejected' || isUncertainEnded(last) || isUnconfirmedWake(last))))
 }
 // What the page on the local network is given of the messaging state: enough to tell which answers are queued and which
 // interface (CLI vs App) each session runs on, and no connection id, turn, owner, folder digest, text or reply.
@@ -518,9 +560,12 @@ export const handledOnly = (messaging: Messaging): Messaging => ({
       status: one.status,
       updated: one.updated,
       reply: '',
-      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
+      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isUnconfirmedWake(one) ? UNCONFIRMED : isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
       ...(one.hasAccepted === true ? { hasAccepted: true } : {}),
+      ...(one.awaitsAck === true ? { awaitsAck: true } : {}),
       ...(isSurfaceLost ? { isSurfaceLost: true as const } : {}),
+      // A lapsed mailbox's message reads the same on the phone as on the computer: it waits for its session (#1432).
+      ...(one.lapsedAt === undefined ? {} : { lapsedAt: one.lapsedAt }),
       hops: 0,
       claimed: 0,
       ...(one.answers === undefined ? {} : { answers: one.answers }),
@@ -558,9 +603,11 @@ const isNewerVersion = (candidate: string, current: string): boolean => {
 // `routes`: the receivers' records, which say on each card when a message arrives and whether Send is offered.
 export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, sending: ReadonlySet<string> = new Set(), isLan = false, messaging?: Messaging, allowResume = false, group?: GroupOptions, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeModel => {
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
-  const stateOfSession = (agent: string, session: string): RowState | undefined => sessionState(view, agent, session)
+  const stateOfSession = sessionStates(view)
   // A live connection hides its session's mailbox only on a route its record shows for the session's state now (#318).
-  const known = sidecarRoutes(routes, messaging?.sidecar === true)
+  const offered = sidecarRoutes(routes, messaging?.sidecar === true)
+  // A hold's route belongs to its own session, so it is left out here and added back for the one target that holds (decisionFor).
+  const known = holdRoutes(offered, false)
   const targets = deliveryTargets(messaging?.connections ?? [], messaging?.mailboxes, live => isRecordedRoute(live, stateOfSession, known))
   const surfaceConnections = messaging?.surfaces ? messaging.surfaces.connections : (messaging?.connections ?? [])
   const surfaceMailboxes = messaging?.surfaces ? messaging.surfaces.mailboxes : messaging?.mailboxes
@@ -569,7 +616,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     reachable(agent, session, target, surfaceTargets)?.surface
     ?? liveTarget(agent, session, surfaceConnections)?.surface
     ?? (target?.isClosed === true ? undefined : liveTarget(agent, session, surfaceMailboxes ?? [])?.surface)
-  const decisionFor = (target: Connection): SendDecision => sendDecision(target.id, messaging?.connections ?? [], messaging?.mailboxes ?? [], stateOfSession, known, group?.now ?? 0)
+  const decisionFor = (target: Connection): SendDecision => sendDecision(target.id, messaging?.connections ?? [], messaging?.mailboxes ?? [], stateOfSession, holdRoutes(offered, messaging?.holds?.includes(target.id) === true), group?.now ?? 0)
   const isMessageSurfaceLost = (one: ShownMessage): boolean => isMailboxSurfaceLost(one, messaging?.mailboxes)
   const onLan = (mode: SendMode): SendMode => (isLan && mode === 'send' ? 'open' : mode)
   const lanInfo = (mode: SendMode, agent: string): string | null => (isLan && mode === 'send' ? s.serveLanSend(agentLabel(agent || 'claude', s)) : null)
@@ -601,23 +648,17 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const stoppedKeys = new Set(view.stopped.map(row => row.key))
   const turns: ServeTurn[] = []
   const items = boardItems(view, pending)
+  const unsureSessions = new Set(items.flatMap(item => item.type === 'row' && (item.row.rowState === 'unsure' || item.row.rowState === 'cannotTell') && item.row.nativeSession !== undefined
+    ? [address(item.row.agent || 'claude', item.row.nativeSession)] : []))
   // The session an answer is held for, per ask: the live connection's address, else the ask's own session.
   const holderOf = (ask: WaitingItem): { heldBy: string | undefined; connection: ReturnType<typeof reachable> | undefined } => {
     const connection = ask.where === 'manual' || isLan ? undefined : reachable(ask.agent, ask.nativeSession, ask.target, targets)
     return { connection, heldBy: connection !== undefined ? address(connection.agent, connection.session) : ask.nativeSession === undefined ? undefined : address(ask.agent || 'claude', ask.nativeSession) }
   }
-  // How many questions each session has open on the board, so a message bound to none can tell whether it can only mean one.
-  const openBy = new Map<string, number>()
-  for (const item of items) {
-    if (item.type !== 'ask') continue
-    const { heldBy } = holderOf(item.ask)
-    if (heldBy !== undefined) openBy.set(heldBy, (openBy.get(heldBy) ?? 0) + 1)
-  }
   for (const item of items) {
     if (item.type === 'ask') {
       const { ask } = item
-      // A question gone from its agent's report is kept until it is answered; one the person answered
-      // here, and its session took, needs nothing more from the person.
+      // A retained copy has lost its live source. An answer the session took settles that copy.
       if (ask.key.startsWith('retained::') && ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)) continue
       const manualKey = ask.key.replace(/::\d+$/, '')
       const matchingRow = ask.key.startsWith('retained::')
@@ -652,27 +693,28 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const baseMode = isManual ? 'none' : sendMode(ask.agent, ask.target)
       // The receiver's record picks the line; a route it has not shown live keeps the card on Copy, and the
       // delivery is left off it so the page has nothing to send to.
-      const askState = sessionState(view, ask.agent, ask.nativeSession ?? '')
+      const askState = stateOfSession(ask.agent, ask.nativeSession ?? '')
       const route = found === undefined ? undefined : decisionFor(found)
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason, messaging?.longHolds?.includes(found.id) === true) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, ask.agent, s) } : { line: 'none' as const, canSend: false, lineText: '' }
       // A phone on the local network gets the id, but neither the command nor its folder.
       const hint = replyHint(ask, s, !isLan, true)
       const label = ask.step === null ? undefined : clipped(ask.text, LABEL_ROOM)
       const { heldBy } = holderOf(ask)
-      const openInSession = heldBy === undefined ? 0 : openBy.get(heldBy) ?? 0
-      held.set(item.key, sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
+      const openInSession = heldBy === undefined ? 0 : openQuestions(view.waiting, heldBy)
+      const isHanded = ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)
+      held.set(item.key, isHanded || sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
       asks.push({
-        ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), dir: ask.dir ?? null, when: ask.when }),
+        ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), ...(ask.askedAt === undefined ? {} : { askedAt: ask.askedAt }), dir: ask.dir ?? null, when: ask.when }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
         // A question the board knows gets the receipt of the answer sent to it, not of an earlier message
         // to the same session.
-        ...(isLan ? {} : rowReceipt(ask.agent, ask.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, ask.questionId, isMessageSurfaceLost, messaging?.connections, ask.at)),
+        ...(isLan ? {} : rowReceipt(ask.agent, ask.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, ask.questionId, isMessageSurfaceLost, messaging?.connections, ask.at, '', view.waiting)),
         key: item.key,
         ...(ask.questionId === undefined ? {} : { questionId: ask.questionId }),
         project: ask.project,
@@ -686,6 +728,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         context: ask.context,
         ...contextLined(ask.context),
         kind: ask.kind,
+        ...(ask.isApproval === true ? { isApproval: true as const } : {}),
         chip: s.chip(s.ask[ask.kind]),
         // A hand-kept question is the person's own: ticking it is the answer.
         answers: isManual ? [] : answersOf(ask, s),
@@ -711,25 +754,28 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         back: wayBackText(hint),
         sessionId: ask.where === 'other' ? ask.sessionId : null,
         reopen: hint.reopen,
-        isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
-        ...(ask.target?.isClosed === true ? { isClosed: true as const } : {}),
-        ...(ask.mayBeClosed === true && ask.archive !== undefined ? { mayBeClosed: true as const } : {}),
+        isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && holdsSession(one)) ?? false),
+        ...(!isLan && answerReset(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isClaudeAgent(ask.agent), isMessageSurfaceLost) ? { isAskReset: true as const } : {}),
+        ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
+        ...(ask.isAnswerableEarlier === true ? { isAnswerableEarlier: true as const } : {}),
+        ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
+        ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
       })
       continue
     }
     if (item.type === 'row') {
       const { row } = item
-      if (view.recentAsking?.some(one => one.key === row.key)) continue
+      if (view.recentAsking?.some(one => one.key === row.key) || view.doneRows?.some(one => one.key === row.key)) continue
       const needs = rowNeedsYou(row, idleKeys.has(row.key) || stoppedKeys.has(row.key))
       const found = isLan ? undefined : reachable(row.agent, row.nativeSession, row.target, targets)
       const isContested = !isLan && found === undefined && (messaging?.connections.some(one => one.agent === (row.agent || 'claude') && one.session === row.nativeSession) ?? false)
       const baseMode = row.target === null ? (row.auto === null ? 'none' : row.agent === '' ? 'claude' : 'none') : sendMode(row.agent, row.target)
-      const state = sessionState(view, row.agent, row.nativeSession ?? '')
+      const state = stateOfSession(row.agent, row.nativeSession ?? '')
       const route = found === undefined ? undefined : decisionFor(found)
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason, messaging?.longHolds?.includes(found.id) === true) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, row.agent, s) } : { line: 'none' as const, canSend: false, lineText: isLan && allowResume && baseMode === 'send' ? '' : codexResumeHint(row.agent, state, s) }
       // A Claude session still at work that this board cannot reach: its card says so and copies.
       const isOpenClaude = !isLan && send === 'claude' && row.auto !== 'ended'
@@ -738,7 +784,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       // is), so the network page, which has no connection, counts it as the local page does. A message bound to no
       // question is the row's only when the session has no open question to take it.
       const heldBy = connection !== undefined ? address(connection.agent, connection.session) : row.nativeSession === undefined ? undefined : address(row.agent || 'claude', row.nativeSession)
-      const rowTurn = heldBy !== undefined && (openBy.get(heldBy) ?? 0) === 0 ? 1 : 0
+      const rowTurn = heldBy !== undefined && openQuestions(view.waiting, heldBy) === 0 ? 1 : 0
       held.set(item.key, isSending(row.target) || holdsAnswer(messaging?.messages ?? [], heldBy, undefined, rowTurn))
       if (answerFailed(messaging?.messages ?? [], heldBy, undefined, rowTurn, isMessageSurfaceLost)) failed.add(item.key)
       const rows = idleKeys.has(row.key) ? idle : stoppedKeys.has(row.key) ? stopped : (groups.get(row.project) ?? [])
@@ -757,7 +803,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
           ...(row.rowState === undefined ? {} : { rowState: row.rowState }),
         }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
-        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at)),
+        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at, lineOf.lineText)),
         key: item.key,
         project: row.project,
         title: row.title,
@@ -796,7 +842,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         // A row says why only when a reply could otherwise be expected here.
         info: found ? '' : lanInfo(baseMode, row.agent) ?? ((!isLan ? codexCopyHint(row.agent, state, s) : '') || (send === 'open' || isOpenClaude ? infoOf(send, row.agent, row.title, '', s) : '')),
         ...lineOf,
-        isSending: isSending(row.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
+        isSending: isSending(row.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && holdsSession(one)) ?? false),
         // A stopped task with no question and no way to reach it has nothing to answer and nobody to take a reply (#260).
         hasCopyBox: !(row.auto === 'ended' && row.question === null && send === 'none') && (isContested || lanInfo(baseMode, row.agent) !== null || isOpenClaude || !allowResume && row.auto !== null && connection === undefined || found !== undefined && connection === undefined),
         // A Claude row has no target, so its closed session is the block's own state=ended. A row whose process the board
@@ -807,7 +853,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     }
     const { turn } = item
     turns.push({
-      ...(group === undefined ? {} : { at: turn.at }),
+      ...(group === undefined ? {} : { at: turn.sourceAt ?? turn.at }),
+      ...(turn.isClosed === true ? { isClosed: true as const } : {}),
       key: item.key,
       project: turn.project,
       agent: turn.agent,
@@ -832,10 +879,10 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const model: ServeModel = {
     counts: { ...view.overview, waiting: view.overview.waiting + remainingInbox(view, pending).filter(turn => turn.isQuestion).length },
     warning: view.warning,
+    ...(view.isSharedLockBlocked ? { isSharedLockBlocked: true, ...(!isLan ? { canRepairSharedLock: true } : {}) } : {}),
     ...(view.details === undefined ? {} : { details: view.details }),
     ...(view.pruned === undefined ? {} : { pruned: view.pruned }),
     ...(view.health === undefined ? {} : { health: [...view.health] }),
-    ...(view.isLarge ? { isLarge: true } : {}),
     ...(view.isCleanable ? { isCleanable: true } : {}),
     ...(view.background === undefined ? {} : { background: view.background }),
     asks,
@@ -848,8 +895,31 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     groups: [...groups].map(([project, rows]) => ({ project, rows })),
     turns,
     recent: view.recent.map(item => ({ project: item.project, title: item.title, ...lined(item.title), when: item.when, questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')), ...askingFp(item.key) })),
+    ...(!isLan && messaging !== undefined ? { holdingIds: messaging.messages.filter(one => one.from === 'board' && holdsSession(one)).map(one => one.id) } : {}),
   }
   if (group === undefined) return model
+  let doneItems: ReturnType<typeof boardItems> | undefined
+  const doneFields = (itemKey: string): { canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string } => {
+    const existing = items.find(one => one.type === 'row' && one.row.key === itemKey)
+    if (existing?.type === 'row') {
+      const asking = askingByKey.get(itemKey)
+      return {
+        canArchive: asking !== undefined ? asking.archive !== null : existing.row.archive !== null,
+        ...(existing.row.confirm != null ? { canConfirm: true } : {}),
+        ...(isLan || existing.row.resume === null ? {} : { resume: existing.row.resume }),
+        fp: fingerprint(existing, items),
+      }
+    }
+    doneItems ??= boardItems(view, pending, true, false, true)
+    const line = doneItems.find(one => one.type === 'row' && one.row.key === itemKey)
+    if (line?.type !== 'row') return {}
+    return {
+      ...(line.row.archive !== null ? { canArchive: true } : {}),
+      ...(line.row.confirm != null ? { canConfirm: true } : {}),
+      ...(isLan || line.row.resume === null ? {} : { resume: line.row.resume }),
+      fp: fingerprint(line, doneItems),
+    }
+  }
   const extra = (item: WaitingItem): ServeRetained => ({ ...retained(item), ...(item.at === undefined ? {} : { at: item.at }), dir: item.dir ?? null })
   model.reminder = (view.reminder ?? []).map(extra)
   model.older = (view.older ?? []).map(extra)
@@ -859,17 +929,20 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       ...item,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
+      // A Done row keeps the status of the last message to its session, as every other row does (#2431): an answer its
+      // last turn did not take reads Not delivered here once the board refuses it, instead of leaving with its card.
+      ...(isLan || item.isOwn ? {} : rowReceipt(item.agent, sessionId, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, item.at)),
       questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')),
-      ...askingFp(item.key),
+      ...doneFields(item.key),
     }
   })
   const finishedByKey = new Map((model.finished ?? []).map(one => [one.key, one]))
   model.recent = view.recent.map((item, index) => {
     const finished = finishedByKey.get(`row:${item.key}`)
-    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...askingFp(item.key) }
+    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), ...(finished.receipt === undefined ? {} : { receipt: finished.receipt }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
-  const grouped = groupBoard(model, group.now, group.repoOf, s)
+  const grouped = groupBoard(model, group.now, group.repoOf, s, group.sendable)
   const ref = (one: Card | GroupedTask | GroupedQuestion): PageRef => ({
     key: one.key,
     kind: 'type' in one ? one.type : 'stage' in one ? 'question' : 'task',
@@ -879,8 +952,14 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     at: one.at,
     ...('shelf' in one && one.source.key !== one.key ? { sourceKey: one.source.key } : {}),
     ...('waitsOnOthers' in one && one.waitsOnOthers ? { waitsOnOthers: true as const } : {}),
+    ...('isAnswerableEarlier' in one && one.isAnswerableEarlier ? { isAnswerableEarlier: true as const } : {}),
   })
   const bucket = (one: Bucket): PageBucket => ({ counts: one.counts, cards: one.cards.map(ref), open: one.open.map(ref), stopped: one.stopped.map(ref), done: one.done.map(ref), older: one.older.map(ref), olderLabel: one.olderLabel, waitingOthers: one.waitingOthers.map(ref), waitingOthersLabel: one.waitingOthersLabel })
+  const cards = grouped.needs.cards.map(ref)
+  const older = grouped.needs.older.map(ref)
+  const waitingOthers = grouped.needs.waitingOthers.map(ref)
+  const handled = handledKeys(model, cards, held, failed)
+  model.counts.waiting = cards.filter(card => !handled.includes(card.key)).length
   model.view = {
     now: group.now,
     n: grouped.needs.n,
@@ -888,7 +967,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     stuck: grouped.needs.stuck,
     versions: group.versions,
     agents: grouped.agents.map(one => ({ ...bucket(one), agent: one.agent, name: one.name, icon: one.icon, last: one.last, isUnreadable: one.isUnreadable })),
-    needs: { ...grouped.needs, cards: grouped.needs.cards.map(ref), older: grouped.needs.older.map(ref), waitingOthers: grouped.needs.waitingOthers.map(ref), handled: handledKeys(model, grouped.needs.cards.map(ref), held, failed) },
+    needs: { ...grouped.needs, cards, older, waitingOthers, handled },
     working: grouped.working.map(ref),
     unsure: grouped.unsure.map(ref),
     quiet: grouped.quiet,
@@ -909,9 +988,205 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   // Repository names are computed locally before folder paths are removed for a phone.
   if (isLan) {
     for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.finished, ...model.recent]) delete item.dir
+    for (const item of [...model.finished, ...model.recent]) delete item.resume
     for (const row of [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)]) delete row.sessionId
+    lanApprovals(model)
   }
   return model
+}
+
+// A Codex approval step names its command (#1798), and the command is the computer's only, like a resume command: the page on
+// the local network gets the plain line. A key is built from the step's words and a press names it, so a key keeps a short
+// hash of what was cut, and `lanKey` gives the same key from the computer's side to find the item the press names.
+const APPROVAL_HEADS = Object.values(STRINGS).map(words => ({ head: words.codexApprovalCommand('', '').split('')[0]!, plain: words.codexApprovalStep }))
+// The earliest heading in any language is the step's own: the command after it may hold another language's heading, and
+// cutting at that one would keep the command words before it (#1805).
+const lanWords = (text: string, isKey: boolean): string => {
+  const found = APPROVAL_HEADS.map(one => ({ ...one, at: text.indexOf(one.head) })).filter(one => one.at >= 0).sort((a, b) => a.at - b.at)[0]
+  if (found === undefined) return text
+  return `${text.slice(0, found.at)}${found.plain}${isKey ? `#${sha256(text.slice(found.at + found.head.length)).slice(0, 8)}` : ''}`
+}
+const LAN_KEYS = new Set(['key', 'unhideKey', 'hideKey', 'questionId'])
+const lanApprovals = (value: unknown): void => {
+  if (typeof value !== 'object' || value === null) return
+  const record = value as Record<string, unknown>
+  // A note beside approval words comes from the same step, and so do the command and
+  // link the question's words imply: the network must read none of them.
+  const isApproval = Object.values(record).some(one => typeof one === 'string' && APPROVAL_HEADS.some(({ head }) => one.includes(head)))
+  for (const name of Object.keys(record)) {
+    const one = record[name]
+    // The answer choices and the agent's own options are read from the same step's words, one string each and without
+    // the heading, so the network gets none of them (codex_952 on #1805); a phone cannot answer an approval anyway.
+    if (isApproval && name === 'answers' && Array.isArray(one)) { record[name] = []; continue }
+    if (isApproval && name === 'native' && typeof one === 'object' && one !== null) { record[name] = { ...one, options: [] }; continue }
+    if (typeof one !== 'string') { lanApprovals(one); continue }
+    if (isApproval && (name === 'note' || name === 'noteLine')) record[name] = ''
+    else if (isApproval && (name === 'command' || name === 'link')) record[name] = null
+    else record[name] = lanWords(one, LAN_KEYS.has(name))
+  }
+}
+
+// The items of a model, in every list the page reads: each list once, a project's rows by group.
+const modelItems = (model: ServeModel): Record<string, unknown>[] =>
+  [...model.asks, ...model.hidden, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.turns, ...model.recent, ...(model.finished ?? [])] as unknown as Record<string, unknown>[]
+
+// A quick fingerprint of a text (two FNV-1a hashes of its UTF-16 units), by which the page tells changed notes from
+// the ones it holds. It decides no action, so it need not be SHA-256, which took tens of milliseconds an answer.
+const textFp = (text: string): string => {
+  let first = 0x811c9dc5
+  let second = 0x01000193 ^ text.length
+  for (let at = 0; at < text.length; at++) {
+    const unit = text.charCodeAt(at)
+    first = Math.imul(first ^ unit, 0x01000193)
+    second = Math.imul(second ^ unit, 0x5bd1e995)
+  }
+  return (first >>> 0).toString(16).padStart(8, '0') + (second >>> 0).toString(16).padStart(8, '0')
+}
+
+// The board's list as the page gets it (#2143): an item's notes are one line of LIST_ROOM characters, and the whole
+// notes come from /api/item when the item opens. `contextFp` changes with the notes, so the page asks again only then;
+// `isContextCut` says the line is not all of them. A task's notes can be hundreds of kilobytes, and one task's notes
+// were sent with each of its questions and its row on every answer.
+export const listModel = (model: ServeModel): ServeModel => {
+  const list: ServeModel = { ...model, asks: model.asks.map(one => ({ ...one })), hidden: model.hidden.map(one => ({ ...one })), reminder: model.reminder.map(one => ({ ...one })), older: model.older.map(one => ({ ...one })), idle: model.idle.map(one => ({ ...one })), stopped: model.stopped.map(one => ({ ...one })), groups: model.groups.map(group => ({ ...group, rows: group.rows.map(one => ({ ...one })) })), turns: model.turns.map(one => ({ ...one })), recent: model.recent.map(one => ({ ...one })), ...(model.finished === undefined ? {} : { finished: model.finished.map(one => ({ ...one })) }) }
+  for (const item of modelItems(list)) {
+    if (!('context' in item)) continue
+    const context = typeof item.context === 'string' ? item.context : ''
+    delete item.context
+    delete item.contextLine
+    if (context === '') continue
+    const { line } = clipLine(context, LIST_ROOM)
+    item.contextLine = line
+    if (line !== context) {
+      item.isContextCut = true
+      item.contextFp = textFp(context)
+    }
+  }
+  return list
+}
+
+const SHELF_NAMES = ['stopped', 'done', 'waitingOthers', 'older'] as const
+type ShelfName = typeof SHELF_NAMES[number]
+
+const shelfNameOf = (name: string): ShelfName | undefined => SHELF_NAMES.find(one => one === name)
+const sourceKeyOf = (ref: PageRef): string => ref.sourceKey ?? ref.key.replace(/^stuck:/, '')
+
+// Membership comes from the same refs the page draws. A source shared with a visible row stays in the list.
+const splitShelves = (model: ServeModel) => {
+  const view = model.view!
+  const visible = new Set([...view.needs.cards, ...view.all.open.filter(ref => !ref.waitsOnOthers)].map(sourceKeyOf))
+  const refs = {
+    stopped: view.all.stopped,
+    done: view.all.done,
+    waitingOthers: [...view.needs.waitingOthers, ...view.all.open.filter(ref => ref.waitsOnOthers)],
+    older: view.needs.older,
+  }
+  const memberships = new Map<string, ShelfName[]>()
+  for (const name of SHELF_NAMES) for (const ref of refs[name]) {
+    const key = sourceKeyOf(ref)
+    if (!visible.has(key)) memberships.set(key, [...(memberships.get(key) ?? []), name])
+  }
+  // Keep the page's source precedence, including a finished row that also has a recent entry.
+  const items = new Map<string, Record<string, unknown>>()
+  for (const item of modelItems(model)) if (typeof item.key === 'string' && memberships.has(item.key)) items.set(item.key, { ...items.get(item.key), ...item })
+  const shelves: Record<ShelfName, Record<string, unknown>[]> = { stopped: [], done: [], waitingOthers: [], older: [] }
+  for (const [key, item] of items) for (const name of new Set(memberships.get(key))) shelves[name].push(item)
+  return { shelves, items }
+}
+
+const shelfRevision = (items: Record<string, unknown>[]): string => textFp(JSON.stringify(items))
+
+export const shelfOf = (model: ServeModel, name: string) => {
+  const shelf = shelfNameOf(name)
+  if (shelf === undefined || model.view === undefined) return null
+  const items = splitShelves(listModel(model)).shelves[shelf]
+  return { items, revision: shelfRevision(items) }
+}
+
+export const pageListModel = (model: ServeModel) => {
+  const list = listModel(model)
+  const { view } = list
+  if (!view) return list
+  const { shelves, items } = splitShelves(list)
+  const keep = (item: { key?: string }): boolean => item.key === undefined || !items.has(item.key)
+  const revisions = Object.fromEntries(SHELF_NAMES.filter(name => shelves[name].length > 0).map(name => [name, shelfRevision(shelves[name])]))
+  const { all, agents, working, unsure, ...rest } = view
+  const workingKeys = new Set(working.map(ref => ref.key))
+  const waitKeys = new Set([...view.needs.waitingOthers, ...all.open.filter(ref => ref.waitsOnOthers)].map(sourceKeyOf))
+  const waitSources = new Map<string, Record<string, unknown>>()
+  for (const item of modelItems(list)) if (typeof item.key === 'string' && waitKeys.has(item.key)) waitSources.set(item.key, { ...waitSources.get(item.key), ...item })
+  // The page still needs enough information to count and filter a folded shelf without its rows.
+  const presence: Record<string, { closed?: number; isOpen?: true }> = Object.create(null)
+  for (const item of items.values()) {
+    if (item.isOwn) continue
+    const agent = String(item.agent || 'claude').toLowerCase()
+    const state = presence[agent] ??= {}
+    if (item.isClosed === true || item.state === 'ended') state.closed = Math.max(state.closed ?? 0, Number(item.at) || 0)
+    else if (item.send === 'open' || item.send === 'claude' || item.send === 'connected' || item.send === 'mailbox') state.isOpen = true
+  }
+  const hint = (ref: PageRef) => {
+    const key = sourceKeyOf(ref)
+    const item = items.get(key)
+    const wait = waitSources.get(key)
+    if (!item && !wait) return ref
+    const session = wait?.session || wait?.sessionId
+    const waitMatch = wait === undefined ? undefined : [textFp(JSON.stringify([wait.project, wait.task || wait.title])), session ? textFp(String(session)) : '']
+    if (!item) return { ...ref, waitMatch }
+    const receipt = item.receipt as Receipt | undefined
+    const isAnswered = receipt?.status === 'accepted' || receipt?.status === 'acknowledged' || receipt?.status === 'uncertain' && receipt.hasAccepted === true
+    return {
+      ...ref,
+      ...(item.isOwn ? { isOwn: true } : {}),
+      ...(item.surface ? { surface: item.surface } : {}),
+      ...((item.delivery as { isAfterAppQuit?: boolean } | undefined)?.isAfterAppQuit ? { isAppDelivery: true } : {}),
+      ...(isAnswered ? { isAnswered: true } : {}),
+      ...(waitMatch === undefined ? {} : { waitMatch }),
+    }
+  }
+  return {
+    ...list,
+    // Every question stays: the terminal board reads its answer routes from these asks (board-cli.ts updateRoutes),
+    // and the page keeps a card's choice drafts by them, folded shelf or not.
+    asks: list.asks,
+    reminder: list.reminder.filter(keep),
+    older: list.older.filter(keep),
+    idle: list.idle.filter(keep),
+    stopped: list.stopped.filter(keep),
+    groups: list.groups.map(group => ({ ...group, rows: group.rows.filter(keep) })).filter(group => group.rows.length > 0),
+    turns: list.turns.filter(keep),
+    recent: list.recent.filter(keep),
+    ...(list.finished === undefined ? {} : { finished: list.finished.filter(keep) }),
+    shelves: revisions,
+    shelfPresence: presence,
+    view: {
+      ...rest,
+      agents: agents.map(({ agent, counts, name, icon, last, isUnreadable }) => ({ agent, counts, name, icon, last, isUnreadable })),
+      working,
+      unsure: unsure.map(ref => ref.key),
+      needs: { ...view.needs, older: view.needs.older.map(hint), waitingOthers: view.needs.waitingOthers.map(hint) },
+      all: { counts: all.counts, isHidden: all.isHidden, open: all.open.filter(ref => !workingKeys.has(ref.key)).map(hint), stopped: all.stopped.map(hint), done: all.done.map(hint) },
+    },
+  }
+}
+
+// Every note the list cuts, by its fingerprint, for a search on the page (/api/item?notes=cut): one build of the board
+// answers them all, where one request per item would build it again for each.
+export const cutNotes = (model: ServeModel): Record<string, string> => {
+  const notes: Record<string, string> = {}
+  for (const item of modelItems(model)) {
+    const context = typeof item.context === 'string' ? item.context : ''
+    if (context !== '' && clipLine(context, LIST_ROOM).line !== context) notes[textFp(context)] = context
+  }
+  return notes
+}
+
+// One item of the model by its key, whole, for /api/item: null when no item has that key.
+// One item whole, with its notes' fingerprint as the list would send it now, so the page can tell notes that changed since
+// its list from the ones its fingerprint names (#2143).
+export const itemOf = (model: ServeModel, key: string): Record<string, unknown> | null => {
+  const item = modelItems(model).find(one => one.key === key)
+  if (!item) return null
+  return typeof item.context === 'string' && item.context ? { ...item, contextFp: textFp(item.context) } : item
 }
 
 // `asked`: with a reply, the question the page showed it under ('' for none). `fp`: the line's
@@ -945,22 +1220,36 @@ export const replyText = (raw: string): string =>
 // gone or changed since the page drew it is refused, never taken for the one now in its place.
 // From the local network (`isLan`) a reply to an agent is refused: it would run a program on
 // the computer, and the network's page is plain HTTP that others on the network could read.
-export const serveAction = (items: readonly BoardItem[], request: ServeRequest, s: Strings = ZH_TW, isLan = false, connections: readonly Connection[] = [], isMessaging = false, allowResume = false, _routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeAction => {
-  const action = actionOf(items, request, s, isLan, connections, isMessaging, allowResume)
+// A key the phone names is the hashed form `lanWords` gives a key holding approval
+// words: the computer finds the item by the key it filed, or by that hashed form.
+// Both the action and its final check resolve the same way, so a press on an approval
+// card from the phone is checked against the line the phone drew.
+const findItem = (items: readonly BoardItem[], key: string, isLan: boolean): BoardItem | undefined =>
+  items.find(one => one.key === key) ?? (isLan ? items.find(one => lanWords(one.key, true) === key) : undefined)
+
+export const serveAction = (items: readonly BoardItem[], request: ServeRequest, s: Strings = ZH_TW, isLan = false, connections: readonly Connection[] = [], isMessaging = false, allowResume = false, _routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES, hiddenKeys: readonly string[] = []): ServeAction => {
+  const action = actionOf(items, request, s, isLan, connections, isMessaging, allowResume, hiddenKeys)
   if (action.type === 'refuse' && action.note === '') return { type: 'refuse', note: s.pressNothing }
   if (action.type !== 'tick' && action.type !== 'archive' && action.type !== 'done' && action.type !== 'send' && action.type !== 'message') return action
   // The key is a project and a title, which another session's block can take over, and a step
   // can be reworded under it: the press goes through only on the block and words the page drew.
-  const item = items.find(one => one.key === request.key)
+  const item = findItem(items, request.key, isLan)
 
   if (item === undefined || request.fp !== fingerprint(item, items, request.type === 'tick' && (item.type === 'ask' || request.line !== undefined))) return { type: 'refuse', note: s.boardLineChanged }
   return action.type === 'tick' ? { ...action, ref: guardStep(action.ref, items) } : action
 }
 
-const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings, isLan: boolean, connections: readonly Connection[], isMessaging: boolean, allowResume: boolean): ServeAction => {
-  // A hidden question is off the board: it is named by the key it was hidden under.
-  if (request.type === 'unhide') return request.key.startsWith('hidden:') ? { type: 'unhide', key: request.key.slice('hidden:'.length) } : { type: 'refuse', note: '' }
-  const item = items.find(one => one.key === request.key)
+const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings, isLan: boolean, connections: readonly Connection[], isMessaging: boolean, allowResume: boolean, hiddenKeys: readonly string[] = []): ServeAction => {
+  // A hidden question is off the board: it is named by the key it was hidden under. That key
+  // holds the step's words, so the key the phone names is the hashed form `lanWords` gives
+  // it: file the press under the key the computer filed it under.
+  if (request.type === 'unhide') {
+    if (!request.key.startsWith('hidden:')) return { type: 'refuse', note: '' }
+    const shown = request.key.slice('hidden:'.length)
+    const filed = isLan ? hiddenKeys.find(key => key === shown || lanWords(`hidden:${key}`, true) === request.key) : undefined
+    return { type: 'unhide', key: filed ?? shown }
+  }
+  const item = findItem(items, request.key, isLan)
   if (item === undefined) return { type: 'refuse', note: s.boardLineChanged }
   if (request.type === 'tick') {
     if (item.type === 'ask') {
@@ -1019,7 +1308,7 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
     return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
-  if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy(agentLabel(agent || 'claude', s)) }
+  if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }
   if (mode !== 'send' || target === null) return { type: 'refuse', note: infoOf(mode, agent, title, item.type === 'ask' ? item.ask.session : '', s) }
   if (isLan) return { type: 'refuse', note: s.serveLanSend(agentLabel(agent || 'claude', s)) }
   // A closed progress record is not a live receiver. Resuming a saved session is a
@@ -1097,28 +1386,30 @@ export const requestProblem = (request: PageRequest, hosts: readonly string[], t
 
 // The words the page's script fills in itself, each with its blanks as \u0001 and \u0002.
 const PAGE_WORDS = [
+  'sharedLockBanner', 'sharedLockRepair', 'sharedLockRepairFailed',
   'importNoBlock', 'pasteReview',
-  'claudeSendWorking', 'messageTakeBack', 'messageDismiss',
+  'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
-  'archiveNow', 'cleanUp', 'boardLarge', 'stoppedCount',
+  'archiveNow', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
-  'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseStopped', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgRouteCopy', 'pgRowStaleHint', 'justNow', 'minutesAgo',
+  'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
   'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1160,7 +1451,7 @@ body{overflow-wrap:anywhere}
 #away-line .away-lead{color:var(--muted)}
 #away-line .away-bold{font-weight:600;color:var(--ink)}
 #away-line .away-x{flex:none;width:28px;height:28px;display:inline-grid;place-items:center;vertical-align:middle;padding:0;border:0;border-radius:var(--radius-m);background:transparent;color:var(--muted);cursor:pointer}
-#away-line .away-x::before{content:"×";font-size:var(--text-md);line-height:1}
+#away-line .away-x::before{content:"×";font-size:var(--text-sm);line-height:1}
 #offline:not(:empty)::before{content:'!';display:inline-grid;place-items:center;width:20px;height:20px;border:1px solid currentColor;border-radius:var(--radius-round);margin-right:var(--s3);font-weight:600}
 button,.btn{font:inherit;color:inherit}
 button:hover,.btn:hover,summary:hover{background-color:var(--hover)}
@@ -1171,7 +1462,7 @@ ${agentRowCss}
 .link:hover{background:none}
 .page{flex:1;display:flex;flex-direction:column;gap:var(--s4);padding-top:var(--s4);padding-bottom:var(--s5)}
 #board{display:flex;flex-direction:column;gap:0;min-width:0}
-.shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone),.shell[data-view="others"] #board>[data-sec="others"]:not(.gone)~[data-sec="others"]:not(.gone){margin-top:var(--s5)}
+.shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s5)}
 .sec>.fx.gone,.sheet>.fx.gone{display:none}
 .fold-in>.fx.gone,.row-open>.fx.gone{display:none}
 .sr-lbl,.drawer-btn .drawer-label,#settings-toggle>span,.c-meta .surf-pill .surf-lbl,.r-meta .surf-pill .surf-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -1193,21 +1484,33 @@ ${sheetCss}
 .c-meta .who{color:var(--ink);font-weight:600}
 .q-toggle{display:flex;align-items:baseline;gap:var(--s2);width:100%;max-width:100%;min-width:0;padding:0;border:0;background:transparent;text-align:left;cursor:pointer}
 .q-toggle:hover{background:transparent}
-.q-toggle::after{content:"▸";flex:none;font-size:var(--text-xs);color:var(--muted);transition:transform var(--dur-base) var(--ease-out)}
-.q-toggle[aria-expanded="true"]::after{transform:rotate(90deg)}
+.q-toggle .q-arrow{flex:none;font-size:var(--text-xs);color:var(--muted);transition:transform var(--dur-base) var(--ease-out)}
+.q-toggle[aria-expanded="true"] .q-arrow{transform:rotate(90deg)}
 .q{margin:0;font-size:var(--text-sm);line-height:1.3;font-weight:600;overflow-wrap:anywhere}
 .q-toggle .q{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card.open .q-toggle .q{white-space:normal;overflow:visible;text-overflow:clip}
-.route-pill{display:inline-flex;align-items:center;padding:0 var(--s1);border:1px solid var(--line-strong);border-radius:var(--radius-s);background:var(--inset);color:var(--muted);font:600 var(--text-xs)/1.3 var(--font-mono);white-space:nowrap;flex:none}
+.route-pill{display:inline-flex;align-items:center;padding:0 var(--s1);border:1px solid var(--line-strong);border-radius:var(--radius-s);background:var(--inset);color:var(--muted);font:600 var(--text-xs)/1.3 var(--font-sans);white-space:nowrap;flex:none}
 .route-pill.route-queue{border-color:color-mix(in srgb,var(--soon) 45%,var(--line-strong));color:var(--soon)}
-.route-pill.route-copy{border-color:var(--line-strong);color:var(--muted)}
+.route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
 .c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
-.c-line2 .c-meta{flex:1 1 auto;min-width:0;flex-wrap:nowrap;gap:var(--s2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.c-line2 .c-meta>span:not(.surf-pill):not(.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);flex-wrap:nowrap;gap:var(--s2);white-space:nowrap}
+.c-line2 .c-meta>span:not(.surf-pill,.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta>span:not(.surf-pill,.ag,.c-project){flex-shrink:8}
+.c-line2 .c-meta>span.c-project{min-width:min(8em,54%)}
+.card.open .c-project{white-space:normal}
 .c-line2 .answers{margin-left:auto;flex:none;padding-top:0;gap:var(--s1)}
 .c-line2 .answers button{min-height:28px;padding:0 var(--s2);font-size:var(--text-xs)}
 .c-line2 .answers button.quiet{padding:0 var(--s1)}
+.card:not(.open) .c-body:has(>.q-toggle){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center}
+.card:not(.open) .c-body:has(>.q-toggle)>:not(.q-toggle,.c-line2){grid-column:1/-1}
+.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){min-width:0;max-width:100%;margin-left:auto}
+.card:not(.open) .c-line2 .answers{min-width:0;max-width:100%;flex-wrap:nowrap}
+.card:not(.open) .c-line2 .answer-picks{flex-wrap:wrap}
+.approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
+.approval-card .c-meta{min-width:0;flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
+.approval-card .c-meta>span,.approval-card summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.approval-card .note,.approval-card .approval-why,.approval-card .approval-detail[open],.approval-card:has(.approval-detail[open]) .answers{grid-column:1/-1}
 .card-fold>.fold-in{display:grid;gap:var(--s2);min-width:0}
 .card.open .card-fold>.fold-in{padding-top:var(--s2)}
 .c-task{margin:0;font-size:var(--text-sm);font-weight:600;color:var(--ink)}
@@ -1217,14 +1520,14 @@ ${sheetCss}
 .answers:has(.answer-picks){flex-wrap:nowrap}
 .answer-picks{display:flex;flex:1 1 auto;min-width:0;flex-wrap:wrap;gap:var(--s2);align-items:center}
 .c-line2 .answer-picks{gap:var(--s1);flex-wrap:nowrap}
-.btn,.answers button,.acts button,.state button,.composer button,.shelf-head,.pfoot .btn{font:inherit;font-size:var(--text-sm);display:inline-flex;align-items:center;max-width:100%;min-height:var(--hit);padding:0 14px;border:1px solid var(--btn-line);border-radius:var(--radius-m);background:var(--surface);color:var(--ink);cursor:pointer;text-align:left;overflow-wrap:anywhere;text-decoration:none;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
+.btn,.answers button,.acts button,.state button,.composer button,.shelf-head,.pfoot .btn{font:inherit;font-size:var(--text-sm);display:inline-flex;align-items:center;max-width:100%;min-height:var(--hit);padding:0 var(--s3);border:1px solid var(--btn-line);border-radius:var(--radius-m);background:var(--surface);color:var(--ink);cursor:pointer;text-align:left;overflow-wrap:anywhere;text-decoration:none;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
 button.primary{background:var(--act);border-color:var(--act);color:var(--on-act)}
 button.quiet{border-color:transparent;background:transparent;color:var(--ink);text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
 .btn:hover:not(.primary):not(:disabled),.answers button:hover:not(.primary):not(:disabled),.acts button:hover:not(.primary):not(:disabled),.state button:hover:not(.primary):not(:disabled),.composer button:hover:not(.primary):not(:disabled){background-color:color-mix(in srgb,var(--ink) 6%,var(--surface))}
 button.quiet:hover:not(:disabled),.side .pfoot .btn:hover:not(:disabled){background-color:var(--hover)}
 button.primary:hover:not(:disabled){background:color-mix(in srgb,var(--ink) 84%,var(--surface));border-color:color-mix(in srgb,var(--ink) 84%,var(--surface))}
 button.primary:disabled{background:var(--act);border-color:var(--act);color:var(--on-act);opacity:1;cursor:not-allowed}
-button.chk{position:relative;width:20px;height:20px;margin:2px;padding:0;border:1.5px solid var(--line-strong);border-radius:var(--radius-round);background:var(--surface);color:transparent;display:grid;place-items:center;cursor:pointer;font-size:var(--text-xs);line-height:1;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
+button.chk{position:relative;width:20px;height:20px;margin:0;padding:0;border:1.5px solid var(--line-strong);border-radius:var(--radius-round);background:var(--surface);color:transparent;display:grid;place-items:center;cursor:pointer;font-size:var(--text-xs);line-height:1;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 button.chk:hover,button.chk:focus-visible{border-color:var(--done);color:var(--done);background-color:color-mix(in srgb,var(--done) 10%,var(--surface))}
 .ag.ag-sm{width:16px;height:16px;border-radius:var(--radius-s);font-size:var(--text-xs)}
 .answers button.choice[aria-pressed="true"],.acts button.choice[aria-pressed="true"]{border-color:var(--act);background:color-mix(in srgb,var(--act) 12%,var(--hover))}
@@ -1239,15 +1542,15 @@ button.chk:hover,button.chk:focus-visible{border-color:var(--done);color:var(--d
 .answers button.answer-send[data-sending="1"]:disabled{opacity:1;cursor:not-allowed}
 .chev{display:inline-block;transition:transform var(--dur-base) var(--ease-out)}.chev::before{content:"▸"}
 .open>.shelf-head .chev{transform:rotate(90deg)}
-code{display:block;max-width:100%;overflow-x:auto;white-space:pre;font:var(--text-xs)/1.5 var(--font-mono);padding:6px var(--s2);border:1px solid var(--line);border-radius:var(--radius-s);background:var(--inset);color:var(--ink)}
+code{display:block;max-width:100%;overflow-x:auto;white-space:pre;font:var(--text-xs)/1.5 var(--font-mono);padding:var(--s1) var(--s2);border:1px solid var(--line);border-radius:var(--radius-s);background:var(--inset);color:var(--ink)}
 .state{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3)}
 .state .msg{display:inline-flex;align-items:center;gap:var(--s2);min-width:0;line-break:strict}
 .ok{color:var(--done)}.go{color:var(--ink)}
-.dots{display:inline-flex;gap:3px;margin-left:var(--s2)}.dots i{width:4px;height:4px;border-radius:var(--radius-round);background:currentColor;animation:dot var(--dur-dots) infinite ease-in-out}
+.dots{display:inline-flex;gap:var(--s1);margin-left:var(--s2)}.dots i{width:4px;height:4px;border-radius:var(--radius-round);background:currentColor;animation:dot var(--dur-dots) infinite ease-in-out}
 .dots i:nth-child(2){animation-delay:.2s}.dots i:nth-child(3){animation-delay:.4s}
 .composer{display:grid;gap:var(--s2)}
-textarea{display:block;width:100%;min-width:0;font:inherit;font-size:var(--text-sm);line-height:1.5;padding:10px var(--s3);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--surface);color:var(--ink);resize:vertical;min-height:76px;transition:border-color var(--dur-fast) var(--ease-out)}
-textarea:focus{outline:none;border-color:var(--ink);box-shadow:var(--ring)}
+textarea{display:block;width:100%;min-width:0;font:inherit;font-size:var(--text-sm);line-height:1.5;padding:var(--s2) var(--s3);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--surface);color:var(--ink);resize:vertical;min-height:76px;transition:border-color var(--dur-fast) var(--ease-out)}
+textarea:focus{border-color:var(--ink);outline:2px solid var(--ink);outline-offset:-1px}
 .cf{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;justify-content:flex-end}
 .cf .where{margin-right:auto;font-size:var(--text-xs);color:var(--muted)}
 .receipt,.said-line{margin:0;font-size:var(--text-sm);color:var(--muted)}
@@ -1266,38 +1569,45 @@ textarea:focus{outline:none;border-color:var(--ink);box-shadow:var(--ring)}
 .empty{display:grid;gap:var(--s1);padding:var(--s4)}
 .empty p{margin:0}.empty .sub{font-size:var(--text-xs);color:var(--muted)}.empty .btn{justify-self:start}
 .sec{display:flex;flex-direction:column;gap:var(--s2)}
-.sec-head{display:flex;align-items:baseline;gap:var(--s3);flex-wrap:wrap}
-.sec-head h2{margin:0;font-size:var(--text-lg);line-height:1.4;font-weight:600}
-.sec-head .count{font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
+.sec-head{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
+.view-title{margin:0 0 var(--s4);font-size:var(--text-lg);line-height:1.4}
+.sec-head h2{margin:0;font-size:var(--text-2xs);line-height:1.4;font-weight:600;color:var(--muted)}
+.sec-head .count,.shelf-head .count{min-width:20px;padding:0 var(--s1);border-radius:var(--radius-round);background:var(--inset);color:var(--muted);font-size:var(--text-2xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+.sec-head .count:empty,.shelf-head .count:empty{display:none}
+.sec-head .on-way{font-size:var(--text-2xs);color:var(--muted)}
 .sec>p{margin:0;color:var(--muted)}
 .proj{margin:var(--s3) 0 var(--s2);font-size:var(--text-xs);font-weight:600;color:var(--muted)}
-.rows{border-top:1px solid var(--line-strong)}
+.proj-more{margin:var(--s1) 0 var(--s2);font-size:var(--text-xs)}
+.rows{border-top:1px solid var(--line)}
 .rows.bare{border-width:0}
 .row-btn:focus-visible{outline-offset:-2px}
 div.row-btn{cursor:default}
 .rows>li+li>.fx>.fx-in{border-top:1px solid var(--line)}
-.row-btn{width:100%;display:grid;grid-template-columns:24px minmax(0,1fr) auto 16px;gap:var(--s3);align-items:center;text-align:left;border:0;background:transparent;padding:var(--s3) var(--s2);min-height:56px;cursor:pointer;border-radius:var(--radius-m);color:inherit;transition:background-color var(--dur-fast) var(--ease-out)}
-.row.open .row-btn{background:var(--current);border-radius:var(--radius-m) var(--radius-m) 0 0}
-.r-text{min-width:0;display:flex;flex-direction:column;gap:2px}
+.row-btn{width:100%;display:grid;grid-template-columns:12px 24px minmax(0,1fr) auto 16px;gap:var(--s2);align-items:center;text-align:left;border:0;background:transparent;padding:var(--s1) var(--s2);min-height:var(--hit);cursor:pointer;border-radius:var(--radius-s);color:inherit;transition:background-color var(--dur-fast) var(--ease-out)}
+.row.open .row-btn{background:var(--current);border-radius:var(--radius-s) var(--radius-s) 0 0}
+.r-text{min-width:0}
+.r-in{min-width:0;display:flex;flex-direction:column;gap:var(--s1)}
 .r-title{font-size:var(--text-sm);line-height:1.3;font-weight:600;overflow-wrap:anywhere}
 .row:not(.open) .r-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row.open .r-title{white-space:normal;overflow:visible;text-overflow:clip}
-.r-meta{font-size:var(--text-xs);line-height:1.4;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:2px var(--s2)}
+.row.open .r-meta .r-step{white-space:normal;overflow:visible;text-overflow:clip}
+.r-meta{font-size:var(--text-xs);line-height:1.4;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s2)}
 .r-meta>span+span{margin-left:0}
 .surf-wrap{display:inline-flex;align-items:center;gap:var(--s1);flex:none}
-.surf-pill{display:inline-flex;align-items:center;gap:var(--s1);padding:0 var(--s1);border:1px solid transparent;border-radius:var(--radius-s);font:600 var(--text-xs)/1.3 var(--font-mono);white-space:nowrap;flex:none}
+.surf-pill{display:inline-flex;align-items:center;gap:var(--s1);padding:0 var(--s1);border:1px solid transparent;border-radius:var(--radius-s);font:600 var(--text-xs)/1.3 var(--font-sans);white-space:nowrap;flex:none}
 .surf-pill svg.si{width:10px;height:10px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .surf-cli{background:var(--surf-cli-bg);border-color:var(--surf-cli-line);color:var(--surf-cli-ink)}
 .surf-app{background:var(--surf-app-bg);border-color:var(--surf-app-line);color:var(--surf-app-ink)}
-.surf-pill.surf-icon{padding:2px var(--s1)}
-.c-meta .surf-pill,.r-meta .surf-pill{padding:2px var(--s1);gap:0;vertical-align:-1px}
+.surf-pill.surf-icon{padding:0 var(--s1)}
+.c-meta .surf-pill,.r-meta .surf-pill{position:relative;padding:0 var(--s1);gap:0;vertical-align:-1px}
 .r-chev{width:16px;height:16px;color:var(--muted);transition:transform var(--dur-base) var(--ease-out)}
-.r-chev::before{content:'';display:block;width:7px;height:7px;margin:4px 0 0 2px;border-top:2px solid currentColor;border-right:2px solid currentColor;transform:rotate(45deg)}
+.r-chev::before{content:'';display:block;width:7px;height:7px;margin:var(--s1) 0 0 0;border-top:2px solid currentColor;border-right:2px solid currentColor;transform:rotate(45deg)}
 .row-btn[aria-expanded="true"] .r-chev{transform:rotate(90deg)}
 div.row-btn .r-chev{visibility:hidden}
 .r-meta .st{color:var(--ink)}
 .r-meta .st.t-quiet{color:var(--muted)}
 .r-meta .r-step{color:var(--ink);font-weight:600;min-width:0;max-width:min(40ch,100%);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r-meta .r-step.r-quiet{color:inherit;font-weight:inherit}
 .r-meta .r-proj{white-space:nowrap;max-width:20ch;overflow:hidden;text-overflow:ellipsis}
 .done-acts{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--s2);padding:0 var(--s2) var(--s1)}
 .r-meta .prog{display:inline-flex;align-items:center;gap:var(--s2);vertical-align:-1px}
@@ -1323,8 +1633,8 @@ div.row-btn .r-chev{visibility:hidden}
 @media (max-width:560px){.pbar{width:auto;min-width:72px}.pbar.cont{width:72px}}
 .r-right.t-alert{color:var(--alert)}
 .r-right.t-stale{color:var(--soon);font-weight:600}
-.r-right{font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;max-width:9em;overflow:hidden;text-overflow:ellipsis}
-.row-open{background:var(--current);border-radius:0 0 var(--radius-m) var(--radius-m);padding:var(--s1) var(--s2) var(--s3) calc(var(--s2) + 36px);display:grid;gap:var(--s3);min-width:0;opacity:0;transition:opacity var(--dur-base) var(--ease-out)}
+.r-right{font-family:var(--font-mono);font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;max-width:9em;overflow:hidden;text-overflow:ellipsis}
+.row-open{background:var(--current);border-radius:0 0 var(--radius-s) var(--radius-s);padding:var(--s1) var(--s2) var(--s3) calc(var(--s2) + 36px);display:grid;gap:var(--s3);min-width:0;opacity:0;transition:opacity var(--dur-base) var(--ease-out)}
 .row.open .row-open{opacity:1}
 .steps{list-style:none;margin:0;padding:0;display:grid;gap:var(--s1)}
 .steps li{display:grid;grid-template-columns:22px minmax(0,1fr);gap:var(--s2);align-items:baseline}
@@ -1342,8 +1652,7 @@ div.row-btn .r-chev{visibility:hidden}
 .s-waiting,.k-confirm,.k-choose,.n-waiting{color:var(--waiting-text)}
 .s-blocked{color:var(--alert)}.n-today{color:var(--done)}.s-running{color:var(--alive)}.s-done,.s-todo,.s-cancelled{color:var(--muted)}
 .shelf{display:block}
-.shelf-head{display:flex;gap:var(--s2);width:100%;border-width:1px 0;border-radius:0;min-height:48px;padding:var(--s3) var(--s2);font-size:var(--text-sm);line-height:1.4;font-weight:600}
-.shelf-head .count{font-size:var(--text-xs);font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+.shelf-head{display:flex;gap:var(--s2);width:100%;border-width:1px 0;border-color:var(--line);border-radius:0;background:transparent;color:var(--muted);min-height:var(--hit);padding:var(--s2);font-size:var(--text-2xs);line-height:1.4;font-weight:600}
 .shelf .rows{border-top:0}
 .shelf-body{display:grid;gap:var(--s2);padding:var(--s3) var(--s2);min-width:0}
 .shelf-body .quiet{margin:0;color:var(--muted)}
@@ -1351,13 +1660,10 @@ div.row-btn .r-chev{visibility:hidden}
 .hid{display:grid;gap:var(--s2);padding:var(--s2) 0;min-width:0}
 .hid+.hid{border-top:1px solid var(--line)}
 .hid p{margin:0}
-.fresh{display:grid;gap:var(--s4);padding:var(--s6) 0;max-width:560px}
-.fresh h2{margin:0;font-size:var(--text-lg);line-height:1.4}.fresh p{margin:0;color:var(--muted)}
-.fresh .ab-icon{display:block;justify-self:start}
-.fresh ul{list-style:none;margin:0;padding:0;display:grid;gap:var(--s3)}
-.fresh li{display:grid;grid-template-columns:24px minmax(0,1fr);gap:var(--s3);align-items:center}
-.fresh li b{font-weight:600}
-.fresh .ok{color:var(--done)}
+.fresh{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--s1) var(--s4);padding:var(--s6) 0;max-width:560px}
+.fresh p{grid-column:2;margin:0;color:var(--muted)}
+.fresh p:first-of-type{font-weight:600;color:var(--ink)}
+.fresh .ab-icon{display:block;grid-row:1/span 2;align-self:center}
 .pfoot{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);align-items:center;border-top:1px solid var(--line);padding-top:var(--s4);font-size:var(--text-xs);color:var(--muted)}
 .pfoot p{margin:0}.pfoot .press-result{flex-basis:100%}
 #note{position:sticky;bottom:0;padding:var(--s3) 0;background:var(--ground);border-top:1px solid var(--line);overflow-wrap:anywhere}
@@ -1371,6 +1677,7 @@ ${CLIP_CSS}
 .side{display:none}
 .stage{min-width:0}
 .detail-rail{display:none}
+.view-tabs,.detail-backdrop{display:none}
 .d-head{display:flex;align-items:center;gap:var(--s2);padding:var(--s3) var(--s3) var(--s3) var(--s4);border-bottom:1px solid var(--line);font-size:var(--text-xs);color:var(--muted)}
 .d-head .ag{flex:none}
 .d-meta{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -1379,11 +1686,11 @@ ${CLIP_CSS}
 .d-close:active{background:var(--press)}
 .d-close>svg.i{width:16px;height:16px}
 .d-body{padding:var(--s4);display:grid;gap:var(--s3);min-width:0}
-.d-title{margin:0;font-size:var(--text-md);line-height:1.4;font-weight:600;overflow-wrap:anywhere}
+.d-title{margin:0;font-size:var(--text-sm);line-height:1.4;font-weight:600;overflow-wrap:anywhere}
 .d-body .row-open{opacity:1;background:transparent;padding:0;border-radius:0}
 .row.selected .row-btn,.card.selected{background:var(--current)}
 .card-detail-btn{display:none}
-.s-brand{display:flex;align-items:center;gap:10px;min-height:40px;padding:0 var(--s2)}
+.s-brand{display:flex;align-items:center;gap:var(--s2);min-height:40px;padding:0 var(--s2)}
 .s-brand .b-logo{flex:1 1 auto;display:flex;align-items:center;min-width:0}.s-brand .b-logo svg,.s-brand .b-icon svg{display:block}
 .s-brand .b-icon{display:none}
 /* the logo and the icon: the light is the board's status (is-idle, is-working, is-waiting, is-offline) */
@@ -1393,22 +1700,26 @@ ${ICON_CSS}
 .s-toggle{flex:none;width:32px;height:32px;display:inline-grid;place-items:center;padding:0;border:0;border-radius:var(--radius-m);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 .s-toggle:hover{background:var(--hover);color:var(--ink)}
 .s-toggle:active{background:var(--press)}
-.s-group{display:flex;flex-direction:column;gap:2px}
+.s-group{display:flex;flex-direction:column;gap:var(--s1)}
 .s-label{margin:0 0 var(--s1);padding:0 var(--s2);font-size:var(--text-xs);font-weight:600;color:var(--muted)}
 .s-item{position:relative;display:flex;align-items:center;gap:var(--s3);width:100%;max-width:none;min-height:36px;padding:4px var(--s2);border:0;border-radius:var(--radius-m);background:transparent;color:var(--ink);font-size:var(--text-sm);line-height:1.3;text-align:left;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out)}
 .s-item:hover{background:var(--hover)}
 .s-item:active{background:var(--press)}
 .s-item[aria-pressed="true"]{background:var(--current);font-weight:600}
-.s-item>svg.i{width:18px;height:18px;margin-inline:3px}
+.s-item>svg.i{width:18px;height:18px;margin-inline:var(--s1)}
 .s-item .ag{position:relative;width:24px;height:24px;border-radius:var(--radius-s);flex:none}
-.v-needs>svg.i{color:var(--waiting-text)}.v-working>svg.i{color:var(--alive)}.v-others>svg.i,.v-done>svg.i{color:var(--muted)}
-.s-project::before{content:"";flex:none;width:18px;height:18px;margin-inline:3px;background:var(--muted);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat}
+
+.s-item>.stmk{width:18px;height:18px;margin-inline:var(--s1)}
+.s-item>.stmk[data-mark][data-on]{-webkit-mask-size:14px;mask-size:14px}
+.list-more{margin:var(--s1) var(--s2);align-self:start}
+.s-project::before{content:"";flex:none;width:18px;height:18px;margin-inline:var(--s1);background:var(--muted);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat}
 .s-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .s-agent{gap:var(--s2)}
 .s-agent .s-txt{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .s-n{flex:none;font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
 .s-n:empty{display:none}
-.s-n.hot,.side .badge{position:static;flex:none;min-width:22px;height:22px;padding:0 6px;border:0;border-radius:var(--radius-round);background:var(--waiting-fill);color:var(--waiting-on);font-size:var(--text-xs);font-weight:600;line-height:22px;text-align:center;font-variant-numeric:tabular-nums}
+.s-n.hot,.side .badge{position:static;flex:none;min-width:22px;height:22px;padding:0 var(--s1);border:0;border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:22px;text-align:center;font-variant-numeric:tabular-nums}
+.side .badge:not(.bad)::before{content:"";display:inline-block;margin-right:var(--s1);width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
 .side .badge{margin-left:auto}
 .side .badge.bad{background:var(--alert);color:var(--on-accent)}
 .s-agent[data-presence] .ag::after,.s-agent.working .ag::after{content:"";position:absolute;right:-5px;bottom:-5px;width:9px;height:9px;border:2px solid var(--ground);border-radius:var(--radius-round)}
@@ -1420,20 +1731,24 @@ ${ICON_CSS}
 .shell[data-empty="1"] :is(.s-views,.s-projects,.s-search,.f-bar,.pulse-bar,.hud-filter-btn){display:none}
 .hud-filter-btn{margin-left:auto}
 .hud-filter-btn[data-active="1"],.hud-filter-btn[aria-expanded="true"]{background:var(--current);color:var(--ink)}
+.context-loading{margin:var(--s1) 0 0;color:var(--muted);font-size:var(--text-xs)}
+.context-loading[hidden]{display:none}
+.s-search-retry{align-self:flex-start;padding:0 var(--s2);border:0;background:none;color:var(--muted);font:inherit;font-size:var(--text-xs);text-align:left;text-decoration:underline;cursor:pointer}
+.s-search-retry[hidden]{display:none}
 .s-search{position:relative;display:flex;align-items:center;gap:var(--s2);min-height:var(--hit);padding:0 var(--s2);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--inset)}
 .s-search:focus-within{border-color:var(--ink);outline:2px solid var(--ink);outline-offset:-1px}
 .s-search svg.i{flex:none;width:16px;height:16px;color:var(--muted)}
 .s-search input{flex:1 1 auto;width:100%;min-width:0;border:0;background:transparent;color:var(--ink);font:inherit;font-size:var(--text-sm);line-height:1.4;padding:0;outline:none}
 .s-search input::placeholder{color:var(--muted)}
-.s-search-key{flex:none;padding:0 var(--s1);border:1px solid var(--line);border-radius:var(--radius-s);color:var(--muted);font-family:var(--font-mono);font-size:var(--text-xs);line-height:1.4}
+.s-search-key{flex:none;padding:0 var(--s1);border:1px solid var(--line);border-radius:var(--radius-s);color:var(--muted);font-family:var(--font-sans);font-size:var(--text-xs);line-height:1.4}
 .f-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);min-width:0}
 .f-group{position:relative}
 button.f-chip{display:inline-flex;align-items:center;gap:var(--s1);min-height:var(--hit);padding:0 var(--s3);border:1px solid var(--btn-line);border-radius:var(--radius-round);background:var(--surface);color:var(--ink);font:inherit;font-size:var(--text-xs);line-height:1.4;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
 button.f-chip:hover{background:var(--hover)}
 button.f-chip[data-active="1"]{border-color:var(--ink);background:var(--current);font-weight:600}
-button.f-chip::after{content:"";width:6px;height:6px;margin-left:2px;border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:translateY(-1px) rotate(45deg)}
+button.f-chip::after{content:"";width:6px;height:6px;margin-left:var(--s1);border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);transform:translateY(-1px) rotate(45deg)}
 button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135deg)}
-.f-menu{position:absolute;top:calc(100% + var(--s1));left:0;z-index:6;min-width:184px;max-width:260px;max-height:280px;overflow:auto;display:grid;gap:2px;padding:var(--s1);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--ground)}
+.f-menu{position:absolute;top:calc(100% + var(--s1));left:0;z-index:6;min-width:184px;max-width:260px;max-height:280px;overflow:auto;display:grid;gap:var(--s1);padding:var(--s1);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--ground)}
 .f-menu[hidden]{display:none}
 .f-opt{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);width:100%;min-height:var(--hit);padding:var(--s1) var(--s2);border:0;border-radius:var(--radius-s);background:transparent;color:var(--ink);font:inherit;font-size:var(--text-xs);line-height:1.4;text-align:left;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out)}
 .f-opt:hover{background:var(--hover)}
@@ -1447,8 +1762,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 .pulse-bar button:hover{border-color:var(--muted);color:var(--ink)}
 .pulse-bar button[aria-pressed="true"]{border-color:var(--ink);color:var(--ink);background:var(--current)}
 .pulse-bar svg.i{width:12px;height:12px}
-.pulse-bar .p-need{border-color:var(--waiting-fill);background:var(--waiting-fill);color:var(--waiting-on)}
-.pulse-bar .p-need::before{content:"";width:7px;height:7px;border-radius:var(--radius-round);background:currentColor}
+.pulse-bar .p-need::before{content:"";width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
 .pulse-bar .sync-btn{font-weight:500}
 .pulse-bar .sync-btn.is-stale{border-color:var(--waiting-text);color:var(--waiting-text);font-weight:600}
 .pulse-bar .sync-btn.is-spin svg.i{animation:sync-spin var(--dur-layout) var(--ease-out)}
@@ -1457,7 +1771,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 /* A page that has not heard from the board dims its rows until the next good answer; the first line stays clear. */
 #board.stale :is(.rows,.cards){opacity:.55;transition:opacity var(--dur-fast) var(--ease-out)}
 /* Settings occupies the reserved sidebar row and follows the work when the sidebar folds. */
-.s-foot{margin-top:auto;position:sticky;bottom:0;background:var(--ground);padding:var(--s3) 0 max(var(--s2),env(safe-area-inset-bottom,0px));border-top:1px solid var(--line)}
+.s-foot{margin-top:auto;position:sticky;bottom:0;background:var(--ground);padding:var(--s1) 0 max(var(--s1),env(safe-area-inset-bottom,0px));border-top:1px solid var(--line)}
 .side .pfoot{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:var(--s1) var(--s2);border-top:0;padding:0 0 0 var(--s2)}
 .side .pfoot .set-row{margin-left:auto}
 .side .pfoot .grow{display:none}
@@ -1483,9 +1797,20 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 .drawer-backdrop{display:none}
 /* one view at a time; Overview shows them all */
 .shell[data-view="needs"] #board>[data-sec]:not([data-sec="needs"]),
-.shell[data-view="working"] #board>[data-sec]:not([data-sec="working"]),
-.shell[data-view="others"] #board>[data-sec]:not([data-sec="others"]),
-.shell[data-view="done"] #board>[data-sec]:not([data-sec="done"]){display:none}
+.shell[data-view="working"] #board>[data-sec]:not([data-sec="working"]){display:none}
+
+@media (max-width:639px){
+  .view-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s1)}
+  .view-tabs .s-item{justify-content:center;gap:var(--s2);min-height:44px}
+  .view-tabs .s-item[aria-selected="true"]{background:var(--current);color:var(--ink)}
+  .shell[data-empty="1"] .view-tabs{display:none}
+  body:has(.shell[data-sheet="1"]){overflow:hidden}
+  .shell[data-sheet="1"] .detail-backdrop{display:block;position:fixed;inset:0;z-index:9;background:color-mix(in srgb,var(--ink) 45%,transparent)}
+  .shell[data-sheet="1"] .detail-rail:not([hidden]){display:flex;flex-direction:column;position:fixed;inset:auto 0 0;max-height:85dvh;overflow:auto;overscroll-behavior:contain;z-index:10;border-top:1px solid var(--line-strong);border-radius:var(--radius-m) var(--radius-m) 0 0;background:var(--ground);padding-bottom:env(safe-area-inset-bottom,0px)}
+  .detail-rail :is(.answers button,.acts button,.composer button,.d-close){min-height:44px}
+  .detail-rail .answers .answer-send{min-width:44px}
+}
+@media (min-width:560px) and (max-width:639px){#side-views{display:none}}
 
 @media (min-width:560px){
   .shell{display:grid;grid-template-columns:232px minmax(0,1fr);align-items:start;transition:grid-template-columns var(--dur-layout) var(--ease-out)}
@@ -1495,14 +1820,14 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .agents{position:static;border-bottom:0}
   #offline:not(:empty){top:0;padding:var(--s3) var(--s5)}
   /* the rail: the views and the agents as 44px icons with their badges; names in the tooltip; the project link, the theme and Close the board in the footer */
-  .shell[data-rail="1"] .side{padding:var(--s3) 10px;align-items:center}
+  .shell[data-rail="1"] .side{padding:var(--s3) var(--s2);align-items:center}
   .shell[data-rail="1"] :is(.s-label,.s-projects,.s-foot,.s-brand .b-logo,.s-search){display:none}
   .shell[data-rail="1"] .s-brand .b-icon{display:block}
   .shell[data-rail="1"] .s-brand{flex-direction:column;gap:var(--s2);padding:0}
   .shell[data-rail="1"] .s-group{align-items:center;width:100%}
   .shell[data-rail="1"] :is(.s-views,.s-views+.s-group){border-top:1px solid var(--line);padding-top:var(--s3)}
   .shell[data-rail="1"] .s-item{width:44px;height:44px;min-height:44px;padding:0;justify-content:center}
-  .shell[data-rail="1"] .s-item>svg.i{margin:0}
+  .shell[data-rail="1"] .s-item>:is(svg.i,.stmk){margin:0}
   .shell[data-rail="1"] .s-txt{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .shell[data-rail="1"] .s-agent .surf-wrap{display:none}
   .shell[data-rail="1"] .s-n:not(.hot){display:none}
@@ -1522,7 +1847,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .f-bar[data-hud-idle="1"]{display:none}
   .head .topbar{min-height:46px}
   .agents-in{padding-top:var(--s1);padding-bottom:var(--s1)}
-  .pbar{width:auto;min-width:52px}
+  .pbar{min-width:52px}
   .pbar.cont{width:52px}
   .r-meta .r-proj{max-width:13ch}
 }
@@ -1538,12 +1863,44 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 }
 @media (max-width:799px){
   .col{padding-left:max(var(--s4),env(safe-area-inset-left,0px));padding-right:max(var(--s4),env(safe-area-inset-right,0px))}
+  .c-line2{flex-wrap:wrap}
+  .c-line2 .c-meta{min-width:min(100%,11rem)}
   .page{gap:var(--s3);padding-top:var(--s2);padding-bottom:var(--s3)}
-  .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone),.shell[data-view="others"] #board>[data-sec="others"]:not(.gone)~[data-sec="others"]:not(.gone){margin-top:var(--s4)}
-  .row-btn{padding:var(--s2);min-height:50px}
+  .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s4)}
+  .row-btn{padding:var(--s2)}
   .r-meta .r-step{order:2;flex:1 1 100%;max-width:100%}
   .pfoot{padding-top:var(--s3)}
-  .shell[data-view="all"] #tidy-bulk:not([open]){display:none}
+  #tidy-bulk:not([open]){display:none}
+}
+/* A folded row has a width budget, so the number of steps sizes nothing: its bar is 52 px and draws no cancelled step. */
+.row:not(.open) .r-meta .pbar{width:52px}
+.row:not(.open) .r-meta .pbar:not(.cont){overflow:hidden}
+.row:not(.open) .r-meta .pbar i{min-width:0}
+.row:not(.open) .r-meta .pbar .c-n{display:none}
+@media (max-width:639px){.row:not(.open) .r-meta .pbar{display:none}}
+/* Narrow is the default for every direct child of a folded row's meta line: it may shrink, is capped, and ends in an ellipsis.
+   Wide is named: the bar and count, the surface mark, and the current step (which has a floor of its own below). */
+.row:not(.open) .r-meta>*{flex:0 10000 auto;min-width:0;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row:not(.open) .r-meta>.prog,.row:not(.open) .r-meta>.surf-pill{flex:none;max-width:none;overflow:visible}
+.row:not(.open) .r-meta{flex-wrap:nowrap}
+.row:not(.open) .r-meta>.r-step{flex:1 1 10ch;min-width:10ch;max-width:100%}
+.row:not(.open) .r-meta>.r-step.r-quiet{max-width:24ch}
+/* A folded row's text area is a size container, so the row decides by its own width, in the units of its own font, whether
+   its parts fit on one line. Above the gate they do; below it the row keeps two lines, a title and a meta line. The gate is the sum of the floors on
+   that line with a margin: the title's 16ch, the step's 10ch and the count's digits (about 30ch of the row's font, with room
+   for a three-digit count), plus what does not scale with the font: the 52 px bar, the 20 px mark and the gaps (128 px). It
+   is in ch, so a wider font raises it by the same share. */
+.row:not(.open) .r-text{container-type:inline-size}
+@container (min-width:calc(34ch + 128px)){
+  /* One line: the title and the meta parts share it, so each gives way in turn: the project first, then the title down
+     to its floor, then the current step. The step starts at 10ch and takes what is left. */
+  .row:not(.open) .r-in{flex-direction:row;align-items:center;gap:var(--s2);overflow:hidden}
+  .row:not(.open) .r-title{flex:0 100 auto;min-width:16ch;max-width:50%}
+  .row:not(.open) .r-meta{display:contents;white-space:nowrap}
+  .row:not(.open) .r-meta .r-step{max-width:max-content}
+  .row:not(.open) .r-meta .r-proj{flex:0 10000 auto;min-width:0}
+  .row:not(.open) .r-meta>.r-ctx{flex-shrink:100000}
+  .row:not(.open) .r-meta>.st{flex-shrink:1000}
 }
 @media (max-width:640px){
   .col{padding-left:max(var(--s3),env(safe-area-inset-left,0px));padding-right:max(var(--s3),env(safe-area-inset-right,0px))}
@@ -1551,7 +1908,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .agents{top:0}
   #offline:not(:empty){top:0}
   .card{padding:var(--s3)}
-  .c-line2{flex-wrap:wrap}
+  .card:not(.open) .c-body:has(>.q-toggle){grid-template-columns:minmax(0,1fr)}
   .row-open{padding-left:var(--s2)}
   .pfoot{gap:var(--s2)}
 }
@@ -1576,23 +1933,26 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 ${motionCss}
 `
 
-const VIEW_ICONS = {
-  all: '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/>',
-  needs: '<path d="M4 14V2.5M4 3h8l-2 2.75L12 8.5H4"/>',
-  working: '<path d="M5 3.5v9l7-4.5z" fill="currentColor" stroke="none"/>',
-  others: '<path d="M6 4.5h7.5M6 8h7.5M6 11.5h7.5M2.75 4.5h.01M2.75 8h.01M2.75 11.5h.01"/>',
-  done: '<path d="M3 8.5 6.5 12 13 4.5"/>',
-} as const
+const ALL_ICON = '<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>'
+type ViewId = 'needs' | 'working' | 'all'
+// Needs you and In progress lead with their status mark (#2270); All keeps its grid icon.
+const viewMark = (s: Strings, id: ViewId, where: 'side' | 'tab'): string =>
+  id === 'all' ? (where === 'side' ? ALL_ICON : '') : statusMark(id, `${where}-mark-${id}`, esc(id === 'needs' ? s.markNeeds : s.markWorking))
 
-// One view in the sidebar: pressing it shows that section alone (Overview shows all of them). It works without the server.
-const sideView = (id: keyof typeof VIEW_ICONS, label: string, hasCount: boolean): string =>
-  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'all'}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true">${VIEW_ICONS[id]}</svg><span class="s-txt">${esc(label)}</span>${hasCount ? `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>` : ''}</button>`
+// One view in the sidebar: pressing it selects the matching view. It works without the server.
+const sideView = (s: Strings, id: ViewId, label: string): string =>
+  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}">${viewMark(s, id, 'side')}<span class="s-txt">${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>`}</button>`
+
+// One view in the narrow window's tabs: its mark, its label and, above 0, its count.
+const viewTab = (s: Strings, id: ViewId, label: string): string =>
+  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${viewMark(s, id, 'tab')}<span>${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n" id="tab-count-${id}"></span>`}</button>`
 
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
-<html lang="${htmlLang(s)}">
+<html lang="${htmlLang(s)}" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Agent Board</title>
@@ -1602,34 +1962,39 @@ ${faviconLink}
 ${pageTokens('56px')}
 ${pageBaseCss}
 ${agentMarkCss()}
+${statusMarkCss}
 ${PAGE_CSS}
 ${settingsCss}
 </style>
 </head>
 <body>
-<div class="shell" id="shell" data-view="all">
+<div class="shell" id="shell" data-view="needs">
 <aside class="side" id="side" aria-label="Agent Board">
 <button type="button" class="s-item drawer-close" id="drawer-close" data-local><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg><span class="s-txt">${esc(s.sideClose)}</span></button>
 <div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
 <div class="s-search" id="side-search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="side-search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="s-search-key" aria-hidden="true">/</kbd></div>
-<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView('all', s.pgOverview, false)}${sideView('needs', s.pgNeeds, true)}${sideView('working', s.pgWorking, true)}${sideView('others', s.pgOthers, true)}${sideView('done', s.pgDone, true)}</nav>
+<button type="button" class="s-search-retry" id="side-search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button>
+<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView(s, 'needs', s.pgNeeds)}${sideView(s, 'working', s.pgViewWorking)}${sideView(s, 'all', s.pgViewAll)}</nav>
 <div class="s-group s-agents" id="side-agent-group" role="group" aria-labelledby="side-agents-label" hidden><p class="s-label" id="side-agents-label">${esc(s.pgAgents)}</p><div class="s-group" id="side-agents"></div></div>
 <div class="s-group s-projects" id="side-project-group" role="group" aria-labelledby="side-projects-label" hidden><p class="s-label" id="side-projects-label">${esc(s.pgProjects)}</p><div class="s-group" id="side-projects"></div></div>
 <div class="s-foot" id="side-foot"></div>
 </aside>
 <div class="drawer-backdrop" id="drawer-backdrop"></div>
-<div class="stage">
+<div class="stage" id="stage">
 <header class="head" id="head"><div class="col topbar"><button type="button" class="icon-btn drawer-btn" id="drawer-btn" data-local aria-expanded="false" aria-controls="side" aria-label="${esc(s.sideTitle)}" title="${esc(s.sideTitle)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><span class="drawer-label">${esc(s.sideTitle)}</span></button><div class="brand"><h1>${boardLogo(esc(s.serveLiveHint))}</h1></div><button type="button" class="icon-btn hud-filter-btn" id="hud-filter-btn" data-local aria-expanded="false" aria-controls="filter-bar" aria-label="${esc(s.pgFilterBar)}" title="${esc(s.pgFilterBar)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg></button></div></header>
 <template id="fresh-mark">${boardIcon(44, '', true, ' is-arriving')}</template>
 <div id="offline" role="status" aria-live="polite"></div>
 <nav class="agents" id="agents" aria-label="${esc(s.pgAgents)}" hidden><div class="col agents-in" id="chips"></div><div class="col agent-note fx gone" id="away-line" role="status" hidden><div class="fx-in" id="away-line-in"></div></div><div class="col agent-note" id="agent-note"></div></nav>
 <main class="col page">
+<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab(s, 'needs', s.pgNeeds)}${viewTab(s, 'working', s.pgViewWorking)}${viewTab(s, 'all', s.pgViewAll)}</div>
 <div class="f-row"><div class="f-bar" id="filter-bar" role="region" aria-label="${esc(s.pgFilterBar)}"></div><div class="pulse-bar" id="pulse" role="group" aria-label="${esc(s.pgPulse)}"></div></div>
+<h1 id="view-title" class="view-title">${esc(s.pgNeeds)}</h1>
 <div id="board"></div>
 <details id="tidy-bulk"><summary>${esc(s.tidyBulk)}</summary><div class="fold-in"><p><label>${esc(s.tidyBulk)} <select id="tidy-kind"><option value="stopped">${esc(s.tidyStopped)}</option><option value="agent">${esc(s.tidyAgent)}</option><option value="older">${esc(s.tidyOlder)}</option></select> <input id="tidy-value" type="text" inputmode="text" placeholder="${esc(s.tidyValue)}" aria-label="${esc(s.tidyValue)}"></label></p><div class="acts"><button type="button" id="tidy-preview" data-local>${esc(s.tidyPreviewButton)}</button><button type="button" id="tidy-confirm" data-local disabled>${esc(s.tidyConfirmButton)}</button><button type="button" id="tidy-cancel" data-local disabled>${esc(s.tidyCancelButton)}</button></div></div></details><footer class="pfoot" id="pfoot"><a class="ver-link" href="https://github.com/WenyuChiou/agent-board" target="_blank" rel="noopener" title="${esc(s.pgGithub)}"><svg class="i" viewBox="0 0 16 16" role="img" aria-label="GitHub"><path d="${GITHUB_PATH}"/></svg><span id="versions"></span></a><span class="grow"></span>${isLan ? `<p>${esc(s.serveLanIdle)}</p>` : idleMs > 0 ? `<p>${esc(s.serveIdleTimed(idleMs / 60_000))}</p>` : ''}<span class="set-row">${settingsToggle(s)}</span><button type="button" class="icon-btn" id="close" data-static aria-label="${esc(s.serveClose)}" title="${esc(s.serveClose)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="${POWER_PATH}"/></svg></button></footer>
 <div id="note" role="status" aria-live="polite"></div>
 </main>
 </div>
+<div class="detail-backdrop" id="detail-backdrop" aria-hidden="true"></div>
 <aside class="detail-rail" id="detail-rail" aria-label="${esc(s.pgDetailRail)}" hidden></aside>
 <template id="pulse-run-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.6 12.2 8 5 12.4Z" fill="currentColor" stroke="none"/></svg></template>
 <template id="pulse-stop-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.8" y="3.8" width="8.4" height="8.4" rx="1.6" fill="currentColor" stroke="none"/></svg></template>
@@ -1658,6 +2023,14 @@ const PAGE_SCRIPT = String.raw`
   var pageSession = sessionEl && sessionEl.textContent ? JSON.parse(sessionEl.textContent) : '';
   if (sessionEl && sessionEl.parentNode) sessionEl.parentNode.removeChild(sessionEl);
   var isOpenPath = /^\/open\//.test(location.pathname || '');
+  // The board's own window carries its one-use code after the # (#2273), so no title shows it: the
+  // page trades it for its session before anything else, and with a code to trade it uses no session
+  // the tab held before, nor one in the address.
+  var hashOpen = /^#o=([\w-]{16,128})(?:&k=([\w-]+))?$/.exec(location.hash || '');
+  var openCode = hashOpen ? hashOpen[1] : '';
+  var redeeming = null;
+  // How long the trade may take (#2273). Set here: the trade starts before the rest of the script runs.
+  var REDEEM_MS = 10000;
   // A one-use link the board did not take (used, expired, unknown) ends the tab's session as well:
   // the screen that follows says to get a fresh link, whatever this tab held before (#1650).
   var isDeadLink = isOpenPath && !pageSession;
@@ -1669,8 +2042,8 @@ const PAGE_SCRIPT = String.raw`
       else storedSession = sessionStorage.getItem('agent_board_session') || '';
     }
   } catch (error) {}
-  var urlToken = isDeadLink ? '' : new URLSearchParams(location.search).get('t') || '';
-  var token = pageSession || urlToken || (isDeadLink ? '' : storedSession) || '';
+  var urlToken = isDeadLink || openCode ? '' : new URLSearchParams(location.search).get('t') || '';
+  var token = openCode ? '' : pageSession || urlToken || (isDeadLink ? '' : storedSession) || '';
   // A token from the page session (not from ?t= in the address) is the one the tab's storage holds: a
   // page the browser shows again from its cache checks that storage again (#1650).
   var isSessionToken = token !== '' && token !== urlToken;
@@ -1679,8 +2052,10 @@ const PAGE_SCRIPT = String.raw`
   // storage, which the browser writes to disk where a program could read it. The key leaves the
   // address. A page opened any other way, or reloaded, shows the requests with no button.
   var approveSecret = '';
-  var pairKey = /^#k=([\w-]+)$/.exec(location.hash || '');
-  if (pairKey || isOpenPath) { try { history.replaceState(null, '', (isOpenPath ? '/' : location.pathname) + (location.search || '')); } catch (error) {} }
+  var pairKey = hashOpen ? (hashOpen[2] ? [hashOpen[0], hashOpen[2]] : null) : /^#k=([\w-]+)$/.exec(location.hash || '');
+  if (pairKey || isOpenPath || hashOpen) { try { history.replaceState(null, '', (isOpenPath ? '/' : location.pathname) + (location.search || '')); } catch (error) {} }
+  // Sent at once: a call made before the answer waits for it (call, refresh).
+  var redeemed = redeemOpen();
   var board = document.getElementById('board');
   var note = document.getElementById('note');
   var offline = document.getElementById('offline');
@@ -1699,7 +2074,13 @@ const PAGE_SCRIPT = String.raw`
   // A lost-results rebuild skipped under a press waits here until the hold ends (#1473). The flush keeps the
   // copy focus like the other rebuild paths, so a selected copy field survives it.
   var lostResultsStale = false;
-  function drawLostResultsIfStale() { if (!isHeld() && lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); } }
+  // A search's redraw once its notes loaded (#2143) waits for the hold to end the same way.
+  var searchStale = false;
+  function drawLostResultsIfStale() {
+    if (isHeld()) return;
+    if (searchStale) { searchStale = false; if (pg.model) keepCopyFocus(function () { draw(pg.model); }); }
+    if (lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); }
+  }
   function pointerReleased(event) {
     var id = String(event && event.pointerId);
     var press = heldPointers[id];
@@ -1759,6 +2140,9 @@ const PAGE_SCRIPT = String.raw`
   var offlineButtons = [];
   var since = null;
   var messageAttempts = {};
+  // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
+  // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
+  var sentText = {};
   // A send that gets no answer is tried again every 2 s for 30 s, the first try included (#1843, B3.1).
   var SEND_RETRY_MS = 2000, SEND_TRIES = 15;
   var latest = null;
@@ -1820,22 +2204,12 @@ const PAGE_SCRIPT = String.raw`
   var sentLast = {};
   // The board's answer to a card's last press, its status line and tone, until the board's next read brings the receipt (#1843, B4).
   var pressNotes = {};
+  // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
+  var sentIds = {};
+  var storedIds = {};
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
-  var storageCleanBtn = null;
-  var storageHasCleanBtn = false;
-  var storageCleanupSlot = null;
-  var cleanupInSettings = false;
-  function onSettingsClose() {
-    cleanupInSettings = false;
-    var sec = document.getElementById('settings-storage');
-    var line = document.getElementById('settings-storage-line');
-    if (sec && line && !line.textContent && !storageHasCleanBtn) {
-      sec.hidden = true;
-      if (storageCleanupSlot) { storageCleanupSlot.remove(); storageCleanupSlot = null; }
-    }
-  }
   resultSlot(document.querySelector('.pfoot'), 'close', '', w('serveClose'));
   resultSlot(document.getElementById('tidy-bulk'), 'tidy', '', w('tidyBulk'));
   function resultSlot(card, key, revision, label) {
@@ -1928,6 +2302,11 @@ const PAGE_SCRIPT = String.raw`
     resetTidy(false);
     note.textContent = '';
     note.className = '';
+    if (lockRepair.refusal) {
+      lockRepair.refusal = '';
+      if (!lockRepair.feedback) lockRepair.note = '';
+      paintLockRepair();
+    }
     lostResults.forEach(function (card) { card.remove(); });
     lostResults = [];
     Object.keys(results).forEach(function (key) {
@@ -2005,6 +2384,8 @@ const PAGE_SCRIPT = String.raw`
   var pageId = newPageId();
   // isQuiet: a send that will be tried again does not mark the page offline when one try gets no answer.
   function call(path, body, signal, isNow, isQuiet) {
+    // A call made while the code after the # is being traded waits for the session it brings.
+    if (redeeming) return redeeming.then(function () { return isClosed ? new Promise(function () {}) : call(path, body, signal, isNow, isQuiet); });
     if (isUnreachable && body !== undefined) return Promise.reject();
     var requestPage = pageId;
     var headers = { 'x-board-token': token, 'x-board-page': requestPage, 'x-board-visible': document.hidden ? '0' : '1' };
@@ -2057,7 +2438,7 @@ const PAGE_SCRIPT = String.raw`
       }, function () { barStyleShown(before); settingsSay(w('pressFailed'), true); }).finally(function () { node.disabled = false; });
     });
   });
-  function showMoved() {
+  function showMoved(isSuperseded) {
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
@@ -2067,8 +2448,10 @@ const PAGE_SCRIPT = String.raw`
     movedMain.textContent = '';
     add(movedMain, el('p', '', w('serveMoved')));
     document.getElementById('side').hidden = true;
-    var detailRail = document.getElementById('detail-rail');
-    if (detailRail) detailRail.hidden = true;
+    clearClosedDetail();
+    // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
+    // A browser that refuses (a tab with history, Firefox) leaves the line above.
+    if (isSuperseded) { try { window.close(); } catch (error) {} }
   }
   function endSession() {
     token = '';
@@ -2086,13 +2469,13 @@ const PAGE_SCRIPT = String.raw`
     lostMain.textContent = '';
     add(lostMain, el('p', '', w('serveSessionLost')));
     document.getElementById('side').hidden = true;
+    clearClosedDetail();
+  }
+  function clearClosedDetail() {
     // The wide-window detail panel sits outside main, with the reply controls of the row it shows: it
-    // goes too, and no row stays selected, so a redraw (a resize across the wide width) cannot open it again.
+    // goes too. Clearing the selection also releases the phone sheet and prevents a resize reopening it.
     selectedKey = '';
-    var lostRail = document.getElementById('detail-rail');
-    if (lostRail) { lostRail.textContent = ''; lostRail.hidden = true; }
-    var lostShell = document.getElementById('shell');
-    if (lostShell) lostShell.setAttribute('data-detail', '');
+    renderDetailRail();
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
@@ -2203,7 +2586,12 @@ const PAGE_SCRIPT = String.raw`
       clearTimeout(waitTimer);
       delete hideWaiting[key];
       var offerUndo = myPress === pressSeq && data.ok && data.canUndo && (type === 'archive' || type === 'done') && data.undoToken;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
+      if (data.isSharedLockBlocked) {
+        clearResultSlot(key);
+        lockRepair.note = data.note || '';
+        lockRepair.refusal = lockRepair.note;
+        paintLockRepair();
+      } else say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
       return data.ok;
     }, function () {
@@ -2234,8 +2622,8 @@ const PAGE_SCRIPT = String.raw`
     clearResultSlot(key);
   }
   // A queued background turn: a Codex desktop app conversation waits for the app to be quit; any other starts at once (#557).
-  function reopenQueued(agent, isAfterAppQuit) {
-    return isAfterAppQuit ? w('serveReopenWaitingCodexApp') : w('serveReopenRunning', agentName(agent));
+  function reopenQueued(isAfterAppQuit) {
+    return isAfterAppQuit ? w('serveReopenWaitingCodexApp') : w('serveReopenRunning');
   }
   // A send that gets no answer within 2 s is sent again under the same id, while the earlier tries may still answer: the
   // first answer wins, and the board answers an id it knows with the message it stored, so a lost or late answer never
@@ -2266,7 +2654,9 @@ const PAGE_SCRIPT = String.raw`
       tryOnce();
     });
   }
-  function nativeAct(key, text, delivery, session, asked, fp, go, line) {
+  // isAnswer marks a picked answer: only a message that is not an answer is remembered for the card's reset (#1579),
+  // so a picked answer stays answered while the session works on it.
+  function nativeAct(key, text, delivery, session, asked, fp, go, line, isAnswer) {
     if (isUnreachable) return Promise.resolve(false);
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
@@ -2276,8 +2666,8 @@ const PAGE_SCRIPT = String.raw`
       // Other words are another message: a send of the earlier words still trying stops, and its answer says nothing.
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
+      sentText[attempt.id] = text;
     }
-    var who = agentName(delivery.agent);
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
     busyOn(go);
@@ -2290,8 +2680,11 @@ const PAGE_SCRIPT = String.raw`
       say(w('statusRetrying'), 'wait', key);
       if (results[key]) results[key].messageId = attempt.id;
     });
+    var hasStoredReceipt = false;
     return attempt.sending.then(function (data) {
       if (attempt.isStopped || !data) { busyOff(go, false); return false; }
+      hasStoredReceipt = !!(data.ok && data.receipt && data.receipt.id === attempt.id);
+      if (data.ok && data.receipt) releaseFinishedAttempt(data.receipt, isClaudeAgent(delivery && delivery.agent), delivery && delivery.agent);
       var receiptStatus = data.receipt && data.receipt.status;
       var tone = !data.ok || receiptStatus === 'rejected'
         ? 'alert'
@@ -2301,25 +2694,29 @@ const PAGE_SCRIPT = String.raw`
       var fallback = !data.ok
         ? w('messagesFailed')
         : line === 'nextTurn'
-          ? w('serveQueuedNextTurn', who)
+          ? w('serveQueuedNextTurn')
           : line === 'chatOpen'
-            ? w('serveQueuedNextOpen', who)
+            ? w('serveQueuedNextOpen')
             : line === 'reopen'
-              ? reopenQueued(delivery.agent, delivery.isAfterAppQuit === true)
+              ? reopenQueued(delivery.isAfterAppQuit === true)
               : w('messagesQueued');
       var noteText = data.note && !(data.ok && line === 'nextTurn' && data.note === w('messagesQueued')) ? data.note : fallback;
       say(noteText, tone, key, undefined, !data.ok);
-      if (data.ok) pressNotes[key] = { text: noteText, tone: tone };
+      if (data.ok) {
+        pressNotes[key] = { text: noteText, tone: tone };
+        if (!isAnswer) sentIds[key] = attempt.id;
+      }
       if (data.ok && results[key]) {
         results[key].messageId = attempt.id;
         clearEnqueueResult(key, pg.sources[key] && pg.sources[key].receipt);
       }
-      busyOff(go, data.ok || isUnreachable);
+      busyOff(go, (data.ok && !!messageAttempts[slot]) || isUnreachable);
       return data.ok;
     }, function () {
       // No answer in 30 s, but a read of the board drew this message's receipt: the board has it and answers, so the
-      // press went in and the page stays online.
-      if (isReceiptShown(key, attempt.id)) { busyOff(go, false); return true; }
+      // press went in and the page stays online. The receipt is this message's, so remember its id when it is not a
+      // picked answer: the card's reset matches it once the receipt is acknowledged, the same as the POST-reply path (#1579).
+      if (isReceiptShown(key, attempt.id)) { storedIds[attempt.id] = true; attempt.isStored = true; if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
       // No answer in 30 s: the board cannot be reached, the words stay in the box, and the board may still have stored
       // the message, so its receipt replaces this line once the board answers again (owner, #1843 B4).
       say(w('statusUnreachable'), 'alert', key, undefined, true);
@@ -2327,7 +2724,17 @@ const PAGE_SCRIPT = String.raw`
       busyOff(go, false);
       unreachable();
       return false;
-    }).then(function (ok) { refresh(); return ok; });
+    }).then(function (ok) {
+      if (ok && !attempt.isStopped) {
+        attempt.isAnsweredOk = true;
+        if (hasStoredReceipt) {
+          storedIds[attempt.id] = true;
+          if (messageAttempts[slot] === attempt) attempt.isStored = true;
+        }
+      }
+      refresh();
+      return ok;
+    });
   }
   // A draft that was sent is gone from the box on the page now, whatever redraw happened since it was pressed.
   // Only text equal to what was sent goes: words typed after the press, or kept across a new connection, stay (#782).
@@ -2370,14 +2777,16 @@ const PAGE_SCRIPT = String.raw`
   // timeouts or uncertain mid-flight failures preserve the attempt id so Retry returns the existing receipt rather than
   // executing the same request twice; confirmed turn-ended uncertain receipts release it for an explicit new send (#1486).
   var ENDED_UNCERTAIN_ERRORS = ${JSON.stringify(ENDED_UNCERTAIN_ERRORS)};
-  function isEndedUncertainReceipt(receipt) {
-    return !!receipt && receipt.status === 'uncertain' && (receipt.error === 'EXPIRED' || receipt.error === 'DISMISSED' || ENDED_UNCERTAIN_ERRORS.indexOf(receipt.error || '') !== -1);
+  function isEndedUncertainReceipt(receipt, agent) {
+    var isOpenCode = String(agent || '').toLowerCase() === 'opencode' || !!receipt && String(receipt.to || '').indexOf('opencode:') === 0;
+    return !!receipt && receipt.status === 'uncertain' && (receipt.error === 'EXPIRED' || receipt.error === 'DISMISSED' || receipt.error === 'ENDED_UNCERTAIN' || isOpenCode && receipt.error === 'UNCONFIRMED' || ENDED_UNCERTAIN_ERRORS.indexOf(receipt.error || '') !== -1);
   }
-  function releaseFinishedAttempt(receipt, isClaude) {
-    var isDone = receipt.status === 'rejected'
+  function releaseFinishedAttempt(receipt, isClaude, agent) {
+    var isMailbox = !!(receipt && (receipt.isMailbox === true || /^mailbox_[0-9a-f]{24}$/.test(receipt.target || '')));
+    var isDone = !!receipt && (receipt.status === 'rejected'
       || receipt.status === 'acknowledged'
-      || !isClaude && receipt.status === 'accepted' && receipt.isMailbox
-      || isEndedUncertainReceipt(receipt);
+      || isMailbox && receipt.status === 'accepted' && receipt.awaitsAck !== true
+      || isEndedUncertainReceipt(receipt, agent));
     if (isDone) Object.keys(messageAttempts).forEach(function (slot) { if (messageAttempts[slot].id === receipt.id) delete messageAttempts[slot]; });
   }
   // The card's one status line, as the server read it from the stored receipt (hooks/message-status.ts, #1843): the same
@@ -2392,18 +2801,21 @@ const PAGE_SCRIPT = String.raw`
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
-    var isStopped = receipt.status === 'rejected';
+    var isSurfaceLost = receipt.isSurfaceLost === true;
+    // Whether it failed, and so offers a retry, is the server's to say (hooks/receipt-view.ts, #2150, #2220).
+    var isStopped = !isSurfaceLost && receipt.isFailed === true;
     var isReplied = receipt.status === 'acknowledged';
     // Whatever went nowhere can be sent again, under an id of its own.
-    releaseFinishedAttempt(receipt, true);
+    releaseFinishedAttempt(receipt, true, 'claude');
     var line = shownLine(receipt);
     if (!line) return null;
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
     var last = key && sentLast[key];
     // The hub lets go of a finished message's words; this page may still hold them.
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
-    var acts = isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
+    var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
+      : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
       // The hub has already let go of an expired message: nothing is left to dismiss.
       : isUnconfirmed ? add(el('div', 'acts'), copyIt, error === 'EXPIRED' ? null : dismissButton(w('messageDismiss'), receipt, key))
       : isReplied ? null
@@ -2415,15 +2827,16 @@ const PAGE_SCRIPT = String.raw`
     clearEnqueueResult(key, receipt);
     if (isClaudeAgent(agent)) return claudeReceipt(receipt, key, canSend);
     // A mailbox message that was handed over gets no ACK, so its id is done with here: the next send is a new message.
-    releaseFinishedAttempt(receipt, false);
+    releaseFinishedAttempt(receipt, false, agent);
     var lineEl = shownLine(receipt);
     if (!lineEl) return null;
     var isSurfaceLost = receipt.isSurfaceLost === true;
-    var isFailed = receiptFailed(receipt);
+    // Whether it failed, and so offers a retry, is the server's to say (hooks/receipt-view.ts, #2150).
+    var isFailed = receipt.isFailed === true;
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
     var last = key && sentLast[key];
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     if (isSurfaceLost) {
       var acts = add(el('div', 'acts'), words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null, dismissButton(w('messageTakeBack'), receipt, key));
       return add(el('div', 'receipt-box'), lineEl, acts);
@@ -2431,7 +2844,10 @@ const PAGE_SCRIPT = String.raw`
     if (isSentUnconfirmed) {
       return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     }
-    if (!isFailed || !last) return lineEl;
+    if (!isFailed) return lineEl;
+    // A row the message was not sent from, such as the Done row of a task that finished without taking it (#2431), has no
+    // send of its own to repeat; the words this page sent stay to copy.
+    if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
   }
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.
@@ -2476,7 +2892,7 @@ const PAGE_SCRIPT = String.raw`
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go.click(); }
     });
     var footer = el('div', 'cf');
-    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy', agentName(agent))));
+    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy')));
     if (where) add(footer, el('div', 'where', where));
     if (extras && extras.onCancel) add(footer, navButton(w('pgCancel'), extras.onCancel));
     add(box, input, add(footer, go));
@@ -2496,6 +2912,227 @@ const PAGE_SCRIPT = String.raw`
     add(box, add(el('summary'), el('span', 'short', short || whole), el('span', 'whole', whole)));
     return box;
   }
+  // An item's notes (#2143): the board's list carries one line of them. The whole notes come from /api/item the first
+  // time a box of them opens, or when a search needs them, once for each fingerprint (contextFp): items that share
+  // notes share one request, and every box that waits on it is filled when it answers.
+  var contexts = Object.create(null);
+  function wholeContext(item) {
+    var kept = item.contextFp ? contexts[item.contextFp] : null;
+    return item.context || (kept && kept.text) || item.contextLine || '';
+  }
+  // A notes request that has not answered in this long counts as failed, so the open box offers its press again.
+  var CONTEXT_WAIT_MS = 15000;
+  // The answer is the item's notes as the board holds them now, with their fingerprint: a box shows them only when that
+  // fingerprint is its own. Notes kept under a fingerprint are always the notes it names.
+  function loadContext(item) {
+    var fp = item.contextFp;
+    var kept = contexts[fp];
+    if (kept) return kept.pending || Promise.resolve({ text: kept.text, fp: fp, key: item.key });
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = 0;
+    var asked = call('/api/item?key=' + encodeURIComponent(item.key), undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
+      var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
+      if (!text) throw new Error('no notes');
+      var answered = typeof data.item.contextFp === 'string' ? data.item.contextFp : '';
+      if (answered === fp) {
+        contexts[fp] = { text: text };
+        contextsLoaded += 1;
+      }
+      return { text: text, fp: answered, key: item.key };
+    });
+    var waited = new Promise(function (resolve, reject) {
+      timer = setTimeout(function contextTimedOut() {
+        if (abort) abort.abort();
+        reject(new Error('notes took too long'));
+      }, CONTEXT_WAIT_MS);
+    });
+    var pending = Promise.race([asked, waited]);
+    pending.then(function () { clearTimeout(timer); }, function () { clearTimeout(timer); });
+    asked.catch(function () {});
+    contexts[fp] = { pending: pending };
+    // A failed, slow or changed answer is forgotten, so the next open or search asks again.
+    pending.then(function () {
+      if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp];
+    }, function () {
+      if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp];
+    });
+    return pending;
+  }
+  function contextBox(item, ref) {
+    var box = detailsBox(ref, 'clip context');
+    var whole = el('span', 'whole', wholeContext(item));
+    add(box, add(el('summary'), el('span', 'short', clean(item.contextLine || item.context)), whole));
+    if (item.context || !item.isContextCut) return box;
+    // While the whole notes are on their way the open box says so; notes that did not come, or came changed, say so
+    // too, with a press that asks again.
+    var loading = el('p', 'context-loading', w('pgNotesLoading'));
+    loading.hidden = true;
+    add(box, loading);
+    var retry = null;
+    var failed = function () {
+      loading.hidden = true;
+      if (!retry) {
+        retry = button(w('pressFailed'), function () { load(); }, 'context', false, true);
+        add(box, retry);
+      }
+      retry.hidden = false;
+    };
+    var load = function (isAgain) {
+      var kept = contexts[item.contextFp];
+      if (box.open !== true) return;
+      // Notes another box of the same fingerprint loaded since this one was drawn fill it from the cache.
+      if (kept && kept.text) { setText(whole, kept.text); loading.hidden = true; if (retry) retry.hidden = true; return; }
+      if (retry) retry.hidden = true;
+      loading.hidden = false;
+      loadContext(item).then(function (answer) {
+        if (answer.fp !== item.contextFp && answer.key !== item.key && isAgain !== true) {
+          // Another item's request, with the same fingerprint, answered with notes that changed: this box asks for its own.
+          load(true);
+          return;
+        }
+        if (answer.fp !== item.contextFp) {
+          // The notes changed, or the key now names another item: this box was drawn from an older board. It keeps its
+          // line, and the board is asked again so the box comes back with the notes it names.
+          failed();
+          refresh(true);
+          return;
+        }
+        loading.hidden = true;
+        setText(whole, answer.text);
+      }, failed);
+    };
+    box.addEventListener('toggle', function () { load(); });
+    load();
+    return box;
+  }
+  // A search reads the whole notes (#2143): while one is typed, the notes the list cut come in one request, and the
+  // board is drawn again once they are in, or once the hold on a button ends. Notes that loaded since the board was last
+  // drawn (one the person opened) are searched too: the board is drawn again for them.
+  var contextsLoaded = 0;
+  var contextsDrawn = 0;
+  var searchLoad = null;
+  var shelfLoads = Object.create(null);
+  // The rows each shelf last loaded. A shelf whose rows changed on a tick keeps drawing them until its new rows
+  // come, so an open shelf does not empty, close the side panel on its row and drop the keyboard focus (#2291).
+  var shelfLast = Object.create(null);
+  // Which shelf's last rows gave a row its data in this draw, when the answer did not: a row that moved to another
+  // shelf is not drawn there from its old copy (#2291).
+  var shelfCached = Object.create(null);
+  // The search and filters each folded shelf was last on the board under, so a shelf whose rows all wait for their load
+  // stays only where the person already saw it (#2291).
+  var shelfSeen = Object.create(null);
+  function filterKey() { return JSON.stringify([queryTokens(), pg.filters.agents, pg.filters.projects, pg.filters.interfaces]); }
+  function shelfRevision(name) { return pg.model && pg.model.shelves && pg.model.shelves[name]; }
+  function shelfLoad(name) {
+    var revision = shelfRevision(name);
+    var load = shelfLoads[name];
+    return revision && load && load.revision === revision ? load : null;
+  }
+  function shelfItems(name) { var load = shelfLoad(name); return load && load.items || shelfLast[name] || null; }
+  function shelfReady(name) { return !shelfRevision(name) || !!shelfItems(name); }
+  // A row of an open shelf that came after the rows the shelf still draws waits, hidden, for the shelf's new rows: the
+  // answer did not bring its data, or only another shelf's old rows did. A closed shelf hides none: its rows are not on
+  // screen, and its count keeps counting them until it opens and loads them.
+  function shelfWaits(one) {
+    var load = shelfLoad(one.list);
+    if (opened['shelf:' + one.list] !== true || !shelfRevision(one.list) || !shelfLast[one.list] || load && load.items) return false;
+    return [one.ref.sourceKey || one.ref.key, one.ref.key.replace(/^stuck:/, '')].every(function (key) {
+      return !pg.sources[key] || shelfCached[key] !== undefined && shelfCached[key] !== one.list;
+    });
+  }
+  function loadShelf(name, retry) {
+    var revision = shelfRevision(name);
+    var prior = shelfLoad(name);
+    if (!revision || prior && !(retry && prior.failed)) return;
+    var load = { revision: revision };
+    shelfLoads[name] = load;
+    var failed = function () {
+      if (shelfLoad(name) !== load) return;
+      load.failed = true;
+      drawForSearch();
+    };
+    call('/api/item?shelf=' + encodeURIComponent(name), undefined, undefined, false, true).then(function (data) {
+      if (shelfLoad(name) !== load) return;
+      if (!data.ok || !Array.isArray(data.items)) { failed(); return; }
+      if (data.revision !== revision) { failed(); refresh(true); return; }
+      load.items = data.items;
+      shelfLast[name] = data.items;
+      drawForSearch();
+    }, failed);
+  }
+  function searchShelves(retry) {
+    if (!pg.query.trim()) return;
+    Object.keys(pg.model && pg.model.shelves || {}).forEach(function (name) { loadShelf(name, retry); });
+  }
+  function shelfStatus(name) {
+    var load = shelfLoad(name);
+    // A failed load says so above the rows the shelf still draws, with a press that asks again.
+    if (load && load.failed) return button(w('pressFailed'), function () { loadShelf(name, true); drawForSearch(); }, 'link', false, true);
+    if (shelfReady(name)) return null;
+    var status = el('p', 't-quiet', w('pgShelfLoading'));
+    status.setAttribute('role', 'status');
+    return status;
+  }
+  // A search whose notes did not come says so under the search box, with a press that asks again.
+  var searchFailed = false;
+  function showSearchFailed(isFailed) {
+    searchFailed = isFailed;
+    var node = document.getElementById('side-search-retry');
+    var shelfFailed = Object.keys(pg.model && pg.model.shelves || {}).some(function (name) { var load = shelfLoad(name); return load && load.failed; });
+    if (node) {
+      setText(node, w(shelfFailed ? 'pressFailed' : 'pgSearchNotesFailed'));
+      node.hidden = !((isFailed || shelfFailed) && pg.query.trim());
+    }
+  }
+  function drawForSearch() {
+    if (isHeld()) { searchStale = true; return; }
+    if (pg.model) keepCopyFocus(function () { draw(pg.model); });
+  }
+  function searchTyped() {
+    searchShelves(false);
+    if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
+    else layout();
+    showSearchFailed(searchFailed);
+    loadSearchContexts();
+  }
+  function loadSearchContexts() {
+    if (!pg.query.trim() || searchLoad) return;
+    var isMissing = Object.keys(pg.sources).some(function (key) {
+      var one = pg.sources[key];
+      return one && !one.context && one.isContextCut && one.contextFp && !(contexts[one.contextFp] && contexts[one.contextFp].text);
+    });
+    if (!isMissing) return;
+    // A search's notes that do not answer in time count as failed too, so a later search can ask again (#2143).
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = 0;
+    var load = null;
+    var failed = function () {
+      clearTimeout(timer);
+      if (searchLoad !== load) return;
+      searchLoad = null;
+      showSearchFailed(true);
+    };
+    load = call('/api/item?notes=cut', undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
+      if (searchLoad !== load) return;
+      if (!data || !data.ok || !data.notes || typeof data.notes !== 'object') { failed(); return; }
+      clearTimeout(timer);
+      searchLoad = null;
+      showSearchFailed(false);
+      var notes = data.notes;
+      var count = 0;
+      Object.keys(notes).forEach(function (fp) {
+        if (typeof notes[fp] !== 'string' || contexts[fp] && contexts[fp].text) return;
+        contexts[fp] = { text: notes[fp] };
+        count += 1;
+      });
+      if (count) { contextsLoaded += 1; drawForSearch(); }
+    }, failed);
+    searchLoad = load;
+    timer = setTimeout(function searchTimedOut() {
+      if (abort) abort.abort();
+      failed();
+    }, CONTEXT_WAIT_MS);
+  }
   function agentMark(agent, label) {
     var first = String(agent || '').toLowerCase().split(/\s+/)[0];
     var aliases = ${JSON.stringify(AGENT_ALIASES)};
@@ -2511,7 +3148,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'all', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, hasOlder: false, hasWaitingOthers: false, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -2520,7 +3157,11 @@ const PAGE_SCRIPT = String.raw`
   var railTransferredKey = '';
   var railItems = Object.create(null);
   function isWideDetail() { return typeof window.innerWidth === 'number' && window.innerWidth >= 1440; }
-  var wasWideDetail = isWideDetail();
+  function isPhoneDetail() { return typeof window.innerWidth === 'number' && window.innerWidth < 640; }
+  function hasCardPanel() { return isWideDetail() || isPhoneDetail(); }
+  function hasDetailPanel(entry) { return isWideDetail() || (isPhoneDetail() && entry && entry.kind === 'card'); }
+  function detailLayout() { return isWideDetail() ? 'rail' : isPhoneDetail() ? 'sheet' : 'inline'; }
+  var lastDetailLayout = detailLayout();
   var railDraftFocus = null;
   function syncRailDraftFocus() {
     var rail = document.getElementById('detail-rail');
@@ -2575,7 +3216,7 @@ const PAGE_SCRIPT = String.raw`
     if (pg.model) draw(pg.model);
     else { renderDetailRail(); keepCopyFocus(drawLostResults); }
     var restored = prevKey && railItems[prevKey];
-    if (restoreFocus && wasInRail && restored && restored.trigger && typeof restored.trigger.focus === 'function') {
+    if (restoreFocus && (wasInRail || isPhoneDetail()) && restored && restored.trigger && typeof restored.trigger.focus === 'function') {
       restored.trigger.focus({ preventScroll: true });
     }
     railTriggerKind = '';
@@ -2614,7 +3255,20 @@ const PAGE_SCRIPT = String.raw`
     if (!shell || !rail) return;
     document.querySelectorAll('.row.selected, .card.selected').forEach(function (node) { toggleClass(node, 'selected', false); });
     var entry = selectedKey && railItems[selectedKey];
-    if (!isWideDetail() || !entry) {
+    var isSheet = Boolean(entry && isPhoneDetail() && entry.kind === 'card');
+    shell.setAttribute('data-sheet', isSheet ? '1' : '');
+    document.getElementById('stage').inert = isSheet;
+    document.getElementById('side').inert = isSheet || (window.innerWidth < 560 && !drawerOpen);
+    if (isSheet) {
+      rail.setAttribute('role', 'dialog');
+      rail.setAttribute('aria-modal', 'true');
+      rail.setAttribute('aria-labelledby', 'detail-title');
+    } else if (rail.getAttribute('role') === 'dialog') {
+      rail.removeAttribute('role');
+      rail.removeAttribute('aria-modal');
+      rail.removeAttribute('aria-labelledby');
+    }
+    if (!entry || !hasDetailPanel(entry)) {
       rail.textContent = '';
       rail.hidden = true;
       shell.setAttribute('data-detail', '');
@@ -2629,7 +3283,9 @@ const PAGE_SCRIPT = String.raw`
     if (tpl && tpl.content) closeBtn.appendChild(tpl.content.cloneNode(true));
     var head = add(el('div', 'd-head'), markOf(entry.ref), surfaceBadge(interfaceOf(entry.ref), false), el('span', 'd-meta', entry.meta || ''), closeBtn);
     var body = el('div', 'd-body');
-    add(body, el('h2', 'd-title', entry.title));
+    var title = el('h2', 'd-title', entry.title);
+    title.id = 'detail-title';
+    add(body, title);
     if (entry.renderBody) add(body, entry.renderBody());
     add(rail, head, body);
     rail.hidden = false;
@@ -2719,15 +3375,15 @@ const PAGE_SCRIPT = String.raw`
   }
   function nameOf(id) { return agentName(id); }
   // The project a card or a row belongs to, as the page names it.
-  function projectOf(ref) { return clean(ref.repo || source(ref).project || ''); }
+  function projectOf(ref) { return clean(ref.repo || source(ref).project || ref.project || ''); }
   // Interface classification: app/IDE/web vs CLI/TUI. Cursor shares 'IDE (Composer)' between its IDE and
   // cursor-agent CLI, so shared/unqualified Cursor surfaces stay unclassified ('') rather than misreporting CLI work as App.
   function interfaceOf(ref) {
     var one = source(ref);
-    if (one.delivery && one.delivery.isAfterAppQuit) return 'app';
-    var surface = String(one.surface || '');
+    if (ref.isAppDelivery || one.delivery && one.delivery.isAfterAppQuit) return 'app';
+    var surface = String(one.surface || ref.surface || '');
     if (surface === 'IDE (Composer)') return '';
-    if (surface === 'Codex desktop app' || surface === 'IDE' || surface === 'Web') return 'app';
+    if (surface === 'Codex desktop app' || surface === 'Claude Desktop Code' || surface === 'IDE' || surface === 'Web') return 'app';
     if (surface && surface !== 'unknown') return 'cli';
     var id = agentOf(ref);
     if (one.isOwn || ref.isOwn || !id || id === '?' || id === 'cursor') return '';
@@ -2788,7 +3444,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchHaystack(ref) {
     var one = source(ref);
-    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, one.context];
+    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, wholeContext(one)];
     if (Array.isArray(one.steps)) one.steps.forEach(function (step) { chunks.push(step.text, step.note); });
     if (Array.isArray(one.questions)) one.questions.forEach(function (q) { chunks.push(q); });
     return foldSearchText(chunks.filter(Boolean).join(' '));
@@ -2811,14 +3467,15 @@ const PAGE_SCRIPT = String.raw`
   function matches(id, project, iface, hay, tokens) {
     return matchesAgent(id) && matchesProject(project) && matchesInterface(iface) && matchesTokens(hay, tokens !== undefined ? tokens : queryTokens());
   }
-  function receiptFailed(receipt) {
-    return !!receipt && (receipt.isSurfaceLost === true || receipt.status === 'rejected' || receipt.status === 'uncertain' && receipt.hasAccepted !== true && /TIMEOUT/.test(receipt.error || ''));
-  }
   // A sent answer is on its way: its card stays on the sheet with its line, but it no longer waits for the person.
   // A message that timed out or was refused waits for the person again.
   function isSent(ref) {
     var handled = pg.model && pg.model.view && pg.model.view.needs.handled;
     return !!handled && handled.indexOf(ref.key) !== -1;
+  }
+  function hasOlderAnswer(ref) {
+    var receipt = source(ref).receipt;
+    return ref.isAnswerableEarlier !== true && (ref.isAnswered || !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true));
   }
   function byTime(a, b) { return (b.at || 0) - (a.at || 0); }
   function keepCopyFocus(redraw) {
@@ -2846,8 +3503,9 @@ const PAGE_SCRIPT = String.raw`
     if (!parts) return;
     var hasReceiptAfter = parts.hasReceipt && (state.mode === 'sent' || state.mode === 'queued');
     var isAfter = state.mode === 'copied' || state.mode === 'sent' || state.mode === 'queued';
-    if (state.mode === 'write' && !isWideDetail() && parts.openCard) parts.openCard();
+    if (state.mode === 'write' && !hasCardPanel() && parts.openCard) parts.openCard();
     reveal(parts.ask, state.mode === 'ask');
+    reveal(parts.askDetail, state.mode === 'ask');
     if (parts.askMore) reveal(parts.askMore, state.mode === 'ask');
     reveal(parts.reply, state.mode === 'write');
     reveal(parts.routeNote, !isAfter && !parts.hasReceipt);
@@ -2875,13 +3533,13 @@ const PAGE_SCRIPT = String.raw`
     parts.msg.className = isQueuedState ? 'msg' : 'msg ok';
     parts.msg.textContent = pressNote ? pressNote.text : isQueuedState
       ? (parts.line === 'stepEnd'
-          ? (isClaudeAgent(parts.agent) ? w('claudeSendWorking') : w('serveLineStepEnd', agentName(parts.agent)))
+          ? (isClaudeAgent(parts.agent) ? w('claudeSendWorking') : w('serveLineStepEnd'))
           : parts.line === 'nextTurn'
-            ? w('serveQueuedNextTurn', agentName(parts.agent))
+            ? w('serveQueuedNextTurn')
             : parts.line === 'chatOpen'
-              ? w('serveQueuedNextOpen', agentName(parts.agent))
+              ? w('serveQueuedNextOpen')
               : parts.line === 'reopen'
-                ? reopenQueued(parts.agent, parts.isAfterAppQuit)
+                ? reopenQueued(parts.isAfterAppQuit)
                 : w('messagesQueued'))
       : state.mode === 'sent' ? w('pgSentTo', agentName(parts.agent), state.text)
       : parts.canHide ? w(parts.late ? 'pgPasteLater' : 'pgPasteIn', state.text, agentName(parts.agent)) : w('copied');
@@ -2895,7 +3553,7 @@ const PAGE_SCRIPT = String.raw`
     paintMode(key);
     if (mode === 'write') {
       var parts = cardParts[key];
-      if (isWideDetail() && parts && parts.openCard) { parts.openCard(); parts = cardParts[key]; }
+      if (hasCardPanel() && parts && parts.openCard) { parts.openCard(); parts = cardParts[key]; }
       var box = parts && parts.reply.querySelector('textarea');
       if (box) { if (moving()) setTimeout(function () { box.focus({ preventScroll: true }); }, 120); else box.focus({ preventScroll: true }); }
     }
@@ -2943,7 +3601,8 @@ const PAGE_SCRIPT = String.raw`
     var agent = ref.agent;
     var isOwnCard = !isStuck && !isOlder && !ask.native && !!ask.isOwn;
     var cardOpenKey = 'card:' + ref.key;
-    var isCardRailSelected = !isOlder && isWideDetail() && selectedKey === ref.key;
+    var isCardRailSelected = !isOlder && hasCardPanel() && selectedKey === ref.key;
+    var isCardSheetSelected = isCardRailSelected && isPhoneDetail();
     var isCardOpen = !isOlder && !isCardRailSelected && opened[cardOpenKey] === true;
     var card = el('article', 'card' + (isCardOpen ? ' open' : ''));
     card.setAttribute('data-ref-key', ref.key);
@@ -2960,13 +3619,16 @@ const PAGE_SCRIPT = String.raw`
       add(card, markOf(ref));
     }
     var body = el('div', 'c-body');
-    var project = clean(ref.repo || ask.project);
+    var project = clean(ref.repo || ask.project, Infinity);
+    var projectName = project ? el('span', 'c-project', project) : null;
+    if (projectName) projectName.title = project;
     var text = clean(isStuck ? ask.title : ask.text);
     var question = el('p', 'q', text);
     question.setAttribute('title', text);
     var qToggle = null;
     var cardFold = null;
     var detailBtn = null;
+    var moveChoicePicker = null;
     if (!isOlder) {
       card.setAttribute('data-rail-item', '1');
       detailBtn = navButton('', function () {
@@ -2985,6 +3647,7 @@ const PAGE_SCRIPT = String.raw`
       if (isOlder) return;
       toggleClass(card, 'open', next);
       if (cardFold) cardFold.inert = !next;
+      if (moveChoicePicker) moveChoicePicker(next);
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
     };
@@ -2992,7 +3655,7 @@ const PAGE_SCRIPT = String.raw`
       add(body, question);
     } else {
       qToggle = navButton('', function () {
-        if (isWideDetail()) {
+        if (hasCardPanel()) {
           selectDetailRail(ref.key, true, 'q');
           return;
         }
@@ -3000,7 +3663,9 @@ const PAGE_SCRIPT = String.raw`
       });
       qToggle.className = 'q-toggle';
       qToggle.setAttribute('aria-expanded', String(isCardOpen || isCardRailSelected));
-      add(qToggle, question);
+      var arrow = el('span', 'q-arrow', '▸');
+      arrow.setAttribute('aria-hidden', 'true');
+      add(qToggle, question, arrow);
       add(body, qToggle);
     }
     var cardSurf = surfaceBadge(interfaceOf(ref), false);
@@ -3010,7 +3675,7 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && !isOlder && !ask.native && !ask.isOwn) {
       var isDeferredRoute = sends(mode) && ((ask.line ? ask.line !== 'now' : mode === 'mailbox') || !!(ask.delivery && ask.delivery.isAfterAppQuit));
       if (!sends(mode)) {
-        routePill = el('span', 'route-pill route-copy', w('pgRouteCopy'));
+        routePill = el('span', 'route-pill route-paste', w('pgPasteNeeded'));
         if (ask.info) routePill.setAttribute('title', ask.info);
       } else if (isDeferredRoute) {
         routePill = el('span', 'route-pill route-queue', w('pgRouteQueue'));
@@ -3025,9 +3690,9 @@ const PAGE_SCRIPT = String.raw`
       var smallMark = agent ? agentMark(agent, agentName(agent)) : null;
       if (smallMark) smallMark.className += ' ag-sm';
       var age = ageOf(ref);
-      meta = add(el('div', 'c-meta'), smallMark, cardSurf, project ? el('span', '', project) : null, age ? el('span', '', age) : null, detailBtn);
+      meta = add(el('div', 'c-meta'), smallMark, cardSurf, projectName, age ? el('span', '', age) : null, detailBtn);
     } else {
-      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, project ? el('span', '', project) : null, el('span', '', ageOf(ref)), detailBtn);
+      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, projectName, el('span', '', ageOf(ref)), detailBtn);
     }
     var detailIn = el('div', isCardRailSelected ? 'row-open' : 'fold-in');
     var detailHost = isOlder ? body : detailIn;
@@ -3043,7 +3708,7 @@ const PAGE_SCRIPT = String.raw`
     else {
       if (ask.note) add(detailHost, clipped(clean(ask.noteLine || ask.note), ask.note, 'note', 'note:' + key));
       var askTask = clean(String(ask.task || ''));
-      if (ask.context && (!ask.note || askTask && (pg.titleCounts && pg.titleCounts[askTask] || 0) > 1)) add(detailHost, clipped(clean(ask.contextLine || ask.context), ask.context, 'context', 'context:' + key));
+      if ((ask.context || ask.contextLine) && (!ask.note || askTask && (pg.titleCounts && pg.titleCounts[askTask] || 0) > 1)) add(detailHost, contextBox(ask, 'context:' + key));
     }
     if ((!isStuck || isCardRailSelected) && !isOlder && Array.isArray(ask.steps) && ask.steps.length) {
       add(detailHost, stepList(ask.steps, isCardRailSelected ? { key: ask.stepKey || key, steps: ask.steps, isOwn: ask.isOwn, nextFileLine: ask.nextFileLine, next: ask.next, tickFp: ask.stepTickFp || ask.tickFp } : { key: ask.stepKey || key, steps: ask.steps, isOwn: false, nextFileLine: null, next: null, tickFp: ask.stepTickFp || ask.tickFp }));
@@ -3051,12 +3716,14 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && !isOlder && ask.command) add(detailHost, el('code', '', '$ ' + ask.command));
     var answers = el('div', 'answers');
     // A Codex card with no process to check, quiet past thirty minutes (#1092): it may be closed, never closed.
-    if (!isStuck && !isOlder && ask.mayBeClosed === true) {
+    if (!isStuck && ask.mayBeClosed === true) {
       add(detailHost, el('p', 'note', w('windowMayBeClosed')));
     }
-    var choiceArea = answers;
-    var pickerSend = null;
-    var askExtras = [];
+    var detailAnswers = null;
+    var choicePicks = null;
+    var overflowPicks = null;
+    var overflowChoices = [];
+    var extraWrite = null;
     var others = [];
     var canWrite = false;
     var hideBtn = null;
@@ -3091,43 +3758,67 @@ const PAGE_SCRIPT = String.raw`
         var savedChoice = cardChoices[key];
         var selected = savedChoice && savedChoice.identity === identity ? savedChoice.index : -1;
         var choiceNodes = [];
-        choiceArea = el('div', 'answer-picks');
-        add(answers, choiceArea);
-        // A choice shows as it is sent: the prose cleanup would make "Fix #123" and "Fix #456" read the same (#1629).
-        var makeChoice = function (answer, index) {
-          var node = navButton(String(answer), function () {
-            if (pickerSend.dotsNode) return;
-            selected = index;
-            cardChoices[key] = { identity: identity, index: index };
-            choiceNodes.forEach(function (choice, i) { choice.setAttribute('aria-pressed', String(i === selected)); });
-            pickerSend.disabled = sends(mode) && (ask.isSending === true || isUnreachable);
-          });
-          node.className = 'choice';
-          node.setAttribute('aria-pressed', String(index === selected));
-          node.disabled = sends(mode) && ask.isSending === true;
-          choiceNodes.push(node);
-          return node;
-        };
-        options.slice(0, 2).forEach(function (answer, index) { add(choiceArea, makeChoice(answer, index)); });
-        options.slice(2).forEach(function (answer, index) { askExtras.push(makeChoice(answer, index + 2)); });
+        var sendNodes = [];
+        var isPickerBusy = false;
         var isCopyMode = !sends(mode);
-        if (isCopyMode) {
-          pickerSend = button('', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', true);
-          var copySvg = cloneIcon('copy-icon');
-          if (copySvg) pickerSend.appendChild(copySvg);
-          pickerSend.appendChild(el('span', 'sr-lbl', w('pgCopyChoice')));
-        } else {
-          pickerSend = button('↑', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', false);
+        // The wide rail and the row answer one question, so they share its selection and pending send.
+        var syncPickers = function () {
+          var isSending = !isCopyMode && (isPickerBusy || ask.isSending === true);
+          choiceNodes.forEach(function (entry) {
+            entry.node.setAttribute('aria-pressed', String(entry.index === selected));
+            entry.node.disabled = isSending;
+          });
+          sendNodes.forEach(function (node) {
+            node.disabled = selected < 0 || isSending || !isCopyMode && isUnreachable;
+          });
+        };
+        var addChoicePicker = function (container, limit, overflow) {
+          var picks = el('div', 'answer-picks');
+          // Keep the exact choice text: cleaning it could make "Fix #123" and "Fix #456" read the same (#1629).
+          (overflow ? options : options.slice(0, limit)).forEach(function (answer, index) {
+            var node = navButton(String(answer), function () {
+              selected = index;
+              cardChoices[key] = { identity: identity, index: index };
+              syncPickers();
+            });
+            node.className = 'choice';
+            choiceNodes.push({ node: node, index: index });
+            if (overflow && index >= 2) overflowChoices.push(node);
+            add(index < limit ? picks : overflow, node);
+          });
+          var send = button(isCopyMode ? '' : '↑', function () {
+            if (selected < 0 || isPickerBusy) return;
+            if (isCopyMode) { pressAnswer(ask, key, options[selected], send); return; }
+            isPickerBusy = true;
+            syncPickers();
+            pressAnswer(ask, key, options[selected], send).finally(function () {
+              isPickerBusy = false;
+              syncPickers();
+            });
+          }, 'answer-send', isCopyMode);
+          var label = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
+          send.setAttribute('aria-label', label);
+          send.title = label;
+          if (isCopyMode) {
+            send.setAttribute('data-copy', '1');
+            add(send, cloneIcon('copy-icon'), el('span', 'sr-lbl', label));
+          }
+          sendNodes.push(send);
+          add(container, picks, send);
+          return picks;
+        };
+        if (!isCardRailSelected) overflowPicks = el('div', 'acts');
+        choicePicks = addChoicePicker(answers, isCardOpen || isCardSheetSelected ? options.length : 2, overflowPicks);
+        if (isCardRailSelected && !isCardSheetSelected) {
+          detailAnswers = el('div', 'answers');
+          addChoicePicker(detailAnswers, options.length, null);
         }
-        pickerSend.setAttribute('aria-label', w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice'));
-        pickerSend.title = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
-        if (isCopyMode) pickerSend.setAttribute('data-copy', '1');
-        pickerSend.disabled = selected < 0 || !isCopyMode && ask.isSending === true;
+        syncPickers();
       }
       var write = navButton(w('pgWriteOwn'), function () { setMode(key, 'write'); });
       write.className = 'quiet';
       if (options.length) {
-        askExtras.push(write);
+        extraWrite = write;
       } else {
         add(answers, write);
       }
@@ -3156,24 +3847,30 @@ const PAGE_SCRIPT = String.raw`
       routeNote: routeNote || null,
       routePill: routePill || null,
       hideBtn: hideBtn || null,
+      askDetail: null,
       askMore: null,
       detailActs: null,
       hasReceipt: false,
       receiptActs: null,
       openCard: function () {
-        if (isWideDetail()) {
-          if (selectedKey !== ref.key) selectDetailRail(ref.key, false, '');
+        if (hasCardPanel()) {
+          if (selectedKey !== ref.key) selectDetailRail(ref.key, isPhoneDetail(), isPhoneDetail() ? 'q' : '');
           return;
         }
         setCardOpen(true);
       },
     };
-    cardParts[key] = parts;
-    if (pickerSend) add(answers, pickerSend);
+    if (!isOlder) cardParts[key] = parts;
     parts.ask = fx(answers);
-    add(body, add(el('div', 'c-line2'), meta, parts.ask));
-    if (askExtras.length) {
-      parts.askMore = fx(add.apply(null, [el('div', 'acts')].concat(askExtras)), true);
+    var line2 = add(el('div', 'c-line2'), meta);
+    add(body, line2);
+    add(isCardSheetSelected || isCardOpen && choicePicks ? detailHost : line2, parts.ask);
+    if (detailAnswers) {
+      parts.askDetail = fx(detailAnswers);
+      add(detailHost, parts.askDetail);
+    }
+    if (extraWrite) {
+      parts.askMore = fx(add(overflowPicks || el('div', 'acts'), extraWrite), true);
       add(detailHost, parts.askMore);
     }
     if (others.length) {
@@ -3189,6 +3886,19 @@ const PAGE_SCRIPT = String.raw`
         onDone: function (value) { setMode(key, postMode, value); },
       }), false);
     } else parts.reply = fx(el('div'), false);
+    if (choicePicks && overflowPicks && !isOlder) {
+      moveChoicePicker = function (isOpen) {
+        var parent = isOpen ? detailHost : line2;
+        if (parts.ask.parentNode === parent) return;
+        parts.ask.parentNode.removeChild(parts.ask);
+        parent.insertBefore(parts.ask, isOpen ? parts.askMore || parts.reply : null);
+        overflowChoices.forEach(function (choice) {
+          choice.parentNode.removeChild(choice);
+          if (isOpen) choicePicks.appendChild(choice);
+          else overflowPicks.insertBefore(choice, extraWrite);
+        });
+      };
+    }
     var after = el('div', 'state');
     after.setAttribute('role', 'status');
     var afterMk = el('span', 'mk ok', '✓');
@@ -3209,8 +3919,16 @@ const PAGE_SCRIPT = String.raw`
       add(body, cardFold);
       if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
     }
-    add(body, parts.after);
-    if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
+    add(isCardSheetSelected ? detailHost : body, parts.after);
+    if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
+    // Once the session takes a free-text message, its still-open question offers answers again (#1579).
+    // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
+    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || storedIds[sentIds[key]] && Array.isArray(pg.model && pg.model.holdingIds) && pg.model.holdingIds.indexOf(sentIds[key]) === -1);
+    if (isOwnSentSettled && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
+      delete cardState[key];
+      delete pressNotes[key];
+      delete sentIds[key];
+    }
     var receiptEl = ask.receipt ? receiptLine(ask.receipt, key, ask.agent, !!ask.delivery) : null;
     if (receiptEl) {
       parts.hasReceipt = true;
@@ -3219,9 +3937,9 @@ const PAGE_SCRIPT = String.raw`
         parts.receiptActs = el('div', 'acts');
         receiptEl = add(el('div', 'receipt-box'), receiptEl, parts.receiptActs);
       }
-      add(body, receiptEl);
+      add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
-    paintMode(key);
+    if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     add(card, body);
     if (!isOlder) {
@@ -3236,12 +3954,12 @@ const PAGE_SCRIPT = String.raw`
         renderBody: function () { return detailIn; },
       };
       card.addEventListener('click', function (event) {
-        if (!isWideDetail()) return;
+        if (!hasCardPanel()) return;
         var target = event && event.target;
         if (target && target.closest && target.closest('button, a, input, textarea, select, summary, label, details')) return;
         var sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
         if (sel && String(sel)) return;
-        selectDetailRail(ref.key, false, '');
+        selectDetailRail(ref.key, isPhoneDetail(), isPhoneDetail() ? 'q' : '');
       });
     }
     return card;
@@ -3250,11 +3968,11 @@ const PAGE_SCRIPT = String.raw`
     var mode = ask.send;
     if (mode !== 'connected' && mode !== 'mailbox' && mode !== 'send') { copy(answer, key, function () { setMode(key, 'copied', answer); }); return; }
     var run = function () {
-      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node);
+      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line, true) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node);
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     sentLast[key] = { text: answer, again: run };
-    run();
+    return run();
   }
   // A task as one row: its mark, title, one line (the step, with the project where no heading stands above it,
   // and a status word only when the section does not already say it) and its age. Pressing it opens its steps and
@@ -3268,6 +3986,8 @@ const PAGE_SCRIPT = String.raw`
     node.setAttribute('aria-label', step ? w('pgBarLabel', done + '/' + total, step) : done + '/' + total);
     var cells = String(code).split('');
     var live = cells.filter(function (one) { return one !== '-'; }).length;
+    // Past 12 cells the cancelled steps get none, so the bar never holds more than 12 cells, open or folded (#2203).
+    if (cells.length > 12) cells = cells.filter(function (one) { return one !== '-'; });
     if (live > 1 && live <= 12) {
       var bar = el('span', 'pbar');
       cells.forEach(function (one) { add(bar, el('i', BAR_CELLS[one] || 'c-t')); });
@@ -3305,7 +4025,7 @@ const PAGE_SCRIPT = String.raw`
     var isOpen = !isRailSelected && opened[ref.key] === true;
     var acts = el('div', 'acts');
     if (isTask) {
-      if (row.context) add(inner, clipped(clean(row.contextLine || row.context), row.context, 'context', 'context:' + key));
+      if (row.context || row.contextLine) add(inner, contextBox(row, 'context:' + key));
       if (row.pr) add(inner, el('p', 'context', row.pr));
       var completed = steps.filter(function (one) { return one.status === 'done' || one.status === 'cancelled'; });
       if (completed.length) add(inner, folded(plural('pgDoneSteps', completed.length), stepList(completed, row), 'done:' + key));
@@ -3332,14 +4052,18 @@ const PAGE_SCRIPT = String.raw`
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       // A task still running keeps its Archive button; the board refuses and the line says why only after it is pressed.
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
-      if (row.canConfirm && section !== 'done') add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
+      if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
       if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, !!row.delivery));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
+      if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
+      // A Done row keeps the status of the last message to its session, as a task row does (#2431).
+      if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, false));
     }
     var isExpandable = inner.childNodes.length > 0;
     if (isExpandable) resultSlot(inner, key, row.fp, row.title || row.task);
@@ -3370,11 +4094,11 @@ const PAGE_SCRIPT = String.raw`
     if (sameName(project, title)) project = '';
     var progress = isTask && row.total > 0 && (section === 'working' || section === 'stopped' || section === 'others') ? progressNode(row.cells || '', row.done, row.total, current ? clean(current.text) : '') : null;
     var rowSurf = surfaceBadge(interfaceOf(ref), false);
-    var stepNode = detail ? el('span', section === 'working' ? 'r-step' : '', detail) : null;
+    var stepNode = detail ? el('span', section === 'working' ? 'r-step' : 'r-step r-quiet', detail) : null;
     if (stepNode && rawDetail) stepNode.setAttribute('title', rawDetail);
     var statusNode = status ? el('span', 'st' + (isUnsureRow ? ' t-quiet' : ''), status) : null;
     var projectNode = project ? el('span', 'r-proj', project) : null;
-    var sameNode = sameTitle ? el('span', '', sameTitle) : null;
+    var sameNode = sameTitle ? el('span', 'r-ctx', sameTitle) : null;
     var meta = section === 'working'
       ? add(el('span', 'r-meta'), progress, stepNode, statusNode, projectNode, sameNode, rowSurf)
       : add(el('span', 'r-meta'), progress, rowSurf, statusNode, projectNode, sameNode, stepNode);
@@ -3402,10 +4126,16 @@ const PAGE_SCRIPT = String.raw`
     var rightCls = 'r-right' + (dueOf(ref) && source(ref).dueTone === 'alert' ? ' t-alert' : isStaleWorking ? ' t-stale' : '');
     var rightEl = el('span', rightCls, dueOf(ref) || ageOf(ref));
     if (isStaleWorking) rightEl.setAttribute('title', w('pgRowStaleHint'));
-    add(head, markOf(ref), add(el('span', 'r-text'), titleNode, meta), rightEl, el('span', 'r-chev'));
+    // The row's status mark (#2270): failed or stuck, in progress for a task the board has heard from
+    // lately, new for a Done task that finished while the person was away (only Done rows, as markUnseen repaints
+    // them); an idle or quiet row has none.
+    var markKind = ref.kind === 'stuck' || row.stuck ? 'failed' : section === 'working' && !isStaleWorking && !isUnsureRow ? 'working' : section === 'done' && pg.unseen[ref.key] ? 'fresh' : '';
+    var rowMarkNode = paintRowMark(el('span', 'stmk'), li, markKind);
+    add(head, rowMarkNode, markOf(ref), add(el('span', 'r-text'), add(el('span', 'r-in'), titleNode, meta)), rightEl, el('span', 'r-chev'));
     var block = el('div', 'fx');
     add(block, add(el('div', 'fx-in'), head, isExpandable ? fold : null));
     add(li, block);
+    if (isExpandable) pg.mores.push({ openKey: ref.key, key: ref.key, box: li, fold: fold, toggle: head });
     var railProject = clean(ref.repo || row.project);
     if (sameName(railProject, title)) railProject = '';
     railItems[ref.key] = {
@@ -3417,7 +4147,17 @@ const PAGE_SCRIPT = String.raw`
       meta: [railProject, dueOf(ref) || ageOf(ref)].filter(Boolean).join(' · '),
       renderBody: isExpandable ? function () { return inner; } : null,
     };
-    return { li: li, block: block };
+    return { li: li, block: block, mark: rowMarkNode };
+  }
+  var MARK_NAMES = { needs: 'markNeeds', working: 'markWorking', fresh: 'markNew', failed: 'markFailed' };
+  function paintRowMark(mark, li, kind) {
+    li.setAttribute('data-mark', kind);
+    mark.setAttribute('data-mark', kind);
+    mark.setAttribute('data-on', '1');
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', kind ? w(MARK_NAMES[kind]) : '');
+    mark.setAttribute('aria-hidden', String(!kind));
+    return mark;
   }
   function setText(node, text) { if (node && node.textContent !== String(text)) node.textContent = String(text); }
   // The pieces of the agent row: one icon button per agent on the board and one for the person's own to-dos.
@@ -3433,9 +4173,10 @@ const PAGE_SCRIPT = String.raw`
       var group = view.agents.filter(function (one) { return one.agent === id; })[0];
       var isWorking = view.working.some(function (ref) { return agentOf(ref) === id; });
       var isRecent = !!group && group.last > 0 && view.now - group.last <= 30 * 60 * 1000;
-      var isOpen = isWorking;
-      var isClosed = false;
-      var closedAt = 0;
+      var shelf = pg.model.shelfPresence && pg.model.shelfPresence[id] || {};
+      var isOpen = isWorking || shelf.isOpen;
+      var isClosed = shelf.closed !== undefined;
+      var closedAt = shelf.closed || 0;
       Object.keys(pg.sources).forEach(function (key) {
         var one = pg.sources[key];
         if (!one || one.isOwn || String(one.agent || 'claude').toLowerCase() !== id) return;
@@ -3660,7 +4401,20 @@ const PAGE_SCRIPT = String.raw`
     }
     return segs;
   }
+  // The rows that finished while the person was away carry the new mark until the away line goes (#2270).
+  function markUnseen(keys) {
+    pg.unseen = Object.create(null);
+    (keys || []).forEach(function (key) { pg.unseen[key] = true; });
+    pg.lis.forEach(function (one) {
+      if (one.list !== 'done' || !one.li || !one.mark) return;
+      var kind = one.li.getAttribute('data-mark');
+      if (kind === 'failed' || kind === 'working') return;
+      var next = pg.unseen[one.key] ? 'fresh' : '';
+      if (kind !== next) paintRowMark(one.mark, one.li, next);
+    });
+  }
   function clearAwayLine() {
+    markUnseen([]);
     var box = document.getElementById('away-line');
     var inner = document.getElementById('away-line-in');
     if (inner) inner.textContent = '';
@@ -3679,7 +4433,7 @@ const PAGE_SCRIPT = String.raw`
     if (pg.openShelf.done) pg.openShelf.done(true);
     if (moving()) (keys || []).forEach(function (key) {
       pg.lis.forEach(function (one) {
-        if (one.list === 'done' && one.key === key) toggleClass(one.li, 'arrived', true);
+        if (one.list === 'done' && one.key === key && one.li) toggleClass(one.li, 'arrived', true);
       });
     });
     var done = pg.sections.filter(function (one) { return one.list === 'done'; })[0];
@@ -3720,6 +4474,7 @@ const PAGE_SCRIPT = String.raw`
     var hasChange = !!diff && (Object.keys(diff.questions).length > 0 || diff.finished > 0 || (Object.keys(diff.bad).length > 0 && diff.badChanged));
     if (!hasChange) { clearAwayLine(); return; }
     showAway(awayParts(diff, minutes), diff);
+    markUnseen(diff.finishedKeys);
     // New question cards get the arrive glow once.
     if (moving()) diff.newKeys.forEach(function (key) {
       var li = pg.cardNodes[key];
@@ -3843,18 +4598,13 @@ const PAGE_SCRIPT = String.raw`
   function drawFilterBar(tokens) {
     var ui = ensureFilterBar();
     if (!ui) return;
-    var items = pg.lis.filter(function (one) { return one.list !== 'older'; }).map(function (one) {
-      return { id: one.id, project: one.project, iface: one.iface, hay: one.hay };
-    }).concat((pg.olderRefs || []).map(function (ref) {
-      return { id: agentOf(ref), project: projectOf(ref), iface: interfaceOf(ref), hay: searchHaystack(ref) };
-    }));
     var agentCounts = Object.create(null);
     var projectCounts = Object.create(null);
     var ifaceCounts = Object.create(null);
     pg.ids.forEach(function (id) { agentCounts[id] = 0; });
     ifaceCounts.cli = 0;
     ifaceCounts.app = 0;
-    items.forEach(function (one) {
+    pg.lis.forEach(function (one) {
       if (!matchesTokens(one.hay, tokens)) return;
       if (matchesProject(one.project) && matchesInterface(one.iface)) agentCounts[one.id] = (agentCounts[one.id] || 0) + 1;
       if (one.project && matchesAgent(one.id) && matchesInterface(one.iface)) projectCounts[one.project] = (projectCounts[one.project] || 0) + 1;
@@ -3921,18 +4671,24 @@ const PAGE_SCRIPT = String.raw`
   // lines and headings follow what is left, so every number on the page agrees with what is shown.
   function layout() {
     var count = { cards: 0, shown: 0, older: 0, waitingOthers: 0, working: 0, others: 0, stopped: 0, done: 0 };
+    var waiting = Object.create(null);
+    var olderAnswered = 0;
     var projects = [];
     var byProject = Object.create(null);
     var allProjects = Object.create(null);
     var tokens = queryTokens();
     pg.lis.forEach(function (one) {
-      one.show = matches(one.id, one.project, one.iface, one.hay, tokens);
+      // A row that waits for its shelf's load has no data of its own yet, so it is neither a match nor a non-match: its
+      // shelf's place on the board is decided below from what the person already saw, never from an old copy (#2291).
+      var waits = shelfWaits(one);
+      if (waits) waiting[one.list] = true;
+      one.show = !waits && matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
       if (one.show) {
         // cards: the number that waits for the person leaves out an answer already sent; shown counts every card on the sheet
         if (one.list === 'cards') count.shown += 1;
         if (!(one.list === 'cards' && one.sent)) count[one.list] += 1;
+        if (one.list === 'older' && hasOlderAnswer(one.ref)) olderAnswered += 1;
       }
-      reveal(one.block, one.show);
       if (one.project) allProjects[one.project] = true;
       // the sidebar lists every project with something open, and counts it for the agent that is pressed
       if (one.project && !one.sent && (one.list === 'cards' || one.list === 'working' || one.list === 'others' || (one.list === 'waitingOthers' && one.soloWait))) {
@@ -3941,15 +4697,28 @@ const PAGE_SCRIPT = String.raw`
         if (matchesAgent(one.id)) held.n += 1;
       }
     });
-    if (pg.olderRefs) pg.olderRefs.forEach(function (ref) { var p = projectOf(ref); if (p) allProjects[p] = true; });
-    pg.groups.forEach(function (group) {
-      var any = group.entries.some(function (one) { return one.show; });
-      reveal(group.block, any);
-      if (group.ul) toggleClass(group.ul, 'bare', !any);
-    });
-    setText(pg.nodes.needsCount, count.cards);
-    if (pg.nodes.needsCount) pg.nodes.needsFlag.setAttribute('data-needs-count', String(count.cards));
+    pg.groups.forEach(paintList);
+    var approvalWaiting = approvalsWaiting(latestApprovals);
+    var needsCount = count.cards + approvalWaiting;
+    setText(pg.nodes.needsCount, needsCount);
+    if (pg.nodes.needsCount) pg.nodes.needsTitle.setAttribute('data-needs-count', String(needsCount));
+    if (pg.nodes.needsOnWay) {
+      var onWay = count.shown - count.cards;
+      setText(pg.nodes.needsOnWay, onWay > 0 ? w('boardQueuedCount', onWay) : '');
+      pg.nodes.needsOnWay.hidden = onWay <= 0;
+    }
     var isFiltered = hasActiveFilters();
+    // A folded shelf whose rows all wait for their load (#2291): with no filter it stays, since no filter can leave its rows
+    // out; under a search or filter it stays only if it was on the board at the last layout under the same ones, so a row's
+    // old copy never brings back a shelf the filter hid. While any row the view counts waits, nothing says it is empty.
+    var seenKey = filterKey();
+    var kept = Object.create(null);
+    var pending = false;
+    ['older', 'waitingOthers', 'stopped', 'done'].forEach(function (name) {
+      kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || shelfSeen[name] === seenKey);
+      if (waiting[name] === true && pg.view !== 'working' && (pg.view !== 'needs' || name === 'older' || name === 'waitingOthers')) pending = true;
+      shelfSeen[name] = count[name] > 0 || kept[name] ? seenKey : undefined;
+    });
     // A filter that hides every question must not read as "nothing needs you" while some wait elsewhere (#1144).
     var scope = pg.filters.agents.length
       ? pg.filters.agents.map(nameOf).join(', ')
@@ -3958,38 +4727,44 @@ const PAGE_SCRIPT = String.raw`
         : pg.filters.interfaces.map(function (v) { return w(v === 'app' ? 'pgInterfaceApp' : 'pgInterfaceCli'); }).join(', ');
     var elsewhere = isFiltered ? Math.max(0, (pg.waitingNow || 0) - count.cards) : 0;
     var searchOnly = pg.query.trim() && !scope;
-    setText(pg.nodes.needsText, !isFiltered ? w('pgNothing') : searchOnly ? w('pgSearchEmpty', pg.query.trim()) : elsewhere > 0 ? w('pgNoQuestionsElsewhere', scope, elsewhere) : w('pgNoQuestions', scope));
-    setText(pg.nodes.needsSub, isFiltered ? '' : w('pgNothingHint'));
-    reveal(pg.nodes.needsEmpty, count.shown === 0);
-    pg.nodes.needsClear = clearFilters(pg.nodes.needsEmpty, pg.nodes.needsClear, isFiltered);
-    // The Other work view says so when it has nothing, here or on the Stopped shelf; Overview leaves the empty section out.
-    setText(pg.nodes.othersText, !isFiltered ? w('pgNoOthers') : searchOnly ? w('pgSearchEmpty', pg.query.trim()) : w('pgNoOthersFor', scope));
-    reveal(pg.nodes.othersEmpty, count.others === 0);
-    pg.nodes.othersClear = clearFilters(pg.nodes.othersEmpty, pg.nodes.othersClear, isFiltered);
+    var hasNeedsMatch = count.shown + count.older + count.waitingOthers > 0;
+    var hasBoardMatch = hasNeedsMatch || count.working + count.others + count.stopped + count.done > 0;
+    var hasViewMatch = pg.view === 'needs' ? hasNeedsMatch : pg.view === 'working' ? count.working > 0 : hasBoardMatch;
+    var filterIsEmpty = isFiltered && !hasViewMatch && !pending;
+    var emptyText = filterIsEmpty ? (searchOnly ? w('pgSearchEmpty', pg.query.trim()) : w('pgNoOthersFor', scope)) : '';
+    var showNeedsEmpty = pg.view !== 'working' && !!pg.nodes.needsEmpty;
+    var showFilterEmpty = filterIsEmpty && !showNeedsEmpty;
+    setText(pg.nodes.filterText, showFilterEmpty ? emptyText : '');
+    reveal(pg.nodes.filterEmpty, showFilterEmpty);
+    pg.nodes.filterClear = clearFilters(pg.nodes.filterEmpty, pg.nodes.filterClear, showFilterEmpty);
+    var needsText = elsewhere > 0 ? w('pgNoQuestionsElsewhere', scope, elsewhere) : w('pgNoQuestions', scope);
+    var withScopeHint = !searchOnly && elsewhere > 0;
+    // A filter that leaves no current question keeps its scoped empty line, also when an older one matches (#1144);
+    // a search alone names no scope, so it says nothing while something matches.
+    var needsIsEmpty = showNeedsEmpty && (isFiltered ? filterIsEmpty || count.shown === 0 && !searchOnly : count.shown === 0 && !approvalsWaiting(latestApprovals));
+    setText(pg.nodes.needsText, !needsIsEmpty ? '' : !isFiltered ? w('pgNothing') : filterIsEmpty ? emptyText : needsText);
+    setText(pg.nodes.needsSub, !needsIsEmpty ? '' : !isFiltered ? w('pgNothingHint') : filterIsEmpty && withScopeHint ? needsText : '');
+    reveal(pg.nodes.needsEmpty, needsIsEmpty);
+    pg.nodes.needsClear = clearFilters(pg.nodes.needsEmpty, pg.nodes.needsClear, isFiltered && needsIsEmpty);
     // The tab title counts what the page shows, so a filter that hides questions is not a count the page lacks.
-    var waitingShown = isFiltered ? count.cards : pg.waitingNow;
+    var waitingShown = isFiltered ? needsCount : pg.waitingNow;
     document.title = waitingShown ? w('pgTabTitle', waitingShown) : 'Agent Board';
+    frontTitle();
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
     reveal(pg.nodes.workingEmpty, count.working === 0 && !isFiltered);
-    // The line counts every older question the filters allow, drawn or not. Its words count only those with no answer
-    // handed to their session; answered ones stay on the shelf with their receipt (#1137). An answer the session took
-    // stays handed once the open limit turns its receipt uncertain (hasAccepted), as isAnswerHanded reads it on the server.
-    var olderAnswered = 0;
-    if (pg.olderRefs) {
-      var olderShown = pg.olderRefs.filter(function (ref) { return matches(agentOf(ref), projectOf(ref), interfaceOf(ref), searchHaystack(ref), tokens); });
-      count.older = olderShown.length;
-      olderAnswered = olderShown.filter(function (ref) { var receipt = source(ref).receipt; return !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true); }).length;
+    // A handed-over answer leaves the count of waiting questions, and its receipt stays in the fold (#1137).
+    if (pg.nodes.olderToggle) {
+      var waitingOlder = count.older - olderAnswered;
+      setText(pg.nodes.olderToggle, !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
     }
+    reveal(pg.nodes.olderBlock, count.older > 0 || kept.older === true);
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
-    reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);
-    if (pg.nodes.olderLine) setText(pg.nodes.olderLine, count.older > olderAnswered ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
-    reveal(pg.nodes.olderBlock, count.older > 0);
+    reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0 || kept.waitingOthers === true);
     Object.keys(pg.nodes.counts).forEach(function (name) { setText(pg.nodes.counts[name], name === 'done' ? w('pgDoneWeek', count.done) : count[name]); });
     pg.sections.forEach(function (section) {
-      var isOthersView = section.list === 'others' && pg.view === 'others' && count.stopped === 0;
-      reveal(section.block, count[section.list] > 0 || section.list === 'working' && !isFiltered || isOthersView);
+      reveal(section.block, count[section.list] > 0 || kept[section.list] === true || section.list === 'working' && !isFiltered);
     });
-    drawSide(count, projects, allProjects);
+    drawSide(Object.assign({}, count, { cards: needsCount }), projects, allProjects);
     drawFilterBar(tokens);
     paintPulse(count);
   }
@@ -4011,8 +4786,8 @@ const PAGE_SCRIPT = String.raw`
     return node;
   }
   function jumpShelf(name) {
+    opened['shelf:' + name] = true;
     setView('all');
-    if (pg.openShelf[name]) pg.openShelf[name](true);
     var node = pg.nodes.counts && pg.nodes.counts[name];
     while (node && !hasClass(node, 'shelf')) node = node.parentNode;
     if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start', behavior: moving() ? 'smooth' : 'auto' });
@@ -4026,7 +4801,11 @@ const PAGE_SCRIPT = String.raw`
     pulse.needs.id = 'jump-needs';
     pulse.run = pulseButton('p-pill', 'run', function () { setView('working'); });
     pulse.run.id = 'jump-run';
-    pulse.stop = pulseButton('p-pill', 'stop', function () { jumpShelf('stopped'); });
+    // The count holds idle and stopped rows, so the press opens both shelves in All.
+    pulse.stop = pulseButton('p-pill', 'stop', function () {
+      opened['shelf:others'] = true;
+      jumpShelf('stopped');
+    });
     pulse.stop.id = 'jump-stop';
     pulse.done = pulseButton('p-pill', 'done', function () { jumpShelf('done'); });
     pulse.done.id = 'jump-done';
@@ -4055,7 +4834,8 @@ const PAGE_SCRIPT = String.raw`
     ui.needs.hidden = pg.view === 'needs' || count.cards === 0;
     setPill(ui.run, count.working, w('pgPulseWorking', count.working));
     ui.run.setAttribute('aria-pressed', String(pg.view === 'working'));
-    setPill(ui.stop, count.stopped, w('pgPulseStopped', count.stopped));
+    var others = count.others + count.stopped;
+    setPill(ui.stop, others, w('pgOthers') + ' ' + others);
     setPill(ui.done, count.done, w('pgPulseDone', count.done));
     paintFresh();
   }
@@ -4094,10 +4874,16 @@ const PAGE_SCRIPT = String.raw`
   }
   // The sidebar's numbers come from the same counts as the headings, so every number on the page agrees.
   function drawSide(count, projects, allProjects) {
-    var shown = { needs: count.cards, working: count.working, others: count.others + count.stopped, done: count.done };
+    var shown = { needs: count.cards, working: count.working };
+    // Each view's mark is coloured, and named for screen readers, only while it counts something (#2270).
     Object.keys(shown).forEach(function (name) {
-      var node = document.getElementById('count-' + name);
-      if (node) setText(node, shown[name] > 0 ? shown[name] : '');
+      ['count-', 'tab-count-'].forEach(function (prefix) { setText(document.getElementById(prefix + name), shown[name] > 0 ? shown[name] : ''); });
+      ['side-mark-', 'tab-mark-'].forEach(function (prefix) {
+        var mark = document.getElementById(prefix + name);
+        if (!mark) return;
+        mark.setAttribute('data-on', shown[name] > 0 ? '1' : '0');
+        mark.setAttribute('aria-hidden', String(!(shown[name] > 0)));
+      });
     });
     var group = document.getElementById('side-project-group');
     var list = document.getElementById('side-projects');
@@ -4153,8 +4939,8 @@ const PAGE_SCRIPT = String.raw`
     // A pick made in the drawer applies at once and closes it.
     if (drawerOpen) setDrawer(false);
   }
-  // A view shows one section alone (the rail and the sidebar); Overview shows them all. Done opens its list.
-  var VIEWS = ['all', 'needs', 'working', 'others', 'done'];
+  // A view leaves the agent and project filters as they were (#809).
+  var VIEWS = ['needs', 'working', 'all'];
   function enter(node) {
     if (!node || !moving()) return;
     toggleClass(node, 'enter', false);
@@ -4166,11 +4952,16 @@ const PAGE_SCRIPT = String.raw`
     pg.view = name;
     var shell = document.getElementById('shell');
     shell.setAttribute('data-view', name);
-    VIEWS.forEach(function (one) { document.getElementById('view-' + one).setAttribute('aria-pressed', String(one === name)); });
-    if (name === 'done' && pg.openShelf.done) pg.openShelf.done(true);
-    if (name === 'others' && pg.openShelf.others) pg.openShelf.others(true);
-    // A view picks a section; it leaves the agent and project filters as they were (#809). Before the first draw there is nothing to lay out.
-    if (pg.sections) layout();
+    VIEWS.forEach(function (one) {
+      var selected = one === name;
+      document.getElementById('view-' + one).setAttribute('aria-pressed', String(selected));
+      var tab = document.getElementById('tab-' + one);
+      tab.setAttribute('aria-selected', String(selected));
+      tab.setAttribute('tabindex', selected ? '0' : '-1');
+    });
+    if (isPhoneDetail()) board.setAttribute('aria-labelledby', 'tab-' + name);
+    setText(document.getElementById('view-title'), w(name === 'needs' ? 'pgNeeds' : name === 'working' ? 'pgViewWorking' : 'pgViewAll'));
+    if (pg.model) draw(pg.model);
     enter(board);
     if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
     // A pick made in the drawer applies at once and closes it.
@@ -4253,25 +5044,33 @@ const PAGE_SCRIPT = String.raw`
     var drawerBtn = document.getElementById('drawer-btn');
     if (drawerBtn) drawerBtn.setAttribute('aria-expanded', String(drawerOpen));
     var side = document.getElementById('side');
-    if (side) side.inert = !hasSide && !drawerOpen;
-    var wideNow = isWideDetail();
-    if (wideNow !== wasWideDetail) {
-      wasWideDetail = wideNow;
-      if (board) board.querySelectorAll('.card-detail-btn').forEach(function (b) { b.hidden = !wideNow; });
+    if (side) side.inert = shell.getAttribute('data-sheet') === '1' || (!hasSide && !drawerOpen);
+    if (isPhoneDetail()) {
+      board.setAttribute('role', 'tabpanel');
+      board.setAttribute('aria-labelledby', 'tab-' + pg.view);
+    } else if (board.getAttribute('role') === 'tabpanel') {
+      board.removeAttribute('role');
+      board.removeAttribute('aria-labelledby');
+    }
+    var layoutNow = detailLayout();
+    if (layoutNow !== lastDetailLayout) {
+      lastDetailLayout = layoutNow;
+      if (board) board.querySelectorAll('.card-detail-btn').forEach(function (b) { b.hidden = layoutNow !== 'rail'; });
       if (selectedKey) {
-        if (!wideNow && railItems[selectedKey]) {
-          var selectedItem = railItems[selectedKey];
+        var selectedItem = railItems[selectedKey];
+        var hasPanel = hasDetailPanel(selectedItem);
+        if (!hasPanel && selectedItem) {
           var openKey = selectedItem.kind === 'card' ? 'card:' + selectedKey : selectedKey;
           if (!opened[openKey]) {
             opened[openKey] = true;
             railTransferredKey = openKey;
           }
-        } else if (wideNow && railTransferredKey) {
+        } else if (hasPanel && railTransferredKey) {
           delete opened[railTransferredKey];
           railTransferredKey = '';
         }
         if (pg.model) draw(pg.model);
-      } else if (wideNow && railTransferredKey) {
+      } else if (layoutNow !== 'inline' && railTransferredKey) {
         delete opened[railTransferredKey];
         railTransferredKey = '';
       }
@@ -4300,14 +5099,110 @@ const PAGE_SCRIPT = String.raw`
     pg.order[name] = ordered.map(function (ref) { return ref.key; });
     return ordered;
   }
-  function entry(li, block, ref, list) {
-    var one = { li: li, block: block, id: agentOf(ref), project: projectOf(ref), iface: interfaceOf(ref), hay: searchHaystack(ref), list: list, show: true, key: ref.key, sent: list === 'cards' && isSent(ref) };
+  function entry(ref, list) {
+    var one = { ref: ref, id: agentOf(ref), project: projectOf(ref), iface: interfaceOf(ref), hay: searchHaystack(ref), list: list, key: ref.key, sent: list === 'cards' && isSent(ref) };
     pg.lis.push(one);
     return one;
   }
-  function rowItem(ref, list, section, showProject) {
-    var built = buildRow(ref, section, showProject);
-    return entry(built.li, built.block, ref, list);
+  function listGroup(ul, refs, name, build, options) {
+    var group = Object.assign({ ul: ul, entries: refs.map(function (ref) { return entry(ref, name); }), build: build }, options);
+    pg.groups.push(group);
+    return group;
+  }
+  // Counts and filters see every entry. The DOM only gets the rows the open list can show.
+  function paintList(group) {
+    var shown = group.entries.filter(function (one) { return one.show; });
+    var limit = group.more && !opened[group.foldKey] ? group.limit : shown.length;
+    var extra = group.more && !opened[group.foldKey] ? (group.extra || 0) : 0;
+    if (group.more) {
+      var rest = Math.max(0, shown.length - limit) + extra;
+      setText(group.more, rest ? w(group.moreWord || 'pgOverflow', rest) : '');
+      group.more.hidden = rest === 0;
+    }
+    var isShown = (!group.isOpen || group.isOpen()) && (!group.sec || pg.view === 'all' || pg.view === group.sec);
+    var chosen = shown.slice(0, limit);
+    if (group.isNewest && shown.length > limit) {
+      var newest = new Set(shown.slice().sort(function (a, b) { return byTime(a.ref, b.ref); }).slice(0, limit));
+      chosen = shown.filter(function (one) { return newest.has(one); });
+    }
+    var nodes = isShown ? chosen.map(function (one) {
+      if (!one.li) Object.assign(one, group.build(one.ref));
+      if (hasClass(one.block, 'gone')) reveal(one.block, true);
+      return one.li;
+    }) : [];
+    var keep = new Set(nodes);
+    var leaving = new Set();
+    // A filter lets mounted rows fold out and makes them inert at once. A closed shelf still draws no rows.
+    if (isShown && moving()) group.entries.forEach(function (one) {
+      if (one.show || !one.li || one.li.parentNode !== group.ul) return;
+      leaving.add(one.li);
+      if (!hasClass(one.block, 'gone')) reveal(one.block, false, function () {
+        if (!one.show) one.li.remove();
+      });
+    });
+    Array.from(group.ul.childNodes).forEach(function (node) {
+      if (!keep.has(node) && !leaving.has(node)) node.remove();
+    });
+    var attached = Array.from(group.ul.childNodes).filter(function (node) { return keep.has(node); });
+    nodes.forEach(function (node, index) {
+      if (attached[index] === node) return;
+      if (node.parentNode === group.ul) {
+        attached.splice(attached.indexOf(node), 1);
+        node.remove();
+      }
+      group.ul.insertBefore(node, attached[index] || null);
+      attached.splice(index, 0, node);
+    });
+    if (group.heading) reveal(group.heading, shown.length > 0);
+    if (hasClass(group.ul, 'rows')) toggleClass(group.ul, 'bare', !nodes.length);
+  }
+  function layoutFold() {
+    keepCopyFocus(function () {
+      layout();
+      if (lostResults.length) drawLostResults();
+    });
+  }
+  function capButton(foldKey, redraw) {
+    var more = navButton('', function () {
+      opened[foldKey] = true;
+      if (redraw) draw(pg.model);
+      else layout();
+    });
+    more.className = 'link list-more';
+    return more;
+  }
+  function cardItem(ref, isOlder) {
+    var li = el('li');
+    li.setAttribute('data-k', ref.key);
+    var block = add(el('div', 'fx'), add(el('div', 'fx-in'), buildCard(ref, isOlder)));
+    add(li, block);
+    if (!isOlder) pg.cardNodes[ref.key] = li;
+    return { li: li, block: block };
+  }
+  function cardShelf(refs, name, isOlder, extra) {
+    if (!refs.length && !extra) return null;
+    var key = 'shelf:' + name;
+    var list = el('ul', 'cards');
+    var wrap = el('div', opened[key] ? 'open' : '');
+    var fold = el('div', 'fold');
+    var toggle = navButton('', function () {
+      opened[key] = !opened[key];
+      toggleClass(wrap, 'open', opened[key]);
+      toggle.setAttribute('aria-expanded', String(opened[key]));
+      fold.inert = !opened[key];
+      if (opened[key]) loadShelf(name, true);
+      layoutFold();
+    });
+    toggle.className = 'link';
+    toggle.setAttribute('data-shelf', name);
+    toggle.setAttribute('aria-expanded', String(opened[key] === true));
+    var isOpen = function () { return opened[key] === true; };
+    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } });
+    pg.nodes[name + 'Toggle'] = toggle;
+    fold.inert = !isOpen();
+    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), shelfStatus(name), list, extra))));
+    pg.nodes[name + 'Block'] = block;
+    return block;
   }
   function sectionHead(title, name) {
     var count = el('span', 'count');
@@ -4320,30 +5215,35 @@ const PAGE_SCRIPT = String.raw`
     var wrap = el('section', 'needs-wrap');
     wrap.id = 'needs';
     wrap.setAttribute('data-sec', 'needs');
-    var flag = el('h2', 'flag', w('pgNeeds'));
-    var total = el('b', '', String(Math.max(0, view.needs.n - pg.sentTotal)));
-    add(flag, total);
-    flag.setAttribute('data-needs-count', String(Math.max(0, view.needs.n - pg.sentTotal)));
+    var needsTitle = el('h2', '', w('pgNeeds'));
+    var total = el('span', 'count', String(Math.max(0, view.needs.n - pg.sentTotal)));
+    // A question whose answer is on its way leaves the count (#1296); the heading row says how many, in the status
+    // line's words, so a 0 does not read as the question gone (#1579).
+    var onWay = el('span', 'on-way', pg.sentTotal ? w('boardQueuedCount', pg.sentTotal) : '');
+    onWay.hidden = !pg.sentTotal;
+    needsTitle.setAttribute('data-needs-count', String(Math.max(0, view.needs.n - pg.sentTotal)));
     pg.nodes.needsCount = total;
-    pg.nodes.needsFlag = flag;
+    pg.nodes.needsOnWay = onWay;
+    pg.nodes.needsTitle = needsTitle;
     var sheet = el('div', 'sheet');
     var list = el('ul', 'cards');
     pg.cardList = list;
     pg.cardNodes = {};
-    settle('cards', view.needs.cards).forEach(function (ref) {
-      var li = el('li');
-      li.setAttribute('data-k', ref.key);
-      var block = el('div', 'fx');
-      add(block, add(el('div', 'fx-in'), buildCard(ref)));
-      add(li, block);
-      add(list, li);
-      pg.cardNodes[ref.key] = li;
-      entry(li, block, ref, 'cards');
+    var more = capButton('needs:all', true);
+    var current = view.needs.cards.filter(function (ref) { return !isSent(ref); });
+    listGroup(list, settle('cards', current), 'cards', cardItem, {
+      sec: 'needs', foldKey: 'needs:all', more: more, moreWord: 'groupMore', limit: Math.max(0, ${NEEDS_SHOWN} - pg.approvalCount), extra: Math.max(0, pg.approvalCount - ${NEEDS_SHOWN}),
     });
     pg.nodes.needsText = el('p', '');
     pg.nodes.needsSub = el('p', 'sub');
     pg.nodes.needsEmpty = fx(add(el('div', 'empty'), pg.nodes.needsText, pg.nodes.needsSub));
-    add(sheet, list, pg.nodes.needsEmpty);
+    add(sheet, list, more, pg.nodes.needsEmpty);
+    var handled = view.needs.cards.filter(isSent);
+    if (handled.length) {
+      var receipts = el('ul', 'cards');
+      listGroup(receipts, handled, 'cards', cardItem, { sec: 'needs' });
+      add(sheet, receipts);
+    }
     var foot = el('div', 'sheet-foot');
     var soloWaitKeys = Object.create(null);
     var waitOpenRows = [];
@@ -4353,6 +5253,7 @@ const PAGE_SCRIPT = String.raw`
     });
     var matchesWaitRow = function (askRef, rowRef) {
       if ((askRef.agent || '') !== (rowRef.agent || '')) return false;
+      if (askRef.waitMatch && rowRef.waitMatch) return askRef.waitMatch[0] === rowRef.waitMatch[0] && (!askRef.waitMatch[1] || !rowRef.waitMatch[1] || askRef.waitMatch[1] === rowRef.waitMatch[1]);
       var askSrc = source(askRef);
       var rowSrc = source(rowRef);
       if (askSrc.project !== rowSrc.project || askSrc.task !== rowSrc.title) return false;
@@ -4360,88 +5261,22 @@ const PAGE_SCRIPT = String.raw`
       var rowSess = rowSrc.session || rowSrc.sessionId || '';
       return !askSess || !rowSess || askSess === rowSess;
     };
-    if ((view.needs.waitingOthers || []).length) {
-      var waitingList = el('ul', 'cards');
-      settle('waitingOthers', view.needs.waitingOthers).forEach(function (ref) {
-        var li = el('li');
-        li.setAttribute('data-k', ref.key);
-        var block = el('div', 'fx');
-        add(block, add(el('div', 'fx-in'), buildCard(ref)));
-        add(li, block);
-        add(waitingList, li);
-        pg.cardNodes[ref.key] = li;
-        var one = entry(li, block, ref, 'waitingOthers');
-        if (soloWaitKeys[ref.key] === true) one.soloWait = true;
-        else {
-          for (var wi = 0; wi < waitOpenRows.length; wi += 1) {
-            if (matchesWaitRow(ref, waitOpenRows[wi])) {
-              one.soloWait = true;
-              waitOpenRows.splice(wi, 1);
-              break;
-            }
-          }
+    var waits = view.needs.waitingOthers || [];
+    add(foot, cardShelf(settle('waitingOthers', waits), 'waitingOthers', false));
+    pg.lis.filter(function (one) { return one.list === 'waitingOthers'; }).forEach(function (one) {
+      var ref = one.ref;
+      if (soloWaitKeys[ref.key]) one.soloWait = true;
+      else {
+        var index = waitOpenRows.findIndex(function (row) { return matchesWaitRow(ref, row); });
+        if (index >= 0) {
+          one.soloWait = true;
+          waitOpenRows.splice(index, 1);
         }
-      });
-      var waitMore = el('div', pg.hasWaitingOthers ? 'open' : '');
-      var waitFold = el('div', 'fold');
-      waitFold.inert = !pg.hasWaitingOthers;
-      var waitToggle = navButton(w('groupWaitOthersCount', view.needs.waitingOthers.length), function () {
-        pg.hasWaitingOthers = !hasClass(waitMore, 'open');
-        toggleClass(waitMore, 'open', pg.hasWaitingOthers);
-        waitFold.inert = !pg.hasWaitingOthers;
-        waitToggle.setAttribute('aria-expanded', String(pg.hasWaitingOthers));
-      });
-      waitToggle.className = 'link';
-      waitToggle.setAttribute('aria-expanded', String(pg.hasWaitingOthers));
-      pg.nodes.waitingOthersToggle = waitToggle;
-      add(waitMore, add(el('div', 'older-line'), waitToggle), add(waitFold, add(el('div', 'fold-in'), waitingList)));
-      pg.nodes.waitingOthersBlock = fx(waitMore);
-      add(foot, pg.nodes.waitingOthersBlock);
-    }
-    var older = view.needs.older;
-    pg.olderRefs = older;
-    if (older.length) {
-      var olderList = el('ul', 'cards');
-      // Ten are drawn until Show all: a board with hundreds of old questions does not build hundreds of cards.
-      var shownOlder = opened['older:all'] ? older.length : ${OLDER_SHOWN};
-      var drawOlder = function (ref) {
-        var li = el('li');
-        var block = el('div', 'fx');
-        add(block, add(el('div', 'fx-in'), buildCard(ref, true)));
-        add(li, block);
-        add(olderList, li);
-        entry(li, block, ref, 'older');
-      };
-      older.slice(0, shownOlder).forEach(drawOlder);
-      var showAll = null;
-      if (shownOlder < older.length) {
-        showAll = navButton(w('showAllQuestions', older.length), function () {
-          opened['older:all'] = true;
-          older.slice(shownOlder).forEach(drawOlder);
-          showAll.remove();
-          layout();
-        });
-        showAll.className = 'link';
       }
-      var more = el('div', pg.hasOlder ? 'open' : '');
-      var fold = el('div', 'fold');
-      fold.inert = !pg.hasOlder;
-      var line = el('p', '');
-      pg.nodes.olderLine = line;
-      var toggle = navButton(w('pgSeeAll'), function () {
-        pg.hasOlder = !hasClass(more, 'open');
-        toggleClass(more, 'open', pg.hasOlder);
-        fold.inert = !pg.hasOlder;
-        toggle.setAttribute('aria-expanded', String(pg.hasOlder));
-      });
-      toggle.className = 'link';
-      toggle.setAttribute('aria-expanded', String(pg.hasOlder));
-      add(more, add(el('div', 'older-line'), line, toggle), add(fold, add(el('div', 'fold-in'), olderList, showAll)));
-      pg.nodes.olderBlock = fx(more);
-      add(foot, pg.nodes.olderBlock);
-    }
+    });
+    add(foot, cardShelf(view.needs.older, 'older', true));
     add(sheet, foot);
-    add(wrap, add(el('div', 'sheet-tab'), flag), sheet);
+    add(wrap, add(el('div', 'sec-head'), needsTitle, total, onWay), sheet);
     return wrap;
   }
   function workingSection(view, workingKeys) {
@@ -4450,103 +5285,66 @@ const PAGE_SCRIPT = String.raw`
     var sec = el('section', 'sec');
     sec.id = 'working-now';
     var list = el('ul', 'rows');
-    var group = { ul: list, entries: [] };
-    refs.forEach(function (ref) {
-      var one = rowItem(ref, 'working', 'working', true);
-      group.entries.push(one);
-      add(list, one.li);
+    var more = capButton('working:all', false);
+    listGroup(list, refs, 'working', function (ref) { return buildRow(ref, 'working', true); }, {
+      sec: 'working', limit: 5, more: more, foldKey: 'working:all',
     });
-    pg.groups.push(group);
     pg.nodes.workingEmpty = fx(el('p', '', w('pgNoWorking')));
-    add(sec, sectionHead(w('pgWorking'), 'working'), list, pg.nodes.workingEmpty);
+    add(sec, sectionHead(w('pgWorking'), 'working'), list, more, pg.nodes.workingEmpty);
     return sec;
   }
   function othersSection(view, workingKeys) {
     var refs = settle('others', view.all.open.filter(function (ref) {
       return !workingKeys[ref.key] && !ref.waitsOnOthers;
     }).sort(byTime));
-    var order = [];
-    var by = {};
-    refs.forEach(function (ref) {
-      var name = clean(ref.repo || source(ref).project || '');
-      if (!by[name]) { by[name] = []; order.push(name); }
-      by[name].push(ref);
-    });
-    // #1023: idle sessions fold under one line with their count, like Stopped and Done, so on the Overview only
-    // Needs you and Working are open. One press opens them; the Other work view opens them by itself.
-    // The Other work view opens it on the way in (setView); after that the person's own choice holds across polls.
-    var isOpen = opened['shelf:others'] === true || (opened['shelf:others'] === undefined && pg.view === 'others');
-    var sec = el('section', 'sec shelf' + (isOpen ? ' open' : ''));
-    var count = el('span', 'count');
-    pg.nodes.counts.others = count;
-    var fold = el('div', 'fold');
-    fold.inert = !isOpen;
-    var setOpen = function (now) {
-      toggleClass(sec, 'open', now);
-      head.setAttribute('aria-expanded', String(now));
-      fold.inert = !now;
-      opened['shelf:others'] = now;
-    };
-    var head = navButton('', function () { setOpen(!hasClass(sec, 'open')); });
-    pg.openShelf.others = setOpen;
-    head.className = 'shelf-head';
-    head.setAttribute('aria-expanded', String(isOpen));
-    add(head, el('span', 'chev'), el('span', '', w('pgOthers')), count);
-    head.firstChild.setAttribute('aria-hidden', 'true');
-    var body = el('div');
-    order.forEach(function (name) {
-      var list = el('ul', 'rows');
-      var group = { ul: list, entries: [], block: null };
-      by[name].forEach(function (ref) {
-        var one = rowItem(ref, 'others', 'others', false);
-        group.entries.push(one);
-        add(list, one.li);
-      });
-      if (name) {
-        group.block = fx(el('p', 'proj', name));
-        add(body, group.block);
-      }
-      pg.groups.push(group);
-      add(body, list);
-    });
-    pg.nodes.othersText = el('p', '');
-    pg.nodes.othersEmpty = fx(add(el('div', 'empty'), pg.nodes.othersText));
-    // With no idle rows there is nothing to fold: the Other work view says so on its empty line.
-    if (refs.length) add(sec, head, add(fold, add(el('div', 'fold-in'), body)));
-    add(sec, pg.nodes.othersEmpty);
-    return sec;
+    return shelf('others', w('pgOthers'), refs, 'others', null, true);
   }
-  // A closed shelf: Stopped and Done list their rows flat, so each row names its project.
-  function shelf(name, title, refs, section, extra) {
+  function shelf(name, title, refs, section, extra, byProject) {
     if (!refs.length && !extra) return null;
-    var box = el('section', 'shelf' + (opened['shelf:' + name] ? ' open' : ''));
+    var key = 'shelf:' + name;
+    var isOpen = function () { return opened[key] === true; };
+    var box = el('section', 'shelf' + (isOpen() ? ' open' : ''));
     var count = el('span', 'count');
     pg.nodes.counts[name] = count;
     var fold = el('div', 'fold');
-    fold.inert = opened['shelf:' + name] !== true;
+    fold.inert = !isOpen();
     var setOpen = function (now) {
+      opened[key] = now;
       toggleClass(box, 'open', now);
       head.setAttribute('aria-expanded', String(now));
       fold.inert = !now;
-      opened['shelf:' + name] = now;
+      if (now) loadShelf(name, true);
+      layoutFold();
     };
-    var head = navButton('', function () { setOpen(!hasClass(box, 'open')); });
+    var head = navButton('', function () { setOpen(!isOpen()); });
     pg.openShelf[name] = setOpen;
     head.className = 'shelf-head';
-    head.setAttribute('aria-expanded', String(opened['shelf:' + name] === true));
+    head.setAttribute('data-shelf', name);
+    head.setAttribute('aria-expanded', String(isOpen()));
     add(head, el('span', 'chev'), el('span', '', title), count);
     head.firstChild.setAttribute('aria-hidden', 'true');
-    var list = el('ul', 'rows');
-    var group = { ul: list, entries: [] };
+    var body = add(el('div', 'fold-in'), shelfStatus(name));
+    var groups = new Map();
     refs.forEach(function (ref) {
-      var one = rowItem(ref, name, section, true);
-      group.entries.push(one);
-      add(list, one.li);
+      var project = byProject ? clean(ref.repo || source(ref).project || '') : '';
+      if (!groups.has(project)) groups.set(project, []);
+      groups.get(project).push(ref);
     });
-    pg.groups.push(group);
-    var body = add(el('div'), list);
-    if (extra) add(body, extra);
-    add(box, head, add(fold, add(el('div', 'fold-in'), body)));
+    groups.forEach(function (rows, project) {
+      var list = el('ul', 'rows');
+      var heading = project ? fx(el('p', 'proj', project)) : null;
+      var options = { sec: 'all', isOpen: function () { return isOpen() && shelfReady(name); }, heading: heading };
+      if (byProject && rows.length > ${PROJECT_SHOWN}) {
+        options.foldKey = 'more:project:' + project;
+        options.more = capButton(options.foldKey, false);
+        options.moreWord = 'groupMore';
+        options.limit = ${PROJECT_SHOWN};
+        options.isNewest = true;
+      }
+      listGroup(list, rows, name, function (ref) { return buildRow(ref, section, !byProject); }, options);
+      add(body, heading, list, options.more);
+    });
+    add(box, head, add(fold, add(body, extra)));
     return box;
   }
   function doneExtra() {
@@ -4618,8 +5416,6 @@ const PAGE_SCRIPT = String.raw`
     connections.forEach(function (one) { push(one.agent); });
     return ids;
   }
-  // The empty board: the agents that can report here, and how their work shows up.
-  // With nothing connected it names no agent, so none is marked connected (#546).
   // The first run's mark: its light drops into the corner once, the first time this page shows the empty board.
   var isFreshPlayed = false;
   function freshMark() {
@@ -4633,12 +5429,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function freshPage(view) {
     var ids = connectedIds(view);
-    if (!ids.length) return add(el('section', 'fresh'), freshMark(), el('h2', '', w('pgReady')), el('p', '', w('pgStartAny')), el('p', '', w('pgConnect')));
-    var list = el('ul');
-    ids.forEach(function (id) {
-      add(list, add(el('li'), agentMark(id), add(el('span'), el('b', '', agentName(id)), el('span', 'ok', ' ✓ ' + w('pgConnected')))));
-    });
-    return add(el('section', 'fresh'), freshMark(), el('h2', '', w('pgReady')), list, el('p', '', w('pgStartIn', ids.map(agentName).join(' / '))));
+    return add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')), el('p', '', ids.length ? w('pgStartIn', ids.map(agentName).join(' / ')) : w('pgStartAny')));
   }
   function sectionBlock(section, list) {
     var block = fx(section);
@@ -4707,20 +5498,25 @@ const PAGE_SCRIPT = String.raw`
       refresh();
     }, function () { busyOff(go); say(w('serveOffline'), 'alert'); });
   }
-  function approvalSection(approvals) {
+  function approvalHeading(approvals) {
+    var n = approvalsWaiting(approvals);
+    return add(el('div', 'sec-head'), el('h2', '', w('approvalHead')), el('span', 'count', n > 0 ? String(n) : ''));
+  }
+  function approvalSection(approvals, isEarlier) {
     if (!approvals) return null;
     if (!approvals.cards) {
       var lanWrap = el('section', 'needs-wrap approvals');
       lanWrap.setAttribute('data-sec', 'needs');
-      add(lanWrap, el('h2', 'flag', w('approvalHead')));
+      add(lanWrap, approvalHeading(approvals));
       return add(lanWrap, el('p', 't-quiet', approvals.note));
     }
-    var hasCards = approvals.cards.length > 0;
+    var cards = approvals.cards.filter(function (card) { return (card.state === 'window') === !!isEarlier; });
+    var hasCards = cards.length > 0;
     var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
     if (!hasCards && !approvals.refusal && !showNote) return null;
     var wrap = el('section', 'needs-wrap approvals');
-    wrap.setAttribute('data-sec', 'needs');
-    add(wrap, el('h2', 'flag', w('approvalHead')));
+    wrap.setAttribute('data-sec', isEarlier ? 'others' : 'needs');
+    add(wrap, approvalHeading(approvals));
     // Approvals turned off on key-replay lockdown: said once above any waiting cards or hook refusal.
     if (showNote) add(wrap, el('p', 't-alert', approvals.note));
     if (approvals.refusal) {
@@ -4731,14 +5527,14 @@ const PAGE_SCRIPT = String.raw`
     if (!hasCards) return wrap;
     var list = el('ul', 'cards');
     var drawn = [];
-    approvals.cards.forEach(function (card) {
-      var box = el('article', 'card');
+    (isEarlier || opened['needs:all'] ? cards : cards.slice(0, ${NEEDS_SHOWN})).forEach(function (card) {
+      var box = el('article', 'card approval-card');
       var body = el('div', 'c-body');
       add(body, add(el('div', 'c-meta'), el('span', 'who', agentName(card.agent)), el('span', '', card.title), card.isSubagent ? el('span', '', w('approvalSubagent')) : null));
-      add(body, el('p', 'q', card.tool));
-      add(body, el('pre', 'approval-command', card.command));
-      if (card.note) add(body, el('p', 'note', card.note));
-      if (card.canPress) {
+      var command = add(el('details', 'approval-detail'), el('summary', '', card.tool + ' · ' + clean(card.command)), el('pre', 'approval-command', card.command));
+      if (card.command) add(body, command);
+      else add(body, el('p', 'q', card.tool));
+      if (!isEarlier && card.canPress) {
         var acts = el('div', 'answers');
         var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });
         var deny = button(w('approvalDeny'), function () { pressApproval(card, 'deny', '', deny); });
@@ -4758,12 +5554,59 @@ const PAGE_SCRIPT = String.raw`
           add(body, why);
         }
       } else if (card.state === 'asking' && approveSecret) drawn.push({ id: card.id, turn: card.turn, state: card.state });
+      if (card.note) add(body, el('p', 'note', card.note));
       add(list, add(el('li'), add(box, body)));
     });
     add(wrap, add(el('div', 'sheet'), list));
     // The board waits for a press only once this page says it drew the request.
     if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     return wrap;
+  }
+  var lockRepair = { note: '', refusal: '', isPending: false, button: null, feedback: null };
+  var lockRefusal = el('div', 'press-result alert gone');
+  lockRefusal.setAttribute('role', 'status');
+  // Beside the board, not in it: a press refused while no banner is drawn shows its note even when the next read is
+  // unchanged and nothing is redrawn, and the hidden note is never the board's first child.
+  board.insertAdjacentElement('beforebegin', lockRefusal);
+  function paintLockRepair() {
+    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note || lockRepair.refusal;
+    if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
+    // A healthy read can remove the banner while the refused press still needs its answer.
+    var refusal = lockRepair.feedback ? '' : lockRepair.refusal;
+    if (lockRefusal.textContent !== refusal) {
+      lockRefusal.textContent = refusal;
+      toggleClass(lockRefusal, 'gone', !refusal);
+    }
+  }
+  function sharedLockBanner(isBlocked, canRepair) {
+    lockRepair.button = null;
+    lockRepair.feedback = null;
+    if (!isBlocked) { lockRepair.note = ''; paintLockRepair(); return null; }
+    var banner = add(el('div', 'notices'), el('p', 't-alert', w('sharedLockBanner')));
+    lockRepair.feedback = el('p', 't-alert');
+    lockRepair.feedback.setAttribute('role', 'status');
+    if (canRepair) {
+      lockRepair.button = button(w('sharedLockRepair'), function () {
+        if (lockRepair.isPending) return;
+        lockRepair.isPending = true;
+        lockRepair.note = '';
+        lockRepair.refusal = '';
+        paintLockRepair();
+        call('/api/repair-lock', {}, undefined, false, true).then(function (data) {
+          lockRepair.note = data.note || w('sharedLockRepairFailed');
+        }, function () {
+          lockRepair.note = w('sharedLockRepairFailed');
+        }).then(function () {
+          lockRepair.isPending = false;
+          paintLockRepair();
+          refresh(true);
+        });
+      }, 'btn', false, true);
+      add(banner, add(el('div', 'acts'), lockRepair.button));
+    }
+    add(banner, lockRepair.feedback);
+    paintLockRepair();
+    return banner;
   }
   function draw(model) {
     if (!model.view) return;
@@ -4774,6 +5617,7 @@ const PAGE_SCRIPT = String.raw`
       if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) { pg.drafts[box.getAttribute('data-key')] = box.value; });
     });
     var active = document.activeElement;
+    var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
     var railFocus = null;
     var boardTriggerFocus = null;
@@ -4818,16 +5662,33 @@ const PAGE_SCRIPT = String.raw`
       }
     }
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
-    if (!focused && railDraftFocus && selectedKey && !isWideDetail()) {
+    // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
+    var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
+    if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
       railDraftFocus = null;
     }
     pg.model = model;
     latest = model;
+    if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
+    shelfCached = Object.create(null);
+    Object.keys(model.shelves || {}).forEach(function (name) {
+      var load = shelfLoad(name);
+      if (load && load.items) load.items.forEach(function (item) { pg.sources[item.key] = item; delete shelfCached[item.key]; });
+      else {
+        // The rows it last loaded fill in only what this answer left out: a row that moved off the shelf keeps its new copy.
+        if (shelfLast[name]) shelfLast[name].forEach(function (item) { if (!pg.sources[item.key]) { pg.sources[item.key] = item; shelfCached[item.key] = name; } });
+        if (opened['shelf:' + name]) loadShelf(name, false);
+      }
+    });
+    searchShelves(false);
+    showSearchFailed(searchFailed);
+    contextsDrawn = contextsLoaded;
+    loadSearchContexts();
     var questionKeys = Object.create(null);
     (model.asks || []).forEach(function (ask) { questionKeys[ask.key] = true; });
     Object.keys(cardChoices).forEach(function (key) { if (!questionKeys[key]) delete cardChoices[key]; });
@@ -4836,7 +5697,7 @@ const PAGE_SCRIPT = String.raw`
       pg.filter = initialAgent;
       pg.filters.agents = initialAgent ? [initialAgent] : [];
     }
-    // An answer that was sent stops counting as waiting for the person (tab title, flag, agent badges) until it comes back.
+    // An answer that was sent stops counting as waiting for the person (tab title, inbox dot, agent badges) until it comes back.
     pg.sentBy = Object.create(null);
     pg.sentTotal = 0;
     view.needs.cards.forEach(function (ref) {
@@ -4848,6 +5709,7 @@ const PAGE_SCRIPT = String.raw`
     var waitingNow = Math.max(0, view.needs.n - pg.sentTotal) + approvalsWaiting(latestApprovals);
     pg.waitingNow = waitingNow;
     document.title = waitingNow ? w('pgTabTitle', waitingNow) : 'Agent Board';
+    frontTitle();
     var version = view.versions;
     document.getElementById('versions').textContent = !version.package || version.package === version.board ? w('pgVersion', version.board) : w('pgVersions', version.board, version.package);
     var priorCards = pg.cardNodes;
@@ -4871,15 +5733,18 @@ const PAGE_SCRIPT = String.raw`
     agentPresence = presenceMap(view);
     drawChips(view);
     var parts = [];
-    var boardLargeText = w('boardLarge');
-    var warningParts = model.warning ? String(model.warning).split(' · ').filter(function (part) { return part && part !== boardLargeText; }) : [];
-    var hasSizeProblem = !!(model.isLarge || (boardLargeText && model.warning && String(model.warning).indexOf(boardLargeText) !== -1));
-    if (warningParts.length) parts.push(el('p', 't-alert', warningParts.join(' · ')));
-    var asked = approvalSection(latestApprovals);
+    var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
+    if (lockBanner) parts.push(lockBanner);
+    if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
+    pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
+    pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });
+    pg.cardList = null;
+    var asked = pg.view === 'working' ? null : approvalSection(latestApprovals);
+    var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
     if (asked) parts.push(asked);
     var hasWork = Object.keys(view.all.counts).some(function (key) { return view.all.counts[key] > 0; });
-    document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork ? '1' : '');
-    if (!view.agents.length && !hasWork) {
+    document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork && !inWindow ? '1' : '');
+    if (!view.agents.length && !hasWork && !asked) {
       parts.push(freshPage(view));
       pg.doneKeys = Object.create(null);
     } else {
@@ -4895,9 +5760,10 @@ const PAGE_SCRIPT = String.raw`
       });
       pg.titleCounts = titleCounts;
       var workingKeys = {};
-      parts.push(needsSection(view));
+      if (hasWork || view.agents.length || (model.hidden || []).length || (latestApprovals && (latestApprovals.cards || []).length)) parts.push(needsSection(view));
       parts.push(sectionBlock(workingSection(view, workingKeys), 'working'));
-      parts.push(sectionBlock(othersSection(view, workingKeys), 'others'));
+      var others = othersSection(view, workingKeys);
+      if (others) parts.push(sectionBlock(others, 'others'));
       var stopped = shelf('stopped', w('pgStopped'), view.all.stopped.slice().sort(byTime), 'stopped');
       if (stopped) parts.push(sectionBlock(stopped, 'stopped'));
       var finished = view.all.done.slice().sort(byTime);
@@ -4910,6 +5776,7 @@ const PAGE_SCRIPT = String.raw`
         });
         if (justFinishedAi) opened['shelf:done'] = true;
       }
+      if (opened['shelf:done']) loadShelf('done', false);
       var done = shelf('done', w('pgDone'), finished, 'done', finished.length ? doneExtra() : null);
       if (done) parts.push(sectionBlock(done, 'done'));
       var hidden = hiddenShelf(model);
@@ -4917,46 +5784,29 @@ const PAGE_SCRIPT = String.raw`
       pg.rowKeys = workingKeys;
       pg.doneKeys = nextDone;
     }
-    var storageSec = document.getElementById('settings-storage');
-    var storageLine = document.getElementById('settings-storage-line');
-    var storageActs = document.getElementById('settings-storage-acts');
-    if (!results.cleanup) cleanupInSettings = false;
-    var showCleanupResult = !!(cleanupInSettings && results.cleanup);
-    if (storageSec && storageLine) {
-      storageSec.hidden = !(hasSizeProblem || showCleanupResult);
-      setText(storageLine, hasSizeProblem ? (model.details || boardLargeText) : '');
-      if (storageActs) {
-        var wantCleanupBtn = !!(hasSizeProblem && model.isCleanable);
-        if (wantCleanupBtn) {
-          if (!storageCleanBtn) {
-            storageCleanBtn = button(w('cleanUp'), function () { cleanupInSettings = true; tidyBoard('cleanup', '/api/clean'); });
-          }
-          if (!storageHasCleanBtn) { storageActs.appendChild(storageCleanBtn); storageHasCleanBtn = true; }
-        } else if (storageHasCleanBtn) {
-          storageCleanBtn.remove();
-          storageHasCleanBtn = false;
-        }
-        if (storageCleanupSlot) { storageCleanupSlot.remove(); storageCleanupSlot = null; }
-        if (wantCleanupBtn || showCleanupResult) {
-          resultSlot(storageActs, 'cleanup', '', w('cleanUp'));
-          storageCleanupSlot = resultSlots.cleanup ? resultSlots.cleanup.node : null;
-        }
-      }
+    if (inWindow) parts.push(inWindow);
+    if (view.agents.length || hasWork || asked) {
+      pg.nodes.filterText = el('p', '');
+      pg.nodes.filterEmpty = fx(add(el('div', 'empty'), pg.nodes.filterText));
+      parts.push(pg.nodes.filterEmpty);
     }
     var notices = el('div', 'notices');
-    if (!hasSizeProblem && model.details) add(notices, el('p', 't-quiet', model.details));
+    if (model.details) add(notices, el('p', 't-quiet', model.details));
     if (model.pruned) add(notices, el('p', 't-quiet', model.pruned));
     (model.health || []).forEach(function (line) { add(notices, el('p', 't-alert', line)); });
     if (model.background) add(notices, el('p', 't-quiet', model.background));
-    if (!hasSizeProblem && model.isCleanable) {
-      var cleanup = add(el('div', 'acts'), button(w('cleanUp'), function () { cleanupInSettings = false; tidyBoard('cleanup', '/api/clean'); }));
+    var cleanButton = null;
+    if (model.isCleanable) {
+      cleanButton = button(w('cleanUp'), function () { tidyBoard('cleanup', '/api/clean'); });
+      cleanButton.setAttribute('data-clean', '1');
+      var cleanup = add(el('div', 'acts'), cleanButton);
       add(notices, cleanup);
       resultSlot(cleanup, 'cleanup', '', w('cleanUp'));
-    } else if (!hasSizeProblem && !showCleanupResult && results.cleanup) resultSlot(notices, 'cleanup', '', w('cleanUp'));
+    } else if (results.cleanup) resultSlot(notices, 'cleanup', '', w('cleanUp'));
     if (notices.firstChild) parts.push(notices);
     // The filter is applied before anything is on the page, so a redraw never plays it.
     layout();
-    var arriving = moving() ? pg.lis.filter(function (one) { return one.list === 'working' && one.show && !priorRows[one.key]; }) : [];
+    var arriving = moving() ? pg.lis.filter(function (one) { return one.list === 'working' && one.li && !priorRows[one.key]; }) : [];
     arriving.forEach(function (one) { reveal(one.block, false); });
     board.textContent = '';
     parts.forEach(function (part) { add(board, part); });
@@ -4964,7 +5814,7 @@ const PAGE_SCRIPT = String.raw`
       // A card that left the sheet folds away where it was; its task arrives lit in Working now.
       priorOrder.forEach(function (key, index) {
         var node = priorCards[key];
-        if (!node || pg.cardNodes[key] || !pg.cardList || hasClass(node.firstChild, 'gone')) return;
+        if (!node || pg.cardNodes[key] || !pg.cardList || pg.view === 'working' || view.needs.cards.some(function (ref) { return ref.key === key; }) || hasClass(node.firstChild, 'gone')) return;
         pg.cardList.insertBefore(node, pg.cardList.childNodes[index] || null);
         node.firstChild.offsetHeight;
         reveal(node.firstChild, false, function () { node.remove(); });
@@ -4980,13 +5830,17 @@ const PAGE_SCRIPT = String.raw`
       delete hideWaiting[key];
       if (!resultSlots[key] && results[key] && (results[key].pending || results[key].text === w('pressTimedOut'))) delete results[key];
     });
-    if (selectedKey && !railItems[selectedKey]) selectedKey = '';
+    if (selectedKey && !railItems[selectedKey] && !pg.lis.some(function (one) { return one.key === selectedKey && !shelfReady(one.list); })) selectedKey = '';
     renderDetailRail();
     drawLostResults();
-    // A result with no slot in this update was drawn apart from its card, if at all. It
-    // stays for this update, and is dropped when a slot for its card is drawn again.
-    Object.keys(results).forEach(function (key) { if (!resultSlots[key] || (results[key].canUndo && isSlotHidden(resultSlots[key].node))) results[key].orphaned = true; });
-    if (railFocus && selectedKey && isWideDetail() && detailRailEl) {
+    // A folded or filtered row can lack a slot while its card still exists. Keep the result
+    // for reopening it. A card gone from the model still gets a fresh notice when it returns.
+    Object.keys(results).forEach(function (key) {
+      var slot = resultSlots[key];
+      var hasCard = slot || pg.lis.some(function (one) { return (source(one.ref).key || one.key) === key; });
+      if (!hasCard || (slot && results[key].canUndo && isSlotHidden(slot.node))) results[key].orphaned = true;
+    });
+    if (railFocus && selectedKey && hasDetailPanel(railItems[selectedKey]) && detailRailEl) {
       var nextRailTarget = railFocus.id ? document.getElementById(railFocus.id) : null;
       if (!nextRailTarget && !railFocus.id) {
         var nextBtns = detailRailEl.querySelectorAll(railFocus.tag || 'button');
@@ -5005,6 +5859,11 @@ const PAGE_SCRIPT = String.raw`
         if (!nextRailTarget) nextRailTarget = document.getElementById('detail-close');
       }
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
+    }
+    if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
+    if (shelfFocus) {
+      var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
+      if (shelfHead) shelfHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
       var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
@@ -5057,9 +5916,55 @@ const PAGE_SCRIPT = String.raw`
       lostResults.push(card);
     });
   }
+  // A board command brings this window forward (#2141): the board's mark sits in the title for a moment, so the command
+  // finds this window and not another board's. It goes when the window comes forward, or after 10 s; until then a redraw
+  // that sets the title puts it back (frontTitle).
+  var frontMark = null;
+  function frontTitle() {
+    if (!frontMark) return;
+    if (Date.now() >= frontMark.until) { clearFront(frontMark.mark); return; }
+    if (document.title.indexOf(frontMark.mark) < 0) document.title = document.title + ' ' + frontMark.mark;
+  }
+  function clearFront(mark) {
+    if (!frontMark || (mark && frontMark.mark !== mark)) return;
+    var gone = ' ' + frontMark.mark;
+    frontMark = null;
+    document.title = document.title.split(gone).join('');
+  }
+  // A mark is shown once: one the board still hands after it went (focus, 10 s) stays gone.
+  var frontSeen = '';
+  function showFront(mark) {
+    if (typeof mark !== 'string' || mark === frontSeen) return;
+    frontSeen = mark;
+    // A second command within 10 s: the first mark leaves the title now, since its own timer and the focus no longer
+    // match it once it is replaced.
+    if (frontMark) clearFront(frontMark.mark);
+    frontMark = { mark: mark, until: Date.now() + 10000 };
+    frontTitle();
+    setTimeout(function () { clearFront(mark); }, 10000);
+    if (typeof window.addEventListener === 'function') window.addEventListener('focus', function () { clearFront(''); }, { once: true });
+  }
+  function reconcileAttempts(model, isChanged) {
+    if (!model) return;
+    [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) {
+      if (!item || !item.receipt) return;
+      storedIds[item.receipt.id] = true;
+      Object.keys(messageAttempts).forEach(function (slot) { if (messageAttempts[slot].id === item.receipt.id) messageAttempts[slot].isStored = true; });
+      releaseFinishedAttempt(item.receipt, isClaudeAgent(item.agent), item.agent);
+    });
+    if (!Array.isArray(model.holdingIds)) return;
+    model.holdingIds.forEach(function (id) { storedIds[id] = true; });
+    if (isChanged) Object.keys(sentIds).forEach(function (k) { if (sentIds[k]) storedIds[sentIds[k]] = true; });
+    Object.keys(messageAttempts).forEach(function (slot) {
+      var one = messageAttempts[slot];
+      if (model.holdingIds.indexOf(one.id) !== -1) { one.isStored = true; return; }
+      if (isChanged && one.isAnsweredOk) one.isStored = true;
+      if (one.isStored && !one.sending) delete messageAttempts[slot];
+    });
+  }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
-    if (isClosed) return;
+    if (isClosed || redeeming) return;
     if (!token) { showSessionLost(); return; }
     clearTimeout(timer);
     var pollPage = pageId;
@@ -5071,8 +5976,8 @@ const PAGE_SCRIPT = String.raw`
     call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true).then(function (data) {
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
       // A newer page took over: this one stops asking and says so, once (#265).
-      if (data.moved) { showMoved(); return; }
-      if (data.unchanged) { reachable(); heardFromBoard(); maybeShowAway(); return; }
+      if (data.moved) { showMoved(data.superseded === true); return; }
+      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.
         if (data.note) { reachable(); isReadFailing = true; paintFresh(); say(data.note, 'alert'); }
@@ -5088,11 +5993,10 @@ const PAGE_SCRIPT = String.raw`
       latestApprovals = data.approvals || null;
       approvalsSwitchShown(latestApprovals);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });
+      reconcileAttempts(data.model, text !== last);
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).
       if (text !== last && isHeld()) {
         boardEtag = '';
-        // Only the bookkeeping render would do: a finished message must not keep its id while nothing is drawn.
-        [].concat(data.model.asks || [], data.model.reminder || [], data.model.older || [], data.model.idle || [], data.model.stopped || [], (data.model.groups || []).flatMap(function (group) { return group.rows; }), data.model.turns || [], data.model.recent || [], data.model.finished || []).forEach(function (item) { if (item.receipt) releaseFinishedAttempt(item.receipt, isClaudeAgent(item.agent)); });
       }
       else if (text !== last) {
         last = text;
@@ -5110,6 +6014,8 @@ const PAGE_SCRIPT = String.raw`
           board.insertAdjacentElement('afterend', presence);
         }
       }
+      // After any render, which sets the title.
+      if (data.front) showFront(data.front);
       // The world on this refresh is the one the return is compared with.
       maybeShowAway();
       // A reply runs in the background; its answer comes with the board once the agent is done.
@@ -5182,10 +6088,14 @@ const PAGE_SCRIPT = String.raw`
     importBlock(text, true);
   });
   var sideSearchInput = document.getElementById('side-search');
+  var sideSearchRetry = document.getElementById('side-search-retry');
+  if (sideSearchRetry && typeof sideSearchRetry.addEventListener === 'function') {
+    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); });
+  }
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {
       pg.query = sideSearchInput.value || '';
-      layout();
+      searchTyped();
     });
     sideSearchInput.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
@@ -5195,6 +6105,7 @@ const PAGE_SCRIPT = String.raw`
         sideSearchInput.value = '';
         pg.query = '';
         layout();
+        showSearchFailed(searchFailed);
       } else {
         sideSearchInput.blur();
       }
@@ -5210,9 +6121,27 @@ const PAGE_SCRIPT = String.raw`
     // Let Settings own Escape and Tab while it sits modal above an open drawer.
     var settings = document.getElementById('settings');
     if (event.defaultPrevented || (settings && !settings.hidden)) return;
+    if (selectedKey && isPhoneDetail() && document.getElementById('shell').getAttribute('data-sheet') === '1') {
+      if (event.key === 'Escape') { event.preventDefault(); closeDetailRail(true); }
+      if (event.key === 'Tab') {
+        var rail = document.getElementById('detail-rail');
+        var controls = Array.from(rail.querySelectorAll('button, a[href], input, textarea, select, summary')).filter(function (node) {
+          return !node.disabled && node.getClientRects().length && !node.closest('[inert]');
+        });
+        var index = controls.indexOf(document.activeElement);
+        var end = event.shiftKey ? 0 : controls.length - 1;
+        if (controls.length && (index === -1 || index === end)) {
+          event.preventDefault();
+          controls[event.shiftKey ? controls.length - 1 : 0].focus();
+        }
+      }
+      return;
+    }
     var activeFocus = document.activeElement;
     var activeFocusTag = activeFocus && activeFocus.tagName ? activeFocus.tagName.toLowerCase() : '';
-    if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && activeFocusTag !== 'input' && activeFocusTag !== 'textarea' && activeFocusTag !== 'select' && !(activeFocus && activeFocus.isContentEditable)) {
+    var editing = activeFocusTag === 'input' || activeFocusTag === 'textarea' || activeFocusTag === 'select' || (activeFocus && activeFocus.isContentEditable);
+    var shortcut = !editing && !event.ctrlKey && !event.metaKey && !event.altKey;
+    if (event.key === '/' && shortcut) {
       var searchBox = document.getElementById('side-search');
       if (searchBox) {
         if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5239,6 +6168,19 @@ const PAGE_SCRIPT = String.raw`
       if (!wrap) return;
       wrap.focus({ preventScroll: true });
       if (typeof event.preventDefault === 'function') event.preventDefault();
+      return;
+    }
+    if (shortcut && !pg.openMenu && (event.key === 'j' || event.key === 'k')) {
+      var items = Array.from(board.querySelectorAll('.q-toggle, button.row-btn')).filter(function (node) {
+        return !node.disabled && node.getClientRects().length && !node.closest('[inert]');
+      });
+      var current = items.indexOf(activeFocus);
+      var forward = event.key === 'j';
+      var next = current < 0 ? (forward ? 0 : items.length - 1) : current + (forward ? 1 : -1);
+      if (items[next]) {
+        event.preventDefault();
+        items[next].focus();
+      }
       return;
     }
     if (event.key !== 'Escape') return;
@@ -5293,7 +6235,22 @@ const PAGE_SCRIPT = String.raw`
     var head = document.getElementById('head');
     new ResizeObserver(function () { document.documentElement.style.setProperty('--head-h', head.offsetHeight + 'px'); }).observe(head);
   }
-  VIEWS.forEach(function (name) { document.getElementById('view-' + name).addEventListener('click', function () { setView(name); }); });
+  VIEWS.forEach(function (name, index) {
+    document.getElementById('view-' + name).addEventListener('click', function () { setView(name); });
+    var tab = document.getElementById('tab-' + name);
+    tab.addEventListener('click', function () { setView(name); });
+    tab.addEventListener('keydown', function (event) {
+      var next = index;
+      if (event.key === 'ArrowRight') next = (index + 1) % VIEWS.length;
+      else if (event.key === 'ArrowLeft') next = (index + VIEWS.length - 1) % VIEWS.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = VIEWS.length - 1;
+      else return;
+      event.preventDefault();
+      setView(VIEWS[next]);
+      document.getElementById('tab-' + VIEWS[next]).focus();
+    });
+  });
   document.getElementById('side-toggle').addEventListener('click', function () {
     sidePick = document.getElementById('shell').getAttribute('data-rail') === '1' ? 'full' : 'rail';
     try { localStorage.setItem('agent-board.side', sidePick); } catch (e) {}
@@ -5303,6 +6260,7 @@ const PAGE_SCRIPT = String.raw`
   document.getElementById('drawer-btn').addEventListener('click', function () { setDrawer(!drawerOpen); });
   document.getElementById('drawer-close').addEventListener('click', function () { setDrawer(false); });
   document.getElementById('drawer-backdrop').addEventListener('click', function () { setDrawer(false); });
+  document.getElementById('detail-backdrop').addEventListener('click', function () { closeDetailRail(true); });
   var hudFilterBtn = document.getElementById('hud-filter-btn');
   if (hudFilterBtn) hudFilterBtn.addEventListener('click', function () {
     hudFilterOpen = !hudFilterOpen;
@@ -5394,14 +6352,47 @@ const PAGE_SCRIPT = String.raw`
     resetTidy(true);
     say(w('tidyCancelled'), '', 'tidy');
   });
+  // The trade of the code after the # (#2273): one try, as a second would be a replay. A refusal, no
+  // answer, or no answer within REDEEM_MS ends on the session-lost screen, and nothing is paired or
+  // polled; an answer after that is ignored.
+  function redeemOpen() {
+    if (!openCode) return Promise.resolve();
+    var code = openCode;
+    openCode = '';
+    var isSettled = false;
+    var limit = null;
+    function lost() { pairKey = null; endSession(); }
+    redeeming = new Promise(function (done) {
+      function settle(then) {
+        if (isSettled) return;
+        isSettled = true;
+        clearTimeout(limit);
+        then();
+        done();
+      }
+      limit = setTimeout(function () { settle(lost); }, REDEEM_MS);
+      fetch('/api/redeem', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: code }), cache: 'no-store' }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          settle(function () {
+            if (res.status === 410 && data.moved) { pairKey = null; showMoved(false); return; }
+            if (!res.ok || typeof data.session !== 'string' || !data.session) { lost(); return; }
+            token = data.session;
+            isSessionToken = true;
+            try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('agent_board_session', token); } catch (error) {}
+          });
+        });
+      }).catch(function () { settle(lost); });
+    }).then(function () { redeeming = null; });
+    return redeeming;
+  }
   function pairApprovals() {
-    if (!pairKey) return Promise.resolve();
+    if (!pairKey || isClosed) return Promise.resolve();
     return call('/api/approvals/pair', { key: pairKey[1] }).then(function (data) {
       if (!data.ok || typeof data.secret !== 'string') return;
       approveSecret = data.secret;
     }, function () {});
   }
-  pairApprovals().then(function () { refresh(); });
+  redeemed.then(pairApprovals).then(function () { refresh(); });
   // A clock, not a transition: between answers it keeps the line's age current and finds a held request that never
   // came back (a sleeping laptop, a half-open connection), which no failure would report.
   if (typeof setInterval === 'function') setInterval(function () { if (!isClosed) paintFresh(); }, 5000);

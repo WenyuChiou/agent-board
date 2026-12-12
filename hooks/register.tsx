@@ -40,10 +40,13 @@ import {
   cutEntries,
 } from './blocks'
 import type { ConfirmedTask, ConfirmRef } from './blocks'
-import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from './history'
+import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
+import { isSharedLockStuck, lockOwnerOf } from './lock-state'
+import type { LockOwnerState } from './lock-state'
 import { barStyleFrom, barStyleName, barStyleOf, DEFAULT_BAR_STYLE, withBarStyle } from './progress-bar'
 import type { BarStyle } from './progress-bar'
-import { withRunMark } from './runs'
+import { isCodeTabEnv, isShellChildEnv, readEntryPoint, readMarker, type SessionEnv, withRunMark } from './runs'
+import { SURFACE_IDS } from './messaging'
 import { ciFinished, GH_FIELDS, prFromGh } from './github'
 import {
   appendJournal,
@@ -82,6 +85,7 @@ import {
   markAnswered,
   nameReply,
   noticesOf,
+  questionToken,
   resumeNote,
   stateOf,
   withAgentIdentity,
@@ -103,7 +107,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -144,14 +148,14 @@ import type { AgentTurn } from './inbox'
 import { keepRecent, liveToldKeys, remindersOf } from './remind'
 import { oldMonthFiles, OLD_MONTHS_FOLDER } from './old-months'
 import { makeFolderCommand, moveFileCommand } from './old-months-run'
-import { addPruned, boardRecords, boardTag, companionKeys, countPruned, currentPart, doneRecord, inboxDropped, isExpiredRecord, isSameWrite, monthParts, overCapKeys, pruneBatch, prunedNote, prunedSince, prunedTotal, readMonthParts, RETENTION, sizeWarnings, storageDetails, staleFailedInbox, staleInboxTemps, staleStoreTemps, storeBytes, STORE_FILE, unseenFailedInbox } from './retention'
+import { addPruned, boardRecords, boardTag, companionKeys, countPruned, currentPart, doneRecord, inboxDropped, isExpiredRecord, isSameWrite, monthParts, overCapKeys, pruneBatch, prunedNote, prunedSince, prunedTotal, readMonthParts, RETENTION, storageDetails, staleFailedInbox, staleInboxTemps, staleStoreTemps, storeBytes, STORE_FILE, unseenFailedInbox } from './retention'
 import type { ListedFile, StoreRecord } from './retention'
 import { INBOX_DROPPED_FILE } from './hook-reporters'
 import { withQueuedAnswers } from './board-status'
 import { messagesFolder, queuedMessagingOf } from './queued-store'
 import { agentName, answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, mirrorMatchesTask, parseAnswered, parseSeen, seenJson, seenPath, splitNote, statusLine, SWEEP_ARMED_KEY, viewCache, withAnswered, withSeen } from './view'
 import type { StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
-import { acknowledgementKeys, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
+import { acknowledgementKeys, answeredToken, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
 import type { HeldCapture, HeldProof, QuestionAnswerEvidence, QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from './questions'
 
 const PANE = 'agent-board'
@@ -192,6 +196,7 @@ const receiverState = atom({ plugin: 'agent-board', key: 'receiver' } as const, 
 const theme = atom({ plugin: 'agent-board', key: 'theme' } as const, 'dark')
 // Steps finished today, from the journal.
 const today = atom({ plugin: 'agent-board', key: 'today' } as const, 0)
+const isSharedLockBlocked = atom({ plugin: 'agent-board', key: 'isSharedLockBlocked' } as const, false)
 const isLegendOpen = atom({ plugin: 'agent-board', key: 'isLegendOpen' } as const, false)
 // The progress bar's style (#1085), as the board's settings file last said: the page, the pane and
 // the terminal board all write it there, and each poll looks again.
@@ -1254,15 +1259,31 @@ const lookAtStore = async ($: EngineInterface, path: string): Promise<void> => {
 // read. A store that does not parse counts nothing as queued.
 // The last answer is kept for the same view and the same text: the view cache hands back one view for the same
 // inputs, so a redraw parses nothing again.
-let queuedLast: { view: View; text: string; lang: string; shown: View } | null = null
-const withQueued = async ($: EngineInterface, view: View, s: Strings): Promise<View> => {
+let queuedLast: { view: View; text: string | null; lang: string; shown: View } | null = null
+const withQueued = async ($: EngineInterface, view: View, s: Strings, turns: readonly PendingTurn[]): Promise<View> => {
   const text = await read($, queuedStore)
-  if (text === null) return view
   if (queuedLast !== null && queuedLast.view === view && queuedLast.text === text && queuedLast.lang === s.lang) return queuedLast.shown
   let shown = view
-  try { shown = withQueuedAnswers(view, await pendingTurns($), s, queuedMessagingOf(text, view.now)) } catch {}
+  try { shown = withQueuedAnswers(view, turns, s, text === null ? undefined : queuedMessagingOf(text, view.now)) } catch {
+    shown = withQueuedAnswers(view, turns, s, undefined)
+  }
   queuedLast = { view, text, lang: s.lang, shown }
   return shown
+}
+
+// The messages the board sent, from the store the last look read, for the pane's status lines (#232). Undefined with no
+// store, or one that does not parse: the pane then draws as it did before.
+const storedMessages = async ($: EngineInterface, now: number): Promise<PaneModel['messages']> => {
+  const text = await read($, queuedStore)
+  if (text === null) return undefined
+  try { return queuedMessagingOf(text, now).messages } catch { return undefined }
+}
+
+// This pane's own session as the board addresses it, as its own questions carry it (view.ts), for its card's status line,
+// with when it last reported: an answer handed over before that reads Answered, as on its row elsewhere.
+const ownSessionOf = async ($: EngineInterface): Promise<Pick<PaneModel, 'ownSession'>> => {
+  const own = await read($, mine)
+  return own === null || own.sessionId === '' ? {} : { ownSession: { agent: own.agent ?? '', session: own.sessionId, at: own.updated } }
 }
 
 // Re-reads the file only when its mtime or size moved, so the 2s timer is a stat. Only the 2s
@@ -1562,21 +1583,25 @@ const syncPageState = async ($: EngineInterface, done?: Record<string, string>):
 // The moment a view is built for: the pane's, which the 30 s tick and each change of the file move.
 const viewTime = async ($: EngineInterface): Promise<number> => (await read($, now)) || (await $.clock.now())
 
-// What the pane and the page say above the board when the file is cut off or too big, the line
+// What the pane and the page say above the board when the file is cut off, the line
 // saying what the board cleared lately (its own, since it is not a warning), and the health
 // section at the bottom when a block has no end marker.
-const warningOf = (snap: { size: number; projects: readonly ProgressProject[]; tornTail?: { tasks: number } | null; cutBlocks?: readonly CutBlock[] }, s: Strings, seen: Readonly<Record<string, number>>, at: number): { warning?: string; isLarge?: true; isCleanable?: true; details?: string; pruned?: string; health?: string[] } => {
-  const sizes = { progress: snap.size, store: measuredStore }
-  const large = sizeWarnings(sizes, s)
-  const lines = [...(snap.tornTail ? [s.progressIncomplete(snap.tornTail.tasks)] : []), ...(pageStateFailure === null ? [] : [s.pageStateFailed(pageStateFailure)]), ...large]
+const warningOf = (snap: { projects: readonly ProgressProject[]; tornTail?: { tasks: number } | null; cutBlocks?: readonly CutBlock[] }, s: Strings, seen: Readonly<Record<string, number>>, at: number): { warning?: string; isCleanable?: true; details?: string; pruned?: string; health?: string[] } => {
+  const lines = [...(snap.tornTail ? [s.progressIncomplete(snap.tornTail.tasks)] : []), ...(pageStateFailure === null ? [] : [s.pageStateFailed(pageStateFailure)])]
   const finished = countManualDone(snap.projects, at, (_key, project, task) => handKeptSeenAt(seen, project, task, at))
-  const details = storageDetails(sizes, finished, s)
+  const details = storageDetails(finished, s)
   const pruned = prunedNote(measuredPruned, s)
   const health = cutBlockLines(snap.cutBlocks ?? [], s)
-  return { ...(lines.length === 0 ? {} : { warning: lines.join(' · ') }), ...(large.length === 0 ? {} : { isLarge: true }), ...(large.length === 0 && finished === 0 ? {} : { isCleanable: true }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...(lines.length === 0 ? {} : { warning: lines.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 let isInteractiveSession = true
+let hasDesktopSurface = false
+// Set at session.start for a run Claude Code started from one of its shells (`isShellChildEnv`).
+let isShellChild = false
+// A session that writes no block: a `claude -p` run (#501). The Claude desktop app's Code tab starts its sessions with
+// isInteractive: false too, but a person types into it, so its desktop surface makes it the person's session (#1833).
+let isRunSession = false
 
 const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<{ page: { url: string; isKept: boolean; opened?: 'window'; note?: string } | null; needsInstall: boolean; reason?: string; refusal?: string }> => {
   // Use the connector's installed file so sessions and agents share the same script
@@ -1745,6 +1770,7 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
   }
   const s = await wordsOf($)
   const snap = await read($, snapshot)
+  const turns = isPaneOpen ? [] : await pendingTurns($)
   let text = isPaneOpen
     ? undefined
     : statusLine(
@@ -1760,11 +1786,11 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
           await read($, firstSeen),
           await read($, questionLedger),
           await questionProofsFor($, await progressPath($)),
-          await pendingTurns($),
+          turns,
           cutOffScopes(snap.projects, snap.cutSpans ?? []),
           new Set(await read($, goneSessions)),
           true,
-        ), s),
+        ), s, turns),
         s,
       )
   if (!isPaneOpen) {
@@ -1787,6 +1813,25 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
     if (!(await $.fs.exists(path))) return ''
     throw error
   }
+}
+
+// The producer of the ledger question a board answer names, when the record is this session's own by its full id
+// (`answeredToken`, #2015); null when it is not, or when no copy of the ledger can be read. The copy this session's last
+// pass kept answers first, since the record's scope, words and producer never change once written. Otherwise the disk
+// ledger is read up to three times, a pass of another session may be replacing it, and a ledger that does not parse is
+// unknown, never "not there". Nothing is kept for a later poll: the answer settles at this turn end or not at all.
+const answeredBy = async ($: EngineInterface, id: string, mirror: ProgressMirror): Promise<string | null> => {
+  const kept = await read($, questionLedger)
+  if (kept.records.some(one => one.id === id)) return answeredToken(kept, id, mirror)
+  const path = await progressPath($).then(one => questionsPath(one), () => null)
+  if (path === null) return null
+  for (let tries = 0; tries < 3; tries += 1) {
+    if (tries > 0) await breathe($)
+    const text = await readText($, path).then(one => one, () => null)
+    const ledger = text === null ? null : parseQuestions(text)
+    if (ledger !== null) return answeredToken(ledger, id, mirror)
+  }
+  return null
 }
 
 // The board's settings file as text, read by the guarded script: the host's own read follows a link and waits on a
@@ -1940,9 +1985,33 @@ const countToday = async ($: EngineInterface): Promise<void> => {
   await update($, today, () => countDay(text, at))
 }
 
+const sharedLockOwner = (pid: number | undefined): LockOwnerState => {
+  if (pid === undefined) return 'unreadable'
+  if (typeof process === 'undefined' || typeof process.kill !== 'function') return 'unknown'
+  try {
+    process.kill(pid, 0)
+    return 'alive'
+  } catch (error) {
+    return (error as { code?: string }).code === 'ESRCH' ? 'dead' : 'unknown'
+  }
+}
+
+const hasStuckSharedLock = async ($: EngineInterface, file: string, at: number): Promise<boolean> => {
+  const stat = await $.fs.stat(file).catch(() => undefined)
+  if (stat?.kind !== 'file' || stat.isLink) return false
+  const text = await $.fs.read(file).catch(() => null)
+  if (text === null) return false
+  // Do not pair the old lock's timestamp with a new writer's record.
+  const latest = await $.fs.stat(file).catch(() => undefined)
+  if (latest?.kind !== 'file' || latest.isLink || latest.mtimeMs !== stat.mtimeMs || latest.size !== stat.size) return false
+  return isSharedLockStuck(sharedLockOwner(lockOwnerOf(text).pid), at - stat.mtimeMs)
+}
+
 // Keep the original month and timestamp across retries, including a module reload.
 const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [], storedKey?: string, outcome?: { isSaved: boolean; isDeferred?: boolean }): Promise<void> => {
   let hasPending = entries.length > 0
+  let hasLockFailure = false
+  let hasFailed = false
   let key = storedKey ?? ''
   return enqueue(async () => {
     const at = await $.clock.now()
@@ -1979,9 +2048,12 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
       pendingJournals.set(key, pending)
       if (isStoreReadable && storedKey === undefined) await $.store.set(key, { ...pending }).catch(() => undefined)
     }
-    let hasFailed = false
     const verified: Record<string, string[]> = {}
+    // Keep pending history while a reporter or the live board is writing under the shared lock.
+    const lock = hasPending ? sharedLock(await progressPath($)) : null
+    if (lock !== null) hasLockFailure = await $.fs.exists(lock).catch(() => false)
     for (const [path, lines] of Object.entries(pending)) {
+      if (hasLockFailure) break
       try {
         await rewrite($, path, before => {
           const saved = new Set(before.split(/\r?\n/))
@@ -1991,8 +2063,9 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
         if (lines.some(line => !saved.has(line))) throw new Error('JOURNAL_NOT_VERIFIED')
         verified[path] = lines
         delete pending[path]
-      } catch {
-        hasFailed = true
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === 'LOCK_BUSY' || messageOf(error) === 'LOCK_BUSY') hasLockFailure = true
+        else hasFailed = true
       }
     }
     if (Object.keys(pending).length === 0) {
@@ -2017,7 +2090,11 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
         // Unsaved lines stay in memory when the store cannot be updated.
       }
     }
-    if (hasFailed) throw new Error('JOURNAL_NOT_VERIFIED')
+    if (lock !== null) {
+      const isBlocked = hasLockFailure && await hasStuckSharedLock($, lock, at)
+      if ((await read($, isSharedLockBlocked)) !== isBlocked) await update($, isSharedLockBlocked, () => isBlocked)
+    }
+    if (hasFailed || hasLockFailure) throw new Error('JOURNAL_NOT_VERIFIED')
     if (hasPending) {
       await countToday($)
       if (key === `pendingJournal:${await $.session.id()}`) {
@@ -2034,8 +2111,9 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
     try {
       if (outcome !== undefined) {
         const current = await read($, answer)
-        outcome.isDeferred = current?.isAsking === true || current?.copied !== undefined
+        outcome.isDeferred = (hasLockFailure && !hasFailed) || current?.isAsking === true || current?.copied !== undefined
       }
+      if (hasLockFailure && !hasFailed) return
       if (!hasPending || key !== `pendingJournal:${await $.session.id()}` || journalNoticesShown.has(key)) return
       const s = await wordsOf($)
       let isShown = false
@@ -2217,7 +2295,7 @@ const loadMine = async ($: EngineInterface, cwd: string): Promise<void> => {
   // A resumed session is stamped with this process's identity, so the old pid never
   // outlives the process that wrote it (#1092).
   const identity = await agentIdentity($)
-  await update($, mine, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, !isInteractiveSession), identity))
+  await update($, mine, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity))
   // Reloads happen between turns: a retained approval is closure work left by the old host.
   hasApprovalStep = stored?.tasks.some(one => one.id === 'approval') === true
 }
@@ -2357,13 +2435,10 @@ const summarize = async (
   }
   // A late reply with only a question has no work to fold after the newer prompt answered it.
   if (isQuestionDropped && digest.done === '' && digest.next === '') return null
-  if (digest.ask === '' && question !== null) {
-    digest.ask = clip(question, 48)
-    digest.why = question
-  }
-  if (digest.done === '' && digest.next === '' && digest.ask === '' && mirror.source !== 'turns' && (mirror.backgroundJobs ?? 0) === 0) return null
+  const joined = withReplyQuestion(digest, question)
+  if (joined.done === '' && joined.next === '' && joined.ask === '' && mirror.source !== 'turns' && (mirror.backgroundJobs ?? 0) === 0) return null
 
-  return { digest, now: await $.clock.now(), s }
+  return { digest: joined, now: await $.clock.now(), s }
 }
 
 // A turn of this session, which keeps no Task list.
@@ -3786,6 +3861,7 @@ const sessionPushNoteFor = async ($: EngineInterface): Promise<string | null> =>
     await wordsOf($),
   )
   if (result.keys.length > 0) {
+    for (const old of Object.keys(result.replaced ?? {})) seen.delete(old)
     for (const key of result.keys) seen.add(key)
     pushedBySession.set(mirror.sessionId, seen)
   }
@@ -4339,8 +4415,17 @@ const readAddress = async ($: EngineInterface): Promise<BoardAddress | null> => 
   return parseAddress(await $.fs.read(file), key)
 }
 
+const receiverSurface = async ($: EngineInterface): Promise<string> => {
+  if (!hasDesktopSurface) {
+    const surfaces = await surfacesOf($)
+    if (surfaces?.includes('desktop') === true) hasDesktopSurface = true
+  }
+  return hasDesktopSurface ? SURFACE_IDS.claudeDesktop : SURFACE_IDS.claude
+}
+
 const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
   session: () => $.session.id(),
+  surface: () => receiverSurface($),
   address: () => readAddress($),
   call: async (address, action, body) => {
     const asked = $.http.fetch(`${address.origin}/api/messages/${action}`, {
@@ -4359,18 +4444,75 @@ const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
   save: state => update($, receiverState, () => state),
 })
 
+const ensureReceiver = ($: EngineInterface): void => {
+  if (receiver !== null) return
+  const own = makeReceiver($)
+  receiver = own
+  receiverTimer?.cancel()
+  receiverTimer = $.clock.every(RECEIVER_MS, () => {
+    own.tick().catch(() => undefined)
+  })
+}
+
+// A run whose surface list now says desktop is the Code tab's session (#1833). Checked at the start, at each poll and at
+// each turn's end, since the surface can show after session.start. A mirror still marked a run while the session is
+// not one (a reload keeps the held mirror, and the surface may show between turns) stops being a run and is written at
+// once, so a question a turn already ended on reaches the page without waiting for another turn. Only the held mirror
+// changes: a load marks the session again from isRunSession, so the saved copy's mark is never read back, and a save
+// here could land after a turn summary's save and put back the mirror from before its question.
+const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unknown[] | null): Promise<void> => {
+  if (isRunSession) {
+    // A run Claude Code started from one of its shells stays a run, whatever its surfaces say (#1842).
+    if (isShellChild) return
+    const list = surfaces === undefined ? await surfacesOf($) : surfaces
+    if (list?.includes('desktop') !== true) return
+    isRunSession = false
+    // The Code tab's session is the person's: it gets its own surface id and a receiver from here on (#1842).
+    hasDesktopSurface = true
+    isInteractiveSession = true
+    ensureReceiver($)
+  }
+  if ((await read($, mine))?.isRun !== true) return
+  await update($, mine, one => one === null ? null : withRunMark(one, false))
+  await queueWrite($)
+}
+
+// What the app and Claude Code put in this process's environment (`isCodeTabEnv`, `isShellChildEnv`); a read that fails
+// keeps a run a run.
+const sessionEnvOf = async ($: EngineInterface): Promise<SessionEnv> => {
+  const [entrypoint, claudeCode, childSession] = await Promise.all([
+    readEntryPoint(() => $.env.get('CLAUDE_CODE_ENTRYPOINT')),
+    readMarker(() => $.env.get('CLAUDECODE')),
+    readMarker(() => $.env.get('CLAUDE_CODE_CHILD_SESSION')),
+  ])
+  return { entrypoint, claudeCode, childSession }
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     isInteractiveSession = e.isInteractive !== false
+    hasDesktopSurface = isInteractiveSession && e.surface === 'desktop'
+    isRunSession = !isInteractiveSession
+    // A run counts as started from a shell until its environment says otherwise, so no surface check promotes it first.
+    isShellChild = isRunSession
     // Started before anything is awaited: a slow start must not cost the session its address.
     // Each tick looks for the page itself; none of it runs inside this hook's budget.
     receiver = null
-    if (isInteractiveSession) {
-      const own = makeReceiver($)
-      receiver = own
-      receiverTimer = $.clock.every(RECEIVER_MS, () => {
-        own.tick().catch(() => undefined)
-      })
+    receiverTimer?.cancel()
+    receiverTimer = null
+    if (isInteractiveSession) ensureReceiver($)
+    // A run is the desktop app's Code tab's own session when it starts on the desktop surface or the app's entry point
+    // marks it, unless Claude Code started it from one of its shells (#1842). Read before the mirror loads, so the tab's
+    // session is never held as a run.
+    if (isRunSession) {
+      const env = await sessionEnvOf($)
+      isShellChild = isShellChildEnv(env)
+      if (!isShellChild && (e.surface === 'desktop' || isCodeTabEnv(env))) {
+        hasDesktopSurface = true
+        isInteractiveSession = true
+        isRunSession = false
+        ensureReceiver($)
+      }
     }
     pendingCache = null
     progressChangedAt = null
@@ -4419,7 +4561,9 @@ export const register: Register = (on, options) => {
     const hasTools = tools.length === 0 || tools.some(tool => tool.name === 'TaskCreate' || tool.name === 'TodoWrite')
     await update($, hasTaskTools, () => hasTools)
     hasPaneOpenAnswer = false
-    hasNoPaneSurface = (await surfacesOf($))?.length === 0
+    const startSurfaces = await surfacesOf($)
+    hasNoPaneSurface = startSurfaces?.length === 0
+    await checkDesktopSurface($, startSurfaces).catch(() => undefined)
     await isDoneWithin($, poll($), HUNG_MS)
     await isDoneWithin($, retainInboxQuestions($, [], true).catch(async () => pendingQuestionsProblem($, true)).catch(() => undefined), HUNG_MS)
     const startedAt = await $.clock.now()
@@ -4429,7 +4573,7 @@ export const register: Register = (on, options) => {
     // Work left running past a dispatch can outlive the module (a reload, the end): its
     // rejections are dropped rather than left unhandled.
     $.clock.every(POLL_MS, () => {
-      finishApproval($).then(() => poll($, true)).catch(() => undefined).then(() => retainInboxQuestions($)).catch(async () => pendingQuestionsProblem($, true)).catch(() => undefined)
+      checkDesktopSurface($).then(() => finishApproval($)).then(() => poll($, true)).catch(() => undefined).then(() => retainInboxQuestions($)).catch(async () => pendingQuestionsProblem($, true)).catch(() => undefined)
     })
     const startArchive = enqueue(() => archiveOld($)).catch(() => undefined)
     let isFirstInboxLook = true
@@ -4672,6 +4816,7 @@ export const register: Register = (on, options) => {
     nextTurnNotification = undefined
     const hasPendingBackgroundSave = pendingBackgroundSaves > 0
     if (hasBackgroundActivity) await backgroundChanges
+    if (!isInteractiveSession) await checkDesktopSurface($)
     let mirror = await read($, mine)
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
@@ -4720,7 +4865,9 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     isTurnRunning = false
     await dropApproval($)
-    const isDelivery = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => false)) === true
+    const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
+    const isDelivery = ended?.isDelivery === true
+    await checkDesktopSurface($).catch(() => undefined)
     const mirror = await read($, mine)
     const hasRunningTurnBackgroundJob = (mirror?.backgroundJobIds ?? []).some(id => turnBackgroundJobIds.has(id)) ||
       (turnBackgroundLaunchesWithoutId > 0 && (mirror?.backgroundJobs ?? 0) > (mirror?.backgroundJobIds?.length ?? 0))
@@ -4732,7 +4879,11 @@ export const register: Register = (on, options) => {
     if (mirror !== null && mirror.tasks.length > 0) {
       const branch = await branchName($)
       const hasReport = !isDelivery && !e.isAborted && e.answer.trim() !== ''
-      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : one), branch }), true)
+      // A board answer Claude acknowledged settles the one question it answers, as the person's own reply does (#2015),
+      // here and now: before the follow-up question below is recorded, and never at a later poll.
+      const answers = isDelivery && !e.isAborted ? ended?.answers ?? null : null
+      const answered = answers === null ? null : await answeredBy($, answers, mirror)
+      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
       if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
       await settle($)
@@ -4924,7 +5075,10 @@ export const register: Register = (on, options) => {
     // timer goes on and registers that id. Last, and bounded: this hook's time is short, and a
     // session that could not say goodbye is gone from the board when its lease ends.
     const isGoingOn = e.reason === 'clear' || e.reason === 'resume'
-    if (!isGoingOn) receiverTimer?.cancel()
+    if (!isGoingOn) {
+      receiverTimer?.cancel()
+      receiverTimer = null
+    }
     if (receiver !== null) await isDoneWithin($, receiver.end().catch(() => undefined), RECEIVER_END_MS)
     if (!isGoingOn) receiver = null
 
@@ -4972,8 +5126,9 @@ export const register: Register = (on, options) => {
       const latest = await read($, snapshot)
       const currentAt = (await read($, now)) || (await $.clock.now())
       const seen = await read($, firstSeen)
-      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), await pendingTurns($), cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s)
-      return { ...built, ...warningOf(latest, s, seen, currentAt) }
+      const turns = await pendingTurns($)
+      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), turns, cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s, turns)
+      return { ...built, ...warningOf(latest, s, seen, currentAt), ...(await read($, isSharedLockBlocked) ? { isSharedLockBlocked: true } : {}) }
     }
     const view = await paneView()
     const ui: PaneUi = {
@@ -4996,6 +5151,8 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
+    // One clock for the store and its lines: a mailbox whose time ran out since the view's tick reads so at this draw.
+    const drawAt = await $.clock.now()
     const model: PaneModel = {
       view,
       results: await read($, pressResults),
@@ -5014,6 +5171,9 @@ export const register: Register = (on, options) => {
       hasQuestionsProblem: await read($, hasQuestionsProblem),
       palette,
       barStyle: await read($, barStyle),
+      messages: await storedMessages($, drawAt),
+      messagesAt: drawAt,
+      ...await ownSessionOf($),
       s,
     }
     const failure = (text: string): PressOutcome => ({ text, tone: 'alert' })
