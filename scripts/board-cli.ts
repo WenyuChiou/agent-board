@@ -4324,7 +4324,8 @@ const doctor = async (): Promise<void> => {
       if (stamp === null) return { state: 'absent' }
       // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
       if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
-      const text = optionalDoctorFile(() => read(file))
+      // readFileSync, not read: read() returns an empty text for a file that is gone (#2459).
+      const text = optionalDoctorFile(() => readFileSync(file, 'utf8'))
       if (text === null) return { state: 'absent' }
       const running = parseRunning(text)
       if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }

@@ -378,6 +378,30 @@ test('a page started by a release that names no version is named as older, to re
   assert.deepEqual(versionsLine(result.stdout).map(line => /^Versions: the open page runs an older version — .+ — Next: restart the board: agent-board --stop, then agent-board$/.test(line)), [true], result.stdout)
 })
 
+test('a page that stops between doctor finding its address and reading it counts as no page (#2453)', async t => {
+  const f = fixture(t, { timeout: 30_000 })
+  const [{ addressFileName }] = await loadSources('../hooks/receiver.ts')
+  const name = addressFileName(f.progress)
+  const folder = join(f.home, '.cache', 'agent-board')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  writeFileSync(join(folder, name), JSON.stringify({ pid: process.pid, port: 9, url: `http://127.0.0.1:9/?t=${token}`, path: f.progress, built: '' }), { mode: 0o600 })
+  // The page removes its address file just as doctor reads it.
+  const stopping = join(f.home, 'stopping-page.mjs')
+  writeFileSync(stopping, `import fs from 'node:fs'
+import { basename } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const readFileSync = fs.readFileSync
+fs.readFileSync = (file, ...rest) => {
+  if (typeof file === 'string' && basename(file) === ${JSON.stringify(name)}) fs.unlinkSync(file)
+  return readFileSync(file, ...rest)
+}
+syncBuiltinESMExports()
+`)
+  const result = f.cli(['--doctor'], f.script, ['--import', pathToFileURL(stopping).href])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(versionsLine(result.stdout).map(line => /^OK Versions \(.*server —\)$/.test(line)), [true], result.stdout)
+})
+
 test('a versions check that could not finish says so once, in each language (#2453)', async () => {
   const [{ diagnose, doctorOutput }, { EN }, { ZH_TW }, { ZH_CN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
   for (const [words, phrase] of [[EN, /could not finish/gi], [ZH_TW, /完成/g], [ZH_CN, /完成/g]]) {

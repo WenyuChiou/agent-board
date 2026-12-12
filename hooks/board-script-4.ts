@@ -10999,7 +10999,7 @@ export const LINES = [
 "        return { state: \"absent\" };",
 "      if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16384 || process.getuid !== undefined && stamp.uid !== process.getuid())",
 "        return { state: \"unknown\" };",
-"      const text = optionalDoctorFile(() => read(file));",
+"      const text = optionalDoctorFile(() => readFileSync22(file, \"utf8\"));",
 "      if (text === null)",
 "        return { state: \"absent\" };",
 "      const running = parseRunning(text);",
