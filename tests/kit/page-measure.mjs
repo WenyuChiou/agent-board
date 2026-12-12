@@ -6,6 +6,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -225,14 +226,14 @@ const READ_TIMES = `(() => {
 })()`
 export const pageTimes = (times, navigatedAt) => {
   const at = value => Number.isFinite(value) ? Math.round(times.origin + value - navigatedAt) : '?'
-  return 'page asked at ' + at(times?.asked) + ', answered ' + at(times?.answered) + ', data asked ' + at(times?.dataAsked) + ', answered ' + at(times?.dataAnswered)
+  return 'page asked at ' + at(times?.asked) + ' and answered at ' + at(times?.answered) + '; data asked at ' + at(times?.dataAsked) + ' and answered at ' + at(times?.dataAnswered)
 }
 
 // A page with no board on it: what any page here needs of the browser (a style, both scripts of text, a script, one
-// request for data), so its time is the browser's and the computer's alone.
+// request for data), so its time is the browser's and the computer's alone. `tellBarePage` says it in one line.
 const BARE_PAGE = '<!doctype html><meta charset="utf-8"><title>no board</title><style>body{font:16px system-ui,sans-serif}</style><div id="shell"><div id="board"></div></div>'
   + '<script>fetch("/api/board").then(answer => answer.text()).then(text => { const line = document.createElement("p"); line.textContent = text; document.getElementById("board").append(line) })</script>'
-export const readBarePage = async (options = {}) => {
+const readBarePage = async (options = {}) => {
   const page = createServer((request, answer) => {
     const isData = request.url === '/api/board'
     answer.setHeader('content-type', isData ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8')
@@ -246,14 +247,15 @@ export const readBarePage = async (options = {}) => {
     await new Promise(done => page.close(done))
   }
 }
-
-// What the cold open took, without the time this computer's browser lost at that moment for any page. `bare` is the read
-// of a page with no board, made beside the board's: what it took over `usualMs` is the browser's. It never takes off more
-// than the board's own read spent in the browser, and a board that is slow beside a usual bare page keeps all its time.
-export const openWithoutBrowserStall = (page, bare, usualMs) => {
-  const totalMs = coldOpenMs(page)
-  const stallMs = bare ? Math.max(0, bare.startMs + bare.firstDrawnMs - usualMs) : 0
-  return { totalMs, stallMs, judgedMs: totalMs - Math.min(stallMs, page.startMs + page.firstDrawnMs) }
+export const tellBarePage = async options => {
+  const began = performance.now()
+  const took = () => Math.round(performance.now() - began) + ' ms'
+  try {
+    const page = await readBarePage(options)
+    return took() + ' (browser start ' + Math.round(page.startMs) + '; first draw ' + Math.round(page.firstDrawnMs) + ': ' + page.times + ')'
+  } catch (error) {
+    return 'failed after ' + took() + ' (' + error.name + ')'
+  }
 }
 
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
@@ -325,7 +327,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
   } finally {
     await closeBrowser(child, exited, send)
     socket?.close()
-    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    // The browser's last process may hold this folder a moment after it ended (Windows). `rm` tries again until it lets go;
+    // rmSync has the same options and gives up at once on a held folder, which failed a read that was already done (#1827).
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
 

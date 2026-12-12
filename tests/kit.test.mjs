@@ -19,7 +19,7 @@ import { hidePage } from './kit/hidden-page.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
-import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, openWithoutBrowserStall, readInBrowser, settledDraw } from './kit/page-measure.mjs'
+import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -209,15 +209,10 @@ describe('life-cycle kit', { concurrency: true }, () => {
     assert.equal(coldOpenMs({ startMs: 800, firstDrawnMs: 1500 }), 2300)
   })
 
-  // The first read is run 48915829735's, whose warm-up page (no board on it) had just taken 15.2 s where 3.5 to 4 s is usual.
-  test('a cold open loses the time the browser lost on any page, and a slow board keeps all of its own', () => {
-    const stalled = { beforeLaunchMs: 2621, startMs: 735, firstDrawnMs: 18650 }
-    const judged = (page, bare) => Math.round(openWithoutBrowserStall(page, bare, 2000).judgedMs)
-    assert.equal(judged(stalled, { startMs: 700, firstDrawnMs: 17_300 }), 6006)
-    assert.equal(judged(stalled, { startMs: 500, firstDrawnMs: 400 }), 22_006, 'the same draw beside a usual bare page is the board\'s')
-    assert.equal(judged(stalled, undefined), 22_006, 'no bare page, nothing taken off')
-    const slowBoard = { beforeLaunchMs: 9000, startMs: 600, firstDrawnMs: 2000 }
-    assert.equal(judged(slowBoard, { startMs: 900, firstDrawnMs: 60_000 }), 9000, 'never more than the browser\'s part of the read')
+  test('the times of a page are counted from its navigation, and one the browser never had is a question mark', () => {
+    const times = { origin: 1000, asked: 12.4, answered: 20.6, dataAsked: 31 }
+    assert.equal(pageTimes(times, 900), 'page asked at 112 and answered at 121; data asked at 131 and answered at ?')
+    assert.equal(pageTimes(undefined, 900), 'page asked at ? and answered at ?; data asked at ? and answered at ?')
   })
 
   test('only a browser that never started or connected is a start failure', async () => {
