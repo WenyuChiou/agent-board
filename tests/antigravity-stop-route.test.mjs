@@ -2668,9 +2668,10 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
 })
 
 test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", async () => {
-  // The look waits 150 ms for the board, and here the board runs in the test process: when that process does not get to run for
-  // so long (#2205), the hook stops waiting and the look hands the claim back itself (#990), so the hold's own give-back is
-  // never reached. Such a try says nothing about it, and another one is made in a new world.
+  // The look waits 150 ms for the board, and here the board runs in the test process. When either process does not get to run for
+  // so long (#2205), the look stops waiting, asks the board to put the claim back itself (#990), and the hold's own give-back is
+  // never reached. Such a try must still end with the answer queued and nothing handed over; the hold's give-back is then tried
+  // again in a new world.
   let isReached = false
   for (let tries = 0; tries < 5 && !isReached; tries += 1) {
     await fixture('antigravity-cli', async f => {
@@ -2691,14 +2692,20 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
       })
       srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
       const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+      const status = () => srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status
       assert.equal(res.status, 0, res.stderr)
-      // Said only by a look that stopped waiting; from here on the hook read the claim, so the give-back is the hold's.
-      if (/mailbox deferred/.test(res.stderr)) return
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+      // Said only by a look that stopped waiting. The log may not have grown yet then, so the hold may have begun, and the board
+      // may read what the look sent it only after the hook has ended.
+      if (/mailbox deferred/.test(res.stderr)) {
+        await waitFor(() => srv.mailboxTurnCalls.length > 0 && status() === 'queued')
+        return
+      }
+      // From here on the hook read the claim, so the give-back is the hold's.
       isReached = true
       assert.ok(isBusy)
-      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
       assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
-      assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status, 'queued')
+      assert.equal(status(), 'queued')
       assert.equal(srv.pingCount, 0)
     })
   }
