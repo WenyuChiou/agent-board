@@ -9,7 +9,9 @@
 # Plugin tests also stall with no such gap: two test processes fall silent together for about 5 s
 # while the machine keeps running (#1786). So the loop also keeps one line a second of the system's
 # CPU, each disk, and what the claude processes used and wait for, and stop prints the stretches in
-# which those used the least CPU, and their CPU and the disks for every second.
+# which those used the least CPU, and their CPU and the disks for every second. In a sample, `at`, each
+# disk's queue and what the threads do (`main`, `threads`) are the moment it ended, and the rest counts over the
+# `ms` before it. Samples are a little over a second apart, so now and then a second has none and the next covers it.
 #
 #   ci-sampler.ps1 start <dir>   start the loop in the background and return at once
 #   ci-sampler.ps1 run <dir> [-TickMs 250] [-GapMs 1000] [-SnapshotMs 2000] [-SampleMs 1000]   the loop itself
@@ -107,7 +109,7 @@ if ($Mode -eq 'run') {
     # Kernel time includes idle time; the values are in 100 ns units.
     return @{ busy = ($kernel + $user - $idle) / 10000; idle = $idle / 10000 }
   }
-  $state = [ordered]@{ ticks = 0; gaps = 0; saved = 0; gapMs = $GapMs; maxGapMs = 0; samples = 0; samplesSaved = 0; ended = $false }
+  $state = [ordered]@{ ticks = 0; gaps = 0; saved = 0; gapMs = $GapMs; maxGapMs = 0; samples = 0; samplesSaved = 0; samplesError = $null; ended = $false }
   function Write-Alive {
     try { [System.IO.File]::WriteAllText($aliveFile, ($state | ConvertTo-Json -Compress) + "`n", $noBom) } catch { }
   }
@@ -314,19 +316,38 @@ namespace AgentBoardSampler {
 '@
     [void][AgentBoardSampler.Machine]::Sample()
     $canSample = $true
-  } catch { }
+  } catch { $state.samplesError = $_.FullyQualifiedErrorId }
   function Add-Sample {
     if (-not $canSample) { return }
-    try { $samples.Add([AgentBoardSampler.Machine]::Sample()); $state.samples++ } catch { }
+    # The error's id names the kind of error, and no path.
+    try { $samples.Add([AgentBoardSampler.Machine]::Sample()); $state.samples++ } catch { $state.samplesError = $_.FullyQualifiedErrorId }
+  }
+  # Opens the file where its last complete write ended. What a write that failed part-way left after that is cut off:
+  # its samples are still in $samples, and half a line would spoil the next one.
+  $complete = @{ bytes = -1 }
+  function Open-SampleFile {
+    $file = New-Object System.IO.FileStream $sampleFile, 'OpenOrCreate', 'Write', 'Read'
+    try {
+      if ($complete.bytes -lt 0) { $complete.bytes = $file.Length }
+      $file.SetLength($complete.bytes)
+      [void]$file.Seek(0, 'End')
+      return $file
+    } catch { $file.Dispose(); throw }
   }
   # Samples wait in memory and go to the file when alive.json does, so a slow disk holds up no sample in between.
   function Write-Samples {
     if (-not $samples.Count) { return }
     try {
-      [System.IO.File]::AppendAllText($sampleFile, ($samples -join "`n") + "`n", $noBom)
+      $lines = $noBom.GetBytes(($samples -join "`n") + "`n")
+      $file = Open-SampleFile
+      try { $file.Write($lines, 0, $lines.Length); $file.Flush() } finally { $file.Dispose() }
       $state.samplesSaved += $samples.Count
+      $complete.bytes += $lines.Length
       $samples.Clear()
-    } catch { }
+    } catch {
+      # Cut off at once too, as this may be the last write.
+      try { (Open-SampleFile).Dispose() } catch { }
+    }
   }
   $cores = [Environment]::ProcessorCount
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -472,7 +493,7 @@ if ($records.Count -gt 20) { Write-Output "$($records.Count - 20) smaller gaps n
 $samples = @()
 $unreadable = 0
 if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
-  $samples = @(foreach ($line in @(Get-Content -LiteralPath $sampleFile -ErrorAction SilentlyContinue)) {
+  $samples = @(foreach ($line in @(Get-Content -LiteralPath $sampleFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
     try {
       $one = $line | ConvertFrom-Json -ErrorAction Stop
       if ($line -notmatch '"at":"(\d{4}-\d\d-\d\dT\d\d:\d\d):(\d\d)[^"]*"') { throw 'no time' }
@@ -490,15 +511,19 @@ if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
     } catch { $unreadable++ }
   })
 }
-$unsaved = ''
-if ($alive -and $alive.samples -gt $alive.samplesSaved) { $unsaved = ", $($alive.samples - $alive.samplesSaved) not saved (the record is incomplete)" }
+# Everything that says the record is not whole. A loop that came to its end took at least one sample, and where it did
+# not the first line says so, so `none` is never the whole answer.
+$notes = ''
+if ($alive -and $alive.samplesError) { $notes += ", sampling failed ($($alive.samplesError))" }
+if ($alive -and $alive.samples -gt $alive.samplesSaved) { $notes += ", $($alive.samples - $alive.samplesSaved) not saved (the record is incomplete)" }
+if ($unreadable) { $notes += ", $unreadable unreadable lines in samples.jsonl" }
+if ($alive -and $alive.samplesSaved -gt $samples.Count + $unreadable) { $notes += ", $($alive.samplesSaved - $samples.Count - $unreadable) saved ones not found in samples.jsonl" }
 if (-not $samples.Count) {
-  Write-Output "windows samples: none$unsaved"
+  Write-Output "windows samples: none$notes"
   exit 0
 }
 $reads = @($samples | ForEach-Object { $_.readMs } | Sort-Object)
-$summary = "windows samples: $($samples.Count), read in $($reads[[int][math]::Floor($reads.Count / 2)]) ms (median), $($reads[-1]) ms at most$unsaved"
-if ($unreadable) { $summary += ", $unreadable unreadable lines in samples.jsonl" }
+$summary = "windows samples: $($samples.Count), read in $($reads[[int][math]::Floor($reads.Count / 2)]) ms (median), $($reads[-1]) ms at most$notes"
 $unknown = @($samples | Where-Object { $_.unknown }).Count
 if ($unknown) { $summary += ", the claude processes unknown in $unknown of them" }
 if (-not @($samples | Where-Object { $_.pair -or $_.unknown }).Count) {
@@ -525,7 +550,8 @@ foreach ($stretch in @($stretches | Sort-Object share, first)) {
   if (@($printed | Where-Object { $from -le $_.to -and $to -ge $_.from }).Count) { continue }
   $printed += [pscustomobject]@{ from = $from; to = $to }
   Write-Output "quiet stretch: claude processes at $(Format-Share $stretch.share)% of one core, samples $($samples[$stretch.first].at) to $($samples[$stretch.first + 2].at)"
-  foreach ($one in $samples[$from..$to]) { Write-Output "sample $($one.line)" }
+  # A name that is not ASCII is printed with JSON's escapes, as the log's encoding may not be UTF-8.
+  foreach ($one in $samples[$from..$to]) { Write-Output "sample $([regex]::Replace($one.line, '[^\x00-\x7f]', { '\u{0:x4}' -f [int]$args[0].Value[0] }))" }
   if ($printed.Count -eq 3) { break }
 }
 
@@ -534,7 +560,10 @@ foreach ($minute in @($samples | Group-Object minute)) {
   if (-not @($minute.Group | Where-Object { $_.pair -or $_.unknown }).Count) { continue }
   $cpu = @('.') * 60
   $disk = @('.') * 60
-  foreach ($one in $minute.Group) {
+  foreach ($second in @($minute.Group | Group-Object second)) {
+    # The loop's last sample can end in the same second as the one before. The entry in both lines is of one sample: one
+    # with two claude processes if there is one, and the longest of those.
+    $one = $second.Group | Sort-Object pair, unknown, ms -Descending | Select-Object -First 1
     if ($one.pair) { $cpu[$one.second] = Format-Share (Get-CpuShare $one.cpuMs $one.ms) } elseif ($one.unknown) { $cpu[$one.second] = '?' }
     $disk[$one.second] = $one.disk
   }
