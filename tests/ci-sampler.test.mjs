@@ -610,7 +610,8 @@ test('#1786: a sample also shows the other processes that used the most CPU, and
   }
   // The process that computes moves no bytes, so only its CPU time can show it.
   const counter = await samplesBeside('counter', [])
-  assert.ok(counter.used >= 30 && counter.sum(one => one.cpuMs) >= counter.used / 2, `${counter.sum(one => one.cpuMs)} of ${counter.used} ms in ${counter.count} samples`)
+  // Each sample leaves out less than one ms.
+  assert.ok(counter.used >= 30 && counter.sum(one => one.cpuMs) >= counter.used - counter.count, `${counter.sum(one => one.cpuMs)} of ${counter.used} ms in ${counter.count} samples`)
   // The one that writes also uses a little CPU, so here the ranking by CPU time shows nobody.
   const writer = await samplesBeside('writer', [['OrderByDescending(one => one.Cpu).Take(3)', 'OrderByDescending(one => one.Cpu).Take(0)']])
   assert.ok(writer.sum(one => one.readKB + one.writeKB) >= 32768, `${writer.sum(one => one.writeKB)} KB in ${writer.count} samples`)
