@@ -128,9 +128,9 @@ test('parseRunOutput reads the ACK in the last part of the output, and in the fi
     assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply?.slice(0, 14), 'ACK abc123 xxx')
   }
   // The first part may end in the middle of a longer, wrong code, also when the code is there twice: that line is no ACK. The
-  // right one there is still read where the last part holds it.
-  const cutAt = code => `${'x'.repeat(7989)}\nACK ${code}\n`
-  const twice = `${'x'.repeat(7979)}\n${ack}${ack}\n${'y'.repeat(9000)}\n`
+  // right one there is still read where the last part holds it. Only empty lines come before, so it is the first line with words.
+  const cutAt = code => `${'\n'.repeat(7990)}ACK ${code}\n`
+  const twice = `${'\n'.repeat(7980)}${ack}${ack}\n${'y'.repeat(9000)}\n`
   assert.ok(twice.slice(0, 8000).endsWith(`\n${ack}${ack}`))
   assert.equal(parseRunOutput({ stdout: twice.slice(-8000), stdoutHead: twice.slice(0, 8000) }, 'abc123').receiptReply, null)
   for (const [output, isRead] of [[`${cutAt('abc1234')}${'y'.repeat(9000)}\n`, false], [`${cutAt('abc123')}${'y'.repeat(100)}\n`, true]]) {
