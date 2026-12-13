@@ -306,14 +306,15 @@ export const parseResumeOutput = (stdout: string, nonce: string): ParsedResumeOu
   return { ack, reply, receiptReply: combined }
 }
 
-// Reads the ACK of a finished run. The ACK line comes first, so a long reply keeps it in the output's first part and not in the
-// part kept at the end: the first part is read before the last. With no ACK in either, the last part's reading stands (#2486).
+// Reads the ACK of a finished run. The ACK line comes first, so a reply longer than the part kept at the end leaves it only in
+// the output's first part: that one is read when the output was cut and the last part has no ACK (#2486).
 export const parseRunOutput = (result: Pick<ProcessResult, 'stdout' | 'stdoutHead'>, nonce: string): ParsedResumeOutput => {
-  // An ACK that ends the first part may be the start of a longer, wrong code, so the last part settles that one.
+  const last = parseResumeOutput(result.stdout, nonce)
+  if (last.receiptReply !== null || result.stdoutHead === result.stdout) return last
+  // An ACK that ends the first part may be the start of a longer, wrong code, so it is not taken from there.
   const end = `ACK ${nonce}`
-  const head = result.stdoutHead.endsWith(end) ? result.stdoutHead.slice(0, -end.length) : result.stdoutHead
-  const first = parseResumeOutput(head, nonce)
-  return first.receiptReply !== null ? first : parseResumeOutput(result.stdout, nonce)
+  const first = parseResumeOutput(result.stdoutHead.endsWith(end) ? result.stdoutHead.slice(0, -end.length) : result.stdoutHead, nonce)
+  return first.receiptReply !== null ? first : last
 }
 
 const isSafeConversation = (conversation: string): boolean =>
