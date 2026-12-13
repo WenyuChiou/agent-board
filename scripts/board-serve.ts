@@ -448,6 +448,8 @@ export const startServer = (o: ServeOptions): void => {
   // The last answer of each session the page sent to, until the next send to that session. One
   // entry per session at most; the page shows those that came after it loaded.
   const replies = new Map<string, Result & { at: number; key: string; press: string }>()
+  // How the run of each press ended, kept past that next send: the last answer of a moved board names them all (#2146).
+  const runEnds = new Map<string, boolean>()
   let port = 0
   let lastSeen = Date.now()
   // Open board requests (#359). A page that already has the board sends its etag and x-board-wait: 1; when
@@ -887,7 +889,7 @@ export const startServer = (o: ServeOptions): void => {
   // words, and hear only that the board moved.
   const movedAnswer = (id: string, more: object): object => {
     const messages = id === '' ? [] : messaging.shown().map(one => ({ id: one.id, status: one.status }))
-    const ran = id === '' ? [] : [...replies.values()].map(one => ({ press: one.press, ok: one.ok }))
+    const ran = id === '' ? [] : [...runEnds].map(([press, ok]) => ({ press, ok }))
     return { moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages } }), ...(ran.length === 0 ? {} : { replies: ran }) }
   }
 
@@ -1013,9 +1015,13 @@ export const startServer = (o: ServeOptions): void => {
     sending.add(key)
     sending.add(cardSendKey(cardKey))
     replies.delete(key)
+    const ended = (result: Result): void => {
+      replies.set(key, { ...result, at: Date.now(), key: cardKey, press })
+      if (press !== '') runEnds.set(press, result.ok)
+    }
     runSendPlan(plan, o.s, label)
-      .then(result => replies.set(key, { ...result, at: Date.now(), key: cardKey, press }))
-      .catch((error: unknown) => replies.set(key, { ok: false, note: o.s.serveSendFailed(label, String(error)), at: Date.now(), key: cardKey, press }))
+      .then(ended)
+      .catch((error: unknown) => ended({ ok: false, note: o.s.serveSendFailed(label, String(error)) }))
       .finally(() => { sending.delete(key); sending.delete(cardSendKey(cardKey)); wakeAll() })
     return { status: 202, note: o.s.serveQueued(label) }
   }

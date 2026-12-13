@@ -3056,20 +3056,20 @@ test('a moved board says in its last answer how the replies it ran itself ended,
   ])].join('\n') + '\n')
   const tab = { 'x-board-page': 'open-before-update' }
   const { stopped } = (await board.call('/api/board?shelves=all', undefined, tab)).body.model
-  for (const [n, press, words] of [[1, 'press-well', 'Synthetic words'], [2, 'press-badly', 'Synthetic words that fail']]) {
+  // The third goes to the first one's session, so on the board its result takes the place of the first. Every run ends while
+  // no tab reads the board: only the last answer can say how.
+  for (const [n, press, words] of [[1, 'press-well', 'Synthetic words'], [2, 'press-badly', 'Synthetic words that fail'], [1, 'press-later', 'Other synthetic words that fail']]) {
     const row = stopped.find(one => one.title === `Synthetic task ${n}`)
     assert.equal(row?.send, 'send')
     const sent = await board.call('/api/act', { key: row.key, type: 'send', text: words, session: `abcdef0${n}`, asked: `Which route, ${n}?`, fp: row.fp, press }, tab)
     assert.equal(sent.status, 202, sent.text)
+    while ((await board.call('/api/ping')).body.sending !== 0) await delay(20)
   }
-  // Both runs end while no tab reads the board, so only the last answer can say how.
-  while ((await board.call('/api/ping')).body.sending !== 0) await delay(20)
   assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
   assert.deepEqual((await board.call('/api/board')).body, { moved: true }, 'a page without an id')
   assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
-  const last = (await board.call('/api/board', undefined, tab)).body
-  assert.deepEqual({ ...last, replies: last.replies?.toSorted((a, b) => a.press.localeCompare(b.press)) }, {
-    moved: true, next: syntheticHandoff, replies: [{ press: 'press-badly', ok: false }, { press: 'press-well', ok: true }],
+  assert.deepEqual((await board.call('/api/board', undefined, tab)).body, {
+    moved: true, next: syntheticHandoff, replies: [{ press: 'press-well', ok: true }, { press: 'press-badly', ok: false }, { press: 'press-later', ok: false }],
   })
   await board.isStopped
 })
