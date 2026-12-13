@@ -12,7 +12,7 @@
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { KILL_RESUME_WAIT, MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseRunOutput, runBackgroundProcess } from './background-resume'
+import { KILL_RESUME_WAIT, MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseResumeOutput, runBackgroundProcess } from './background-resume'
 import type { Program } from './background-resume'
 import { boardClient, deliveryPrompt } from './message-client.mjs'
 import { SURFACE_IDS } from '../hooks/messaging'
@@ -160,7 +160,9 @@ export const startOpenclawReceiver = ({
             begin()
             if (result.timedOut) throw new Error('EXIT_TIMEOUT')
             if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
-            const parsed = parseRunOutput(result, message.nonce ?? '')
+            // The ACK line comes first: a long reply keeps it in the output's first part, not in the part kept at the end.
+            const first = parseResumeOutput(result.stdoutHead, message.nonce ?? '')
+            const parsed = first.receiptReply !== null ? first : parseResumeOutput(result.stdout, message.nonce ?? '')
             if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
             return parsed.receiptReply
           } finally {

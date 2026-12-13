@@ -311,9 +311,9 @@ export const parseResumeOutput = (stdout: string, nonce: string): ParsedResumeOu
 export const parseRunOutput = (result: Pick<ProcessResult, 'stdout' | 'stdoutHead'>, nonce: string): ParsedResumeOutput => {
   const last = parseResumeOutput(result.stdout, nonce)
   if (last.receiptReply !== null || result.stdoutHead === result.stdout) return last
-  // An ACK that ends the first part may be the start of a longer, wrong code, so it is not taken from there.
-  const end = `ACK ${nonce}`
-  const first = parseResumeOutput(result.stdoutHead.endsWith(end) ? result.stdoutHead.slice(0, -end.length) : result.stdoutHead, nonce)
+  // A first part that ends in the code may have been cut inside a longer, wrong one, so its last line is not read.
+  const head = result.stdoutHead
+  const first = parseResumeOutput(head.endsWith(`ACK ${nonce}`) ? head.slice(0, head.lastIndexOf('\n') + 1) : head, nonce)
   return first.receiptReply !== null ? first : last
 }
 
