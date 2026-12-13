@@ -13673,6 +13673,36 @@ test('words sent again after a Claude message went nowhere are a new message, no
   assert.equal(new Set(ids).size, 4, ids.join())
 })
 
+test('a reply over 4,000 characters is not sent from the page: it says how long it is and keeps all of it in the box, in en, zh-TW and zh-CN (#2483)', async () => {
+  const { servePage } = await sourceBoard()
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const model = redesignModel()
+    const ask = { ...model.asks[0], key: 'ask-long', agent: 'claude', answers: ['Yes'], kind: 'confirm', session: 'synthetic-session', fp: 'f1', send: 'connected', delivery: { id: 'c1', turn: 'session', agent: 'claude' } }
+    model.asks = [ask]
+    const dom = await pageDom(servePage(s, 'synthetic'), model, { post: async () => ({ ok: true, json: async () => ({ ok: true }) }) })
+    const card = () => cardWithKey(dom, ask.key)
+    pressWalk(card()).find(node => node.tag === 'button' && node.textContent === s.pgWriteOwn).click()
+    const box = () => pressWalk(card()).find(node => node.tag === 'textarea')
+    const send = async () => {
+      pressWalk(card()).find(node => node.tag === 'button' && node.textContent === s.serveSend('Claude')).click()
+      await dom.settle()
+    }
+    const long = 'x'.repeat(4001)
+    box().value = long
+    await send()
+    assert.deepEqual(dom.requests.map(request => request.body.text), [], 'nothing was sent')
+    assert.ok(shownWords(card()).includes(s.replyTooLong(4001, 4000)), shownWords(card()))
+    assert.equal(box().value, long)
+    // The next read of the board draws the card again, and the box still holds every character.
+    await dom.redraw(model)
+    assert.equal(box().value, long)
+    // The count is of the text as it would be sent, so spaces at both ends and control characters do not count.
+    box().value = `  ${'y'.repeat(3999)}\u0007z\n `
+    await send()
+    assert.deepEqual(dom.requests.map(request => request.body.text), [`${'y'.repeat(3999)}\u0007z`])
+  }
+})
+
 test("a Claude card draws the line the board sends, its buttons follow its message, and Take back and Dismiss end it", async () => {
   const html = await sourcePage()
   const model = redesignModel()
