@@ -105,7 +105,7 @@ test('parseResumeOutput extracts exact ACK line and single-line reply summary', 
   assert.equal(missing.receiptReply, null)
 })
 
-test('parseRunOutput reads the first part of the output before the last, and an ACK line the first part ends in the middle of is not read from it (#2486)', () => {
+test('parseRunOutput reads the first part of the output before the last, also when one line with the ACK fills it (#2486)', () => {
   const ack = 'ACK abc123'
   // A run of 8,000 characters or less keeps the same part twice: read as before.
   const short = `${ack}\nDone.\n`
@@ -117,12 +117,12 @@ test('parseRunOutput reads the first part of the output before the last, and an 
   assert.ok(long.receiptReply.startsWith('ACK abc123 Blue it is'), long.receiptReply)
   // The ACK in the last part only (printed late) is still found there.
   assert.ok(parseRunOutput({ stdout: `${body.slice(-100)}${ack}\nDone.\n`, stdoutHead: body.slice(0, 8000) }, 'abc123').receiptReply.endsWith(' Done.'))
-  // An ACK line that the first part ends in the middle of may be missing its end: the last part is read, and has none. Another
-  // line cut in the middle keeps what is there, as the reply summary.
-  const cut = `${'Blue it is\n'.repeat(795)}${ack} Rea${'d'.repeat(8000)}`.slice(0, 8000)
-  assert.equal(cut.length, 8000)
-  assert.equal(parseRunOutput({ stdout: body.slice(-8000), stdoutHead: cut }, 'abc123').receiptReply, null)
-  assert.equal(parseRunOutput({ stdout: body.slice(-8000), stdoutHead: `${ack}\n${'x'.repeat(9000)}`.slice(0, 8000) }, 'abc123').receiptReply.slice(0, 14), 'ACK abc123 xxx')
+  // The ACK and a long reply on one line: the first part ends in the middle of that line, and its ACK still counts. So does one
+  // before a long second line.
+  const line = 'x'.repeat(9000)
+  for (const output of [`${ack} ${line}\n`, `${ack}\n${line}\n`]) {
+    assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply?.slice(0, 14), 'ACK abc123 xxx')
+  }
   // No ACK in either part: the last part's reading.
   assert.deepEqual(parseRunOutput({ stdout: 'The end.\n', stdoutHead: 'The start.\n' }, 'abc123'), parseResumeOutput('The end.\n', 'abc123'))
 })
