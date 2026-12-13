@@ -12,7 +12,7 @@
 // while the board reads a turn running, a dated live record before Send, and card wording that says the turn runs in the
 // background. A run that may have reached the model and shows no `ACK <code>` line is `uncertain` and never run again.
 import { isAbsolute } from 'node:path'
-import { MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseResumeOutput, runBackgroundProcess } from './background-resume'
+import { MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseRunOutput, runBackgroundProcess } from './background-resume'
 import type { Program, ProcessResult } from './background-resume'
 import { boardClient, deliveryPrompt } from './message-client.mjs'
 import { BACKGROUND_TURN_ENV } from '../hooks/hook-safety'
@@ -207,7 +207,7 @@ export const startCodexAppReceiver = ({
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
           if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
-          const parsed = parseResumeOutput(result.stdout, message.nonce ?? '')
+          const parsed = parseRunOutput(result, message.nonce ?? '')
           if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
           return parsed.receiptReply
         } finally {
