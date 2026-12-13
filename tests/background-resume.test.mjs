@@ -137,6 +137,18 @@ test('parseRunOutput reads the ACK in the last part of the output, and in the fi
     assert.ok(output.slice(0, 8000).endsWith(`\n${ack}`))
     assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply !== null, isRead)
   }
+  // In the first part the ACK counts only where the reply is asked to start with it. A reply that shows the line further down, as
+  // an example, has not confirmed anything.
+  for (const start of [`The line to send is:\n\`\`\`\n${ack}\n\`\`\`\n`, `Blue it is\n${ack} Done.\n`, `  ${ack}\n`, `${ack}4\n${ack}\n`]) {
+    const quoted = `${start}${body}`
+    assert.equal(parseRunOutput({ stdout: quoted.slice(-8000), stdoutHead: quoted.slice(0, 8000) }, 'abc123').receiptReply, null, start)
+  }
+  // A whole ACK at the start counts, after empty lines too, also when the first part ends in the code told once more.
+  for (const start of [`${ack} `, `\n\n${ack} `, `${ack}\n`, `\r\n${ack}\r\n`]) {
+    const again = `${start}${'x'.repeat(7989 - start.length)} ${ack}${line}\n`
+    assert.ok(again.slice(0, 8000).endsWith(` ${ack}`))
+    assert.equal(parseRunOutput({ stdout: again.slice(-8000), stdoutHead: again.slice(0, 8000) }, 'abc123').receiptReply?.slice(0, 14), 'ACK abc123 xxx', JSON.stringify(start))
+  }
   // No ACK in either part: the last part's reading.
   assert.deepEqual(parseRunOutput({ stdout: 'The end.\n', stdoutHead: 'The start.\n' }, 'abc123'), parseResumeOutput('The end.\n', 'abc123'))
 })
@@ -401,7 +413,7 @@ test('a reply of 9,000 characters with the right ACK on its first line is acknow
 const args = process.argv.slice(2)
 const match = /ACK ([0-9a-f]+)/.exec(args.at(-1) || '')
 console.log(args.at(-1)?.includes('NO_ACK') ? 'Blue it is' : 'ACK ' + match[1])
-for (let n = 0; n < 900; n += 1) console.log('Blue it is')
+for (let n = 0; n < 9000 / 11; n += 1) console.log('Blue it is')
 if (args.at(-1)?.includes('FAILS_AT_END')) { console.log('boom'); process.exitCode = 1 }
 `)
   const previous = process.env.AGENT_BOARD_CURSOR

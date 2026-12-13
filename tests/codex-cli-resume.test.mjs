@@ -329,7 +329,7 @@ test('codex-cli-resume: a run that may have reached the model without an ACK is 
 })
 
 // A stand-in Codex: this Node, printing the ACK line first and then a reply longer than the 8,000 characters kept at the end of the output (#2486).
-const longReply = (ack, characters) => ({ command: process.execPath, isShell: false, args: ['-e', `process.stdout.write(${JSON.stringify(ack)} + '\\n'); for (let n = 0; n < ${characters} / 10; n += 1) process.stdout.write('Blue it is\\n')`] })
+const longReply = (ack, characters) => ({ command: process.execPath, isShell: false, args: ['-e', `process.stdout.write(${JSON.stringify(ack)} + '\\n'); for (let n = 0; n < ${characters} / 11; n += 1) process.stdout.write('Blue it is\\n')`] })
 
 test('codex-cli-resume: a reply of 9,000 characters with the right ACK on its first line is read, with the ACK in the part kept at the start (#2486)', async () => {
   const r = receiver({ run: (program, options) => runBackgroundProcess(longReply(`ACK ${NONCE}`, 9000), { cwd: options.cwd, maxWaitMs: 20_000 }) })
@@ -341,8 +341,8 @@ test('codex-cli-resume: a reply of 9,000 characters with the right ACK on its fi
   r.app.kill()
 })
 
-test('codex-cli-resume: a reply of 9,000 characters with no ACK, or the wrong one, is still uncertain (#2486)', async () => {
-  for (const ack of ['Blue it is', 'ACK FFFFFF']) {
+test('codex-cli-resume: a reply of 9,000 characters with no ACK, the wrong one, or the right one only as an example further down, is still uncertain (#2486)', async () => {
+  for (const ack of ['Blue it is', 'ACK FFFFFF', `The line to send is:\n\`\`\`\nACK ${NONCE}\n\`\`\``]) {
     const r = receiver({ run: (program, options) => runBackgroundProcess(longReply(ack, 9000), { cwd: options.cwd, maxWaitMs: 20_000 }) })
     const one = await attachedOne(r)
     const cb = callbacks()
