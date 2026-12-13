@@ -2324,10 +2324,8 @@ test('with the connect record missing, a Codex worker command that differs from 
 }))
 
 test('reconnecting a Codex home after a second home connected with another Node replaces its old worker, and removal leaves none', () => fixture(async f => {
-  const other = join(f.home, 'node-b', basename(process.execPath))
-  mkdirSync(dirname(other))
-  // A hard link is a second path to the same program, with nothing new for a virus scanner to read; a copy where the folders are on different drives.
-  try { linkSync(process.execPath, other) } catch { copyFileSync(process.execPath, other) }
+  // Outside the home, as the other Node tests keep theirs: the runner holds a program that just ran, so the home could not be removed (#2127).
+  const other = nodeCopy('reconnect-node-b')
   const homeB = join(f.home, 'codex-b'), configB = join(homeB, 'hooks.json')
   mkdirSync(homeB)
   writeFileSync(configB, JSON.stringify(f.foreign))
