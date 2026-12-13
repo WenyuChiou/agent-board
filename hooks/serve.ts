@@ -1207,14 +1207,18 @@ export type ServeAction =
 
 const MAX_REPLY = 4000
 
-// A reply as it goes to the agent: one paragraph or more, no control characters, and short
-// enough for one command line on Windows.
+// A reply as it goes to the agent: one paragraph or more, no control characters. Nothing is cut from it: one over
+// MAX_REPLY characters, which keeps it short enough for one command line on Windows, is refused whole (#2483).
+// The page's script holds this same function, so it must not use anything outside itself.
 export const replyText = (raw: string): string =>
   raw
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
     .trim()
-    .slice(0, MAX_REPLY)
+
+// The refusal a reply too long to send gets, or '' when it fits.
+export const tooLongNote = (text: string, s: Strings): string =>
+  text.length > MAX_REPLY ? s.replyTooLong(text.length, MAX_REPLY) : ''
 
 // What a press on the page does, worked out again from the file as it is now: a line that is
 // gone or changed since the page drew it is refused, never taken for the one now in its place.
@@ -1293,6 +1297,8 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (request.type !== 'send' && request.type !== 'message') return { type: 'refuse', note: '' }
   const text = replyText(request.text)
   if (text === '') return { type: 'refuse', note: s.pressEmpty }
+  const tooLong = tooLongNote(text, s)
+  if (tooLong !== '') return { type: 'refuse', note: tooLong }
   if (item.type === 'turn') return { type: 'refuse', note: infoOf(SENDERS.has(item.turn.agent) ? 'open' : 'none', item.turn.agent, '', '', s) }
   const { agent, target } = item.type === 'ask' ? item.ask : item.row
   // A hand-kept question is answered by ticking it: there is no one to send to.
@@ -1396,7 +1402,7 @@ const PAGE_WORDS = [
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
-  'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'pressPending', 'boardCopyFailedBelow',
+  'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'replyTooLong', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
   'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
@@ -2850,6 +2856,9 @@ const PAGE_SCRIPT = String.raw`
     if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
   }
+  // The server's own rule for a reply's words and limit, so the box and the server count the same.
+  var replyText = ${replyText};
+  var MAX_REPLY = ${MAX_REPLY};
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.
   // extras.onCancel adds a Cancel button; extras.onDone(text) runs once the text was sent or copied.
   function replyBox(key, placeholder, mode, agent, where, isSending, session, asked, fp, delivery, extras) {
@@ -2874,6 +2883,10 @@ const PAGE_SCRIPT = String.raw`
       ? button(w(isWaiting ? (line === 'chatOpen' ? 'serveQueueNextOpen' : 'serveQueueNextTurn') : 'serveSend', mode === 'connected' && isClaudeAgent(agent) ? 'Claude' : agentName(agent)), function () {
         var text = input.value.trim();
         if (!text) { say(w('pressEmpty'), 'alert', key); return; }
+        // A text over the limit is not sent and stays in the box, with how long it is (#2483). The server refuses it too;
+        // asking here as well also covers a paste too big for one request (64 KB), which gets no answer to show.
+        var size = replyText(text).length;
+        if (size > MAX_REPLY) { say(w('replyTooLong', size, MAX_REPLY), 'alert', key); return; }
         // The same text goes again through the same path; the box keeps it until it was sent.
         var run = function () {
           var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go);

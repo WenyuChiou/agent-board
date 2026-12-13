@@ -22,7 +22,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -1572,7 +1572,11 @@ export const startServer = (o: ServeOptions): void => {
           const card = boardItems(o.view(), o.pending(), true, false).find(one => one.key === text(body.key))
           const cardAgent = card === undefined ? agentOf(known.to) : card.type === 'ask' ? card.ask.agent || 'claude' : card.type === 'row' ? card.row.agent || 'claude' : ''
           if (known.from !== 'board' || known.to !== address(cardAgent, text(body.session))) return json(res, 409, { note: o.s.messagesConflict })
-          return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: replyText(text(body.text)) }, agentOf(known.to))
+          // A longer text under this id is refused, never cut until it reads as the stored one (#2483).
+          const again = replyText(text(body.text))
+          const tooLong = tooLongNote(again, o.s)
+          if (tooLong !== '') return json(res, 409, { note: tooLong })
+          return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).

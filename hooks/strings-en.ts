@@ -757,6 +757,7 @@ export const EN: Strings = {
   pressClosed: 'Closed.',
   pressSent: 'Sent to this session.',
   pressEmpty: 'Type something first.',
+  replyTooLong: (length: number, max: number): string => `Not sent: your text is ${length} characters, and the limit is ${max}. Shorten it and send again.`,
   pressProgressUnreadable: 'Could not read the progress file. Please try again.',
   pressSessionGone: 'This session did not take the message. Please try again.',
   pressAsideReady: 'Answer shown below.',

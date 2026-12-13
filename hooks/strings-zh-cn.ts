@@ -754,6 +754,7 @@ export const ZH_CN: Strings = {
   pressClosed: '已收起。',
   pressSent: '已发送到这个对话。',
   pressEmpty: '请先输入内容。',
+  replyTooLong: (length: number, max: number): string => `未发送：这段文字有 ${length} 个字符，上限是 ${max}。请缩短后再发送。`,
   pressProgressUnreadable: '无法读取进度文件，请重试。',
   pressSessionGone: '这个对话没有收到消息，请重试。',
   pressAsideReady: '回答显示在下方。',
