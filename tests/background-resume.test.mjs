@@ -402,7 +402,7 @@ const args = process.argv.slice(2)
 const match = /ACK ([0-9a-f]+)/.exec(args.at(-1) || '')
 console.log(args.at(-1)?.includes('NO_ACK') ? 'Blue it is' : 'ACK ' + match[1])
 for (let n = 0; n < 900; n += 1) console.log('Blue it is')
-if (args.at(-1)?.includes('FAILS_AT_END')) { console.log('boom'); process.exit(1) }
+if (args.at(-1)?.includes('FAILS_AT_END')) { console.log('boom'); process.exitCode = 1 }
 `)
   const previous = process.env.AGENT_BOARD_CURSOR
   process.env.AGENT_BOARD_CURSOR = script
