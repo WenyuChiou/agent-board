@@ -43,7 +43,7 @@ const printed = id => `2026-11-22T10:19:42.258094Z ERROR codex_core::session::se
   + `2026-11-22T10:19:42.258206Z ERROR codex_core::session: Failed to create session: thread-store conflict: thread ${id} already has an active writer\n`
   + `Error: thread/resume: thread/resume failed: thread ${id} already has an active writer (code -32600)\n`
 const writerHeld = { started: true, exitCode: 1, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: '', stderr: printed(THREAD), hasStdout: false, isStderrCut: false, isOutputOpen: false }
-const answered = { started: true, exitCode: 0, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: `ACK ${NONCE}\nBlue it is.\n`, stderr: '', hasStdout: true, isStderrCut: false, isOutputOpen: false }
+const answered = { started: true, exitCode: 0, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: `ACK ${NONCE}\nBlue it is.\n`, stdoutHead: `ACK ${NONCE}\nBlue it is.\n`, stderr: '', hasStdout: true, isStderrCut: false, isOutputOpen: false }
 
 // A stand-in board client: attach() keeps what the receiver gave it, so a test can deliver a message the way the board would.
 const fakeClient = () => {
@@ -438,9 +438,9 @@ test('a store that stays busy is asked for a give-back five times at most, and a
 
 test('a run that may have reached the model and gives no ACK is uncertain, never given back or tried again', async () => {
   for (const [result, code] of [
-    [{ ...answered, stdout: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
-    [{ ...answered, exitCode: null, timedOut: true, stdout: '' }, 'EXIT_TIMEOUT'],
+    [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
   ]) {
     const { app, client } = receiver({ results: [result] })
     await app.tick()

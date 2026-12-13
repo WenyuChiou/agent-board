@@ -358,6 +358,35 @@ if (args.at(-1)?.includes('SLOW_TURN')) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 })
+
+test('a reply of 9,000 characters with the right ACK on its first line is acknowledged, and one without it stays uncertain (#2486)', async () => {
+  const dir = makeTempDir()
+  const script = writeFakeCli(dir, `
+const args = process.argv.slice(2)
+const match = /ACK ([0-9a-f]+)/.exec(args.at(-1) || '')
+console.log(args.at(-1)?.includes('NO_ACK') ? 'Blue it is' : 'ACK ' + match[1])
+for (let n = 0; n < 900; n += 1) console.log('Blue it is')
+`)
+  const previous = process.env.AGENT_BOARD_CURSOR
+  process.env.AGENT_BOARD_CURSOR = script
+  try {
+    const target = { agent: 'cursor', command: 'cursor-agent', resumeFlag: '--resume', conversation: 'conv-1234', cwd: dir, surface: SURFACE_IDS.cli }
+    const acknowledged = await runBackgroundResume(target, { message: { id: 'msg-long-1', text: 'Continue', nonce: 'abc123' }, state: 'idle', routes: RECORDED_REOPEN_ROUTES, s: EN })
+    assert.equal(acknowledged.ok, true)
+    assert.equal(acknowledged.status, 'acknowledged')
+    assert.equal(acknowledged.ack, 'ACK abc123')
+    assert.ok(acknowledged.receiptReply.startsWith('ACK abc123 Blue it is'), acknowledged.receiptReply)
+
+    const missing = await runBackgroundResume(target, { message: { id: 'msg-long-2', text: 'NO_ACK', nonce: 'abc123' }, state: 'idle', routes: RECORDED_REOPEN_ROUTES, s: EN })
+    assert.equal(missing.ok, false)
+    assert.equal(missing.status, 'uncertain')
+    assert.equal(missing.error, 'ACK_REQUIRED')
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_BOARD_CURSOR
+    else process.env.AGENT_BOARD_CURSOR = previous
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
 })
 
 test('an idle Codex card says its message goes in within a few seconds while a Codex window is open, and within about 10 minutes otherwise, in EN, ZH_TW and ZH_CN (#1506, #1578, #1652)', async () => {
