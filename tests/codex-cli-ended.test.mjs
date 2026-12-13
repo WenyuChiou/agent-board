@@ -219,10 +219,11 @@ test('codex-cli-ended: an ended row\'s answer runs Codex\'s resume command once,
   // One open answer per session: while the first is queued, and while its run lasts, a second send is refused with PAIR_BUSY.
   assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
   await waitFor(() => runs.length === 1, 15_000, 'the first run under way')
-  assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
+  // Looked up again after each wait: a listing older than two ticks may have ended the first connection meanwhile (#2297).
+  const running = await f.connectionOn(CLI)
+  assert.throws(() => f.send(running, 'AB-END-B'), /PAIR_BUSY/)
   release()
   await waitFor(() => f.messageOf('AB-END-A')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
-  // Looked up again: while the test waited, a listing older than two ticks may have ended the first connection (#2297).
   f.send(await f.connectionOn(CLI), 'AB-END-B')
   await waitFor(() => f.messageOf('AB-END-B')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
   await pause(600)
@@ -909,7 +910,9 @@ test('codex-cli-ended: the run\'s own hooks never end, re-run or strand the row'
   f.send(conn, 'AB-END-HOOKS')
   await waitFor(() => f.messageOf('AB-END-HOOKS')?.status === 'acknowledged', 20_000, 'acknowledged')
   assert.deepEqual(states, ['idle', 'working', 'idle', 'idle'])
-  assert.deepEqual([...held], [conn.id], 'the one connection is kept through the run')
+  // The run's own: before it starts, a listing older than two ticks may end the one the answer was sent on (#2297).
+  assert.equal(held.size, 1, 'the one connection is kept through the run')
+  assert.equal(held.has(undefined), false, 'and there is one all along')
   await pause(500)
   assert.equal(runs.length, 1)
   // The row waits, so a second answer goes by the #2054 route, once.
