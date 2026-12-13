@@ -123,6 +123,13 @@ test('parseRunOutput reads the first part of the output before the last, also wh
   for (const output of [`${ack} ${line}\n`, `${ack}\n${line}\n`]) {
     assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply?.slice(0, 14), 'ACK abc123 xxx')
   }
+  // The first part may end in the middle of a longer, wrong code: that is no ACK. The right one there is still read where the
+  // last part holds it, and a short output that is only the ACK is read as before.
+  const cutAt = code => `${'x'.repeat(7989)}\nACK ${code}\n`
+  for (const [output, isRead] of [[`${cutAt('abc1234')}${'y'.repeat(9000)}\n`, false], [`${cutAt('abc123')}${'y'.repeat(100)}\n`, true], [ack, true]]) {
+    if (output !== ack) assert.ok(output.slice(0, 8000).endsWith(`\n${ack}`))
+    assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply !== null, isRead)
+  }
   // No ACK in either part: the last part's reading.
   assert.deepEqual(parseRunOutput({ stdout: 'The end.\n', stdoutHead: 'The start.\n' }, 'abc123'), parseResumeOutput('The end.\n', 'abc123'))
 })

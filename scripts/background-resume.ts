@@ -309,7 +309,10 @@ export const parseResumeOutput = (stdout: string, nonce: string): ParsedResumeOu
 // Reads the ACK of a finished run. The ACK line comes first, so a long reply keeps it in the output's first part and not in the
 // part kept at the end: the first part is read before the last. With no ACK in either, the last part's reading stands (#2486).
 export const parseRunOutput = (result: Pick<ProcessResult, 'stdout' | 'stdoutHead'>, nonce: string): ParsedResumeOutput => {
-  const first = parseResumeOutput(result.stdoutHead, nonce)
+  // An ACK that ends the first part may be the start of a longer, wrong code, so the last part settles that one.
+  const end = `ACK ${nonce}`
+  const head = result.stdoutHead.endsWith(end) ? result.stdoutHead.slice(0, -end.length) : result.stdoutHead
+  const first = parseResumeOutput(head, nonce)
   return first.receiptReply !== null ? first : parseResumeOutput(result.stdout, nonce)
 }
 
