@@ -12,13 +12,17 @@ import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
 const args = process.argv.slice(2)
-// A command typed after options (`--lang zh-CN doctor`) runs as it does typed first (#2306). It moves only across
-// the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's value, such as
-// `--data-dir doctor`, is never taken for the command. Any other word stops the search and the line runs as before:
-// `--` keeps its meaning, and an action such as `--apply` never moves a command. A line with --help or --version
+// A command typed after options (`--lang zh-CN doctor`, `--agent codex setup`) runs as it does typed first (#2306, #2464).
+// It moves only across the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's
+// value, such as `--data-dir doctor` or `--agent setup`, is never taken for the command. tests/setup-command-launcher-context.test.mjs
+// keeps VALUE_OPTIONS and PLAIN_OPTIONS in step with scripts/board-cli.ts. Any other word stops the search and the line runs as
+// before: `--` keeps its meaning, and an action such as `--apply` never moves a command. A line with --help or --version
 // anywhere runs as before too, since the launcher reads those two wherever they stand.
 const COMMANDS = new Set(['setup', 'remove', 'doctor', 'stop', 'help'])
-const VALUE_OPTIONS = new Set(['--lang', '--theme', '--data-dir', '--progress-file', '--home', '--port', '--idle-minutes'])
+const VALUE_OPTIONS = new Set([
+  '--lang', '--theme', '--data-dir', '--progress-file', '--home', '--port', '--idle-minutes',
+  '--agent', '--codex-bin', '--codex-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--openclaw-dir', '--opencode-dir',
+])
 const PLAIN_OPTIONS = new Set(['--json', '--plain', '--no-color'])
 const commandAt = list => {
   if (list.some(word => word === '--help' || word === '-h' || word === '--version' || word === '-v')) return -1
