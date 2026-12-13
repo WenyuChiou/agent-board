@@ -306,15 +306,18 @@ export const parseResumeOutput = (stdout: string, nonce: string): ParsedResumeOu
   return { ack, reply, receiptReply: combined }
 }
 
-// Reads the ACK of a finished run. The ACK line comes first, so a reply longer than the part kept at the end leaves it only in
-// the output's first part: that one is read when the output was cut and the last part has no ACK (#2486).
+// Reads the ACK of a finished run. A reply is asked to start with its ACK line, so one longer than the part kept at the end has
+// it only in the output's first part: that one is read when the output was cut and the last part has no ACK (#2486). There the
+// ACK counts only on the first line with words, as a line further down may be an example in the reply, and only with the space
+// or line end after the code, as the first part may have been cut inside a longer, wrong code.
 export const parseRunOutput = (result: Pick<ProcessResult, 'stdout' | 'stdoutHead'>, nonce: string): ParsedResumeOutput => {
   const last = parseResumeOutput(result.stdout, nonce)
   if (last.receiptReply !== null || result.stdoutHead === result.stdout) return last
-  // A first part that ends in the code may have been cut inside a longer, wrong one, so its last line is not read.
-  const head = result.stdoutHead
-  const first = parseResumeOutput(head.endsWith(`ACK ${nonce}`) ? head.slice(0, head.lastIndexOf('\n') + 1) : head, nonce)
-  return first.receiptReply !== null ? first : last
+  const prefix = `ACK ${nonce}`
+  const lines = result.stdoutHead.split(/\r?\n/)
+  const at = lines.findIndex(line => line.trim() !== '')
+  const isReceipt = at >= 0 && (lines[at]!.startsWith(`${prefix} `) || (lines[at] === prefix && at < lines.length - 1))
+  return isReceipt ? parseResumeOutput(result.stdoutHead, nonce) : last
 }
 
 const isSafeConversation = (conversation: string): boolean =>
