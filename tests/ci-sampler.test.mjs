@@ -428,7 +428,8 @@ test('#1786: a write that fails part-way leaves every sample in the file once, o
     const lines = sampleLines(once)
     assert.ok(alive.samples >= 2)
     assert.equal(lines.length, alive.samples, `one line for each sample: ${lines.map(line => line.slice(0, 50)).join('\n')}`)
-    assert.equal(new Set(lines.map(line => JSON.parse(line).at)).size, alive.samples, 'no sample is in it twice')
+    // The whole lines: under Windows PowerShell 5.1 two samples a few ms apart can have the same `at`.
+    assert.equal(new Set(lines).size, alive.samples, 'no sample is in it twice')
     const saved = stop(once)
     assert.equal(saved.status, 0, saved.stderr)
     assert.match(saved.stdout, new RegExp(`^windows samples: ${alive.samples}, read in [\\d.]+ ms \\(median\\), [\\d.]+ ms at most(?:;.*)?\\r?$`, 'm'))
