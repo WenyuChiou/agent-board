@@ -850,19 +850,57 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     if (same.length === 1) at = same[0] ?? -1
   }
   if (at < 0 || spans.some(span => at >= span.start && at <= span.end)) return null
+  // A heading written after a comment's closing mark (`… -->### Title`) ends a comment opened on an earlier line: the task
+  // leaves with that comment, from the line that opens it, so neither file keeps a comment that never closes and hides what
+  // follows (#2499). An opening line with words of its own before the comment belongs to the task above: such a task stays.
+  let start = at
+  if (readable([lines[at] ?? ''])[0] !== seen[at]) {
+    while (start > 0 && seen[start - 1] === HIDDEN) start -= 1
+    start -= 1
+    const isWhole = start >= 0 && (seen[start] ?? '').trim() === '' && readable(lines.slice(start, at + 1)).every((line, index) => (line ?? HIDDEN) === seen[start + index])
+    if (!isWhole) return null
+  }
   const last = manualTaskLast(lines, seen, at)
   let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
-  const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
+  const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start, end, isClosed: true }
 
-  return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
+  return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(start, last + 1)].join('\n')], span: { ...span, end: last } }
+}
+
+// The exact lines a row stands for in `text` (#2499): its block, or a hand-kept task from its heading (with a comment the
+// heading closes) to its last line, as takeTask finds it. null when takeTask cannot take it for sure.
+export const rowText = (text: string, ref: TaskRef, now: number, s: Strings = ZH_TW, observations: Readonly<Record<string, number>> = {}, staleMs: number = STALE_MS, gone: ReadonlySet<string> = new Set()): string | null => {
+  const one = takeTask(text, ref, now, s, observations, staleMs, gone)
+  return one?.span === undefined ? null : linesOf(text).slice(one.span.start, one.span.end + 1).join('\n')
+}
+
+// A press takes a row only as the page drew it (#2499): `drawn` is the row's exact text from the read its fingerprint was
+// checked against. A block is found by its session, as takeTask finds it. A hand-kept task of the row's project and title is
+// taken at the row's line while it still reads so, else the one such task that does. A row edited, removed or replaced by a
+// namesake since stays (null).
+export const takeRow = (text: string, ref: TaskRef, drawn: string, now: number, s: Strings = ZH_TW, observations: Readonly<Record<string, number>> = {}, staleMs: number = STALE_MS, gone: ReadonlySet<string> = new Set()): Archived | null => {
+  const lines = linesOf(text)
+  const isDrawn = (one: Archived | null): one is Archived => one?.span !== undefined && lines.slice(one.span.start, one.span.end + 1).join('\n') === drawn
+  if (ref.session !== null) {
+    const one = takeTask(text, ref, now, s, observations, staleMs, gone)
+    return isDrawn(one) ? one : null
+  }
+  const same = parseProgress(text).filter(project => (project.name || s.uncategorized) === ref.project).flatMap(project => project.tasks)
+    .filter(task => task.auto === null && task.title === ref.title)
+    .flatMap(task => {
+      const one = takeTask(text, { ...ref, line: task.line }, now, s, observations, staleMs, gone)
+      return isDrawn(one) ? [{ line: task.line, one }] : []
+    })
+  return (same.find(found => found.line === ref.line) ?? (same.length === 1 ? same[0] : undefined))?.one ?? null
 }
 
 // Several rows out in one press (#2499): every ref is looked up in the same unmodified text, as one press of its own,
 // and the spans they name leave together, so the file is written once and a row's key never depends on the rows
 // before it. `refused` are the refs `skip` turned down (a row whose questions cannot be kept); `missed` the refs
-// takeTask could not find for sure. A span two refs share (a twin pair swept by both rows) leaves once. A hand-kept
-// task's `last` is its last line without the blank lines that go with it, which the undo record keeps.
+// takeTask could not find for sure, or that no longer read as `drawn` holds them. A span two refs share (a twin pair
+// swept by both rows) leaves once. A hand-kept task's `last` is its last line without the blank lines that go with it,
+// which the undo record keeps.
 export type TakenMany = {
   text: string
   entries: string[]
@@ -882,8 +920,10 @@ export const takeTasks = (
   staleMs: number = STALE_MS,
   gone: ReadonlySet<string> = new Set(),
   skip: (ref: TaskRef) => boolean = () => false,
+  drawn?: ReadonlyMap<TaskRef, string>,
 ): TakenMany => {
   const lines = linesOf(text)
+  const tasks = parseProgress(text).flatMap(project => project.tasks)
   const spans: BlockSpan[] = []
   const entries: string[] = []
   const owners: TakenMany['owners'] = []
@@ -893,11 +933,14 @@ export const takeTasks = (
   const known = new Set<string>()
   for (const ref of refs) {
     if (skip(ref)) { refused.push(ref); continue }
-    const one = takeTask(text, ref, now, s, observations, staleMs, gone)
+    // With the rows as the page drew them, a row is taken only while it reads exactly so (#2499).
+    const shown = drawn?.get(ref)
+    const one = drawn === undefined ? takeTask(text, ref, now, s, observations, staleMs, gone) : shown === undefined ? null : takeRow(text, ref, shown, now, s, observations, staleMs, gone)
     if (one === null) { missed.push(ref); continue }
-    // A hand-kept row is found by its line and title alone: only a finished one is taken, so an open namesake that moved onto
-    // the line since the page drew it stays (review of #2512).
-    const found = ref.session === null && one.span !== undefined ? parseProgress(['## row', ...lines.slice(one.span.start, one.span.end + 1)].join('\n'))[0]?.tasks[0] : null
+    // A hand-kept row is taken only while it is finished, as the whole file reads it (a comment opened above its heading
+    // can close on the heading's line), so an open namesake that moved onto the line since the page drew it stays.
+    const span = one.span
+    const found = ref.session === null && span !== undefined ? tasks.find(task => task.auto === null && task.line >= span.start && task.line <= span.end) : null
     if (found === undefined || found !== null && !isTaskComplete(found)) { missed.push(ref); continue }
     taken.push(ref)
     const named = one.spans ?? (one.span === undefined ? [] : [one.span])
