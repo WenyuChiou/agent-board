@@ -10330,6 +10330,21 @@ test('Antigravity reads only a current closing question from a bounded transcrip
   assert.ok(!readFileSync(f.progress, 'utf8').includes('SYNTHETIC-PRIVATE'))
 }))
 
+test('Antigravity: a closing summary that names its [?] step adds no new question (#2498)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const id = 'synthetic-agy-quoted-step'
+  const file = join(f.home, '.gemini', 'antigravity', 'brain', id, 'transcript.jsonl')
+  const user = { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Continue.' }
+  const reply = { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.' }
+  f.save(file, [user, reply].map(entry => JSON.stringify(entry)).join('\n') + '\n')
+  const record = () => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`antigravity:${id}`).digest('hex') + '.json'), 'utf8'))
+  assert.equal(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'], { conversationId: id, transcriptPath: file }).status, 0)
+  assert.equal(record().state, 'waiting')
+  assert.equal(record().asked, undefined)
+  assert.ok(!record().steps.some(step => step.startsWith('- [?]')), record().steps.join('\n'))
+  assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /\] Cats|- \[\?\]/)
+}))
+
 test('Antigravity closing question refuses transcripts outside the hook conversation folder (#1467)', () => fixture(f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const user = { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Synthetic question prompt' }

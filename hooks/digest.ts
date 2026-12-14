@@ -227,6 +227,12 @@ const isQuoted = (line: string, mark: number): boolean => {
   })
 }
 
+// A progress step's mark (`- [?] Cats or dogs?`). At the start of a line it only marks the step:
+// the words after it are the line. Inside a line it quotes a step, and its `?` or `!` neither
+// asks nor ends a sentence (#2498).
+const LEAD_STEP_MARK = /^\[[ xX~?？!！>-]\]\s+/
+const STEP_MARK = /\[[?？!！]\]/g
+
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
   // A straight quote in code (`name"`) is a character the reply shows, not a quotation: it stands
@@ -237,12 +243,12 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   if (last === undefined) return null
   const lines = last
     .split(/\r?\n/)
-    .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')).trim())
+    .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(LEAD_STEP_MARK, '')).trim())
     .filter(line => line !== '')
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []
-  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
+  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`).replace(STEP_MARK, '\u0002')
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -260,6 +266,9 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
   if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
+  // A sentence that names a step by its mark (`… waiting (- [?] Cats or dogs?) → done.`) tells
+  // about the board's steps; it puts nothing to the person (#2498).
+  if (sentence[0].includes('\u0002')) return null
   const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.

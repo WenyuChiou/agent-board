@@ -1844,6 +1844,18 @@ test('a reply that quotes its earlier question asks nothing (#1273)', () => {
   expect(lastQuestion("Is it Alice's row or Bob's row?")).toBe("Is it Alice's row or Bob's row?")
 })
 
+test('a reply that names a [?] step inside a sentence asks nothing, and a step mark is never part of a question (#2498)', () => {
+  expect(lastQuestion('Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.')).toBeNull()
+  expect(lastQuestion('The step - [?] Cats or dogs? is answered.')).toBeNull()
+  expect(lastQuestion('我把任務從 working 改成 waiting（- [？] 貓還是狗？）再改成 done。')).toBeNull()
+  expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBeNull()
+  // A line that is itself the step asks its own words, without the mark.
+  expect(lastQuestion('Done.\n\n- [?] Cats or dogs?')).toBe('Cats or dogs?')
+  expect(lastQuestion('[?] Cats or dogs?')).toBe('Cats or dogs?')
+  // A later sentence still asks.
+  expect(lastQuestion('Moved (- [?] Cats or dogs?) to done. Ship it?')).toBe('Ship it?')
+})
+
 test('a lone straight quote, such as an inch mark, is a literal character, and the question still asks (#1273)', () => {
   expect(lastQuestion('Should I use a 12" shelf?')).toBe('Should I use a 12" shelf?')
   expect(lastQuestion('Should I escape `"` in the output?')).toBe('Should I escape " in the output?')
