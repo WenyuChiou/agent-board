@@ -919,6 +919,7 @@ export const EN: Strings = {
   approvalDenyWhy: 'Deny and say why',
   approvalReasonPlaceholder: 'Why: the agent reads this',
   approvalSendDeny: 'Send the denial',
+  approvalReasonTooLong: (length: number, max: number): string => `Not sent: your reason is ${length} characters, and the limit is ${max}. Shorten it and send again.`,
   approvalSubagent: 'A sub-agent asks',
   approvalShowing: 'Showing it on the board…',
   approvalAskedInWindow: 'Asked in its window: answer it there.',
