@@ -583,6 +583,8 @@ export const ZH_TW = {
   tidyNothing: '沒有可以封存的。做完的工作會馬上封存；停掉的對話要 3 天沒動靜才會；這個對話自己的區塊不會封存。',
   tidyScheduledNothing: '目前沒有可封存的項目；已完成的任務在完成 3 天後可封存。',
   tidyMoved: (n: number): string => `封存了 ${n} 個任務。`,
+  archiveShownTooMany: (limit: number): string => `一次最多封存 ${limit} 個任務；請先縮小範圍（例如選一個專案），尚未封存任何任務。`,
+  archiveRowStayed: (title: string, why: string): string => `「${title}」沒有封存：${why}`,
   tidyBulk: '批次封存',
   tidyStopped: '已停掉的對話',
   tidyAgent: '某個 agent',

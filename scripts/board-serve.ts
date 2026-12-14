@@ -83,7 +83,7 @@ export type ServeOptions = {
   // Every finished task to the archive now: the line to show.
   tidy: () => string
   // The rows a Done section shows, archived together under one Undo offer (#2499).
-  archiveMany?: (actions: BoardAction[]) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
+  archiveMany?: (rows: ReadonlyArray<() => { action: BoardAction } | { title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -151,6 +151,8 @@ type Result = { ok: boolean; note: string }
 const isWindows = process.platform === 'win32'
 
 const MAX_BODY = 64 * 1024
+// The most rows one press of a Done section's archive icon takes (#2499).
+const ARCHIVE_SHOWN_LIMIT = 500
 // The page on the local network stops after this long without a request from it, so an
 // address a phone was given does not stay open for the page's whole life.
 const LAN_IDLE = 10 * 60 * 1000
@@ -1610,16 +1612,21 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/archive-shown') {
         if (o.archiveMany === undefined) return json(res, 400, { note: o.s.pressFailed })
         // Only the rows the page drew, each checked against its fingerprint like a single Archive press.
-        const rows = Array.isArray(body.rows) ? body.rows.slice(0, 500) : []
-        const view = o.view()
-        const items = boardItems(view, o.pending(), true, false, true)
-        const actions = rows.flatMap(row => {
+        // A selection over the limit is refused whole: nothing is written for a part of it.
+        const rows: unknown[] = Array.isArray(body.rows) ? body.rows : []
+        if (rows.length > ARCHIVE_SHOWN_LIMIT) return json(res, 413, { ok: false, note: o.s.archiveShownTooMany(ARCHIVE_SHOWN_LIMIT) })
+        // Each row is resolved again right before it is archived, against the file as the rows before it left it.
+        const resolved = rows.map(row => () => {
           const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
+          const view = o.view()
+          const items = boardItems(view, o.pending(), true, false, true)
           const action = serveAction(items, { key: text(one.key), type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, view.hidden.map(item => item.hideKey))
-          return action.type === 'archive' ? [action] : []
+          if (action.type === 'archive') return { action }
+          const named = items.find(item => item.type === 'row' && item.row.key === text(one.key))
+          return { title: named?.type === 'row' ? named.row.title : text(one.key), note: action.type === 'refuse' ? action.note : o.s.archiveGone }
         })
-        if (actions.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
-        const result = o.archiveMany(actions)
+        if (resolved.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(resolved)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {

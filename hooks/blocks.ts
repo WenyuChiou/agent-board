@@ -528,11 +528,15 @@ export const confirmMatches = (text: string, ref: ConfirmRef, s: Strings = ZH_TW
 
 export type ConfirmedTask = { text: string; ref: ConfirmRef; entries: Array<Omit<JournalEntry, 'at'>>; auto: ProgressTask['auto']; span: { start: number; end: number } }
 
-export const manualTaskLast = (lines: readonly string[], seen: readonly string[], at: number): number => {
+// The lines that close a block: only a closing line that matches an open block ends a hand-kept task above it, as
+// the parser reads it; a stray one (no opening line, or another session's) is part of the task around it (#2500).
+export const closingLinesOf = (lines: readonly string[]): ReadonlySet<number> => new Set(scanBlocks(lines).filter(span => span.isClosed).map(span => span.end))
+
+export const manualTaskLast = (lines: readonly string[], seen: readonly string[], at: number, closers: ReadonlySet<number> = closingLinesOf(lines)): number => {
   let end = at
   for (let index = at + 1; index < lines.length; index += 1) {
     const line = seen[index] ?? ''
-    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || AUTO_END.test(line)) break
+    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || closers.has(index)) break
     if ((lines[index] ?? '').trim() !== '') end = index
   }
   return end
@@ -745,14 +749,13 @@ export const takeManualDone = (
   const spans: BlockSpan[] = []
   const entries: string[] = []
   const keys: string[] = []
+  const blocks = scanBlocks(lines)
+  const closers = closingLinesOf(lines)
   for (const { project, task, key, at } of manualDoneTasks(parseProgress(text), now, seenAt, isNow)) {
-    let end = task.line
-    for (let index = task.line + 1; index < lines.length; index += 1) {
-      const line = seen[index] ?? ''
-      // A block's closing line ends the task: it belongs to its opening line, never to a hand-kept task above it.
-      if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || AUTO_END.test(line)) break
-      if ((lines[index] ?? '').trim() !== '') end = index
-    }
+    // A task written between a block's markers goes only with its block: archived whole or not at all (#2500).
+    if (blocks.some(block => task.line >= block.start && task.line <= block.end)) continue
+    // A block's closing line ends the task: it belongs to its opening line, never to a hand-kept task above it.
+    let end = manualTaskLast(lines, seen, task.line, closers)
     const last = end
     // The blank lines after it go too, so the next task moves up into its place.
     while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1

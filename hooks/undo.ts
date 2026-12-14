@@ -1,4 +1,4 @@
-import { type BlockSpan, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
+import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
 import { readable } from './parse'
 import { sha256 } from './sha256'
 
@@ -37,13 +37,13 @@ const sectionItemStarts = (lines: readonly string[], seen: readonly string[], se
 }
 const manualRangesIn = (lines: readonly string[], seen: readonly string[], sec: Sec | undefined) => {
   if (sec === undefined) return []
-  const spans = scanBlocks(lines), slots: Array<{ start: number; end: number; heading: string }> = []
+  const spans = scanBlocks(lines), closers = closingLinesOf(lines), slots: Array<{ start: number; end: number; heading: string }> = []
   for (let i = sec.heading + 1; i < sec.end;) {
     const owned = spans.find(s => i >= s.start && i <= s.end)
     if (owned !== undefined) { i = owned.end + 1; continue }
     const heading = TASK.exec(seen[i] ?? '')?.[1]
     if (heading === undefined) { i += 1; continue }
-    const last = Math.min(manualTaskLast(lines, seen, i), sec.end - 1); slots.push({ start: i, end: last, heading }); i = last + 1
+    const last = Math.min(manualTaskLast(lines, seen, i, closers), sec.end - 1); slots.push({ start: i, end: last, heading }); i = last + 1
   }
   return slots
 }

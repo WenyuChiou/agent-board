@@ -1712,8 +1712,29 @@ const undoJournal = (added: Map<string, number>, journal: string, writesBefore: 
 }
 
 // Only the latest Confirm done or Archive press in this server process can be undone (#566).
-let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal' } | null = null
+let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal'; archiveFrom?: number } | null = null
 const undoProject = (text: string, project: string): string => project === s.uncategorized && sectionOfProject(seenOf(linesOf(text)), project) === null ? '' : project
+
+// The archive files a press (or a chain of presses) wrote to, newest press first: each undoes its own entries.
+const archiveStepsOf = (record: UndoRecord): UndoRecord[] => {
+  const steps: UndoRecord[] = []
+  for (let one: UndoRecord | undefined = record; one !== undefined; one = one.twinNext) if (one.kind === 'archive' && one.archiveFile !== undefined && one.archiveEntries.length > 0) steps.push(one)
+  return steps
+}
+
+// Every archive file a press touched still holds exactly the entries it wrote, where it wrote them, in the order
+// the presses are undone (a file two presses wrote to is checked as the first undo leaves it).
+const archiveUndoable = (record: UndoRecord): boolean => {
+  const files = new Map<string, string>()
+  for (const step of archiveStepsOf(record)) {
+    try {
+      const done = applyArchiveUndo(files.get(step.archiveFile!) ?? read(step.archiveFile!), step, s.archiveTitle)
+      if (!done.ok) return false
+      files.set(step.archiveFile!, done.text)
+    } catch { return false }
+  }
+  return true
+}
 
 const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?: boolean } => {
   const entry = lastUndo
@@ -1726,7 +1747,7 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
     const wrote = rewrite(path, current => {
       const reverted = applyUndo(current, record)
       if (!reverted.ok) { reason = reverted.reason; return null }
-      if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0 && !applyArchiveUndo(read(record.archiveFile), record, s.archiveTitle).ok) {
+      if (!archiveUndoable(record)) {
         reason = 'changed'
         return null
       }
@@ -1734,11 +1755,15 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
     })
     if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? s.undoChanged : s.boardWriteFailed }
   }
-  const failStage = (stage: 'archive' | 'journal') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
-  if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0) {
-    try {
-      if (rewrite(record.archiveFile, past => { const c = applyArchiveUndo(past, record, s.archiveTitle); return c.ok ? c.text : null }) === null) return failStage('archive')
-    } catch { return failStage('archive') }
+  const failStage = (stage: 'archive' | 'journal', archiveFrom = 0) => { lastUndo = { ...entry, stage, archiveFrom }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
+  if (record.kind === 'archive') {
+    const steps = archiveStepsOf(record)
+    for (let at = entry.archiveFrom ?? 0; at < steps.length; at += 1) {
+      const step = steps[at]!
+      try {
+        if (rewrite(step.archiveFile!, past => { const c = applyArchiveUndo(past, step, s.archiveTitle); return c.ok ? c.text : null }) === null) return failStage('archive', at)
+      } catch { return failStage('archive', at) }
+    }
   } else if (record.kind === 'done' && record.journalFile !== undefined && record.journalLines.length > 0) {
     try { undoJournal(new Map(record.journalLines), record.journalFile, writes) } catch { return failStage('journal') }
   }
@@ -1747,30 +1772,42 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
 }
 
 // The rows a Done section shows, archived one by one with the single Archive press and offered back as one Undo:
-// each press's record is chained behind the last (twinNext), and the archive file's entries go on the head (#2499).
-const archiveMany = (actions: BoardAction[]): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
+// each press's record is chained behind the last (twinNext) and keeps its own archive file and entry positions, so
+// Undo refuses what a single press's Undo refuses (#2499). Each row is resolved again against the file as the rows
+// before it left it, so a later row never lands on another task through a moved line. A row that stays is named.
+const archiveMany = (next: ReadonlyArray<() => { action: BoardAction } | { title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
   const failed = [s.boardWriteFailed, s.archiveGone, s.questionRetentionFailed, s.boardLineChanged, s.archiveLive, s.pressNothing]
   const records: UndoRecord[] = []
+  const stayed: string[] = []
   let moved = 0
   let isUndoable = true
-  for (const action of actions) {
-    const note = act(action)
-    if (failed.includes(note)) continue
-    moved += 1
-    if (lastUndo === null) isUndoable = false
-    else records.push(lastUndo.record)
+  for (const resolve of next) {
+    let title = ''
+    try {
+      const answer = resolve()
+      if ('note' in answer) { stayed.push(s.archiveRowStayed(answer.title, answer.note)); continue }
+      title = answer.action.type === 'archive' ? answer.action.title : ''
+      const note = act(answer.action)
+      if (failed.includes(note)) { stayed.push(s.archiveRowStayed(title, note)); continue }
+      moved += 1
+      if (lastUndo === null) isUndoable = false
+      else records.push(lastUndo.record)
+    } catch {
+      // The rows before it moved and keep their Undo; this one is named as not archived.
+      stayed.push(s.archiveRowStayed(title, s.boardWriteFailed))
+    }
   }
   lastUndo = null
-  if (moved === 0) return { ok: false, note: s.archiveGone }
-  const files = new Set(records.map(one => one.archiveFile ?? ''))
-  if (!isUndoable || records.length !== moved || files.size !== 1) return { ok: true, note: s.tidyMoved(moved) }
+  if (moved === 0) return { ok: false, note: stayed.length > 0 ? stayed.join(' ') : s.archiveGone }
+  const note = [s.tidyMoved(moved), ...stayed].join(' ')
+  if (!isUndoable || records.length !== moved) return { ok: true, note }
   // The last press's chain comes first and each earlier press's chain is appended at its tail, so no
   // press loses the links of its own (a twin pair's blocks are one press with several records).
   const linkAfter = (chain: UndoRecord, rest: UndoRecord | undefined): UndoRecord => rest === undefined ? chain : { ...chain, twinNext: chain.twinNext === undefined ? rest : linkAfter(chain.twinNext, rest) }
   const chained = records.reduce<UndoRecord | undefined>((rest, one) => linkAfter(one, rest), undefined)!
   const token = randomUUID()
-  lastUndo = { token, record: { ...chained, archiveEntries: records.flatMap(one => one.archiveEntries), archiveTargets: [] } }
-  return { ok: true, note: s.tidyMoved(moved), canUndo: true, undoToken: token }
+  lastUndo = { token, record: chained }
+  return { ok: true, note, canUndo: true, undoToken: token }
 }
 
 // What a key's action does to the files, and the line the board shows after it.
