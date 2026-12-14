@@ -29,14 +29,15 @@ const field = (lines: readonly string[], key: string): string => {
 // case or the question mark, for each quote holding a question mark.
 const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"\n]*[?？][^"\n]*)"/g
 const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toLowerCase()
-// Words before a quote that put it to the person (`Please answer “Red or blue?”`, `請選「A 還是 B？」`):
-// that quote is asked, not told about.
-const PUTS_TO_YOU = /\b(?:please|answer|pick|choose|reply|tell me|let me know)\b|請|请|回答|回覆|回复|選|选|告訴我|告诉我/i
+// A sentence that opens by putting the quote to the person (`Please answer “Red or blue?”`,
+// `請選「A 還是 B？」`): that quote is asked, not told about. A report that only names an answer
+// (`Code tab b 等你回答「Red or blue?」`, `b is waiting for you to answer "…"`) does not open so.
+const PUTS_TO_YOU = /^\s*(?:please\b|(?:can|could|would) you\b|(?:answer|pick|choose|reply|tell me|let me know)\b|請|请|(?:你|您)?(?:能|可以|可不可以)?(?:回答|回覆|回复|選|选|告訴我|告诉我))/i
 const leadPutsToYou = (before: string): boolean => PUTS_TO_YOU.test(before.replace(/^[\s\S]*[.。!！?？\n]/, ''))
 // Whether the words before the quote that holds the question mark at `mark` put it to the person.
 const putsToYou = (line: string, mark: number): boolean => {
   const before = line.slice(0, mark)
-  const open = Math.max(...['「', '『', '“', '"'].map(one => before.lastIndexOf(one)))
+  const open = Math.max(...['「', '『', '“', '"', "'"].map(one => before.lastIndexOf(one)))
   return open >= 0 && leadPutsToYou(line.slice(0, open))
 }
 const quotedQuestions = (reply: string): string[] =>
