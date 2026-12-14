@@ -678,3 +678,48 @@ test('the board takes a message typed on a Done row and hands it to the live con
   assert.equal(action.type, 'message')
   assert.equal(action.connection.id, 'c-done')
 })
+
+// Review of #2515 (round 1): a Done row offers a send only while its session is alive and no other row of it says otherwise.
+const doneViewOf = (source, connections, { gone = new Set() } = {}) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN, [], {}, undefined, undefined, undefined, undefined, undefined, STALE_MS, undefined, gone)
+  return { view, model: serveModel(view, [], EN, new Set(), false, { connections, messages: [] }, false, GROUP) }
+}
+const typedOn = (view, card, connection, session) => serveAction(boardItems(view, [], true, false, true), { key: card.key, type: 'message', text: 'Next: use green', session, asked: '', fp: card.fp, connection: connection.id, turn: connection.turn }, EN, false, [connection], true)
+
+test('review of #2515: a Done row of a session the process check found gone, or one stale, reads no state and takes no message (#2504)', () => {
+  const extraAttrs = `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}`
+  const steps = ['- [x] Read', '- [x] Blue or green?']
+  const gone = block({ agent: 'claude', session: 'c1000002', ageMin: 2, title: 'Pick a colour', steps, extraAttrs })
+  const stale = block({ agent: 'claude', session: 'c1000003', ageMin: STALE_MS / MIN + 5, title: 'Pick a shade', steps })
+  for (const [source, session, options] of [[gone, 'c1000002', { gone: new Set([blockKey(parseProgress(gone)[0].tasks[0].auto)]) }], [stale, 'c1000003', {}]]) {
+    const connection = { ...claudeConnection, id: `c-${session}`, session }
+    const { view, model } = doneViewOf(source, [connection], options)
+    assert.equal(sessionState(view, 'claude', session), undefined, session)
+    const [card] = model.finished
+    assert.equal(card.send, undefined, session)
+    assert.notEqual(typedOn(view, card, connection, session).type, 'message', session)
+  }
+})
+
+test('review of #2515: a Done row is not read as idle while another Done row of the same session is working (#2504)', () => {
+  const steps = ['- [x] Read', '- [x] Count the lines']
+  const source = block({ agent: 'claude', session: 'c1000004', state: 'waiting', ageMin: 2, title: 'First', steps })
+    + block({ project: 'other', agent: 'claude', session: 'c1000004', state: 'working', ageMin: 1, title: 'Second', steps })
+  const connection = { ...claudeConnection, id: 'c-twin', session: 'c1000004' }
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(model.finished.length, 2)
+  assert.equal(sessionState(view, 'claude', 'c1000004'), undefined)
+  for (const card of model.finished) {
+    assert.equal(card.send, undefined, card.title)
+    assert.notEqual(typedOn(view, card, connection, 'c1000004').type, 'message', card.title)
+  }
+})
+
+test('review of #2515: a Done row that can be sent to says how the message will arrive, as an idle row does (#2504)', async () => {
+  const model = doneModelWith(idleClaudeDone)
+  const [card] = model.finished
+  assert.ok(card.lineText)
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
+  assert.ok(dom.node('board').readText.includes(card.lineText), 'the route line is on the page')
+})
