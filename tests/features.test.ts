@@ -6041,3 +6041,30 @@ test('a 0.25.1 file keeps every trailer byte-identical', () => {
   expect(trailers(added)).toEqual(trailers(file))
   expect(trailers(file).length).toBe(2)
 })
+
+test('a [?] quoted inside a sentence of the closing message is not a question', () => {
+  const line = 'Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.'
+  expect(lastQuestionInProse(line, true)).toBe(null)
+  expect(lastQuestion(line, true)).toBe(null)
+  expect(lastQuestionInProse('Cats or dogs? (either is fine)', true)).toBe('Cats or dogs?')
+  expect(lastQuestionInProse('Pick one (cats or dogs?)', true)).toBe('Pick one (cats or dogs?)')
+  expect(lastQuestionInProse('- [?] Cats or dogs?', true)).toBe('Cats or dogs?')
+})
+
+test('a summary ASK that only repeats a question the turn quoted adds no question step', () => {
+  const reply = 'Code tab測試對話正在等 「Red or blue?」 出現在看板上。'
+  const digest = parseDigest('TITLE: watch\nDONE: 記錄PASS結果\nASK: 看板上的 Red or blue? 等你回答', reply)!
+  expect(digest.ask).toBe('')
+  expect(applyDigest(emptyMirror('a1b2c3d4', 'app', NOW), digest, NOW).tasks.filter(one => one.waiting === 'you')).toEqual([])
+  expect(parseDigest('TITLE: watch\nASK: Red or blue?', 'Please pick.')?.ask).toBe('Red or blue?')
+})
+
+test('a button label never takes the Chinese words in front of the choice', () => {
+  expect(guessBinding('p', '看板上的 Red or blue?', '')?.options).toEqual(['Red', 'blue'])
+})
+
+test('the same finished step is not written twice in a row by a summary', () => {
+  const digest = parseDigest('TITLE: watch\nDONE: 記錄PASS結果')!
+  const twice = applyDigest(applyDigest(emptyMirror('a1b2c3d4', 'app', NOW), digest, NOW), digest, NOW + 1)
+  expect(twice.tasks.filter(one => one.status === 'completed').map(one => one.subject)).toEqual(['記錄PASS結果'])
+})

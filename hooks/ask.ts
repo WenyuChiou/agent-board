@@ -102,9 +102,12 @@ const stripQuestionFrame = (lead: string): string => {
 }
 
 // The lead-in goes whole: 是否要用 and 要不要 never leave 否要用 or 不要 on the first button.
+// A Chinese phrase ending in 的 before one Latin word (`看板上的 Red`) is the words around the choice, not
+// the choice (#2502).
 const firstOption = (text: string): string =>
   stripQuestionFrame(text)
     .replace(/^(?:請問|请问)?\s*(?:你|您)?\s*(?:是否要用|是否要|要不要用|想要用|想用|要用|選擇|选择|是否|要不要|想要|要|用|選|选|是)\s*/, '')
+    .replace(/^[㐀-鿿][^\s]*的\s+(?=[^\s㐀-鿿]+$)/, '')
     .trim()
 
 // Options are parallel: when the first is one word, the words after the last option's first word and a

@@ -26,14 +26,27 @@ const field = (lines: readonly string[], key: string): string => {
 }
 
 // The model's five lines; null when none of them came back.
-export const parseDigest = (answer: string): Digest | null => {
+// The quoted questions in a reply (`「Red or blue?」`, `"Ship it?"`): a question it tells about.
+const QUOTED = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"]*[?？][^"]*)"/g
+const quotesAsk = (reply: string, ask: string): boolean =>
+  [...reply.matchAll(QUOTED)].some(found => {
+    const quoted = (found[1] ?? found[2] ?? found[3] ?? found[4] ?? '').replace(/\s+/g, ' ').trim()
+    return quoted !== '' && ask.replace(/\s+/g, ' ').includes(quoted)
+  })
+
+// The model's five lines; null when none of them came back. `reply` is the turn's own last
+// message: an ASK that only repeats a question that message quotes asks nothing (#2502).
+export const parseDigest = (answer: string, reply = ''): Digest | null => {
   const lines = answer.split(/\r?\n/)
   const title = field(lines, 'TITLE')
   const context = field(lines, 'CONTEXT')
   const done = field(lines, 'DONE')
   const next = field(lines, 'NEXT')
   const normalized = normalizeReplyValue(field(lines, 'ASK'))
-  const ask = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
+  // An ASK that is not structured goes through the same quoted-question check as prose does: a
+  // question mark inside a quote or a bracket is a question told about (#2502).
+  const askText = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
+  const ask = /[?？]/.test(askText) && !normalized.isStructured && (lastQuestionInProse(askText, true) === null || (lastQuestion(reply, true) === null && quotesAsk(reply, askText))) ? '' : askText
   const handoffTo = field(lines, 'HANDOFF').replace(/\s+/g, ' ').trim()
   if ([title, context, done, next, ask].every(value => value === '')) return null
   const split = ask.search(/\s[—–-]{1,2}\s/)
@@ -227,6 +240,29 @@ const isQuoted = (line: string, mark: number): boolean => {
   })
 }
 
+// The `[?]` that marks a waiting step in the board's own block.
+const WAIT_MARK = /\[\?\]/g
+// A question mark inside brackets that the sentence goes on after (`through waiting (- [?] Cats or
+// dogs?) → done.`) is a remark about the text, not a question put to the person (#2498). Brackets
+// that close the sentence (`Ship it (or wait?)`) still ask.
+const isParenthetical = (line: string, mark: number): boolean => {
+  const open: number[] = []
+  for (let i = 0; i < mark; i += 1) {
+    const char = line[i] ?? ''
+    if (char === '(' || char === '（') open.push(i)
+    else if (char === ')' || char === '）') open.pop()
+  }
+  if (open.length === 0) return false
+  let depth = open.length
+  for (let i = mark + 1; i < line.length; i += 1) {
+    const char = line[i] ?? ''
+    if (char === '(' || char === '（') depth += 1
+    else if ((char === ')' || char === '）') && --depth < open.length) return /[\p{L}\p{N}]/u.test(line.slice(i + 1))
+  }
+
+  return false
+}
+
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
   // A straight quote in code (`name"`) is a character the reply shows, not a quotation: it stands
@@ -237,12 +273,14 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   if (last === undefined) return null
   const lines = last
     .split(/\r?\n/)
-    .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')).trim())
+    .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX~?>!-]\]\s*)?/, '')).trim())
     .filter(line => line !== '')
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []
-  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
+  // A `[?]` step marker quoted in a sentence (`(- [?] Cats or dogs?)`) is no question mark either:
+  // hidden the same way, so the question never starts at its closing bracket (#2498).
+  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`).replace(WAIT_MARK, mark => `\u0000${links.push(mark) - 1}\u0000`)
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -260,6 +298,7 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
   if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
+  if (isParenthetical(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
   const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
@@ -304,7 +343,10 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     seq += 1
     return `t${seq}`
   }
-  const finished = digest.done === '' ? done : [...done, task(id(), digest.done, 'completed', null)]
+  // The same finished step twice in a row is one step: a later summary of the same turn, or of
+  // its follow-up, names the work again (#2502).
+  const isRepeat = (done.at(-1)?.subject ?? '').replace(/\s+/g, ' ').trim() === digest.done.replace(/\s+/g, ' ').trim()
+  const finished = digest.done === '' || isRepeat ? done : [...done, task(id(), digest.done, 'completed', null)]
   // The ask step is a new producer ask with a revision of its own, as markAsked gives one:
   // a later digest asking the same words, even under a reused id, is told apart from it,
   // so a press on this question's card never answers that one (#2106).
