@@ -108,27 +108,21 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
     if (held === undefined) bySession.set(id, [one])
     else held.push(one)
   }
-  // A session's state is one vote over all its rows (#2504). Each Done row names its session in `doneOf` and says in `doneState` what
-  // its block last said: a Done row at work votes `working`, so it takes a state away from live rows that read otherwise; a Done row
-  // of an idle, alive session gives `idle` only when no live row names the session and every Done row of it is such a row. Any other
-  // Done row (finished, ended, stale, gone) adds nothing beside a live row, and alone leaves the session with no state.
-  const doneVotes = new Map<string, { isIdle: boolean; isWorking: boolean }>()
+  // A Done row names its session in `doneOf`, not as a live row, and says `doneState: 'idle'` only when its block waits, is alive and
+  // is the only block that names the session (#2504). So a session with live rows reads only them, as before, and a session with
+  // none reads idle only when every Done row of it says so; any other Done row leaves it with no state.
+  const doneIdle = new Map<string, boolean>()
   for (const one of view.doneRows ?? []) {
     if (one.doneOf === undefined) continue
     const key = `${one.agent || 'claude'}\n${one.doneOf}`
-    const held = doneVotes.get(key) ?? { isIdle: true, isWorking: false }
-    doneVotes.set(key, { isIdle: held.isIdle && one.doneState === 'idle', isWorking: held.isWorking || one.doneState === 'working' })
+    doneIdle.set(key, (doneIdle.get(key) ?? true) && one.doneState === 'idle')
   }
   return (agent, session) => {
     const key = `${agent || 'claude'}\n${session}`
-    const done = doneVotes.get(key)
-    const live = bySession.get(key) ?? []
-    if (live.length === 0) return done?.isIdle === true ? 'idle' : undefined
-    const states: RowState[] = [
+    const states = (bySession.get(key) ?? [])
       // A task row has steps; a question has only the state its session was in when it asked.
-      ...live.map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true)),
-      ...(done?.isWorking === true ? ['working' as const] : []),
-    ]
+      .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
+    if (states.length === 0) return doneIdle.get(key) === true ? 'idle' : undefined
     return states.every(state => state === states[0]) ? states[0] : undefined
   }
 }

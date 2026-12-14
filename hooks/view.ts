@@ -176,9 +176,10 @@ export type TaskRow = {
   nativeSession?: string
   // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
   doneOf?: string
-  // What the Done row's block last said of that session: idle (state=waiting, alive: neither stale nor its process gone) or at
-  // work; absent otherwise. serve.ts counts it in the session's one state, and sends from a Done row only when that state is idle.
-  doneState?: 'idle' | 'working'
+  // idle when the Done row's block waits (state=waiting), is alive (neither stale nor its process gone) and is the only block of
+  // its agent that names the session; absent otherwise. serve.ts reads it only for a session with no live row, and sends from a
+  // Done row only when the session reads idle.
+  doneState?: 'idle'
   at?: number
   dir?: string | null
   key: string
@@ -965,6 +966,21 @@ export const buildView = (
   // card had been hidden. Only buildView's second pass passes these.
   alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
+  // How many blocks of one agent name each session id, as its block id or its full id, counted before the fold below drops a
+  // twin or a run and before a quiet block reads as ended (#2504): a Done row speaks for its session only when its block is the
+  // only one that names it.
+  const blocksNaming = new Map<string, number>()
+  for (const project of projects) {
+    for (const task of project.tasks) {
+      if (task.auto === null) continue
+      for (const id of new Set([task.auto.resume, task.auto.session])) {
+        if (id === null) continue
+        const named = `${task.auto.agent}\n${id}`
+        blocksNaming.set(named, (blocksNaming.get(named) ?? 0) + 1)
+      }
+    }
+  }
+  const isOnlyBlock = (auto: ProgressAuto): boolean => [auto.resume, auto.session].every(id => id === null || blocksNaming.get(`${auto.agent}\n${id}`) === 1)
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.
   const folded = foldRuns(projects, { now, staleMs, gone, seen })
@@ -1544,10 +1560,10 @@ export const buildView = (
       }
 
       if (isDoneRow) {
-        // A Done row names its session as doneOf, never as nativeSession, so it is not a live row; its block's word on the session
-        // is doneState (#2504): idle while it waits and is alive, working while the row is still read as at work.
+        // A Done row names its session as doneOf, never as nativeSession, so it is not a live row. It says the session is idle
+        // (doneState) only while its block waits, is alive, and is the only block that names the session (#2504); else nothing.
         const { nativeSession, ...doneRow } = row
-        const doneState = isGone ? undefined : task.auto?.state === 'waiting' ? 'idle' as const : auto === 'working' ? 'working' as const : undefined
+        const doneState = !isGone && task.auto !== null && task.auto.state === 'waiting' && isOnlyBlock(task.auto) ? 'idle' as const : undefined
         doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(doneState === undefined ? {} : { doneState }) })
         continue
       }
