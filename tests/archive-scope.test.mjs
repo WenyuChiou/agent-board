@@ -62,12 +62,12 @@ fs.renameSync = function (from, to, ...rest) {
   if (fault && realExists(fault)) {
     let name = ''
     try { name = JSON.parse(realRead(fault, 'utf8')).name } catch {}
-    let replaceWith
-    try { replaceWith = JSON.parse(realRead(fault, 'utf8')).replaceWith } catch {}
+    let replaceWith, into
+    try { ({ replaceWith, into } = JSON.parse(realRead(fault, 'utf8'))) } catch {}
     if (name && basename(String(to)) === name) {
       try { realUnlink(fault) } catch {}
-      // Another writer's file lands right after the replace, before it is read back.
-      if (typeof replaceWith === 'string') realWrite(String(to), replaceWith)
+      // Another writer's file lands right after the replace, before it is read back: in the replaced file, or in \`into\`.
+      if (typeof replaceWith === 'string') realWrite(typeof into === 'string' ? into : String(to), replaceWith)
       else broken = String(to)
     }
   }
@@ -129,8 +129,9 @@ const startBoard = async (initial, options = {}) => {
   }
   // The next replace of `name` is read back with an error, once (an injected disk fault after the rename went through).
   const failReadBack = name => writeFileSync(faultFile, JSON.stringify({ name }))
-  // The next replace of `name` is followed at once by another writer's `text`, before the board reads it back.
-  const writeAfter = (name, text) => writeFileSync(faultFile, JSON.stringify({ name, replaceWith: text }))
+  // The next replace of `name` is followed at once by another writer's `text`, before the board reads it back. With `into`,
+  // the other writer writes that file instead: after the archive is written, the progress file changes before it is replaced.
+  const writeAfter = (name, text, into) => writeFileSync(faultFile, JSON.stringify({ name, replaceWith: text, ...(into === undefined ? {} : { into }) }))
   const renamesOf = name => (existsSync(renameLog) ? readFileSync(renameLog, 'utf8').split('\n') : []).filter(one => one === name).length
   const rowsOf = async title => {
     const model = (await call('GET', '/api/board?shelves=all')).json().model
@@ -456,21 +457,161 @@ test('review of #2512: a finished row archives though an unselected namesake in 
   } finally { await board.close() }
 })
 
-test('review of #2512: when another writer puts one row back before the read-back, Undo never takes out an archive entry it does not put back (#2499)', { timeout: 40_000 }, async () => {
-  const initial = '# Progress\n\n## alpha\n### A\n- [x] row a\n\n### B\n- [x] row b\n\n### C\n- [ ] still open\n'
-  const board = await startBoard(initial, { faults: true })
+// Review of #2512, round 5: one press is one transaction. A row is the exact text the page drew; entries an earlier try of
+// the press appended for rows it no longer takes come back out; once the progress file is replaced the press takes nothing
+// more; and Undo puts back exactly the pass that was written.
+const TWO_ROWS = '# Progress\n\n## alpha\n### A\n- [x] row a\n\n### B\n- [x] row b\n\n### C\n- [ ] still open\n'
+const finishedRows = async (board, ...titles) => keyed((await Promise.all(titles.map(title => finishedOf(board, title)))).flat())
+const stayedNote = (note, title) => assert.ok(note.includes(`“${title}” was not archived`), note)
+
+test('a row edited between the archive append and the progress replace stays, and its first entry is taken back out (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(TWO_ROWS, { faults: true })
   try {
-    const rows = [...await finishedOf(board, 'A'), ...await finishedOf(board, 'B')]
+    const rows = await finishedRows(board, 'A', 'B')
     assert.equal(rows.length, 2)
-    // Right after the board's replace, another writer's file puts A back (B stays out).
-    board.writeAfter('progress.md', '# Progress\n\n## alpha\n### A\n- [x] row a\n\n### C\n- [ ] still open\n')
-    const pressed = await board.call('POST', '/api/archive-shown', { rows: keyed(rows) })
+    // Right after the archive is written, another writer edits A before the board replaces the progress file.
+    const edited = TWO_ROWS.replace('- [x] row a', '- [x] row a, edited')
+    board.writeAfter(ARCHIVE, edited, board.path)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
     assert.equal(pressed.status, 200, pressed.body)
-    assert.ok(!readFileSync(board.path, 'utf8').includes('row a'), 'the retry took A out again')
+    stayedNote(pressed.json().note, 'A')
+    const progress = readFileSync(board.path, 'utf8')
+    assert.ok(progress.includes('- [x] row a, edited') && !progress.includes('row b'), progress)
+    assert.equal(entriesLeft(board, /row a/g), 0, 'the archive keeps an entry of the row that stayed')
+    assert.equal(entriesLeft(board, /row b/g), 1)
+  } finally { await board.close() }
+})
+
+test('Undo after a retry that dropped an edited row leaves no entry for a row still on the board (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(TWO_ROWS, { faults: true })
+  try {
+    const rows = await finishedRows(board, 'A', 'B')
+    const edited = TWO_ROWS.replace('- [x] row a', '- [x] row a, edited')
+    board.writeAfter(ARCHIVE, edited, board.path)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().canUndo, true, pressed.body)
     const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
     assert.equal(undone.status, 200, undone.body)
-    // Every row is in the progress file or the archive, never in neither.
+    assert.equal(readFileSync(board.path, 'utf8'), edited)
+    assert.equal(entriesLeft(board, /row a|row b/g), 0, 'an entry stayed in the archive for a row that is on the board')
+  } finally { await board.close() }
+})
+
+test('a single Archive whose task was edited before the replace archives nothing and leaves no entry (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n### Solo\n- [x] row solo\n\n### C\n- [ ] still open\n'
+  const board = await startBoard(initial, { faults: true })
+  try {
+    const [row] = await finishedRows(board, 'Solo')
+    const edited = initial.replace('- [x] row solo', '- [x] row solo, edited')
+    board.writeAfter(ARCHIVE, edited, board.path)
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 409, pressed.body)
+    assert.equal(pressed.json().canUndo, undefined, pressed.body)
+    assert.equal(readFileSync(board.path, 'utf8'), edited)
+    assert.equal(entriesLeft(board, /row solo/g), 0, 'the archive keeps an entry of a task that stayed')
+  } finally { await board.close() }
+})
+
+test('a row another writer removed before the replace is not kept as an archive entry by this press (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(TWO_ROWS, { faults: true })
+  try {
+    const rows = await finishedRows(board, 'A', 'B')
+    const withoutA = TWO_ROWS.replace('### A\n- [x] row a\n\n', '')
+    board.writeAfter(ARCHIVE, withoutA, board.path)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    stayedNote(pressed.json().note, 'A')
+    assert.ok(!readFileSync(board.path, 'utf8').includes('row b'), readFileSync(board.path, 'utf8'))
+    assert.equal(entriesLeft(board, /row a/g), 0, 'the press kept an entry of a row another writer removed')
+    assert.equal(entriesLeft(board, /row b/g), 1)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), withoutA)
+    assert.equal(entriesLeft(board, /row a|row b/g), 0)
+  } finally { await board.close() }
+})
+
+test('a retry after an unrelated edit appends no second entry (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(TWO_ROWS, { faults: true })
+  try {
+    const rows = await finishedRows(board, 'A', 'B')
+    // A section added above the rows moves every line down; the rows themselves read as the page drew them.
+    const moved = TWO_ROWS.replace('## alpha\n', '## omega\n### Unrelated\n- [ ] open\n\n## alpha\n')
+    board.writeAfter(ARCHIVE, moved, board.path)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.doesNotMatch(pressed.json().note, /not archived/, pressed.json().note)
     const progress = readFileSync(board.path, 'utf8')
-    for (const row of ['row a', 'row b']) assert.ok(progress.includes(row) || entriesLeft(board, new RegExp(row, 'g')) > 0, `${row} is in neither file`)
+    assert.ok(progress.includes('Unrelated') && !/row a|row b/.test(progress), progress)
+    assert.equal(entriesLeft(board, /row a/g), 1)
+    assert.equal(entriesLeft(board, /row b/g), 1)
+    assert.equal(board.renamesOf(ARCHIVE), 1, 'the archive was written again')
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), moved)
+    assert.equal(entriesLeft(board, /row a|row b/g), 0)
+  } finally { await board.close() }
+})
+
+test('after the progress file is replaced the press takes nothing more, and Undo refuses whole when a row was put back (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(TWO_ROWS, { faults: true })
+  try {
+    const rows = await finishedRows(board, 'A', 'B')
+    // Right after the board's replace, another writer's file puts A back (B stays out).
+    const putBack = TWO_ROWS.replace('### B\n- [x] row b\n\n', '')
+    board.writeAfter('progress.md', putBack)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(readFileSync(board.path, 'utf8'), putBack, 'the press took a row out after its replace')
+    assert.equal(board.renamesOf('progress.md'), 1, 'the progress file was replaced more than once')
+    const progress = readFileSync(board.path, 'utf8'), archive = readFileSync(join(board.dir, ARCHIVE), 'utf8')
+    assert.equal(entriesLeft(board, /row a/g), 1)
+    assert.equal(entriesLeft(board, /row b/g), 1)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 409, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), progress, 'a refused Undo changed the progress file')
+    assert.equal(readFileSync(join(board.dir, ARCHIVE), 'utf8'), archive, 'a refused Undo changed the archive file')
+  } finally { await board.close() }
+})
+
+test('a finished row whose heading follows a comment\'s closing mark on the same line is archived (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n<!-- an old note\n- [ ] ignored -->### Done\n- [x] completed\n\n## beta\n### Open\n- [ ] still open\n'
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'Done')
+    assert.equal(rows.length, 1)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.doesNotMatch(pressed.json().note, /not archived/, pressed.json().note)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('completed'), after)
+    assert.equal(entriesLeft(board, /completed/g), 1)
+    // No comment is left open: the task after it still reads, on the board as in the file.
+    assert.equal((await board.rowsOf('Open')).length, 1, after)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+  } finally { await board.close() }
+})
+
+test('a different finished task that moved onto the selected line is not archived in its place (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n### Same\n- [x] first copy\n\n### Same\n- [x] second copy\n\n### C\n- [ ] still open\n'
+  const board = await startBoard(initial, { faults: true })
+  try {
+    const all = await finishedOf(board, 'Same')
+    assert.equal(all.length, 2)
+    // The person archives the first copy only. Another writer then removes it, and the second copy moves onto its line.
+    // The second of two namesakes carries `#2` in its key; the first copy is the other one.
+    const first = all.find(row => !/#\d+$/.test(row.key))
+    assert.ok(first, JSON.stringify(all))
+    const moved = initial.replace('### Same\n- [x] first copy\n\n', '')
+    board.writeAfter(ARCHIVE, moved, board.path)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: keyed([first]) })
+    assert.equal(readFileSync(board.path, 'utf8'), moved, 'the task that moved onto the line was archived')
+    assert.equal(entriesLeft(board, /second copy/g), 0)
+    assert.equal(entriesLeft(board, /first copy/g), 0)
+    assert.equal(pressed.status, 409, pressed.body)
+    stayedNote(pressed.json().note, 'Same')
   } finally { await board.close() }
 })
