@@ -532,7 +532,7 @@ export const manualTaskLast = (lines: readonly string[], seen: readonly string[]
   let end = at
   for (let index = at + 1; index < lines.length; index += 1) {
     const line = seen[index] ?? ''
-    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
+    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || AUTO_END.test(line)) break
     if ((lines[index] ?? '').trim() !== '') end = index
   }
   return end
@@ -749,7 +749,8 @@ export const takeManualDone = (
     let end = task.line
     for (let index = task.line + 1; index < lines.length; index += 1) {
       const line = seen[index] ?? ''
-      if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
+      // A block's closing line ends the task: it belongs to its opening line, never to a hand-kept task above it.
+      if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || AUTO_END.test(line)) break
       if ((lines[index] ?? '').trim() !== '') end = index
     }
     const last = end
