@@ -1764,10 +1764,12 @@ const archiveMany = (actions: BoardAction[]): { ok: boolean; note: string; canUn
   if (moved === 0) return { ok: false, note: s.archiveGone }
   const files = new Set(records.map(one => one.archiveFile ?? ''))
   if (!isUndoable || records.length !== moved || files.size !== 1) return { ok: true, note: s.tidyMoved(moved) }
-  // The last press's record is the head and so is undone first; each earlier one follows it.
-  const earlier = records.slice(0, -1).reduce<UndoRecord | undefined>((chain, one) => chain === undefined ? one : { ...one, twinNext: chain }, undefined)
+  // The last press's chain comes first and each earlier press's chain is appended at its tail, so no
+  // press loses the links of its own (a twin pair's blocks are one press with several records).
+  const linkAfter = (chain: UndoRecord, rest: UndoRecord | undefined): UndoRecord => rest === undefined ? chain : { ...chain, twinNext: chain.twinNext === undefined ? rest : linkAfter(chain.twinNext, rest) }
+  const chained = records.reduce<UndoRecord | undefined>((rest, one) => linkAfter(one, rest), undefined)!
   const token = randomUUID()
-  lastUndo = { token, record: { ...records[records.length - 1]!, ...(earlier === undefined ? {} : { twinNext: earlier }), archiveEntries: records.flatMap(one => one.archiveEntries), archiveTargets: [] } }
+  lastUndo = { token, record: { ...chained, archiveEntries: records.flatMap(one => one.archiveEntries), archiveTargets: [] } }
   return { ok: true, note: s.tidyMoved(moved), canUndo: true, undoToken: token }
 }
 
