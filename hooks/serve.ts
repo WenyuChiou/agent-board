@@ -1,7 +1,7 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
@@ -26,7 +26,6 @@ import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, Route
 import { deliveryTargets } from './hook-messages'
 import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
-import { REASON_MAX } from './approvals'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
 // Claude Code, and what a press on it does. It does what the pane does: tick a hand-kept step,

@@ -6,6 +6,7 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { redact } from './board'
+import { REASON_MAX } from './clip'
 import { sha256 } from './sha256'
 import { agentLabel } from './strings'
 import type { View } from './view'
@@ -36,8 +37,6 @@ export const APPROVAL_GRACE_MS = 10_000
 export const APPROVAL_MAX = 64
 // The command is shown in full; only a tool input far past any command is cut, and says so.
 const COMMAND_MAX = 16_000
-// A reason for Deny is at most this long. Nothing is cut from it: a longer one is refused whole (#2496).
-export const REASON_MAX = 2_000
 // The journal keeps the command's first words and its hash, never the command.
 const JOURNAL_WORDS = 3
 
