@@ -67,3 +67,61 @@ for (const { name, label, openRow } of [
     })
   }
 }
+
+// #2499: with one project picked, the Done section's Archive now took every finished task on the
+// board, in every project, and offered no Undo.
+const otherTitle = 'Other synthetic finished task'
+const handTitle = 'Hand-kept synthetic finished task'
+const twoProjects = () => `# Progress
+
+## synthetic-picked-repo
+<!-- auto session=a2499001 agent=codex state=done updated=${new Date(Date.now() - 60_000).toISOString()} -->
+### ${finishedTitle}
+- [x] Check the synthetic result
+<!-- /auto session=a2499001 -->
+
+## synthetic-other-repo
+<!-- auto session=a2499002 agent=claude state=done updated=${new Date(Date.now() - 90_000).toISOString()} -->
+### ${otherTitle}
+- [x] Close the synthetic loop
+<!-- /auto session=a2499002 -->
+
+### ${handTitle}
+- [x] Write the synthetic note
+`
+
+test('Archive now in a Done section filtered to one project archives only that project\'s task and offers Undo', { timeout: 120_000 }, async () => {
+  await browserFixture('archive-shelf-filtered', async ({ page, progress, startServer }) => {
+    writeProgress(progress, twoProjects())
+    await page.setViewportSize({ width: 1280, height: 800 })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    await board.openView('all', 'done')
+    await board.task(otherTitle).waitFor({ state: 'visible' })
+
+    const projectChip = page.locator('#filter-bar [data-filter-kind="project"] button.f-chip')
+    await projectChip.click()
+    await page.locator('#filter-bar [data-filter-kind="project"] .f-menu').getByRole('menuitemcheckbox', { name: /synthetic-picked-repo/ }).click()
+    assert.equal(await projectChip.getAttribute('data-active'), '1')
+    await page.keyboard.press('Escape')
+    const finished = board.task(finishedTitle)
+    await finished.waitFor({ state: 'visible' })
+    await board.task(otherTitle).waitFor({ state: 'hidden' })
+
+    await board.main.getByRole('button', { name: 'Archive now', exact: true }).click()
+    await finished.waitFor({ state: 'detached' })
+    const after = readFileSync(progress, 'utf8')
+    assert.ok(!after.includes(finishedTitle), 'the shown task is archived')
+    assert.ok(after.includes(otherTitle), 'another project\'s finished session stays on the board')
+    assert.ok(after.includes(handTitle), 'another project\'s finished hand-kept task stays on the board')
+    const archived = monthlyArchive(progress)
+    assert.ok(archived.includes(finishedTitle))
+    assert.ok(!archived.includes(otherTitle) && !archived.includes(handTitle))
+
+    const undo = page.getByRole('button', { name: 'Undo', exact: true }).first()
+    await undo.waitFor({ state: 'visible' })
+    await undo.click()
+    await finished.waitFor({ state: 'visible' })
+    assert.ok(readFileSync(progress, 'utf8').includes(finishedTitle), 'Undo puts the task back')
+  })
+})
