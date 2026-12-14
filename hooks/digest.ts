@@ -229,12 +229,14 @@ const isQuoted = (line: string, mark: number): boolean => {
 
 // A progress step's mark (`- [?] Cats or dogs?`). At the start of a line it only marks the step:
 // the words after it are the line. Inside a line it quotes a step, and its `?` or `!` neither
-// asks nor ends a sentence (#2498). A quoted question step's words run to its own question mark,
-// so a period inside a word (`(- [?] Node.js or Bun?)`) ends no sentence either. They stop
-// before a closing wrapper, which stays to close its pair, and at a sentence's end, so a later
-// question still asks (`[?] waiting for CI. Ship it?`).
+// asks nor ends a sentence (#2498). A step set in brackets or quotes (`(- [?] Use e.g. npm or
+// pnpm?)`) is hidden up to its closing wrapper, whatever punctuation its words hold; the wrapper
+// stays to close its pair. A bare step's words run to its own question mark, keeping a period
+// inside a word (`Node.js`), and stop at a sentence's end, so a later question still asks
+// (`[?] waiting for CI. Ship it?`).
 const LEAD_STEP_MARK = /^\[[ xX~?？!！>-]\]\s+/
-const STEP_MARK = /\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$))*[?？]?|\[[!！]\]/g
+const STEP_MARK = /([(（“"「『]\s*(?:-\s+)?)\[[?？!！]\][^)）”"」』]*|\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$))*[?？]?|\[[!！]\]/g
+const hideStep = (_: string, open: string | undefined): string => `${open ?? ''}\u0002`
 
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
@@ -251,7 +253,7 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []
-  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`).replace(STEP_MARK, '\u0002')
+  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`).replace(STEP_MARK, hideStep)
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
