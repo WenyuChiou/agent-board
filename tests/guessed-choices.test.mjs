@@ -976,3 +976,46 @@ test('an older answered digest step never closes a later same-word question that
   assert.equal(after.ledger.records.find(one => one.id === secondId)?.isUnresolved, true)
   assert.equal(after.retained.some(one => one.ask.questionId === secondId), true)
 })
+
+// #2502: a turn that only reports another session's question, quoted in 「」, must not put that
+// question on this session's own task, even when the summarizer drops the quote marks.
+const TOLD_REPLY = '已確認 Antigravity 與 Code tab a 都 PASS。\n\nCode tab b 正在等「Red or blue?」出現在看板上。'
+const TOLD_DIGEST = 'TITLE: Code tab測試對話\nCONTEXT: 端對端測試\nDONE: 記錄Antigravity與Code tab a的PASS結果\nNEXT: 等 Code tab b 的問題\nASK: 看板上的 Red or blue? 等你回答'
+
+test('a summary ASK naming a question the reply only quotes adds no question step (#2502)', () => {
+  assert.equal(lastQuestion(TOLD_REPLY), null)
+  const parsed = parseDigest(TOLD_DIGEST, TOLD_REPLY)
+  assert.notEqual(parsed, null)
+  assert.equal(parsed.ask, '')
+  assert.equal(parsed.done, '記錄Antigravity與Code tab a的PASS結果')
+  const mirror = applyDigest(emptyMirror('abcdef01', 'demo', NOW), withReplyQuestion(parsed, lastQuestion(TOLD_REPLY)), NOW)
+  assert.equal(mirror.tasks.some(task => task.waiting === 'you'), false)
+  // The same ASK from a reply that does put the question to the person stays a question.
+  const asking = 'Code tab b 正在等「Red or blue?」。\n\n你要 Red or blue?'
+  assert.equal(parseDigest(TOLD_DIGEST, asking)?.ask, '看板上的 Red or blue? 等你回答')
+})
+
+test('a summary ASK whose question mark sits inside a quote after other words adds no question step (#2502)', () => {
+  const parsed = parseDigest('TITLE: Code tab測試對話\nDONE: 看了 Code tab b\nASK: Code tab b 在等「Red or blue?」')
+  assert.notEqual(parsed, null)
+  assert.equal(parsed.ask, '')
+  // A quote that wraps the whole question still asks.
+  assert.equal(parseDigest('TITLE: Cache check\nASK: 「memory or disk?」')?.ask, '「memory or disk?」')
+})
+
+test('a guessed button never takes the words in front of a Latin choice in a Chinese question (#2502)', () => {
+  assert.deepEqual(guessBinding('', '看板上的 Red or blue?', '')?.options, ['Red', 'blue'])
+  assert.deepEqual(guessBinding('', '要用 Postgres or SQLite?', '')?.options, ['Postgres', 'SQLite'])
+})
+
+test('a summary that finishes the same step as the last one does not write it twice in a row (#2502)', () => {
+  const parsed = parseDigest(TOLD_DIGEST.replace(/\nASK:.*$/, ''))
+  const once = applyDigest(emptyMirror('abcdef01', 'demo', NOW), parsed, NOW)
+  assert.equal(once.tasks.filter(task => task.status === 'completed').length, 1)
+  const twice = applyDigest(once, parsed, NOW + 1)
+  const done = twice.tasks.filter(task => task.status === 'completed').map(task => task.subject)
+  assert.deepEqual(done, ['記錄Antigravity與Code tab a的PASS結果'])
+  // A different finished step still joins the list.
+  const third = applyDigest(twice, { ...parsed, done: '回報結果' }, NOW + 2)
+  assert.deepEqual(third.tasks.filter(task => task.status === 'completed').map(task => task.subject), ['記錄Antigravity與Code tab a的PASS結果', '回報結果'])
+})
