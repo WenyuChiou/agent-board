@@ -923,3 +923,20 @@ test('review of #2508: a cached closed reading is refreshed on request, and a re
   assert.equal(await stuck(), undefined)
   assert.ok(Date.now() - started < 2000)
 })
+
+test('review of #2508 round 2: an exit seen on a signal is a failed exit that settles, not an unconfirmed one (#2501)', async () => {
+  const { isEndedUncertain } = await import('../hooks/messaging.ts')
+  const syntheticProgram = { command: EXE, isShell: false, args: ['exec', 'resume', THREAD, '-'] }
+  // Node reports a process ended by a signal as close(null, 'SIGTERM'): the exit was seen.
+  const signalled = fakeChild(999998)
+  setImmediate(() => { signalled.emit('spawn'); signalled.emit('close', null, 'SIGTERM') })
+  const result = await runBackgroundProcess(syntheticProgram, { maxWaitMs: 5000, spawnProcess: () => signalled })
+  assert.equal(result.started, true)
+  assert.equal(result.exitCode, null)
+  assert.equal(result.exitSignal, 'SIGTERM')
+  const { app, client } = receiver({ isAppOpen: () => false, results: [{ ...answered, exitCode: null, exitSignal: 'SIGTERM', stdout: '', hasStdout: false }] })
+  await app.tick()
+  await assert.rejects(deliverWith(client.attached.get(THREAD), callbacks()), /EXIT_FAILED/)
+  assert.equal(isEndedUncertain({ status: 'uncertain', error: 'EXIT_FAILED' }), true)
+  app.kill()
+})
