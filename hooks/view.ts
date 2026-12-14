@@ -966,21 +966,19 @@ export const buildView = (
   // card had been hidden. Only buildView's second pass passes these.
   alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
-  // How many blocks of one agent name each session id, as its block id or its full id, counted before the fold below drops a
-  // twin or a run and before a quiet block reads as ended (#2504): a Done row speaks for its session only when its block is the
-  // only one that names it.
+  // How many blocks of one agent name each session id, as its block id, its full id or the short id of its full id, counted
+  // before the fold below drops a twin or a run and before a quiet block reads as ended (#2504): a Done row speaks for its
+  // session only when its block is the only one that names it. The short id matches a block that names the session without
+  // its full id (review of #2515 round 4).
+  const namesOf = (auto: ProgressAuto): Set<string> => new Set([auto.resume, auto.session, auto.resume === null ? null : shortId(auto.resume)].flatMap(id => id === null ? [] : [`${auto.agent}\n${id}`]))
   const blocksNaming = new Map<string, number>()
   for (const project of projects) {
     for (const task of project.tasks) {
       if (task.auto === null) continue
-      for (const id of new Set([task.auto.resume, task.auto.session])) {
-        if (id === null) continue
-        const named = `${task.auto.agent}\n${id}`
-        blocksNaming.set(named, (blocksNaming.get(named) ?? 0) + 1)
-      }
+      for (const named of namesOf(task.auto)) blocksNaming.set(named, (blocksNaming.get(named) ?? 0) + 1)
     }
   }
-  const isOnlyBlock = (auto: ProgressAuto): boolean => [auto.resume, auto.session].every(id => id === null || blocksNaming.get(`${auto.agent}\n${id}`) === 1)
+  const isOnlyBlock = (auto: ProgressAuto): boolean => [...namesOf(auto)].every(named => blocksNaming.get(named) === 1)
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.
   const folded = foldRuns(projects, { now, staleMs, gone, seen })
