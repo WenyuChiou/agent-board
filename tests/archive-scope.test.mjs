@@ -49,8 +49,32 @@ test('#2500: archiving finished hand-kept tasks never moves a closing auto line 
   assert.equal(scanBlocks(linesOf(out.text)).every(span => span.isClosed), true)
 })
 
+// A preload for a board a test starts with `faults`: it logs every file replace, and after a replace of the file named in
+// the fault file it makes the next read of that file fail once, as a disk that took the write but could not be read.
+const FAULT_PRELOAD = `
+const fs = require('node:fs'), { syncBuiltinESMExports } = require('node:module'), { basename } = require('node:path')
+const realRename = fs.renameSync, realRead = fs.readFileSync, realExists = fs.existsSync, realAppend = fs.appendFileSync, realUnlink = fs.unlinkSync
+let broken = null
+fs.renameSync = function (from, to, ...rest) {
+  const out = realRename.call(this, from, to, ...rest)
+  if (process.env.RENAME_LOG) realAppend(process.env.RENAME_LOG, basename(String(to)) + '\\n')
+  const fault = process.env.FAULT_FILE
+  if (fault && realExists(fault)) {
+    let name = ''
+    try { name = JSON.parse(realRead(fault, 'utf8')).name } catch {}
+    if (name && basename(String(to)) === name) { try { realUnlink(fault) } catch {} broken = String(to) }
+  }
+  return out
+}
+fs.readFileSync = function (file, ...rest) {
+  if (broken !== null && String(file) === broken) { broken = null; throw Object.assign(new Error('EIO: injected read-back failure'), { code: 'EIO' }) }
+  return realRead.call(this, file, ...rest)
+}
+syncBuiltinESMExports()
+`
+
 // The page's Done icon sends the rows it shows (key and fingerprint); the board archives those and no others.
-const startBoard = async initial => {
+const startBoard = async (initial, options = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'board-scope-'))
   const run = join(dir, 'run')
   mkdirSync(run, { mode: 0o700 })
@@ -58,8 +82,11 @@ const startBoard = async initial => {
   writeFileSync(path, initial)
   const script = join(dir, 'agent-board.mjs')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nDate.now = () => ${NOW}\n${BOARD_SCRIPT}`)
+  const faultFile = join(dir, 'fault.json'), renameLog = join(dir, 'renames.log')
+  const nodeOptions = options.faults ? { NODE_OPTIONS: `--require=${join(dir, 'faults.cjs').replace(/\\/g, '/')}`, FAULT_FILE: faultFile, RENAME_LOG: renameLog } : {}
+  if (options.faults) writeFileSync(join(dir, 'faults.cjs'), FAULT_PRELOAD)
   const child = spawn(process.execPath, [script, '--serve-child'], {
-    env: { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: run },
+    env: { ...process.env, ...nodeOptions, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: run },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const exited = new Promise(done => child.once('exit', code => done(code)))
@@ -93,7 +120,14 @@ const startBoard = async initial => {
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     }
   }
-  return { dir, path, call, rowOf, close }
+  // The next replace of `name` is read back with an error, once (an injected disk fault after the rename went through).
+  const failReadBack = name => writeFileSync(faultFile, JSON.stringify({ name }))
+  const renamesOf = name => (existsSync(renameLog) ? readFileSync(renameLog, 'utf8').split('\n') : []).filter(one => one === name).length
+  const rowsOf = async title => {
+    const model = (await call('GET', '/api/board?shelves=all')).json().model
+    return [...model.groups.flatMap(group => group.rows), ...model.finished, ...model.recent, ...model.stopped].filter((row, at, all) => row.title === title && all.findIndex(one => one.key === row.key) === at)
+  }
+  return { dir, path, call, rowOf, rowsOf, failReadBack, renamesOf, close }
 }
 const ended = (session, title) => `<!-- auto session=${session} agent=codex state=ended updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n- [ ] Finish synthetic report\n<!-- /auto session=${session} -->\n`
 
@@ -249,4 +283,128 @@ test('#2500: a closing auto line that matches no opening line does not end a han
   assert.equal(out.entries.length, 1)
   assert.ok(out.entries[0].includes('first step') && out.entries[0].includes('second step'), JSON.stringify(out.entries))
   assert.ok(!out.text.includes('second step'), `a step stayed behind as an unnamed task: ${JSON.stringify(out.text)}`)
+})
+
+// Review round 3 on #2512: one press reads once, writes each file once and keeps one Undo.
+const keyed = rows => rows.map(row => { assert.ok(row && row.canArchive, JSON.stringify(row)); return { key: row.key, fp: row.fp } })
+const ARCHIVE = 'progress-archive-2026-12.md'
+const entriesLeft = (board, pattern) => (existsSync(join(board.dir, ARCHIVE)) ? readFileSync(join(board.dir, ARCHIVE), 'utf8') : '').match(pattern)?.length ?? 0
+
+test('two finished same-title tasks in one project both archive in one press (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n### Target\n- [x] first copy\n\n### Target\n- [x] second copy\n\n### Keep me\n- [ ] open\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = await board.rowsOf('Target')
+    assert.equal(rows.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: keyed(rows) })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.doesNotMatch(pressed.json().note, /not archived|沒有封存/, pressed.json().note)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('copy') && after.includes('Keep me'), after)
+    assert.equal(entriesLeft(board, /copy/g), 2, 'the archive does not hold both tasks')
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    assert.equal(entriesLeft(board, /copy/g), 0)
+  } finally { await board.close() }
+})
+
+test('one press writes the progress file once and the archive once (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Row one')}\n${ended('a1110002', 'Row two')}\n${manual('Row three', ['x'])}`, { faults: true })
+  try {
+    const rows = keyed([...await board.rowsOf('Row one'), ...await board.rowsOf('Row two'), ...await board.rowsOf('Row three')])
+    assert.equal(rows.length, 3)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().canUndo, true)
+    assert.equal(board.renamesOf('progress.md'), 1, 'the progress file was replaced more than once')
+    assert.equal(board.renamesOf(ARCHIVE), 1, 'the archive file was replaced more than once')
+  } finally { await board.close() }
+})
+
+test('a read-back failure after the progress rename reports the rows moved and keeps Undo (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Row one')}\n${ended('a1110002', 'Row two')}\n## beta\n${ended('b2220001', 'Row three')}\n`, { faults: true })
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = keyed([...await board.rowsOf('Row one'), ...await board.rowsOf('Row two')])
+    board.failReadBack('progress.md')
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('Row one') && !after.includes('Row two') && after.includes('Row three'), `the rows did not move: ${after}`)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.doesNotMatch(pressed.json().note, /not archived|沒有封存/, pressed.json().note)
+    assert.equal(pressed.json().canUndo, true, pressed.body)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    assert.equal(entriesLeft(board, /Row (one|two)/g), 0)
+  } finally { await board.close() }
+})
+
+test('Undo retried after an archive read-back failure leaves no duplicate entry (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Row one')}\n${ended('a1110002', 'Row two')}\n${manual('Row three', ['x'])}`, { faults: true })
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = keyed([...await board.rowsOf('Row one'), ...await board.rowsOf('Row two'), ...await board.rowsOf('Row three')])
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    board.failReadBack(ARCHIVE)
+    let undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    for (let tries = 0; undone.status !== 200 && tries < 3; tries += 1) {
+      assert.equal(undone.json().retryUndo, true, undone.body)
+      undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    }
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    assert.equal(entriesLeft(board, /Row (one|two|three)/g), 0, 'an entry stayed in the archive')
+  } finally { await board.close() }
+})
+
+test('Undo restores both files byte for byte when the press emptied a project section (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${manual('Stays', [' '])}\n## beta\n${manual('Hand done', ['x', 'x'])}\n${ended('b2220001', 'Block done')}\n## gamma\n${manual('Gamma open', [' '])}`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = keyed([...await board.rowsOf('Hand done'), ...await board.rowsOf('Block done')])
+    assert.equal(rows.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('## beta'), `the emptied section stayed: ${after}`)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    assert.equal(entriesLeft(board, /Hand done|Block done/g), 0)
+    assert.equal((existsSync(join(board.dir, ARCHIVE)) ? readFileSync(join(board.dir, ARCHIVE), 'utf8') : '').trim(), '')
+  } finally { await board.close() }
+})
+
+test('Undo after another write in between restores every row or refuses whole (#2499)', { timeout: 60_000 }, async () => {
+  const initial = `# Progress\n\n## alpha\n${manual('Row one', ['x'])}\n${manual('Row two', ['x'])}\n${ended('a1110001', 'Row three')}\n`
+  // An unrelated write meanwhile: every row comes back and the write stays.
+  const kept = await startBoard(initial)
+  try {
+    const rows = keyed([...await kept.rowsOf('Row one'), ...await kept.rowsOf('Row two'), ...await kept.rowsOf('Row three')])
+    const pressed = await kept.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    const added = '\n## omega\n### Added meanwhile\n- [ ] open\n'
+    writeFileSync(kept.path, readFileSync(kept.path, 'utf8') + added)
+    const undone = await kept.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    const text = readFileSync(kept.path, 'utf8')
+    for (const title of ['Row one', 'Row two', 'Row three', 'Added meanwhile']) assert.ok(text.includes(title), `${title} missing: ${text}`)
+    assert.equal(entriesLeft(kept, /Row (one|two|three)/g), 0)
+  } finally { await kept.close() }
+  // A write that makes one row's place ambiguous: Undo refuses whole and changes neither file.
+  const refused = await startBoard(initial)
+  try {
+    const rows = keyed([...await refused.rowsOf('Row one'), ...await refused.rowsOf('Row two'), ...await refused.rowsOf('Row three')])
+    const pressed = await refused.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    writeFileSync(refused.path, readFileSync(refused.path, 'utf8') + '\n## alpha\n### Row two\n- [ ] a new task with the same title\n')
+    const progress = readFileSync(refused.path, 'utf8'), archive = readFileSync(join(refused.dir, ARCHIVE), 'utf8')
+    const result = await refused.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(result.status, 409, result.body)
+    assert.equal(readFileSync(refused.path, 'utf8'), progress, 'a refused Undo changed the progress file')
+    assert.equal(readFileSync(join(refused.dir, ARCHIVE), 'utf8'), archive, 'a refused Undo changed the archive file')
+  } finally { await refused.close() }
 })
