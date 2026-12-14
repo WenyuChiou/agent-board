@@ -83,7 +83,7 @@ export type ServeOptions = {
   // Every finished task to the archive now: the line to show.
   tidy: () => string
   // The rows a Done section shows, archived together under one Undo offer (#2499).
-  archiveMany?: (rows: ReadonlyArray<() => { action: BoardAction } | { title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -1615,18 +1615,26 @@ export const startServer = (o: ServeOptions): void => {
         // A selection over the limit is refused whole: nothing is written for a part of it.
         const rows: unknown[] = Array.isArray(body.rows) ? body.rows : []
         if (rows.length > ARCHIVE_SHOWN_LIMIT) return json(res, 413, { ok: false, note: o.s.archiveShownTooMany(ARCHIVE_SHOWN_LIMIT) })
-        // Each row is resolved again right before it is archived, against the file as the rows before it left it.
-        const resolved = rows.map(row => () => {
+        // Every row is resolved once, against one look at the board, as a single press of its own; the press itself
+        // takes them together from the file in one write (#2499).
+        const view = o.view()
+        const items = boardItems(view, o.pending(), true, false, true)
+        const hidden = view.hidden.map(item => item.hideKey)
+        const actions: Array<Extract<BoardAction, { type: 'archive' }>> = []
+        const refusals: Array<{ title: string; note: string }> = []
+        const seen = new Set<string>()
+        for (const row of rows) {
           const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
-          const view = o.view()
-          const items = boardItems(view, o.pending(), true, false, true)
-          const action = serveAction(items, { key: text(one.key), type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, view.hidden.map(item => item.hideKey))
-          if (action.type === 'archive') return { action }
-          const named = items.find(item => item.type === 'row' && item.row.key === text(one.key))
-          return { title: named?.type === 'row' ? named.row.title : text(one.key), note: action.type === 'refuse' ? action.note : o.s.archiveGone }
-        })
-        if (resolved.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
-        const result = o.archiveMany(resolved)
+          const key = text(one.key)
+          if (seen.has(key)) continue
+          seen.add(key)
+          const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
+          if (action.type === 'archive') { actions.push(action); continue }
+          const named = items.find(item => item.type === 'row' && item.row.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+        }
+        if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(actions, refusals)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {

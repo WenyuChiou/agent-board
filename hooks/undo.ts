@@ -6,6 +6,9 @@ const TASK = /^###\s+(.+?)\s*#*\s*$/, PROJECT = /^##\s+(.+?)\s*#*\s*$/
 export type UndoKind = 'archive' | 'done'
 export type UndoSpan = {
   kind: UndoKind; title: string; project: string; session: string | null; start: number; end: number; spans?: readonly BlockSpan[]
+  // With several spans (a press that took more than one row): each span's own title and session (null for a hand-kept task), and
+  // for a hand-kept task the last line it keeps, without the blank lines that leave with it.
+  owners?: ReadonlyArray<{ title: string; session: string | null; last?: number }>
   archiveFile?: string; archiveAfter?: string; archiveEntries?: readonly string[]; journalFile?: string; journalLines?: ReadonlyArray<readonly [string, number]>
 }
 export type UndoRecord = {
@@ -69,16 +72,16 @@ const archiveTargetsOf = (archiveAfter: string | undefined, entries: readonly st
 export const recordUndo = (before: string, after: string, span: UndoSpan): UndoRecord => {
   if (span.spans !== undefined && span.spans.length > 1) {
     const bLines = linesOf(before), bBlocks = scanBlocks(bLines)
-    const todo = [...span.spans].sort((a, b) => b.start - a.start).map(one => {
+    const todo = span.spans.map((one, at) => ({ one, at })).sort((a, b) => b.one.start - a.one.start).map(({ one, at }) => {
       const raw = bLines.slice(one.start, one.end + 1).join('\n')
-      return { one, raw, occ: bBlocks.filter(b => b.start < one.start && b.project === one.project && bLines.slice(b.start, b.end + 1).join('\n') === raw).length }
+      return { one, at, raw, occ: bBlocks.filter(b => b.start < one.start && b.project === one.project && bLines.slice(b.start, b.end + 1).join('\n') === raw).length }
     })
     let cur = before, chain: UndoRecord | undefined
     for (let i = 0; i < todo.length; i += 1) {
-      const { one, raw, occ } = todo[i]!, isLast = i === todo.length - 1, cLines = linesOf(cur)
+      const { one, at, raw, occ } = todo[i]!, isLast = i === todo.length - 1, cLines = linesOf(cur), owner = span.owners?.[at]
       const live = scanBlocks(cLines).filter(b => b.project === one.project && cLines.slice(b.start, b.end + 1).join('\n') === raw)[occ] ?? one
       const nextText = isLast ? after : removeSpans(cur, [live])
-      const step = recordUndo(cur, nextText, { kind: 'archive', title: span.title, project: live.project, session: live.session, start: live.start, end: live.end, ...(isLast ? { archiveFile: span.archiveFile, archiveAfter: span.archiveAfter, archiveEntries: span.archiveEntries } : {}) })
+      const step = recordUndo(cur, nextText, { kind: 'archive', title: owner?.title ?? span.title, project: live.project, session: owner === undefined ? live.session : owner.session, start: live.start, end: owner?.last ?? live.end, ...(isLast ? { archiveFile: span.archiveFile, archiveAfter: span.archiveAfter, archiveEntries: span.archiveEntries } : {}) })
       chain = chain === undefined ? step : { ...step, twinNext: chain }; cur = nextText
     }
     return chain!

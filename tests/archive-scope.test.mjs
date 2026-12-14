@@ -226,11 +226,11 @@ test('#2499: Undo of a bulk archive refuses, as a single Undo does, when its new
   } finally { await board.close() }
 })
 
-test('#2499: a bulk archive that crosses the 1 MB archive part boundary still offers Undo and puts both files back', { timeout: 60_000 }, async () => {
+test('#2499: a bulk archive that lands in a second 1 MB archive part (one part for the whole press) still offers Undo and puts both files back', { timeout: 60_000 }, async () => {
   const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Part one')}\n${ended('a1110002', 'Part two')}\n`)
   const month = join(board.dir, 'progress-archive-2026-12.md')
   try {
-    writeFileSync(month, `# Archive\n\n${'x'.repeat(1024 * 1024 - 20)}`)
+    writeFileSync(month, `# Archive\n\n${'x'.repeat(1024 * 1024)}`)
     const before = readFileSync(board.path, 'utf8')
     const pressed = await board.call('POST', '/api/archive-shown', { rows: await twoRows(board, ['Part one', 'Part two']) })
     assert.equal(pressed.status, 200, pressed.body)

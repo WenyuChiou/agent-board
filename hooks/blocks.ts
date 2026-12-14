@@ -856,6 +856,62 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
 }
 
+// Several rows out in one press (#2499): every ref is looked up in the same unmodified text, as one press of its own,
+// and the spans they name leave together, so the file is written once and a row's key never depends on the rows
+// before it. `refused` are the refs `skip` turned down (a row whose questions cannot be kept); `missed` the refs
+// takeTask could not find for sure. A span two refs share (a twin pair swept by both rows) leaves once. A hand-kept
+// task's `last` is its last line without the blank lines that go with it, which the undo record keeps.
+export type TakenMany = {
+  text: string
+  entries: string[]
+  spans: BlockSpan[]
+  owners: Array<{ title: string; session: string | null; last?: number }>
+  taken: TaskRef[]
+  refused: TaskRef[]
+  missed: TaskRef[]
+}
+
+export const takeTasks = (
+  text: string,
+  refs: readonly TaskRef[],
+  now: number,
+  s: Strings = ZH_TW,
+  observations: Readonly<Record<string, number>> = {},
+  staleMs: number = STALE_MS,
+  gone: ReadonlySet<string> = new Set(),
+  skip: (ref: TaskRef) => boolean = () => false,
+): TakenMany => {
+  const lines = linesOf(text)
+  const spans: BlockSpan[] = []
+  const entries: string[] = []
+  const owners: TakenMany['owners'] = []
+  const taken: TaskRef[] = []
+  const refused: TaskRef[] = []
+  const missed: TaskRef[] = []
+  const known = new Set<string>()
+  for (const ref of refs) {
+    if (skip(ref)) { refused.push(ref); continue }
+    const one = takeTask(text, ref, now, s, observations, staleMs, gone)
+    if (one === null) { missed.push(ref); continue }
+    taken.push(ref)
+    const named = one.spans ?? (one.span === undefined ? [] : [one.span])
+    named.forEach((span, at) => {
+      const id = `${span.start}:${span.end}`
+      if (known.has(id)) return
+      known.add(id)
+      // A hand-kept task takes the blank lines after it, so the next task moves up into its place.
+      const isHandKept = ref.session === null
+      let end = span.end
+      if (isHandKept) while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
+      spans.push(isHandKept ? { ...span, end } : span)
+      entries.push(one.entries[at] ?? '')
+      owners.push({ title: ref.title, session: isHandKept || span.session === '' ? null : span.session, ...(isHandKept ? { last: span.end } : {}) })
+    })
+  }
+
+  return { text: spans.length === 0 ? text : removeSpans(text, spans), entries, spans, owners, taken, refused, missed }
+}
+
 // A quick add from the pane: a hand-kept task at the end of its project's section (made
 // if missing), below whatever is there.
 export const addManualTask = (text: string, entry: QuickEntry, s: Strings = ZH_TW): string => {
