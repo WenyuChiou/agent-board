@@ -482,9 +482,9 @@ export const EN: Strings = {
     'Reply with exactly these six lines, in English, no quotes, - when there is nothing:\n' +
     'TITLE: a title for the work, 3 to 7 words, naming what it should produce; copy the current one if the goal has not changed\n' +
     'CONTEXT: one sentence of background, under 20 words: why and what it leads to; copy the current one if the goal has not changed\n' +
-    'DONE: what this turn finished, under 10 words; - if it only answered a question\n' +
+    'DONE: what this turn finished, under 10 words; - if it only answered a question or nothing new finished\n' +
     'NEXT: the next step, under 10 words; - if everything is done\n' +
-    'ASK: what the AI is waiting for the user to answer or do, as "short label — the question as asked"; - if nothing\n' +
+    'ASK: what the AI is waiting for the user to answer or do, as "short label — the question as asked"; - if nothing. Only what this reply itself puts to the user: a question it reports from another session, tool, dialog or test is -\n' +
     'HANDOFF: name of the session or agent that the reply explicitly says has taken over NEXT; - for a plan, proposal, question, CI, or work still owned here. Keep the transferred work in NEXT. This records the owner declaration, not verified delivery.',
   transferredTo: (name: string): string => `Handed to ${name}`,
   claudeApprovalStep: (tool: string): string => `Claude asks to run ${tool}`,

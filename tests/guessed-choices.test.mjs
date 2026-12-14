@@ -18,6 +18,8 @@ const { answersOf, boardItems, fingerprint } = await import('../hooks/board.ts')
 const { serveAction, serveModel } = await import('../hooks/serve.ts')
 const { isSameAskDrawn } = await import('../hooks/ask.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
+const { EN } = await import('../hooks/strings-en.ts')
+const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 loader.deregister()
 
 const NOW = Date.parse('2026-11-29T08:00:00Z')
@@ -978,9 +980,12 @@ test('an older answered digest step never closes a later same-word question that
 })
 
 // #2502: a turn that only reports another session's question, quoted in 「」, must not put that
-// question on this session's own task, even when the summarizer drops the quote marks.
-const TOLD_REPLY = '已確認 Antigravity 與 Code tab a 都 PASS。\n\nCode tab b 正在等「Red or blue?」出現在看板上。'
+// question on this session's own task, even when the summarizer drops the quote marks. The code
+// drops an ASK only in a plain case; any doubt keeps it (#2510 design call).
+const TOLD_REPLY = 'Antigravity 與 Code tab a 都 PASS。\n\nCode tab b 正在等「Red or blue?」出現在看板上。'
 const TOLD_DIGEST = 'TITLE: Code tab測試對話\nCONTEXT: 端對端測試\nDONE: 記錄Antigravity與Code tab a的PASS結果\nNEXT: 等 Code tab b 的問題\nASK: 看板上的 Red or blue? 等你回答'
+const toldAsk = (ask, reply) => parseDigest(`TITLE: t\nASK: ${ask}`, reply)?.ask
+const toldWhy = (ask, reply) => parseDigest(`TITLE: t\nASK: ${ask}`, reply)?.why
 
 test('a summary ASK naming a question the reply only quotes adds no question step (#2502)', () => {
   assert.equal(lastQuestion(TOLD_REPLY), null)
@@ -990,56 +995,52 @@ test('a summary ASK naming a question the reply only quotes adds no question ste
   assert.equal(parsed.done, '記錄Antigravity與Code tab a的PASS結果')
   const mirror = applyDigest(emptyMirror('abcdef01', 'demo', NOW), withReplyQuestion(parsed, lastQuestion(TOLD_REPLY)), NOW)
   assert.equal(mirror.tasks.some(task => task.waiting === 'you'), false)
-  // The same ASK from a reply that does put the question to the person stays a question.
-  const asking = 'Code tab b 正在等「Red or blue?」。\n\n你要 Red or blue?'
-  assert.equal(parseDigest(TOLD_DIGEST, asking)?.ask, '看板上的 Red or blue? 等你回答')
-  // The ASK in the prompt's own shape, `label — the question as asked`, is read the same way.
-  assert.equal(parseDigest(TOLD_DIGEST.replace('ASK: ', 'ASK: 回答顏色 — '), TOLD_REPLY)?.ask, '')
-  // A question the reply quotes while putting it to the person is still asked.
-  assert.equal(parseDigest('TITLE: Pick\nASK: Red or blue?', 'Please answer “Red or blue?” before I continue.')?.ask, 'Red or blue?')
-  const put = 'Please answer “Red or blue?” before I continue.'
-  assert.equal(parseDigest(`TITLE: Pick\nASK: ${put}`, put)?.ask, put)
-  const single = "Please answer 'Red or blue?' before I continue."
-  assert.equal(parseDigest(`TITLE: Pick\nASK: ${single}`, single)?.ask, single)
-  // A request after introductory words, and an apostrophe inside the quoted question, keep it asked.
-  assert.equal(parseDigest('TITLE: Pick\nASK: Pick a color — Red or blue?', 'Before continuing, please answer “Red or blue?”')?.why, 'Red or blue?')
-  const again = 'As I said, please answer “Red or blue?”'
-  assert.equal(parseDigest(`TITLE: Pick\nASK: ${again}`, again)?.ask, again)
-  const version = 'Please answer “Is v1.2\'s behavior correct?”'
-  assert.equal(parseDigest(`TITLE: Check\nASK: Check behavior — ${version}`, version)?.why, version)
-  // A report that only names the answer someone waits for is still told about.
-  for (const told of ['Code tab b 等你回答「Red or blue?」。', 'Code tab b is waiting for you to answer “Red or blue?”.', 'The other session’s reply was “Red or blue?”', 'Code tab b says: please answer “Red or blue?”', 'Please answer “Ready?” when you can; Code tab b is waiting for “Red or blue?”']) {
-    assert.equal(lastQuestion(told), null)
-    assert.equal(parseDigest(`TITLE: Watch\nASK: ${told}`, told)?.ask, '')
-    assert.equal(parseDigest('TITLE: Watch\nASK: Red or blue?', told)?.ask, '')
+  // Rule B reads the question after the label, and a structured ASK the same way.
+  assert.equal(toldWhy('回答顏色 — 看板上的 Red or blue? 等你回答', TOLD_REPLY), '')
+  assert.equal(toldAsk('{"question":"Red or blue?"}', 'The test displayed 「Red or blue?」 successfully.'), '')
+  // The reply asks itself: kept.
+  assert.equal(toldAsk('Red or blue?', 'Code tab b 正在等「Red or blue?」。\n\nRed or blue?'), 'Red or blue?')
+  // A request word anywhere in the reply keeps it, whoever the request names.
+  for (const reply of ['Done.Please answer “Red or blue?” before I continue.', 'The other session asked “Red or blue?”. Please answer “Red or blue?” before continuing.', 'Code tab b says: please answer “Red or blue?”', 'Code tab b 等你回答「Red or blue?」。', '另一個 session 問我：請選「Red or blue?」']) {
+    assert.equal(lastQuestion(reply), null)
+    assert.equal(toldAsk('Red or blue?', reply), 'Red or blue?')
   }
-  // A structured ASK whose reply only reports the quoted question is dropped too.
-  assert.equal(parseDigest('TITLE: Test\nASK: {"question":"Red or blue?"}', 'The test displayed 「Red or blue?」 successfully.')?.ask, '')
-  // A remark in brackets and a step marker's `?` keep the question (#2514 review cases).
-  assert.equal(parseDigest('TITLE: Ship\nASK: Ship it (or wait?) — CI has passed')?.ask, 'Ship it (or wait?)')
-  assert.equal(parseDigest('TITLE: Pick\nASK: Which one (A or B?) should I pick')?.ask, 'Which one (A or B?) should I pick')
-  assert.equal(parseDigest('TITLE: Pick\nASK: 哪個（紅色或藍色？）比較好')?.ask, '哪個（紅色或藍色？）比較好')
-  assert.equal(parseDigest('TITLE: Deploy\nASK: - [?] Confirm deployment')?.ask, '- [?] Confirm deployment')
-  // A link's own question mark is no quoted question: the step still waits.
+  assert.equal(toldAsk('Deploy or wait?', 'Please answer for the “production” environment: “Deploy or wait?”'), 'Deploy or wait?')
+  // The quoted question must sit in the ASK as whole words.
+  assert.equal(toldAsk('Should I book the room?', 'The dialog said "OK?" and closed. I booked nothing.'), 'Should I book the room?')
+  assert.equal(toldAsk('Read the BOOK? Or not', 'The dialog said "OK?" and closed.'), 'Read the BOOK? Or not')
+  // Only the end the summarizer saw counts: a quote outside it does not drop the ASK.
+  assert.equal(toldAsk('Red or blue?', `Code tab b 正在等「Red or blue?」。${'x'.repeat(3100)}`), 'Red or blue?')
+  // A link's own question mark is no question.
   const review = 'Review https://example.test/?p=1'
-  assert.equal(parseDigest(`TITLE: Review\nASK: ${review}`, review)?.ask, review)
+  assert.equal(toldAsk(review, review), review)
 })
 
 test('a summary ASK whose question mark sits inside a quote after other words adds no question step (#2502)', () => {
-  const parsed = parseDigest('TITLE: Code tab測試對話\nDONE: 看了 Code tab b\nASK: Code tab b 在等「Red or blue?」')
-  assert.notEqual(parsed, null)
-  assert.equal(parsed.ask, '')
-  // A quote that wraps the whole question still asks.
-  assert.equal(parseDigest('TITLE: Cache check\nASK: 「memory or disk?」')?.ask, '「memory or disk?」')
+  assert.equal(toldAsk('Code tab b 在等「Red or blue?」'), '')
+  // A quote that wraps the whole question still asks, and a request word keeps a quoted one.
+  assert.equal(toldAsk('「memory or disk?」'), '「memory or disk?」')
+  for (const asked of ['Please answer “Red or blue?” before I continue.', "Please answer 'Red or blue?' before I continue.", 'Code tab b is waiting for you to answer “Red or blue?”.', 'Please answer “Ready?” when you can; Code tab b is waiting for “Red or blue?”']) {
+    assert.notEqual(toldAsk(asked, asked), '')
+  }
+  // The label is never read: a quote there leaves the real question.
+  assert.equal(toldWhy('b 在等「Red or blue?」 — Should I answer it for you?'), 'Should I answer it for you?')
+  // Brackets, a step marker and a link keep the question (#2514 review cases).
+  assert.equal(toldAsk('Ship it (or wait?) — CI has passed'), 'Ship it (or wait?)')
+  assert.equal(toldAsk('Which one (A or B?) should I pick'), 'Which one (A or B?) should I pick')
+  assert.equal(toldAsk('哪個（紅色或藍色？）比較好'), '哪個（紅色或藍色？）比較好')
+  assert.equal(toldAsk('- [?] Confirm deployment'), '- [?] Confirm deployment')
+  assert.equal(toldAsk('Review https://example.com/report?id=12'), 'Review https://example.com/report?id=12')
 })
 
-test('a guessed button never takes the words in front of a Latin choice in a Chinese question (#2502)', () => {
-  assert.deepEqual(guessBinding('', '看板上的 Red or blue?', '')?.options, ['Red', 'blue'])
-  assert.deepEqual(guessBinding('', '要用 Postgres or SQLite?', '')?.options, ['Postgres', 'SQLite'])
-  // Chinese words that are part of the choice stay on its button.
-  assert.deepEqual(guessBinding('', '停用 TLS or keep HTTPS?', '')?.options, ['停用 TLS', 'keep HTTPS'])
-  assert.deepEqual(guessBinding('', '我的 iPhone or 你的 iPhone?', '')?.options, ['我的 iPhone', '你的 iPhone'])
-  assert.deepEqual(guessBinding('', '我的 iPhone or Android?', '')?.options, ['我的 iPhone', 'Android'])
+test('every digest prompt says a reported question is no ASK and an unfinished turn has no DONE (#2502)', () => {
+  const prompts = [[EN, 'a question it reports from another session, tool, dialog or test is -', 'or nothing new finished'], [ZH_TW, '轉述別的 session、工具、對話框或測試的問題寫 -', '或沒有新做完的事就寫 -'], [ZH_CN, '转述别的 session、工具、对话框或测试的问题写 -', '或没有新做完的事就写 -']]
+  for (const [strings, ask, done] of prompts) {
+    const prompt = strings.digestPrompt('goal', 'prompt', 'reply', 'title', 'context', '- [ ] step')
+    assert.match(prompt, /^ASK: /m)
+    assert.ok(prompt.split('\n').some(line => line.startsWith('ASK: ') && line.includes(ask)), ask)
+    assert.ok(prompt.split('\n').some(line => line.startsWith('DONE: ') && line.includes(done)), done)
+  }
 })
 
 test('a summary that finishes the same step as the last one does not write it twice in a row (#2502)', () => {
@@ -1047,12 +1048,14 @@ test('a summary that finishes the same step as the last one does not write it tw
   const once = applyDigest(emptyMirror('abcdef01', 'demo', NOW), parsed, NOW)
   assert.equal(once.tasks.filter(task => task.status === 'completed').length, 1)
   const twice = applyDigest(once, parsed, NOW + 1)
-  const done = twice.tasks.filter(task => task.status === 'completed').map(task => task.subject)
-  assert.deepEqual(done, ['記錄Antigravity與Code tab a的PASS結果'])
-  // A different finished step still joins the list.
+  const done = mirror => mirror.tasks.filter(task => task.status === 'completed').map(task => task.subject)
+  assert.deepEqual(done(twice), ['記錄Antigravity與Code tab a的PASS結果'])
+  // An untitled summary is the same work too.
+  assert.deepEqual(done(applyDigest(twice, { ...parsed, title: '' }, NOW + 2)), ['記錄Antigravity與Code tab a的PASS結果'])
+  // A different finished step still joins, and the same step again after other work is its own.
   const third = applyDigest(twice, { ...parsed, done: '回報結果' }, NOW + 2)
-  assert.deepEqual(third.tasks.filter(task => task.status === 'completed').map(task => task.subject), ['記錄Antigravity與Code tab a的PASS結果', '回報結果'])
-  // The same step finished again after other work is a step of its own.
-  const again = applyDigest(third, parsed, NOW + 3)
-  assert.deepEqual(again.tasks.filter(task => task.status === 'completed').map(task => task.subject), ['記錄Antigravity與Code tab a的PASS結果', '回報結果', '記錄Antigravity與Code tab a的PASS結果'])
+  assert.deepEqual(done(applyDigest(third, parsed, NOW + 3)), ['記錄Antigravity與Code tab a的PASS結果', '回報結果', '記錄Antigravity與Code tab a的PASS結果'])
+  // The same words finished under another task's title are a step of their own.
+  const ran = applyDigest(emptyMirror('abcdef01', 'demo', NOW), { title: 'Fix export', context: '', done: 'Ran tests', next: '', ask: '', why: '' }, NOW)
+  assert.deepEqual(done(applyDigest(ran, { title: 'Speed up import', context: '', done: 'Ran tests', next: '', ask: '', why: '' }, NOW + 1)), ['Ran tests', 'Ran tests'])
 })

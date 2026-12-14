@@ -481,9 +481,9 @@ export const ZH_CN: Strings = {
     '只回下面六行，用简体中文，不要引号，没有就写 -：\n' +
     'TITLE: 这件工作的名称，4 到 14 个字，白话具体；目标没变就照抄当前的名称\n' +
     'CONTEXT: 一句 40 字以内的背景，为什么做、做完会怎样；目标没变就照抄\n' +
-    'DONE: 这一回合做完的事，20 字以内；只是回答问题就写 -\n' +
+    'DONE: 这一回合做完的事，20 字以内；只是回答问题或没有新做完的事就写 -\n' +
     'NEXT: 接下来要做的一步，20 字以内；都做完了就写 -\n' +
-    'ASK: AI 最后在等用户回答或动手的事，写成「短标题 — 原本的问题」；没有就写 -\n' +
+    'ASK: AI 最后在等用户回答或动手的事，写成「短标题 — 原本的问题」；没有就写 -。只写这条回复自己问用户的事：转述别的 session、工具、对话框或测试的问题写 -\n' +
     'HANDOFF: 回复明确说已接手 NEXT 的 session 或 agent 名称；计划、建议、问题、CI 或仍由本 session 负责就写 -。NEXT 保留已交接的工作。这只记录来源的交接声明，不证明消息送达。',
   transferredTo: (name: string): string => `已交给 ${name}`,
   claudeApprovalStep: (tool: string): string => `Claude 请你批准 ${tool}`,

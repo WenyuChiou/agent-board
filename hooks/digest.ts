@@ -25,52 +25,38 @@ const field = (lines: readonly string[], key: string): string => {
   return ''
 }
 
-// A question the reply only quotes (`Code tab b 在等「Red or blue?」`): its words, without spaces,
-// case or the question mark, for each quote holding a question mark.
+// A question the reply quotes (`Code tab b 在等「Red or blue?」`), as written, one per quote that
+// holds a question mark.
 const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"\n]*[?？][^"\n]*)"/g
-const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toLowerCase()
-// A clause that opens by putting the quote to the person (`Please answer “Red or blue?”`,
-// `Before continuing, please answer “…”`, `請選「A 還是 B？」`): that quote is asked, not told
-// about. A report that only names an answer (`Code tab b 等你回答「Red or blue?」`, `b is waiting
-// for you to answer "…"`, `The other session’s reply was “…”`) has no clause that opens so.
-const PUTS_TO_YOU = /^\s*(?:please\b|(?:can|could|would) you\b|(?:answer|pick|choose|reply|tell me|let me know)\b|請|请|(?:你|您)?(?:能|可以|可不可以)?(?:回答|回覆|回复|選|选|告訴我|告诉我))/i
-// The sentence before a quote: a `.` inside a word or number (`v1.2`) ends none.
-// A request after a clause that reports what someone said (`Code tab b says: please answer “…”`) is
-// told about too.
-// Only the words since the last quote that closed count (`Please answer “Ready?” when you can; b is
-// waiting for “Red or blue?”`), and the speaker's own words (`As I said, please …`) report nothing.
-const leadPutsToYou = (before: string): boolean => {
-  const clauses = before.replace(/^[\s\S]*["”」』]/, '').replace(/^[\s\S]*(?:[.!?](?=\s)|[。！？\n])/, '').split(/[,，;；:：、]/)
-  const at = clauses.findIndex(clause => PUTS_TO_YOU.test(clause))
-  return at >= 0 && !clauses.slice(0, at).some(clause => REPORTS.test(clause) && !/\b(?:I|we)\b|我/i.test(clause))
-}
-// Whether the words before the quote that holds the question mark at `mark` put it to the person.
-// A single quote opens only at the start of a word, never as an apostrophe (`v1.2's`).
-const putsToYou = (line: string, mark: number): boolean => {
-  const before = line.slice(0, mark)
-  const single = [...before.matchAll(/(?<![\p{L}\p{N}])'/gu)].at(-1)?.index ?? -1
-  const open = Math.max(single, ...['「', '『', '“', '"'].map(one => before.lastIndexOf(one)))
-  return open >= 0 && leadPutsToYou(line.slice(0, open))
-}
 const quotedQuestions = (reply: string): string[] =>
-  [...reply.matchAll(QUOTED_QUESTION)]
-    .filter(found => !leadPutsToYou(reply.slice(0, found.index)))
-    .map(found => questionKey(found.slice(1).find(one => one !== undefined) ?? ''))
-    .filter(one => one !== '')
+  [...reply.matchAll(QUOTED_QUESTION)].map(found => (found.slice(1).find(one => one !== undefined) ?? '').trim()).filter(one => one !== '')
+// Words that may put a question to the person, deliberately broad: a hit only ever keeps an ASK.
+const REQUEST = /\b(?:please|(?:can|could|would) you|tell me|let me know|answer|pick|choose|confirm)\b|請|请|回答|選|选|告訴我|告诉我|確認|确认/i
+const fold = (text: string): string => text.replace(/\s+/g, ' ').toLowerCase()
+// `text` holds `words` as whole words: not run on into a Latin letter or a digit either side.
+const holdsWhole = (text: string, words: string): boolean => {
+  const hay = fold(text)
+  const needle = fold(words)
+  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + 1)) {
+    if (!/[a-z0-9]/.test(hay[at - 1] ?? '') && !/[a-z0-9]/.test(hay[at + needle.length] ?? '')) return true
+  }
+  return false
+}
 
-// Whether a summary's question is one the turn only told about (#2502): its last question mark
-// sits inside a quote after other words, as `lastQuestionInProse` reads a reply, or the reply asks
-// nothing itself and the question's words are a question the reply quotes, with the summarizer
-// having dropped the quote marks (`看板上的 Red or blue? 等你回答` from `等「Red or blue?」`).
-// A link's own `?` (`Review https://x.dev/?p=1`) is no question mark here either.
+// Whether a summary's question is one the turn only told about (#2502). The code drops an ASK only
+// in a plain case; any doubt keeps it, since a false question costs less than a lost one (#2510).
+// `part` is the ASK's question, after its label. A: the summary kept the quote marks, the last `?`
+// sits in a quote after other words, and no request word is there. B: the summarizer dropped the
+// marks (`看板上的 Red or blue? 等你回答` from `等「Red or blue?」`): the reply asks nothing, holds no
+// request word anywhere, and quotes a question the ASK holds as whole words. A link's own `?` is no
+// question mark here.
 const isToldQuestion = (part: string, reply: string): boolean => {
   const line = part.replace(LINK, link => link.replace(/[?？]/g, '_'))
   const mark = Math.max(line.lastIndexOf('?'), line.lastIndexOf('？'))
   if (mark < 0) return false
-  if (isQuoted(line, mark)) return !putsToYou(line, mark)
-  if (reply === '' || lastQuestion(reply) !== null) return false
-  const key = questionKey(line)
-  return quotedQuestions(reply).some(quoted => key.includes(quoted))
+  if (isQuoted(line, mark)) return !REQUEST.test(line)
+  if (reply === '' || lastQuestion(reply) !== null || REQUEST.test(reply)) return false
+  return quotedQuestions(reply).some(quoted => holdsWhole(line, quoted))
 }
 
 // The model's five lines; null when none of them came back. `reply` is the turn's reply the
@@ -85,10 +71,11 @@ export const parseDigest = (answer: string, reply = ''): Digest | null => {
   const asked = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
   const handoffTo = field(lines, 'HANDOFF').replace(/\s+/g, ' ').trim()
   if ([title, context, done, next, asked].every(value => value === '')) return null
-  // The label and the question after it (`short label — the question as asked`) are each read.
+  // Only the question is read (`label — question`, the prompt's shape), never the label, against
+  // the reply as the summarizer saw it.
   const at = asked.search(/\s[—–-]{1,2}\s/)
-  const parts = at < 0 ? [asked] : [asked.slice(0, at), asked.slice(at).replace(/^\s[—–-]{1,2}\s/, '')]
-  const ask = parts.some(part => isToldQuestion(part, reply)) ? '' : asked
+  const question = at < 0 ? asked : asked.slice(at).replace(/^\s[—–-]{1,2}\s/, '')
+  const ask = isToldQuestion(question, reply === '' ? '' : replyData(reply)) ? '' : asked
   const split = ask.search(/\s[—–-]{1,2}\s/)
   const label = split < 0 ? ask : ask.slice(0, split)
   const why = split < 0 ? '' : ask.slice(split).replace(/^\s[—–-]{1,2}\s/, '')
@@ -357,8 +344,10 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     seq += 1
     return `t${seq}`
   }
-  // A summary that finishes the step the last one finished adds it once (#2502).
-  const isRepeat = digest.done !== '' && done.at(-1)?.subject === digest.done
+  // A summary of the same work that finishes the step the last one finished adds it once (#2502);
+  // under another title it is a step of its own.
+  const isSameWork = digest.title === '' || digest.title === mirror.title
+  const isRepeat = digest.done !== '' && isSameWork && done.at(-1)?.subject === digest.done
   const finished = digest.done === '' || isRepeat ? done : [...done, task(id(), digest.done, 'completed', null)]
   // The ask step is a new producer ask with a revision of its own, as markAsked gives one:
   // a later digest asking the same words, even under a reused id, is told apart from it,

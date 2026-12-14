@@ -101,19 +101,6 @@ const stripQuestionFrame = (lead: string): string => {
   return lead
 }
 
-// A Chinese lead ending on 的 before a Latin choice (`看板上的 Red or blue?`) describes the choice,
-// it is not part of it: when the other choice holds no Chinese, the first button is the Latin run
-// alone (#2502). A lead with a verb of its own (`停用 TLS or keep HTTPS?`) stays whole.
-// An owner before 的 (`我的 iPhone or Android?`) is part of the choice and stays.
-const LATIN_AFTER_CJK = /([㐀-鿿]*)的\s*([A-Za-z0-9][^㐀-鿿]*)$/
-const OWNER = /^(?:我|你|您|他|她|它|我們|我们|你們|你们|您們|您们|他們|他们|她們|她们|大家|自己)$/
-const latinChoice = (first: string, rest: string): string => {
-  if (/[㐀-鿿]/.test(rest)) return first
-  const found = LATIN_AFTER_CJK.exec(first)
-  if (found === null || OWNER.test(found[1] ?? '')) return first
-  return (found[2] ?? '').trim() || first
-}
-
 // The lead-in goes whole: 是否要用 and 要不要 never leave 否要用 or 不要 on the first button.
 const firstOption = (text: string): string =>
   stripQuestionFrame(text)
@@ -274,7 +261,7 @@ const optionsOf = (text: string): string[] => {
   if (NUMBER.test(first) && amountBeforeComma(match[1] ?? '', lead)) return UNCLEAR_AMOUNTS
   const amounts = parallelAmounts(first, rest)
   if (amounts !== null) return amounts
-  return [latinChoice(first, rest), pairedLast(first, rest)].filter(one => one !== '')
+  return [first, pairedLast(first, rest)].filter(one => one !== '')
 }
 
 // A note that opens by asking for a look or an action. These are stricter than REVIEW and DO, which
