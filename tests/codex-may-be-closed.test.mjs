@@ -88,11 +88,12 @@ test('Archive on a may-be-closed card goes through, keeps nothing sent, and is r
 test('--json says may be closed as a flag only, with no process identity', () => {
   const view = viewOf(block({ ago: MAY_BE_CLOSED_MS + SECOND }))
   const document = boardDocument(view, [], [], STRINGS.en, '/synthetic-home', false, NOW, { now: NOW, repoOf: () => null, versions: { board: '0.0.0', package: null }, unreadable: [] })
-  assert.equal(document.needs.some(one => one.kind === 'question'), false)
+  assert.equal(document.needs.some(one => one.kind === 'question'), true)
   const model = serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '0.0.0', package: null }, unreadable: [] })
-  const earlier = model.asks.find(one => one.key === model.view.needs.older[0]?.key)
-  assert.ok(earlier)
-  assert.equal(earlier.mayBeClosed, true)
+  // The card stays in Needs you (#2503): the quiet time alone is no sign the session ended.
+  const shown = model.asks.find(one => one.key === model.view.needs.cards[0]?.key)
+  assert.ok(shown)
+  assert.equal(shown.mayBeClosed, true)
   assert.ok(!JSON.stringify(document).includes('agentpid'))
   const quiet = viewOf(block({ ago: 3 * 60 * SECOND }))
   assert.equal(boardDocument(quiet, [], [], STRINGS.en, '/synthetic-home', false, NOW, { now: NOW, repoOf: () => null, versions: { board: '0.0.0', package: null }, unreadable: [] }).needs.find(one => one.kind === 'question').mayBeClosed, false)
@@ -149,4 +150,22 @@ test('a resume SessionStart that waited in the pending queue keeps the new windo
   assert.equal(seenClaimOf('22'), null)
   // A Stop after the resume keeps the record the resume wrote.
   assert.deepEqual(codexClaimOf({ event: 'Stop', seen: undefined, named: fresh }), fresh)
+})
+
+test('a waiting Codex card 31 minutes old with no process record stays in Needs you, and --json lists an Earlier question with its shelf (#2503)', () => {
+  const group = { now: NOW, repoOf: () => null, versions: { board: '0.0.0', package: null }, unreadable: [] }
+  const quiet = viewOf(block({ ago: MAY_BE_CLOSED_MS + SECOND }))
+  const model = serveModel(quiet, [], STRINGS.en, new Set(), false, undefined, false, group)
+  assert.equal(model.view.needs.cards.length, 1, 'the card is in Needs you')
+  assert.equal(model.view.needs.older.length, 0, 'nothing moved to Earlier')
+  const open = boardDocument(quiet, [], [], STRINGS.en, '/synthetic-home', false, NOW, group)
+  assert.equal(open.needs.filter(one => one.kind === 'question').length, 1)
+  assert.deepEqual(open.earlier, [])
+  // A question asked more than five days ago is on the Earlier shelf, and --json lists it there, marked as such.
+  const old = viewOf(block({ ago: 6 * 24 * 60 * 60 * SECOND }))
+  const document = boardDocument(old, [], [], STRINGS.en, '/synthetic-home', false, NOW, group)
+  assert.equal(document.earlier.length, 1)
+  assert.equal(document.earlier[0].shelf, 'earlier')
+  assert.ok(document.earlier[0].text.includes('Deploy the synthetic build'))
+  assert.equal(document.needs.some(one => one.shelf !== undefined), false)
 })
