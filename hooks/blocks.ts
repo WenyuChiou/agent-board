@@ -702,16 +702,27 @@ export const takeArchivable = (text: string, now: number, keep?: string, s: Stri
   return { text: removeSpans(text, spans), entries }
 }
 
+// A later `###` written between a block's markers parses as a hand-kept task (#1832), but its
+// lines belong to the block's region: taken alone, the last of them would carry the block's end
+// marker out and leave its start marker behind, and the board would lose that agent (#2500). Such
+// a task stays until its block goes, whole. `lines`: the file the tasks were read from, read only
+// when a finished hand-kept task needs the check.
+const outsideBlocks = (lines: () => readonly string[]): ((line: number) => boolean) => {
+  let spans: BlockSpan[] | undefined
+  return line => !(spans ??= scanBlocks(lines())).some(span => line > span.start && line <= span.end)
+}
+
 const manualDoneTasks = (
   projects: readonly ProgressProject[],
   now: number,
   seenAt: (key: string, project: string, task: ProgressTask) => number | undefined,
   isNow = false,
+  isOutside: (line: number) => boolean = () => true,
 ): Array<{ project: string; task: ProgressTask; key: string; at: number }> => {
   const selected: Array<{ project: string; task: ProgressTask; key: string; at: number }> = []
   for (const project of projects) {
     for (const task of project.tasks) {
-      if (task.auto !== null || task.line < 0 || !isTaskComplete(task)) continue
+      if (task.auto !== null || task.line < 0 || !isTaskComplete(task) || !isOutside(task.line)) continue
       const key = doneKey(project.name, task.title)
       const at = seenAt(key, project.name, task) ?? (isNow ? now : undefined)
       if (at === undefined || (!isNow && !(at <= now && now - at >= HAND_KEPT_DONE_MS))) continue
@@ -721,11 +732,13 @@ const manualDoneTasks = (
   return selected
 }
 
+// `text`: the file `projects` was read from, so a task inside a block is not counted (#2500).
 export const countManualDone = (
   projects: readonly ProgressProject[],
   now: number,
   seenAt: (key: string, project: string, task: ProgressTask) => number | undefined,
-): number => manualDoneTasks(projects, now, seenAt).length
+  text?: string,
+): number => manualDoneTasks(projects, now, seenAt, false, text === undefined ? undefined : outsideBlocks(() => linesOf(text))).length
 
 // Hand-kept tasks whose every step is done, three days after first observed done
 // (`seen`, by doneKey): moved out whole, heading to last step, like a session's block.
@@ -745,11 +758,12 @@ export const takeManualDone = (
   const spans: BlockSpan[] = []
   const entries: string[] = []
   const keys: string[] = []
-  for (const { project, task, key, at } of manualDoneTasks(parseProgress(text), now, seenAt, isNow)) {
+  for (const { project, task, key, at } of manualDoneTasks(parseProgress(text), now, seenAt, isNow, outsideBlocks(() => lines))) {
     let end = task.line
     for (let index = task.line + 1; index < lines.length; index += 1) {
       const line = seen[index] ?? ''
-      if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
+      // An end marker is never a task's line, even one whose start marker is gone (#2500).
+      if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || AUTO_END.test(line)) break
       if ((lines[index] ?? '').trim() !== '') end = index
     }
     const last = end

@@ -1022,7 +1022,7 @@ const readBoardView = (source: string, now: number) => {
   const tail = progressHealthCache.tail
   if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
   const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
-  const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
+  const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now), source)
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
   const droppedAt = Date.now()
@@ -2019,7 +2019,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       }
     }
     const text = isMarked ? raw.join('\n') : given
-    if (!isNow && counted) counted(countManualDone(parseProgress(text), now, (_key, project, task) => handKeptSeenAt(seen, project, task, now)))
+    if (!isNow && counted) counted(countManualDone(parseProgress(text), now, (_key, project, task) => handKeptSeenAt(seen, project, task, now), text))
     // A block that still asks goes only when the explicit archive's own check passes for it (#174).
     // A board busy enough to change on every try would skip the whole sweep, so the last try checks
     // no question and the rest (done blocks, hand-kept tasks) goes ahead, as the pane's sweep does.
