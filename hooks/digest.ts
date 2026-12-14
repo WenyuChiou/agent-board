@@ -250,6 +250,11 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
     .split(/\r?\n/)
     .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(LEAD_STEP_MARK, '')).trim())
     .filter(line => line !== '')
+  // A last line that is itself a waiting step (`- [?] Confirm deployment`) asks its words, with a
+  // question mark or without one.
+  const lastRaw = last.split(/\r?\n/).filter(line => line.trim() !== '').at(-1) ?? ''
+  const tailWords = lines.at(-1) ?? ''
+  if (/^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[[?？]\]\s+\S/.test(lastRaw) && !/[?？]/.test(tailWords)) return isFull ? tailWords : clip(tailWords, 120)
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []

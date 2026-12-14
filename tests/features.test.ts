@@ -1862,6 +1862,13 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   // A line that is itself the step asks its own words, without the mark.
   expect(lastQuestion('Done.\n\n- [?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('[?] Cats or dogs?')).toBe('Cats or dogs?')
+  expect(lastQuestion('Done.\n\n- [?] Confirm deployment')).toBe('Confirm deployment')
+  // Kept as on main: a remark in brackets, a link's own `?`, and a question quoted while asking.
+  expect(lastQuestion('Ship it (or wait?) — CI has passed')).toBe('Ship it (or wait?)')
+  expect(lastQuestion('Which one (A or B?) should I pick')).toBe('Which one (A or B?)')
+  expect(lastQuestion('Review https://example.com/report?id=12')).toBeNull()
+  expect(parseDigest('ASK: - [?] Confirm deployment')?.ask).toBe('- [?] Confirm deployment')
+  expect(parseDigest('ASK: {"question":"- [?] Confirm deployment"}')?.ask).toBe('Confirm deployment')
   // A later sentence still asks.
   expect(lastQuestion('Moved (- [?] Cats or dogs?) to done. Ship it?')).toBe('Ship it?')
 })
