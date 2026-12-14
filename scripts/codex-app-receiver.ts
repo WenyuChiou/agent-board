@@ -174,25 +174,18 @@ export const startCodexAppReceiver = ({
   }
 
   const attach = async (id: string): Promise<void> => {
-    // Back to the queue `held`, tried again `retryMs` later.
-    const holdBack = async (send: () => Promise<unknown>): Promise<undefined> => { heldUntil.set(id, now() + retryMs); return await giveBack(send) }
     const one = await board.attach({
       agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
       // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
-      // An open app is no reason to refuse the claim: `deliver` gives it back `held`, which starts the board's clock.
-      canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
+      canReceive: async () => !await isAppHeld() && !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>, held: () => Promise<unknown>) => {
         // Read before the checks below, so nothing waits between them and `running.add`.
         const isHeld = await isAppHeld()
         const dir = listed.get(id)
         // Never mid-turn (limit 3): a conversation the board no longer reads as idle, or one this receiver is running, gets
         // nothing, and the claim goes back to the queue with its text.
-        if (running.has(id)) return giveBack(unsent)
-        // An open app (or one whose state cannot be read) holds the answer: back as `held`, without asking Codex, so the
-        // board times it from the first hold and never runs it once the 30-minute limit has passed (#2501).
-        if (isHeld) return holdBack(held)
-        if (!canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent)
+        if (running.has(id) || isHeld || !canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent)
         const args = ['exec', 'resume', '--skip-git-repo-check', id, '-']
         // Default permission mode only (limit 2): the arguments are constants and the conversation's id, never a flag.
         if (disallowedPermissionFlag(args) !== null) throw new Error('PERMISSION_MODE_DISALLOWED')
@@ -204,8 +197,7 @@ export const startCodexAppReceiver = ({
           // Right before Codex is asked for anything: from then on a lost connection leaves the claim in doubt (#1507).
           try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
           // A turn that began while the board took that receipt, or a conversation it let go of meanwhile, gets nothing.
-          if (await isAppHeld(true)) return await holdBack(held)
-          if (!isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
+          if (await isAppHeld(true) || !isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
           const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, env: childEnvironment(env, codexHome) })
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
