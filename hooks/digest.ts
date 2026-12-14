@@ -37,10 +37,12 @@ const PUTS_TO_YOU = /^\s*(?:please\b|(?:can|could|would) you\b|(?:answer|pick|ch
 // The sentence before a quote: a `.` inside a word or number (`v1.2`) ends none.
 // A request after a clause that reports what someone said (`Code tab b says: please answer “…”`) is
 // told about too.
+// Only the words since the last quote that closed count (`Please answer “Ready?” when you can; b is
+// waiting for “Red or blue?”`), and the speaker's own words (`As I said, please …`) report nothing.
 const leadPutsToYou = (before: string): boolean => {
-  const clauses = before.replace(/^[\s\S]*(?:[.!?](?=\s)|[。！？\n])/, '').split(/[,，;；:：、]/)
+  const clauses = before.replace(/^[\s\S]*["”」』]/, '').replace(/^[\s\S]*(?:[.!?](?=\s)|[。！？\n])/, '').split(/[,，;；:：、]/)
   const at = clauses.findIndex(clause => PUTS_TO_YOU.test(clause))
-  return at >= 0 && !clauses.slice(0, at).some(clause => REPORTS.test(clause))
+  return at >= 0 && !clauses.slice(0, at).some(clause => REPORTS.test(clause) && !/\b(?:I|we)\b|我/i.test(clause))
 }
 // Whether the words before the quote that holds the question mark at `mark` put it to the person.
 // A single quote opens only at the start of a word, never as an apostrophe (`v1.2's`).
