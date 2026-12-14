@@ -94,7 +94,7 @@ const receiver = (over = {}) => {
     isTaken: over.isTaken ?? (() => false),
     now: () => clock,
     run: async (program, options) => { runs.push({ program, options }); return results[Math.min(runs.length - 1, results.length - 1)] },
-    giveBackWaitMs: 0, onError: over.onError, ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
+    giveBackWaitMs: 0, onError: over.onError, ...(over.isAppOpen === undefined ? {} : { isAppOpen: over.isAppOpen }), ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
     env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, CODEX_HOME: 'synthetic-home' },
   })
   return { app, client, runs, state, advance: ms => { clock += ms } }
@@ -812,4 +812,63 @@ test('a background run that errors after it started stays started and uncertain,
   } finally {
     app.kill()
   }
+})
+
+test('while the app is open no try is made: the reply waits, and the first poll after the app quits runs it (#2501)', async () => {
+  let isOpen = true
+  const { app, client, runs } = receiver({ isAppOpen: () => isOpen, results: [answered] })
+  await app.tick()
+  const one = client.attached.get(THREAD)
+  assert.equal(await one.options.canReceive(), false, 'an open app takes nothing')
+  // A delivery that was already on its way gives the claim back unsent and starts no run.
+  const early = callbacks()
+  assert.equal(await deliverWith(one, early), undefined)
+  assert.deepEqual(early.said, ['unsent'])
+  assert.equal(runs.length, 0, 'Codex was never asked while the app was open')
+  isOpen = false
+  assert.equal(await one.options.canReceive(), true)
+  const later = callbacks()
+  assert.equal(await deliverWith(one, later), `ACK ${NONCE} Blue it is.`)
+  assert.equal(runs.length, 1)
+  app.kill()
+})
+
+test('a background resume that ended on a failed exit settles: it is a failed receipt and holds no later message (#2501)', async () => {
+  const { isEndedUncertain } = await import('../hooks/messaging.ts')
+  const { isFailedReceipt } = await import('../hooks/receipt-view.ts')
+  const failed = { status: 'uncertain', error: 'EXIT_FAILED', hasAccepted: false }
+  assert.equal(isEndedUncertain(failed), true)
+  assert.equal(isFailedReceipt(failed), true)
+  // A run that may still be going is not settled by this.
+  assert.equal(isEndedUncertain({ status: 'uncertain', error: 'EXIT_TIMEOUT' }), false)
+})
+
+test('the app reading never holds up the board: it is a promise, one reading serves 15 s, and a failed one says nothing (#2501)', async () => {
+  const { appOpenReader, isAppImage } = await import('../scripts/codex-app-open.ts')
+  assert.equal(isAppImage('C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe'), true)
+  assert.equal(isAppImage('/Applications/Codex.app/Contents/MacOS/Codex'), true)
+  assert.equal(isAppImage('C:\\Users\\someone\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.exe'), false)
+  let clock = 0, readings = 0, paths = ['C:\\Program Files\\WindowsApps\\OpenAI.Codex_1\\app\\ChatGPT.exe']
+  let release
+  const read = appOpenReader(() => { readings += 1; return new Promise(resolve => { release = () => resolve(paths) }) }, () => clock)
+  const first = read()
+  // The caller gets a promise at once: the process list is read without blocking the board.
+  assert.equal(typeof first.then, 'function')
+  assert.equal(read(), first)
+  release()
+  assert.equal(await first, true)
+  clock = 14999
+  assert.equal(await read(), true)
+  assert.equal(readings, 1)
+  paths = ['C:\\Windows\\explorer.exe']
+  clock = 15000
+  const second = read()
+  release()
+  assert.equal(await second, false)
+  assert.equal(readings, 2)
+  // A reading that fails, or throws before it starts, says nothing.
+  const failing = appOpenReader(() => Promise.reject(new Error('synthetic')), () => 0)
+  assert.equal(await failing(), undefined)
+  const throwing = appOpenReader(() => { throw new Error('synthetic') }, () => 0)
+  assert.equal(await throwing(), undefined)
 })
