@@ -850,22 +850,16 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     if (same.length === 1) at = same[0] ?? -1
   }
   if (at < 0 || spans.some(span => at >= span.start && at <= span.end)) return null
-  // A heading written after a comment's closing mark (`… -->### Title`) ends a comment opened on an earlier line: the task
-  // leaves with that comment, from the line that opens it, so neither file keeps a comment that never closes and hides what
-  // follows (#2499). An opening line with words of its own before the comment belongs to the task above: such a task stays.
-  let start = at
-  if (readable([lines[at] ?? ''])[0] !== seen[at]) {
-    while (start > 0 && seen[start - 1] === HIDDEN) start -= 1
-    start -= 1
-    const isWhole = start >= 0 && (seen[start] ?? '').trim() === '' && readable(lines.slice(start, at + 1)).every((line, index) => (line ?? HIDDEN) === seen[start + index])
-    if (!isWhole) return null
-  }
   const last = manualTaskLast(lines, seen, at)
   let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
-  const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start, end, isClosed: true }
+  // A task whose lines open or close a comment or a code fence that goes on past them stays (#2499): taking it would change
+  // how the lines left behind read, hiding the rows after it or showing what the comment hid.
+  const left = seenOf([...lines.slice(0, at), ...lines.slice(end + 1)])
+  if (left.some((line, index) => line !== seen[index < at ? index : index + end + 1 - at])) return null
+  const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
 
-  return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(start, last + 1)].join('\n')], span: { ...span, end: last } }
+  return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
 }
 
 // The exact lines a row stands for in `text` (#2499): its block, or a hand-kept task from its heading (with a comment the
@@ -942,8 +936,11 @@ export const takeTasks = (
     const span = one.span
     const found = ref.session === null && span !== undefined ? tasks.find(task => task.auto === null && task.line >= span.start && task.line <= span.end) : null
     if (found === undefined || found !== null && !isTaskComplete(found)) { missed.push(ref); continue }
-    taken.push(ref)
     const named = one.spans ?? (one.span === undefined ? [] : [one.span])
+    // Two rows never share a line (#2499): removing overlapping spans together would take lines no row holds.
+    const isShared = named.some(span => !known.has(`${span.start}:${span.end}`) && spans.some(other => span.start <= other.end && other.start <= span.end))
+    if (isShared) { missed.push(ref); continue }
+    taken.push(ref)
     named.forEach((span, at) => {
       const id = `${span.start}:${span.end}`
       if (known.has(id)) return
