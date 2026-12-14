@@ -1746,6 +1746,31 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
   return { ok: true, note: s.undoneOne(record.title) }
 }
 
+// The rows a Done section shows, archived one by one with the single Archive press and offered back as one Undo:
+// each press's record is chained behind the last (twinNext), and the archive file's entries go on the head (#2499).
+const archiveMany = (actions: BoardAction[]): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
+  const failed = [s.boardWriteFailed, s.archiveGone, s.questionRetentionFailed, s.boardLineChanged, s.archiveLive, s.pressNothing]
+  const records: UndoRecord[] = []
+  let moved = 0
+  let isUndoable = true
+  for (const action of actions) {
+    const note = act(action)
+    if (failed.includes(note)) continue
+    moved += 1
+    if (lastUndo === null) isUndoable = false
+    else records.push(lastUndo.record)
+  }
+  lastUndo = null
+  if (moved === 0) return { ok: false, note: s.archiveGone }
+  const files = new Set(records.map(one => one.archiveFile ?? ''))
+  if (!isUndoable || records.length !== moved || files.size !== 1) return { ok: true, note: s.tidyMoved(moved) }
+  // The last press's record is the head and so is undone first; each earlier one follows it.
+  const earlier = records.slice(0, -1).reduce<UndoRecord | undefined>((chain, one) => chain === undefined ? one : { ...one, twinNext: chain }, undefined)
+  const token = randomUUID()
+  lastUndo = { token, record: { ...records[records.length - 1]!, ...(earlier === undefined ? {} : { twinNext: earlier }), archiveEntries: records.flatMap(one => one.archiveEntries), archiveTargets: [] } }
+  return { ok: true, note: s.tidyMoved(moved), canUndo: true, undoToken: token }
+}
+
 // What a key's action does to the files, and the line the board shows after it.
 const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' | 'alert' }): string => {
   lastUndo = null
@@ -2845,6 +2870,7 @@ const serveChild = (): void => {
       // The poll's second look at the inbox, after its view, reads what that view kept (#254).
       pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,
+      archiveMany,
       undo: undoLastPress,
       undoToken: () => lastUndo?.token ?? null,
       dropUndo: () => { lastUndo = null },

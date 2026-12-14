@@ -82,6 +82,8 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
+  // The rows a Done section shows, archived together under one Undo offer (#2499).
+  archiveMany?: (actions: BoardAction[]) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -1603,6 +1605,21 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/undo') {
         if (o.undo === undefined) return json(res, 409, { ok: false, note: o.s.undoNothing })
         const result = o.undo(text(body.token))
+        return json(res, result.ok ? 200 : 409, result)
+      }
+      if (url.pathname === '/api/archive-shown') {
+        if (o.archiveMany === undefined) return json(res, 400, { note: o.s.pressFailed })
+        // Only the rows the page drew, each checked against its fingerprint like a single Archive press.
+        const rows = Array.isArray(body.rows) ? body.rows.slice(0, 500) : []
+        const view = o.view()
+        const items = boardItems(view, o.pending(), true, false, true)
+        const actions = rows.flatMap(row => {
+          const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
+          const action = serveAction(items, { key: text(one.key), type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, view.hidden.map(item => item.hideKey))
+          return action.type === 'archive' ? [action] : []
+        })
+        if (actions.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(actions)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {
