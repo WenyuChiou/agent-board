@@ -1844,34 +1844,50 @@ test('a reply that quotes its earlier question asks nothing (#1273)', () => {
   expect(lastQuestion("Is it Alice's row or Bob's row?")).toBe("Is it Alice's row or Bob's row?")
 })
 
-test('a reply that names a [?] step inside a sentence asks nothing, and a step mark is never part of a question (#2498)', () => {
-  expect(lastQuestion('Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.')).toBeNull()
-  expect(lastQuestion('The step - [?] Cats or dogs? is answered.')).toBeNull()
+test('a quoted step\'s question mark is never the sentence\'s, so narration that names a [?] step asks nothing and a question that names a mark still asks (#2498)', () => {
+  // A step quoted in narration: its own `?` is hidden, and nothing else in the sentence asks.
+  expect(lastQuestion('Transitioned the task through working → waiting (- [?] Cats or dogs?) → done.')).toBeNull()
+  expect(lastQuestion('Transitioned through waiting (1. [?] Cats or dogs?) → done.')).toBeNull()
   expect(lastQuestion('我把任務從 working 改成 waiting（- [？] 貓還是狗？）再改成 done。')).toBeNull()
-  expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBeNull()
-  // A period in the step's own words ends no sentence (#2509 review).
+  expect(lastQuestion('已將步驟 [？] 貓還是狗？ 設為完成。')).toBeNull()
+  expect(lastQuestion('The step - [?] Cats or dogs? is answered.')).toBeNull()
+  expect(lastQuestion('Moved step [?] Cats or dogs? to done.')).toBeNull()
+  expect(lastQuestion('Moved step - [?] Review https://example.com/r?id=12 to done.')).toBeNull()
+  expect(lastQuestion('Moved (- [?] Cats or dogs?) to done.')).toBeNull()
+  // A period in the step's own words ends no sentence.
   expect(lastQuestion('Transitioned through waiting (- [?] Node.js or Bun?) → done.')).toBeNull()
+  expect(lastQuestion('Moved (- [?] Use e.g. npm or pnpm?) to done.')).toBeNull()
+  // A later question outside the step still asks.
+  expect(lastQuestion('Moved (- [?] Cats or dogs?) to done. Ship it?')).toBe('Ship it?')
   expect(lastQuestion('Moved (- [?] Use v2.1 or v3.0?) to done. Ship it?')).toBe('Ship it?')
-  expect(lastQuestion('Left (- [?] waiting for CI) as is. Ship it?')).toBe('Ship it?')
-  expect(lastQuestion('Left step [?] waiting for CI. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Moved (- [?] Use e.g. npm or pnpm?) to done. Ship it?')).toBe('Ship it?')
   expect(lastQuestion('Moved “- [?] Cats or dogs?” to done. Ship it?')).toBe('Ship it?')
   expect(lastQuestion('Moved "- [?] Cats or dogs?" to done. Ship it?')).toBe('Ship it?')
-  expect(lastQuestion('Moved (- [?] Use e.g. npm or pnpm?) to done.')).toBeNull()
-  expect(lastQuestion('Moved (- [?] Use e.g. npm or pnpm?) to done. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Left (- [?] waiting for CI) as is. Ship it?')).toBe('Ship it?')
   expect(lastQuestion('Left (- [?] waiting for CI. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Left step [?] waiting for CI. Ship it?')).toBe('Ship it?')
+  // A question that names a mark, alone, bare or in brackets or quotes, asks with the mark in it.
+  expect(lastQuestion('Should the [!] status be A or B?')).toBe('Should the [!] status be A or B?')
+  expect(lastQuestion('Should the [!] status be A or B? Thanks.')).toBe('Should the [!] status be A or B?')
+  expect(lastQuestion('要把 [!] 狀態改成 A 還是 B？請回覆。')).toBe('要把 [!] 狀態改成 A 還是 B？')
+  expect(lastQuestion('Should I mark this as blocked ([!])?')).toBe('Should I mark this as blocked ([!])?')
+  expect(lastQuestion('Should I use "[?]" for a waiting task?')).toBe('Should I use "[?]" for a waiting task?')
+  expect(lastQuestion('要使用（[!]）表示封鎖嗎？')).toBe('要使用（[!]）表示封鎖嗎？')
+  expect(lastQuestion('Should I mark the step [!] as blocked? `npm test` already passed.')).toBe('Should I mark the step [!] as blocked?')
+  expect(lastQuestion('Should I open [?] https://example.com/r?id=12 first?')).toBe('Should I open [?] https://example.com/r?id=12 first?')
+  expect(lastQuestion('Is it ([!] blocked) or ([?] waiting)?')).toBe('Is it ([!] blocked) or ([?] waiting)?')
+  expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBe('Step [!] blocked on CI, so I wait?')
+  // Accepted: a `[!]` step owns no `?`, so this one asks.
+  expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBe('The step - [!] blocked on CI, so I wait?')
   // A line that is itself the step asks its own words, without the mark.
   expect(lastQuestion('Done.\n\n- [?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('[?] Cats or dogs?')).toBe('Cats or dogs?')
-  expect(lastQuestion('Done.\n\n- [?] Confirm deployment')).toBe('Confirm deployment')
-  expect(lastQuestion('- [?] Run `printf "%s" "hello world"`')).toBe('Run printf "%s" "hello world"')
-  // A mark a question only names stays in it; an indented step and a step with a link still ask (#2509 review).
-  expect(lastQuestion('Should the [!] status be A or B?')).toBe('Should the [!] status be A or B?')
-  expect(lastQuestion('Should the [!] status be A or B? Thanks.')).toBe('Should the [!] status be A or B?')
-  expect(lastQuestion('Moved step [?] Cats or dogs? to done.')).toBeNull()
-  expect(lastQuestion('要把 [!] 狀態改成 A 還是 B？請回覆。')).toBe('要把 [!] 狀態改成 A 還是 B？')
-  expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBe('Step [!] blocked on CI, so I wait?')
+  expect(lastQuestion('Open steps:\n1. [?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('Please choose:\n  [?] Ship A or B?')).toBe('Ship A or B?')
+  expect(lastQuestion('Done.\n\n- [?] Confirm deployment')).toBe('Confirm deployment')
+  expect(lastQuestion('* [?] Confirm deployment')).toBe('Confirm deployment')
   expect(lastQuestion('- [?] Review https://example.com/report?id=12')).toBe('Review https://example.com/report?id=12')
+  expect(lastQuestion('- [?] Run `printf "%s" "hello world"`')).toBe('Run printf "%s" "hello world"')
   expect(parseDigest('ASK: {"question":"Should the [!] status be A or B?"}')?.ask).toBe('Should the [!] status be A or B?')
   expect(parseDigest('ASK: {"question":"  [?] Ship A or B?"}')?.ask).toBe('Ship A or B?')
   // Kept as on main: a remark in brackets, a link's own `?`, and a question quoted while asking.
@@ -1880,8 +1896,6 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   expect(lastQuestion('Review https://example.com/report?id=12')).toBeNull()
   expect(parseDigest('ASK: - [?] Confirm deployment')?.ask).toBe('- [?] Confirm deployment')
   expect(parseDigest('ASK: {"question":"- [?] Confirm deployment"}')?.ask).toBe('Confirm deployment')
-  // A later sentence still asks.
-  expect(lastQuestion('Moved (- [?] Cats or dogs?) to done. Ship it?')).toBe('Ship it?')
 })
 
 test('a lone straight quote, such as an inch mark, is a literal character, and the question still asks (#1273)', () => {

@@ -228,16 +228,27 @@ const isQuoted = (line: string, mark: number): boolean => {
 }
 
 // A progress step's mark (`- [?] Cats or dogs?`). At the start of a line, indented or not, it
-// only marks the step: the words after it are the line. Inside a line its `?` or `!` neither asks
-// nor ends a sentence (#2498). Set as a step there (`- [?] …`, or in brackets or quotes) it quotes
-// one, and the sentence that holds it asks nothing: a step in closed brackets or quotes
-// (`(- [?] Use e.g. npm or pnpm?)`) is hidden up to its closing wrapper, which stays to close its
-// pair; a `- [?]` step without one runs to its own question mark, keeping a period inside a word
-// (`Node.js`), and stops at a sentence's end, so a later question still asks. A mark a question
-// only names (`Should the [!] status be A or B?`) stays in the question. A step's words are
+// only marks the step: the words after it are the line. Inside a line a quoted step's `?` is never
+// the sentence's `?` (#2498): each step span, or a mark alone, stands in as \u0003 with its index
+// and is put back in the question, so the sentence asks only if a `?` remains outside every span.
+// A span is one of:
+// 1. a step in brackets or quotes: an opener, an optional list marker, the mark, at least one
+//    word, up to the closer, which stays to close its pair (`(1. [?] Cats or dogs?)`). A mark alone
+//    in a wrapper (`([!])`, `"[?]"`) is only named;
+// 2. a mid-line `[?]` after a list marker (`- [?] Cats or dogs?`), up to its own question mark;
+// 3. a bare `[?]` with words up to its own question mark, only when the line runs on in lower case
+//    or in an uncased letter such as CJK (`Moved step [?] Cats or dogs? to done.`);
+// 4. any other mark, the mark alone (`Should the [!] status be A or B?`).
+// A step's words keep a period inside a word (`Node.js`) and stop at a sentence's end. They are
 // bounded, so an unclosed bracket costs no more than a closed one.
 const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
-const STEP_MARK = /([(（“"「『]\s*(?:-\s+)?)\[[?？!！]\][^)）”"」』]{0,300}(?=[)）”"」』])|(?<=(?:^|\s)-\s+)\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$)){0,300}[?？]?|(?<=(?:^|\s)-\s+)\[[!！]\]|(\[[?？!！]\])/g
+const STEP_WORDS = String.raw`(?:[^?？)）」』"”。！!.]|\.(?!\s|$)){0,300}[?？]`
+const STEP_MARK = new RegExp([
+  String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）”"」』\s][^)）”"」』]{0,300}(?=[)）”"」』])`,
+  String.raw`(?<=(?:^|\s)(?:[-*+]|\d+\.)\s+)\[[?？]\]` + STEP_WORDS,
+  String.raw`\[[?？]\]` + STEP_WORDS + String.raw`(?=\s*[a-z\p{Lo}])`,
+  String.raw`\[[?？!！]\]`,
+].join('|'), 'gu')
 
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
@@ -259,10 +270,10 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []
-  // A named mark stands in as \u0003 with its index, and is put back in the question.
+  // A step span or a mark stands in as \u0003 with its index, and is put back in the question.
   const marks: string[] = []
   const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
-    .replace(STEP_MARK, (_: string, open: string | undefined, named: string | undefined) => named !== undefined ? `\u0003${marks.push(named) - 1}\u0003` : `${open ?? ''}\u0002`)
+    .replace(STEP_MARK, span => `\u0003${marks.push(span) - 1}\u0003`)
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -280,16 +291,7 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
   if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
-  // A sentence that names a step by its mark (`… waiting (- [?] Cats or dogs?) → done.`) tells
-  // about the board's steps; it puts nothing to the person (#2498).
-  if (sentence[0].includes('\u0002')) return null
-  // A sentence that names a bare mark and runs on past its `?` in lower case (`Moved step [?] Cats
-  // or dogs? to done.`) tells about a step too. Anything else after it, a new sentence in any
-  // language included (`要把 [!] 狀態改成 A 還是 B？請回覆。`), leaves the question asking: a real
-  // question lost costs more than a false one.
-  const after = tail.slice((sentence.index ?? 0) + sentence[0].length)
-  if (sentence[0].includes('\u0003') && /\?$/.test(sentence[0]) && /^\s+[a-z]/.test(after)) return null
-  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
+  const question = sentence[0].replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '').replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
   if (isOverList && !asksToPick(question, isHeading)) return null
