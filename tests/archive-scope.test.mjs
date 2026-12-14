@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -93,7 +93,7 @@ const startBoard = async initial => {
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     }
   }
-  return { path, call, rowOf, close }
+  return { dir, path, call, rowOf, close }
 }
 const ended = (session, title) => `<!-- auto session=${session} agent=codex state=ended updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n- [ ] Finish synthetic report\n<!-- /auto session=${session} -->\n`
 
@@ -112,5 +112,27 @@ test('#2499: archiving the rows a project-filtered Done section shows leaves oth
     const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
     assert.equal(undone.status, 200, undone.body)
     assert.equal(readFileSync(board.path, 'utf8'), before)
+  } finally { await board.close() }
+})
+
+test('#2499: Undo of a bulk archive that holds a twin pair (one row, two blocks) restores both files byte for byte', { timeout: 40_000 }, async () => {
+  const older = '<!-- auto session=aa112233 agent=codex resume=tok-twin-1 state=ended updated=2026-12-10T11:45:00Z -->\n### Twin task\n- [x] First twin step\n- [ ] Open twin\n<!-- /auto session=aa112233 -->'
+  const newer = '<!-- auto session=bb445566 agent=codex resume=tok-twin-1 state=ended updated=2026-12-10T11:50:00Z -->\n### Twin task\n- [x] First twin step\n- [x] Second twin step\n- [ ] Finish twin\n<!-- /auto session=bb445566 -->'
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('c3330001', 'Solo one')}\n## beta\n${older}\n\n## gamma\n${newer}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const shown = []
+    for (const title of ['Solo one', 'Twin task']) { const row = await board.rowOf(title); assert.ok(row && row.canArchive, title); shown.push({ key: row.key, fp: row.fp }) }
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: shown })
+    assert.equal(pressed.status, 200, pressed.body)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('Twin task') && !after.includes('Solo one'), after)
+    assert.equal(pressed.json().canUndo, true)
+    const archive = join(board.dir, 'progress-archive-2026-12.md')
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    const left = existsSync(archive) ? readFileSync(archive, 'utf8') : ''
+    assert.ok(!left.includes('Twin task') && !left.includes('Solo one'), left)
   } finally { await board.close() }
 })
