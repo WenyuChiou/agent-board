@@ -1853,6 +1853,9 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   expect(lastQuestion('Transitioned through waiting (- [?] Node.js or Bun?) → done.')).toBeNull()
   expect(lastQuestion('Moved (- [?] Use v2.1 or v3.0?) to done. Ship it?')).toBe('Ship it?')
   expect(lastQuestion('Left (- [?] waiting for CI) as is. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Left step [?] waiting for CI. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Moved “- [?] Cats or dogs?” to done. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Moved "- [?] Cats or dogs?" to done. Ship it?')).toBe('Ship it?')
   // A line that is itself the step asks its own words, without the mark.
   expect(lastQuestion('Done.\n\n- [?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('[?] Cats or dogs?')).toBe('Cats or dogs?')
