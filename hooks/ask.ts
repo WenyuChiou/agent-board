@@ -101,9 +101,10 @@ const stripQuestionFrame = (lead: string): string => {
   return lead
 }
 
-// A Chinese lead before a Latin choice (`看板上的 Red or blue?`) is the question's words, not the
-// choice's: when the other choice holds no Chinese, the first button is the Latin run alone (#2502).
-const LATIN_AFTER_CJK = /[㐀-鿿]\s*([A-Za-z0-9][^㐀-鿿]*)$/
+// A Chinese lead ending on 的 before a Latin choice (`看板上的 Red or blue?`) describes the choice,
+// it is not part of it: when the other choice holds no Chinese, the first button is the Latin run
+// alone (#2502). A lead with a verb of its own (`停用 TLS or keep HTTPS?`) stays whole.
+const LATIN_AFTER_CJK = /[㐀-鿿]*的\s*([A-Za-z0-9][^㐀-鿿]*)$/
 const latinChoice = (first: string, rest: string): string => {
   if (/[㐀-鿿]/.test(rest)) return first
   const found = LATIN_AFTER_CJK.exec(first)

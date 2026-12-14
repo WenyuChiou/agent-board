@@ -4995,7 +4995,7 @@ export const LINES = [
 "  }",
 "  return lead;",
 "};",
-"var LATIN_AFTER_CJK = /[㐀-鿿]\\s*([A-Za-z0-9][^㐀-鿿]*)$/;",
+"var LATIN_AFTER_CJK = /[㐀-鿿]*的\\s*([A-Za-z0-9][^㐀-鿿]*)$/;",
 "var latinChoice = (first, rest) => {",
 "  if (/[㐀-鿿]/.test(rest))",
 "    return first;",

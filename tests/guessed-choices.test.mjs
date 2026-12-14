@@ -993,6 +993,11 @@ test('a summary ASK naming a question the reply only quotes adds no question ste
   // The same ASK from a reply that does put the question to the person stays a question.
   const asking = 'Code tab b 正在等「Red or blue?」。\n\n你要 Red or blue?'
   assert.equal(parseDigest(TOLD_DIGEST, asking)?.ask, '看板上的 Red or blue? 等你回答')
+  // The ASK in the prompt's own shape, `label — the question as asked`, is read the same way.
+  assert.equal(parseDigest(TOLD_DIGEST.replace('ASK: ', 'ASK: 回答顏色 — '), TOLD_REPLY)?.ask, '')
+  // A link's own question mark is no quoted question: the step still waits.
+  const review = 'Review https://example.test/?p=1'
+  assert.equal(parseDigest(`TITLE: Review\nASK: ${review}`, review)?.ask, review)
 })
 
 test('a summary ASK whose question mark sits inside a quote after other words adds no question step (#2502)', () => {
@@ -1006,6 +1011,8 @@ test('a summary ASK whose question mark sits inside a quote after other words ad
 test('a guessed button never takes the words in front of a Latin choice in a Chinese question (#2502)', () => {
   assert.deepEqual(guessBinding('', '看板上的 Red or blue?', '')?.options, ['Red', 'blue'])
   assert.deepEqual(guessBinding('', '要用 Postgres or SQLite?', '')?.options, ['Postgres', 'SQLite'])
+  // Chinese words that are part of the choice stay on its button.
+  assert.deepEqual(guessBinding('', '停用 TLS or keep HTTPS?', '')?.options, ['停用 TLS', 'keep HTTPS'])
 })
 
 test('a summary that finishes the same step as the last one does not write it twice in a row (#2502)', () => {

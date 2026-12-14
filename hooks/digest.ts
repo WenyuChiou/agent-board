@@ -32,15 +32,18 @@ const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toL
 const quotedQuestions = (reply: string): string[] =>
   [...reply.matchAll(QUOTED_QUESTION)].map(found => questionKey(found.slice(1).find(one => one !== undefined) ?? '')).filter(one => one !== '')
 
-// Whether a summary's question is one the turn only told about (#2502): its question mark sits
-// inside a quote after other words, as `lastQuestionInProse` reads a reply, or the reply asks
+// Whether a summary's question is one the turn only told about (#2502): its last question mark
+// sits inside a quote after other words, as `lastQuestionInProse` reads a reply, or the reply asks
 // nothing itself and the question's words are a question the reply quotes, with the summarizer
 // having dropped the quote marks (`看板上的 Red or blue? 等你回答` from `等「Red or blue?」`).
-const isToldQuestion = (label: string, reply: string): boolean => {
-  if (!/[?？]/.test(label)) return false
-  if (lastQuestionInProse(label, true) === null) return true
+// A link's own `?` (`Review https://x.dev/?p=1`) is no question mark here either.
+const isToldQuestion = (part: string, reply: string): boolean => {
+  const line = part.replace(LINK, link => link.replace(/[?？]/g, '_'))
+  const mark = Math.max(line.lastIndexOf('?'), line.lastIndexOf('？'))
+  if (mark < 0) return false
+  if (isQuoted(line, mark)) return true
   if (reply === '' || lastQuestion(reply) !== null) return false
-  const key = questionKey(label)
+  const key = questionKey(line)
   return quotedQuestions(reply).some(quoted => key.includes(quoted))
 }
 
@@ -56,8 +59,10 @@ export const parseDigest = (answer: string, reply = ''): Digest | null => {
   const asked = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
   const handoffTo = field(lines, 'HANDOFF').replace(/\s+/g, ' ').trim()
   if ([title, context, done, next, asked].every(value => value === '')) return null
+  // The label and the question after it (`short label — the question as asked`) are each read.
   const at = asked.search(/\s[—–-]{1,2}\s/)
-  const ask = isToldQuestion(at < 0 ? asked : asked.slice(0, at), reply) ? '' : asked
+  const parts = at < 0 ? [asked] : [asked.slice(0, at), asked.slice(at).replace(/^\s[—–-]{1,2}\s/, '')]
+  const ask = parts.some(part => isToldQuestion(part, reply)) ? '' : asked
   const split = ask.search(/\s[—–-]{1,2}\s/)
   const label = split < 0 ? ask : ask.slice(0, split)
   const why = split < 0 ? '' : ask.slice(split).replace(/^\s[—–-]{1,2}\s/, '')
