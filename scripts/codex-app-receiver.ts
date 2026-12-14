@@ -162,48 +162,37 @@ export const startCodexAppReceiver = ({
   const isKept = (id: string): boolean => !isClosed && (running.has(id) || isSending(id)) || isWanted(id)
   // A store that stays busy is reported once, not on every ask. The asks happen inside the delivery, so the conversation
   // takes nothing else meanwhile; once they run out, the claim is left to the board's limit, as any claim with no receipt.
-  // A give-back the board did not take (it could not be reached, or stayed busy): the claim was never started, so it is
-  // asked again before anything new is claimed for that conversation, instead of being left to expire with its text. One the
-  // board refuses (the claim is no longer this receiver's) is not asked again.
-  const owed = new Map<string, () => Promise<unknown>>()
-  const giveBack = async (send: () => Promise<unknown>, id?: string): Promise<undefined> => {
+  const giveBack = async (send: () => Promise<unknown>): Promise<undefined> => {
     for (let ask = 1; ; ask += 1) {
-      try { await send(); if (id !== undefined) owed.delete(id); return undefined } catch (error) {
-        const failure = error as { isBusy?: unknown; isRefused?: unknown } | null
-        const isBusy = failure?.isBusy === true
+      try { await send(); return undefined } catch (error) {
+        const isBusy = (error as { isBusy?: unknown } | null)?.isBusy === true
         if (!isBusy || ask === 1) onError(error)
-        if (!isBusy && failure?.isRefused === true) { if (id !== undefined) owed.delete(id); return undefined }
-        if (!isBusy || ask >= GIVE_BACK_ASKS) { if (id !== undefined) owed.set(id, send); return undefined }
+        if (!isBusy || ask >= GIVE_BACK_ASKS) return undefined
         await new Promise(done => setTimeout(done, giveBackWaitMs))
       }
     }
   }
-  const isOwedSettled = async (id: string): Promise<boolean> => {
-    const send = owed.get(id)
-    if (send !== undefined) await giveBack(send, id)
-    return !owed.has(id)
-  }
 
   const attach = async (id: string): Promise<void> => {
     // Back to the queue `held`, tried again `retryMs` later.
-    const holdBack = async (send: () => Promise<unknown>): Promise<undefined> => { heldUntil.set(id, now() + retryMs); return await giveBack(send, id) }
+    const holdBack = async (send: () => Promise<unknown>): Promise<undefined> => { heldUntil.set(id, now() + retryMs); return await giveBack(send) }
     const one = await board.attach({
       agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
       // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
       // An open app is no reason to refuse the claim: `deliver` gives it back `held`, which starts the board's clock.
-      canReceive: async () => !running.has(id) && !isSending(id) && await isOwedSettled(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
+      canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>, held: () => Promise<unknown>) => {
         // Read before the checks below, so nothing waits between them and `running.add`.
         const isHeld = await isAppHeld()
         const dir = listed.get(id)
         // Never mid-turn (limit 3): a conversation the board no longer reads as idle, or one this receiver is running, gets
         // nothing, and the claim goes back to the queue with its text.
-        if (running.has(id)) return giveBack(unsent, id)
+        if (running.has(id)) return giveBack(unsent)
         // An open app (or one whose state cannot be read) holds the answer: back as `held`, without asking Codex, so the
         // board times it from the first hold and never runs it once the 30-minute limit has passed (#2501).
         if (isHeld) return holdBack(held)
-        if (!canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent, id)
+        if (!canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent)
         const args = ['exec', 'resume', '--skip-git-repo-check', id, '-']
         // Default permission mode only (limit 2): the arguments are constants and the conversation's id, never a flag.
         if (disallowedPermissionFlag(args) !== null) throw new Error('PERMISSION_MODE_DISALLOWED')
@@ -213,10 +202,10 @@ export const startCodexAppReceiver = ({
         running.add(id)
         try {
           // Right before Codex is asked for anything: from then on a lost connection leaves the claim in doubt (#1507).
-          try { await starting() } catch (error) { onError(error); return await giveBack(unsent, id) }
+          try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
           // A turn that began while the board took that receipt, or a conversation it let go of meanwhile, gets nothing.
           if (await isAppHeld(true)) return await holdBack(held)
-          if (!isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent, id)
+          if (!isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
           const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, env: childEnvironment(env, codexHome) })
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
@@ -225,10 +214,10 @@ export const startCodexAppReceiver = ({
           // as `unsent`, which starts no clock, and waits for as long as the session has not ended.
           if (isWriterHeld(result, id)) {
             heldUntil.set(id, now() + retryMs)
-            return await giveBack(surface === SURFACE_IDS.codexApp ? held : unsent, id)
+            return await giveBack(surface === SURFACE_IDS.codexApp ? held : unsent)
           }
           // An archived conversation: nothing was sent, and the message is left to the board's rule for one nobody holds.
-          if (isCli && isArchivedRefusal(result, id)) { archived.set(id, now() + retryMs); return await giveBack(unsent, id) }
+          if (isCli && isArchivedRefusal(result, id)) { archived.set(id, now() + retryMs); return await giveBack(unsent) }
           // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
