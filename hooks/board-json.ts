@@ -46,6 +46,8 @@ type BoardNeed = {
   // A Codex card with no process record, quiet past two minutes (#1092): the window may be closed. Never a proof.
   mayBeClosed: boolean
   message?: BoardMessage
+  // Set on a question from the Earlier shelf (#2503); a question in Needs you or Queued carries none.
+  shelf?: 'earlier'
 }
 
 type BoardRow = {
@@ -70,6 +72,8 @@ export type BoardDocument = {
   counts: { needs: number; questions: number; stuck: number; queued: number; working: number; waiting: number; stopped: number; doneRecently: number }
   needs: BoardNeed[]
   queued: BoardNeed[]
+  // The questions on the Earlier shelf, each marked `shelf: 'earlier'` (#2503).
+  earlier: BoardNeed[]
   working: BoardRow[]
   waiting: BoardRow[]
   stopped: BoardRow[]
@@ -368,6 +372,7 @@ export const boardDocument = (
   }
   const needs = needsRefs.filter(ref => !handled.has(ref.key)).map(asNeed)
   const queued = needsRefs.filter(ref => handled.has(ref.key)).map(asNeed)
+  const earlier = page.needs.older.filter(ref => ref.kind === 'question').map(ref => ({ ...asNeed(ref), shelf: 'earlier' as const }))
   const byTime = (left: Ref, right: Ref): number => right.at - left.at
   const workingKeys = new Set(page.working.map(ref => ref.key))
   const working = page.working.map(row)
@@ -402,6 +407,7 @@ export const boardDocument = (
     },
     needs,
     queued,
+    earlier,
     working,
     waiting,
     stopped,

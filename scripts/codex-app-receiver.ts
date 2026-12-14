@@ -92,7 +92,7 @@ export const startCodexAppReceiver = ({
   tickMs = TICK_MS, retryMs = RETRY_MS, pollMs = 2000, maxWaitMs = MAX_RESUME_WAIT, giveBackWaitMs = GIVE_BACK_WAIT_MS,
   // A clock that never goes back, as the daemon receiver's.
   now = () => performance.now(), run = runBackgroundProcess, env = process.env, codexHome, onError = () => undefined,
-  surface = SURFACE_IDS.codexApp,
+  surface = SURFACE_IDS.codexApp, isAppOpen = () => undefined,
 }: {
   boardUrl: string
   // The desktop app's surface, or a closed Codex terminal window's (#2037).
@@ -117,6 +117,10 @@ export const startCodexAppReceiver = ({
   // The Codex home the board lists the conversations from; none keeps the board's own environment's.
   codexHome?: string
   onError?: (error: unknown) => void
+  // Whether the desktop app is running now (#2501): true while it is, undefined when that cannot be told. The card promises the
+  // reply waits until the app has fully quit, so a conversation of the app's surface gets no try while this is true; only
+  // `undefined` and false let a try go to Codex, which still refuses a second writer itself.
+  isAppOpen?: () => boolean | undefined | Promise<boolean | undefined>
 }) => {
   if (!isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   // boardClient refuses any address but this computer's own (limit 1), before anything is attached.
@@ -134,6 +138,7 @@ export const startCodexAppReceiver = ({
   // run again, or the wait is over. One still archived is not in `sessions` by then; one unarchived meanwhile has its route back.
   const archived = new Map<string, number>()
   const isCli = surface === SURFACE_IDS.codexCli
+  const isAppHeld = async (): Promise<boolean> => { if (isCli) return false; try { return await isAppOpen() === true } catch (error) { onError(error); return false } }
   // Connections this receiver let go of (a lost connection, the list, a stopped board) while a delivery's receipt was still on
   // its way: they count for their conversation until it is sent, so a new connection takes nothing meanwhile.
   const draining = new Map<string, Attached[]>()
@@ -173,12 +178,14 @@ export const startCodexAppReceiver = ({
       agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
       // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
-      canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
+      canReceive: async () => !await isAppHeld() && !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>, held: () => Promise<unknown>) => {
+        // Read before the checks below, so nothing waits between them and `running.add`.
+        const isHeld = await isAppHeld()
         const dir = listed.get(id)
         // Never mid-turn (limit 3): a conversation the board no longer reads as idle, or one this receiver is running, gets
         // nothing, and the claim goes back to the queue with its text.
-        if (running.has(id) || !canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent)
+        if (running.has(id) || isHeld || !canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent)
         const args = ['exec', 'resume', '--skip-git-repo-check', id, '-']
         // Default permission mode only (limit 2): the arguments are constants and the conversation's id, never a flag.
         if (disallowedPermissionFlag(args) !== null) throw new Error('PERMISSION_MODE_DISALLOWED')
@@ -190,7 +197,7 @@ export const startCodexAppReceiver = ({
           // Right before Codex is asked for anything: from then on a lost connection leaves the claim in doubt (#1507).
           try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
           // A turn that began while the board took that receipt, or a conversation it let go of meanwhile, gets nothing.
-          if (!isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
+          if (await isAppHeld() || !isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
           const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, env: childEnvironment(env, codexHome) })
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
