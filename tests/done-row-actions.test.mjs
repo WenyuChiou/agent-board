@@ -813,6 +813,18 @@ test('a Claude Done block that wins the fold over a working twin of the same ful
   assert.notEqual(typedOn(view, card, connection, resume).type, 'message')
 })
 
+test('a Claude Done block offers no send while a block at work names its session by the short id of its full id alone (review of #2515 round 4)', () => {
+  const resume = 'c1000020-0000-4000-8000-000000002515'
+  const source = block({ agent: 'claude', session: 'deadbe20', state: 'waiting', ageMin: 1, resume, title: 'Finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c1000020', state: 'working', ageMin: 3, title: 'At work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const connection = liveConnection(resume)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(doneRowOf(view, 'Finished').doneState, undefined)
+  const card = doneCardOf(model, 'Finished')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, resume).type, 'message')
+})
+
 test('a quiet working Done block whose only checked step is a placeholder says nothing of its session, and its live waiting twin reads as it does alone (review of #2515 round 3)', () => {
   const session = 'c1000015'
   const live = block({ project: 'other', agent: 'claude', session, state: 'waiting', ageMin: 1, title: 'Waiting', steps: ['- [x] Read', '- [ ] Count the lines'] })
