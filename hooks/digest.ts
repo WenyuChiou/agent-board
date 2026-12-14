@@ -29,15 +29,20 @@ const field = (lines: readonly string[], key: string): string => {
 // case or the question mark, for each quote holding a question mark.
 const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"\n]*[?？][^"\n]*)"/g
 const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toLowerCase()
-// A sentence that opens by putting the quote to the person (`Please answer “Red or blue?”`,
-// `請選「A 還是 B？」`): that quote is asked, not told about. A report that only names an answer
-// (`Code tab b 等你回答「Red or blue?」`, `b is waiting for you to answer "…"`) does not open so.
+// A clause that opens by putting the quote to the person (`Please answer “Red or blue?”`,
+// `Before continuing, please answer “…”`, `請選「A 還是 B？」`): that quote is asked, not told
+// about. A report that only names an answer (`Code tab b 等你回答「Red or blue?」`, `b is waiting
+// for you to answer "…"`, `The other session’s reply was “…”`) has no clause that opens so.
 const PUTS_TO_YOU = /^\s*(?:please\b|(?:can|could|would) you\b|(?:answer|pick|choose|reply|tell me|let me know)\b|請|请|(?:你|您)?(?:能|可以|可不可以)?(?:回答|回覆|回复|選|选|告訴我|告诉我))/i
-const leadPutsToYou = (before: string): boolean => PUTS_TO_YOU.test(before.replace(/^[\s\S]*[.。!！?？\n]/, ''))
+// The sentence before a quote: a `.` inside a word or number (`v1.2`) ends none.
+const leadPutsToYou = (before: string): boolean =>
+  before.replace(/^[\s\S]*(?:[.!?](?=\s)|[。！？\n])/, '').split(/[,，;；:：、]/).some(clause => PUTS_TO_YOU.test(clause))
 // Whether the words before the quote that holds the question mark at `mark` put it to the person.
+// A single quote opens only at the start of a word, never as an apostrophe (`v1.2's`).
 const putsToYou = (line: string, mark: number): boolean => {
   const before = line.slice(0, mark)
-  const open = Math.max(...['「', '『', '“', '"', "'"].map(one => before.lastIndexOf(one)))
+  const single = [...before.matchAll(/(?<![\p{L}\p{N}])'/gu)].at(-1)?.index ?? -1
+  const open = Math.max(single, ...['「', '『', '“', '"'].map(one => before.lastIndexOf(one)))
   return open >= 0 && leadPutsToYou(line.slice(0, open))
 }
 const quotedQuestions = (reply: string): string[] =>

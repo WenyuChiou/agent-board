@@ -1001,8 +1001,12 @@ test('a summary ASK naming a question the reply only quotes adds no question ste
   assert.equal(parseDigest(`TITLE: Pick\nASK: ${put}`, put)?.ask, put)
   const single = "Please answer 'Red or blue?' before I continue."
   assert.equal(parseDigest(`TITLE: Pick\nASK: ${single}`, single)?.ask, single)
+  // A request after introductory words, and an apostrophe inside the quoted question, keep it asked.
+  assert.equal(parseDigest('TITLE: Pick\nASK: Pick a color — Red or blue?', 'Before continuing, please answer “Red or blue?”')?.why, 'Red or blue?')
+  const version = 'Please answer “Is v1.2\'s behavior correct?”'
+  assert.equal(parseDigest(`TITLE: Check\nASK: Check behavior — ${version}`, version)?.why, version)
   // A report that only names the answer someone waits for is still told about.
-  for (const told of ['Code tab b 等你回答「Red or blue?」。', 'Code tab b is waiting for you to answer “Red or blue?”.']) {
+  for (const told of ['Code tab b 等你回答「Red or blue?」。', 'Code tab b is waiting for you to answer “Red or blue?”.', 'The other session’s reply was “Red or blue?”']) {
     assert.equal(lastQuestion(told), null)
     assert.equal(parseDigest(`TITLE: Watch\nASK: ${told}`, told)?.ask, '')
   }
