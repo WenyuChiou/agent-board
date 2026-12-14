@@ -108,11 +108,17 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
     if (held === undefined) bySession.set(id, [one])
     else held.push(one)
   }
-  // A task that finished while its session sat idle names it in `doneSession` (#2504). No row of that session says otherwise, so it reads
-  // idle for the route lookups below; it makes nothing live, since a send still needs a connection or mailbox of the messaging layer.
-  const doneIdle = new Set((view.doneRows ?? []).flatMap(one => one.doneSession === undefined ? [] : [`${one.agent || 'claude'}\n${one.doneSession}`]))
+  // A task that finished while its session sat idle and alive names it in `doneSession` (#2504); every Done row names its session in
+  // `doneOf`. A session no live row names reads idle from its Done rows only when each of them is such a row: a twin at work, or one
+  // whose session is gone, reads nothing. It makes nothing live, since a send still needs a connection or mailbox of the messaging layer.
+  const doneIdle = new Map<string, boolean>()
+  for (const one of view.doneRows ?? []) {
+    if (one.doneOf === undefined) continue
+    const key = `${one.agent || 'claude'}\n${one.doneOf}`
+    doneIdle.set(key, (doneIdle.get(key) ?? true) && one.doneSession !== undefined)
+  }
   return (agent, session) => {
-    if (doneIdle.has(`${agent || 'claude'}\n${session}`) && !bySession.has(`${agent || 'claude'}\n${session}`)) return 'idle'
+    if (doneIdle.get(`${agent || 'claude'}\n${session}`) === true && !bySession.has(`${agent || 'claude'}\n${session}`)) return 'idle'
     const states = (bySession.get(`${agent || 'claude'}\n${session}`) ?? [])
       // A task row has steps; a question has only the state its session was in when it asked.
       .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
@@ -380,7 +386,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; line?: RouteLine; canSend?: boolean; lineText?: string; isSending?: boolean; delivery?: Delivery }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; delivery?: Delivery }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -4079,7 +4085,9 @@ const PAGE_SCRIPT = String.raw`
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
-      // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has (#2504).
+      // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has, with the
+      // same line on how it arrives (#2504).
+      if (sends(row.send) && row.lineText) add(inner, el('p', 'context', row.lineText));
       if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, '', row.fp, row.delivery, { line: row.line }));
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));

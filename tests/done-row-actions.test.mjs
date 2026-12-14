@@ -701,7 +701,7 @@ test('review of #2515: a Done row of a session the process check found gone, or 
   }
 })
 
-test('review of #2515: a Done row is not read as idle while another Done row of the same session is working (#2504)', () => {
+test('review of #2515: a Done row is not read as idle while another Done row of the same session is working (#2504)', async () => {
   const steps = ['- [x] Read', '- [x] Count the lines']
   const source = block({ agent: 'claude', session: 'c1000004', state: 'waiting', ageMin: 2, title: 'First', steps })
     + block({ project: 'other', agent: 'claude', session: 'c1000004', state: 'working', ageMin: 1, title: 'Second', steps })
@@ -709,10 +709,10 @@ test('review of #2515: a Done row is not read as idle while another Done row of 
   const { view, model } = doneViewOf(source, [connection])
   assert.equal(model.finished.length, 2)
   assert.equal(sessionState(view, 'claude', 'c1000004'), undefined)
-  for (const card of model.finished) {
-    assert.equal(card.send, undefined, card.title)
-    assert.notEqual(typedOn(view, card, connection, 'c1000004').type, 'message', card.title)
-  }
+  for (const card of model.finished) assert.equal(card.send, undefined, card.title)
+  // The page's message goes through the board's send check, as an idle row's does: it refuses a session it cannot read.
+  const { sendDecision } = await import('../hooks/messaging.ts')
+  assert.equal(sendDecision(connection.id, [connection], [], (agent, session) => sessionState(view, agent, session), [], NOW).reason, 'STATE_UNKNOWN')
 })
 
 test('review of #2515: a Done row that can be sent to says how the message will arrive, as an idle row does (#2504)', async () => {

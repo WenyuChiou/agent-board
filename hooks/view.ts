@@ -175,7 +175,10 @@ export type Focus =
 export type TaskRow = {
   nativeSession?: string
   // A Done row's session id under its own key, so nothing reads it as liveness; serve.ts sends to it only through a live route (#2504).
+  // Set only while the session sits idle and alive (state=waiting, not stale, its process not found gone).
   doneSession?: string
+  // Every Done row's session id, whatever its state: serve.ts reads a session idle from its Done rows only when all agree (#2504).
+  doneOf?: string
   at?: number
   dir?: string | null
   key: string
@@ -1542,9 +1545,10 @@ export const buildView = (
 
       if (isDoneRow) {
         // Done-row metadata never carries nativeSession, so sessionRows in serve.ts never reads it as session liveness.
-        // doneSession only for an idle session (state=waiting): it has a next turn to take an instruction (#2504).
+        // doneSession only for an idle session that is alive (state=waiting, neither stale nor its process gone): it has a next
+        // turn to take an instruction (#2504). doneOf names the session on every Done row, so a twin at work is seen.
         const { nativeSession, ...doneRow } = row
-        doneRows.push(nativeSession === undefined || task.auto?.state !== 'waiting' ? doneRow : { ...doneRow, doneSession: nativeSession })
+        doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(task.auto?.state !== 'waiting' || isGone ? {} : { doneSession: nativeSession }) })
         continue
       }
       if (isComplete) {
