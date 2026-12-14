@@ -23,6 +23,8 @@ const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
 const { deriveRowState, livenessOf } = await import('../hooks/row-state.ts')
 const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
 const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
+const { enrollMailbox } = await import('../hooks/hook-messages.ts')
+const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { buildView } = await import('../hooks/view.ts')
 
@@ -626,4 +628,53 @@ test('a done recently line on the terminal board shows the same message status a
   const { view } = messagedModel(block(), doneMessage({ to: 'antigravity:a4009999' }))
   const quiet = boardText(view, [], EN, { width: 160, isColor: false, messaging: { connections: [], mailboxes: [], messages: [] } })
   assert.equal(quiet, boardText(view, [], EN, { width: 160, isColor: false }))
+})
+
+// #2504: a complete task of an idle Claude session that the board can reach stays a Done row, and it can be sent to.
+const idleClaudeDone = block({ agent: 'claude', session: 'c1000001', ageMin: 2, title: 'Pick a colour', steps: ['- [x] Read', '- [x] Blue or green?'] })
+const claudeConnection = { id: 'c-done', agent: 'claude', session: 'c1000001', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+const doneModelWith = (source, { isLan = false, connected = true } = {}) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN)
+  return serveModel(view, [], EN, new Set(), isLan, { connections: connected ? [claudeConnection] : [], messages: [] }, false, GROUP)
+}
+
+test('a Done row of an idle Claude session with a live connection carries a send route (#2504)', () => {
+  const [card, ...rest] = doneModelWith(idleClaudeDone).finished
+  assert.equal(rest.length, 0)
+  assert.equal(card.send, 'connected')
+  assert.equal(card.canSend, true)
+  assert.equal(card.session, 'c1000001')
+  assert.ok(card.lineText && card.line)
+  assert.ok(!/ended/i.test(card.status ?? ''), 'it does not say the session ended')
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+})
+
+test('a Done row of an idle Claude session with no connection has no send route (#2504)', () => {
+  const [card] = doneModelWith(idleClaudeDone, { connected: false }).finished
+  assert.equal(card.send, undefined)
+  assert.equal(card.canSend, undefined)
+})
+
+test('the network page never gets a send route on a Done row (#2504)', () => {
+  const [card] = doneModelWith(idleClaudeDone, { isLan: true }).finished
+  assert.equal(card.send, undefined)
+  assert.equal(card.canSend, undefined)
+})
+
+test('a Done row sends through the live connection even when the session also has a mailbox (#2504)', () => {
+  const view = buildView(parseProgress(idleClaudeDone), [], null, NOW, 0, {}, EN)
+  const state = enrollMailbox({ messages: [] }, 'claude', 'c1000001', 'cli', NOW - MIN, 43_200_000)
+  const [card] = serveModel(view, [], EN, new Set(), false, { connections: [claudeConnection], mailboxes: state.mailboxes, messages: [] }, false, GROUP).finished
+  assert.equal(card.send, 'connected')
+  assert.equal(card.delivery.id, 'c-done')
+})
+
+test('the board takes a message typed on a Done row and hands it to the live connection (#2504)', () => {
+  const view = buildView(parseProgress(idleClaudeDone), [], null, NOW, 0, {}, EN)
+  const [card] = serveModel(view, [], EN, new Set(), false, { connections: [claudeConnection], messages: [] }, false, GROUP).finished
+  const items = boardItems(view, [], true, false, true)
+  const action = serveAction(items, { key: card.key, type: 'message', text: 'Next: use green', session: card.session, asked: '', fp: card.fp, connection: card.delivery.id, turn: card.delivery.turn }, EN, false, [claudeConnection], true)
+  assert.equal(action.type, 'message')
+  assert.equal(action.connection.id, 'c-done')
 })
