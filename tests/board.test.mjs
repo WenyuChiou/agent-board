@@ -9789,6 +9789,76 @@ test('t on the terminal board archives what finished at once and leaves the work
   assert.ok(ran.board.includes('Add a synthetic health check'), ran.board)
 })
 
+// #2500: hand-kept tasks written inside a session's block (between its start marker and its end
+// marker) are not the block's own, so an archive that takes them one by one would take the end
+// marker with the last of them and leave the start marker behind. Made-up data.
+const pairBoard = now => `# Progress
+
+## board-sitting
+<!-- auto session=a2500a01 agent=codex state=working updated=${now} -->
+### Synthetic open task
+- [ ] Open step
+### Synthetic finished task one
+- [x] Done
+### Synthetic finished task two
+- [x] Done
+### Synthetic report
+- [x] Wrote the report
+<!-- /auto session=a2500a01 -->
+
+### Synthetic finished outside
+- [x] Done
+
+## ended-sitting
+<!-- auto session=b2500b02 agent=codex state=done updated=${now} -->
+### Synthetic ended open task
+- [ ] Open step
+### Synthetic ended report
+- [x] Wrote it
+<!-- /auto session=b2500b02 -->
+
+## lone-end
+### Synthetic finished before a lone end line
+- [x] Done
+<!-- /auto session=c2500c03 -->
+`
+
+test('t on the terminal board moves no line of an auto pair without the other: hand-kept tasks inside a live block stay, an ended block goes whole, and a lone end line stays (#2500)', () => {
+  const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
+  const file = pairBoard(now)
+  const ran = chatRun(['--keys', 't'], { file: () => file, inspect: cutFiles })
+  assert.equal(ran.status, 0, ran.stderr)
+  // The finished hand-kept task outside every block goes, so the press did archive.
+  assert.ok(ran.archive.includes('### Synthetic finished outside'), ran.archive)
+  assert.ok(ran.archive.includes('### Synthetic finished before a lone end line'), ran.archive)
+  // The live block and the tasks inside it stay, every line in place.
+  const live = file.slice(file.indexOf('<!-- auto session=a2500a01'), file.indexOf('<!-- /auto session=a2500a01 -->\n') + '<!-- /auto session=a2500a01 -->\n'.length)
+  assert.ok(ran.board.includes(live), ran.board)
+  for (const title of ['Synthetic finished task one', 'Synthetic finished task two', 'Synthetic report']) assert.ok(!ran.archive.includes(title), ran.archive)
+  assert.ok(!ran.archive.includes('session=a2500a01'), ran.archive)
+  // Each start marker left on the board has its end marker under it, and the reverse.
+  const starts = [...ran.board.matchAll(/<!-- auto session=(\w+)/g)].map(match => match[1])
+  const ends = [...ran.board.matchAll(/<!-- \/auto session=(\w+)/g)].map(match => match[1])
+  assert.deepEqual(starts, ['a2500a01'])
+  // The ended block went whole, both markers with it.
+  assert.ok(!ran.board.includes('b2500b02'), ran.board)
+  assert.ok(ran.archive.includes('### Synthetic ended open task') && ran.archive.includes('### Synthetic ended report'), ran.archive)
+  // A lone end line is no task's line: it stays on the board.
+  assert.deepEqual(ends, ['a2500a01', 'c2500c03'])
+  assert.ok(!ran.archive.includes('c2500c03'), ran.archive)
+})
+
+test('a board past its size limit does not count the finished hand-kept tasks inside a block as something Clean up can archive (#2500)', () => {
+  const { source, seen } = largeManualBoard()
+  const key = title => createHash('sha256').update(JSON.stringify(['Synthetic', title, [['done', 'Last step']]])).digest('hex')
+  const block = `<!-- auto session=a2500a04 agent=codex state=working updated=${new Date(TIDY_NOW - 60_000).toISOString()} -->\n### Synthetic open inside\n- [ ] Next step\n### Finished inside\n- [x] Last step\n### Finished report\n- [x] Last step\n<!-- /auto session=a2500a04 -->\n`
+  const marks = JSON.parse(seen)
+  marks.seen[key('Finished inside')] = TIDY_NOW - 4 * 86400000
+  marks.seen[key('Finished report')] = TIDY_NOW - 4 * 86400000
+  const document = jsonRun({ file: source + block, beside: { 'progress-seen.json': JSON.stringify(marks) }, now: TIDY_NOW })
+  assert.deepEqual(document.notices, [EN.canArchive(2)])
+})
+
 test('a newer --serve does not start a second page while the page it would replace is sending a reply, shows that page with a note, and replaces it once the reply is in', { timeout: 60_000 }, async t => {
   const held = await holdingPage(t.signal)
   const { board } = held
