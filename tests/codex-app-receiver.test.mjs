@@ -965,3 +965,32 @@ test('review of #2508 (Greptile): an app left open starts the 30-minute clock, s
   assert.equal(await one.options.canReceive(), true)
   app.kill()
 })
+
+test('review of #2508: a give-back the board did not take is asked again before anything new is claimed, and one it refuses is dropped (#2501)', async () => {
+  const { app, client, runs, advance } = receiver({ isAppOpen: () => true, onError: () => {} })
+  await app.tick()
+  const one = client.attached.get(THREAD)
+  // The board cannot be reached when the open app gives the claim back: nothing was started, so the claim must not be left to expire.
+  let fails = 1
+  const said = []
+  const lost = { ...callbacks(), held: async () => { if (fails > 0) { fails -= 1; throw Object.assign(new Error('BOARD_UNAVAILABLE'), { isRetryable: true }) } said.push('held') } }
+  assert.equal(await deliverWith(one, lost), undefined)
+  assert.deepEqual(said, [])
+  advance(30_000)
+  assert.equal(await one.options.canReceive(), true, 'the owed give-back goes first, then claims may resume')
+  assert.deepEqual(said, ['held'])
+  assert.equal(runs.length, 0)
+  // While the board stays unreachable, nothing new is claimed for that conversation.
+  const down = { ...callbacks(), held: async () => { throw Object.assign(new Error('BOARD_UNAVAILABLE'), { isRetryable: true }) } }
+  advance(30_000)
+  assert.equal(await deliverWith(one, down), undefined)
+  advance(30_000)
+  assert.equal(await one.options.canReceive(), false)
+  // A give-back the board refuses (the claim is no longer this receiver's) is not asked again.
+  const refused = { ...callbacks(), held: async () => { throw Object.assign(new Error('INVALID_RECEIPT'), { isRefused: true }) } }
+  advance(30_000)
+  assert.equal(await deliverWith(one, refused), undefined)
+  advance(30_000)
+  assert.equal(await one.options.canReceive(), true)
+  app.kill()
+})
