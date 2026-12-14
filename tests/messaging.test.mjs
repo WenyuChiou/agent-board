@@ -2280,6 +2280,38 @@ test('a poll\'s reason shows on the published connection and clears on the next 
   assert.equal('reason' in await publishedOf(board, registered.id), false)
 }))
 
+// A store write that fails while any message carries a held clock, while the flag file is there.
+const heldSaveFault = `const original = fs.renameSync
+fs.renameSync = (from, to) => {
+  if (String(to) === path.join(directory, 'messages', 'messages.json') && fs.existsSync(path.join(directory, 'fail-held-save')) && JSON.parse(fs.readFileSync(from, 'utf8')).messages.some(one => one.heldSince !== undefined)) {
+    throw Object.assign(new Error('synthetic message rename failure'), { code: 'EPERM' })
+  }
+  return original(from, to)
+}`
+
+test('review of #2508: a held poll that fails changes nothing: the message stays queued with its text and the next poll starts the clock (#2501)', async () => fixture(async (board, dir) => {
+  transportRow(dir, 'fixture', 'held-app')
+  const registered = (await board.call('/api/messages/register', { agent: 'fixture', session: 'held-app', surface: SURFACE_IDS.codexApp, turn: 'turn1' })).body
+  const credentials = { connection: registered.id, secret: registered.secret, turn: 'turn1' }
+  // Sent by another agent's connection, as the page's route rows have no app surface here.
+  const sender = (await board.call('/api/messages/register', { agent: 'fixture', session: 'held-sender', surface: SURFACE_IDS.cli, turn: 'turn1' })).body
+  const sent = await board.call('/api/messages/send', { ...input, target: registered.id, source: sender.id, secret: sender.secret })
+  assert.equal(sent.status, 200, JSON.stringify(sent.body))
+  const stored = () => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === input.id)
+  writeFileSync(join(dir, 'fail-held-save'), '')
+  const failed = await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })
+  assert.notEqual(failed.status, 200)
+  assert.deepEqual([stored().status, stored().text, stored().heldSince], ['queued', input.text, undefined])
+  unlinkSync(join(dir, 'fail-held-save'))
+  const before = Date.now()
+  const held = await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })
+  assert.deepEqual([held.status, held.body.messages], [200, []])
+  const first = stored().heldSince
+  assert.ok(typeof first === 'number' && first >= before && first <= Date.now(), `held since ${first}`)
+  assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })).status, 200)
+  assert.equal(stored().heldSince, first, 'a later held poll keeps the first time')
+}, heldSaveFault))
+
 // The board's card for a connection, wherever the model lists it.
 const cardFor = (model, id) => {
   const found = []
@@ -7756,6 +7788,54 @@ test('only Codex\'s writer refusal starts the 30-minute limit; any other give-ba
   const limit = first + 1 + OPEN_LIMIT_MS
   assert.equal(messageIn(pruneMessages(again, limit - 1), 'start-one').status, 'queued')
   assert.deepEqual(['status', 'error'].map(key => messageIn(pruneMessages(again, limit), 'start-one')[key]), ['rejected', 'APP_STILL_OPEN'])
+})
+
+// While the Codex desktop app holds a conversation open, its receiver claims nothing and says why on each poll (`watching`); the
+// first such poll starts the 30-minute clock of every message that waits for it (#2501, #2517).
+test('review of #2508: an app left open 31 minutes: no claim is ever made, and the answer is refused APP_STILL_OPEN, not run when the app quits (#2501)', async () => {
+  const { holdQueued } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const app = appConnection('held-poll', now)
+  const queued = queuedFor(app, 'poll-one', now)
+  // Each held poll for 31 minutes, every 2 s as the client polls: the clock is the first poll's.
+  let state = queued
+  for (let at = now + 10; at <= now + 31 * 60_000; at += 2_000) state = holdQueued(state, app, at)
+  assert.deepEqual(['status', 'text', 'heldSince'].map(key => messageIn(state, 'poll-one')[key]), ['queued', 'Check the build.', now + 10])
+  // The app quits 31 minutes on: the first poll that would claim it finds it past the limit, and the board refuses it.
+  const quit = now + 31 * 60_000 + 1
+  assert.equal(claimMessages(state, app, quit, 'abcdef').messages.length, 0, 'never run after the app quits')
+  assert.deepEqual(['status', 'error'].map(key => messageIn(pruneMessages(state, quit), 'poll-one')[key]), ['rejected', 'APP_STILL_OPEN'])
+})
+
+test('review of #2508: two answers queued for an open app conversation both get their clock from the first held poll (#2517)', async () => {
+  const { holdQueued } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const app = appConnection('held-two', now)
+  // One from the board, one from another agent: each sender may have one open message for the conversation.
+  const two = queueMessage(queuedFor(app, 'two-one', now), { id: 'two-two', target: app.id, turn: app.turn, text: 'Check the docs.' }, address('codex', 'peer-two'), app, now + 1).state
+  const first = holdQueued(two, app, now + 10)
+  assert.deepEqual(['two-one', 'two-two'].map(id => messageIn(first, id).heldSince), [now + 10, now + 10])
+  assert.equal(holdQueued(first, app, now + 60_000), first, 'a later held poll keeps the first time and changes nothing')
+  // One queued after the clock started gets its own time from the next held poll.
+  const third = queueMessage(first, { id: 'two-three', target: app.id, turn: app.turn, text: 'Check the tests.' }, address('codex', 'peer-three'), app, now + 70_000).state
+  assert.equal(messageIn(holdQueued(third, app, now + 72_000), 'two-three').heldSince, now + 72_000)
+  const limit = now + 10 + OPEN_LIMIT_MS
+  assert.equal(claimMessages(first, app, limit, 'abcdef').messages.length, 0)
+  assert.deepEqual(['two-one', 'two-two'].map(id => messageIn(pruneMessages(first, limit), id).error), ['APP_STILL_OPEN', 'APP_STILL_OPEN'])
+})
+
+test('review of #2508: a reason on another surface (Codex terminal) starts no clock', async () => {
+  const { holdQueued } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  for (const [index, surface] of [SURFACE_IDS.codexCli, SURFACE_IDS.codexDaemon, SURFACE_IDS.cli].entries()) {
+    const other = { ...appConnection(`held-other-${index}`, now), surface }
+    const queued = queuedFor(other, 'other-one', now)
+    assert.equal(holdQueued(queued, other, now + 10), queued, surface)
+  }
+  // A message the board routed to another surface is not this app's to time.
+  const app = appConnection('held-routed', now)
+  const routed = { messages: queuedFor(app, 'routed-one', now).messages.map(one => ({ ...one, surface: SURFACE_IDS.codexCli })) }
+  assert.equal(holdQueued(routed, app, now + 10), routed)
 })
 
 test('a held receipt is taken only from the app\'s receiver, for a claim nothing was said of', () => {

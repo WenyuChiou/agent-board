@@ -815,12 +815,13 @@ test('a background run that errors after it started stays started and uncertain,
   }
 })
 
-test('while the app is open no try is made: the reply waits, and the first poll after the app quits runs it (#2501)', async () => {
+test('while the app is open no try is made: each poll says it is watching, so the board times the wait, and the first poll after the app quits runs it (#2501)', async () => {
   let isOpen = true
   const { app, client, runs } = receiver({ isAppOpen: () => isOpen, results: [answered] })
   await app.tick()
   const one = client.attached.get(THREAD)
-  assert.equal(await one.options.canReceive(), false, 'an open app takes nothing')
+  // `watching` claims nothing, and the board starts the 30-minute clock of what waits for it (hooks/messaging.ts holdQueued).
+  assert.equal(await one.options.canReceive(), 'watching', 'an open app takes nothing')
   // A delivery that was already on its way gives the claim back unsent and starts no run.
   const early = callbacks()
   assert.equal(await deliverWith(one, early), undefined)
@@ -881,14 +882,14 @@ test('review of #2508: an app state that cannot be read keeps the answer queued,
   const { app, client, runs } = receiver({ isAppOpen: (isFresh) => { fresh.push(isFresh === true); return reading }, results: [answered] })
   await app.tick()
   const one = client.attached.get(THREAD)
-  assert.equal(await one.options.canReceive(), false, 'an unknown app state takes nothing')
+  assert.equal(await one.options.canReceive(), 'watching', 'an unknown app state takes nothing')
   const early = callbacks()
   assert.equal(await deliverWith(one, early), undefined)
   assert.deepEqual(early.said, ['unsent'])
   assert.equal(runs.length, 0)
   // A reading that throws holds too.
   reading = Promise.reject(new Error('synthetic'))
-  assert.equal(await one.options.canReceive(), false)
+  assert.equal(await one.options.canReceive(), 'watching')
   reading = false
   fresh.length = 0
   const later = callbacks()
