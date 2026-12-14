@@ -283,11 +283,12 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // A sentence that names a step by its mark (`… waiting (- [?] Cats or dogs?) → done.`) tells
   // about the board's steps; it puts nothing to the person (#2498).
   if (sentence[0].includes('\u0002')) return null
-  // A sentence that names a bare mark and goes on past its question mark (`Moved step [?] Cats or
-  // dogs? to done.`) tells about a step too; one that ends there, or is followed by a new
-  // sentence, asks (`Should the [!] status be A or B?`).
-  const after = tail.slice((sentence.index ?? 0) + sentence[0].length).trim()
-  if (sentence[0].includes('\u0003') && after !== '' && !/^[\p{Lu}"“「『(（]/u.test(after)) return null
+  // A sentence that names a bare mark and runs on past its `?` in lower case (`Moved step [?] Cats
+  // or dogs? to done.`) tells about a step too. Anything else after it, a new sentence in any
+  // language included (`要把 [!] 狀態改成 A 還是 B？請回覆。`), leaves the question asking: a real
+  // question lost costs more than a false one.
+  const after = tail.slice((sentence.index ?? 0) + sentence[0].length)
+  if (sentence[0].includes('\u0003') && /\?$/.test(sentence[0]) && /^\s+[a-z]/.test(after)) return null
   const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.

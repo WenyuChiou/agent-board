@@ -1868,6 +1868,7 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   expect(lastQuestion('Should the [!] status be A or B?')).toBe('Should the [!] status be A or B?')
   expect(lastQuestion('Should the [!] status be A or B? Thanks.')).toBe('Should the [!] status be A or B?')
   expect(lastQuestion('Moved step [?] Cats or dogs? to done.')).toBeNull()
+  expect(lastQuestion('要把 [!] 狀態改成 A 還是 B？請回覆。')).toBe('要把 [!] 狀態改成 A 還是 B？')
   expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBe('Step [!] blocked on CI, so I wait?')
   expect(lastQuestion('Please choose:\n  [?] Ship A or B?')).toBe('Ship A or B?')
   expect(lastQuestion('- [?] Review https://example.com/report?id=12')).toBe('Review https://example.com/report?id=12')
