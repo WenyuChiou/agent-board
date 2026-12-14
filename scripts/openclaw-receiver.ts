@@ -159,6 +159,8 @@ export const startOpenclawReceiver = ({
             // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
             begin()
             if (result.timedOut) throw new Error('EXIT_TIMEOUT')
+            // An exit that was never seen may still be running: not settled (review of #2508).
+            if (result.exitCode === null) throw new Error('EXIT_UNCONFIRMED')
             if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
             // The ACK line comes first: a long reply keeps it in the output's first part, not in the part kept at the end.
             const first = parseResumeOutput(result.stdoutHead, message.nonce ?? '')

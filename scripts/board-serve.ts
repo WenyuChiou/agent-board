@@ -62,7 +62,7 @@ export type ServeOptions = {
   // receiver that runs their next turn in the background once the app has let go of them (#557); none, no such receiver.
   // cliSessions: the Codex terminal sessions a background resume may reach, with the ended ones or without (#2037).
   // appHome: the Codex home `--codex-dir` named, where they were found, which those runs read too.
-  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; isAppOpen?: () => boolean | undefined | Promise<boolean | undefined>; cliSessions?: (withEnded: boolean) => CodexAppSession[]; appHome?: string }
+  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; isAppOpen?: (fresh?: boolean) => boolean | undefined | Promise<boolean | undefined>; cliSessions?: (withEnded: boolean) => CodexAppSession[]; appHome?: string }
   // The OpenClaw terminal receiver (#2039): the sessions the board lists, the OpenClaw program by full path (none: no
   // receiver), the state folder its transcripts are in, and the one to hand its runs when the board was given one.
   openclaw?: { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string }

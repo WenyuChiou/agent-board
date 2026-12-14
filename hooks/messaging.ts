@@ -319,8 +319,9 @@ export const ENDED_UNCERTAIN_ERRORS = [
   'ACK_REQUIRED',
   'TURN_ABORTED',
   'NATIVE_TURN_FAILED',
-  // A background resume (Codex app, closed Codex terminal, OpenClaw) whose program exited with a failure: the program is gone, so
-  // nothing runs on the session and it no longer holds the next message (#2501).
+  // A background resume (Codex app, closed Codex terminal, OpenClaw) whose program was seen to exit with a failure: the program
+  // is gone, so nothing runs on the session and it no longer holds the next message (#2501). An exit never seen is
+  // EXIT_UNCONFIRMED, which is not listed here.
   'EXIT_FAILED',
 ] as const
 export const isEndedUncertain = (one: Pick<Message, 'status' | 'error'>): boolean =>

@@ -807,7 +807,8 @@ test('a background run that errors after it started stays started and uncertain,
   try {
     await app.tick()
     const cb = callbacks()
-    await assert.rejects(() => deliverWith(appClient.attached.get(THREAD), cb), /EXIT_FAILED/)
+    // The exit was never seen, so the run may still be going: EXIT_UNCONFIRMED, which does not settle the session (review of #2508).
+    await assert.rejects(() => deliverWith(appClient.attached.get(THREAD), cb), /EXIT_UNCONFIRMED/)
     assert.deepEqual(cb.said, ['starting', 'begin'])
   } finally {
     app.kill()

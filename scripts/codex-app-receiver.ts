@@ -92,7 +92,7 @@ export const startCodexAppReceiver = ({
   tickMs = TICK_MS, retryMs = RETRY_MS, pollMs = 2000, maxWaitMs = MAX_RESUME_WAIT, giveBackWaitMs = GIVE_BACK_WAIT_MS,
   // A clock that never goes back, as the daemon receiver's.
   now = () => performance.now(), run = runBackgroundProcess, env = process.env, codexHome, onError = () => undefined,
-  surface = SURFACE_IDS.codexApp, isAppOpen = () => undefined,
+  surface = SURFACE_IDS.codexApp, isAppOpen = () => false,
 }: {
   boardUrl: string
   // The desktop app's surface, or a closed Codex terminal window's (#2037).
@@ -118,9 +118,9 @@ export const startCodexAppReceiver = ({
   codexHome?: string
   onError?: (error: unknown) => void
   // Whether the desktop app is running now (#2501): true while it is, undefined when that cannot be told. The card promises the
-  // reply waits until the app has fully quit, so a conversation of the app's surface gets no try while this is true; only
-  // `undefined` and false let a try go to Codex, which still refuses a second writer itself.
-  isAppOpen?: () => boolean | undefined | Promise<boolean | undefined>
+  // reply waits until the app has fully quit, so a conversation of the app's surface gets a try only on a reading of false;
+  // true, undefined and a failed reading all wait (review of #2508). `fresh` asks for a new reading, not the reused one.
+  isAppOpen?: (fresh?: boolean) => boolean | undefined | Promise<boolean | undefined>
 }) => {
   if (!isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   // boardClient refuses any address but this computer's own (limit 1), before anything is attached.
@@ -138,7 +138,7 @@ export const startCodexAppReceiver = ({
   // run again, or the wait is over. One still archived is not in `sessions` by then; one unarchived meanwhile has its route back.
   const archived = new Map<string, number>()
   const isCli = surface === SURFACE_IDS.codexCli
-  const isAppHeld = async (): Promise<boolean> => { if (isCli) return false; try { return await isAppOpen() === true } catch (error) { onError(error); return false } }
+  const isAppHeld = async (fresh = false): Promise<boolean> => { if (isCli) return false; try { return await isAppOpen(fresh) !== false } catch (error) { onError(error); return true } }
   // Connections this receiver let go of (a lost connection, the list, a stopped board) while a delivery's receipt was still on
   // its way: they count for their conversation until it is sent, so a new connection takes nothing meanwhile.
   const draining = new Map<string, Attached[]>()
@@ -197,7 +197,7 @@ export const startCodexAppReceiver = ({
           // Right before Codex is asked for anything: from then on a lost connection leaves the claim in doubt (#1507).
           try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
           // A turn that began while the board took that receipt, or a conversation it let go of meanwhile, gets nothing.
-          if (await isAppHeld() || !isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
+          if (await isAppHeld(true) || !isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
           const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, env: childEnvironment(env, codexHome) })
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
@@ -213,6 +213,8 @@ export const startCodexAppReceiver = ({
           // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
+          // An exit that was never seen (the started process reported an error instead) may still be running: not settled.
+          if (result.exitCode === null) throw new Error('EXIT_UNCONFIRMED')
           if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
           const parsed = parseResumeOutput(result.stdout, message.nonce ?? '')
           if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')

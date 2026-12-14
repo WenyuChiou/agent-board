@@ -349,6 +349,7 @@ export type BackgroundResumeError =
   | 'SPAWN_FAILED'
   | 'EXIT_TIMEOUT'
   | 'EXIT_FAILED'
+  | 'EXIT_UNCONFIRMED'
   | 'ACK_REQUIRED'
   | ''
 
@@ -428,7 +429,7 @@ export const runBackgroundResume = async (
   const s = context.s ?? ZH_TW
   const label = agentLabel(target.agent, s)
   const nonce = context.message.nonce && context.message.nonce !== '' ? context.message.nonce : randomBytes(3).toString('hex')
-  const finishPreStart = async (error: Exclude<BackgroundResumeError, '' | 'EXIT_TIMEOUT' | 'EXIT_FAILED' | 'ACK_REQUIRED' | 'SPAWN_FAILED'>, note: string): Promise<BackgroundResumeOutcome> => {
+  const finishPreStart = async (error: Exclude<BackgroundResumeError, '' | 'EXIT_TIMEOUT' | 'EXIT_FAILED' | 'EXIT_UNCONFIRMED' | 'ACK_REQUIRED' | 'SPAWN_FAILED'>, note: string): Promise<BackgroundResumeOutcome> => {
     const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: false, status: 'rejected', ack: null, reply: '', receiptReply: null, error }
     await context.recordReceipt?.(receipt)
     return { ...receipt, ok: false, note }
@@ -497,7 +498,7 @@ export const runBackgroundResume = async (
     }
     const parsed = parseResumeOutput(result.stdout, nonce)
     if (result.exitCode !== 0) {
-      const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: 'EXIT_FAILED' }
+      const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: result.exitCode === null ? 'EXIT_UNCONFIRMED' : 'EXIT_FAILED' }
       await context.recordReceipt?.(receipt)
       return { ...receipt, ok: false, note: s.serveSendFailed(label, `${s.serveSendExit(result.exitCode ?? -1)} ${parsed.reply}`.trim()) }
     }
