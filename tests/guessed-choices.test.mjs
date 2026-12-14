@@ -1001,7 +1001,7 @@ test('a summary ASK naming a question the reply only quotes adds no question ste
   // The reply asks itself: kept.
   assert.equal(toldAsk('Red or blue?', 'Code tab b 正在等「Red or blue?」。\n\nRed or blue?'), 'Red or blue?')
   // A request word anywhere in the reply keeps it, whoever the request names.
-  for (const reply of ['Done.Please answer “Red or blue?” before I continue.', 'The other session asked “Red or blue?”. Please answer “Red or blue?” before continuing.', 'Code tab b says: please answer “Red or blue?”', 'Code tab b 等你回答「Red or blue?」。', '另一個 session 問我：請選「Red or blue?」']) {
+  for (const reply of ['Done.Please answer “Red or blue?” before I continue.', 'The other session asked “Red or blue?”. Please answer “Red or blue?” before continuing.', 'Code tab b says: please answer “Red or blue?”', 'Code tab b 等你回答「Red or blue?」。', '另一個 session 問我：請選「Red or blue?」', 'Reply with “Red or blue?” to continue.', '回覆「Red or blue?」後我繼續。', '回复「Red or blue?」后我继续。']) {
     assert.equal(lastQuestion(reply), null)
     assert.equal(toldAsk('Red or blue?', reply), 'Red or blue?')
   }

@@ -31,7 +31,7 @@ const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)�
 const quotedQuestions = (reply: string): string[] =>
   [...reply.matchAll(QUOTED_QUESTION)].map(found => (found.slice(1).find(one => one !== undefined) ?? '').trim()).filter(one => one !== '')
 // Words that may put a question to the person, deliberately broad: a hit only ever keeps an ASK.
-const REQUEST = /\b(?:please|(?:can|could|would) you|tell me|let me know|answer|pick|choose|confirm)\b|請|请|回答|選|选|告訴我|告诉我|確認|确认/i
+const REQUEST = /\b(?:please|(?:can|could|would) you|tell me|let me know|answer|reply|pick|choose|confirm)\b|請|请|回答|回覆|回复|選|选|告訴我|告诉我|確認|确认/i
 const fold = (text: string): string => text.replace(/\s+/g, ' ').toLowerCase()
 // `text` holds `words` as whole words: not run on into a Latin letter or a digit either side.
 const holdsWhole = (text: string, words: string): boolean => {
