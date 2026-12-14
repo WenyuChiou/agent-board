@@ -30,7 +30,7 @@ import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, co
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
 import type { UndoRecord } from '../hooks/undo'
-import type { ProgressProject } from '../types'
+import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
@@ -1662,7 +1662,11 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
       writtenAll.push(...batchMissing)
       for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     }
-    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...writtenAll] }
+    // An Undo of this write takes out only the entries of the rows this pass took out of the progress file, so it never takes
+    // an entry out of the archive that it does not put back (review of #2512: a retry after another writer put a row back).
+    const mine = [...taken.entries]
+    const entries = writtenAll.filter(entry => { const at = mine.indexOf(entry); if (at < 0) return false; mine.splice(at, 1); return true })
+    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries }
     return taken.text
   }, () => { onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
 
@@ -1754,6 +1758,14 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
 // the whole press, and one archive step takes its entries back out. A row that stays is named; if the progress file was
 // replaced but could not be read back, the rows still count as moved and the Undo is kept.
 type ArchiveAsk = Extract<BoardAction, { type: 'archive' }>
+// The task a row's reference names (review of #2512): a hand-kept namesake at another line of the project is not this row, so
+// its questions neither hold this row back nor count as this row's.
+const rowTasks = (projects: readonly ProgressProject[], ref: TaskRef): ProgressTask[] => {
+  const tasks = refTasks(projects, ref)
+  if (ref.session !== null || tasks.length < 2) return tasks
+  const here = tasks.filter(task => task.line === ref.line)
+  return here.length === 1 ? here : tasks
+}
 type ManyPass = { taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }> }
 const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
   lastUndo = null
@@ -1765,7 +1777,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const ledger = readQuestions(questionsPath(path))
   const eligible: ArchiveAsk[] = []
   for (const action of actions) {
-    const hasQuestions = refTasks(projects, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
+    const hasQuestions = rowTasks(projects, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
     if (hasQuestions && (ledger === null || !archiveQuestionsKept(projects, action.ref, ledger))) stayed.push(s.archiveRowStayed(action.title, s.questionRetentionFailed))
     else eligible.push(action)
   }
@@ -1782,7 +1794,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
       const current = parseProgress(text)
       let frozen: ReadonlySet<string> | null = null
       const skip = (ref: TaskRef): boolean => {
-        const asking = refTasks(current, ref).some(task => task.steps.some(step => step.status === 'waiting'))
+        const asking = rowTasks(current, ref).some(task => task.steps.some(step => step.status === 'waiting'))
         frozen ??= cutOffScopes(current, cutOffSpans(text, isCutSettledAt(now)))
         return asking && !keepAskedQuestions(current, ref, now, frozen)
       }

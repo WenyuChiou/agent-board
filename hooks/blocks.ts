@@ -465,11 +465,13 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
 export const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
-  for (const span of [...spans].sort((a, b) => b.start - a.start)) {
-    const end = span.isClosed ? span.end : span.start
-    lines.splice(span.start, end - span.start + 1)
-    trimBlankEdges(lines, Math.min(span.start, lines.length))
-  }
+  // Every span leaves before any blank lines are collapsed (review of #2512): a hand-kept span can end with the blank lines
+  // after it, and collapsing them around a later span first would move an earlier span's lines out from under its indices.
+  const sorted = [...spans].sort((a, b) => b.start - a.start)
+  const sizes = sorted.map(span => (span.isClosed ? span.end : span.start) - span.start + 1)
+  sorted.forEach((span, at) => { lines.splice(span.start, sizes[at]) })
+  // Where each span was, once the earlier spans are gone too: the latest first, so a collapse never moves a place still to come.
+  sorted.forEach((span, at) => trimBlankEdges(lines, Math.min(span.start - sizes.slice(at + 1).reduce((sum, size) => sum + size, 0), lines.length)))
   dropEmptySections(lines, new Set(spans.map(span => span.project)))
   while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
 
@@ -893,6 +895,10 @@ export const takeTasks = (
     if (skip(ref)) { refused.push(ref); continue }
     const one = takeTask(text, ref, now, s, observations, staleMs, gone)
     if (one === null) { missed.push(ref); continue }
+    // A hand-kept row is found by its line and title alone: only a finished one is taken, so an open namesake that moved onto
+    // the line since the page drew it stays (review of #2512).
+    const found = ref.session === null && one.span !== undefined ? parseProgress(['## row', ...lines.slice(one.span.start, one.span.end + 1)].join('\n'))[0]?.tasks[0] : null
+    if (found === undefined || found !== null && !isTaskComplete(found)) { missed.push(ref); continue }
     taken.push(ref)
     const named = one.spans ?? (one.span === undefined ? [] : [one.span])
     named.forEach((span, at) => {
