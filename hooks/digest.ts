@@ -25,17 +25,39 @@ const field = (lines: readonly string[], key: string): string => {
   return ''
 }
 
-// The model's five lines; null when none of them came back.
-export const parseDigest = (answer: string): Digest | null => {
+// A question the reply only quotes (`Code tab b 在等「Red or blue?」`): its words, without spaces,
+// case or the question mark, for each quote holding a question mark.
+const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"\n]*[?？][^"\n]*)"/g
+const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toLowerCase()
+const quotedQuestions = (reply: string): string[] =>
+  [...reply.matchAll(QUOTED_QUESTION)].map(found => questionKey(found.slice(1).find(one => one !== undefined) ?? '')).filter(one => one !== '')
+
+// Whether a summary's question is one the turn only told about (#2502): its question mark sits
+// inside a quote after other words, as `lastQuestionInProse` reads a reply, or the reply asks
+// nothing itself and the question's words are a question the reply quotes, with the summarizer
+// having dropped the quote marks (`看板上的 Red or blue? 等你回答` from `等「Red or blue?」`).
+const isToldQuestion = (label: string, reply: string): boolean => {
+  if (!/[?？]/.test(label)) return false
+  if (lastQuestionInProse(label, true) === null) return true
+  if (reply === '' || lastQuestion(reply) !== null) return false
+  const key = questionKey(label)
+  return quotedQuestions(reply).some(quoted => key.includes(quoted))
+}
+
+// The model's five lines; null when none of them came back. `reply` is the turn's reply the
+// summary read, when the caller has it: a question it only quotes is not asked again.
+export const parseDigest = (answer: string, reply = ''): Digest | null => {
   const lines = answer.split(/\r?\n/)
   const title = field(lines, 'TITLE')
   const context = field(lines, 'CONTEXT')
   const done = field(lines, 'DONE')
   const next = field(lines, 'NEXT')
   const normalized = normalizeReplyValue(field(lines, 'ASK'))
-  const ask = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
+  const asked = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
   const handoffTo = field(lines, 'HANDOFF').replace(/\s+/g, ' ').trim()
-  if ([title, context, done, next, ask].every(value => value === '')) return null
+  if ([title, context, done, next, asked].every(value => value === '')) return null
+  const at = asked.search(/\s[—–-]{1,2}\s/)
+  const ask = isToldQuestion(at < 0 ? asked : asked.slice(0, at), reply) ? '' : asked
   const split = ask.search(/\s[—–-]{1,2}\s/)
   const label = split < 0 ? ask : ask.slice(0, split)
   const why = split < 0 ? '' : ask.slice(split).replace(/^\s[—–-]{1,2}\s/, '')
@@ -304,7 +326,9 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     seq += 1
     return `t${seq}`
   }
-  const finished = digest.done === '' ? done : [...done, task(id(), digest.done, 'completed', null)]
+  // A summary that finishes the step the last one finished adds it once (#2502).
+  const isRepeat = digest.done !== '' && done.at(-1)?.subject === digest.done
+  const finished = digest.done === '' || isRepeat ? done : [...done, task(id(), digest.done, 'completed', null)]
   // The ask step is a new producer ask with a revision of its own, as markAsked gives one:
   // a later digest asking the same words, even under a reused id, is told apart from it,
   // so a press on this question's card never answers that one (#2106).

@@ -101,6 +101,15 @@ const stripQuestionFrame = (lead: string): string => {
   return lead
 }
 
+// A Chinese lead before a Latin choice (`看板上的 Red or blue?`) is the question's words, not the
+// choice's: when the other choice holds no Chinese, the first button is the Latin run alone (#2502).
+const LATIN_AFTER_CJK = /[㐀-鿿]\s*([A-Za-z0-9][^㐀-鿿]*)$/
+const latinChoice = (first: string, rest: string): string => {
+  if (/[㐀-鿿]/.test(rest)) return first
+  const found = LATIN_AFTER_CJK.exec(first)
+  return found === null ? first : (found[1] ?? '').trim() || first
+}
+
 // The lead-in goes whole: 是否要用 and 要不要 never leave 否要用 or 不要 on the first button.
 const firstOption = (text: string): string =>
   stripQuestionFrame(text)
@@ -261,7 +270,7 @@ const optionsOf = (text: string): string[] => {
   if (NUMBER.test(first) && amountBeforeComma(match[1] ?? '', lead)) return UNCLEAR_AMOUNTS
   const amounts = parallelAmounts(first, rest)
   if (amounts !== null) return amounts
-  return [first, pairedLast(first, rest)].filter(one => one !== '')
+  return [latinChoice(first, rest), pairedLast(first, rest)].filter(one => one !== '')
 }
 
 // A note that opens by asking for a look or an action. These are stricter than REVIEW and DO, which
