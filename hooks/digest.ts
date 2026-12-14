@@ -32,9 +32,16 @@ const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toL
 // Words before a quote that put it to the person (`Please answer “Red or blue?”`, `請選「A 還是 B？」`):
 // that quote is asked, not told about.
 const PUTS_TO_YOU = /\b(?:please|answer|pick|choose|reply|tell me|let me know)\b|請|请|回答|回覆|回复|選|选|告訴我|告诉我/i
+const leadPutsToYou = (before: string): boolean => PUTS_TO_YOU.test(before.replace(/^[\s\S]*[.。!！?？\n]/, ''))
+// Whether the words before the quote that holds the question mark at `mark` put it to the person.
+const putsToYou = (line: string, mark: number): boolean => {
+  const before = line.slice(0, mark)
+  const open = Math.max(...['「', '『', '“', '"'].map(one => before.lastIndexOf(one)))
+  return open >= 0 && leadPutsToYou(line.slice(0, open))
+}
 const quotedQuestions = (reply: string): string[] =>
   [...reply.matchAll(QUOTED_QUESTION)]
-    .filter(found => !PUTS_TO_YOU.test(reply.slice(0, found.index).replace(/^[\s\S]*[.。!！?？\n]/, '')))
+    .filter(found => !leadPutsToYou(reply.slice(0, found.index)))
     .map(found => questionKey(found.slice(1).find(one => one !== undefined) ?? ''))
     .filter(one => one !== '')
 
@@ -47,7 +54,7 @@ const isToldQuestion = (part: string, reply: string): boolean => {
   const line = part.replace(LINK, link => link.replace(/[?？]/g, '_'))
   const mark = Math.max(line.lastIndexOf('?'), line.lastIndexOf('？'))
   if (mark < 0) return false
-  if (isQuoted(line, mark)) return true
+  if (isQuoted(line, mark)) return !putsToYou(line, mark)
   if (reply === '' || lastQuestion(reply) !== null) return false
   const key = questionKey(line)
   return quotedQuestions(reply).some(quoted => key.includes(quoted))

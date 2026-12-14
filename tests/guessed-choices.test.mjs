@@ -997,6 +997,8 @@ test('a summary ASK naming a question the reply only quotes adds no question ste
   assert.equal(parseDigest(TOLD_DIGEST.replace('ASK: ', 'ASK: 回答顏色 — '), TOLD_REPLY)?.ask, '')
   // A question the reply quotes while putting it to the person is still asked.
   assert.equal(parseDigest('TITLE: Pick\nASK: Red or blue?', 'Please answer “Red or blue?” before I continue.')?.ask, 'Red or blue?')
+  const put = 'Please answer “Red or blue?” before I continue.'
+  assert.equal(parseDigest(`TITLE: Pick\nASK: ${put}`, put)?.ask, put)
   // A structured ASK whose reply only reports the quoted question is dropped too.
   assert.equal(parseDigest('TITLE: Test\nASK: {"question":"Red or blue?"}', 'The test displayed 「Red or blue?」 successfully.')?.ask, '')
   // A remark in brackets and a step marker's `?` keep the question (#2514 review cases).
