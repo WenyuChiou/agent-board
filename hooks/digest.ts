@@ -227,16 +227,17 @@ const isQuoted = (line: string, mark: number): boolean => {
   })
 }
 
-// A progress step's mark (`- [?] Cats or dogs?`). At the start of a line it only marks the step:
-// the words after it are the line. Inside a line it quotes a step, and its `?` or `!` neither
-// asks nor ends a sentence (#2498). A step set in brackets or quotes (`(- [?] Use e.g. npm or
-// pnpm?)`) is hidden up to its closing wrapper, whatever punctuation its words hold; the wrapper
-// stays to close its pair. A step whose wrapper never closes reads as a bare one. A bare step's words run to its own question mark, keeping a period
-// inside a word (`Node.js`), and stop at a sentence's end, so a later question still asks
-// (`[?] waiting for CI. Ship it?`).
-const LEAD_STEP_MARK = /^\[[ xX~?？!！>-]\]\s+/
-const STEP_MARK = /([(（“"「『]\s*(?:-\s+)?)\[[?？!！]\][^)）”"」』]*(?=[)）”"」』])|\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$))*[?？]?|\[[!！]\]/g
-const hideStep = (_: string, open: string | undefined): string => `${open ?? ''}\u0002`
+// A progress step's mark (`- [?] Cats or dogs?`). At the start of a line, indented or not, it
+// only marks the step: the words after it are the line. Inside a line its `?` or `!` neither asks
+// nor ends a sentence (#2498). Set as a step there (`- [?] …`, or in brackets or quotes) it quotes
+// one, and the sentence that holds it asks nothing: a step in closed brackets or quotes
+// (`(- [?] Use e.g. npm or pnpm?)`) is hidden up to its closing wrapper, which stays to close its
+// pair; a `- [?]` step without one runs to its own question mark, keeping a period inside a word
+// (`Node.js`), and stops at a sentence's end, so a later question still asks. A mark a question
+// only names (`Should the [!] status be A or B?`) stays in the question. A step's words are
+// bounded, so an unclosed bracket costs no more than a closed one.
+const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
+const STEP_MARK = /([(（“"「『]\s*(?:-\s+)?)\[[?？!！]\][^)）”"」』]{0,300}(?=[)）”"」』])|(?<=(?:^|\s)-\s+)\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$)){0,300}[?？]?|(?<=(?:^|\s)-\s+)\[[!！]\]|(\[[?？!！]\])/g
 
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
@@ -254,11 +255,14 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // question mark or without one.
   const lastRaw = last.split(/\r?\n/).filter(line => line.trim() !== '').at(-1) ?? ''
   const tailWords = (lines.at(-1) ?? '').replace(/\u0001/g, '"')
-  if (/^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[[?？]\]\s+\S/.test(lastRaw) && !/[?？]/.test(tailWords)) return isFull ? tailWords : clip(tailWords, 120)
+  if (/^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[[?？]\]\s+\S/.test(lastRaw) && !/[?？]/.test(tailWords.replace(LINK, ''))) return isFull ? tailWords : clip(tailWords, 120)
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []
-  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`).replace(STEP_MARK, hideStep)
+  // A named mark stands in as \u0003 with its index, and is put back in the question.
+  const marks: string[] = []
+  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
+    .replace(STEP_MARK, (_: string, open: string | undefined, named: string | undefined) => named !== undefined ? `\u0003${marks.push(named) - 1}\u0003` : `${open ?? ''}\u0002`)
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -279,7 +283,7 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // A sentence that names a step by its mark (`… waiting (- [?] Cats or dogs?) → done.`) tells
   // about the board's steps; it puts nothing to the person (#2498).
   if (sentence[0].includes('\u0002')) return null
-  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
+  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
   if (isOverList && !asksToPick(question, isHeading)) return null

@@ -1848,7 +1848,7 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   expect(lastQuestion('Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.')).toBeNull()
   expect(lastQuestion('The step - [?] Cats or dogs? is answered.')).toBeNull()
   expect(lastQuestion('我把任務從 working 改成 waiting（- [？] 貓還是狗？）再改成 done。')).toBeNull()
-  expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBeNull()
+  expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBeNull()
   // A period in the step's own words ends no sentence (#2509 review).
   expect(lastQuestion('Transitioned through waiting (- [?] Node.js or Bun?) → done.')).toBeNull()
   expect(lastQuestion('Moved (- [?] Use v2.1 or v3.0?) to done. Ship it?')).toBe('Ship it?')
@@ -1864,6 +1864,13 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   expect(lastQuestion('[?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('Done.\n\n- [?] Confirm deployment')).toBe('Confirm deployment')
   expect(lastQuestion('- [?] Run `printf "%s" "hello world"`')).toBe('Run printf "%s" "hello world"')
+  // A mark a question only names stays in it; an indented step and a step with a link still ask (#2509 review).
+  expect(lastQuestion('Should the [!] status be A or B?')).toBe('Should the [!] status be A or B?')
+  expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBe('Step [!] blocked on CI, so I wait?')
+  expect(lastQuestion('Please choose:\n  [?] Ship A or B?')).toBe('Ship A or B?')
+  expect(lastQuestion('- [?] Review https://example.com/report?id=12')).toBe('Review https://example.com/report?id=12')
+  expect(parseDigest('ASK: {"question":"Should the [!] status be A or B?"}')?.ask).toBe('Should the [!] status be A or B?')
+  expect(parseDigest('ASK: {"question":"  [?] Ship A or B?"}')?.ask).toBe('Ship A or B?')
   // Kept as on main: a remark in brackets, a link's own `?`, and a question quoted while asking.
   expect(lastQuestion('Ship it (or wait?) — CI has passed')).toBe('Ship it (or wait?)')
   expect(lastQuestion('Which one (A or B?) should I pick')).toBe('Which one (A or B?)')
