@@ -53,7 +53,7 @@ test('#2500: archiving finished hand-kept tasks never moves a closing auto line 
 // the fault file it makes the next read of that file fail once, as a disk that took the write but could not be read.
 const FAULT_PRELOAD = `
 const fs = require('node:fs'), { syncBuiltinESMExports } = require('node:module'), { basename } = require('node:path')
-const realRename = fs.renameSync, realRead = fs.readFileSync, realExists = fs.existsSync, realAppend = fs.appendFileSync, realUnlink = fs.unlinkSync
+const realRename = fs.renameSync, realRead = fs.readFileSync, realExists = fs.existsSync, realAppend = fs.appendFileSync, realUnlink = fs.unlinkSync, realWrite = fs.writeFileSync
 let broken = null
 fs.renameSync = function (from, to, ...rest) {
   const out = realRename.call(this, from, to, ...rest)
@@ -62,7 +62,14 @@ fs.renameSync = function (from, to, ...rest) {
   if (fault && realExists(fault)) {
     let name = ''
     try { name = JSON.parse(realRead(fault, 'utf8')).name } catch {}
-    if (name && basename(String(to)) === name) { try { realUnlink(fault) } catch {} broken = String(to) }
+    let replaceWith
+    try { replaceWith = JSON.parse(realRead(fault, 'utf8')).replaceWith } catch {}
+    if (name && basename(String(to)) === name) {
+      try { realUnlink(fault) } catch {}
+      // Another writer's file lands right after the replace, before it is read back.
+      if (typeof replaceWith === 'string') realWrite(String(to), replaceWith)
+      else broken = String(to)
+    }
   }
   return out
 }
@@ -122,12 +129,14 @@ const startBoard = async (initial, options = {}) => {
   }
   // The next replace of `name` is read back with an error, once (an injected disk fault after the rename went through).
   const failReadBack = name => writeFileSync(faultFile, JSON.stringify({ name }))
+  // The next replace of `name` is followed at once by another writer's `text`, before the board reads it back.
+  const writeAfter = (name, text) => writeFileSync(faultFile, JSON.stringify({ name, replaceWith: text }))
   const renamesOf = name => (existsSync(renameLog) ? readFileSync(renameLog, 'utf8').split('\n') : []).filter(one => one === name).length
   const rowsOf = async title => {
     const model = (await call('GET', '/api/board?shelves=all')).json().model
     return [...model.groups.flatMap(group => group.rows), ...model.finished, ...model.recent, ...model.stopped].filter((row, at, all) => row.title === title && all.findIndex(one => one.key === row.key) === at)
   }
-  return { dir, path, call, rowOf, rowsOf, failReadBack, renamesOf, close }
+  return { dir, path, call, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, close }
 }
 const ended = (session, title) => `<!-- auto session=${session} agent=codex state=ended updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n- [ ] Finish synthetic report\n<!-- /auto session=${session} -->\n`
 
@@ -407,4 +416,61 @@ test('Undo after another write in between restores every row or refuses whole (#
     assert.equal(readFileSync(refused.path, 'utf8'), progress, 'a refused Undo changed the progress file')
     assert.equal(readFileSync(join(refused.dir, ARCHIVE), 'utf8'), archive, 'a refused Undo changed the archive file')
   } finally { await refused.close() }
+})
+
+// Review of #2512, round 3 (Codex on 81f0d5f7).
+const finishedOf = async (board, title) => (await board.call('GET', '/api/board?shelves=all')).json().model.finished.filter(row => row.title === title)
+
+test('review of #2512: two finished hand-kept tasks with several blank lines between them leave, and the open task after them stays (#2499)', async () => {
+  const { takeTasks } = await import('../hooks/blocks.ts')
+  const text = '# Progress\n\n## alpha\n### A\n- [x] a\n\n\n\n### B\n- [x] b\n\n### C\n- [ ] still open\n'
+  const lines = text.split('\n')
+  const ref = title => ({ project: 'alpha', title, line: lines.indexOf(`### ${title}`), session: null })
+  const out = takeTasks(text, [ref('A'), ref('B')], NOW)
+  assert.deepEqual(out.taken.map(one => one.title), ['A', 'B'])
+  assert.ok(out.text.includes('### C\n- [ ] still open'), JSON.stringify(out.text))
+  assert.ok(!/### A|### B/.test(out.text), JSON.stringify(out.text))
+})
+
+test('review of #2512: a hand-kept row is taken only while it is finished: an open namesake that moved onto its line stays (#2499)', async () => {
+  const { takeTasks } = await import('../hooks/blocks.ts')
+  // The page saw the finished `Same` at this line; another writer then removed the row above, so the open `Same` moved up onto it.
+  const text = '# Progress\n\n## alpha\n### Same\n- [ ] still open\n\n### Same\n- [x] finished\n'
+  const ref = { project: 'alpha', title: 'Same', line: text.split('\n').indexOf('### Same'), session: null }
+  const out = takeTasks(text, [ref], NOW)
+  assert.deepEqual([out.taken.length, out.missed.length], [0, 1])
+  assert.equal(out.text, text)
+})
+
+test('review of #2512: a finished row archives though an unselected namesake in its project waits on a question (#2499)', { timeout: 40_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## alpha\n### Same\n- [x] the done copy\n\n### Same\n- [?] Which colour?\n')
+  try {
+    const rows = await finishedOf(board, 'Same')
+    assert.equal(rows.length, 1)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: keyed(rows) })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.doesNotMatch(pressed.json().note, /not archived|沒有封存/, pressed.json().note)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('the done copy') && after.includes('Which colour?'), after)
+    assert.equal(entriesLeft(board, /the done copy/g), 1)
+  } finally { await board.close() }
+})
+
+test('review of #2512: when another writer puts one row back before the read-back, Undo never takes out an archive entry it does not put back (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n### A\n- [x] row a\n\n### B\n- [x] row b\n\n### C\n- [ ] still open\n'
+  const board = await startBoard(initial, { faults: true })
+  try {
+    const rows = [...await finishedOf(board, 'A'), ...await finishedOf(board, 'B')]
+    assert.equal(rows.length, 2)
+    // Right after the board's replace, another writer's file puts A back (B stays out).
+    board.writeAfter('progress.md', '# Progress\n\n## alpha\n### A\n- [x] row a\n\n### C\n- [ ] still open\n')
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: keyed(rows) })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('row a'), 'the retry took A out again')
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    // Every row is in the progress file or the archive, never in neither.
+    const progress = readFileSync(board.path, 'utf8')
+    for (const row of ['row a', 'row b']) assert.ok(progress.includes(row) || entriesLeft(board, new RegExp(row, 'g')) > 0, `${row} is in neither file`)
+  } finally { await board.close() }
 })
