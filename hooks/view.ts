@@ -174,11 +174,11 @@ export type Focus =
 
 export type TaskRow = {
   nativeSession?: string
-  // A Done row's session id under its own key, so nothing reads it as liveness; serve.ts sends to it only through a live route (#2504).
-  // Set only while the session sits idle and alive (state=waiting, not stale, its process not found gone).
-  doneSession?: string
-  // Every Done row's session id, whatever its state: serve.ts reads a session idle from its Done rows only when all agree (#2504).
+  // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
   doneOf?: string
+  // What the Done row's block last said of that session: idle (state=waiting, alive: neither stale nor its process gone) or at
+  // work; absent otherwise. serve.ts counts it in the session's one state, and sends from a Done row only when that state is idle.
+  doneState?: 'idle' | 'working'
   at?: number
   dir?: string | null
   key: string
@@ -1544,11 +1544,11 @@ export const buildView = (
       }
 
       if (isDoneRow) {
-        // Done-row metadata never carries nativeSession, so sessionRows in serve.ts never reads it as session liveness.
-        // doneSession only for an idle session that is alive (state=waiting, neither stale nor its process gone): it has a next
-        // turn to take an instruction (#2504). doneOf names the session on every Done row, so a twin at work is seen.
+        // A Done row names its session as doneOf, never as nativeSession, so it is not a live row; its block's word on the session
+        // is doneState (#2504): idle while it waits and is alive, working while the row is still read as at work.
         const { nativeSession, ...doneRow } = row
-        doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(task.auto?.state !== 'waiting' || isGone ? {} : { doneSession: nativeSession }) })
+        const doneState = isGone ? undefined : task.auto?.state === 'waiting' ? 'idle' as const : auto === 'working' ? 'working' as const : undefined
+        doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(doneState === undefined ? {} : { doneState }) })
         continue
       }
       if (isComplete) {

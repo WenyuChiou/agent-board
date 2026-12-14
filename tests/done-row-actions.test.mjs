@@ -758,7 +758,7 @@ test('review of #2515 round 2: a live working row and a Done row at work agree o
   assert.equal(sessionState(view, 'claude', session), 'working')
 })
 
-test('review of #2515 round 2: a Done row offers no send while a live row of its session is working (#2504)', () => {
+test('review of #2515 round 2: a Done row offers no send while a live row of its session is working (#2504)', async () => {
   const session = 'c1000008'
   const source = block({ agent: 'claude', session, state: 'waiting', ageMin: 3, title: 'Finished', steps: doneSteps })
     + block({ project: 'other', agent: 'claude', session, state: 'working', ageMin: 1, title: 'Live at work', steps: ['- [x] Read', '- [ ] Count the lines'] })
@@ -768,7 +768,10 @@ test('review of #2515 round 2: a Done row offers no send while a live row of its
   const [card] = model.finished
   assert.equal(card.title, 'Finished')
   assert.equal(card.send, undefined)
-  assert.notEqual(typedOn(view, card, connection, session).type, 'message')
+  // A press from a page drawn earlier still goes through the board's send check: it waits for the step to end, no new turn.
+  const { sendDecision } = await import('../hooks/messaging.ts')
+  const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+  assert.equal(sendDecision(connection.id, [connection], [], (agent, one) => sessionState(view, agent, one), RECEIVER_ROUTES, NOW).line, 'stepEnd')
 })
 
 test('review of #2515 round 2: a live idle row and a Done row of the same idle session both read idle, and the Done row sends (#2504)', () => {
