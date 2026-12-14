@@ -35,8 +35,13 @@ const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toL
 // for you to answer "…"`, `The other session’s reply was “…”`) has no clause that opens so.
 const PUTS_TO_YOU = /^\s*(?:please\b|(?:can|could|would) you\b|(?:answer|pick|choose|reply|tell me|let me know)\b|請|请|(?:你|您)?(?:能|可以|可不可以)?(?:回答|回覆|回复|選|选|告訴我|告诉我))/i
 // The sentence before a quote: a `.` inside a word or number (`v1.2`) ends none.
-const leadPutsToYou = (before: string): boolean =>
-  before.replace(/^[\s\S]*(?:[.!?](?=\s)|[。！？\n])/, '').split(/[,，;；:：、]/).some(clause => PUTS_TO_YOU.test(clause))
+// A request after a clause that reports what someone said (`Code tab b says: please answer “…”`) is
+// told about too.
+const leadPutsToYou = (before: string): boolean => {
+  const clauses = before.replace(/^[\s\S]*(?:[.!?](?=\s)|[。！？\n])/, '').split(/[,，;；:：、]/)
+  const at = clauses.findIndex(clause => PUTS_TO_YOU.test(clause))
+  return at >= 0 && !clauses.slice(0, at).some(clause => REPORTS.test(clause))
+}
 // Whether the words before the quote that holds the question mark at `mark` put it to the person.
 // A single quote opens only at the start of a word, never as an apostrophe (`v1.2's`).
 const putsToYou = (line: string, mark: number): boolean => {
