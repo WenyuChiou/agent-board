@@ -4,7 +4,7 @@ import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
 import { HOOK_TIMEOUTS } from '../hooks/hook-safety'
-import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, settleDone, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
+import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdQueued, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, settleDone, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
 import type { Connection, DoneReport, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
@@ -664,7 +664,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       if (body.reason !== undefined && (body.receive !== false || !(HOLD_REASONS as readonly unknown[]).includes(body.reason))) throw new Error('INVALID_RECEIVE')
       const { reason: _said, ...rest } = one
       const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
-      const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
+      // A poll that says why it claims nothing starts the Codex desktop app's open-limit clock of what waits for it (#2501).
+      const kept = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
+      const renewed = one.contested || body.reason === undefined ? kept : holdQueued(kept, next, now)
       const claimed = one.contested || body.receive === false ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)

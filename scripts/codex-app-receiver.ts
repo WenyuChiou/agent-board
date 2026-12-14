@@ -177,8 +177,10 @@ export const startCodexAppReceiver = ({
     const one = await board.attach({
       agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
-      // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
-      canReceive: async () => !await isAppHeld() && !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
+      // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way. While the app holds the
+      // conversation open (or its state cannot be read) nothing is claimed, and the poll says `watching`: the board times the
+      // wait from the first such poll and refuses the reply as APP_STILL_OPEN after the open limit (#2501, #2517).
+      canReceive: async () => await isAppHeld() ? 'watching' as const : !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>, held: () => Promise<unknown>) => {
         // Read before the checks below, so nothing waits between them and `running.add`.
         const isHeld = await isAppHeld()

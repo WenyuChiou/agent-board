@@ -541,6 +541,18 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
 }
+// While the Codex desktop app holds a conversation open, its receiver claims nothing and each poll says why (#2501). The first
+// such poll starts the open-limit clock of every message that poll would otherwise be handed, the same ones `claimMessages`
+// takes (#2517), so no give-back is needed to start it, and the board refuses each as APP_STILL_OPEN once the limit is over. A
+// later held poll keeps the first time; a poll from any other surface starts no clock.
+export const holdQueued = (state: MessageState, target: Connection, now: number): MessageState => {
+  if (!HELD_CLOCK_SURFACES.includes(target.surface) || target.contested || target.expires <= now) return state
+  const to = address(target.agent, target.session)
+  const canReach = (one: Message): boolean => one.surface === undefined || one.surface === target.surface
+  const isOwn = (one: Message): boolean => one.target === target.id && one.turn === target.turn
+  const isWaiting = (one: Message): boolean => one.status === 'queued' && one.heldSince === undefined && !isAcceptedOnce(one) && canReach(one) && (isOwn(one) || !isMailboxTarget(target.id) && isMailboxTarget(one.target) && one.to === to)
+  return state.messages.some(isWaiting) ? { ...state, messages: state.messages.map(one => isWaiting(one) ? { ...one, heldSince: now } : one) } : state
+}
 // An agent session, and when its block last said the session's turn was over (#2431), its task Done or not: the writer's own
 // time, from a block not at work and not stamped ahead of the board's clock (hooks/view.ts, `turnEnds`).
 export type DoneReport = { agent: string; session: string; at: number }

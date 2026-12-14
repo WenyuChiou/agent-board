@@ -1848,7 +1848,7 @@ export const LINES = [
 "      pollMs,",
 "      onError,",
 "      verify: async () => isKept(id),",
-"      canReceive: async () => !await isAppHeld() && !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),",
+"      canReceive: async () => await isAppHeld() ? \"watching\" : !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),",
 "      deliver: async (message, _accept, begin, unsent, starting, held) => {",
 "        const isHeld = await isAppHeld();",
 "        const dir = listed.get(id);",
