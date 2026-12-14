@@ -108,7 +108,11 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
     if (held === undefined) bySession.set(id, [one])
     else held.push(one)
   }
+  // A task that finished while its session sat idle names it in `doneSession` (#2504). No row of that session says otherwise, so it reads
+  // idle for the route lookups below; it makes nothing live, since a send still needs a connection or mailbox of the messaging layer.
+  const doneIdle = new Set((view.doneRows ?? []).flatMap(one => one.doneSession === undefined ? [] : [`${one.agent || 'claude'}\n${one.doneSession}`]))
   return (agent, session) => {
+    if (doneIdle.has(`${agent || 'claude'}\n${session}`) && !bySession.has(`${agent || 'claude'}\n${session}`)) return 'idle'
     const states = (bySession.get(`${agent || 'claude'}\n${session}`) ?? [])
       // A task row has steps; a question has only the state its session was in when it asked.
       .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
@@ -376,7 +380,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; line?: RouteLine; canSend?: boolean; lineText?: string; isSending?: boolean; delivery?: Delivery }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -925,8 +929,24 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   model.older = (view.older ?? []).map(extra)
   model.finished = (view.finished ?? []).map(({ sessionId, ...item }) => {
     const doneSurface = item.isOwn ? undefined : surfaceOf(item.agent, sessionId, null)
+    // A Done row stays Done. A live route of the messaging layer to its session, and only that (never the session id
+    // alone), lets the page send it the next instruction (#2504).
+    const doneRow = isLan || item.isOwn ? undefined : view.doneRows?.find(one => one.key === item.key)
+    const found = doneRow?.doneSession === undefined ? undefined : reachable(item.agent, doneRow.doneSession, doneRow.target, targets)
+    const route = found === undefined ? undefined : decisionFor(found)
+    const doneSend = found !== undefined && route?.canSend === true ? {
+      send: found.scope === 'mailbox' ? 'mailbox' as const : 'connected' as const,
+      session: found.session,
+      where: '',
+      line: route.line,
+      canSend: true,
+      lineText: routeText(route.line, true, item.agent, s, 'idle', undefined, found.surface, undefined, messaging?.longHolds?.includes(found.id) === true),
+      isSending: messaging?.messages.some(one => one.to === address(found.agent, found.session) && holdsSession(one)) ?? false,
+      delivery: { id: found.id, turn: found.turn, agent: found.agent, ...(found.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) },
+    } : {}
     return {
       ...item,
+      ...doneSend,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
       // A Done row keeps the status of the last message to its session, as every other row does (#2431): an answer its
@@ -1299,7 +1319,8 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (item.type === 'ask' && item.ask.where === 'manual') return { type: 'refuse', note: s.serveManualReply }
   const mode = target === null ? (agent === '' ? 'claude' : 'none') : sendMode(agent, target)
   const title = item.type === 'ask' ? item.ask.task : item.row.title
-  const native = item.type === 'ask' ? item.ask.nativeSession : item.row.nativeSession
+  // A Done row names its session as doneSession, so it is reached only through a live route (#2504).
+  const native = item.type === 'ask' ? item.ask.nativeSession : item.row.nativeSession ?? item.row.doneSession
   const connected = reachable(agent, native, target, connections)
   if (!isLan && !connected && connections.some(one => one.scope !== 'mailbox' && one.agent === (agent || 'claude') && one.session === native)) return { type: 'refuse', note: s.messagesContested }
   if (request.type === 'message') {
@@ -4058,6 +4079,8 @@ const PAGE_SCRIPT = String.raw`
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has (#2504).
+      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, '', row.fp, row.delivery, { line: row.line }));
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
