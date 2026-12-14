@@ -4850,9 +4850,11 @@ test("a background reply's result on the page appears next to its card", { timeo
       // A stopped session's question waits with its task (#185), so the reply goes from that row's box.
       const ask = snapshot.model.stopped.find(row => row.title === (agent === 'grok' ? 'Pick the cache' : 'Codex card'))
       assert.equal(ask?.send, 'send', agent)
+      let press
       const dom = await pageDom(html, snapshot.model, {
         currentBoard: () => snapshot,
         post: async request => {
+          if (request.path === '/api/act') press = request.body.press
           const response = await board.call('POST', request.path, { body: request.body })
           return { ok: response.status < 400, json: async () => response.json() }
         },
@@ -4872,6 +4874,8 @@ test("a background reply's result on the page appears next to its card", { timeo
       }
       const reply = snapshot.replies.find(one => one.key === ask.key)
       assert.ok(reply, `${agent}: the server keeps the pressed card key`)
+      assert.ok(press, `${agent}: the press has an id`)
+      assert.equal(reply.press, press, `${agent}: the result names the press it answers (#2146)`)
       assert.equal(reply.ok, !isFailing)
       await dom.redraw(snapshot.model)
       // A failure carries Send again and Copy message under its line.
