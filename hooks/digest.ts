@@ -231,11 +231,11 @@ const isQuoted = (line: string, mark: number): boolean => {
 // the words after it are the line. Inside a line it quotes a step, and its `?` or `!` neither
 // asks nor ends a sentence (#2498). A step set in brackets or quotes (`(- [?] Use e.g. npm or
 // pnpm?)`) is hidden up to its closing wrapper, whatever punctuation its words hold; the wrapper
-// stays to close its pair. A bare step's words run to its own question mark, keeping a period
+// stays to close its pair. A step whose wrapper never closes reads as a bare one. A bare step's words run to its own question mark, keeping a period
 // inside a word (`Node.js`), and stop at a sentence's end, so a later question still asks
 // (`[?] waiting for CI. Ship it?`).
 const LEAD_STEP_MARK = /^\[[ xX~?？!！>-]\]\s+/
-const STEP_MARK = /([(（“"「『]\s*(?:-\s+)?)\[[?？!！]\][^)）”"」』]*|\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$))*[?？]?|\[[!！]\]/g
+const STEP_MARK = /([(（“"「『]\s*(?:-\s+)?)\[[?？!！]\][^)）”"」』]*(?=[)）”"」』])|\[[?？]\](?:[^?？)）」』"”。！!.]|\.(?!\s|$))*[?？]?|\[[!！]\]/g
 const hideStep = (_: string, open: string | undefined): string => `${open ?? ''}\u0002`
 
 // For callers that already normalized the reply: do not parse it a second time.
