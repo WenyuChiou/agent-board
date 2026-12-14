@@ -110,7 +110,7 @@ export const LINES = [
 "  });",
 "};",
 "var LEAD_STEP_MARK = /^\\[[ xX~?？!！>-]\\]\\s+/;",
-"var STEP_MARK = /\\[[?？!！]\\]/g;",
+"var STEP_MARK = /\\[[?？]\\][^?？)）」』\"”]*[?？]?[\"'”」』)）]*|\\[[!！]\\]/g;",
 "var lastQuestionInProse = (answer, isFull = false) => {",
 "  const prose = answer.replace(/```[\\s\\S]*?```/g, `",
 "",

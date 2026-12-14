@@ -229,9 +229,11 @@ const isQuoted = (line: string, mark: number): boolean => {
 
 // A progress step's mark (`- [?] Cats or dogs?`). At the start of a line it only marks the step:
 // the words after it are the line. Inside a line it quotes a step, and its `?` or `!` neither
-// asks nor ends a sentence (#2498).
+// asks nor ends a sentence (#2498). A quoted question step runs to its own question mark and
+// the wrappers after it, so a period in its words (`(- [?] Node.js or Bun?)`) ends no sentence
+// either; a step without one ends at a closing wrapper, or with the line.
 const LEAD_STEP_MARK = /^\[[ xX~?？!！>-]\]\s+/
-const STEP_MARK = /\[[?？!！]\]/g
+const STEP_MARK = /\[[?？]\][^?？)）」』"”]*[?？]?["'”」』)）]*|\[[!！]\]/g
 
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
