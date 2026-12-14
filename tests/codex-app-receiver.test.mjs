@@ -815,18 +815,20 @@ test('a background run that errors after it started stays started and uncertain,
   }
 })
 
-test('while the app is open no try is made: the reply waits, and the first poll after the app quits runs it (#2501)', async () => {
+test('while the app is open no try is made: the reply goes back held, and the first poll after the app quits and the retry wait runs it (#2501)', async () => {
   let isOpen = true
-  const { app, client, runs } = receiver({ isAppOpen: () => isOpen, results: [answered] })
+  const { app, client, runs, advance } = receiver({ isAppOpen: () => isOpen, results: [answered] })
   await app.tick()
   const one = client.attached.get(THREAD)
-  assert.equal(await one.options.canReceive(), false, 'an open app takes nothing')
-  // A delivery that was already on its way gives the claim back unsent and starts no run.
+  // The claim is taken so that it can go back `held`: only that starts the board's 30-minute clock (heldSince).
+  assert.equal(await one.options.canReceive(), true)
   const early = callbacks()
   assert.equal(await deliverWith(one, early), undefined)
-  assert.deepEqual(early.said, ['unsent'])
+  assert.deepEqual(early.said, ['held'])
   assert.equal(runs.length, 0, 'Codex was never asked while the app was open')
+  assert.equal(await one.options.canReceive(), false, 'no new claim before the retry wait')
   isOpen = false
+  advance(30_000)
   assert.equal(await one.options.canReceive(), true)
   const later = callbacks()
   assert.equal(await deliverWith(one, later), `ACK ${NONCE} Blue it is.`)
@@ -878,18 +880,22 @@ test('review of #2508: an app state that cannot be read keeps the answer queued,
   // Unknown (a process list that could not be read) holds, like open: the card promises the wait.
   let reading = undefined
   const fresh = []
-  const { app, client, runs } = receiver({ isAppOpen: (isFresh) => { fresh.push(isFresh === true); return reading }, results: [answered] })
+  const { app, client, runs, advance } = receiver({ isAppOpen: (isFresh) => { fresh.push(isFresh === true); return reading }, results: [answered] })
   await app.tick()
   const one = client.attached.get(THREAD)
-  assert.equal(await one.options.canReceive(), false, 'an unknown app state takes nothing')
   const early = callbacks()
   assert.equal(await deliverWith(one, early), undefined)
-  assert.deepEqual(early.said, ['unsent'])
+  assert.deepEqual(early.said, ['held'], 'an unknown app state holds, and starts the clock')
   assert.equal(runs.length, 0)
   // A reading that throws holds too.
   reading = Promise.reject(new Error('synthetic'))
-  assert.equal(await one.options.canReceive(), false)
+  advance(30_000)
+  const thrown = callbacks()
+  assert.equal(await deliverWith(one, thrown), undefined)
+  assert.deepEqual(thrown.said, ['held'])
+  assert.equal(runs.length, 0)
   reading = false
+  advance(30_000)
   fresh.length = 0
   const later = callbacks()
   assert.equal(await deliverWith(one, later), `ACK ${NONCE} Blue it is.`)
@@ -938,5 +944,24 @@ test('review of #2508 round 2: an exit seen on a signal is a failed exit that se
   await app.tick()
   await assert.rejects(deliverWith(client.attached.get(THREAD), callbacks()), /EXIT_FAILED/)
   assert.equal(isEndedUncertain({ status: 'uncertain', error: 'EXIT_FAILED' }), true)
+  app.kill()
+})
+
+test('review of #2508 (Greptile): an app left open starts the 30-minute clock, so an answer is never run after it, and an app opened after `starting` holds too (#2501)', async () => {
+  const { isHeldTooLong } = await import('../hooks/messaging.ts')
+  let isOpen = true
+  const { app, client, runs, advance } = receiver({ isAppOpen: (isFresh) => isFresh === true ? isOpen : false, results: [answered] })
+  await app.tick()
+  const one = client.attached.get(THREAD)
+  // The cached reading says closed, the fresh one after `starting` says open: nothing runs, and the claim goes back held.
+  const late = callbacks()
+  assert.equal(await deliverWith(one, late), undefined)
+  assert.deepEqual(late.said, ['starting', 'held'])
+  assert.equal(runs.length, 0)
+  // `held` is what the board times from (hooks/messaging.ts): 30 minutes after the first one the answer is never handed out.
+  assert.equal(isHeldTooLong({ heldSince: 0 }, 30 * 60_000), true)
+  isOpen = false
+  advance(30_000)
+  assert.equal(await one.options.canReceive(), true)
   app.kill()
 })
