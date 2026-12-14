@@ -1020,11 +1020,13 @@ test('a summary ASK whose question mark sits inside a quote after other words ad
   assert.equal(toldAsk('Code tab b 在等「Red or blue?」'), '')
   // A quote that wraps the whole question still asks, and a request word keeps a quoted one.
   assert.equal(toldAsk('「memory or disk?」'), '「memory or disk?」')
-  for (const asked of ['Please answer “Red or blue?” before I continue.', "Please answer 'Red or blue?' before I continue.", 'Code tab b is waiting for you to answer “Red or blue?”.', 'Please answer “Ready?” when you can; Code tab b is waiting for “Red or blue?”']) {
+  for (const asked of ['Please answer “Red or blue?” before I continue.', "Please answer 'Red or blue?' before I continue.", 'Code tab b is waiting for you to answer “Red or blue?”.', 'Please answer “Ready?” when you can; Code tab b is waiting for “Red or blue?”', 'Respond with “Red or blue?” to continue.', '回應「Red or blue?」後我繼續。', '回应「Red or blue?」后我继续。']) {
     assert.notEqual(toldAsk(asked, asked), '')
   }
   // The label is never read: a quote there leaves the real question.
   assert.equal(toldWhy('b 在等「Red or blue?」 — Should I answer it for you?'), 'Should I answer it for you?')
+  // Even when the label's quote holds the only question mark: the label alone would drop the ASK.
+  assert.equal(toldWhy('b 在等「Red or blue?」 — Book the room now'), 'Book the room now')
   // Brackets, a step marker and a link keep the question (#2514 review cases).
   assert.equal(toldAsk('Ship it (or wait?) — CI has passed'), 'Ship it (or wait?)')
   assert.equal(toldAsk('Which one (A or B?) should I pick'), 'Which one (A or B?) should I pick')
