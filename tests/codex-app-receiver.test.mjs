@@ -872,3 +872,53 @@ test('the app reading never holds up the board: it is a promise, one reading ser
   const throwing = appOpenReader(() => { throw new Error('synthetic') }, () => 0)
   assert.equal(await throwing(), undefined)
 })
+
+test('review of #2508: an app state that cannot be read keeps the answer queued, and the run starts only on a fresh closed reading (#2501)', async () => {
+  // Unknown (a process list that could not be read) holds, like open: the card promises the wait.
+  let reading = undefined
+  const fresh = []
+  const { app, client, runs } = receiver({ isAppOpen: (isFresh) => { fresh.push(isFresh === true); return reading }, results: [answered] })
+  await app.tick()
+  const one = client.attached.get(THREAD)
+  assert.equal(await one.options.canReceive(), false, 'an unknown app state takes nothing')
+  const early = callbacks()
+  assert.equal(await deliverWith(one, early), undefined)
+  assert.deepEqual(early.said, ['unsent'])
+  assert.equal(runs.length, 0)
+  // A reading that throws holds too.
+  reading = Promise.reject(new Error('synthetic'))
+  assert.equal(await one.options.canReceive(), false)
+  reading = false
+  fresh.length = 0
+  const later = callbacks()
+  assert.equal(await deliverWith(one, later), `ACK ${NONCE} Blue it is.`)
+  assert.equal(runs.length, 1)
+  // The last look before Codex is asked is a fresh reading, never the 15-second cached one.
+  assert.equal(fresh.at(-1), true)
+  app.kill()
+})
+
+test('review of #2508: a started run whose exit was never confirmed stays unsettled, so it still holds the next message (#2501)', async () => {
+  const { isEndedUncertain } = await import('../hooks/messaging.ts')
+  const unconfirmed = { ...answered, exitCode: null, stdout: '', hasStdout: false }
+  const { app, client } = receiver({ isAppOpen: () => false, results: [unconfirmed] })
+  await app.tick()
+  const one = client.attached.get(THREAD)
+  await assert.rejects(deliverWith(one, callbacks()), /EXIT_UNCONFIRMED/)
+  assert.equal(isEndedUncertain({ status: 'uncertain', error: 'EXIT_UNCONFIRMED' }), false)
+  app.kill()
+})
+
+test('review of #2508: a cached closed reading is refreshed on request, and a reading that never settles ends at its limit (#2501)', async () => {
+  const { appOpenReader } = await import('../scripts/codex-app-open.ts')
+  let paths = ['C:\\Windows\\explorer.exe']
+  const read = appOpenReader(() => Promise.resolve(paths), () => 0)
+  assert.equal(await read(), false)
+  paths = ['C:\\Program Files\\WindowsApps\\OpenAI.Codex_1\\app\\ChatGPT.exe']
+  assert.equal(await read(), false, 'within 15 s the cached reading stands')
+  assert.equal(await read(true), true, 'a fresh reading sees the app that opened meanwhile')
+  const stuck = appOpenReader(() => new Promise(() => undefined), () => 0, 30)
+  const started = Date.now()
+  assert.equal(await stuck(), undefined)
+  assert.ok(Date.now() - started < 2000)
+})
