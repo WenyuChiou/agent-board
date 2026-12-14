@@ -26,7 +26,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
+import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, CODEX_STOP_STATUS, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { readDaemonVersion } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
@@ -40,7 +40,7 @@ import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
 import { CODEX_LEAST_VERSION, deliveryText, SURFACE_IDS } from '../hooks/messaging'
-import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent } from './hook-delivery'
+import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent, isCodexAppStop } from './hook-delivery'
 import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
@@ -1321,7 +1321,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const isLiveHook = current !== undefined && flag('--hook-deadline') !== undefined
     // The connector's Codex worker (#1838) only delivers: the reporter beside it writes the session's block, so this run
     // takes no lock, applies no event and walks to no terminal. A run with no deadline is never a live hook, so it is no delivery.
-    const isDeliverOnly = agent === 'codex' && mode === '--codex-event' && args.includes('--deliver-only') && isLiveHook
+    // The app must publish its question before the page can draw it, while this Stop worker is still running.
+    const isAppStop = isLiveHook && workerAccepts && agent === 'codex' && mode === '--codex-event' && isCodexAppStop(raw, current.session)
+    const isDeliverOnly = agent === 'codex' && mode === '--codex-event' && args.includes('--deliver-only') && isLiveHook && !isAppStop
     const codexEventName = agent === 'codex' && mode === '--codex-event' ? String(current?.payload.hook_event_name ?? '') : undefined
     const liveClaim = !isLiveHook || isDeliverOnly ? null
       : agent === 'opencode' ? hookParentClaim(process.env.AGENT_BOARD_HOOK_PARENT, readingHostHash())
@@ -1906,7 +1908,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       '--progress-file', progress, '--home', home, '--data-dir', root,
     ])) : null
     if (await deliverTurnEvent({
-      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq, workerAccepts, isDeliverOnly,
+      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, hookStarted: started, s, seq: turnSeq, workerAccepts, isDeliverOnly,
+      isAppQuestionWritten: isAppStop && isBoardWritten && report?.asked !== undefined && report.turn === raw.turn_id && report.state === 'waiting',
       hash, readLocal, atomic, checkDeadline, hereNames,
     })) return true
     // A delivery that had nothing to hand over has nothing to print: the host reads no note from a run that wrote no block.
@@ -2056,7 +2059,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const matcher = planEvents[agent]?.event === event ? planEvents[agent].matcher : undefined
     // Grok's Stop hold (#1404) is a second command in the same Stop list, after the reporter: Grok runs them one at a time, in order.
     const hold = agent === 'grok' && event === 'Stop' ? [{ type: 'command', command: hookArgs('StopHold', 'waiting').map(quote).join(' '), timeout: hostHookTimeout(agent, 'StopHold') }] : []
-    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }, ...hold] }
+    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event), ...(agent === 'codex' && event === 'Stop' ? { statusMessage: CODEX_STOP_STATUS } : {}) }, ...hold] }
     if (hooks[event] !== undefined && !Array.isArray(hooks[event])) throw new Error('INVALID_HOOK_GROUP')
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]

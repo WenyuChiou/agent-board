@@ -16,6 +16,7 @@ import { MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseResumeOutput,
 import type { Program, ProcessResult } from './background-resume'
 import { boardClient, deliveryPrompt } from './message-client.mjs'
 import { BACKGROUND_TURN_ENV } from '../hooks/hook-safety'
+export { CODEX_APP_ORIGINATOR } from '../hooks/hook-safety'
 import { SURFACE_IDS } from '../hooks/messaging'
 import type { RowState } from '../hooks/messaging'
 
@@ -28,8 +29,6 @@ import type { RowState } from '../hooks/messaging'
 // surface it is read again before each attach and right before a run, so a conversation archived, deleted, removed or ended
 // another way meanwhile gets nothing.
 // The receiver's record is hooks/receivers/codex-app.ts (the board's route table and the messaging matrix read it there).
-// The name the desktop app gives itself in the first record of a conversation's history file (`originator`).
-export const CODEX_APP_ORIGINATOR = 'Codex Desktop'
 const THREAD = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const TICK_MS = 3000
 const RETRY_MS = 30_000

@@ -16,7 +16,11 @@ import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
 import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
 import { antigravityConversationMark, antigravityInputIsIn, antigravityLogHasQueuedInput, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
-import { readSessionMeta } from './codex-history.ts'
+import { readSessionMeta, readSessionTail } from './codex-history.ts'
+import { CODEX_APP_WAIT_MS } from './codex-app-wait.ts'
+import { waitForCodexAnswer } from './board-messaging.ts'
+import { lastQuestion } from '../hooks/digest.ts'
+import { BACKGROUND_TURN_ENV, CODEX_APP_ORIGINATOR } from '../hooks/hook-safety.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
 type Json = Record<string, unknown>
@@ -32,7 +36,7 @@ type Json = Record<string, unknown>
 // The claims live in the board's folder; when that write fails they go beside the message store, a separate folder, so
 // one failed write does not lose an ACK. Both are read; a save writes one and removes the other.
 // `input` says the turn's input was already in the transcript at the hand-over, so its window ends at the next one (#1622).
-type AckClaim = { id: string; nonce: string; matched?: true; from?: number; input?: true }
+type AckClaim = { id: string; nonce: string; matched?: true; from?: number; input?: true; turn?: string }
 const ACK_CLAIMS_KEEP = 8
 // A take's failure line; a board started before claims had names took nothing, and only restarting it delivers (#1638).
 const mailboxFailedLine = (s: Strings, code: string): string => code === 'BOARD_OLDER' ? s.localAgentMailboxOlder : s.localAgentMailboxFailed(code)
@@ -45,8 +49,8 @@ const readAckClaimsFile = (file: string, readLocal: (file: string) => string | n
   try {
     const saved = readLocal(file)
     const parsed = saved === null ? null : JSON.parse(saved) as { claims?: unknown }
-    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, from, input }) => matched === true ? { id, nonce, matched }
-      : Number.isSafeInteger(from) && (from as number) >= 0 ? { id, nonce, from, ...(input === true ? { input } : {}) } : { id, nonce }) : []
+    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, from, input, turn }) => matched === true ? { id, nonce, matched }
+      : Number.isSafeInteger(from) && (from as number) >= 0 ? { id, nonce, from, ...(input === true ? { input } : {}) } : { id, nonce, ...(isHostTurn(turn) ? { turn } : {}) }) : []
   } catch { return [] }
 }
 const readAckClaims = (files: string[], readLocal: (file: string) => string | null): AckClaim[] => {
@@ -93,6 +97,72 @@ const CODEX_CLIENT_VARIABLE = 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE'
 const CODEX_DAEMON_VARIABLE = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
 export const codexSurface = (meta: CodexMeta | null, client: string | undefined, daemon: string | undefined): string =>
   meta?.originator === 'codex-tui' && (client === undefined || client === 'codex-tui') && daemon === undefined ? SURFACE_IDS.cli : SURFACE_IDS.unknown
+
+// S3 measured the wait on this Store build. A later build waits too, so the app's own update does not turn the route off; an
+// earlier one, or a version that cannot be read, does not wait. Shared-daemon metadata and a CLI resuming an app-created thread
+// cannot establish the current client, so the hook also checks which packaged server started it.
+const CODEX_APP_LEAST_BUILD = [26, 1120, 6357, 0]
+const isCodexAppWaitBuild = (build: string | undefined): boolean => {
+  if (build === undefined || !/^\d{1,9}(?:\.\d{1,9}){3}$/.test(build)) return false
+  const parts = build.split('.').map(Number)
+  const at = parts.findIndex((part, i) => part !== CODEX_APP_LEAST_BUILD[i])
+  return at < 0 || parts[at]! > CODEX_APP_LEAST_BUILD[at]!
+}
+export const codexAppStopSurface = (path: unknown, session: string, build: string | undefined): string => {
+  const meta = isCodexAppWaitBuild(build) && typeof path === 'string' ? readSessionMeta(path, session) : null
+  return meta?.originator === CODEX_APP_ORIGINATOR && meta.source === 'vscode' && !meta.parent_thread_id
+    && (meta.thread_source === undefined || meta.thread_source === 'user') ? SURFACE_IDS.codexApp : SURFACE_IDS.unknown
+}
+
+const codexAppBuild = (): string | undefined => {
+  if (process.platform !== 'win32') return undefined
+  const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  try {
+    const exe = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+      `$idToRead=${process.ppid}; for($i=0; $i -lt 5 -and $idToRead -gt 1; $i++) { $p=Get-CimInstance Win32_Process -Filter "ProcessId=$idToRead" -ErrorAction Stop; if(!$p) { break }; if($p.Name -ieq 'codex.exe') { if(($p.CommandLine -split ' ') -contains 'app-server') { $p.ExecutablePath }; break }; $idToRead=$p.ParentProcessId }`,
+    ], { encoding: 'utf8', timeout: 2000, windowsHide: true, maxBuffer: 4096 }).trim()
+    return /\\WindowsApps\\OpenAI\.Codex_([\d.]+)_[^\\]+\\(?:[^\\]+\\)*codex\.exe$/i.exec(exe)?.[1]
+  } catch { return undefined }
+}
+
+export const isCodexAppStop = (raw: Json, session: string): boolean =>
+  isStepEnd('codex', String(raw.hook_event_name), raw) && isHostTurn(raw.turn_id) && process.env[BACKGROUND_TURN_ENV] !== '1'
+  && process.env[CODEX_DAEMON_VARIABLE] === undefined && typeof raw.last_assistant_message === 'string' && lastQuestion(raw.last_assistant_message) !== null
+  && typeof raw.transcript_path === 'string' && readSessionMeta(raw.transcript_path, session)?.originator === CODEX_APP_ORIGINATOR
+  && codexAppStopSurface(raw.transcript_path, session, codexAppBuild()) === SURFACE_IDS.codexApp
+
+// The board saves the printed mark before it answers, so a lost answer may hide a saved mark: a mark is asked again while
+// there is time, and the same live claim answers the repeat as it answered the first (#1840). A mark never seen confirmed
+// may still be saved, but the hook knows it printed nothing, so it gives the claim back as unsent instead of leaving an
+// answer the host never got to read Unsure. It asks that only before it prints, and prints nothing after.
+const PRINTED_ASKS = 3
+const PRINTED_PAUSE_MS = 100
+export const markPrinted = async (mark: () => Promise<void>, unsent: () => Promise<void>, hasTime: () => boolean): Promise<boolean> => {
+  for (let ask = 1; ; ask += 1) {
+    try { await mark(); return true } catch {}
+    if (ask >= PRINTED_ASKS || !hasTime()) break
+    await new Promise(done => setTimeout(done, PRINTED_PAUSE_MS))
+  }
+  try { await unsent() } catch {}
+  return false
+}
+
+// #2014: the answer's own ACK and fence establish adjacency. Every later model item counts, including native tools.
+export const codexWaitPromptNote = (lines: readonly string[], nonce: string, s: Strings): string | null => {
+  if (!/^[0-9a-f]{6}$/.test(nonce)) return null
+  let adjacent = false
+  for (const line of lines) {
+    let item: { type?: unknown; payload?: Json }
+    try { item = JSON.parse(line) } catch { return null }
+    const payload = item?.payload
+    if (item?.type !== 'response_item' || !payload) continue
+    const text = payload.role === 'user' && payload.type === 'message' && Array.isArray(payload.content)
+      ? payload.content.map(part => typeof part?.text === 'string' ? part.text : '').join('') : ''
+    if (text.includes(`ACK ${nonce}`) && (text.includes(`<<<AB-${nonce}`) || text.includes(`&lt;&lt;&lt;AB-${nonce}`))) adjacent = true
+    else if (!['user', 'developer', 'system'].includes(String(payload.role)) && !['ghost_snapshot', 'compaction'].includes(String(payload.type))) adjacent = false
+  }
+  return adjacent ? s.messagesSupersedeNote : null
+}
 
 // Antigravity's CLI, desktop app and editor run the same hooks and send no client name, so the
 // surface comes from the hook's transcript path (else its artifact folder): the folder name right
@@ -143,6 +213,7 @@ export type TurnDelivery = {
   // The connector's Codex worker (#1838): it hands a message over and reads an ACK, with no `report` (no block was written)
   // and so no push note, which is kept per session in the record that block's write makes.
   isDeliverOnly?: boolean
+  isAppQuestionWritten?: boolean
   // These stay in codex-local.ts, which owns the file lock, the deadline and the hash scheme;
   // importing them back would make the two files import each other.
   hash: (text: string) => string
@@ -168,7 +239,7 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, isDeliverOnly, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, hookStarted, s, seq, workerAccepts, isDeliverOnly, isAppQuestionWritten, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   const messages = mode === '--codex-report' ? '' : defaultMessagesDirectory(progress, home, process.env, process.platform)
   // A Codex Stop whose progress write was queued behind a busy lock (#2304) still sees this turn's `last_assistant_message`
   // in memory, so it settles `codex-acks` before the write deadline closes without claiming a new step-end message until
@@ -295,25 +366,41 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       const surface = codexSurface(typeof transcript === 'string' && transcript !== '' ? readSessionMeta(transcript, session) : null, process.env[CODEX_CLIENT_VARIABLE], process.env[CODEX_DAEMON_VARIABLE])
       // Only Codex in a terminal is shown to continue a turn this way; anywhere else (the desktop app, an editor, the
       // background service, or no transcript to tell) takes nothing, even a message that names no surface.
-      if (surface !== SURFACE_IDS.cli) return false
       const turnId = raw.turn_id
-      const message = await mailbox.turn(agent, session, surface, Date.now(), undefined, { ...(isHostTurn(turnId) ? { hostTurn: turnId } : {}), isStepEnd: true })
+      const owner = hash(`${agent}:${session}`)
+      const started = hookStarted ?? Date.now()
+      // The worker decides how long this Stop may take, and the wait opens only when that holds all of it, so the card's
+      // countdown is true. Any shorter limit, as when the worker's one read of the history file failed, opens none: the card's
+      // one wait is not spent and its answer takes the app-quit route.
+      const canHoldWait = hookDeadline - 2000 >= started + CODEX_APP_WAIT_MS
+      const waited = canHoldWait && isAppQuestionWritten && workerAccepts && isHostTurn(turnId) && report?.askedRevision !== undefined
+        ? await waitForCodexAnswer(messages, { session, hostTurn: turnId, started, questionToken: `${hash(`${owner}:asked`)}:${report.askedRevision}` }, started + CODEX_APP_WAIT_MS) : null
+      if (surface !== SURFACE_IDS.cli && waited === null) return false
+      const message = waited?.message ?? await mailbox.turn(agent, session, surface, Date.now(), undefined, { ...(isHostTurn(turnId) ? { hostTurn: turnId } : {}), isStepEnd: true })
       if (mailbox.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
       else if (mailbox.error !== null) process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
       if (message === null) return false
+      if (waited !== null) {
+        const isPrinted = await markPrinted(
+          () => hookMailbox(messages, Math.min(1000, hookDeadline - Date.now()), 1000).printed(agent, session, message, Date.now()),
+          () => hookMailbox(messages, Math.min(1000, hookDeadline - Date.now()), 1000).release(agent, session, message.ref ?? '', Date.now(), true),
+          () => hookDeadline - Date.now() >= 500)
+        if (!isPrinted) { waited.close(); return false }
+      }
       // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure
       // after its lease and is never handed out again, rather than Delivered for a message Codex never got.
       try {
         await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(stepEndEnvelope(deliveryText(message, s)))}\n`, error => error ? fail(error) : done()))
-      } catch { return true }
+      } catch { waited?.close(); return true }
       // The code is kept for the next Stop before the acceptance, so a hook stopped after Codex has the message still leaves it.
       // A handed-over message holds nothing until its ACK, as every hook's (#319, question 2).
       let isSaved = false
       if (/^[0-9a-f]{6}$/.test(message.nonce)) {
-        try { isSaved = saveAckClaims(codexAckFiles, [...readAckClaims(codexAckFiles, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
+        try { isSaved = saveAckClaims(codexAckFiles, [...readAckClaims(codexAckFiles, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce, ...(waited && isHostTurn(turnId) ? { turn: turnId } : {}) }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
       }
       if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       try { await acceptHandOver(mailbox, workerAccepts, agent, session, message) } catch {}
+      waited?.close()
       return true
     } else if (isTurnStart(agent, event)) {
       let message = null
@@ -324,6 +411,11 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // A Codex turn start names its turn, so an answer the board queues while it runs is bound to it (#319).
       const turnId = raw.turn_id
       const hostTurn = agent === 'codex' && isHostTurn(turnId) ? { hostTurn: turnId } : {}
+      const isTyped = agent === 'codex' && event === 'UserPromptSubmit' && isHostTurn(turnId) && typeof raw.prompt === 'string'
+        && !raw.prompt.includes('<<<AB-') && !raw.prompt.startsWith('This is an app-generated request for a suggested next user')
+      const claim = isTyped ? readAckClaims(ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks'), readLocal).findLast(one => one.turn === turnId) : undefined
+      const tail = claim === undefined ? null : readSessionTail(transcript, session)
+      const supersede = tail === null || claim === undefined ? null : codexWaitPromptNote(tail, claim.nonce, s)
       try { message = await mailbox?.turn(agent, session, surface, Date.now(), undefined, { ...hostTurn, ...(seq === undefined ? {} : { seq }) }) ?? null } catch {}
       const failed = mailbox?.error ?? setupError
       if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
@@ -363,10 +455,10 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           }
         } catch {}
       }
-      if (message !== null || pushResult.note !== null) {
+      if (message !== null || pushResult.note !== null || supersede !== null) {
         let hasWritten = false
         try {
-          const combined = [message === null ? '' : deliveryText(message, s), pushResult.note ?? ''].filter(Boolean).join('\n\n')
+          const combined = [supersede ?? '', message === null ? '' : deliveryText(message, s), pushResult.note ?? ''].filter(Boolean).join('\n\n')
           const envelope = turnStartEnvelope(agent, event, combined, base, session)
           await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`, error => error ? fail(error) : done()))
           hasWritten = true

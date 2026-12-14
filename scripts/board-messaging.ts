@@ -15,6 +15,8 @@ import { workspaceDigest } from './folder-identity'
 import { claimMessageStore } from './message-store-claim'
 import { readSettings } from './settings-file'
 import type { MessageStoreClaim } from './message-store-claim'
+import { createCodexAppWait } from './codex-app-wait'
+import { isLeaseOver } from '../hooks/messaging'
 
 export { isClaimRef, parseMessageStore }
 
@@ -68,6 +70,7 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
     messageFields(body, ['agent', 'session', 'ref', 'unsent'])
     if (!isClaimRef(body.ref)) throw new Error('INVALID_REF')
     if (body.unsent !== undefined && body.unsent !== true) throw new Error('INVALID_REF')
+    if (agent === 'codex' && body.unsent === true && state.messages.some(one => one.to === address(agent, session) && one.surface === SURFACE_IDS.codexApp && one.ref === body.ref && one.attempted !== undefined)) throw new Error('CLAIM_LOST')
     const next = releaseMailboxMessage(state, agent, session, body.ref, now, body.unsent === true)
     // OpenCode's plugin must be told when a release changed nothing: a started wake (WAKE_STARTED) or a claim the
     // board no longer holds (NOT_HELD). The other hooks have always been answered ok, and still are.
@@ -79,6 +82,17 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
     if (!isClaimRef(body.ref)) throw new Error('INVALID_REF')
     if (agent !== 'opencode') throw new Error('INVALID_MAILBOX_CALL')
     return { state: attemptMailboxMessage(state, agent, session, body.ref, now), result: { ok: true } }
+  }
+  if (action === 'mailbox-printed') {
+    messageFields(body, ['agent', 'session', 'ref', 'id', 'nonce'])
+    const one = state.messages.find(message => message.id === body.id && message.to === address(agent, session))
+    if (agent !== 'codex' || one?.surface !== SURFACE_IDS.codexApp || !isClaimRef(body.ref) || one.ref !== body.ref || one.nonce !== body.nonce
+      || one.status !== 'uncertain' || one.error !== '' || one.awaitsStart !== true && one.attempted === undefined || isLeaseOver(one, now)) throw new Error('CLAIM_LOST')
+    // The board saves the mark before it answers, so a hook whose answer was lost asks again: the same live claim, already
+    // marked, is answered as the first ask was, and keeps its first mark (#1840).
+    if (one.attempted !== undefined) return { state, result: { ok: true } }
+    const { awaitsStart: _unprinted, ...printed } = one
+    return { state: { ...state, messages: state.messages.map(message => message === one ? { ...printed, attempted: now } : message) }, result: { ok: true } }
   }
   // OpenCode's plugin takes only while a session is idle, so a busy session opens or renews its mailbox with this, which
   // claims nothing (#1366): the board can then queue a message for it, and a turn longer than the mailbox's life keeps it.
@@ -158,7 +172,7 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // isOffered: whether the receiver behind a connection can still take a message now, looked up at the moment of asking (#2037: a
 // closed Codex terminal window archived or deleted since its receiver last looked). A connection it says no to is not offered to
 // a card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; isOffered?: (connection: { agent: string; session: string; surface: string }) => boolean }
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; isOffered?: (connection: { agent: string; session: string; surface: string }) => boolean; codexWaitChanged?: () => void }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -346,6 +360,40 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       try { if (existsSync(temp)) unlinkSync(temp) } catch {}
     }
   }
+  const codexBox = (session: string) => state.mailboxes?.find(one => one.id === mailboxId('codex', session))
+  // A Codex app wait's claim goes back to the queue for app quit, without the mark that it was never printed, and without its
+  // ACK code: no host saw it, and a board start reads a queued hook message with a code as one a host may have (#1407).
+  const giveBackCodex = (session: string, ref: string, now: number, isUnsent = false): void => {
+    const released = releaseMailboxMessage(state, 'codex', session, ref, now, isUnsent)
+    if (released === state) return
+    save({ ...released, messages: released.messages.map((message, index) => {
+      if (message === state.messages[index]) return message
+      const { awaitsStart: _unprinted, ...queued } = message
+      return { ...queued, nonce: '' }
+    }) }, now)
+  }
+  const codexWait = createCodexAppWait((one, question, now) => {
+    const box = codexBox(one.session)
+    if (box?.waitedQuestion === question || box?.hostTurn !== undefined && box.hostTurn !== one.hostTurn || box?.contested) return false
+    const enrolled = enrollMailbox(state, 'codex', one.session, SURFACE_IDS.codexApp, now, STALE_MS)
+    save({ ...enrolled, mailboxes: enrolled.mailboxes!.map(box => box.id === mailboxId('codex', one.session) ? { ...box, hostTurn: one.hostTurn, waitedQuestion: question } : box) }, now)
+    return true
+  }, (one, now) => giveBackCodex(one.session, one.ref, now), gate?.codexWaitChanged, (one, question, now) => {
+    // The answer a bound wait takes over (#1840): the board's queued answer to this question for this session, claimed into
+    // the wait as `send` claims one on the same-turn route. An answer bound to another turn stays queued.
+    const box = codexBox(one.session)
+    if (box === undefined || box.hostTurn !== one.hostTurn) return undefined
+    const answer = state.messages.find(message => message.from === 'board' && message.to === address('codex', one.session) && message.answers === question
+      && message.status === 'queued' && message.surface === SURFACE_IDS.codexApp && (message.boundTurn === undefined || message.boundTurn === one.hostTurn))
+    if (answer === undefined) return undefined
+    const candidate = { ...answer, target: box.id, turn: box.turn, boundTurn: one.hostTurn }
+    const claimed = claimMessages({ ...state, messages: [candidate, ...state.messages.filter(message => message.id !== candidate.id)] }, box, now, randomBytes(3).toString('hex'), one.ref, true)
+    const taken = claimed.messages[0]
+    if (taken?.id !== candidate.id) return undefined
+    // Put first only so the claim picks it; the store keeps the answer where it was.
+    save({ ...claimed.state, messages: state.messages.map(message => message.id === taken.id ? taken : message) }, now)
+    return taken
+  })
   // A store that cannot be read gives its lock back, so fixing the file is all a retry needs.
   try {
     // A hub killed between writing and renaming leaves its temp file; with the lock held, none is in use.
@@ -439,8 +487,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // Whether a session's live hold is the long one, as its newest look says: the card's text changes with it (#2045).
     holdIsLong: (id: string, now: number): boolean => holdsOn(now).includes(id) && newestHold(id)?.isLong === true,
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
+    codexWait,
     close: (): void => {
       if (isClosed) return
+      codexWait.end(Date.now())
       // Quiesce every store method before releasing the lifetime claim.
       isClosed = true
       try {
@@ -478,6 +528,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       }
     },
     act: (action: string, body: Record<string, unknown>, now: number, reports: readonly ProgressBinding[] = []) => {
+      codexWait.tick(now)
       expire(now)
       if (action === 'peer-pause') {
         messageFields(body, ['isPaused'])
@@ -571,7 +622,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         return { ...one, leaseMs: LEASE_MS }
       }
       if (action === 'send') {
-        const { source, secret, ...input } = body
+        const { source, secret, hostTurn, ...input } = body
         if (source === undefined && secret !== undefined) throw new Error('UNKNOWN_FIELD')
         const sender = source === undefined ? undefined : authenticated(source, secret, now)
         const from = sender === undefined ? 'board' : address(sender.agent, sender.session)
@@ -597,6 +648,24 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // An agent's send made with its own connection meets the same check (#2037).
         else if (from !== 'board' && target !== undefined && !state.messages.some(one => one.id === input.id)) checkCliResume(target, now)
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
+        if (from === 'board' && target?.agent === 'codex' && target.surface === SURFACE_IDS.codexApp && input.answers !== undefined && hostTurn !== undefined && queued.state !== state) {
+          const box = codexBox(target.session)
+          const wait = codexWait.current(target.session)
+          if (!isHostTurn(hostTurn) || box?.hostTurn !== undefined && box.hostTurn !== hostTurn || wait !== undefined && wait.hostTurn !== hostTurn) throw new Error('TURN_MOVED')
+          // Only the press on this question and turn can take the same-turn route. The stored route remains the quit
+          // route so a closed connection before the printed mark can put the answer back there.
+          if (wait?.question === input.answers && box && box.hostTurn === hostTurn) {
+            const candidate = { ...queued.message, target: box.id, turn: box.turn, boundTurn: hostTurn }
+            const claimable = { ...queued.state, messages: [candidate, ...queued.state.messages.filter(one => one.id !== candidate.id)] }
+            const claimed = claimMessages(claimable, box, now, randomBytes(3).toString('hex'), wait.ref, true)
+            const one = claimed.messages[0]
+            if (one?.id === candidate.id) {
+              save(claimed.state, now)
+              codexWait.deliver(wait, one)
+              return shownMessage(queued.message)
+            }
+          }
+        }
         save(queued.state, now)
         // The nonce is the receiver's alone; a retried send never learns it. A message to a closed Codex terminal session says so
         // here too, as the board's snapshot does, so the press note reads the background turn's words (#2037).
@@ -637,7 +706,17 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
         return next.result
       }
-      if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll'].includes(action)) {
+      if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-printed', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll'].includes(action)) {
+        if (action === 'mailbox-printed' && (typeof body.session !== 'string' || !codexWait.hasClaim(body.session, body.ref))) throw new Error('CLAIM_LOST')
+        // A Stop hook whose printed mark it could not see confirmed gives the claim back as unsent (#1840): the mark may be saved,
+        // but only this hook knows nothing reached the host, it asks only before it prints, and it prints nothing after. Only
+        // the holder of the live wait's claim can; any other unsent release of a marked Codex app claim is still refused.
+        if (action === 'mailbox-release' && body.agent === 'codex' && body.unsent === true && typeof body.session === 'string' && codexWait.hasClaim(body.session, body.ref)) {
+          messageFields(body, ['agent', 'session', 'ref', 'unsent'])
+          giveBackCodex(body.session, body.ref as string, now, true)
+          return { ok: true }
+        }
+        if (action === 'mailbox-turn' && body.agent === 'codex' && typeof body.session === 'string' && isHostTurn(body.hostTurn)) codexWait.move(body.session, body.hostTurn, now)
         const next = mailboxAction(state, action, body, now, gate?.turnsOfSession)
         save(next.state, now)
         return next.result
@@ -665,7 +744,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const { reason: _said, ...rest } = one
       const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
       const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
-      const claimed = one.contested || body.receive === false ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
+      // While a Codex app wait for this conversation can still take an answer (#1840), its app-quit receiver takes nothing: a
+      // claim would hide the answer from the wait, and the Stop hook holds the app's turn, so a resume would only be refused.
+      const isWaitedOn = one.agent === 'codex' && one.surface === SURFACE_IDS.codexApp && codexWait.isOpen(one.session)
+      const claimed = one.contested || body.receive === false || isWaitedOn ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
       connections.set(one.id, next)
@@ -814,7 +896,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
       }
       // Only a running board claims after the hook stopped waiting; the store is written by the hook itself.
       // An in-process plugin hands a claim back through the store itself (writesRelease); a hook that stopped waiting leaves that to a running board.
-      if (action === 'peer-send' || (action === 'mailbox-release' || action === 'mailbox-attempt') && !writesRelease) throw new Error('BOARD_NOT_RUNNING')
+      if (action === 'peer-send' || action === 'mailbox-printed' || (action === 'mailbox-release' || action === 'mailbox-attempt') && !writesRelease) throw new Error('BOARD_NOT_RUNNING')
       // A kept claim that is no longer on disk is gone, and a fresh one is taken.
       const kept = held
       held = null
@@ -879,6 +961,46 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
   return { call, isDeferred: () => hasDeferred, isCutOff: () => isCutOff, hasTransportError: () => hasTransportError, isAbsent: () => isAbsent, error: () => lastError }
 }
 export const mcpMailbox = (directory: string, budget = 1000) => mailboxAccess(directory, budget).call
+
+// No offline mailbox fallback: only the running page can admit a Stop wait.
+export const waitForCodexAnswer = (directory: string, input: { session: string; hostTurn: string; started: number; questionToken: string }, until: number): Promise<{ message: Message; close: () => void } | null> => new Promise(done => {
+  let url: URL
+  try {
+    const pid = Number(readFileSync(join(directory, 'server.lock'), 'utf8'))
+    const one = JSON.parse(readFileSync(join(directory, 'server.owner'), 'utf8'))
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid !== one?.pid || typeof one?.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(one.url) || until <= Date.now()) return done(null)
+    url = new URL(one.url)
+  } catch { return done(null) }
+  const parent = process.ppid
+  const close = (): void => { clearTimeout(timer); clearInterval(watch); req.destroy(); done(null) }
+  const req = request(new URL('/api/messages/codex-wait', url), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t')!, 'content-type': 'application/json' } }, res => {
+    if (res.statusCode !== 200) { res.resume(); return close() }
+    res.setEncoding('utf8')
+    let text = ''
+    res.on('data', chunk => {
+      text += chunk
+      if (text.length > 65_536) return close()
+      const end = text.indexOf('\n')
+      if (end === -1) return
+      try {
+        const one = JSON.parse(text.slice(0, end)).message
+        if (one && typeof one.id === 'string' && typeof one.text === 'string' && /^[0-9a-f]{6}$/.test(one.nonce) && isClaimRef(one.ref)) {
+          clearTimeout(timer)
+          done({ message: one as Message, close })
+        } else close()
+      } catch { close() }
+    })
+    res.once('end', close)
+    res.once('error', close)
+  })
+  const timer = setTimeout(close, until - Date.now())
+  const watch = setInterval(() => {
+    try { process.kill(parent, 0) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') close() }
+  }, 200)
+  req.once('error', close)
+  req.once('close', close)
+  req.end(JSON.stringify(input))
+})
 // Antigravity's turn log (#1396, D2; turnsOfLog in hooks/hook-messages.ts): one append-only file per conversation in the
 // messages folder, named by its mailbox id, so its name holds no session id. Its hooks append to it, each line one write on a
 // descriptor opened for append and read from its own bytes only (#1890); the running board only reads it. A turn start
@@ -1079,6 +1201,9 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     release: async (agent: string, session: string, ref: string, now: number, isUnsent = false): Promise<void> => {
       const left = deadline - Date.now()
       await mailboxAccess(directory, Math.min(boardWait, left), Math.min(storeWait, left), true).call('mailbox-release', { agent, session, ref, ...(isUnsent ? { unsent: true } : {}) }, now)
+    },
+    printed: async (agent: string, session: string, one: Message, now: number): Promise<void> => {
+      await access.call('mailbox-printed', { agent, session, id: one.id, nonce: one.nonce, ref: one.ref }, now)
     },
     // An OpenCode plugin marks the wake it is about to start, in the store it can write itself when no board runs (#724).
     attempt: async (agent: string, session: string, ref: string, now: number): Promise<void> => {
