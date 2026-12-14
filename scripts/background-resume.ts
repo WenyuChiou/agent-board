@@ -155,6 +155,8 @@ export const killTree = (child: ChildProcess): void => {
 export type ProcessResult = {
   started: boolean
   exitCode: number | null
+  // The signal the process was seen to end on (`close(null, 'SIGTERM')`): an exit that was seen, though it has no code.
+  exitSignal?: string | null
   timedOut: boolean
   spawnErrorCode: string | null
   spawnErrorMessage: string | null
@@ -235,19 +237,20 @@ export const runBackgroundProcess = (
     child.on('error', (error: NodeJS.ErrnoException) => {
       finish({ started: isStarted, exitCode: null, timedOut: isTimedOut, spawnErrorCode: error.code ?? null, spawnErrorMessage: error.message })
     })
-    const settle = (code: number | null): void => {
+    const settle = (code: number | null, signal: NodeJS.Signals | null = null): void => {
+      const seen = signal === null ? {} : { exitSignal: signal }
       if (isTimedOut) {
-        finish({ started: isStarted, exitCode: code, timedOut: true, spawnErrorCode: null, spawnErrorMessage: null })
+        finish({ started: isStarted, exitCode: code, ...seen, timedOut: true, spawnErrorCode: null, spawnErrorMessage: null })
         return
       }
-      finish({ started: true, exitCode: code, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null })
+      finish({ started: true, exitCode: code, ...seen, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null })
     }
     child.on('close', settle)
     // A child started by the agent (e.g. an MCP server) can hold stdio open after the agent exits.
-    child.on('exit', code => {
+    child.on('exit', (code, signal) => {
       setTimeout(() => {
         if (!isDone) isOutputOpen = true
-        settle(code)
+        settle(code, signal)
       }, 2000)
     })
     child.stdin?.on('error', () => undefined)
@@ -498,7 +501,7 @@ export const runBackgroundResume = async (
     }
     const parsed = parseResumeOutput(result.stdout, nonce)
     if (result.exitCode !== 0) {
-      const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: result.exitCode === null ? 'EXIT_UNCONFIRMED' : 'EXIT_FAILED' }
+      const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: result.exitCode === null && !result.exitSignal ? 'EXIT_UNCONFIRMED' : 'EXIT_FAILED' }
       await context.recordReceipt?.(receipt)
       return { ...receipt, ok: false, note: s.serveSendFailed(label, `${s.serveSendExit(result.exitCode ?? -1)} ${parsed.reply}`.trim()) }
     }

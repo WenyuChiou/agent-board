@@ -214,7 +214,8 @@ export const startCodexAppReceiver = ({
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
           // An exit that was never seen (the started process reported an error instead) may still be running: not settled.
-          if (result.exitCode === null) throw new Error('EXIT_UNCONFIRMED')
+          // One seen on a signal has no code but did end: a failed exit.
+          if (result.exitCode === null && !result.exitSignal) throw new Error('EXIT_UNCONFIRMED')
           if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
           const parsed = parseResumeOutput(result.stdout, message.nonce ?? '')
           if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
