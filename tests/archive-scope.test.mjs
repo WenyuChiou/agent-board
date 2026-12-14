@@ -575,23 +575,35 @@ test('after the progress file is replaced the press takes nothing more, and Undo
   } finally { await board.close() }
 })
 
-test('a finished row whose heading follows a comment\'s closing mark on the same line is archived (#2499)', { timeout: 40_000 }, async () => {
+test('a finished row whose heading follows a comment\'s closing mark on the same line stays, and the comment still closes (#2499)', { timeout: 40_000 }, async () => {
   const initial = '# Progress\n\n## alpha\n<!-- an old note\n- [ ] ignored -->### Done\n- [x] completed\n\n## beta\n### Open\n- [ ] still open\n'
   const board = await startBoard(initial)
   try {
     const rows = await finishedRows(board, 'Done')
     assert.equal(rows.length, 1)
     const pressed = await board.call('POST', '/api/archive-shown', { rows })
-    assert.equal(pressed.status, 200, pressed.body)
-    assert.doesNotMatch(pressed.json().note, /not archived/, pressed.json().note)
-    const after = readFileSync(board.path, 'utf8')
-    assert.ok(!after.includes('completed'), after)
-    assert.equal(entriesLeft(board, /completed/g), 1)
-    // No comment is left open: the task after it still reads, on the board as in the file.
-    assert.equal((await board.rowsOf('Open')).length, 1, after)
-    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
-    assert.equal(undone.status, 200, undone.body)
+    assert.equal(pressed.status, 409, pressed.body)
+    stayedNote(pressed.json().note, 'Done')
+    // Taking the heading's line alone would leave the comment open over every line after it.
     assert.equal(readFileSync(board.path, 'utf8'), initial)
+    assert.equal(entriesLeft(board, /completed/g), 0)
+    assert.equal((await board.rowsOf('Open')).length, 1)
+  } finally { await board.close() }
+})
+
+test('two finished rows that share a comment both stay when archived together, and the file keeps every line (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n### A\n- [x] row a\n<!-- note\nhidden words\n-->### B\n- [x] row b\n\n### Keep\n- [ ] keep\n'
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'A', 'B')
+    assert.equal(rows.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 409, pressed.body)
+    stayedNote(pressed.json().note, 'A')
+    stayedNote(pressed.json().note, 'B')
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+    assert.equal(entriesLeft(board, /row a|row b|keep/g), 0)
+    assert.equal((await board.rowsOf('Keep')).length, 1)
   } finally { await board.close() }
 })
 
