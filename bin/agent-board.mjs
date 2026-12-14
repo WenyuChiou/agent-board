@@ -32,8 +32,9 @@ const commandAt = list => {
     const next = list[i + 1]
     if (VALUE_OPTIONS.has(word)) {
       if (next === '--') return -1
-      // As the board reads it, a value option followed by another option has no value.
-      if (next !== undefined && !next.startsWith('-')) i++
+      // As the board reads it, a value option followed by another long option has no value; a word with one
+      // leading dash, such as a folder named -work, is the value, since the board has no single-dash value flag.
+      if (next !== undefined && !next.startsWith('--')) i++
     } else if (word === '--lan') {
       // --lan takes the next word only when it is an address, as in the board.
       if (next !== undefined && /^[\d.]+$/.test(next)) i++

@@ -125,6 +125,12 @@ test('setup options before setup or remove give the same result as after the com
   assert.equal(customCodexAfter.status, 0, customCodexAfter.stderr)
   assert.deepEqual(run(['--codex-dir', customCodex, 'setup', '--agent', 'codex', '--lang', 'en']), customCodexAfter)
 
+  // A folder whose name starts with one dash is still --codex-dir's value, as setup reads it, so setup stays the command.
+  const dashCodexAfter = run(['setup', '--codex-dir', '-work', '--agent', 'codex', '--lang', 'en'])
+  assert.equal(dashCodexAfter.status, 0, dashCodexAfter.stderr)
+  assert.ok(dashCodexAfter.stdout.includes('-work'), dashCodexAfter.stdout)
+  assert.deepEqual(run(['--codex-dir', '-work', 'setup', '--agent', 'codex', '--lang', 'en']), dashCodexAfter)
+
   const emptyRemoveCodex = run(['remove', '--agent', 'codex', '--lang', 'en'])
   assert.equal(emptyRemoveCodex.status, 0, emptyRemoveCodex.stderr)
   assert.deepEqual(run(['--agent', 'codex', 'remove', '--lang', 'en']), emptyRemoveCodex)
@@ -139,6 +145,9 @@ test('setup options before setup or remove give the same result as after the com
   const installedSetup = run(['setup', '--agent', 'codex', '--lang', 'en'])
   assert.equal(installedSetup.status, 0, installedSetup.stderr)
   assert.deepEqual(run(['--agent', 'codex', 'setup', '--lang', 'en']), installedSetup)
+  const installedCustomCodex = run(['setup', '--codex-dir', customCodex, '--agent', 'codex', '--lang', 'en'])
+  assert.equal(installedCustomCodex.status, 0, installedCustomCodex.stderr)
+  assert.deepEqual(run(['--codex-dir', customCodex, 'setup', '--agent', 'codex', '--lang', 'en']), installedCustomCodex)
 
   const removeLang = run(['remove', '--lang', 'en'])
   assert.equal(removeLang.status, 0, removeLang.stderr)
@@ -176,6 +185,22 @@ test('a setup option value or --apply never moves setup or remove (#2464)', () =
     const empty = run(['--lang', 'en', ...words])
     assert.equal(empty.status, 1, words.join(' '))
     assert.ok(empty.stderr.includes('not set up'), empty.stderr)
+  }
+  // Each stopper the classification test below lists keeps setup where it stands when the launcher runs: the board gets both words as typed.
+  for (const stopper of ['--apply', '--fix', '--remove', '--update', '--stop', '--doctor']) {
+    const result = run(['--data-dir', data, stopper, 'setup'])
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(JSON.parse(result.stdout), [stopper, 'setup', '--data-dir', data])
+  }
+  for (const stopper of ['--help', '-h']) {
+    const result = run(['--lang', 'en', stopper, 'setup'])
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(result.stdout.includes('agent-board --help all'), result.stdout)
+  }
+  for (const stopper of ['--version', '-v']) {
+    const result = run([stopper, 'setup'])
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), `agent-board ${version}`)
   }
   // -- stops the search even after a setup option, and --version/--help keep their precedence.
   for (const words of [['--agent', 'codex', '--', 'setup'], ['--agent', '--', 'setup']]) {
