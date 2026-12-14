@@ -995,6 +995,15 @@ test('a summary ASK naming a question the reply only quotes adds no question ste
   assert.equal(parseDigest(TOLD_DIGEST, asking)?.ask, '看板上的 Red or blue? 等你回答')
   // The ASK in the prompt's own shape, `label — the question as asked`, is read the same way.
   assert.equal(parseDigest(TOLD_DIGEST.replace('ASK: ', 'ASK: 回答顏色 — '), TOLD_REPLY)?.ask, '')
+  // A question the reply quotes while putting it to the person is still asked.
+  assert.equal(parseDigest('TITLE: Pick\nASK: Red or blue?', 'Please answer “Red or blue?” before I continue.')?.ask, 'Red or blue?')
+  // A structured ASK whose reply only reports the quoted question is dropped too.
+  assert.equal(parseDigest('TITLE: Test\nASK: {"question":"Red or blue?"}', 'The test displayed 「Red or blue?」 successfully.')?.ask, '')
+  // A remark in brackets and a step marker's `?` keep the question (#2514 review cases).
+  assert.equal(parseDigest('TITLE: Ship\nASK: Ship it (or wait?) — CI has passed')?.ask, 'Ship it (or wait?)')
+  assert.equal(parseDigest('TITLE: Pick\nASK: Which one (A or B?) should I pick')?.ask, 'Which one (A or B?) should I pick')
+  assert.equal(parseDigest('TITLE: Pick\nASK: 哪個（紅色或藍色？）比較好')?.ask, '哪個（紅色或藍色？）比較好')
+  assert.equal(parseDigest('TITLE: Deploy\nASK: - [?] Confirm deployment')?.ask, '- [?] Confirm deployment')
   // A link's own question mark is no quoted question: the step still waits.
   const review = 'Review https://example.test/?p=1'
   assert.equal(parseDigest(`TITLE: Review\nASK: ${review}`, review)?.ask, review)
@@ -1013,6 +1022,8 @@ test('a guessed button never takes the words in front of a Latin choice in a Chi
   assert.deepEqual(guessBinding('', '要用 Postgres or SQLite?', '')?.options, ['Postgres', 'SQLite'])
   // Chinese words that are part of the choice stay on its button.
   assert.deepEqual(guessBinding('', '停用 TLS or keep HTTPS?', '')?.options, ['停用 TLS', 'keep HTTPS'])
+  assert.deepEqual(guessBinding('', '我的 iPhone or 你的 iPhone?', '')?.options, ['我的 iPhone', '你的 iPhone'])
+  assert.deepEqual(guessBinding('', '我的 iPhone or Android?', '')?.options, ['我的 iPhone', 'Android'])
 })
 
 test('a summary that finishes the same step as the last one does not write it twice in a row (#2502)', () => {
@@ -1025,4 +1036,7 @@ test('a summary that finishes the same step as the last one does not write it tw
   // A different finished step still joins the list.
   const third = applyDigest(twice, { ...parsed, done: '回報結果' }, NOW + 2)
   assert.deepEqual(third.tasks.filter(task => task.status === 'completed').map(task => task.subject), ['記錄Antigravity與Code tab a的PASS結果', '回報結果'])
+  // The same step finished again after other work is a step of its own.
+  const again = applyDigest(third, parsed, NOW + 3)
+  assert.deepEqual(again.tasks.filter(task => task.status === 'completed').map(task => task.subject), ['記錄Antigravity與Code tab a的PASS結果', '回報結果', '記錄Antigravity與Code tab a的PASS結果'])
 })

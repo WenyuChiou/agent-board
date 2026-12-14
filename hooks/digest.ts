@@ -29,8 +29,14 @@ const field = (lines: readonly string[], key: string): string => {
 // case or the question mark, for each quote holding a question mark.
 const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"\n]*[?？][^"\n]*)"/g
 const questionKey = (text: string): string => text.replace(/[\s?？]+/g, '').toLowerCase()
+// Words before a quote that put it to the person (`Please answer “Red or blue?”`, `請選「A 還是 B？」`):
+// that quote is asked, not told about.
+const PUTS_TO_YOU = /\b(?:please|answer|pick|choose|reply|tell me|let me know)\b|請|请|回答|回覆|回复|選|选|告訴我|告诉我/i
 const quotedQuestions = (reply: string): string[] =>
-  [...reply.matchAll(QUOTED_QUESTION)].map(found => questionKey(found.slice(1).find(one => one !== undefined) ?? '')).filter(one => one !== '')
+  [...reply.matchAll(QUOTED_QUESTION)]
+    .filter(found => !PUTS_TO_YOU.test(reply.slice(0, found.index).replace(/^[\s\S]*[.。!！?？\n]/, '')))
+    .map(found => questionKey(found.slice(1).find(one => one !== undefined) ?? ''))
+    .filter(one => one !== '')
 
 // Whether a summary's question is one the turn only told about (#2502): its last question mark
 // sits inside a quote after other words, as `lastQuestionInProse` reads a reply, or the reply asks
