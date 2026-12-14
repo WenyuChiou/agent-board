@@ -253,7 +253,7 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // A last line that is itself a waiting step (`- [?] Confirm deployment`) asks its words, with a
   // question mark or without one.
   const lastRaw = last.split(/\r?\n/).filter(line => line.trim() !== '').at(-1) ?? ''
-  const tailWords = lines.at(-1) ?? ''
+  const tailWords = (lines.at(-1) ?? '').replace(/\u0001/g, '"')
   if (/^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[[?？]\]\s+\S/.test(lastRaw) && !/[?？]/.test(tailWords)) return isFull ? tailWords : clip(tailWords, 120)
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.

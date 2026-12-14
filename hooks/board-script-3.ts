@@ -122,7 +122,7 @@ export const LINES = [
 "    return null;",
 "  const lines = last.split(/\\r?\\n/).map((line) => withoutEmphasis(line.replace(/^\\s*(?:[-*+]|\\d+[.)])\\s+/, \"\").replace(LEAD_STEP_MARK, \"\")).trim()).filter((line) => line !== \"\");",
 "  const lastRaw = last.split(/\\r?\\n/).filter((line) => line.trim() !== \"\").at(-1) ?? \"\";",
-"  const tailWords = lines.at(-1) ?? \"\";",
+"  const tailWords = (lines.at(-1) ?? \"\").replace(/\\u0001/g, '\"');",
 "  if (/^\\s*(?:(?:[-*+]|\\d+[.)])\\s+)?\\[[?？]\\]\\s+\\S/.test(lastRaw) && !/[?？]/.test(tailWords))",
 "    return isFull ? tailWords : clip(tailWords, 120);",
 "  const links = [];",

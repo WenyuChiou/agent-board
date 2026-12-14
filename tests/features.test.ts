@@ -1863,6 +1863,7 @@ test('a reply that names a [?] step inside a sentence asks nothing, and a step m
   expect(lastQuestion('Done.\n\n- [?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('[?] Cats or dogs?')).toBe('Cats or dogs?')
   expect(lastQuestion('Done.\n\n- [?] Confirm deployment')).toBe('Confirm deployment')
+  expect(lastQuestion('- [?] Run `printf "%s" "hello world"`')).toBe('Run printf "%s" "hello world"')
   // Kept as on main: a remark in brackets, a link's own `?`, and a question quoted while asking.
   expect(lastQuestion('Ship it (or wait?) — CI has passed')).toBe('Ship it (or wait?)')
   expect(lastQuestion('Which one (A or B?) should I pick')).toBe('Which one (A or B?)')
