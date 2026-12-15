@@ -16010,36 +16010,6 @@ test('a six-day-old inbox question sits under Earlier', async () => {
   assert.equal(dom.title(), 'Agent Board')
 })
 
-test('a reason for Deny over 2,000 characters is not sent from the page: it says how long it is and keeps all of it in the box, in en, zh-TW and zh-CN (#2496)', async () => {
-  const { servePage } = await sourceBoard()
-  for (const s of [EN, ZH_TW, ZH_CN]) {
-    const model = redesignModel()
-    const card = { id: 'synthetic-long-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-production', turn: 'synthetic-turn-1', state: 'shown', canPress: true, canMessage: true }
-    const dom = await pageDom(servePage(s, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: s.approvalDenied }) }) })
-    const board = () => dom.node('board')
-    const presses = () => dom.requests.filter(one => one.path === '/api/approvals/press').map(one => one.body.reason)
-    pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalDenyWhy).click()
-    const box = () => pressWalk(board()).find(node => node.tag === 'textarea')
-    assert.equal(box().getAttribute('data-key'), `approval:${card.id}`)
-    // The box takes all of a paste; the press, not the box, says it is too long.
-    assert.notEqual(box().maxLength, 2000)
-    const send = async () => {
-      pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalSendDeny).click()
-      await dom.settle()
-    }
-    const long = 'x'.repeat(2001)
-    box().value = long
-    await send()
-    assert.deepEqual(presses(), [], 'nothing was sent')
-    assert.equal(dom.node('note').textContent, s.approvalReasonTooLong(2001, 2000))
-    assert.equal(box().value, long)
-    // The count is of the reason as it would be sent, so the spaces at both ends do not count.
-    box().value = `  ${'y'.repeat(1999)}z\n `
-    await send()
-    assert.deepEqual(presses(), [`${'y'.repeat(1999)}z`])
-  }
-})
-
 test('an approval still comes first ahead of sendable and paste-only asks', async () => {
   const source = [
     groupedBlock('49930001', 'gemini', 'waiting', 'release-plan', 'Paste a reply', ['- [?] Paste this?'], 3),
