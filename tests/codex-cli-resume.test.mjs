@@ -677,7 +677,7 @@ test('an answer going back while the resume receiver takes its thread over runs 
   const id = 'AB-CLI-2487-TAKEOVER'
   const closing = closingWindow(f, 'takeover-2487')
   const runs = []
-  let isHeld = false, receiptAt = -1
+  let isHeld = false, receiptAt = -1, inGap
   const isResumeRegister = one => one.action === 'register' && one.body.surface === SURFACE_IDS.codexCli
   f.startResume(ackRun(runs))
   const conn = await f.connectionOn(SURFACE_IDS.codexDaemon)
@@ -690,7 +690,17 @@ test('an answer going back while the resume receiver takes its thread over runs 
       closing.board = 'listed'
       await waitFor(() => f.seen.slice(from).some(isResumeRegister), 4000, 'the resume receiver asking for the thread').catch(() => undefined)
     }
-    if (action === 'disconnect' && body.connection === conn.id) await waitFor(() => receiptAt >= 0, 10_000, 'the check\'s receipt').catch(() => undefined)
+    if (action === 'disconnect' && body.connection === conn.id) {
+      await waitFor(() => receiptAt >= 0, 10_000, 'the check\'s receipt').catch(() => undefined)
+      // The gap the board must keep shut: the answer is given back and the daemon receiver's connection still lives. The goodbye
+      // waits, at most 2 s (the resume receiver asks every 100 ms), until the board has had a registration from the resume
+      // receiver in that gap; the test reads below what the board answered it.
+      if (inGap === undefined && receiptAt >= 0) {
+        inGap = null
+        await waitFor(() => f.seen.slice(receiptAt + 1).some(isResumeRegister), 2000, 'a resume registration after the give-back').catch(() => undefined)
+        inGap = f.seen.slice(receiptAt + 1).find(isResumeRegister) ?? null
+      }
+    }
   }
   f.hooks.after = async (action, body, result) => {
     closing.onClaim(action, body, result, id)
@@ -703,6 +713,8 @@ test('an answer going back while the resume receiver takes its thread over runs 
   // The resume receiver was refused while the daemon receiver's connection lived: after the claim, before the receipt landed.
   const refused = f.seen.findIndex((one, at) => at > closing.claimAt && isResumeRegister(one) && one.error === 'TARGET_CLAIMED')
   assert.ok(refused > closing.claimAt && refused < receiptAt, `claim ${closing.claimAt}, refused ${refused}, receipt ${receiptAt}`)
+  // In the gap between the give-back and the daemon receiver's goodbye, the resume receiver asked for the thread and was refused.
+  assert.equal(inGap?.error, 'TARGET_CLAIMED')
   // The board had the daemon receiver's goodbye before the resume receiver's first registration that it took: the answer was
   // given back, then the daemon connection ended, then the resume receiver took the thread, in that order.
   const goodbye = f.seen.findIndex(one => one.action === 'disconnect' && one.body.connection === conn.id && one.error === undefined)

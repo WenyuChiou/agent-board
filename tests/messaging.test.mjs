@@ -13032,6 +13032,14 @@ const giveBackKill = async daemon => {
   await pause(300)
   return killedAt
 }
+// Stops the receiver's ticks from reading the board, and returns once a tick has found it unreadable. Ticks run one at a time
+// (codex-receiver.mjs, tick), so by then a listing an earlier tick had already asked for has been answered, and a fault the test
+// sets up next (listMute, unlisted) meets the listing the claim's check asks for, not that one.
+const giveBackQuiet = async run => {
+  run.board = 'unreadable'
+  const from = run.reads.unreadable
+  await waitFor(() => run.reads.unreadable > from)
+}
 // The board's leave limit for a message an automatic receiver left queued: 10 minutes from its `leftAt` stamp
 // (scripts/board-messaging.ts, LEFT_MS). The board is read at the last millisecond before it and at it, on the board's own clock,
 // which then stays at least that far on.
@@ -13120,7 +13128,7 @@ test('an answer whose check was cut off by the daemon connection ending goes bac
   try {
     giveBackClaim(hub, id, {
       during: async () => {
-        run.board = 'unreadable'
+        await giveBackQuiet(run)
         // The check's listing gets no answer, and the daemon connection ends while the check waits for one. The listing is asked
         // only after this, so its 5 s limit (codex-receiver.mjs, the daemon's `request`) ends no earlier than 5 s from here.
         mutedAt = Date.now()
@@ -13154,7 +13162,7 @@ test('an answer whose check got no listing in time goes back to the queue, not r
   const seen = giveBackSeen(hub, id)
   try {
     // The daemon connection stays open; the check's listing gets no answer within its 5 s.
-    const claim = giveBackClaim(hub, id, { during: async () => { run.board = 'unreadable'; writeFileSync(run.daemon.listMute, '1') }, after: seen.after })
+    const claim = giveBackClaim(hub, id, { during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.listMute, '1') }, after: seen.after })
     giveBackSend(hub, run.connection.id, id)
     await waitFor(() => seen.message !== undefined)
     assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
@@ -13181,7 +13189,7 @@ test('an answer taken again by a connection its check already failed on is not s
   const seen = giveBackSeen(hub, id)
   try {
     // One listing, the check's, shows no thread; the daemon lists it again at the next, so the same connection takes it again.
-    const claim = giveBackClaim(hub, id, { during: async () => { run.board = 'unreadable'; writeFileSync(run.daemon.unlisted, '1') }, after: seen.after })
+    const claim = giveBackClaim(hub, id, { during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.unlisted, '1') }, after: seen.after })
     giveBackSend(hub, run.connection.id, id)
     await waitFor(() => hub.claims.filter(one => one.id === id).length >= 2 || hub.message(id)?.status === 'rejected')
     assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
@@ -13208,7 +13216,7 @@ test('an answer given back for a session that has really ended is refused as dis
   const seen = giveBackSeen(hub, 'AB-2487-05A')
   try {
     giveBackClaim(hub, 'AB-2487-05A', {
-      during: async () => { first.board = 'unreadable'; writeFileSync(first.daemon.unlisted, '1') },
+      during: async () => { await giveBackQuiet(first); writeFileSync(first.daemon.unlisted, '1') },
       after: async (action, body) => { await seen.after(action, body); if (seen.message !== undefined) first.board = 'ended' },
     })
     giveBackSend(hub, first.connection.id, 'AB-2487-05A')
@@ -13227,7 +13235,7 @@ test('an answer given back for a session that has really ended is refused as dis
   // The poll's goodbye comes first: it cannot tell that the session ended, so the answer waits out the leave limit.
   const second = await giveBackOnDaemon(hub)
   try {
-    giveBackClaim(hub, 'AB-2487-05B', { during: async () => { second.board = 'unreadable'; writeFileSync(second.daemon.unlisted, '1000') } })
+    giveBackClaim(hub, 'AB-2487-05B', { during: async () => { await giveBackQuiet(second); writeFileSync(second.daemon.unlisted, '1000') } })
     giveBackSend(hub, second.connection.id, 'AB-2487-05B')
     await waitFor(() => hub.message('AB-2487-05B')?.leftAt !== undefined || hub.message('AB-2487-05B')?.status === 'rejected')
     assert.deepEqual(hub.receiptsOf('AB-2487-05B'), [['unsent', 200]])
@@ -13308,12 +13316,15 @@ test('a give-back a busy store did not save is not followed by a refusal (#2487)
   const run = await giveBackOnDaemon(hub)
   const daemonId = id + '-DAEMON'
   try {
-    let refused
+    let refused, pollAfter
     giveBackClaim(hub, daemonId, {
-      during: async () => { run.board = 'unreadable'; writeFileSync(run.daemon.unlisted, '1') },
+      during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.unlisted, '1') },
       before: async (action, body) => action === 'receipt' && body.id === daemonId && body.status === 'unsent' ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : undefined,
       after: async (action, body) => {
         if (action === 'receipt' && body.id === daemonId && refused === undefined) refused = { connection: hub.connection(run.thread)?.id, message: hub.message(daemonId) }
+        // A poll comes only after the connection's own check passed (message-client.mjs, poll): the first one the board answers
+        // after the refusal shows the check passing again on that connection, which still holds the claim.
+        else if (action === 'poll' && body.connection === run.connection.id && refused !== undefined && pollAfter === undefined) pollAfter = { message: hub.message(daemonId), starts: run.daemon.starts() }
       },
     })
     giveBackSend(hub, run.connection.id, daemonId)
@@ -13322,7 +13333,11 @@ test('a give-back a busy store did not save is not followed by a refusal (#2487)
     assert.equal(refused.connection, run.connection.id)
     assert.equal(refused.message.status, 'uncertain')
     assert.equal(refused.message.target, run.connection.id)
-    // The daemon lists the thread, and the ticks read the board again.
+    await waitFor(() => pollAfter !== undefined)
+    assert.equal(pollAfter.message.status, 'uncertain')
+    assert.equal(pollAfter.message.target, run.connection.id)
+    assert.equal(pollAfter.starts, 0)
+    // Then the ticks read the board again.
     run.board = 'listed'
     await waitFor(() => ['acknowledged', 'rejected'].includes(hub.message(daemonId)?.status))
     await pause(300)
