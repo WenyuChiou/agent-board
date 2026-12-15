@@ -444,6 +444,84 @@ test('#1786: a write that fails part-way leaves every sample in the file once, o
   }
 })
 
+// The real loop, saving at every tick. Right after its first save, `change` (PowerShell) is done to samples.jsonl from
+// outside the loop, once; each later save leaves a copy of the file, samples.jsonl.<n>. It stops after three more saves.
+const afterOutside = async (dir, change) => {
+  const hook = `$samples.Clear(); $script:saves += 1; if ($script:saves -eq 1) { ${change} } else { Copy-Item -LiteralPath $sampleFile -Destination "$sampleFile.$script:saves" }`
+  await runChanged(dir, [['($now - $aliveAt) -ge 10000', '($now - $aliveAt) -ge 0'], ['$samples.Clear()', hook]], () => aliveOf(dir)?.ticks >= 4)
+  const alive = aliveOf(dir)
+  assert.equal(alive.samplesSaved, alive.samples)
+  const stopped = stop(dir)
+  assert.equal(stopped.status, 0, stopped.stderr)
+  return { samples: alive.samples, stdout: stopped.stdout, lines: linesOf(join(dir, 'samples.jsonl')) }
+}
+// Every line of a file, an empty one too; and those of them that are no sample.
+const linesOf = file => readFileSync(file, 'utf8').split('\n').slice(0, -1)
+const unreadableOf = lines => lines.filter(line => { try { return !JSON.parse(line).at } catch { return true } })
+// stop's summary of the samples, with what it says is missing.
+const summaryOf = (readable, missing = '') => new RegExp(`^windows samples: ${readable}, read in [\\d.]+ ms \\(median\\), [\\d.]+ ms at most${missing}(?:;.*)?\\r?$`, 'm')
+
+test('#1786: a later save goes at the end of a file nobody else changed', { skip }, async () => {
+  const dir = scratch()
+  try {
+    const { samples, stdout, lines } = await afterOutside(dir, '')
+    assert.deepEqual([lines.length, unreadableOf(lines)], [samples, []])
+    assert.match(stdout, summaryOf(samples))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a later save cuts off what a write that failed part-way left at the end', { skip }, async () => {
+  const dir = scratch()
+  try {
+    // The start of a sample after the last whole one, as a write that failed part-way leaves it.
+    const { samples, stdout, lines } = await afterOutside(dir, `[System.IO.File]::AppendAllText($sampleFile, '{"at":"2026', $noBom)`)
+    assert.deepEqual([lines.length, unreadableOf(lines)], [samples, []])
+    assert.match(stdout, summaryOf(samples))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a file cut short from outside loses only what was cut, and stop counts the cut line', { skip }, async () => {
+  const dir = scratch()
+  try {
+    // 40 bytes of the first sample are left, the rest of its line is gone.
+    const { samples, stdout, lines } = await afterOutside(dir, `$cut = [System.IO.File]::Open($sampleFile, 'Open', 'Write', 'ReadWrite'); $cut.SetLength(40); $cut.Dispose()`)
+    assert.equal(lines.length, samples, lines.map(line => line.slice(0, 50)).join('\n'))
+    assert.deepEqual(unreadableOf(lines), [lines[0]])
+    assert.equal(lines[0].length, 40)
+    assert.match(stdout, summaryOf(samples - 1, ', 1 unreadable lines in samples\\.jsonl'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a file removed from outside gets the later samples whole, and stop says one is not found', { skip }, async () => {
+  const dir = scratch()
+  try {
+    const { samples, stdout, lines } = await afterOutside(dir, 'Remove-Item -LiteralPath $sampleFile')
+    assert.deepEqual([lines.length, unreadableOf(lines)], [samples - 1, []])
+    assert.match(stdout, summaryOf(samples - 1, ', 1 saved ones not found in samples\\.jsonl'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: after a file was cut short, two more saves add no unreadable line', { skip }, async () => {
+  const dir = scratch()
+  try {
+    await afterOutside(dir, `$cut = [System.IO.File]::Open($sampleFile, 'Open', 'Write', 'ReadWrite'); $cut.SetLength(40); $cut.Dispose()`)
+    // The copies after the first save that came after the cut, and after each one later.
+    const copies = Array.from({ length: 10 }, (_, i) => join(dir, `samples.jsonl.${i + 2}`)).filter(file => existsSync(file))
+    assert.ok(copies.length >= 3, `${copies.length} saves after the cut`)
+    assert.deepEqual(copies.map(file => unreadableOf(linesOf(file)).length), copies.map(() => 1))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('#1786: what Windows does not give, or gives in another layout, is recorded as unknown, not as 0, and adds no gap', { skip }, async () => {
   const dir = scratch()
   try {
@@ -609,8 +687,8 @@ test('#1786: a sample also shows the other processes that used the most CPU, and
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
     }
   }
-  // The process that computes moves no bytes, so only its CPU time can show it.
-  const counter = await samplesBeside('counter', [])
+  // The process that computes moves only a few bytes, and here the ranking by bytes shows nobody, so only its CPU time can show it.
+  const counter = await samplesBeside('counter', [['OrderByDescending(one => one.Read + one.Written).Take(3)', 'OrderByDescending(one => one.Read + one.Written).Take(0)']])
   // Each sample leaves out less than one ms.
   assert.ok(counter.used >= 30 && counter.sum(one => one.cpuMs) >= counter.used - counter.count, `${counter.sum(one => one.cpuMs)} of ${counter.used} ms in ${counter.count} samples`)
   // The one that writes also uses a little CPU, so here the ranking by CPU time shows nobody.
