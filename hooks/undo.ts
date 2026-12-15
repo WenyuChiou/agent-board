@@ -101,7 +101,9 @@ export const recordUndo = (before: string, after: string, span: UndoSpan): UndoR
     afterBlockFp = idx >= 0 ? blockFp(list[idx]!.project, afterLines.slice(list[idx]!.start, list[idx]!.end + 1)) : null
   } else {
     const keptHeads = allHeads.filter((h, idx) => headName(beforeSeen[h]) !== proj || beforeLines.slice(h + 1, allHeads[idx + 1] ?? beforeLines.length).some((l, k) => (h + 1 + k < span.start || h + 1 + k > span.end) && l.trim() !== ''))
-    secDropped = proj !== '' && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading))
+    // The press may keep a heading the section's last task leaves empty, when dropping it would change how later lines read
+    // (a heading that closes a comment, #2499): the section counts as dropped only when the file after the press lost it.
+    secDropped = proj !== '' && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading) && afterSecs.length < beforeSecs.length)
     outSectionIdx = proj === '' || secDropped || beforeSec === undefined ? sectionIdx : keptHeads.filter(h => h < beforeSec.heading && headName(beforeSeen[h]) === proj).length
     const afterSec = afterSecs[outSectionIdx]
     if (!secDropped && span.session === null) afterTitleCount = manualRangesIn(afterLines, afterSeen, afterSec).filter(one => one.heading === span.title).length

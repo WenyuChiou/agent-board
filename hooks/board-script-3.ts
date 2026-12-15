@@ -3469,7 +3469,7 @@ export const LINES = [
 "    afterBlockFp = idx >= 0 ? blockFp(list[idx].project, afterLines.slice(list[idx].start, list[idx].end + 1)) : null;",
 "  } else {",
 "    const keptHeads = allHeads.filter((h, idx) => headName(beforeSeen[h]) !== proj || beforeLines.slice(h + 1, allHeads[idx + 1] ?? beforeLines.length).some((l, k) => (h + 1 + k < span.start || h + 1 + k > span.end) && l.trim() !== \"\"));",
-"    secDropped = proj !== \"\" && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading));",
+"    secDropped = proj !== \"\" && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading) && afterSecs.length < beforeSecs.length);",
 "    outSectionIdx = proj === \"\" || secDropped || beforeSec === undefined ? sectionIdx : keptHeads.filter((h) => h < beforeSec.heading && headName(beforeSeen[h]) === proj).length;",
 "    const afterSec = afterSecs[outSectionIdx];",
 "    if (!secDropped && span.session === null)",
