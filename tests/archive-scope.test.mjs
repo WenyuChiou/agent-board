@@ -727,3 +727,35 @@ test('two finished tasks that may each leave alone are read together in one pres
     assert.equal((await board.rowsOf('D')).length, 1, 'the open task after them went inside the comment')
   } finally { await board.close() }
 })
+
+test('Undo after another write puts a task back under the section heading the press kept, with no second heading (#2499)', { timeout: 60_000 }, async () => {
+  const added = '\n## omega\n### Added meanwhile\n- [ ] open\n'
+  const headings = text => text.match(/^(?:-->)?## alpha$/gm)?.length ?? 0
+  // A single Archive of the only task under a heading that closes a comment, then an unrelated write, then Undo.
+  const single = await startBoard('# Progress\n\n<!-- note\n-->## alpha\n### B\n- [x] row b\n## Keep\n### C\n- [ ] stay\n')
+  try {
+    const [row] = await finishedRows(single, 'B')
+    const pressed = await single.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 200, pressed.body)
+    writeFileSync(single.path, readFileSync(single.path, 'utf8') + added)
+    const undone = await single.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    const text = readFileSync(single.path, 'utf8')
+    assert.equal(headings(text), 1, text)
+    assert.ok(text.includes('<!-- note\n-->## alpha\n### B\n- [x] row b\n') && text.includes('Added meanwhile'), text)
+    assert.equal(entriesLeft(single, /row b/g), 0)
+  } finally { await single.close() }
+  // The same with a bulk press that empties the section.
+  const bulk = await startBoard('# Progress\n\n<!-- note\n-->## alpha\n### B\n- [x] row b\n### D\n- [x] row d\n## Keep\n### C\n- [ ] stay\n')
+  try {
+    const pressed = await bulk.call('POST', '/api/archive-shown', { rows: await finishedRows(bulk, 'B', 'D') })
+    assert.equal(pressed.status, 200, pressed.body)
+    writeFileSync(bulk.path, readFileSync(bulk.path, 'utf8') + added)
+    const undone = await bulk.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    const text = readFileSync(bulk.path, 'utf8')
+    assert.equal(headings(text), 1, text)
+    assert.ok(text.includes('<!-- note\n-->## alpha\n### B\n- [x] row b\n') && text.includes('### D\n- [x] row d\n') && text.includes('Added meanwhile'), text)
+    assert.equal(entriesLeft(bulk, /row b|row d/g), 0)
+  } finally { await bulk.close() }
+})
