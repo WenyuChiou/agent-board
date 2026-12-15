@@ -184,25 +184,37 @@ export const applyUndo = (current: string, record: UndoRecord, isReplay = false)
 }
 
 // What a restore is judged by: the lines that are not blank, without a plain heading that holds nothing (Undo after another
-// write spaces a task its own way, and does not bring back a section of the project's name that was already empty).
+// write spaces a task its own way, and does not bring back a section of the project's name that was already empty). A plain
+// heading counts by its name: Undo writes a heading it brings back as `## name`, as for `## alpha ##` (docs/FORMAT.md).
 const judged = (text: string): string => {
   const lines = linesOf(text), seen = seenOf(lines)
-  return lines.filter((line, at) => {
-    if (line.trim() === '') return false
-    if (line !== seen[at] || !PROJECT.test(line)) return true
+  return lines.flatMap((line, at) => {
+    if (line.trim() === '') return []
+    if (line !== seen[at] || !PROJECT.test(line)) return [line]
     let next = at + 1; while (next < lines.length && (lines[next] ?? '').trim() === '') next += 1
-    return next < lines.length && !PROJECT.test(seen[next] ?? '')
+    return next < lines.length && !PROJECT.test(seen[next] ?? '') ? [`## ${headName(line)}`] : []
   }).join('\n')
+}
+
+// The owner's call on #2512 (fail closed): with two or more sections of a project's name, a record cannot say for sure which
+// section its task came from once another write has moved things, so Undo after another write refuses whatever the layout.
+const hasTwinSection = (record: UndoRecord): boolean => {
+  for (let one: UndoRecord | undefined = record; one !== undefined; one = one.twinNext) {
+    if (one.project !== '' && sectionsOf(seenOf(linesOf(one.before)), one.project).length > 1) return true
+  }
+  return false
 }
 
 // Captures the minimum baseline needed to restore one Archive or Confirm done action
 // safely, refusing if that task, its sibling/section placement, or archive entry changed after.
-// An Archive record is tried at once (#2499): put back the way Undo works after another write, on the very file the press
-// left, it must give the file the press read. A record that does not is kept for Undo right after the press only. No
-// layout has to be foreseen, the restore itself is the judge.
+// An Archive record of a project with two or more sections of its name is kept for Undo right after the press only (the
+// owner's call on #2512). Any other Archive record is tried at once (#2499): put back the way Undo works after another write,
+// on the very file the press left, it must give the file the press read; a record that does not is kept for Undo right
+// after the press only.
 export const recordUndo = (before: string, after: string, span: UndoSpan): UndoRecord => {
   const record = buildRecord(before, after, span)
   if (span.kind !== 'archive') return record
+  if (hasTwinSection(record)) return { ...record, isUnplaced: true }
   const replayed = applyUndo(after, record, true)
   return replayed.ok && judged(replayed.text) === judged(before) ? record : { ...record, isUnplaced: true }
 }
