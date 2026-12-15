@@ -1747,9 +1747,11 @@ export const startServer = (o: ServeOptions): void => {
       // second (progress-page-state*.json) are changes to a page but not to what a reading keeps.
       const stampOf = (file: string): string => { try { const one = statSync(file); return `${one.ino}:${one.size}:${one.mtimeMs}` } catch (error) { return `none:${(error as NodeJS.ErrnoException).code ?? ''}` } }
       const boardStamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
-      // Null until the first read, which comes as the server starts: a finished task already on disk is kept too.
-      let keptStamp: string | null = null
-      let againAt = 0
+      // The board on disk at the start is read once the settling wait has passed, as after a change: a finished task already
+      // there is kept too, but a cold read of a large home (seconds) never holds up the command's request for its link or
+      // the page it opens, which reads the board itself (#2529).
+      let keptStamp = boardStamp()
+      let againAt = Date.now() + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)
       const keep = (): void => {
         // A waiting page reads the board itself when it changes.
         if (waiters.size > 0) return
@@ -1763,7 +1765,7 @@ export const startServer = (o: ServeOptions): void => {
         try {
           // A fresh read, not the idle poll's kept copies: a file written after their last look could be missing (#254).
           const shown = o.view()
-          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true
+          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true && shown.isUnsaved !== true
         } catch {
           // Tried again below, as a read that could not save is.
         }
@@ -1777,7 +1779,7 @@ export const startServer = (o: ServeOptions): void => {
           if (!isFinished) keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
         }, delay)
       }
-      keepNext(0)
+      keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
