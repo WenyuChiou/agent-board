@@ -452,15 +452,19 @@ describe('setup --remove', { concurrency: 4 }, () => {
   // #2378: when something is removed and doctor moved lock files aside, the closing text is exactly two lines: the removal line
   // names the agents, progress.md, the history and both .aside files (#2359), and the second line is the direct-command sentence.
   // The expected words are literals in each language, not read from setup's string table, so a table that drifts fails here.
+  // Each line is compared whole: the board file's path is the start of both aside paths, so no part of the line can stand for it.
   test('a single remove in a terminal ends with two lines in each language: the removal line naming the aside files, then the direct-command sentence (#2378)', async () => {
     const asides = ['progress.md.agent-board-lock.doctor-20261201T120000000Z.aside', 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside']
     const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
+    const at = name => join('~', '.agent-board', name)
+    // Setup sorts the aside names, and `-` sorts before `.`, so the -2 file comes first.
+    const [first, second] = [at(asides[1]), at(asides[0])]
     const closings = {
-      en: { question: 'Remove now? [y/N]', start: 'Removed from: Codex, Cursor. ', history: 'its history', sentence: 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.' },
-      'zh-TW': { question: '現在移除嗎？[y/N]', start: '已從這些 AI 移除：Codex、Cursor。', history: '歷史紀錄', sentence: '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。' },
-      'zh-CN': { question: '现在移除吗？[y/N]', start: '已从这些 AI 移除：Codex、Cursor。', history: '历史记录', sentence: '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。' },
+      en: { question: 'Remove now? [y/N]', removal: `Removed from: Codex, Cursor. ${at('progress.md')}, its history and the lock files doctor moved aside (${first}, ${second}) stay.`, sentence: 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.' },
+      'zh-TW': { question: '現在移除嗎？[y/N]', removal: `已從這些 AI 移除：Codex、Cursor。${at('progress.md')}、歷史紀錄與 doctor 移開的鎖檔（${first}, ${second}）都保留。`, sentence: '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。' },
+      'zh-CN': { question: '现在移除吗？[y/N]', removal: `已从这些 AI 移除：Codex、Cursor。${at('progress.md')}、历史记录与 doctor 移开的锁文件（${first}, ${second}）都保留。`, sentence: '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。' },
     }
-    for (const [lang, { question, start, history, sentence }] of Object.entries(closings)) {
+    for (const [lang, { question, removal: line, sentence }] of Object.entries(closings)) {
       await removeHome(`setup-remove-2378-${lang}-`, async ({ home }) => {
         for (const name of [...asides, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
         const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
@@ -468,10 +472,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
         const [, after] = splitAt(result, question)
         assert.equal(after.length, 2, `${lang}: exactly two non-empty lines after the question\n${result.stdout}`)
         const [removal, direct] = after
-        // The aside names start with progress.md too, so the board file is looked for at its own place: right after the agents.
-        assert.ok(removal.startsWith(start + join('~', '.agent-board', 'progress.md')), `${lang}: the line starts with the removed agents, then the board file\n${removal}`)
-        assert.ok(removal.includes(history), `${lang}: the history stays\n${removal}`)
-        for (const name of asides) assert.ok(removal.includes(name), `${lang}: ${name}\n${removal}`)
+        assert.equal(removal, line, `${lang}: the removal line`)
         assert.ok(!result.stdout.includes('doctor-manual'), `${lang}: a hand-named .aside is not named`)
         assert.equal(direct, sentence, `${lang}: the second line is the direct-command sentence`)
         assert.ok(!existsSync(join(home, '.agent-board', 'agent-board.mjs')), `${lang}: the board script is gone`)
