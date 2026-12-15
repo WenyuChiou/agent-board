@@ -11217,6 +11217,30 @@ test('question companion polls reuse filename validation until a listed name lea
   } finally { fixture.end() }
 })
 
+test('serve: with no page open, a finished task on disk when the server starts, and one written later, reach the journal before a newer report replaces them (#2529)', async () => {
+  const board = await page()
+  try {
+    // No page request is made: only the server's own keep timer reads the board.
+    const journal = () => {
+      const name = readdirSync(board.dir).find(one => one.includes('-journal-'))
+      return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8')
+    }
+    const until = async (words, label) => {
+      for (let n = 0; n < 150 && !journal().includes(words); n += 1) await delay(100)
+      assert.ok(journal().includes(words), `${label}: ${journal() || '(no journal)'}`)
+    }
+    await until('Fix the broken links', 'the finished task on disk at start reached the journal')
+    const before = readFileSync(board.path, 'utf8')
+    const recent = new Date(Date.now() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    writeFileSync(board.path, `${before}\n## release-notes\n<!-- auto session=d4e5f6a7 agent=codex state=done updated=${recent} -->\n### Write the notes\n- [x] Draft them\n<!-- /auto session=d4e5f6a7 -->\n`)
+    await until('Write the notes', 'a finished task written later reached the journal')
+    // The newer report that replaces it leaves the journal as it was.
+    writeFileSync(board.path, before)
+    await delay(3000)
+    assert.ok(journal().includes('Write the notes') && journal().includes('Fix the broken links'))
+  } finally { await board.close() }
+})
+
 test('question companion watch that drops events checks every stamp and rereads only a moved file, not the whole folder (#2530)', () => {
   const fixture = questionFilesFixture()
   const originalRead = fs.readFileSync

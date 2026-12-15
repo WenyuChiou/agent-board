@@ -39,7 +39,8 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
-const startBoard = async ({ fs, isOwn, holdMs, keepMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+// `keepSettleMs` is the keep timer's follow-up wait; `shape` may change or refuse each read's view.
+const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -57,11 +58,11 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, idleMs = 0, name = 'progr
   const address = await new Promise((resolve, reject) => {
     startServer({
       port: 0, messagesDirectory: messages, routes, s: EN, ping: {},
-      view: isPoll => { reads += 1; looks.push(isPoll === true); return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
+      view: isPoll => { reads += 1; looks.push(isPoll === true); return shape(buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN)) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
-      ...(holdMs === undefined && keepMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }) } }),
+      ...(holdMs === undefined && keepMs === undefined && keepSettleMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }), ...(keepSettleMs === undefined ? {} : { keepSettleMs }) } }),
       onReady: url => { resolve(url); return true },
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
     })
@@ -746,6 +747,9 @@ test('serve: the update command leaves a retired agent out, even with its record
 
 test('serve: only the page\'s board request may read the kept idle-poll view; a press reads the board fresh (#254)', async () => {
   const board = await startBoard()
+  // The keep timer reads the board fresh as the server starts (#2529): leave that read out of the page's.
+  for (let tries = 0; tries < 100 && board.reads === 0; tries += 1) await pause(10)
+  board.looks.length = 0
   const first = await board.ask()
   assert.equal(first.status, 200)
   assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the board request read ${JSON.stringify(board.looks)}`)
@@ -780,5 +784,35 @@ test('serve: with no page open, a changed board is read once, so its finished ta
     const inboxed = board.reads
     for (let n = 0; n < 60 && board.reads === inboxed; n += 1) await pause(50)
     assert.ok(board.reads > inboxed, 'a new inbox file is read with no page open')
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, the board is read as the server starts, once more after a change settles, and again after a read that failed or could not save (#2529)', async () => {
+  // A finished task already on disk when the server starts is kept too; a report still being written is kept only once it
+  // settles, and a read that throws or reports it could not save (a warning, a shared lock) leaves the task unkept.
+  let refusal = null
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, shape: view => {
+    if (refusal === 'throw') throw new Error('synthetic read failure')
+    return refusal === 'warning' ? { ...view, warning: 'synthetic journal failure' } : view
+  } })
+  try {
+    for (let n = 0; n < 40 && board.reads === 0; n += 1) await pause(25)
+    assert.ok(board.reads >= 1, 'the board is read as the server starts')
+    await pause(900)
+    assert.equal(board.reads, 2, 'read as it starts, and once more after the settling wait')
+    await pause(900)
+    assert.equal(board.reads, 2, 'then not again while nothing changes')
+    for (const kind of ['throw', 'warning']) {
+      refusal = kind
+      board.replace(`Finished synthetic task (${kind})`)
+      const before = board.reads
+      await pause(1300)
+      assert.ok(board.reads >= before + 3, `a read that ${kind === 'throw' ? 'failed' : 'could not save'} is tried again: ${board.reads - before} reads`)
+      refusal = null
+      await pause(900)
+      const settled = board.reads
+      await pause(900)
+      assert.equal(board.reads, settled, `after a good read the ${kind} retries stop`)
+    }
   } finally { await board.close() }
 })

@@ -78,8 +78,9 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
     let lease = conn.expires, polls = 0
     for (let tries = 0; tries < 150 && polls < 2; tries += 1) {
       await pause(100)
-      const seen = (await on.on(CLI))?.expires
-      if (seen !== undefined && seen !== lease) { polls += 1; lease = seen }
+      // The same connection only: a new one starts its own lease.
+      const seen = await on.on(CLI)
+      if (seen?.id === conn.id && seen.expires !== lease) { polls += 1; lease = seen.expires }
     }
     assert.equal(polls, 2, 'two polls of the resume side')
     assert.ok(on.views() - quiet <= 1, `board reads while nothing waits: ${on.views() - quiet}`)
