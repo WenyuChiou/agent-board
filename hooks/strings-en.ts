@@ -543,6 +543,8 @@ export const EN: Strings = {
   tidyNothing: 'Nothing to archive. Finished work goes at once; a stopped session goes after 3 days without a word; this session\'s own block stays.',
   tidyScheduledNothing: 'Nothing to archive yet; finished tasks can be archived 3 days after they are done.',
   tidyMoved: (n: number): string => `Archived ${n} ${n === 1 ? 'task' : 'tasks'}.`,
+  archiveShownTooMany: (limit: number): string => `At most ${limit} tasks can be archived at once. Narrow the list first (for example, pick one project); nothing was archived.`,
+  archiveRowStayed: (title: string, why: string): string => `“${title}” was not archived: ${why}`,
   tidyBulk: 'Bulk archive',
   tidyStopped: 'Stopped sessions',
   tidyAgent: 'One agent',

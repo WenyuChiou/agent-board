@@ -84,6 +84,30 @@ export const archiveEntryCount = (past: string, entry: string): number => {
   ).length
 }
 
+// The archive without the latest copy of each of `entries` (#2499): entries a press appended on an earlier try and then gave
+// back, because the try that replaced the progress file no longer took their rows. An entry no longer there is passed over.
+// An archive left with its title alone is empty again, as Undo leaves it.
+export const dropArchiveEntries = (past: string, entries: readonly string[], archiveTitle: string): string => {
+  const eol = past.includes('\r\n') ? '\r\n' : '\n'
+  const lines = past.replace(/\r\n/g, '\n').split('\n')
+  let isChanged = false
+  for (const entry of entries) {
+    const wanted = entry.replace(/\r\n/g, '\n').replace(/\n+$/, '')
+    const starts = readable(lines).flatMap((line, index) => line !== null && /^##\s/.test(line) ? [index] : [])
+    for (let at = starts.length - 1; at >= 0; at -= 1) {
+      const start = starts[at]!, end = starts[at + 1] ?? lines.length
+      if (lines.slice(start, end).join('\n').replace(/\n+$/, '') !== wanted) continue
+      lines.splice(start, end - start)
+      isChanged = true
+      break
+    }
+  }
+  if (!isChanged) return past
+  while (lines.length > 0 && lines.at(-1) === '') lines.pop()
+  const compact = lines.join('\n')
+  return compact.trim() === '' || compact.trim() === archiveTitle.trim() ? '' : `${compact}\n`.replace(/\n/g, eol)
+}
+
 export const entryArchiveCount = (pasts: readonly string[], entry: string, written: ReadonlyMap<string, number> = new Map()): number =>
   pasts.reduce((sum, past) => sum + archiveEntryCount(past, entry), 0) - (written.get(entry) ?? 0)
 
