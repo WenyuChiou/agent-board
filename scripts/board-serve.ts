@@ -130,7 +130,7 @@ export type ServeOptions = {
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
-  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number }
+  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
   // Wall clock override and one-use open-link lifetime override for tests.
@@ -175,6 +175,10 @@ const BOARD_PROBE_MS = 1500
 // once after either changed (#2529): the board's own reading journals a finished task and keeps a question's words before
 // a newer report replaces them, which the receivers' polls used to do every 2 s whether or not anything changed.
 const BOARD_KEEP_MS = 2000
+// After a read for a change, the board is read once more when nothing changed for this long: a report still being written
+// is kept only once its last block settles (CUT_SETTLE_MS, 10 s, in hooks/blocks.ts), a question once the file held still,
+// and a read that failed or could not save is tried again at this pace.
+const BOARD_KEEP_SETTLE_MS = 12_000
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -440,7 +444,7 @@ export const startServer = (o: ServeOptions): void => {
   let wakeTimer: ReturnType<typeof setTimeout> | null = null
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
-  let keepTimer: ReturnType<typeof setInterval> | null = null
+  let keepTimer: ReturnType<typeof setTimeout> | null = null
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
     if (wakeTimer !== null || waiters.size === 0) return
@@ -834,7 +838,7 @@ export const startServer = (o: ServeOptions): void => {
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
-    if (keepTimer !== null) clearInterval(keepTimer)
+    if (keepTimer !== null) clearTimeout(keepTimer)
     clearDeadline()
     server.close()
     server.closeAllConnections()
@@ -1743,18 +1747,37 @@ export const startServer = (o: ServeOptions): void => {
       // second (progress-page-state*.json) are changes to a page but not to what a reading keeps.
       const stampOf = (file: string): string => { try { const one = statSync(file); return `${one.ino}:${one.size}:${one.mtimeMs}` } catch (error) { return `none:${(error as NodeJS.ErrnoException).code ?? ''}` } }
       const boardStamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
-      let keptStamp = boardStamp()
-      keepTimer = setInterval(() => {
+      // Null until the first read, which comes as the server starts: a finished task already on disk is kept too.
+      let keptStamp: string | null = null
+      let againAt = 0
+      const keep = (): void => {
         // A waiting page reads the board itself when it changes.
         if (waiters.size > 0) return
+        const now = Date.now()
         const stamp = boardStamp()
-        if (stamp === keptStamp) return
+        const isChanged = stamp !== keptStamp
+        if (!isChanged && (againAt === 0 || now < againAt)) return
         // Taken before the read, so a report written while it reads is read next time.
         keptStamp = stamp
-        // Read as a page's board request is, from what the idle poll kept (#254): a fresh read relists and rereads
-        // the question files every time. A read that fails is tried again at the next change, as a page's would be.
-        try { o.view(true) } catch {}
-      }, o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
+        let isKept = false
+        try {
+          // A fresh read, not the idle poll's kept copies: a file written after their last look could be missing (#254).
+          const shown = o.view()
+          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true
+        } catch {
+          // Tried again below, as a read that could not save is.
+        }
+        againAt = isChanged || !isKept ? now + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS) : 0
+      }
+      // Each wait starts when a read ends, so a slow read is never followed at once by the next.
+      const keepNext = (delay: number): void => {
+        keepTimer = setTimeout(() => {
+          if (isFinished) return
+          keep()
+          if (!isFinished) keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
+        }, delay)
+      }
+      keepNext(0)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
