@@ -443,6 +443,32 @@ export const upsertAutoBlock = (text: string, mirror: ProgressMirror, s: Strings
   return placeUnder(lines, mirror.project, block, eol, s)
 }
 
+// Lines that `readable` reads four ways at the end of a file: plain, inside a comment, inside a code fence, or both (the
+// closing mark ends a comment, the fence line flips a fence). The `##` line comes first: `readable` reads a cut-off marker
+// that a board boundary follows before any closing mark as it reads one never closed, so these lines change no line above.
+const FILE_END = ['## end', '-->', '```', '-->']
+
+// Whether every line left reads as it did once the lines `isGone` names leave (#2499). `readable` itself is the judge, so
+// no layout has to be foreseen: a comment or a code fence that no longer opens or closes, or a cut-off marker that now
+// finds another closing mark, shows as a line left that reads differently. The lines of FILE_END count as lines left, so
+// the file also ends as it did.
+const readsAsBefore = (lines: readonly string[], isGone: (index: number) => boolean): boolean => {
+  const kept = lines.flatMap((_, index) => (isGone(index) ? [] : [index]))
+  const all = seenOf([...lines, ...FILE_END])
+  const left = seenOf([...kept.map(index => lines[index] ?? ''), ...FILE_END])
+
+  return left.every((line, at) => line === all[kept[at] ?? lines.length + at - kept.length])
+}
+
+// Whether the lines `from` to `to` read on their own as they read in place, and end outside any comment or code fence
+// (#2499). An archive entry is those lines under a heading of its own, with other entries after it: only then does the
+// entry read there as the task read here, and leave the entries after it alone.
+const readsAlone = (lines: readonly string[], seen: readonly string[], from: number, to: number): boolean => {
+  const here = [...seen.slice(from, to + 1), ...seenOf(FILE_END)]
+
+  return seenOf([...lines.slice(from, to + 1), ...FILE_END]).every((line, index) => line === here[index])
+}
+
 // Drops `##` sections left with nothing in them, only among `touched` (the projects whose
 // blocks or tasks were just removed): an empty section someone keeps on purpose stays.
 const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void => {
@@ -455,7 +481,8 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
     let end = index + 1
     while (end < lines.length && !PROJECT.test(seen[end] ?? '')) end += 1
     const body = lines.slice(index + 1, end)
-    if (body.every(line => line.trim() === '')) {
+    // A heading that closes or opens a comment stays, as an empty section: without it the lines after it would read differently.
+    if (body.every(line => line.trim() === '') && readsAsBefore(lines, at => at >= index && at < end)) {
       lines.splice(index, end - index)
       seen = seenOf(lines)
     }
@@ -771,11 +798,6 @@ export const takeManualDone = (
   return { text: removeSpans(text, spans), entries, keys }
 }
 
-// Lines that `readable` reads four ways at the end of a file: plain, inside a comment, inside a code fence, or both (the
-// closing mark ends a comment, the fence line flips a fence). The `##` line comes first: `readable` reads a cut-off marker
-// that a board boundary follows before any closing mark as it reads one never closed, so these lines change no line above.
-const FILE_END = ['## end', '-->', '```', '-->']
-
 // One task out now, at the person's word (a row's 封存): an ended session's block, or a
 // hand-kept task from its heading to its last line, in the entry form takeArchivable uses.
 // null when it cannot be found for sure: a block without its end marker, a heading that is
@@ -858,13 +880,9 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   const last = manualTaskLast(lines, seen, at)
   let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
-  // A task whose lines open or close a comment or a code fence that goes on past them stays (#2499): taking it would change
-  // how the lines left behind read, hiding the rows after it or showing what the comment hid. The lines of FILE_END, put
-  // after the file's end, count as lines left behind: they read differently at the end of a file left inside a comment, a
-  // code fence or both, so a task that would change how the file ends stays too, even when no line follows it.
-  const all = seenOf([...lines, ...FILE_END])
-  const left = seenOf([...lines.slice(0, at), ...lines.slice(end + 1), ...FILE_END])
-  if (left.some((line, index) => line !== all[index < at ? index : index + end + 1 - at])) return null
+  // A task leaves only as a whole piece of the file (#2499): the lines left read as before, and its own lines read alone
+  // as they read here. One that shares a comment or a code fence with the lines around it stays, whichever edge it crosses.
+  if (!readsAsBefore(lines, index => index >= at && index <= end) || !readsAlone(lines, seen, at, last)) return null
   const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
 
   return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
@@ -948,6 +966,10 @@ export const takeTasks = (
     // Two rows never share a line (#2499): removing overlapping spans together would take lines no row holds.
     const isShared = named.some(span => !known.has(`${span.start}:${span.end}`) && spans.some(other => span.start <= other.end && other.start <= span.end))
     if (isShared) { missed.push(ref); continue }
+    // The rows of one press leave together, so the lines left are read against all of them at once: two tasks that may
+    // each leave alone can share a comment (one heading closes it, and the next closes it again).
+    const leaving = [...spans, ...named]
+    if (!readsAsBefore(lines, index => leaving.some(span => index >= span.start && index <= span.end))) { missed.push(ref); continue }
     taken.push(ref)
     named.forEach((span, at) => {
       const id = `${span.start}:${span.end}`
