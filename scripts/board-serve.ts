@@ -1780,6 +1780,8 @@ export const startServer = (o: ServeOptions): void => {
           // The Codex home the conversations were found in, so their runs resume from it too.
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          // A conversation with no message waiting is not read from the board at each poll (idle CPU).
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           // The daemon receiver has a conversation it is attached to; two connections would contest its card.
           isTaken: id => codexReceiver?.attached().includes(id) === true,
         })
@@ -1791,6 +1793,7 @@ export const startServer = (o: ServeOptions): void => {
           boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           isTaken: id => isDaemonsThread(codexReceiver, id),
         })
         process.once('exit', () => codexCliReceiver?.kill())
@@ -1801,6 +1804,7 @@ export const startServer = (o: ServeOptions): void => {
       openclawReceiver = startOpenclawReceiver({
         boardUrl: url, executable, sessions, openclawHome: home, ...(stateDir === undefined ? {} : { stateDir }),
         stateOf: id => sessionState(o.view(), 'openclaw', id),
+        hasWaiting: id => messaging.hasWaitingFor('openclaw', id),
       })
       process.once('exit', () => openclawReceiver?.kill())
     }
