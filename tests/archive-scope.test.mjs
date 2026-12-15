@@ -605,6 +605,23 @@ test('a single Archive of a finished row whose heading closes a comment at the e
   } finally { await board.close() }
 })
 
+test('a finished row whose heading closes a comment stays when a code fence follows it to the end of the file, by a single or a bulk press (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n<!-- note\nhidden words\n-->### B\n- [x] row b\n```\ncode\n'
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'B')
+    assert.equal(rows.length, 1)
+    // Taken, the file would end inside the comment instead of the fence: a fence closed later would no longer show what follows.
+    const single = await board.call('POST', '/api/act', { key: rows[0].key, type: 'archive', text: '', session: '', fp: rows[0].fp })
+    assert.equal(single.status, 409, single.body)
+    const bulk = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(bulk.status, 409, bulk.body)
+    stayedNote(bulk.json().note, 'B')
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+    assert.equal(entriesLeft(board, /row b/g), 0)
+  } finally { await board.close() }
+})
+
 test('two finished rows that share a comment both stay when archived together, and the file keeps every line (#2499)', { timeout: 40_000 }, async () => {
   const initial = '# Progress\n\n## alpha\n### A\n- [x] row a\n<!-- note\nhidden words\n-->### B\n- [x] row b\n\n### Keep\n- [ ] keep\n'
   const board = await startBoard(initial)
