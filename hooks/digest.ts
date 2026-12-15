@@ -246,7 +246,7 @@ const isQuoted = (line: string, mark: number): boolean => {
 // a sentence's end.
 // They are bounded, so an unclosed bracket costs no more than a closed one.
 const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
-const STEP_WORDS = String.raw`(?:[^?？(（)）「」『』"“”‘’'。！!.]|(?<=[\p{L}\p{N}])'|(?<=[\p{sc=Latin}\p{N}])’(?=\p{sc=Latin})|\.(?!\s|$)){0,300}[?？]`
+const STEP_WORDS = String.raw`(?:[^?？(（)）「」『』"“”‘’'。！!.]|(?<=[\p{L}\p{N}])'|(?<=[\p{sc=Latin}\p{N}]\p{M}*)’(?=\p{sc=Latin})|\.(?!\s|$)){0,300}[?？]`
 const NUM = String.raw`(?:(?<![\p{L}\p{N}])\d+\.\s+)?`
 const STEP_MARK = new RegExp([
   String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）“”"「」『』\s?？][^)）“”"「」『』]{0,300}(?=[)）”"」』](?:[.。,，?？]|\s*(?:[a-z\p{Lo}→]|->)))`,

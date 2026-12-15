@@ -1911,6 +1911,8 @@ test('a quoted step\'s question mark is never the sentence\'s, so narration that
   expect(lastQuestion('我把步驟 [?] ‘紅？還是 [?] 藍’ 記為完成嗎？好。要繼續嗎？')).toBe('要繼續嗎？')
   expect(lastQuestion('我把步驟 [?] ‘紅？還是 [?] 藍’記為完成嗎？好。要繼續嗎？')).toBe('要繼續嗎？')
   expect(lastQuestion('Moved step [?] Don’t ship? to done.')).toBeNull()
+  expect(lastQuestion('Moved step [?] Is Rene\u0301’s report ready? to done.')).toBeNull()
+  expect(lastQuestion('Moved step [?] Is René’s report ready? to done.')).toBeNull()
   // Accepted: a `[!]` step owns no `?`, so this one asks.
   expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBe('The step - [!] blocked on CI, so I wait?')
   // A line that is itself the step asks its own words, without the mark.
