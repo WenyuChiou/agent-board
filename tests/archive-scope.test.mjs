@@ -658,3 +658,72 @@ test('a different finished task that moved onto the selected line is not archive
     stayedNote(pressed.json().note, 'Same')
   } finally { await board.close() }
 })
+
+// Owner's call on #2512 (Fable design): a task leaves only as a whole piece of the file. The lines left must read as before,
+// and the task's own lines must read alone as they read in place, whichever comment or fence edge it crosses.
+test('a finished task that crosses two comment edges stays, by a single or a bulk press, and the archive gets no comment mark (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n### A\n- [x] row a\n## beta\n<!-- old\n-->### B\n- [x] row b\n<!-- new\n'
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'B', 'A')
+    assert.equal(rows.length, 2)
+    const single = await board.call('POST', '/api/act', { key: rows[0].key, type: 'archive', text: '', session: '', fp: rows[0].fp })
+    assert.equal(single.status, 409, single.body)
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+    const bulk = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(bulk.status, 200, bulk.body)
+    stayedNote(bulk.json().note, 'B')
+    const progress = readFileSync(board.path, 'utf8')
+    assert.ok(progress.includes('<!-- old\n-->### B\n- [x] row b\n<!-- new\n') && !progress.includes('row a'), progress)
+    assert.equal(entriesLeft(board, /row a/g), 1)
+    assert.equal(entriesLeft(board, /row b|<!--|-->/g), 0, 'the archive took a line of the comment')
+  } finally { await board.close() }
+})
+
+test('a single Archive leaves the section heading that closes a comment, so the tasks after it still show (#2500)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n<!-- note\n-->## alpha\n### B\n- [x] row b\n## Keep\n### C\n- [ ] stay\n'
+  const board = await startBoard(initial)
+  try {
+    const [row] = await finishedRows(board, 'B')
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 200, pressed.body)
+    const progress = readFileSync(board.path, 'utf8')
+    assert.ok(progress.includes('<!-- note\n-->## alpha\n') && !progress.includes('row b'), progress)
+    assert.equal(entriesLeft(board, /row b/g), 1)
+    assert.equal((await board.rowsOf('C')).length, 1, 'the open task after the section went inside the comment')
+  } finally { await board.close() }
+})
+
+test('a bulk Archive that empties a section whose heading closes a comment keeps that heading (#2500)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n<!-- note\n-->## alpha\n### B\n- [x] row b\n### D\n- [x] row d\n## Keep\n### C\n- [ ] stay\n'
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'B', 'D')
+    assert.equal(rows.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    const progress = readFileSync(board.path, 'utf8')
+    assert.ok(progress.includes('<!-- note\n-->## alpha\n') && !/row b|row d/.test(progress), progress)
+    assert.equal(entriesLeft(board, /row b|row d/g), 2)
+    assert.equal((await board.rowsOf('C')).length, 1, 'the open task after the section went inside the comment')
+  } finally { await board.close() }
+})
+
+test('two finished tasks that may each leave alone are read together in one press, so the task after them still shows (#2499)', { timeout: 40_000 }, async () => {
+  // B's heading closes the comment that `<!-- old` opened; C's heading closes a comment of its own. Either may go alone,
+  // but with both gone `<!-- old` would run on over D.
+  const initial = '# Progress\n\n## alpha\n<!-- old\n<!-- a -->### B\n- [x] row b\n<!-- x -->### C\n- [x] row c\n### D\n- [ ] d\n'
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'B', 'C')
+    assert.equal(rows.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    stayedNote(pressed.json().note, 'C')
+    const progress = readFileSync(board.path, 'utf8')
+    assert.ok(!progress.includes('row b') && progress.includes('<!-- x -->### C\n- [x] row c\n'), progress)
+    assert.equal(entriesLeft(board, /row b/g), 1)
+    assert.equal(entriesLeft(board, /row c/g), 0)
+    assert.equal((await board.rowsOf('D')).length, 1, 'the open task after them went inside the comment')
+  } finally { await board.close() }
+})
