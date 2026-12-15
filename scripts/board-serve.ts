@@ -45,7 +45,7 @@ import type { BarStyle } from '../hooks/progress-bar'
 import { isSettingsLang } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
-import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
+import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress, reasonTooLongNote } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
 import type { LockRepair } from './doctor-fix'
@@ -1492,6 +1492,9 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/approvals/press') {
         const press = readPress(body)
         if (press === null) return json(res, 400, {})
+        // A reason over the limit is refused whole, never cut before the agent reads it (#2496).
+        const tooLong = reasonTooLongNote(press, o.s)
+        if (tooLong !== '') return json(res, 409, { note: tooLong })
         // A page paired a moment ago waits out the grace window: if its key was stolen, the real
         // page's own use of the key turns approvals off before this page can press.
         const wait = graceMs - (now - (pageSecrets.get(secret)?.pairedAt ?? now))
