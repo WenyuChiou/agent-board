@@ -591,6 +591,20 @@ test('a finished row whose heading follows a comment\'s closing mark on the same
   } finally { await board.close() }
 })
 
+test('a single Archive of a finished row whose heading closes a comment at the end of the file stays, and the comment still closes (#2499)', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n<!-- note\nhidden words\n-->### B\n- [x] row b\n'
+  const board = await startBoard(initial)
+  try {
+    const [row] = await finishedRows(board, 'B')
+    assert.notEqual(row, undefined)
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 409, pressed.body)
+    // No line follows the task, but taking it would still leave the file ending inside the comment, over whatever is written next.
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+    assert.equal(entriesLeft(board, /row b/g), 0)
+  } finally { await board.close() }
+})
+
 test('two finished rows that share a comment both stay when archived together, and the file keeps every line (#2499)', { timeout: 40_000 }, async () => {
   const initial = '# Progress\n\n## alpha\n### A\n- [x] row a\n<!-- note\nhidden words\n-->### B\n- [x] row b\n\n### Keep\n- [ ] keep\n'
   const board = await startBoard(initial)
