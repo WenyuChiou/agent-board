@@ -36,9 +36,11 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
     let stopped
     const isStopped = new Promise(done => { stopped = done })
     const messages = mkdtempSync(join(at.dir, 'messages-'))
+    // Each reading of the board reads every progress file, so the test counts them (idle CPU).
+    let views = 0
     const address = await new Promise((resolve, reject) => startServer({
       port: 0, messagesDirectory: messages, routes, s: EN, ping: {}, addressFile: join(messages, 'address.json'),
-      view: () => at.view(), pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+      view: () => { views += 1; return at.view() }, pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0, open: async () => true, journal: () => undefined,
       codex: {
         threads: () => parseProgress(at.read()).flatMap(one => one.tasks).flatMap(one => one.auto !== null && one.auto.state !== 'ended' ? [one.auto.resume] : []),
@@ -52,7 +54,7 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
       return { status: response.status, body: await response.json() }
     }
     const targets = async () => (await call('/api/messages/targets', {})).body.connections
-    return { call, targets, on: async surface => (await targets()).find(one => one.session === THREAD && one.surface === surface), close: async () => { const { status } = await call('/api/close', {}); if (status === 200) await isStopped; return status } }
+    return { call, targets, views: () => views, on: async surface => (await targets()).find(one => one.session === THREAD && one.surface === surface), close: async () => { const { status } = await call('/api/close', {}); if (status === 200) await isStopped; return status } }
   }
   const open = []
   const startBoard = async (...args) => { const one = await board(...args); open.push(one); return one }
@@ -69,6 +71,11 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
     const [idleOff, ...offs] = await Promise.all([startBoard(CLI_OFF, idle, idleDaemon), ...[CLI_OFF, ENDED_OFF].map(routes => startBoard(routes, alone, aloneDaemon))])
     const on = await startBoard(ROUTES)
     const conn = await waitFor(() => on.on(CLI), 20_000, 'the resume connection')
+    // With nothing sent to it, the resume side answers its polls, one every two seconds, without reading the board for the
+    // session's state: each read reads every progress file, and a board left open kept a core busy doing it (idle CPU).
+    const quiet = on.views()
+    await pause(4500)
+    assert.ok(on.views() - quiet <= 1, `board reads while nothing waits: ${on.views() - quiet}`)
     const sent = await on.call('/api/messages/send', { id: 'AB-END-BOARD', target: conn.id, turn: 'session', text: 'Teal.' })
     assert.equal(sent.status, 200, JSON.stringify(sent.body))
     await waitFor(() => existsSync(log), 15_000, 'the run')
