@@ -39,7 +39,7 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
-const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+const startBoard = async ({ fs, isOwn, holdMs, keepMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -61,7 +61,7 @@ const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md',
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
-      ...(holdMs === undefined ? {} : { boardTimes: { holdMs } }),
+      ...(holdMs === undefined && keepMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }) } }),
       onReady: url => { resolve(url); return true },
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
     })
@@ -755,4 +755,30 @@ test('serve: only the page\'s board request may read the kept idle-poll view; a 
   await board.post('/api/act', { key: 'ask:codex:abcd1234', type: 'send', text: 'yes', session: 'abcd1234' })
   assert.ok(board.looks.length > 0, 'the press never read the board')
   assert.ok(board.looks.every(isPoll => !isPoll), `a press read the kept view: ${JSON.stringify(board.looks)}`)
+})
+
+test('serve: with no page open, a changed board is read once, so its finished tasks reach the journal before a newer report replaces them, and an unchanged board is not read (#2529)', async () => {
+  // The board's own reading journals a finished task and keeps a question's words (scripts/board-cli.ts); the receivers'
+  // polls used to read it every 2 s, and with nothing waiting they no longer do.
+  const board = await startBoard({ keepMs: 100 })
+  try {
+    await pause(300)
+    const quiet = board.reads
+    await pause(1000)
+    assert.equal(board.reads, quiet, 'an unchanged board is not read while no page is open')
+    board.replace('Finished synthetic task')
+    const changed = board.reads
+    for (let n = 0; n < 60 && board.reads === changed; n += 1) await pause(50)
+    assert.ok(board.reads > changed, 'a changed board is read with no page open')
+    await pause(300)
+    const once = board.reads
+    await pause(1000)
+    assert.equal(board.reads, once, 'read once for a change, not again while the board stays the same')
+    // The inbox the hooks write is watched the same way.
+    mkdirSync(board.inbox, { recursive: true })
+    writeFileSync(join(board.inbox, 'synthetic-report.json'), '{}')
+    const inboxed = board.reads
+    for (let n = 0; n < 60 && board.reads === inboxed; n += 1) await pause(50)
+    assert.ok(board.reads > inboxed, 'a new inbox file is read with no page open')
+  } finally { await board.close() }
 })

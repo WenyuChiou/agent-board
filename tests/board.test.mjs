@@ -11217,6 +11217,38 @@ test('question companion polls reuse filename validation until a listed name lea
   } finally { fixture.end() }
 })
 
+test('question companion watch that drops events checks every stamp and rereads only a moved file, not the whole folder (#2530)', () => {
+  const fixture = questionFilesFixture()
+  const originalRead = fs.readFileSync
+  const opened = []
+  fs.readFileSync = (...args) => {
+    if (String(args[0]).startsWith(fixture.directory)) opened.push(String(args[0]))
+    return originalRead(...args)
+  }
+  syncBuiltinESMExports()
+  try {
+    const names = ['first kept question', 'second kept question', 'third kept question'].map(text => fixture.add(text))
+    const first = fixture.reader.read(false)
+    assert.equal(first.length, 3)
+    assert.equal(opened.length, 3)
+    // Windows reports a change with no name when the watch buffer overflowed.
+    fixture.watchers[0].changed(null)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false), first)
+    assert.deepEqual(opened, [], 'a read after dropped events reopened files whose stamp did not move')
+    fixture.watchers[0].changed(null)
+    const moved = join(fixture.directory, names[1])
+    utimesSync(moved, 5, 5)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false).length, 3)
+    assert.deepEqual(opened, [moved], 'only the file whose stamp moved is read again')
+  } finally {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+    fixture.end()
+  }
+})
+
 test('question companion hints reread a changed file even when its size and modification time stay fixed', () => {
   const fixture = questionFilesFixture()
   try {

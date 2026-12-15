@@ -73,8 +73,15 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
     const conn = await waitFor(() => on.on(CLI), 20_000, 'the resume connection')
     // With nothing sent to it, the resume side answers its polls, one every two seconds, without reading the board for the
     // session's state: each read reads every progress file, and a board left open kept a core busy doing it (idle CPU).
+    // Two polls are counted by the lease each one renews, so a slow runner cannot pass with fewer.
     const quiet = on.views()
-    await pause(4500)
+    let lease = conn.expires, polls = 0
+    for (let tries = 0; tries < 150 && polls < 2; tries += 1) {
+      await pause(100)
+      const seen = (await on.on(CLI))?.expires
+      if (seen !== undefined && seen !== lease) { polls += 1; lease = seen }
+    }
+    assert.equal(polls, 2, 'two polls of the resume side')
     assert.ok(on.views() - quiet <= 1, `board reads while nothing waits: ${on.views() - quiet}`)
     const sent = await on.call('/api/messages/send', { id: 'AB-END-BOARD', target: conn.id, turn: 'session', text: 'Teal.' })
     assert.equal(sent.status, 200, JSON.stringify(sent.body))
