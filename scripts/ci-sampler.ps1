@@ -322,13 +322,23 @@ namespace AgentBoardSampler {
     # The error's id names the kind of error, and no path.
     try { $samples.Add([AgentBoardSampler.Machine]::Sample()); $state.samples++ } catch { $state.samplesError = $_.FullyQualifiedErrorId }
   }
-  # Opens the file where its last complete write ended. What a write that failed part-way left after that is cut off:
-  # its samples are still in $samples, and half a line would spoil the next one.
+  # One loop per folder, and it alone writes `samples.jsonl`. After an outside change no later sample is spoiled, and
+  # `stop` says what is missing. The file is opened where the last complete write ended, held in $complete:
+  # - as long as that: the samples go at its end;
+  # - longer: a write failed part-way. Its samples are still in $samples, and half a line would spoil the next one, so
+  #   what it left is cut off;
+  # - shorter, or gone: it was changed from outside. What is left stays, and the samples go at its real end. A line cut
+  #   in two is ended first (a cut right at a line's end then leaves an empty line, which stop counts as unreadable).
   $complete = @{ bytes = -1 }
   function Open-SampleFile {
     $file = New-Object System.IO.FileStream $sampleFile, 'OpenOrCreate', 'Write', 'Read'
     try {
       if ($complete.bytes -lt 0) { $complete.bytes = $file.Length }
+      elseif ($file.Length -lt $complete.bytes) {
+        # Set before the write, so a write that fails here is cut back to the real end and this is done again.
+        $complete.bytes = $file.Length + $(if ($file.Length -gt 0) { 1 } else { 0 })
+        if ($file.Length -gt 0) { [void]$file.Seek(0, 'End'); $file.WriteByte(10); $file.Flush() }
+      }
       $file.SetLength($complete.bytes)
       [void]$file.Seek(0, 'End')
       return $file
