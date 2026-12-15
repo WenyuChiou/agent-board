@@ -793,6 +793,9 @@ test('a bulk Undo after another write refuses when an empty section above moved 
 test('a single Undo after another write refuses when the emptied heading closes a comment beside a twin section, and Undo right after the press gives the file back (#2499)', { timeout: 60_000 }, async () => {
   await shared('# Progress\n\n<!-- note\n-->## alpha\n### B\n- [x] row b\n## alpha\n## Keep\n### C\n- [ ] stay\n', async board => {
     const [row] = await finishedRows(board, 'B')
-    return board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    // The press keeps the heading that closes the comment (#2500): that is what leaves the record unsure which heading went.
+    assert.match(readFileSync(board.path, 'utf8'), /^-->## alpha$/m)
+    return pressed
   })
 })
