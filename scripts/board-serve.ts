@@ -4,7 +4,7 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -130,7 +130,7 @@ export type ServeOptions = {
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
-  boardTimes?: { holdMs?: number; fallbackMs?: number }
+  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
   // Wall clock override and one-use open-link lifetime override for tests.
@@ -171,6 +171,10 @@ const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
+// With no page waiting, progress.md and the inbox folder are stat-ed this often (no file is read), and the board is read
+// once after either changed (#2529): the board's own reading journals a finished task and keeps a question's words before
+// a newer report replaces them, which the receivers' polls used to do every 2 s whether or not anything changed.
+const BOARD_KEEP_MS = 2000
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -436,6 +440,7 @@ export const startServer = (o: ServeOptions): void => {
   let wakeTimer: ReturnType<typeof setTimeout> | null = null
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
+  let keepTimer: ReturnType<typeof setInterval> | null = null
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
     if (wakeTimer !== null || waiters.size === 0) return
@@ -829,6 +834,7 @@ export const startServer = (o: ServeOptions): void => {
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
+    if (keepTimer !== null) clearInterval(keepTimer)
     clearDeadline()
     server.close()
     server.closeAllConnections()
@@ -1732,6 +1738,23 @@ export const startServer = (o: ServeOptions): void => {
     messaging.markPublished()
     if (o.watch !== undefined) {
       const { progress, inbox, fs, isOwn } = o.watch
+      // With no page waiting, the keep timer stats progress.md and the inbox folder (no file is read) and reads the board
+      // once after either changed (#2529). It does not follow the watch: the companion files other sessions write every
+      // second (progress-page-state*.json) are changes to a page but not to what a reading keeps.
+      const stampOf = (file: string): string => { try { const one = statSync(file); return `${one.ino}:${one.size}:${one.mtimeMs}` } catch (error) { return `none:${(error as NodeJS.ErrnoException).code ?? ''}` } }
+      const boardStamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
+      let keptStamp = boardStamp()
+      keepTimer = setInterval(() => {
+        // A waiting page reads the board itself when it changes.
+        if (waiters.size > 0) return
+        const stamp = boardStamp()
+        if (stamp === keptStamp) return
+        // Taken before the read, so a report written while it reads is read next time.
+        keptStamp = stamp
+        // Read as a page's board request is, from what the idle poll kept (#254): a fresh read relists and rereads
+        // the question files every time. A read that fails is tried again at the next change, as a page's would be.
+        try { o.view(true) } catch {}
+      }, o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
