@@ -11225,11 +11225,12 @@ test('serve: with no page open, a finished task on disk when the server starts, 
       const name = readdirSync(board.dir).find(one => one.includes('-journal-'))
       return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8')
     }
-    const until = async (words, label) => {
-      for (let n = 0; n < 150 && !journal().includes(words); n += 1) await delay(100)
+    const until = async (words, label, tries = 150) => {
+      for (let n = 0; n < tries && !journal().includes(words); n += 1) await delay(100)
       assert.ok(journal().includes(words), `${label}: ${journal() || '(no journal)'}`)
     }
-    await until('Fix the broken links', 'the finished task on disk at start reached the journal')
+    // Read once the server's 12 s settling wait has passed, not at once.
+    await until('Fix the broken links', 'the finished task on disk at start reached the journal', 300)
     const before = readFileSync(board.path, 'utf8')
     const recent = new Date(Date.now() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
     writeFileSync(board.path, `${before}\n## release-notes\n<!-- auto session=d4e5f6a7 agent=codex state=done updated=${recent} -->\n### Write the notes\n- [x] Draft them\n<!-- /auto session=d4e5f6a7 -->\n`)
@@ -11238,6 +11239,24 @@ test('serve: with no page open, a finished task on disk when the server starts, 
     writeFileSync(board.path, before)
     await delay(3000)
     assert.ok(journal().includes('Write the notes') && journal().includes('Fix the broken links'))
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a read that could not keep a question is tried again after the companion is repaired, though progress.md and the inbox never changed (#2529)', async () => {
+  // A folder named as a question capture makes every read of the capture files fail, and kept nothing; taking it away
+  // changes neither progress.md nor the inbox folder, so only the keep timer's retry keeps the question.
+  const blocker = dir => join(dir, `progress-questions-source-${'0'.repeat(64)}.json`)
+  const board = await page('', {}, [], undefined, BOARD_SCRIPT, dir => mkdirSync(blocker(dir)))
+  try {
+    const kept = () => readdirSync(board.dir).filter(name => name.includes('-questions-source-')).some(name => {
+      try { return readFileSync(join(board.dir, name), 'utf8').includes('Redis or Memcached?') } catch { return false }
+    })
+    // The first read comes after the server's 12 s settling wait and fails to keep the question.
+    await delay(15_000)
+    assert.equal(kept(), false, 'the question was kept while its companion could not be read')
+    rmdirSync(blocker(board.dir))
+    for (let n = 0; n < 250 && !kept(); n += 1) await delay(100)
+    assert.ok(kept(), 'the question was never kept once its companion could be read again')
   } finally { await board.close() }
 })
 

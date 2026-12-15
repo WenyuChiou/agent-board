@@ -747,9 +747,6 @@ test('serve: the update command leaves a retired agent out, even with its record
 
 test('serve: only the page\'s board request may read the kept idle-poll view; a press reads the board fresh (#254)', async () => {
   const board = await startBoard()
-  // The keep timer reads the board fresh as the server starts (#2529): leave that read out of the page's.
-  for (let tries = 0; tries < 100 && board.reads === 0; tries += 1) await pause(10)
-  board.looks.length = 0
   const first = await board.ask()
   assert.equal(first.status, 200)
   assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the board request read ${JSON.stringify(board.looks)}`)
@@ -787,21 +784,22 @@ test('serve: with no page open, a changed board is read once, so its finished ta
   } finally { await board.close() }
 })
 
-test('serve: with no page open, the board is read as the server starts, once more after a change settles, and again after a read that failed or could not save (#2529)', async () => {
-  // A finished task already on disk when the server starts is kept too; a report still being written is kept only once it
-  // settles, and a read that throws or reports it could not save (a warning, a shared lock) leaves the task unkept.
+test('serve: with no page open, the board on disk at the start is read after the settling wait, not at once, once more after a change settles, and again after a read that failed or could not save (#2529)', async () => {
+  // A finished task already on disk when the server starts is kept too, but not at once: a cold read of a large home
+  // takes seconds and would hold up the command's request for its link. A report still being written is kept only once
+  // it settles, and a read that throws or reports it could not save (a warning, a shared lock) leaves the task unkept.
   let refusal = null
   const board = await startBoard({ keepMs: 50, keepSettleMs: 400, shape: view => {
     if (refusal === 'throw') throw new Error('synthetic read failure')
     return refusal === 'warning' ? { ...view, warning: 'synthetic journal failure' } : view
   } })
   try {
+    await pause(200)
+    assert.equal(board.reads, 0, 'the board was read as the server started, before its settling wait')
     for (let n = 0; n < 40 && board.reads === 0; n += 1) await pause(25)
-    assert.ok(board.reads >= 1, 'the board is read as the server starts')
+    assert.equal(board.reads, 1, 'the board on disk at the start is read once the settling wait has passed')
     await pause(900)
-    assert.equal(board.reads, 2, 'read as it starts, and once more after the settling wait')
-    await pause(900)
-    assert.equal(board.reads, 2, 'then not again while nothing changes')
+    assert.equal(board.reads, 1, 'then not again while nothing changes')
     for (const kind of ['throw', 'warning']) {
       refusal = kind
       board.replace(`Finished synthetic task (${kind})`)
