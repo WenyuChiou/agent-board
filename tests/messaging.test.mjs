@@ -12948,7 +12948,7 @@ const giveBackHub = async () => {
   if (giveBackShared !== null) { giveBackShared.hooks = {}; return giveBackShared }
   const dir = mkdtempSync(join(tmpdir(), 'board-give-back-'))
   const token = 'synthetic-2487-token'
-  const hub = { dir, count: 0, offset: 0, receipts: [], claims: [], hooks: {}, messaging: openTestMessaging(join(dir, 'messages'), false, { stateOfSession: () => 'idle', routes: codexRoutes }) }
+  const hub = { dir, count: 0, seq: 0, offset: 0, receipts: [], claims: [], goodbyes: [], hooks: {}, messaging: openTestMessaging(join(dir, 'messages'), false, { stateOfSession: () => 'idle', routes: codexRoutes }) }
   // The board's clock: the wall clock, moved on by `offset`, which a test only ever raises.
   hub.now = () => Date.now() + hub.offset
   hub.act = (action, body) => hub.messaging.act(action, body, hub.now())
@@ -12958,6 +12958,8 @@ const giveBackHub = async () => {
   hub.receiptsOf = id => hub.receipts.filter(one => one.id === id).map(one => [one.status, one.code])
   hub.card = id => giveBackStatus(hub.message(id), hub.now(), EN)?.line
   hub.server = createServer(async (req, res) => {
+    // When the request reached the board, on the wall clock.
+    const at = Date.now()
     // Every answer closes its connection, as in pollingProxy above.
     res.setHeader('connection', 'close')
     let text = ''
@@ -12974,8 +12976,10 @@ const giveBackHub = async () => {
         reply = ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(error?.code)) ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : { code: 409, value: { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' } }
       }
     }
-    if (action === 'receipt') hub.receipts.push({ id: body.id, status: body.status, code: reply.code, connection: body.connection })
+    if (action === 'receipt') hub.receipts.push({ id: body.id, status: body.status, code: reply.code, connection: body.connection, at, seq: ++hub.seq })
     if (action === 'poll') for (const one of reply.value?.messages ?? []) hub.claims.push({ id: one.id, connection: body.connection })
+    // Every goodbye the board answered, with what it said (`ended` or not). `seq` orders receipts and goodbyes together.
+    if (action === 'disconnect') hub.goodbyes.push({ connection: body.connection, ended: body.ended === true, code: reply.code, seq: ++hub.seq })
     // 'lose': the board has done what it was asked, and its answer never reaches the receiver.
     if (await hub.hooks.after?.(action, body, reply) === 'lose') { req.socket.destroy(); return }
     answer(reply.code, reply.value)
@@ -13007,18 +13011,36 @@ const giveBackDaemon = (hub, thread) => {
 const giveBackOnDaemon = async hub => {
   const thread = giveBackThread(hub)
   const daemon = giveBackDaemon(hub, thread)
-  const run = { thread, daemon, board: 'listed' }
-  const threads = () => { if (run.board === 'unreadable') throw new Error('SYNTHETIC_BOARD_UNREADABLE'); return run.board === 'listed' ? [thread] : [] }
+  // reads: how many board reads each tick has made, by what it read.
+  const run = { thread, daemon, board: 'listed', reads: { listed: 0, ended: 0, unreadable: 0 } }
+  const threads = () => {
+    run.reads[run.board] += 1
+    if (run.board === 'unreadable') throw new Error('SYNTHETIC_BOARD_UNREADABLE')
+    return run.board === 'listed' ? [thread] : []
+  }
   run.receiver = startCodexReceiver({ boardUrl: hub.address, threads, executable: daemon.executable, env: daemon.env, tickMs: 100, pollMs: codexPollMs, unloadMs: codexUnloadMs, unloadMarginMs: codexUnloadMs, clients: codexOneClient })
   run.connection = await waitFor(() => hub.connection(thread))
   return run
 }
-// Ends the stand-in daemon's process outright, as a crash would, and waits until the receiver can have heard of it.
+// Ends the stand-in daemon's process outright, as a crash would, and waits until the receiver can have heard of it. Returns when,
+// on the wall clock, it was ended.
 const giveBackKill = async daemon => {
   const pid = Number(readFileSync(daemon.pidFile, 'utf8'))
+  const killedAt = Date.now()
   process.kill(pid)
   await waitFor(() => { try { process.kill(pid, 0); return false } catch { return true } })
   await pause(300)
+  return killedAt
+}
+// The board's leave limit for a message an automatic receiver left queued: 10 minutes from its `leftAt` stamp
+// (scripts/board-messaging.ts, LEFT_MS). The board is read at the last millisecond before it and at it, on the board's own clock,
+// which then stays at least that far on.
+const giveBackLeaveLimit = (hub, id) => {
+  const limit = hub.message(id).leftAt + 10 * 60_000
+  const at = now => { const message = hub.messaging.snapshot(now).messages.find(one => one.id === id); return { message, card: giveBackStatus(message, now, EN)?.line } }
+  const before = at(limit - 1), after = at(limit)
+  hub.offset = Math.max(hub.offset, limit - Date.now())
+  return { before, after }
 }
 // Holds the answer to the poll that hands `id` out until `during` has run, so a test can change what the receiver's check will
 // find. From then on a goodbye waits, at most 10 s, until the board has answered a receipt for `id`: a receipt sent at the check
@@ -13094,12 +13116,14 @@ test('an answer whose check was cut off by the daemon connection ending goes bac
   const id = 'AB-2487-02'
   const run = await giveBackOnDaemon(hub)
   const seen = giveBackSeen(hub, id)
-  let killed = Promise.resolve()
+  let killed = Promise.resolve(), mutedAt = Infinity
   try {
     giveBackClaim(hub, id, {
       during: async () => {
         run.board = 'unreadable'
-        // The check's listing gets no answer, and the daemon connection ends while the check waits for one.
+        // The check's listing gets no answer, and the daemon connection ends while the check waits for one. The listing is asked
+        // only after this, so its 5 s limit (codex-receiver.mjs, the daemon's `request`) ends no earlier than 5 s from here.
+        mutedAt = Date.now()
         writeFileSync(run.daemon.listMute, '1')
         killed = waitFor(() => readFileSyncSafe(run.daemon.listMute) === '0').then(() => giveBackKill(run.daemon))
       },
@@ -13107,8 +13131,12 @@ test('an answer whose check was cut off by the daemon connection ending goes bac
     })
     giveBackSend(hub, run.connection.id, id)
     await waitFor(() => seen.message !== undefined)
-    await killed
+    const killedAt = await killed
     assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    // It was the daemon connection ending that ended the check, while the listing's limit was still to come: the receipt reached
+    // the board after the daemon was ended and before that limit could have passed.
+    const { at } = hub.receipts.find(one => one.id === id)
+    assert.ok(killedAt <= at && at < mutedAt + 5000, `ended ${killedAt - mutedAt} ms and receipt ${at - mutedAt} ms after the listing was muted`)
     assert.equal(seen.message.status, 'queued')
     assert.equal(seen.message.text, giveBackText)
     run.board = 'listed'
@@ -13193,6 +13221,8 @@ test('an answer given back for a session that has really ended is refused as dis
     assert.equal(refused.text, '')
     assert.equal(hub.card('AB-2487-05A'), EN.statusNotDelivered(EN.statusWhyRefused))
     assert.equal(first.daemon.starts(), 0)
+    // The connection's one goodbye is the tick's, which says the session ended.
+    assert.deepEqual(hub.goodbyes.filter(one => one.connection === first.connection.id).map(({ ended, code }) => [ended, code]), [[true, 200]])
   } finally { hub.hooks = {}; await first.receiver.close() }
   // The poll's goodbye comes first: it cannot tell that the session ended, so the answer waits out the leave limit.
   const second = await giveBackOnDaemon(hub)
@@ -13201,18 +13231,27 @@ test('an answer given back for a session that has really ended is refused as dis
     giveBackSend(hub, second.connection.id, 'AB-2487-05B')
     await waitFor(() => hub.message('AB-2487-05B')?.leftAt !== undefined || hub.message('AB-2487-05B')?.status === 'rejected')
     assert.deepEqual(hub.receiptsOf('AB-2487-05B'), [['unsent', 200]])
-    // The tick's own goodbye, which says the session ended, comes after the poll's and changes nothing.
+    const goodbyesOf = () => hub.goodbyes.filter(one => one.connection === second.connection.id).map(({ ended, code }) => [ended, code])
+    // The poll's goodbye, which does not say the session ended, is the one the board has.
+    assert.deepEqual(goodbyesOf(), [[false, 200]])
+    // Then the ticks read the session as ended: the first such tick lets the thread go as ended (codex-receiver.mjs, tick; ticks
+    // run one at a time, so a second read means the first tick is done), and that goodbye is not sent, since the poll's was first
+    // (message-client.mjs, close). The answer stays queued with its stamp.
+    const stamp = hub.message('AB-2487-05B').leftAt
     second.board = 'ended'
-    await pause(500)
-    hub.offset += 9 * 60_000
+    const from = second.reads.ended
+    await waitFor(() => second.reads.ended >= from + 2)
+    assert.deepEqual(goodbyesOf(), [[false, 200]])
     assert.equal(hub.message('AB-2487-05B').status, 'queued')
-    assert.ok(hub.card('AB-2487-05B').startsWith(EN.statusQueued(EN.statusWhenAfterWait)), hub.card('AB-2487-05B'))
-    hub.offset += 61_000
-    const refused = hub.message('AB-2487-05B')
-    assert.equal(refused.status, 'rejected')
-    assert.equal(refused.error, 'DISCONNECTED')
-    assert.equal(refused.text, '')
-    assert.equal(hub.card('AB-2487-05B'), EN.statusNotDelivered(EN.statusWhyRefused))
+    assert.equal(hub.message('AB-2487-05B').leftAt, stamp)
+    // Queued up to the last millisecond before the leave limit, refused at it.
+    const { before, after } = giveBackLeaveLimit(hub, 'AB-2487-05B')
+    assert.equal(before.message.status, 'queued')
+    assert.ok(before.card.startsWith(EN.statusQueued(EN.statusWhenAfterWait)), before.card)
+    assert.equal(after.message.status, 'rejected')
+    assert.equal(after.message.error, 'DISCONNECTED')
+    assert.equal(after.message.text, '')
+    assert.equal(after.card, EN.statusNotDelivered(EN.statusWhyRefused))
     assert.equal(second.daemon.starts(), 0)
     assert.deepEqual(hub.receiptsOf('AB-2487-05B'), [['unsent', 200]])
   } finally { hub.hooks = {}; await second.receiver.close() }
@@ -13228,16 +13267,17 @@ test('an answer given back that no receiver takes again is refused after 10 minu
     // Its next poll finds the host gone too, and that goodbye cannot say the session ended. No receiver of it comes back.
     await waitFor(() => hub.message(id)?.leftAt !== undefined || hub.message(id)?.status === 'rejected')
     assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
-    hub.offset += 9 * 60_000
-    assert.equal(hub.message(id).status, 'queued')
-    assert.equal(hub.message(id).text, giveBackText)
-    assert.ok(hub.card(id).startsWith(EN.statusQueued(EN.statusWhenAfterWait)), hub.card(id))
-    hub.offset += 61_000
-    const refused = hub.message(id)
-    assert.equal(refused.status, 'rejected')
-    assert.equal(refused.error, 'DISCONNECTED')
-    assert.equal(refused.text, '')
-    assert.equal(hub.card(id), EN.statusNotDelivered(EN.statusWhyRefused))
+    // The goodbye the board has is the poll's, which does not say the session ended.
+    assert.deepEqual(hub.goodbyes.filter(goodbye => goodbye.connection === one.client.id).map(({ ended, code }) => [ended, code]), [[false, 200]])
+    // Queued with its text up to the last millisecond before the leave limit, refused at it.
+    const { before, after } = giveBackLeaveLimit(hub, id)
+    assert.equal(before.message.status, 'queued')
+    assert.equal(before.message.text, giveBackText)
+    assert.ok(before.card.startsWith(EN.statusQueued(EN.statusWhenAfterWait)), before.card)
+    assert.equal(after.message.status, 'rejected')
+    assert.equal(after.message.error, 'DISCONNECTED')
+    assert.equal(after.message.text, '')
+    assert.equal(after.card, EN.statusNotDelivered(EN.statusWhyRefused))
     assert.deepEqual(one.delivered, [])
   } finally { hub.hooks = {}; await one.client.close() }
 })
@@ -13261,6 +13301,40 @@ test('a give-back a busy store did not save is not followed by a refusal (#2487)
     assert.equal(hub.message(id).text, giveBackText)
     assert.deepEqual(one.delivered, [])
   } finally { hub.hooks = {}; await one.client.close() }
+  // The Codex daemon receiver, whose check fails on one listing and whose daemon lists the thread again from the next: it is still
+  // registered, and its checks pass again, when the busy store refuses the give-back. It starts nothing there, since the failed
+  // check marked that connection lost; its next tick lets the connection go, that goodbye puts the claim back in the queue, and its
+  // next connection starts the answer once.
+  const run = await giveBackOnDaemon(hub)
+  const daemonId = id + '-DAEMON'
+  try {
+    let refused
+    giveBackClaim(hub, daemonId, {
+      during: async () => { run.board = 'unreadable'; writeFileSync(run.daemon.unlisted, '1') },
+      before: async (action, body) => action === 'receipt' && body.id === daemonId && body.status === 'unsent' ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : undefined,
+      after: async (action, body) => {
+        if (action === 'receipt' && body.id === daemonId && refused === undefined) refused = { connection: hub.connection(run.thread)?.id, message: hub.message(daemonId) }
+      },
+    })
+    giveBackSend(hub, run.connection.id, daemonId)
+    await waitFor(() => refused !== undefined)
+    assert.deepEqual(hub.receiptsOf(daemonId), [['unsent', 503]])
+    assert.equal(refused.connection, run.connection.id)
+    assert.equal(refused.message.status, 'uncertain')
+    assert.equal(refused.message.target, run.connection.id)
+    // The daemon lists the thread, and the ticks read the board again.
+    run.board = 'listed'
+    await waitFor(() => ['acknowledged', 'rejected'].includes(hub.message(daemonId)?.status))
+    await pause(300)
+    assert.equal(hub.message(daemonId).status, 'acknowledged')
+    assert.deepEqual(hub.receiptsOf(daemonId).map(([status]) => status), ['unsent', 'starting', 'accepted', 'acknowledged'])
+    const starting = hub.receipts.find(one => one.id === daemonId && one.status === 'starting')
+    assert.notEqual(starting.connection, run.connection.id)
+    const goodbye = hub.goodbyes.find(one => one.connection === run.connection.id)
+    assert.deepEqual([goodbye.ended, goodbye.code], [false, 200])
+    assert.ok(goodbye.seq < starting.seq)
+    assert.equal(run.daemon.starts(), 1)
+  } finally { hub.hooks = {}; await run.receiver.close() }
 })
 
 test('a give-back whose answer was lost is not sent again, and the answer is started once (#2487)', async () => {

@@ -703,6 +703,11 @@ test('an answer going back while the resume receiver takes its thread over runs 
   // The resume receiver was refused while the daemon receiver's connection lived: after the claim, before the receipt landed.
   const refused = f.seen.findIndex((one, at) => at > closing.claimAt && isResumeRegister(one) && one.error === 'TARGET_CLAIMED')
   assert.ok(refused > closing.claimAt && refused < receiptAt, `claim ${closing.claimAt}, refused ${refused}, receipt ${receiptAt}`)
+  // The board had the daemon receiver's goodbye before the resume receiver's first registration that it took: the answer was
+  // given back, then the daemon connection ended, then the resume receiver took the thread, in that order.
+  const goodbye = f.seen.findIndex(one => one.action === 'disconnect' && one.body.connection === conn.id && one.error === undefined)
+  const registered = f.seen.findIndex((one, at) => at > closing.claimAt && isResumeRegister(one) && one.error === undefined)
+  assert.ok(receiptAt < goodbye && goodbye < registered, `receipt ${receiptAt}, goodbye ${goodbye}, registered ${registered}`)
   await new Promise(done => setTimeout(done, 400))
   assert.equal(runs.length, 1)
   assert.equal(closing.d.starts(), 0)
