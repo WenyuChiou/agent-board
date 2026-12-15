@@ -802,7 +802,8 @@ test('a single Undo after another write refuses when the emptied heading closes 
 
 // Review of #2512 on 1f27b3e4 and its R6 Fable diagnosis: an Archive record is tried at the press, on the file the press left,
 // the way Undo works after another write. A record that does not give back the file the press read refuses after another
-// write; one that does restores as main does, done stamps included.
+// write; one that does restores as main does. The owner's call on #2512 (fail closed): with two or more sections of the
+// project's name, Undo after another write refuses whatever the layout.
 test('a bulk Undo after another write refuses when cleanup moved an open namesake onto a finished task\'s lines, and Undo right after the press gives the file back (#2499)', { timeout: 60_000 }, async () => {
   await shared('# Progress\n\n## alpha\n\n\n## beta\n### A\n- [x] a\n## alpha\n### A\n- [x] a\n- [ ] open\n### B\n- [x] b\n',
     async board => board.call('POST', '/api/archive-shown', { rows: await finishedRows(board, 'A', 'B') }))
@@ -815,32 +816,58 @@ test('a single Undo after another write refuses when a kept empty heading above 
   })
 })
 
-test('a single Undo after another write puts a task with a done stamp back beside a twin section, as main does (#2499)', { timeout: 60_000 }, async () => {
-  const board = await startBoard('# Progress\n\n## alpha\n### A\n- [x] a <!-- done 2026-10-20 -->\n## alpha\n### Open\n- [ ] stay\n## beta\n### Beta task\n- [ ] Open\n')
-  try {
+test('a single Undo after another write refuses beside a twin section, with an ordinary done stamp too, and Undo right after the press gives the file back (owner call on #2512)', { timeout: 60_000 }, async () => {
+  await shared('# Progress\n\n## alpha\n### A\n- [x] a <!-- done 2026-10-20 -->\n## alpha\n### Open\n- [ ] stay\n## beta\n### Beta task\n- [ ] Open\n', async board => {
     const [row] = await finishedRows(board, 'A')
+    return board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+  })
+})
+
+test('a bulk Undo after another write refuses for tasks under twin sections, with ordinary done stamps too, and Undo right after the press gives the file back (owner call on #2512)', { timeout: 60_000 }, async () => {
+  await shared('# Progress\n\n## alpha\n### A\n- [x] a <!-- done 2026-10-20 -->\n## alpha\n### B\n- [x] b <!-- done 2026-10-19 -->\n### Open\n- [ ] stay\n',
+    async board => board.call('POST', '/api/archive-shown', { rows: await finishedRows(board, 'A', 'B') }))
+})
+
+test('a single Undo after another write refuses when a twin section holds a task that differs only inside a code fence, and Undo right after the press gives the file back (#2499)', { timeout: 60_000 }, async () => {
+  await shared('# Progress\n\n<!-- note\n-->## alpha\n## alpha\n### A\n- [x] a\n~~~\nfirst\n\nsecond\n~~~\n## alpha\n### A\n- [x] a\n~~~\nfirst\nsecond\n~~~\n## alpha\n### Last\n- [ ] k\n', async board => {
+    const rows = await finishedRows(board, 'A')
+    const pressed = await board.call('POST', '/api/act', { key: rows[1].key, type: 'archive', text: '', session: '', fp: rows[1].fp })
+    // The press took the second A, the one with no blank line in its fence.
+    assert.match(readFileSync(board.path, 'utf8'), /first\n\nsecond/)
+    assert.doesNotMatch(readFileSync(board.path, 'utf8'), /first\nsecond/)
+    return pressed
+  })
+})
+
+test('a single Undo refuses when another write moved the twin section beside a comment-closing heading the press emptied (#2499)', { timeout: 60_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## beta\n### Beta task\n- [ ] open\n<!-- note\n-->## alpha\n### B\n- [x] b\n## alpha\n### Keeper\n- [ ] k\n')
+  try {
+    const [row] = await finishedRows(board, 'B')
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 200, pressed.body)
+    const left = readFileSync(board.path, 'utf8'), keeper = '## alpha\n### Keeper\n- [ ] k\n'
+    assert.ok(left.endsWith(keeper), left)
+    writeFileSync(board.path, ('# Progress\n\n' + keeper + left.slice('# Progress\n\n'.length)).slice(0, -keeper.length))
+    const progress = readFileSync(board.path, 'utf8'), archive = readFileSync(join(board.dir, ARCHIVE), 'utf8')
+    const result = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(result.status, 409, result.body)
+    assert.equal(readFileSync(board.path, 'utf8'), progress, 'a refused Undo changed the progress file')
+    assert.equal(readFileSync(join(board.dir, ARCHIVE), 'utf8'), archive, 'a refused Undo changed the archive file')
+  } finally { await board.close() }
+})
+
+test('a single Undo after another write puts a task back under a heading written with closing hashes, as main does (#2499)', { timeout: 60_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## alpha ##\n### B\n- [x] b\n## beta\n### Beta task\n- [ ] Open\n')
+  try {
+    const [row] = await finishedRows(board, 'B')
     const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
     assert.equal(pressed.status, 200, pressed.body)
     writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('- [ ] Open', '- [ ] Beta edited'))
     const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
     assert.equal(undone.status, 200, undone.body)
-    assert.equal(readFileSync(board.path, 'utf8'), '# Progress\n\n## alpha\n### A\n- [x] a <!-- done 2026-10-20 -->\n\n## alpha\n### Open\n- [ ] stay\n## beta\n### Beta task\n- [ ] Beta edited\n')
-    assert.equal(entriesLeft(board, /- \[x\] a /g), 0)
-  } finally { await board.close() }
-})
-
-test('a bulk Undo after another write puts back finished tasks with done stamps under twin sections (#2499)', { timeout: 60_000 }, async () => {
-  const board = await startBoard('# Progress\n\n## alpha\n### A\n- [x] a <!-- done 2026-10-20 -->\n## alpha\n### B\n- [x] b <!-- done 2026-10-19 -->\n### Open\n- [ ] stay\n')
-  try {
-    const pressed = await board.call('POST', '/api/archive-shown', { rows: await finishedRows(board, 'A', 'B') })
-    assert.equal(pressed.status, 200, pressed.body)
-    writeFileSync(board.path, readFileSync(board.path, 'utf8') + '\n## omega\n### Added meanwhile\n- [ ] open\n')
-    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
-    assert.equal(undone.status, 200, undone.body)
     const text = readFileSync(board.path, 'utf8'), at = needle => text.indexOf(needle)
-    assert.equal(text.match(/^## alpha$/gm)?.length, 2, text)
-    const second = text.indexOf('## alpha', at('## alpha') + 1)
-    assert.ok(at('## alpha') < at('### A\n') && at('### A\n') < second && second < at('### B\n') && at('### B\n') < at('### Open\n') && text.includes('Added meanwhile'), text)
-    assert.equal(entriesLeft(board, /- \[x\] [ab] /g), 0)
+    assert.match(text, /^## alpha( ##)?$/m)
+    assert.ok(at('## alpha') >= 0 && at('## alpha') < at('### B\n- [x] b\n') && at('### B\n') < at('## beta') && text.includes('- [ ] Beta edited'), text)
+    assert.equal(entriesLeft(board, /- \[x\] b/g), 0)
   } finally { await board.close() }
 })
