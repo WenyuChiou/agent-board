@@ -890,6 +890,21 @@ test('a live waiting Codex or OpenClaw row reads the same state with or without 
   }
 })
 
+test('an idle OpenClaw Done row reads idle, and takes a peer message, while a working block of another OpenClaw session starts with the same eight characters (owner call on #2515)', async () => {
+  const first = 'same0001-first-block', second = 'same0001-second-block'
+  const finished = block({ agent: 'openclaw', session: first, state: 'waiting', ageMin: 2, title: 'OpenClaw finished', steps: doneSteps })
+  const source = finished + block({ project: 'other', agent: 'openclaw', session: second, state: 'working', ageMin: 1, title: 'OpenClaw at work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const alone = aloneState(finished, 'openclaw', first)
+  assert.equal(alone, 'idle')
+  const { view, model } = doneViewOf(source, [])
+  assert.equal(sessionState(view, 'openclaw', first), alone)
+  assert.equal(doneCardOf(model, 'OpenClaw finished').send, undefined)
+  const connection = { id: 'openclaw-peer', agent: 'openclaw', session: first, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+  const { sendDecision } = await import('../hooks/messaging.ts')
+  const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+  assert.notEqual(sendDecision(connection.id, [connection], [], (agent, one) => sessionState(view, agent, one), RECEIVER_ROUTES, NOW).reason, 'STATE_UNKNOWN')
+})
+
 test('a sole idle Done row of a Claude session that no live route reaches offers no send (review of #2515 round 3)', () => {
   const session = 'c1000017'
   const source = block({ agent: 'claude', session, ageMin: 2, title: 'Unreached', steps: doneSteps })
