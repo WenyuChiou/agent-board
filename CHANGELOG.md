@@ -398,6 +398,7 @@ Maintenance (no change you will notice):
 - The Windows parts of the board's upgrade test weigh the same share of the test run (#1925).
 - A test runner walks the reply journey across both install shapes (#1856).
 - The CI time check fails on missing timings (#1803).
+- A Deny reason over 2,000 characters kept whole merged after this release closed, so it is taken out again here and comes in the next release (#2511).
 
 ## 0.25.1 — 2026-11-24
 
