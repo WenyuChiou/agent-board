@@ -966,12 +966,16 @@ export const buildView = (
   // card had been hidden. Only buildView's second pass passes these.
   alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
-  // How many blocks of one agent name each session, counted by the short id of every id a block carries (its block id and its
-  // full id), before the fold below drops a twin or a run and before a quiet block reads as ended (#2504): a Done row speaks
-  // for its session only when its block is the only one with that short id. A block that names the session by its full id,
-  // its short id or both always shares it (round cap of #2515); two sessions whose ids share their first eight characters
-  // therefore offer no Send from Done.
-  const namesOf = (auto: ProgressAuto): Set<string> => new Set([auto.resume, auto.session].flatMap(id => id === null ? [] : [`${auto.agent}\n${shortId(id)}`]))
+  // How many blocks of one agent name each session, counted before the fold below drops a twin or a run and before a quiet
+  // block reads as ended (#2504): a Done row speaks for its session only when its block is the only one that names it.
+  // A Claude Done row can send, so a Claude block is counted by the short id of every id it carries (its block id and its
+  // full id): a block that names the session by its full id, its short id or both always shares it (round cap of #2515),
+  // and two Claude sessions whose ids share their first eight characters offer no Send from Done. Other agents' Done rows
+  // send nothing, so their blocks are counted by each id as written plus the short id of the full id: another session whose
+  // id only starts the same way leaves an idle Done row idle for peer messages (owner's call on #2515).
+  const namesOf = (auto: ProgressAuto): Set<string> => new Set(((auto.agent || 'claude') === 'claude'
+    ? [auto.resume, auto.session].map(id => id === null ? null : shortId(id))
+    : [auto.resume, auto.session, auto.resume === null ? null : shortId(auto.resume)]).flatMap(id => id === null ? [] : [`${auto.agent}\n${id}`]))
   const blocksNaming = new Map<string, number>()
   for (const project of projects) {
     for (const task of project.tasks) {
