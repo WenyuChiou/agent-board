@@ -1890,6 +1890,22 @@ test('a quoted step\'s question mark is never the sentence\'s, so narration that
   expect(lastQuestion('Is this step (- [?] blocked or waiting?) Thanks.')).toBe('Is this step (- [?] blocked or waiting?)')
   expect(lastQuestion('Should I keep - [?] Cats or dogs? as it is?')).toBe('Should I keep - [?] Cats or dogs? as it is?')
   expect(lastQuestion('Is this step（1. [！] 封鎖還是等待？）')).toBe('Is this step（1. [！] 封鎖還是等待？')
+  // A step span never holds a quote opener, so a quoted pair after or inside a step stays whole.
+  expect(lastQuestion('I recorded step [?] “Red? or blue?” as answered.')).toBeNull()
+  expect(lastQuestion('I recorded step [?] 「紅？還是藍？」 as answered.')).toBeNull()
+  expect(lastQuestion('I recorded step [?] 『紅？還是藍？』 as answered.')).toBeNull()
+  expect(lastQuestion('I recorded step [?] ‘Red? or blue?’ as answered.')).toBeNull()
+  expect(lastQuestion('I recorded step [?] \'Red? or blue?\' as answered.')).toBeNull()
+  expect(lastQuestion('Moved step [?] Don\'t ship? to done.')).toBeNull()
+  expect(lastQuestion('已將步驟 [？] 「紅？還是藍？」設為完成。')).toBeNull()
+  expect(lastQuestion('I recorded step 1. [?] “Red? or blue?” as answered.')).toBeNull()
+  expect(lastQuestion('Moved (- [?] “Red? or blue?”) to done.')).toBeNull()
+  expect(lastQuestion('Moved 「- [?] 用『快』還是『慢』？」 to done.')).toBeNull()
+  expect(lastQuestion('Moved “- [?] Use “fast” or “slow”?” to done.')).toBeNull()
+  expect(lastQuestion('Moved 「1. [!] 用『快』還是『慢』？」 to done.')).toBeNull()
+  expect(lastQuestion('Moved [?] Cats or dogs? and [?] “Red? or blue?” to done.')).toBeNull()
+  expect(lastQuestion('I recorded step [?] “Red? or blue?” as answered. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('Should I keep step [?] “Red? or blue?”')).toBeNull()
   // Accepted: a `[!]` step owns no `?`, so this one asks.
   expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBe('The step - [!] blocked on CI, so I wait?')
   // A line that is itself the step asks its own words, without the mark.

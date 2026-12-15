@@ -240,13 +240,15 @@ const isQuoted = (line: string, mark: number): boolean => {
 //    or in an uncased letter such as CJK (`Moved step [?] Cats or dogs? to done.`);
 // 3. any other mark, the mark alone (`Should the [!] status be A or B?`).
 // A number marker right before a mark (`1. [?]`) is hidden with it, so its period ends no
-// sentence. A step's words keep a period inside a word (`Node.js`) and stop at a sentence's end.
+// sentence. A step span never holds a quote opener (`[?] “Red? or blue?”`), so a quoted pair
+// stays whole for isQuoted; an apostrophe inside a word (`Don't`) is not an opener. A step's
+// words keep a period inside a word (`Node.js`) and stop at a sentence's end.
 // They are bounded, so an unclosed bracket costs no more than a closed one.
 const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
-const STEP_WORDS = String.raw`(?:[^?？)）」』"”。！!.]|\.(?!\s|$)){0,300}[?？]`
+const STEP_WORDS = String.raw`(?:[^?？(（)）「」『』"“”‘'。！!.]|(?<=[\p{L}\p{N}])'|\.(?!\s|$)){0,300}[?？]`
 const NUM = String.raw`(?:(?<![\p{L}\p{N}])\d+\.\s+)?`
 const STEP_MARK = new RegExp([
-  String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）”"」』\s?？][^)）”"」』]{0,300}(?=[)）”"」』](?:[.。,，?？]|\s*(?:[a-z\p{Lo}→]|->)))`,
+  String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）“”"「」『』\s?？][^)）“”"「」『』]{0,300}(?=[)）”"」』](?:[.。,，?？]|\s*(?:[a-z\p{Lo}→]|->)))`,
   NUM + String.raw`\[[?？]\]` + STEP_WORDS + String.raw`(?=\s*[a-z\p{Lo}])`,
   NUM + String.raw`\[[?？!！]\]`,
 ].join('|'), 'gu')
