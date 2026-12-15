@@ -240,10 +240,10 @@ const isQuoted = (line: string, mark: number): boolean => {
 //    or in an uncased letter such as CJK (`Moved step [?] Cats or dogs? to done.`);
 // 3. any other mark, the mark alone (`Should the [!] status be A or B?`).
 // A number marker right before a mark (`1. [?]`) is hidden with it, so its period ends no
-// sentence. A bare step's words never hold a quote mark (`[?] “Red? or blue?”`, `‘Red? or [?]
-// Blue’`), so a quoted pair stays whole for isQuoted; an apostrophe inside a word (`Don't`,
-// `Don’t`) is not a quote mark. A step's words keep a period inside a word (`Node.js`) and stop at
-// a sentence's end.
+// sentence. A span is hidden only from the sentence search: isQuoted reads the line with every
+// span put back, so a span never changes which quote marks pair. A bare step's words stop at a
+// quote mark, except an apostrophe inside a word (`Don't`, `Don’t`). A step's words keep a period
+// inside a word (`Node.js`) and stop at a sentence's end.
 // They are bounded, so an unclosed bracket costs no more than a closed one.
 const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
 const STEP_WORDS = String.raw`(?:[^?？(（)）「」『』"“”‘’'。！!.]|(?<=[\p{L}\p{N}])'|(?<=[\p{sc=Latin}\p{N}]\p{M}*)’(?=\p{sc=Latin})|\.(?!\s|$)){0,300}[?？]`
@@ -294,7 +294,13 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // a wrapped question from a word's own leading apostrophe, such as '90s.
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
-  if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
+  // isQuoted reads the line as written, every step span put back, so no span can change which
+  // quote marks pair (#2498): a span hides a step's `?` and `.` from the sentence, never a quote
+  // mark from the pairing.
+  const shown = (text: string): string => text.replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '')
+  const mark = (sentence.index ?? 0) + sentence[0].search(/[?？]/)
+  const before = shown(tail.slice(0, mark))
+  if (isQuoted(before + shown(tail.slice(mark)), before.length)) return null
   const question = sentence[0].replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '').replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.

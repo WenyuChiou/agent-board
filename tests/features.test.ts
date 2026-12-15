@@ -1913,6 +1913,11 @@ test('a quoted step\'s question mark is never the sentence\'s, so narration that
   expect(lastQuestion('Moved step [?] Don’t ship? to done.')).toBeNull()
   expect(lastQuestion('Moved step [?] Is Rene\u0301’s report ready? to done.')).toBeNull()
   expect(lastQuestion('Moved step [?] Is René’s report ready? to done.')).toBeNull()
+  // isQuoted reads the line with every step span put back, so a span never changes which quote marks pair.
+  expect(lastQuestion('要把‘[?] Cafe\u0301’API 設為公開嗎？好。要繼續嗎？')).toBe('要繼續嗎？')
+  expect(lastQuestion('要把‘[?] Café’API 設為公開嗎？好。要繼續嗎？')).toBe('要繼續嗎？')
+  expect(lastQuestion('Should I set ‘[?] Cafe’API public? okay. Ship it?')).toBe('Ship it?')
+  expect(lastQuestion('He set ‘(- [?] Cats’ or dogs?) to done. Ship it?')).toBe('Ship it?')
   // Accepted: a `[!]` step owns no `?`, so this one asks.
   expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBe('The step - [!] blocked on CI, so I wait?')
   // A line that is itself the step asks its own words, without the mark.
