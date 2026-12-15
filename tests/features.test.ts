@@ -1877,6 +1877,19 @@ test('a quoted step\'s question mark is never the sentence\'s, so narration that
   expect(lastQuestion('Should I open [?] https://example.com/r?id=12 first?')).toBe('Should I open [?] https://example.com/r?id=12 first?')
   expect(lastQuestion('Is it ([!] blocked) or ([?] waiting)?')).toBe('Is it ([!] blocked) or ([?] waiting)?')
   expect(lastQuestion('Step [!] blocked on CI, so I wait?')).toBe('Step [!] blocked on CI, so I wait?')
+  // A span owns a `?` only when the line goes on after it, so a question that ends on a step still asks.
+  expect(lastQuestion('Is this step (1. [!] blocked or waiting?)')).toBe('Is this step (1. [!] blocked or waiting?)')
+  expect(lastQuestion('Should I mark this ([!]?)')).toBe('Should I mark this ([!]?)')
+  expect(lastQuestion('Should I leave the item + [?] until later?')).toBe('Should I leave the item + [?] until later?')
+  expect(lastQuestion('Should I leave the item - [?] until later?')).toBe('Should I leave the item - [?] until later?')
+  expect(lastQuestion('Is this step (1. [?] blocked or waiting?)')).toBe('Is this step (1. [?] blocked or waiting?)')
+  expect(lastQuestion('Should I mark this ([?]?)')).toBe('Should I mark this ([?]?)')
+  expect(lastQuestion('Should I leave the item 1. [?] until later?')).toBe('Should I leave the item 1. [?] until later?')
+  expect(lastQuestion('要把步驟 - [？] 留到之後嗎？')).toBe('要把步驟 - [？] 留到之後嗎？')
+  expect(lastQuestion('Should I mark this ([!]?) or not.')).toBe('Should I mark this ([!]?)')
+  expect(lastQuestion('Is this step (- [?] blocked or waiting?) Thanks.')).toBe('Is this step (- [?] blocked or waiting?)')
+  expect(lastQuestion('Should I keep - [?] Cats or dogs? as it is?')).toBe('Should I keep - [?] Cats or dogs? as it is?')
+  expect(lastQuestion('Is this step（1. [！] 封鎖還是等待？）')).toBe('Is this step（1. [！] 封鎖還是等待？')
   // Accepted: a `[!]` step owns no `?`, so this one asks.
   expect(lastQuestion('The step - [!] blocked on CI, so I wait?')).toBe('The step - [!] blocked on CI, so I wait?')
   // A line that is itself the step asks its own words, without the mark.

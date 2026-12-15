@@ -231,23 +231,24 @@ const isQuoted = (line: string, mark: number): boolean => {
 // only marks the step: the words after it are the line. Inside a line a quoted step's `?` is never
 // the sentence's `?` (#2498): each step span, or a mark alone, stands in as \u0003 with its index
 // and is put back in the question, so the sentence asks only if a `?` remains outside every span.
-// A span is one of:
+// A span owns a `?` only when the line goes on after it. A span is one of:
 // 1. a step in brackets or quotes: an opener, an optional list marker, the mark, at least one
-//    word, up to the closer, which stays to close its pair (`(1. [?] Cats or dogs?)`). A mark alone
-//    in a wrapper (`([!])`, `"[?]"`) is only named;
-// 2. a mid-line `[?]` after a list marker (`- [?] Cats or dogs?`), up to its own question mark;
-// 3. a bare `[?]` with words up to its own question mark, only when the line runs on in lower case
+//    word (not `?`), up to the closer, which stays to close its pair, and only when the line goes
+//    on after the closer (`(1. [?] Cats or dogs?) → done.`). Otherwise only the mark is hidden, so
+//    `Should I mark this ([!]?)` and `Should I use "[?]" for a waiting task?` still ask;
+// 2. a bare `[?]` with words up to its own question mark, only when the line runs on in lower case
 //    or in an uncased letter such as CJK (`Moved step [?] Cats or dogs? to done.`);
-// 4. any other mark, the mark alone (`Should the [!] status be A or B?`).
-// A step's words keep a period inside a word (`Node.js`) and stop at a sentence's end. They are
-// bounded, so an unclosed bracket costs no more than a closed one.
+// 3. any other mark, the mark alone (`Should the [!] status be A or B?`).
+// A number marker right before a mark (`1. [?]`) is hidden with it, so its period ends no
+// sentence. A step's words keep a period inside a word (`Node.js`) and stop at a sentence's end.
+// They are bounded, so an unclosed bracket costs no more than a closed one.
 const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
 const STEP_WORDS = String.raw`(?:[^?？)）」』"”。！!.]|\.(?!\s|$)){0,300}[?？]`
+const NUM = String.raw`(?:(?<![\p{L}\p{N}])\d+\.\s+)?`
 const STEP_MARK = new RegExp([
-  String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）”"」』\s][^)）”"」』]{0,300}(?=[)）”"」』])`,
-  String.raw`(?<=(?:^|\s)(?:[-*+]|\d+\.)\s+)\[[?？]\]` + STEP_WORDS,
-  String.raw`\[[?？]\]` + STEP_WORDS + String.raw`(?=\s*[a-z\p{Lo}])`,
-  String.raw`\[[?？!！]\]`,
+  String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）”"」』\s?？][^)）”"」』]{0,300}(?=[)）”"」』](?:[.。,，?？]|\s*(?:[a-z\p{Lo}→]|->)))`,
+  NUM + String.raw`\[[?？]\]` + STEP_WORDS + String.raw`(?=\s*[a-z\p{Lo}])`,
+  NUM + String.raw`\[[?？!！]\]`,
 ].join('|'), 'gu')
 
 // For callers that already normalized the reply: do not parse it a second time.
