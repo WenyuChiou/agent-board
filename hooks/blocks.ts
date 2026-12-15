@@ -854,9 +854,11 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
   // A task whose lines open or close a comment or a code fence that goes on past them stays (#2499): taking it would change
-  // how the lines left behind read, hiding the rows after it or showing what the comment hid.
-  const left = seenOf([...lines.slice(0, at), ...lines.slice(end + 1)])
-  if (left.some((line, index) => line !== seen[index < at ? index : index + end + 1 - at])) return null
+  // how the lines left behind read, hiding the rows after it or showing what the comment hid. An empty line after the file's
+  // end counts as one left behind, so a task whose heading closes a comment stays when nothing follows it too.
+  const all = seenOf([...lines, ''])
+  const left = seenOf([...lines.slice(0, at), ...lines.slice(end + 1), ''])
+  if (left.some((line, index) => line !== all[index < at ? index : index + end + 1 - at])) return null
   const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
 
   return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
