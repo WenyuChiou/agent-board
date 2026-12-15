@@ -759,3 +759,40 @@ test('Undo after another write puts a task back under the section heading the pr
     assert.equal(entriesLeft(bulk, /row b|row d/g), 0)
   } finally { await bulk.close() }
 })
+
+// Review of #2512 on 97c289e1, owner's call: where the Undo record cannot place a task (a hand-kept task an earlier step's
+// cleanup moved, or an emptied heading next to a comment beside a twin section), Undo after another write refuses and changes
+// neither file; Undo right after the press still gives the file back. Other twin sections keep it (tests/undo.test.mjs).
+const shared = async (initial, press) => {
+  const now = await startBoard(initial)
+  try {
+    const pressed = await press(now)
+    assert.equal(pressed.status, 200, pressed.body)
+    const undone = await now.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(now.path, 'utf8'), initial)
+  } finally { await now.close() }
+  const later = await startBoard(initial)
+  try {
+    const pressed = await press(later)
+    assert.equal(pressed.status, 200, pressed.body)
+    writeFileSync(later.path, readFileSync(later.path, 'utf8') + '\n## omega\n### Added meanwhile\n- [ ] open\n')
+    const progress = readFileSync(later.path, 'utf8'), archive = readFileSync(join(later.dir, ARCHIVE), 'utf8')
+    const result = await later.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(result.status, 409, result.body)
+    assert.equal(readFileSync(later.path, 'utf8'), progress, 'a refused Undo changed the progress file')
+    assert.equal(readFileSync(join(later.dir, ARCHIVE), 'utf8'), archive, 'a refused Undo changed the archive file')
+  } finally { await later.close() }
+}
+
+test('a bulk Undo after another write refuses when an empty section above moved a hand-kept task, and Undo right after the press gives the file back (#2499)', { timeout: 60_000 }, async () => {
+  await shared('# Progress\n\n## alpha\n## alpha\n### A\n- [x] a\n### B\n- [x] b\n## alpha\n### C\n- [ ] stay\n',
+    async board => board.call('POST', '/api/archive-shown', { rows: await finishedRows(board, 'A', 'B') }))
+})
+
+test('a single Undo after another write refuses when the emptied heading closes a comment beside a twin section, and Undo right after the press gives the file back (#2499)', { timeout: 60_000 }, async () => {
+  await shared('# Progress\n\n<!-- note\n-->## alpha\n### B\n- [x] row b\n## alpha\n## Keep\n### C\n- [ ] stay\n', async board => {
+    const [row] = await finishedRows(board, 'B')
+    return board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+  })
+})
