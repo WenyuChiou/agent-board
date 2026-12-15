@@ -771,6 +771,11 @@ export const takeManualDone = (
   return { text: removeSpans(text, spans), entries, keys }
 }
 
+// Lines that `readable` reads four ways at the end of a file: plain, inside a comment, inside a code fence, or both (the
+// closing mark ends a comment, the fence line flips a fence). The `##` line comes first: `readable` reads a cut-off marker
+// that a board boundary follows before any closing mark as it reads one never closed, so these lines change no line above.
+const FILE_END = ['## end', '-->', '```', '-->']
+
 // One task out now, at the person's word (a row's 封存): an ended session's block, or a
 // hand-kept task from its heading to its last line, in the entry form takeArchivable uses.
 // null when it cannot be found for sure: a block without its end marker, a heading that is
@@ -854,10 +859,11 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
   // A task whose lines open or close a comment or a code fence that goes on past them stays (#2499): taking it would change
-  // how the lines left behind read, hiding the rows after it or showing what the comment hid. An empty line after the file's
-  // end counts as one left behind, so a task whose heading closes a comment stays when nothing follows it too.
-  const all = seenOf([...lines, ''])
-  const left = seenOf([...lines.slice(0, at), ...lines.slice(end + 1), ''])
+  // how the lines left behind read, hiding the rows after it or showing what the comment hid. The lines of FILE_END, put
+  // after the file's end, count as lines left behind: they read differently at the end of a file left inside a comment, a
+  // code fence or both, so a task that would change how the file ends stays too, even when no line follows it.
+  const all = seenOf([...lines, ...FILE_END])
+  const left = seenOf([...lines.slice(0, at), ...lines.slice(end + 1), ...FILE_END])
   if (left.some((line, index) => line !== all[index < at ? index : index + end + 1 - at])) return null
   const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
 
