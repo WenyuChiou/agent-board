@@ -16,6 +16,8 @@ Not working in this pre-release (copy your answer from the board and paste it in
 
 - The board page's first answer is 200 KB or less on a very large board; folded shelves load their rows when you open them (#2333).
 
+- A board server left running with no page open no longer keeps a processor core busy: a Codex or OpenClaw session with nothing sent to it is no longer read from the whole board every 2 seconds (#2529).
+
 - The Needs you and In progress tabs, the sidebar and the rows show one set of four coloured status marks, each its own shape (#2278).
 
 - The Needs you rows show their answer buttons whole at 1280 px (#2319).
