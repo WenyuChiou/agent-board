@@ -966,11 +966,12 @@ export const buildView = (
   // card had been hidden. Only buildView's second pass passes these.
   alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
-  // How many blocks of one agent name each session id, as its block id, its full id or the short id of its full id, counted
-  // before the fold below drops a twin or a run and before a quiet block reads as ended (#2504): a Done row speaks for its
-  // session only when its block is the only one that names it. The short id matches a block that names the session without
-  // its full id (review of #2515 round 4).
-  const namesOf = (auto: ProgressAuto): Set<string> => new Set([auto.resume, auto.session, auto.resume === null ? null : shortId(auto.resume)].flatMap(id => id === null ? [] : [`${auto.agent}\n${id}`]))
+  // How many blocks of one agent name each session, counted by the short id of every id a block carries (its block id and its
+  // full id), before the fold below drops a twin or a run and before a quiet block reads as ended (#2504): a Done row speaks
+  // for its session only when its block is the only one with that short id. A block that names the session by its full id,
+  // its short id or both always shares it (round cap of #2515); two sessions whose ids share their first eight characters
+  // therefore offer no Send from Done.
+  const namesOf = (auto: ProgressAuto): Set<string> => new Set([auto.resume, auto.session].flatMap(id => id === null ? [] : [`${auto.agent}\n${shortId(id)}`]))
   const blocksNaming = new Map<string, number>()
   for (const project of projects) {
     for (const task of project.tasks) {
