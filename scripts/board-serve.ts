@@ -1234,10 +1234,12 @@ export const startServer = (o: ServeOptions): void => {
         }
         // The keep timer's stand-down counts from the request and from an answer of the board the page received: one
         // whose write ended. A request the page dropped (a closed tab's open request) answered nothing, one told the page
-        // moved or left (as /api/page-gone does to a closing tab's) read no board, and a board answer still being written
-        // when the tab closed reached no page, so none of them holds the timer back (Codex rounds 6 to 8).
+        // moved or left (as /api/page-gone does to a closing tab's) read no board, a board answer still being written
+        // when the tab closed reached no page, and one whose write ended after the page said it left reached a page that
+        // asks no more, so none of them holds the timer back (Codex rounds 6 to 9).
         let isBoardAnswer = false
-        res.once('finish', () => { if (isBoardAnswer) boardAskedAt = Date.now() })
+        const askingPage = isLan ? '' : pageIdOf(req.headers)
+        res.once('finish', () => { if (isBoardAnswer && (askingPage === '' || !isRetiredPage(askingPage))) boardAskedAt = Date.now() })
         const answerBoard = (isLast: boolean): boolean => {
           const isAnswered = answer(isLast)
           if (isAnswered) isBoardAnswer = true
@@ -1247,7 +1249,7 @@ export const startServer = (o: ServeOptions): void => {
         const wantsWait = req.headers['x-board-wait'] === '1' && ifNoneMatch !== undefined && !isStopping
         if (answerBoard(!wantsWait)) return
         const waitingNow = Date.now()
-        holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answerBoard(false), () => answerBoard(true))
+        holdBoard(res, { id: askingPage, secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answerBoard(false), () => answerBoard(true))
         return
       }
       // One item whole, by its key, when the page opens it (#2143): the list carries one line of its notes.
