@@ -2642,7 +2642,7 @@ export const LINES = [
 "      continue;",
 "    const paths = setupRecordPaths(read(file));",
 "    if (paths === null) {",
-"      if (![...held.values()].includes(file))",
+"      if (![...held.values()].some((one) => connectPath(one, isWindows) === connectPath(file, isWindows)))",
 "        unreadable.add(file);",
 "      continue;",
 "    }",

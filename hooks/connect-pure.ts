@@ -1485,7 +1485,7 @@ export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: s
     const file = [home, '.agent-board', `install-${agent}.json`].join(sep)
     if (!exists(file)) continue
     const paths = setupRecordPaths(read(file))
-    if (paths === null) { if (![...held.values()].includes(file)) unreadable.add(file); continue }
+    if (paths === null) { if (![...held.values()].some(one => connectPath(one, isWindows) === connectPath(file, isWindows))) unreadable.add(file); continue }
     if (paths.some(isBoard) && ![...boards].some(isBoard)) boards.add(board)
   }
   return { managed, skillOnly, held, boards, unreadable }
