@@ -5299,6 +5299,19 @@ test("setup's unreadable Codex record is held once and not named again when the 
   expect([...unreadable]).toEqual([])
 })
 
+// #2432, review of #2535 round 5: on macOS and Linux a backslash is part of a folder's name, so a record the Codex hook
+// holds in a folder named `me\.agent-board` is another file, and setup's unreadable record is still named.
+test("on macOS and Linux setup's unreadable record is named when the Codex hook holds a record in a folder whose name has a backslash", () => {
+  const home = '/example/me'
+  const hook = { agent: 'codex', label: 'Codex', dir: `${home}/.codex`, file: `${home}/.codex/hooks.json` }
+  const other = '/example/me\\.agent-board'
+  const record = `${home}/.agent-board/install-codex.json`
+  const files = new Map<string, string | null>([[hook.dir, ''], [hook.file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: `node "${other}/agent-board-hook.mjs" stop` }] }] } })], [record, null], [`${other}/install-codex.json`, null]])
+  const { held, unreadable } = setupOwnership([hook], home, '/', file => files.has(file), file => files.get(file) ?? null)
+  expect([...held.values()]).toEqual([`${other}/install-codex.json`])
+  expect([...unreadable]).toEqual([record])
+})
+
 test("another data folder's unreadable unfinished connection says which error and how to retry", () => {
   expect(recoveryUnreadableCode('RECOVERY_UNREADABLE_EBUSY')).toBe('EBUSY')
   expect(recoveryUnreadableCode('RECOVERY_CONFLICT')).toBeUndefined()
