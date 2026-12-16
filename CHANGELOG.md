@@ -6,9 +6,13 @@ What changed for the person using Agent Board, one line per change, newest versi
 
 Not working in this pre-release (copy your answer from the board and paste it into the app instead):
 
-- The Claude desktop app's Code tab (#1842, #286): an answer sent from the board is refused, the card says "Not delivered", and the session gets nothing, so use Copy message and paste it into the tab. The board pane does not show there either; the plugin's board tool opens the board page in a browser window.
+- The Claude desktop app's Code tab (#1842, #286): an answer sent from the board is refused, the card says "Not delivered", and the session gets nothing, so use Copy message and paste it into the tab. The board pane does not show there either; the plugin's board tool opens the board page in a browser window. A question from another session can show on the task that reported it, and a question asked in the app's own box does not show on the board (#2502, #2506).
 - The Antigravity desktop app (#1838): an answer sent from the board shows "Queued · at its next turn", but the next turn did not receive it, so type or paste your answer into the app's window.
-- The Codex desktop app (#1840): the reply route was not tested in a live run on this version, and the card says the answer is sent once the app is fully quit, so while the app is open, paste your answer into the thread.
+- The Codex desktop app (#1840): the reply route was not tested in a live run on this version, and the card says the answer is sent once the app is fully quit, so while the app is open, paste your answer into the thread. If an answer to it fails, the message stays Unsure and holds back the next one: take it back on the board and paste it into the thread (#2501).
+- The Antigravity CLI (agy): its first report can fail with a permission error for the board's script in your home folder, and each report then waits at agy's "Run this command?" prompt, so a card shows only after you press Run (#1847, row 19).
+- A setup install updated through the Claude Code plugin (#2488): setup's hook worker stays on 0.25.1, so Delivered can mean the answer is not yet written to the agent. Run `npx @wenyuchiou/agent-board@next` again to update the setup install.
+- A Claude Code CLI session whose answered card is hidden has no row with Send while it sits open and idle, so type your next message in its terminal (#2504).
+- An Antigravity turn summary that quotes its own `[?]` step can add that step as a new question on the board (#2498).
 
 - A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
 
@@ -371,6 +375,10 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - A board answer reaches an idle OpenClaw chat session as a background turn (#2042).
 
 - The Done archive icon archives only the rows it shows, Undo puts them back, and an auto block is never split; a selection too large to archive at once says so and archives nothing (#2534).
+
+- An idle board page server no longer keeps a core busy, and a board read no longer rereads every question file (#2532). Its limits: with no page open, a report that replaces a finished task in the seconds before a newly started board first reads it, or within 12 s after a read that could not save (#2537), keeps that task out of the journal; once a page stops polling, the board looks for changes half a second later than the page would have.
+
+- After a plugin update over setup 0.25.1, a connect also brings setup's own board script to the current build, so Codex and Antigravity open the current board instead of setup's older one; a setup record the connect cannot read is named instead of skipped (#2535).
 
 Maintenance (no change you will notice):
 
