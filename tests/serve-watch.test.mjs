@@ -816,10 +816,30 @@ test('serve: a page that stops polling leaves the keep timer to look within one 
     finished.length = 0
     await pause(100)
     board.replace('Finished synthetic task')
-    await pause(2500)
+    await pause(1000)
     const atReplace = board.looks.map((isPoll, at) => !isPoll && finished[at])
     board.replace('Newer synthetic task')
     assert.ok(atReplace.includes(true), `the task finished after the last poll was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: a slow answer to a page\'s poll does not cut the keep timer\'s stand-down short before the next poll (#2529)', async () => {
+  // #254's page asks again a set time after each answer; counting the stand-down from the request, a slow answer would
+  // leave a gap before the next poll in which the timer reads a board the page is about to read.
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, keepPollMs: 1000, shape: view => {
+    const until = Date.now() + 500
+    while (Date.now() < until) { /* a slow read */ }
+    return view
+  } })
+  try {
+    for (let n = 0; n < 80 && board.reads === 0; n += 1) await pause(25)
+    board.looks.length = 0
+    for (let n = 0; n < 5; n += 1) {
+      assert.equal((await board.ask()).status, 200)
+      board.replace(`Slowly polled synthetic task ${n}`)
+      await pause(600)
+    }
+    assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the keep timer read between slow polls: ${JSON.stringify(board.looks)}`)
   } finally { await board.close() }
 })
 
