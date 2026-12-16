@@ -9,7 +9,7 @@ import { boardItems, boardKey, boardScreen, boardText, CHAT_MAX, chatText, doneT
 import { sweepHistory } from '../hooks/history'
 import { addManualTask, countManualDone, HAND_KEPT_DONE_MS, isArchivable, isHandKeptMoveOn, manualTaskCount, mergeBlock, renderAutoBlock, scanBlocks, setManualStep, takeArchivable, takeManualDone, takeTask, upsertAutoBlock } from '../hooks/blocks'
 import { agentHooks, boardCommands, boardScript, COLLISION, DELETE, generatedFile, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, isSetupState, isWindowsHost, NODE_MIN, nodeVersionOf, openclawPlugin, openclawPrinted, openclawSavedBy, openclawTooOld, PROBLEM_ARGS, readConfig, RELEASE_PATHS, reportCommand, reporterPs1, reporterSh, setupAgents, setupLines, withFlatHook, withGroupedHook, withHermesHooks, withoutHermesHooks, withoutOurHooks, withoutSection } from '../hooks/connect'
-import { connectDataRoots, connectRecordPath, recoveryUnreadableCode } from '../hooks/connect-pure'
+import { connectDataRoots, connectRecordPath, recoveryUnreadableCode, setupOwnership } from '../hooks/connect-pure'
 import { boardRequestWords, boardRun, isBoardRequest } from '../hooks/board-commands'
 import { codexEvent, codexReport, putCodexBlock } from '../hooks/codex'
 import { answerKey, blockId, CLAIM_MS, claimAction, isBoardAnswer, isBoardTurn, isInboxFile, isQuestionStale, isTakenFile, isTextLog, isTranscriptPath, keepInboxDone, keepInboxFailed, MAX_TRIES, promptKey, readClaim, readTurn, takenName, transcriptTail, turnsToDigest } from '../hooks/inbox'
@@ -5283,6 +5283,20 @@ test('a reply to a hand-kept question explains that there is no agent to send to
 test('the connection record path keeps the home separators', () => {
   expect(connectRecordPath('C:\\Users\\Me')).toBe('C:\\Users\\Me\\.agent-board\\legacy-connect.json')
   expect(connectRecordPath('/home/me')).toBe('/home/me/.agent-board/legacy-connect.json')
+})
+
+// #2432, review of #2535 round 4: on Windows a Codex hook can name setup's data folder in other letter case; an unreadable
+// record there holds Codex under the hook's spelling, and the scan for setup's board script names it no second time.
+test("setup's unreadable Codex record is held once and not named again when the Codex hook spells setup's folder in other letter case", () => {
+  const home = 'C:\\Users\\Me'
+  const hook = { agent: 'codex', label: 'Codex', dir: `${home}\\.codex`, file: `${home}\\.codex\\hooks.json` }
+  const command = 'node "C:\\USERS\\ME\\.agent-board\\agent-board-hook.mjs" stop'
+  const record = `${home}\\.agent-board\\install-codex.json`
+  const files = new Map<string, string | null>([[hook.dir, ''], [hook.file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } })], [record, null]])
+  const known = new Map([...files].map(([file, text]) => [file.toLowerCase(), text]))
+  const { held, unreadable } = setupOwnership([hook], home, '\\', file => known.has(file.toLowerCase()), file => known.get(file.toLowerCase()) ?? null)
+  expect([...held.values()].map(file => file.toLowerCase())).toEqual([record.toLowerCase()])
+  expect([...unreadable]).toEqual([])
 })
 
 test("another data folder's unreadable unfinished connection says which error and how to retry", () => {
