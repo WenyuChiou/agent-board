@@ -2,7 +2,7 @@
 
 What changed for the person using Agent Board, one line per change, newest version first. How a change was built and tested is in its pull request. Entries up to 0.24.0 were shortened to this form on 2026-11-02; their full text is in `git show ddbef2a:CHANGELOG.md`.
 
-## 0.26.0 — 2026-12-12
+## 0.26.0 — 2026-12-16
 
 Not working in this pre-release (copy your answer from the board and paste it into the app instead):
 
@@ -10,7 +10,7 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - The Antigravity desktop app (#1838): an answer sent from the board shows "Queued · at its next turn", but the next turn did not receive it, so type or paste your answer into the app's window.
 - The Codex desktop app (#1840): an answer sent from the board while the app was open failed in a live run on this version, and the card says the answer is sent once the app is fully quit (not tested live), so while the app is open, paste your answer into the thread. If an answer to it fails, the message stays Unsure and holds back the next one: take it back on the board and paste it into the thread (#2501).
 - The Antigravity CLI (agy): its first report can fail with a permission error for the board's script in your home folder, and each report then waits at agy's "Run this command?" prompt, so a card shows only after you press Run (#2549).
-- A setup install updated through the Claude Code plugin (#2488): setup's hook worker stays on 0.25.1, so Delivered can mean the answer is not yet written to the agent. Run `npx @wenyuchiou/agent-board@next` again to update the setup install.
+- A setup install updated through the Claude Code plugin (#2488): setup's hook worker stays on 0.25.1, so Delivered can mean the answer is not yet written to the agent. Run `npx @wenyuchiou/agent-board@next setup --update` to update it; opening the board with `npx @wenyuchiou/agent-board@next` alone does not.
 - A Claude Code CLI session whose answered card is hidden has no row with Send while it sits open and idle, so type your next message in its terminal (#2504).
 - An Antigravity turn summary that quotes its own `[?]` step can add that step as a new question on the board (#2498).
 - Opening the board from Claude Code and then from Codex, or the other way round, can restart it: the page you had open says the board moved to a newer tab and stops updating, so use the newer tab (#2545).
@@ -18,6 +18,8 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - A Claude Code CLI task can stay In progress after its turn ends when a Bash step in it waited for approval (#2547).
 - Archiving a finished task while its Claude Code session is still open can bring it back on that session's next report; archiving it again adds a second archive entry (#2548).
 - After a Claude Code CLI terminal closes, its card can read Paste needed instead of saying the window may be closed (#2550).
+- A Codex CLI session that has stopped, or whose row is Done, has no Send on the board, so type your message in its terminal (#318).
+- Archive now on a Done section can also take an open task whose session has stopped, without saying so first: 復原 (Undo) brings it back within 8 seconds, and after that it is in the month's archive file (#2539).
 
 - A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
 
