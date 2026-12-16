@@ -1232,12 +1232,15 @@ export const startServer = (o: ServeOptions): void => {
             return true
           }
         }
-        // The keep timer's stand-down counts from the request and from an answer that carried the board. A request the
-        // page dropped (a closed tab's open request) answered nothing, and one told the page moved or left (as
-        // /api/page-gone does to a closing tab's) read no board, so neither holds the timer back (Codex rounds 6 and 7).
+        // The keep timer's stand-down counts from the request and from an answer of the board the page received: one
+        // whose write ended. A request the page dropped (a closed tab's open request) answered nothing, one told the page
+        // moved or left (as /api/page-gone does to a closing tab's) read no board, and a board answer still being written
+        // when the tab closed reached no page, so none of them holds the timer back (Codex rounds 6 to 8).
+        let isBoardAnswer = false
+        res.once('finish', () => { if (isBoardAnswer) boardAskedAt = Date.now() })
         const answerBoard = (isLast: boolean): boolean => {
           const isAnswered = answer(isLast)
-          if (isAnswered) boardAskedAt = Date.now()
+          if (isAnswered) isBoardAnswer = true
           return isAnswered
         }
         // Only a page that holds the board it would be answered with waits; the terminal board and scripts never do.
