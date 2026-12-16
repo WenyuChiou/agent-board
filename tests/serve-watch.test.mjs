@@ -78,7 +78,7 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs,
     return { status: response.status, etag: response.headers.get('etag'), text, at: performance.now() }
   }
   const ping = (headers = {}) => fetch(new URL('/api/ping', origin), { headers: { 'x-board-token': token, ...headers } }).then(response => response.json())
-  const post = (path, body) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
+  const post = (path, body, headers = {}) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
   let isClosed = false
   const board = {
     root, claude, progress, inbox, ask, post, ping, isStopped, looks, get reads() { return reads },
@@ -848,15 +848,16 @@ test('serve: a slow answer to a page\'s poll does not cut the keep timer\'s stan
 test('serve: an open request the page drops does not hold the keep timer back, so a task finished after the page closed is read (#2529)', async () => {
   // A closed tab drops its open board request without an answer: the stand-down counts from answers sent, so the timer
   // looks again at once rather than wait a poll's gap after the drop.
-  await clearOfMinute(5000)
+  // A 3 s stand-down: a drop that started one would hide the next 3 s, far past the 0.9 s this test watches.
+  await clearOfMinute(7000)
   const finished = []
-  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 1500, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
   try {
     const { etag } = await board.ask()
     const dropped = new AbortController()
     const open = board.ask(etag, { signal: dropped.signal }).catch(() => undefined)
     // Past the stand-down counted from that request, so only the drop itself could start a new one.
-    await pause(2000)
+    await pause(3500)
     board.looks.length = 0
     finished.length = 0
     dropped.abort()
@@ -867,6 +868,30 @@ test('serve: an open request the page drops does not hold the keep timer back, s
     const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
     board.replace('Newer synthetic task')
     assert.ok(read.includes(true), `the task finished after the page dropped its request was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: a page that leaves while its request waits does not hold the keep timer back, so a task finished after it left is read (#2529)', async () => {
+  // A closing tab says it left (/api/page-gone) while its board request still waits: that request is told the page
+  // moved, with no board, so its answer starts no stand-down and the timer looks again at once.
+  await clearOfMinute(7000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  try {
+    const { etag } = await board.ask()
+    const open = board.ask(etag)
+    // Past the stand-down counted from that request, so only the answer the page's leaving brings could start a new one.
+    await pause(3500)
+    board.looks.length = 0
+    finished.length = 0
+    assert.equal((await board.post('/api/page-gone', {}, { 'x-board-page': 'p-watch' })).status, 200)
+    assert.equal(JSON.parse((await open).text).superseded, true, 'the waiting request was not told the page left')
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page left was not read before the newer report: ${JSON.stringify(board.looks)}`)
   } finally { await board.close() }
 })
 
