@@ -1,7 +1,7 @@
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, geminiBoardCommand, inboxTurnKeySource, normalizeCommandPath, opencodeBoardCommand } from './board-commands'
 import { HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
 import { INBOX_DROPPED_COPY, INBOX_DROPPED_FILE, INBOX_DROPPED_FOLD_BYTES, INBOX_DROPPED_KEEP_DAYS, INBOX_DROPPED_STALE_MINUTES, INBOX_MAX_BYTES, INBOX_MAX_FILES } from './hook-reporters'
-import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, planEvents, windowsHookCommand } from './local-agents'
+import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, localAgents, planEvents, windowsHookCommand } from './local-agents'
 import { legacyOpenClawPlugin, legacyOpenCodePlugin } from './legacy-hook-plugins'
 import { LANGS, ZH_TW } from './i18n'
 import type { Strings } from './i18n'
@@ -1471,6 +1471,13 @@ export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: s
       if (!isHere && !named.includes(connectPath(root, isWindows))) continue
       managed.add(hook.agent)
     }
+  }
+  // An agent with no hook row (DeepSeek) can hold the only record that lists the script: it names a board here, never holds or manages one.
+  const board = [home, '.agent-board', 'agent-board.mjs'].join(sep)
+  const isBoard = (one: string): boolean => connectPath(one, isWindows) === connectPath(board, isWindows)
+  for (const agent of localAgents) {
+    const file = [home, '.agent-board', `install-${agent}.json`].join(sep)
+    if (exists(file) && setupRecordPaths(read(file))?.some(isBoard) && ![...boards].some(isBoard)) boards.add(board)
   }
   return { managed, skillOnly, held, boards }
 }
