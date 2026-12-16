@@ -81,6 +81,13 @@ syncBuiltinESMExports()
 `
 
 // The page's Done icon sends the rows it shows (key and fingerprint); the board archives those and no others.
+// The network address is a made-up one that listens on the loopback, as the queued-count tests do.
+const LAN_ADDRESS = '192.168.42.2'
+const LAN_PRELOAD = `const os = require('node:os'), { Server } = require('node:net')
+os.networkInterfaces = () => ({ synthetic: [{ address: '${LAN_ADDRESS}', family: 'IPv4', internal: false }] })
+const listen = Server.prototype.listen
+Server.prototype.listen = function (...args) { if (args[1] === '${LAN_ADDRESS}') args[1] = '127.0.0.1'; return Reflect.apply(listen, this, args) }
+`
 const startBoard = async (initial, options = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'board-scope-'))
   const run = join(dir, 'run')
@@ -90,8 +97,13 @@ const startBoard = async (initial, options = {}) => {
   const script = join(dir, 'agent-board.mjs')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nDate.now = () => ${NOW}\n${BOARD_SCRIPT}`)
   const faultFile = join(dir, 'fault.json'), renameLog = join(dir, 'renames.log')
-  const nodeOptions = options.faults ? { NODE_OPTIONS: `--require=${join(dir, 'faults.cjs').replace(/\\/g, '/')}`, FAULT_FILE: faultFile, RENAME_LOG: renameLog } : {}
+  const preloads = [...(options.faults ? ['faults.cjs'] : []), ...(options.lan ? ['lan.cjs'] : [])]
+  const nodeOptions = {
+    ...(preloads.length > 0 ? { NODE_OPTIONS: preloads.map(name => `--require=${join(dir, name).replace(/\\/g, '/')}`).join(' ') } : {}),
+    ...(options.faults ? { FAULT_FILE: faultFile, RENAME_LOG: renameLog } : {}),
+  }
   if (options.faults) writeFileSync(join(dir, 'faults.cjs'), FAULT_PRELOAD)
+  if (options.lan) writeFileSync(join(dir, 'lan.cjs'), LAN_PRELOAD)
   const child = spawn(process.execPath, [script, '--serve-child'], {
     env: { ...process.env, ...nodeOptions, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: run },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -104,8 +116,8 @@ const startBoard = async (initial, options = {}) => {
     exited.then(code => reject(new Error(`the server exited with ${code}`)))
   })
   const port = Number(url.port), token = url.searchParams.get('t')
-  const call = (method, target, body) => new Promise((resolve, reject) => {
-    const headers = { host: `127.0.0.1:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }
+  const callAt = (port, host, token) => (method, target, body) => new Promise((resolve, reject) => {
+    const headers = { host: `${host}:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }
     const req = request({ host: '127.0.0.1', port, method, path: target, headers, agent: false }, res => {
       let data = ''
       res.setEncoding('utf8')
@@ -116,6 +128,14 @@ const startBoard = async (initial, options = {}) => {
     req.on('error', reject)
     req.end(body === undefined ? undefined : JSON.stringify(body))
   })
+  const call = callAt(port, '127.0.0.1', token)
+  // The page a phone opens on the local network: the board script opens it, and its requests go to its own address and token.
+  const lanCall = async (method, target, body) => {
+    const opened = await call('POST', '/api/lan', { address: LAN_ADDRESS })
+    assert.equal(opened.status, 200, opened.body)
+    const phone = new URL(opened.json().url)
+    return callAt(Number(phone.port), phone.hostname, phone.searchParams.get('t'))(method, target, body)
+  }
   const rowOf = async title => {
     const model = (await call('GET', '/api/board?shelves=all')).json().model
     return [...model.groups.flatMap(group => group.rows), ...model.stopped].find(row => row.title === title)
@@ -137,7 +157,7 @@ const startBoard = async (initial, options = {}) => {
     const model = (await call('GET', '/api/board?shelves=all')).json().model
     return [...model.groups.flatMap(group => group.rows), ...model.finished, ...model.recent, ...model.stopped].filter((row, at, all) => row.title === title && all.findIndex(one => one.key === row.key) === at)
   }
-  return { dir, path, call, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, close }
+  return { dir, path, call, lanCall, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, close }
 }
 const ended = (session, title) => `<!-- auto session=${session} agent=codex state=ended updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n- [ ] Finish synthetic report\n<!-- /auto session=${session} -->\n`
 
@@ -291,6 +311,51 @@ test('#2499: a selection within the 500-row limit whose long titles make it larg
     const pressed = await board.call('POST', '/api/archive-shown', { rows })
     assert.equal(pressed.status, 200, pressed.body)
     assert.ok(!readFileSync(board.path, 'utf8').includes('Only real row'), 'the real row was not archived')
+  } finally { await board.close() }
+})
+
+test('#2499: a 500-row selection under a long project heading, over 1 MB, is answered, and its rows move (Codex on #2534)', { timeout: 40_000 }, async () => {
+  const heading = `[alpha](https://example.com/${'a'.repeat(2200)})`
+  const board = await startBoard(`# Progress\n\n## ${heading}\n${ended('a1110001', 'Only real row')}\n`)
+  try {
+    const [real] = await twoRows(board, ['Only real row'])
+    // Every row's key repeats its project heading, so short titles under one long heading pass 1 MB.
+    const project = real.key.split('::')[0]
+    assert.ok(project.length > 2000, real.key.slice(0, 80))
+    const rows = [real, ...Array.from({ length: 499 }, (_, i) => ({ key: `${project}::Short title ${i}`, fp: 'f'.repeat(64) }))]
+    assert.ok(JSON.stringify({ rows }).length > 1024 * 1024, 'the selection is not larger than 1 MB')
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Only real row'), 'the real row was not archived')
+  } finally { await board.close() }
+})
+
+test('#2499: a selection larger than its budget is answered with a note, not a dropped connection, and nothing is written (Codex on #2534)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Only real row')}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const [real] = await twoRows(board, ['Only real row'])
+    const rows = [real, ...Array.from({ length: 499 }, (_, i) => ({ key: `alpha::${'x'.repeat(9000)} ${i}`, fp: 'f'.repeat(64) }))]
+    assert.ok(JSON.stringify({ rows }).length > 4 * 1024 * 1024, 'the selection is not larger than 4 MB')
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 413, pressed.body)
+    const note = pressed.json().note
+    assert.ok(typeof note === 'string' && note !== '' && !note.includes('500'), `the note does not say the selection is too large: ${note}`)
+    assert.equal(readFileSync(board.path, 'utf8'), before, 'a refused selection still wrote')
+  } finally { await board.close() }
+})
+
+test('#2499: the page on the local network keeps the 64 KB budget: a larger selection from it is refused with a note, and nothing is written (Codex on #2534)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Only real row')}\n`, { lan: true })
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const [real] = await twoRows(board, ['Only real row'])
+    const rows = [real, ...Array.from({ length: 499 }, (_, i) => ({ key: `alpha::${'Long synthetic finished task title '.repeat(4).slice(0, 120)} ${i}`, fp: 'f'.repeat(64) }))]
+    assert.ok(JSON.stringify({ rows }).length > 64 * 1024, 'the selection is not larger than 64 KB')
+    const pressed = await board.lanCall('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 413, pressed.body)
+    assert.ok(typeof pressed.json().note === 'string' && pressed.json().note !== '', 'no note for the page to show')
+    assert.equal(readFileSync(board.path, 'utf8'), before, 'a refused selection from the network page still wrote')
   } finally { await board.close() }
 })
 
