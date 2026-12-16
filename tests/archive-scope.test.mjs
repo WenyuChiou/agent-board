@@ -281,6 +281,19 @@ test('#2499: a selection over the 500-row limit is refused before anything is wr
   } finally { await board.close() }
 })
 
+test('#2499: a selection within the 500-row limit whose long titles make it larger than 64 KB is answered, and its rows move (Greptile on #2534)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Only real row')}\n`)
+  try {
+    const [real] = await twoRows(board, ['Only real row'])
+    // A row's key holds its task's title, so 500 rows of 120-character titles pass the 64 KB other requests are held to.
+    const rows = [real, ...Array.from({ length: 499 }, (_, i) => ({ key: `alpha::${'Long synthetic finished task title '.repeat(4).slice(0, 120)} ${i}`, fp: 'f'.repeat(64) }))]
+    assert.ok(JSON.stringify({ rows }).length > 64 * 1024, 'the selection is not larger than 64 KB')
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Only real row'), 'the real row was not archived')
+  } finally { await board.close() }
+})
+
 test('#2500: a block that holds other tasks is archived whole or not at all: its hand-kept tasks are not taken out one by one', () => {
   const out = takeManualDone(REGION, NOW, () => undefined, undefined, true)
   assert.deepEqual(out.entries, [])
