@@ -82,6 +82,8 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
+  // The rows a Done section shows, archived together under one Undo offer (#2499).
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -149,6 +151,16 @@ type Result = { ok: boolean; note: string }
 const isWindows = process.platform === 'win32'
 
 const MAX_BODY = 64 * 1024
+// The most rows one press of a Done section's archive icon takes (#2499).
+const ARCHIVE_SHOWN_LIMIT = 500
+// That press sends each row's key, which holds its project heading and task title, and fingerprint: 500 rows of ordinary
+// titles pass 64 KB, and short titles under one long heading pass 1 MB, so its body from the computer has a budget of its
+// own, 500 rows of about 8,000 characters each (Greptile and Codex on #2534). The page on the network keeps 64 KB. The
+// request is checked for its token before the body is read.
+const ARCHIVE_SHOWN_MAX_BODY = 4 * 1024 * 1024
+// A selection over its budget, up to this size, is read to its end and dropped, and the page is told why rather than
+// finding the board gone; a larger one is cut off.
+const ARCHIVE_SHOWN_DRAIN_MAX = 16 * 1024 * 1024
 // The page on the local network stops after this long without a request from it, so an
 // address a phone was given does not stay open for the page's whole life.
 const LAN_IDLE = 10 * 60 * 1000
@@ -365,21 +377,26 @@ const json = (res: ServerResponse, status: number, body: unknown): void => {
   res.end(JSON.stringify(body))
 }
 
-// A JSON object of at most 64 KB, or null.
-const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+// A JSON object of at most `max` bytes, or null. With `drainMax` above `max`, a body between the two is read to its end
+// and dropped, and the answer is 'large'; past `drainMax`, or past `max` without it, the request is cut off.
+const readBodyOf = (req: IncomingMessage, max: number, drainMax: number): Promise<Record<string, unknown> | null | 'large'> =>
   new Promise(resolve => {
     const chunks: Buffer[] = []
     let size = 0
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY) {
+      if (size > Math.max(max, drainMax)) {
         resolve(null)
         req.destroy()
         return
       }
-      chunks.push(chunk)
+      if (size <= max) chunks.push(chunk)
     })
     req.on('end', () => {
+      if (size > max) {
+        resolve('large')
+        return
+      }
       try {
         const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
         resolve(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null)
@@ -389,6 +406,10 @@ const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null>
     })
     req.on('error', () => resolve(null))
   })
+
+// A JSON object of at most 64 KB, or null.
+const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+  readBodyOf(req, MAX_BODY, MAX_BODY).then(body => (body === 'large' ? null : body))
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 
@@ -1275,7 +1296,9 @@ export const startServer = (o: ServeOptions): void => {
       }
       return json(res, 404, {})
     }
-    const body = await readBody(req)
+    // The Done archive press has a budget of its own, on the computer only, and one over it is told so (Codex on #2534).
+    const body = url.pathname === '/api/archive-shown' ? await readBodyOf(req, isLan ? MAX_BODY : ARCHIVE_SHOWN_MAX_BODY, ARCHIVE_SHOWN_DRAIN_MAX) : await readBody(req)
+    if (body === 'large') return json(res, 413, { ok: false, note: o.s.archiveShownTooLarge })
     if (body === null) return json(res, 400, {})
     if (url.pathname === '/api/open-link') {
       if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
@@ -1603,6 +1626,34 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/undo') {
         if (o.undo === undefined) return json(res, 409, { ok: false, note: o.s.undoNothing })
         const result = o.undo(text(body.token))
+        return json(res, result.ok ? 200 : 409, result)
+      }
+      if (url.pathname === '/api/archive-shown') {
+        if (o.archiveMany === undefined) return json(res, 400, { note: o.s.pressFailed })
+        // Only the rows the page drew, each checked against its fingerprint like a single Archive press.
+        // A selection over the limit is refused whole: nothing is written for a part of it.
+        const rows: unknown[] = Array.isArray(body.rows) ? body.rows : []
+        if (rows.length > ARCHIVE_SHOWN_LIMIT) return json(res, 413, { ok: false, note: o.s.archiveShownTooMany(ARCHIVE_SHOWN_LIMIT) })
+        // Every row is resolved once, against one look at the board, as a single press of its own; the press itself
+        // takes them together from the file in one write (#2499).
+        const view = o.view()
+        const items = boardItems(view, o.pending(), true, false, true)
+        const hidden = view.hidden.map(item => item.hideKey)
+        const actions: Array<Extract<BoardAction, { type: 'archive' }>> = []
+        const refusals: Array<{ title: string; note: string }> = []
+        const seen = new Set<string>()
+        for (const row of rows) {
+          const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
+          const key = text(one.key)
+          if (seen.has(key)) continue
+          seen.add(key)
+          const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
+          if (action.type === 'archive') { actions.push(action); continue }
+          const named = items.find(item => item.type === 'row' && item.row.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+        }
+        if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(actions, refusals)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {
