@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -107,7 +107,7 @@ const withSetup = (agent, check, setupArgs = home => []) => fixture(async f => {
   assert.equal(initial.state.setup.agents.some(one => one.agent === agent), false)
   const signs = {
     codex: '.codex', cursor: '.cursor', opencode: '.config/opencode', gemini: '.gemini', antigravity: '.gemini/antigravity',
-    grok: '.grok/sessions', muse: '.config/muse', hermes: '.hermes', openclaw: '.openclaw',
+    grok: '.grok/sessions', muse: '.config/muse', hermes: '.hermes', openclaw: '.openclaw', deepseek: '.dsh',
   }
   mkdirSync(join(f.home, signs[agent]), { recursive: true })
   const env = {
@@ -1482,6 +1482,54 @@ test("after setup 0.25.1 and a connect that updates its board script, setup's re
   assert.deepEqual(Object.keys(before).filter(file => !(file in after) && !setups.has(key(file))), [], "setup's removal takes no file of the person's")
   assert.deepEqual(Object.keys(before).filter(file => file in after && after[file] !== before[file] && key(file) !== key(saved.config ?? '')), [], "setup's removal changes no other file")
   assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
+}))
+
+// The record of an agent with no hook row (DeepSeek) can be the only one that lists setup's script and the shared skill (#2432).
+test("after setup 0.25.1 whose only record naming its board is DeepSeek's, a connect brings setup's script to the current build and setup's removal takes it", () => withSetup('deepseek', ({ f, run, setup, recordFile }) => {
+  // Codex is installed, but not through setup: its skill is the one setup wrote for DeepSeek.
+  mkdirSync(join(f.home, '.codex'), { recursive: true })
+  const { script, current, head } = setupBoard(f)
+  const skillFile = join(f.home, '.agents', 'skills', 'agent-board', 'SKILL.md')
+  const skill = readFileSync(skillFile, 'utf8')
+  assert.ok(skill.includes(script), "the skill runs setup's own script")
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  assert.ok(Object.keys(record.files).some(file => resolve(file).toLowerCase() === resolve(script).toLowerCase()), 'the DeepSeek record lists the script')
+  writeFileSync(recordFile, `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`)
+  const records = readdirSync(join(f.home, '.agent-board')).filter(name => /^install-.*\.json$/.test(name))
+  assert.deepEqual(records, ['install-deepseek.json'], "DeepSeek's is the only setup record")
+  const notes = join(f.home, '.agent-board', 'my-notes.txt')
+  writeFileSync(notes, 'the person\'s own file in setup\'s folder\n')
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  assert.equal(JSON.parse(readFileSync(recordFile, 'utf8')).files[script], digest(current), "DeepSeek's record names the new bytes")
+  assert.equal(readFileSync(skillFile, 'utf8'), skill, "setup's skill stays setup's")
+  assert.equal(output.state.owned[script], undefined, "the plugin does not take setup's script as its own")
+  const saved = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const key = file => resolve(file).toLowerCase()
+  // The config setup created for DeepSeek goes with it once nothing else is in it.
+  const setups = new Set([...Object.keys(saved.files), recordFile, join(f.home, '.dsh', 'cordis.patch.yml')].map(key))
+  const before = snapshot(f.home)
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+  const after = snapshot(f.home)
+  assert.deepEqual(Object.keys(before).filter(file => !(file in after) && !setups.has(key(file))), [], "setup's removal takes no file of the person's")
+  assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
+}))
+
+// The record is read before the agent's config folder is looked for: one that was moved or removed since setup still
+// leaves its record naming setup's script (#2432, SUPERD6's second point).
+test("after setup 0.25.1 for Codex whose config folder is gone since, a connect still brings setup's script to the current build", () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  writeFileSync(recordFile, `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`)
+  renameSync(join(f.home, '.codex'), join(f.home, '.codex-moved'))
+  run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  assert.equal(JSON.parse(readFileSync(recordFile, 'utf8')).files[script], digest(current), "Codex's record names the new bytes")
 }))
 
 test("a connect leaves setup's edited board script as it is and names it in one line", () => withSetup('codex', ({ f, run }) => {
