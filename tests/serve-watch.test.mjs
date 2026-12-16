@@ -922,7 +922,7 @@ test('serve: an answer still being written when its page closes does not hold th
       }
     })
     board.replace('Waking synthetic task')
-    await Promise.race([isQueued, pause(3000)])
+    assert.ok(await Promise.race([isQueued.then(() => true), pause(3000).then(() => false)]), 'no board answer was held')
     dropped.abort()
     await open
     board.looks.length = 0
@@ -933,6 +933,50 @@ test('serve: an answer still being written when its page closes does not hold th
     const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
     board.replace('Newer synthetic task')
     assert.ok(read.includes(true), `the task finished after the page closed during its answer was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally {
+    ServerResponse.prototype.end = realEnd
+    if (held !== null) clearTimeout(held)
+    await board.close()
+  }
+})
+
+test('serve: a board answer delivered after its page said it left does not hold the keep timer back, so a task finished after it left is read (#2529)', async () => {
+  // A closing tab says it left (/api/page-gone) while its last board answer is still being written; the write ends after,
+  // to a page already gone, so it starts no stand-down. The write is held 1.5 s as in the test above.
+  await clearOfMinute(9000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  const realEnd = ServerResponse.prototype.end
+  let held = null
+  try {
+    const { etag } = await board.ask()
+    const open = board.ask(etag)
+    // Past the stand-down counted from that request, so only the late answer could start a new one.
+    await pause(3500)
+    const isQueued = new Promise(done => {
+      ServerResponse.prototype.end = function (...args) {
+        if (this.req?.url?.startsWith('/api/board')) {
+          held = setTimeout(() => realEnd.apply(this, args), 1500)
+          done()
+          return this
+        }
+        return realEnd.apply(this, args)
+      }
+    })
+    board.replace('Waking synthetic task')
+    assert.ok(await Promise.race([isQueued.then(() => true), pause(3000).then(() => false)]), 'no board answer was held')
+    ServerResponse.prototype.end = realEnd
+    assert.equal((await board.post('/api/page-gone', {}, { 'x-board-page': 'p-watch' })).status, 200)
+    // The held answer reaches the page after it left.
+    assert.equal((await open).status, 200)
+    board.looks.length = 0
+    finished.length = 0
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page left was not read before the newer report: ${JSON.stringify(board.looks)}`)
   } finally {
     ServerResponse.prototype.end = realEnd
     if (held !== null) clearTimeout(held)
