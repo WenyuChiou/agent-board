@@ -13011,14 +13011,15 @@ const giveBackDaemon = (hub, thread) => {
 const giveBackOnDaemon = async hub => {
   const thread = giveBackThread(hub)
   const daemon = giveBackDaemon(hub, thread)
-  // reads: how many board reads each tick has made, by what it read.
-  const run = { thread, daemon, board: 'listed', reads: { listed: 0, ended: 0, unreadable: 0 } }
+  // reads: how many board reads each tick has made, by what it read. onError: a test's own look at the errors the receiver and
+  // its board connection report, such as a busy store's answer to a receipt.
+  const run = { thread, daemon, board: 'listed', reads: { listed: 0, ended: 0, unreadable: 0 }, onError: undefined }
   const threads = () => {
     run.reads[run.board] += 1
     if (run.board === 'unreadable') throw new Error('SYNTHETIC_BOARD_UNREADABLE')
     return run.board === 'listed' ? [thread] : []
   }
-  run.receiver = startCodexReceiver({ boardUrl: hub.address, threads, executable: daemon.executable, env: daemon.env, tickMs: 100, pollMs: codexPollMs, unloadMs: codexUnloadMs, unloadMarginMs: codexUnloadMs, clients: codexOneClient })
+  run.receiver = startCodexReceiver({ boardUrl: hub.address, threads, executable: daemon.executable, env: daemon.env, tickMs: 100, pollMs: codexPollMs, unloadMs: codexUnloadMs, unloadMarginMs: codexUnloadMs, clients: codexOneClient, onError: error => run.onError?.(error) })
   run.connection = await waitFor(() => hub.connection(thread))
   return run
 }
@@ -13310,21 +13311,23 @@ test('a give-back a busy store did not save is not followed by a refusal (#2487)
     assert.deepEqual(one.delivered, [])
   } finally { hub.hooks = {}; await one.client.close() }
   // The Codex daemon receiver, whose check fails on one listing and whose daemon lists the thread again from the next: it is still
-  // registered, and its checks pass again, when the busy store refuses the give-back. It starts nothing there, since the failed
-  // check marked that connection lost; its next tick lets the connection go, that goodbye puts the claim back in the queue, and its
-  // next connection starts the answer once.
+  // registered, and its checks pass again, after it has heard the busy store refuse the give-back. It starts nothing there, since
+  // the failed check marked that connection lost; its next tick lets the connection go, that goodbye puts the claim back in the
+  // queue, and its next connection starts the answer once.
   const run = await giveBackOnDaemon(hub)
   const daemonId = id + '-DAEMON'
   try {
-    let refused, pollAfter
+    // polls: each poll of the first connection the board answered, with what the board held then. heard: how many of them the
+    // board had answered when the receiver heard the busy store's 503 (its onError, MESSAGE_STORE_BUSY).
+    let refused, heard
+    const polls = []
+    run.onError = error => { if (error?.message === 'MESSAGE_STORE_BUSY' && heard === undefined) heard = polls.length }
     giveBackClaim(hub, daemonId, {
       during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.unlisted, '1') },
       before: async (action, body) => action === 'receipt' && body.id === daemonId && body.status === 'unsent' ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : undefined,
       after: async (action, body) => {
         if (action === 'receipt' && body.id === daemonId && refused === undefined) refused = { connection: hub.connection(run.thread)?.id, message: hub.message(daemonId) }
-        // A poll comes only after the connection's own check passed (message-client.mjs, poll): the first one the board answers
-        // after the refusal shows the check passing again on that connection, which still holds the claim.
-        else if (action === 'poll' && body.connection === run.connection.id && refused !== undefined && pollAfter === undefined) pollAfter = { message: hub.message(daemonId), starts: run.daemon.starts() }
+        else if (action === 'poll' && body.connection === run.connection.id) polls.push({ message: hub.message(daemonId), starts: run.daemon.starts() })
       },
     })
     giveBackSend(hub, run.connection.id, daemonId)
@@ -13333,10 +13336,14 @@ test('a give-back a busy store did not save is not followed by a refusal (#2487)
     assert.equal(refused.connection, run.connection.id)
     assert.equal(refused.message.status, 'uncertain')
     assert.equal(refused.message.target, run.connection.id)
-    await waitFor(() => pollAfter !== undefined)
-    assert.equal(pollAfter.message.status, 'uncertain')
-    assert.equal(pollAfter.message.target, run.connection.id)
-    assert.equal(pollAfter.starts, 0)
+    // A poll reaches the board only once the connection's check has passed, and a poll starts its check only after the poll before
+    // it has its answer (message-client.mjs, poll). The first poll the board answered after the receiver heard the 503 may have
+    // passed its check before that. The next one started its check once that answer was in, so after the 503, and passed it.
+    await waitFor(() => heard !== undefined && polls.length >= heard + 2)
+    const fresh = polls[heard + 1]
+    assert.equal(fresh.message.status, 'uncertain')
+    assert.equal(fresh.message.target, run.connection.id)
+    assert.equal(fresh.starts, 0)
     // Then the ticks read the board again.
     run.board = 'listed'
     await waitFor(() => ['acknowledged', 'rejected'].includes(hub.message(daemonId)?.status))

@@ -628,15 +628,20 @@ test('codex-cli-resume: a window closed while the daemon route holds the answer 
 const closingWindow = (f, name) => {
   const person = join(f.dir, 'person-' + name), unload = join(f.dir, 'unload-' + name)
   writeFileSync(person, '')
-  const closing = { d: f.daemon(name, { loaded: [THREAD], person, unloadOnList: unload }), board: 'listed', claimAt: -1 }
-  f.startDaemon(closing.d, { threads: () => { if (closing.board === 'unreadable') throw new Error('SYNTHETIC_BOARD_UNREADABLE'); return [THREAD] } })
+  // unreadable: how many of the daemon receiver's board reads failed.
+  const closing = { d: f.daemon(name, { loaded: [THREAD], person, unloadOnList: unload }), board: 'listed', claimAt: -1, unreadable: 0 }
+  f.startDaemon(closing.d, { threads: () => { if (closing.board === 'unreadable') { closing.unreadable += 1; throw new Error('SYNTHETIC_BOARD_UNREADABLE') } return [THREAD] } })
   // The daemon receiver has the answer: the person quits the window as its check asks for the listing, so the daemon unloads the
   // thread, tells the receiver, and then answers with no thread. The receiver lets the thread go on that notice, and its goodbye
-  // waits (in each test's hook) until the check's receipt has reached the board, which is where main's refusal lands.
-  closing.onClaim = (action, body, result, id) => {
+  // waits (in each test's hook) until the check's receipt has reached the board, which is where main's refusal lands. The poll's
+  // answer waits here until a tick has found the board unreadable: ticks run one at a time (codex-receiver.mjs, tick), so a listing
+  // an earlier tick had asked for has its answer by then, and the window closes on the listing the claim's check asks for.
+  closing.onClaim = async (action, body, result, id) => {
     if (action !== 'poll' || closing.claimAt >= 0 || !result?.messages?.some(one => one.id === id)) return
     closing.claimAt = f.seen.length - 1
     closing.board = 'unreadable'
+    const from = closing.unreadable
+    await waitFor(() => closing.unreadable > from, 10_000, 'a tick that found the board unreadable')
     writeFileSync(unload, '')
   }
   return closing
@@ -657,7 +662,7 @@ test('an answer taken as its Codex window closed goes back and runs once in the 
     if (action === 'poll' && card === null && shown?.status === 'queued' && shown.line === 'reopen' && shown.target === body.connection) card = messageStatus(shown, Date.now(), EN)?.line ?? ''
   }
   f.hooks.after = async (action, body, result) => {
-    closing.onClaim(action, body, result, id)
+    await closing.onClaim(action, body, result, id)
     if (action === 'receipt' && body.id === id && back === null) { back = { status: body.status, message: f.messageOf(id) }; closing.board = 'listed' }
   }
   f.send(conn, id)
@@ -703,7 +708,7 @@ test('an answer going back while the resume receiver takes its thread over runs 
     }
   }
   f.hooks.after = async (action, body, result) => {
-    closing.onClaim(action, body, result, id)
+    await closing.onClaim(action, body, result, id)
     if (action === 'receipt' && body.id === id && receiptAt < 0) receiptAt = f.seen.length - 1
   }
   f.send(conn, id)
