@@ -11260,6 +11260,34 @@ test('serve: with no page open, a read that could not keep a question is tried a
   } finally { await board.close() }
 })
 
+test('serve: with no page open, a question gone from an unchanged board when the server starts is retired, so the same words asked again are a new question (#2529)', { timeout: 90_000 }, async () => {
+  // A read retires a question that left progress.md only once the file held still for a second, which the first read
+  // after a start cannot know; with no page open and nothing changing, the keep timer must read once more.
+  const present = dir => {
+    try { return JSON.parse(readFileSync(join(dir, 'progress-questions.json'), 'utf8')).records.filter(record => record.words.includes('Redis or Memcached?') && record.isPresent).length } catch { return null }
+  }
+  const first = await page()
+  let kept
+  try {
+    // Two page reads a second apart record the question as on the board.
+    await first.rows()
+    await delay(1200)
+    await first.rows()
+    assert.equal(present(first.dir), 1, 'the question was not recorded as on the board')
+    kept = readdirSync(first.dir).filter(name => name.startsWith('progress-questions')).map(name => [name, readFileSync(join(first.dir, name))])
+  } finally { await first.close() }
+  // The step was removed while no server ran; the next server starts on that board, with no page open.
+  const second = await page('', {}, [], undefined, BOARD_SCRIPT, (dir, path) => {
+    for (const [name, bytes] of kept) writeFileSync(join(dir, name), bytes)
+    writeFileSync(path, readFileSync(path, 'utf8').replace('- [?] Redis or Memcached?\n', ''))
+  })
+  try {
+    assert.equal(present(second.dir), 1, 'the copied ledger did not hold the question')
+    for (let n = 0; n < 450 && present(second.dir) !== 0; n += 1) await delay(100)
+    assert.equal(present(second.dir), 0, 'a question gone from the board at the start stayed on it with no page open')
+  } finally { await second.close() }
+})
+
 test('question companion watch that drops events checks every stamp and rereads only a moved file, not the whole folder (#2530)', () => {
   const fixture = questionFilesFixture()
   const originalRead = fs.readFileSync

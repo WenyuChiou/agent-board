@@ -39,8 +39,9 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
-// `keepSettleMs` is the keep timer's follow-up wait; `shape` may change or refuse each read's view.
-const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+// `keepSettleMs` is the keep timer's follow-up wait, `keepPollMs` how long it stands down after a page's poll; `shape` may
+// change or refuse each read's view.
+const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -62,7 +63,7 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, shape = vie
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
-      ...(holdMs === undefined && keepMs === undefined && keepSettleMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }), ...(keepSettleMs === undefined ? {} : { keepSettleMs }) } }),
+      ...(holdMs === undefined && keepMs === undefined && keepSettleMs === undefined && keepPollMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }), ...(keepSettleMs === undefined ? {} : { keepSettleMs }), ...(keepPollMs === undefined ? {} : { keepPollMs }) } }),
       onReady: url => { resolve(url); return true },
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
     })
@@ -787,7 +788,8 @@ test('serve: with no page open, a changed board is read once, so its finished ta
 test('serve: while a page polls, the keep timer reads nothing, and it reads a changed board once the polls stop (#2529)', async () => {
   // A page that asks every few seconds without waiting (#254's poll) reads the board itself: a read of the keep timer
   // between its polls would cost what an idle poll must not, and race the page's own reads.
-  const board = await startBoard({ keepMs: 50, keepSettleMs: 400 })
+  // Polls 150 ms apart against a 1 s stand-down: a runner that stalls for most of a second still keeps them inside it.
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, keepPollMs: 1000 })
   try {
     for (let n = 0; n < 40 && board.reads === 0; n += 1) await pause(25)
     board.looks.length = 0
@@ -798,8 +800,26 @@ test('serve: while a page polls, the keep timer reads nothing, and it reads a ch
     }
     assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the keep timer read while the page polled: ${JSON.stringify(board.looks)}`)
     board.looks.length = 0
-    for (let n = 0; n < 40 && board.looks.length === 0; n += 1) await pause(25)
+    for (let n = 0; n < 120 && board.looks.length === 0; n += 1) await pause(25)
     assert.deepEqual(board.looks, [false], 'the board changed after the last poll and was not read once the polls stopped')
+  } finally { await board.close() }
+})
+
+test('serve: a page that stops polling leaves the keep timer to look within one poll\'s gap, so a task finished after the last poll is read before a newer report replaces it (#2529)', async () => {
+  // The stand-down after a poll is about the page's own gap between polls, not the settling wait: a report finished after
+  // the page closed and replaced a few seconds later must still be read in between.
+  const finished = []
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 8000, keepPollMs: 600, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  try {
+    assert.equal((await board.ask()).status, 200)
+    board.looks.length = 0
+    finished.length = 0
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(2500)
+    const atReplace = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(atReplace.includes(true), `the task finished after the last poll was not read before the newer report: ${JSON.stringify(board.looks)}`)
   } finally { await board.close() }
 })
 
