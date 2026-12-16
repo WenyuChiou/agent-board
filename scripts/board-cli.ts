@@ -1008,8 +1008,10 @@ const readBoardView = (source: string, now: number) => {
     }
   }
   // A writer that kept nothing this time says so: with no page open, the only copy of a question may be a report the next
-  // one replaces, so the server reads again rather than count this read as kept (#2529).
-  const isUnsaved = isQuestionWriter && questions === null
+  // one replaces, so the server reads again rather than count this read as kept (#2529). So does one that read progress.md
+  // before it had held still for a second, the first read after a start included: only a settled read retires a question
+  // that left the board, and the same words asked later would otherwise be taken for the old, perhaps hidden, one.
+  const isUnsaved = isQuestionWriter && (questions === null || (stat !== '' && projects.length > 0 && !isSettled))
   questions ??= observeWriterQuestions(lastQuestions, projects, null, answered, now, isSettled, 'preview', previewProofs ?? undefined, turns, [], frozen).ledger
   // A record that left the ledger while its capture is still pending (retired
   // in a later pass) stays visible until the flush lands, as a synchronous

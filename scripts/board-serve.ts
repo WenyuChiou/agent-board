@@ -130,7 +130,7 @@ export type ServeOptions = {
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
-  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number }
+  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number; keepPollMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
   // Wall clock override and one-use open-link lifetime override for tests.
@@ -179,6 +179,9 @@ const BOARD_KEEP_MS = 2000
 // is kept only once its last block settles (CUT_SETTLE_MS, 10 s, in hooks/blocks.ts), a question once the file held still,
 // and a read that failed or could not save is tried again at this pace.
 const BOARD_KEEP_SETTLE_MS = 12_000
+// A page that asks without waiting (#254's poll, every 3 s) reads the board itself, so the keep timer stands down this long
+// after its last request, then looks at once: a change after the polls stop is read within about one poll's gap.
+const BOARD_KEEP_POLL_MS = 4000
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -1755,14 +1758,18 @@ export const startServer = (o: ServeOptions): void => {
       // the page it opens, which reads the board itself (#2529).
       let keptStamp = boardStamp()
       let againAt = Date.now() + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)
-      const keep = (): void => {
+      // Each look returns when to look next.
+      const keep = (): number => {
         const now = Date.now()
-        // A waiting page reads the board itself when it changes, and so does one that polls: until the settling wait has
-        // passed since its last request, nothing here is read or even looked at.
-        if (waiters.size > 0 || now - boardAskedAt < (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)) return
+        const keepMs = o.boardTimes?.keepMs ?? BOARD_KEEP_MS
+        // A waiting page reads the board itself when it changes, and so does one that polls: until a poll's gap has passed
+        // since its last request, nothing here is read or even looked at, and the next look is when that gap ends.
+        if (waiters.size > 0) return keepMs
+        const pollLeft = boardAskedAt + (o.boardTimes?.keepPollMs ?? BOARD_KEEP_POLL_MS) - now
+        if (pollLeft > 0) return pollLeft
         const stamp = boardStamp()
         const isChanged = stamp !== keptStamp
-        if (!isChanged && (againAt === 0 || now < againAt)) return
+        if (!isChanged && (againAt === 0 || now < againAt)) return keepMs
         // Taken before the read, so a report written while it reads is read next time.
         keptStamp = stamp
         let isKept = false
@@ -1774,13 +1781,14 @@ export const startServer = (o: ServeOptions): void => {
           // Tried again below, as a read that could not save is.
         }
         againAt = isChanged || !isKept ? now + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS) : 0
+        return keepMs
       }
       // Each wait starts when a read ends, so a slow read is never followed at once by the next.
       const keepNext = (delay: number): void => {
         keepTimer = setTimeout(() => {
           if (isFinished) return
-          keep()
-          if (!isFinished) keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
+          const next = keep()
+          if (!isFinished) keepNext(next)
         }, delay)
       }
       keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
