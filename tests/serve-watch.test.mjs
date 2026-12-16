@@ -5,6 +5,7 @@
 // tests/e2e/l1-first-run.test.mjs.
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -893,6 +894,50 @@ test('serve: a page that leaves while its request waits does not hold the keep t
     board.replace('Newer synthetic task')
     assert.ok(read.includes(true), `the task finished after the page left was not read before the newer report: ${JSON.stringify(board.looks)}`)
   } finally { await board.close() }
+})
+
+test('serve: an answer still being written when its page closes does not hold the keep timer back, so a task finished after the page closed is read (#2529)', async () => {
+  // A board answer handed to a slow socket reaches the page only when its write ends; a tab that closes first got no
+  // board, so the stand-down counts from an answer delivered, not one queued. The write is held here as a busy machine
+  // or a slow network would hold it: the board's answers to /api/board are ended 1.5 s late, while this test runs.
+  await clearOfMinute(9000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  const realEnd = ServerResponse.prototype.end
+  let held = null
+  try {
+    const { etag } = await board.ask()
+    const dropped = new AbortController()
+    const open = board.ask(etag, { signal: dropped.signal }).catch(() => undefined)
+    // Past the stand-down counted from that request, so only the answer the change below brings could start a new one.
+    await pause(3500)
+    const isQueued = new Promise(done => {
+      ServerResponse.prototype.end = function (...args) {
+        if (this.req?.url?.startsWith('/api/board')) {
+          held = setTimeout(() => realEnd.apply(this, args), 1500)
+          done()
+          return this
+        }
+        return realEnd.apply(this, args)
+      }
+    })
+    board.replace('Waking synthetic task')
+    await Promise.race([isQueued, pause(3000)])
+    dropped.abort()
+    await open
+    board.looks.length = 0
+    finished.length = 0
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page closed during its answer was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally {
+    ServerResponse.prototype.end = realEnd
+    if (held !== null) clearTimeout(held)
+    await board.close()
+  }
 })
 
 test('serve: with no page open, the board on disk at the start is read after the settling wait, not at once, once more after a change settles, and again after a read that failed or could not save (#2529)', async () => {
