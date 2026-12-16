@@ -952,7 +952,11 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.equal(records.length, 1, `one address record holds ${address}`)
       token = new URL(JSON.parse(readFileSync(records[0], 'utf8')).url).searchParams.get('t')
       writeFileSync(records[0], '{ not a record')
-      const read = keptTree(home)
+      // The board keeps running here, and with no page open it reads the board on disk once its settling wait has
+      // passed (#2529), which records first sightings in progress-seen.json: the board's own write, not a removal.
+      const seen = join(home, '.agent-board', 'progress-seen.json')
+      const readAll = keptTree(home)
+      const read = () => Object.fromEntries(Object.entries(readAll()).filter(([file]) => file !== seen))
       const before = read()
       stoppedNothing(home, await removeYes(home), read, before)
       assert.equal(await answers(address), true, 'the board still runs')
