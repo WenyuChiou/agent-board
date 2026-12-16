@@ -1187,7 +1187,8 @@ export const startServer = (o: ServeOptions): void => {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
         boardAskedAt = Date.now()
-        res.once('close', () => { boardAskedAt = Date.now() })
+        // Only an answer sent counts: a request the page dropped (a closed tab's open request) answered nothing.
+        res.once('finish', () => { boardAskedAt = Date.now() })
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']

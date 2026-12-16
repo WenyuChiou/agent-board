@@ -3384,7 +3384,7 @@ export const LINES = [
 "        if (isReplaced)",
 "          return json(res, 200, SUPERSEDED);",
 "        boardAskedAt = Date.now();",
-"        res.once(\"close\", () => {",
+"        res.once(\"finish\", () => {",
 "          boardAskedAt = Date.now();",
 "        });",
 "        const ifNoneMatch = req.headers[\"if-none-match\"];",
