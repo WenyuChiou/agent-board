@@ -784,6 +784,25 @@ test('serve: with no page open, a changed board is read once, so its finished ta
   } finally { await board.close() }
 })
 
+test('serve: while a page polls, the keep timer reads nothing, and it reads a changed board once the polls stop (#2529)', async () => {
+  // A page that asks every few seconds without waiting (#254's poll) reads the board itself: a read of the keep timer
+  // between its polls would cost what an idle poll must not, and race the page's own reads.
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400 })
+  try {
+    for (let n = 0; n < 40 && board.reads === 0; n += 1) await pause(25)
+    board.looks.length = 0
+    for (let n = 0; n < 6; n += 1) {
+      assert.equal((await board.ask()).status, 200)
+      board.replace(`Polled synthetic task ${n}`)
+      await pause(150)
+    }
+    assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the keep timer read while the page polled: ${JSON.stringify(board.looks)}`)
+    board.looks.length = 0
+    for (let n = 0; n < 40 && board.looks.length === 0; n += 1) await pause(25)
+    assert.deepEqual(board.looks, [false], 'the board changed after the last poll and was not read once the polls stopped')
+  } finally { await board.close() }
+})
+
 test('serve: with no page open, the board on disk at the start is read after the settling wait, not at once, once more after a change settles, and again after a read that failed or could not save (#2529)', async () => {
   // A finished task already on disk when the server starts is kept too, but not at once: a cold read of a large home
   // takes seconds and would hold up the command's request for its link. A report still being written is kept only once
