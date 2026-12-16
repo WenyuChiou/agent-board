@@ -1762,6 +1762,43 @@ test("a connect changes only the script's hash in setup's record, and changes no
   assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
 }))
 
+// Windows finds a path in any letter case: a setup run with `--home` spelled in other case records the script that way,
+// and the hash moves under that spelling, the one setup's removal looks up (#2432).
+test("on Windows a connect brings setup's script to the current build when setup's record spells its path in other letter case", { skip: process.platform === 'win32' ? false : 'only Windows paths ignore letter case' }, () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const spelled = script.toUpperCase()
+  const files = Object.fromEntries(Object.entries(record.files).map(([file, hash]) => file === script ? [spelled, digest(old)] : [file, hash]))
+  assert.ok(spelled in files, "the record lists the script")
+  const written = `${JSON.stringify({ ...record, files }, null, 2)}\n`
+  writeFileSync(script, old)
+  writeFileSync(recordFile, written)
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  const entry = text => `${JSON.stringify(spelled)}: ${JSON.stringify(digest(text))}`
+  assert.equal(readFileSync(recordFile, 'utf8'), written.replace(entry(old), entry(current)), "only the hash changes, under the record's own spelling")
+  assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
+// A progress.md the person picked by hand in setup's settings line is theirs: it stays, and only the build changes. The
+// record names the bytes setup wrote, not the edited ones, so it stays as it is, and setup's removal leaves the script as
+// it did before the connect (#2432).
+test("a connect keeps the progress.md the person set by hand in setup's board script and brings the rest to the current build", () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, head, body } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const written = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`
+  writeFileSync(recordFile, written)
+  const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  const line = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, path: join(f.home, 'notes', 'progress.md') })}\n`
+  writeFileSync(script, line + taggedBoard(...SETUP_0_25_1))
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(line + body), 'the hand-set progress.md stays, with the current build')
+  assert.equal(readFileSync(recordFile, 'utf8'), written, "setup's record stays on the bytes setup wrote")
+  assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
 const waitFor = async file => {
   const until = Date.now() + 8000
   while (!existsSync(file)) {
