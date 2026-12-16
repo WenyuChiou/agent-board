@@ -11251,6 +11251,110 @@ test('question companion polls reuse filename validation until a listed name lea
   } finally { fixture.end() }
 })
 
+test('serve: with no page open, a finished task on disk when the server starts, and one written later, reach the journal before a newer report replaces them (#2529)', async () => {
+  const board = await page()
+  try {
+    // No page request is made: only the server's own keep timer reads the board.
+    // Only a saved journal counts: the server writes a temporary file first and renames it (Codex round 12 note).
+    const journal = () => {
+      const name = readdirSync(board.dir).find(one => /-journal-\d{4}-\d{2}(-\d+)?\.md$/.test(one))
+      try { return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8') } catch { return '' }
+    }
+    const until = async (words, label, tries = 150) => {
+      for (let n = 0; n < tries && !journal().includes(words); n += 1) await delay(100)
+      assert.ok(journal().includes(words), `${label}: ${journal() || '(no journal)'}`)
+    }
+    // Read once the server's 12 s settling wait has passed, not at once.
+    await until('Fix the broken links', 'the finished task on disk at start reached the journal', 300)
+    const before = readFileSync(board.path, 'utf8')
+    const recent = new Date(Date.now() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    writeFileSync(board.path, `${before}\n## release-notes\n<!-- auto session=d4e5f6a7 agent=codex state=done updated=${recent} -->\n### Write the notes\n- [x] Draft them\n<!-- /auto session=d4e5f6a7 -->\n`)
+    await until('Write the notes', 'a finished task written later reached the journal')
+    // The newer report that replaces it leaves the journal as it was.
+    writeFileSync(board.path, before)
+    await delay(3000)
+    assert.ok(journal().includes('Write the notes') && journal().includes('Fix the broken links'))
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a read that could not keep a question is tried again after the companion is repaired, though progress.md and the inbox never changed (#2529)', async () => {
+  // A folder named as a question capture makes every read of the capture files fail, and kept nothing; taking it away
+  // changes neither progress.md nor the inbox folder, so only the keep timer's retry keeps the question.
+  const blocker = dir => join(dir, `progress-questions-source-${'0'.repeat(64)}.json`)
+  const board = await page('', {}, [], undefined, BOARD_SCRIPT, dir => mkdirSync(blocker(dir)))
+  try {
+    const kept = () => readdirSync(board.dir).filter(name => name.includes('-questions-source-')).some(name => {
+      try { return readFileSync(join(board.dir, name), 'utf8').includes('Redis or Memcached?') } catch { return false }
+    })
+    // The first read comes after the server's 12 s settling wait and fails to keep the question.
+    await delay(15_000)
+    assert.equal(kept(), false, 'the question was kept while its companion could not be read')
+    rmdirSync(blocker(board.dir))
+    for (let n = 0; n < 250 && !kept(); n += 1) await delay(100)
+    assert.ok(kept(), 'the question was never kept once its companion could be read again')
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a question gone from an unchanged board when the server starts is retired, so the same words asked again are a new question (#2529)', { timeout: 90_000 }, async () => {
+  // A read retires a question that left progress.md only once the file held still for a second, which the first read
+  // after a start cannot know; with no page open and nothing changing, the keep timer must read once more.
+  const present = dir => {
+    try { return JSON.parse(readFileSync(join(dir, 'progress-questions.json'), 'utf8')).records.filter(record => record.words.includes('Redis or Memcached?') && record.isPresent).length } catch { return null }
+  }
+  const first = await page()
+  let kept
+  try {
+    // Two page reads a second apart record the question as on the board.
+    await first.rows()
+    await delay(1200)
+    await first.rows()
+    assert.equal(present(first.dir), 1, 'the question was not recorded as on the board')
+    kept = readdirSync(first.dir).filter(name => name.startsWith('progress-questions')).map(name => [name, readFileSync(join(first.dir, name))])
+  } finally { await first.close() }
+  // The step was removed while no server ran; the next server starts on that board, with no page open.
+  const second = await page('', {}, [], undefined, BOARD_SCRIPT, (dir, path) => {
+    for (const [name, bytes] of kept) writeFileSync(join(dir, name), bytes)
+    writeFileSync(path, readFileSync(path, 'utf8').replace('- [?] Redis or Memcached?\n', ''))
+  })
+  try {
+    assert.equal(present(second.dir), 1, 'the copied ledger did not hold the question')
+    for (let n = 0; n < 450 && present(second.dir) !== 0; n += 1) await delay(100)
+    assert.equal(present(second.dir), 0, 'a question gone from the board at the start stayed on it with no page open')
+  } finally { await second.close() }
+})
+
+test('question companion watch that drops events checks every stamp and rereads only a moved file, not the whole folder (#2530)', () => {
+  const fixture = questionFilesFixture()
+  const originalRead = fs.readFileSync
+  const opened = []
+  fs.readFileSync = (...args) => {
+    if (String(args[0]).startsWith(fixture.directory)) opened.push(String(args[0]))
+    return originalRead(...args)
+  }
+  syncBuiltinESMExports()
+  try {
+    const names = ['first kept question', 'second kept question', 'third kept question'].map(text => fixture.add(text))
+    const first = fixture.reader.read(false)
+    assert.equal(first.length, 3)
+    assert.equal(opened.length, 3)
+    // Windows reports a change with no name when the watch buffer overflowed.
+    fixture.watchers[0].changed(null)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false), first)
+    assert.deepEqual(opened, [], 'a read after dropped events reopened files whose stamp did not move')
+    fixture.watchers[0].changed(null)
+    const moved = join(fixture.directory, names[1])
+    utimesSync(moved, 5, 5)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false).length, 3)
+    assert.deepEqual(opened, [moved], 'only the file whose stamp moved is read again')
+  } finally {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+    fixture.end()
+  }
+})
+
 test('question companion hints reread a changed file even when its size and modification time stay fixed', () => {
   const fixture = questionFilesFixture()
   try {

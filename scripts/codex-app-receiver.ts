@@ -88,7 +88,7 @@ export const isDaemonsThread = (daemon: { attached: () => string[]; isListed: (i
 type Attached = Awaited<ReturnType<ReturnType<typeof boardClient>['attach']>>
 
 export const startCodexAppReceiver = ({
-  boardUrl, sessions, stateOf, isTaken = () => false, executable, client,
+  boardUrl, sessions, stateOf, isTaken = () => false, hasWaiting = () => true, executable, client,
   tickMs = TICK_MS, retryMs = RETRY_MS, pollMs = 2000, maxWaitMs = MAX_RESUME_WAIT, giveBackWaitMs = GIVE_BACK_WAIT_MS,
   // A clock that never goes back, as the daemon receiver's.
   now = () => performance.now(), run = runBackgroundProcess, env = process.env, codexHome, onError = () => undefined,
@@ -104,6 +104,9 @@ export const startCodexAppReceiver = ({
   stateOf: (id: string) => RowState | undefined
   // A conversation the daemon receiver is attached to: that one has it, and two connections would contest the card.
   isTaken?: (id: string) => boolean
+  // Whether the board holds a message for a conversation that is not finished. With none, a poll is answered before the
+  // board is read for the conversation's state, a read of the whole board (idle CPU); none given reads it at every poll.
+  hasWaiting?: (id: string) => boolean
   executable: string
   client?: Pick<ReturnType<typeof boardClient>, 'attach'>
   tickMs?: number
@@ -173,7 +176,7 @@ export const startCodexAppReceiver = ({
       agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
       // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
-      canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
+      canReceive: async () => hasWaiting(id) && !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>, held: () => Promise<unknown>) => {
         const dir = listed.get(id)
         // Never mid-turn (limit 3): a conversation the board no longer reads as idle, or one this receiver is running, gets

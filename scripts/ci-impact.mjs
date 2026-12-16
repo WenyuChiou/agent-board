@@ -217,7 +217,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   'tests/page-one-use-open.test.mjs': 150_000, // slowest 79.7 s
   // Grew with #1881's test of the 20 s clock (#1843), which waits the real 20 s: 56.6 s on Windows Node 24 (run
   // 45763999753), over the 42 s line of the 60 s default. By the rule of #1715: 56.6 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/serve-watch.test.mjs': 110_000, // slowest 56.6 s
+  // Grew with #2532's keep timer tests (#2529), which wait out real stand-downs and settling reads: 79.0 s on Windows Node 24
+  // (run 49694492441), over the 77 s line of 110 s. By the rule of #1715: 79.0 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/serve-watch.test.mjs': 150_000, // slowest 79.0 s
   // Grew with #2081's agy hold tests (#2045): 43.8 s on Windows Node 24 (run 46568697042), over the 42 s line of the 60 s
   // default. By the rule of #1715: 43.8 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2045's long-hold tests (StopHold): 83.7 s on Windows Node 24 (run 46976103358), over the 59.5 s line of 85 s.
