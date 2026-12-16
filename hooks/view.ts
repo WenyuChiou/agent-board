@@ -283,6 +283,9 @@ export type View = {
   now: number
   warning?: string
   isSharedLockBlocked?: true
+  // A board script read that kept no copy of the questions it found (a companion file could not be read, or the board
+  // had not settled): the server's keep timer reads again instead of counting the board as kept (#2529).
+  isUnsaved?: true
   // The finished hand-kept tasks Clean up can archive (#464).
   details?: string
   // Due finished tasks make Clean up available on the page and pane.

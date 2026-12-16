@@ -944,6 +944,12 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   test('terminal remove removes nothing while the board\'s address record cannot be read', () => removeHome('setup-remove-2146-unread-', async ({ home }) => {
+    // With no page open the board reads the board on disk once its settling wait has passed (#2529), and that read
+    // records first sightings in progress-seen.json. Its record is here already, for the one task and the sweep's
+    // start, so the read finds nothing new and writes nothing, and the whole tree is compared.
+    const sha = text => createHash('sha256').update(text).digest('hex')
+    const since = Date.now() - 60_000
+    writeFileSync(join(home, '.agent-board', 'progress-seen.json'), `${JSON.stringify({ seen: { [sha('hand-kept-sweep-armed')]: since, [sha(JSON.stringify(['Home', 'Keep this task', [['todo', 'A step']]]))]: since } }, null, 2)}\n`)
     const address = await serveBoard(home, makeEnv(home))
     let token = ''
     try {

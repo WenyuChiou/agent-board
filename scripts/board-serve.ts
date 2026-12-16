@@ -4,7 +4,7 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -132,7 +132,7 @@ export type ServeOptions = {
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
-  boardTimes?: { holdMs?: number; fallbackMs?: number }
+  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number; keepPollMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
   // Wall clock override and one-use open-link lifetime override for tests.
@@ -183,6 +183,18 @@ const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
+// With no page waiting, progress.md and the inbox folder are stat-ed this often (no file is read), and the board is read
+// once after either changed (#2529): the board's own reading journals a finished task and keeps a question's words before
+// a newer report replaces them, which the receivers' polls used to do every 2 s whether or not anything changed.
+const BOARD_KEEP_MS = 2000
+// After a read for a change, the board is read once more when nothing changed for this long: a report still being written
+// is kept only once its last block settles (CUT_SETTLE_MS, 10 s, in hooks/blocks.ts), a question once the file held still,
+// and a read that failed or could not save is tried again at this pace.
+const BOARD_KEEP_SETTLE_MS = 12_000
+// A page that asks without waiting (#254's poll: 3 s after each answer) reads the board itself, so the keep timer stands
+// down this long after the last answer, then looks at once: a change after the polls stop is read within about one poll's
+// gap, and a slow answer does not cut the stand-down short before the next poll.
+const BOARD_KEEP_POLL_MS = 3500
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -457,6 +469,10 @@ export const startServer = (o: ServeOptions): void => {
   let wakeTimer: ReturnType<typeof setTimeout> | null = null
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
+  let keepTimer: ReturnType<typeof setTimeout> | null = null
+  // When a page last asked for the board, or was last answered: a page that polls reads the board itself, so the keep timer
+  // stands down (#2529).
+  let boardAskedAt = 0
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
     if (wakeTimer !== null || waiters.size === 0) return
@@ -850,6 +866,7 @@ export const startServer = (o: ServeOptions): void => {
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
+    if (keepTimer !== null) clearTimeout(keepTimer)
     clearDeadline()
     server.close()
     server.closeAllConnections()
@@ -1190,6 +1207,7 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
+        boardAskedAt = Date.now()
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1235,11 +1253,24 @@ export const startServer = (o: ServeOptions): void => {
             return true
           }
         }
+        // The keep timer's stand-down counts from the request and from an answer of the board the page received: one
+        // whose write ended. A request the page dropped (a closed tab's open request) answered nothing, one told the page
+        // moved or left (as /api/page-gone does to a closing tab's) read no board, a board answer still being written
+        // when the tab closed reached no page, and one whose write ended after the page said it left reached a page that
+        // asks no more, so none of them holds the timer back (Codex rounds 6 to 9).
+        let isBoardAnswer = false
+        const askingPage = isLan ? '' : pageIdOf(req.headers)
+        res.once('finish', () => { if (isBoardAnswer && (askingPage === '' || !isRetiredPage(askingPage))) boardAskedAt = Date.now() })
+        const answerBoard = (isLast: boolean): boolean => {
+          const isAnswered = answer(isLast)
+          if (isAnswered) isBoardAnswer = true
+          return isAnswered
+        }
         // Only a page that holds the board it would be answered with waits; the terminal board and scripts never do.
         const wantsWait = req.headers['x-board-wait'] === '1' && ifNoneMatch !== undefined && !isStopping
-        if (answer(!wantsWait)) return
+        if (answerBoard(!wantsWait)) return
         const waitingNow = Date.now()
-        holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answer(false), () => answer(true))
+        holdBoard(res, { id: askingPage, secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answerBoard(false), () => answerBoard(true))
         return
       }
       // One item whole, by its key, when the page opens it (#2143): the list carries one line of its notes.
@@ -1783,6 +1814,50 @@ export const startServer = (o: ServeOptions): void => {
     messaging.markPublished()
     if (o.watch !== undefined) {
       const { progress, inbox, fs, isOwn } = o.watch
+      // With no page waiting, the keep timer stats progress.md and the inbox folder (no file is read) and reads the board
+      // once after either changed (#2529). It does not follow the watch: the companion files other sessions write every
+      // second (progress-page-state*.json) are changes to a page but not to what a reading keeps.
+      const stampOf = (file: string): string => { try { const one = statSync(file); return `${one.ino}:${one.size}:${one.mtimeMs}` } catch (error) { return `none:${(error as NodeJS.ErrnoException).code ?? ''}` } }
+      const boardStamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
+      // The board on disk at the start is read once the settling wait has passed, as after a change: a finished task already
+      // there is kept too, but a cold read of a large home (seconds) never holds up the command's request for its link or
+      // the page it opens, which reads the board itself (#2529).
+      let keptStamp = boardStamp()
+      let againAt = Date.now() + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)
+      // Each look returns when to look next.
+      const keep = (): number => {
+        const now = Date.now()
+        const keepMs = o.boardTimes?.keepMs ?? BOARD_KEEP_MS
+        // A waiting page reads the board itself when it changes, and so does one that polls: until a poll's gap has passed
+        // since its last answer, nothing here is read or even looked at, and the next look is when that gap ends.
+        if (waiters.size > 0) return keepMs
+        const pollLeft = boardAskedAt + (o.boardTimes?.keepPollMs ?? BOARD_KEEP_POLL_MS) - now
+        if (pollLeft > 0) return pollLeft
+        const stamp = boardStamp()
+        const isChanged = stamp !== keptStamp
+        if (!isChanged && (againAt === 0 || now < againAt)) return keepMs
+        // Taken before the read, so a report written while it reads is read next time.
+        keptStamp = stamp
+        let isKept = false
+        try {
+          // A fresh read, not the idle poll's kept copies: a file written after their last look could be missing (#254).
+          const shown = o.view()
+          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true && shown.isUnsaved !== true
+        } catch {
+          // Tried again below, as a read that could not save is.
+        }
+        againAt = isChanged || !isKept ? now + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS) : 0
+        return keepMs
+      }
+      // Each wait starts when a read ends, so a slow read is never followed at once by the next.
+      const keepNext = (delay: number): void => {
+        keepTimer = setTimeout(() => {
+          if (isFinished) return
+          const next = keep()
+          if (!isFinished) keepNext(next)
+        }, delay)
+      }
+      keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
@@ -1831,6 +1906,8 @@ export const startServer = (o: ServeOptions): void => {
           // The Codex home the conversations were found in, so their runs resume from it too.
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          // A conversation with no message waiting is not read from the board at each poll (idle CPU).
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           // The daemon receiver has a conversation it is attached to; two connections would contest its card.
           isTaken: id => codexReceiver?.attached().includes(id) === true,
         })
@@ -1842,6 +1919,7 @@ export const startServer = (o: ServeOptions): void => {
           boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           isTaken: id => isDaemonsThread(codexReceiver, id),
         })
         process.once('exit', () => codexCliReceiver?.kill())
@@ -1852,6 +1930,7 @@ export const startServer = (o: ServeOptions): void => {
       openclawReceiver = startOpenclawReceiver({
         boardUrl: url, executable, sessions, openclawHome: home, ...(stateDir === undefined ? {} : { stateDir }),
         stateOf: id => sessionState(o.view(), 'openclaw', id),
+        hasWaiting: id => messaging.hasWaitingFor('openclaw', id),
       })
       process.once('exit', () => openclawReceiver?.kill())
     }
