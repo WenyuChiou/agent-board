@@ -11255,9 +11255,10 @@ test('serve: with no page open, a finished task on disk when the server starts, 
   const board = await page()
   try {
     // No page request is made: only the server's own keep timer reads the board.
+    // Only a saved journal counts: the server writes a temporary file first and renames it (Codex round 12 note).
     const journal = () => {
-      const name = readdirSync(board.dir).find(one => one.includes('-journal-'))
-      return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8')
+      const name = readdirSync(board.dir).find(one => /-journal-\d{4}-\d{2}(-\d+)?\.md$/.test(one))
+      try { return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8') } catch { return '' }
     }
     const until = async (words, label, tries = 150) => {
       for (let n = 0; n < tries && !journal().includes(words); n += 1) await delay(100)
