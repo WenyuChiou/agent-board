@@ -179,9 +179,10 @@ const BOARD_KEEP_MS = 2000
 // is kept only once its last block settles (CUT_SETTLE_MS, 10 s, in hooks/blocks.ts), a question once the file held still,
 // and a read that failed or could not save is tried again at this pace.
 const BOARD_KEEP_SETTLE_MS = 12_000
-// A page that asks without waiting (#254's poll, every 3 s) reads the board itself, so the keep timer stands down this long
-// after its last request, then looks at once: a change after the polls stop is read within about one poll's gap.
-const BOARD_KEEP_POLL_MS = 4000
+// A page that asks without waiting (#254's poll: 3 s after each answer) reads the board itself, so the keep timer stands
+// down this long after the last answer, then looks at once: a change after the polls stop is read within about one poll's
+// gap, and a slow answer does not cut the stand-down short before the next poll.
+const BOARD_KEEP_POLL_MS = 3500
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -448,7 +449,8 @@ export const startServer = (o: ServeOptions): void => {
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
   let keepTimer: ReturnType<typeof setTimeout> | null = null
-  // When a page last asked for the board: a page that polls reads the board itself, so the keep timer stands down (#2529).
+  // When a page last asked for the board, or was last answered: a page that polls reads the board itself, so the keep timer
+  // stands down (#2529).
   let boardAskedAt = 0
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
@@ -1185,6 +1187,7 @@ export const startServer = (o: ServeOptions): void => {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
         boardAskedAt = Date.now()
+        res.once('close', () => { boardAskedAt = Date.now() })
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1763,7 +1766,7 @@ export const startServer = (o: ServeOptions): void => {
         const now = Date.now()
         const keepMs = o.boardTimes?.keepMs ?? BOARD_KEEP_MS
         // A waiting page reads the board itself when it changes, and so does one that polls: until a poll's gap has passed
-        // since its last request, nothing here is read or even looked at, and the next look is when that gap ends.
+        // since its last answer, nothing here is read or even looked at, and the next look is when that gap ends.
         if (waiters.size > 0) return keepMs
         const pollLeft = boardAskedAt + (o.boardTimes?.keepPollMs ?? BOARD_KEEP_POLL_MS) - now
         if (pollLeft > 0) return pollLeft
