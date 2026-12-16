@@ -228,6 +228,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Grew with #2060's slow-board hold tests (two late-board waits raised to 1.9 s plus new tests): 43.7 s on Windows Node 24
   // (run 46985641448), over the 42 s line of the 60 s default. By the rule of #1715: 43.7 x 1.3 / 0.7, rounded up to five seconds.
   'tests/grok-stop-hold.test.mjs': 85_000, // slowest 43.7 s
+  // Grew with #2512's archive and Undo case table (44 tests, most start the board server): 51.7 s on Windows Node 24 (run
+  // 49532042487), over the 42 s line of the 60 s default. By the rule of #1715: 51.7 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/archive-scope.test.mjs': 100_000, // slowest 51.7 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 

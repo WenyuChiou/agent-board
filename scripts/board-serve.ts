@@ -82,6 +82,8 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
+  // The rows a Done section shows, archived together under one Undo offer (#2499).
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -149,6 +151,8 @@ type Result = { ok: boolean; note: string }
 const isWindows = process.platform === 'win32'
 
 const MAX_BODY = 64 * 1024
+// The most rows one press of a Done section's archive icon takes (#2499).
+const ARCHIVE_SHOWN_LIMIT = 500
 // The page on the local network stops after this long without a request from it, so an
 // address a phone was given does not stay open for the page's whole life.
 const LAN_IDLE = 10 * 60 * 1000
@@ -1603,6 +1607,34 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/undo') {
         if (o.undo === undefined) return json(res, 409, { ok: false, note: o.s.undoNothing })
         const result = o.undo(text(body.token))
+        return json(res, result.ok ? 200 : 409, result)
+      }
+      if (url.pathname === '/api/archive-shown') {
+        if (o.archiveMany === undefined) return json(res, 400, { note: o.s.pressFailed })
+        // Only the rows the page drew, each checked against its fingerprint like a single Archive press.
+        // A selection over the limit is refused whole: nothing is written for a part of it.
+        const rows: unknown[] = Array.isArray(body.rows) ? body.rows : []
+        if (rows.length > ARCHIVE_SHOWN_LIMIT) return json(res, 413, { ok: false, note: o.s.archiveShownTooMany(ARCHIVE_SHOWN_LIMIT) })
+        // Every row is resolved once, against one look at the board, as a single press of its own; the press itself
+        // takes them together from the file in one write (#2499).
+        const view = o.view()
+        const items = boardItems(view, o.pending(), true, false, true)
+        const hidden = view.hidden.map(item => item.hideKey)
+        const actions: Array<Extract<BoardAction, { type: 'archive' }>> = []
+        const refusals: Array<{ title: string; note: string }> = []
+        const seen = new Set<string>()
+        for (const row of rows) {
+          const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
+          const key = text(one.key)
+          if (seen.has(key)) continue
+          seen.add(key)
+          const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
+          if (action.type === 'archive') { actions.push(action); continue }
+          const named = items.find(item => item.type === 'row' && item.row.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+        }
+        if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(actions, refusals)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {
