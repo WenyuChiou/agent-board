@@ -1518,6 +1518,21 @@ test("after setup 0.25.1 whose only record naming its board is DeepSeek's, a con
   assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
 }))
 
+// A record that cannot be read can be the only one naming setup's script: the connect names it rather than say nothing
+// while Codex still runs the older board (#2432, Greptile's review).
+test("after setup 0.25.1 whose only record naming its board is DeepSeek's, a connect that cannot read that record names it and leaves the script", () => withSetup('deepseek', ({ f, run, recordFile }) => {
+  const { script, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  // A folder in the record's place: it exists, and reading it fails on every system.
+  renameSync(recordFile, `${recordFile}.moved`)
+  mkdirSync(recordFile)
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(old), "setup's script stays as it was")
+  const named = output.result.problems.filter(problem => problem.args?.includes(recordFile))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`unreadable:${recordFile}`, 'connectBoardReadFailed']])
+}))
+
 // The record is read before the agent's config folder is looked for: one that was moved or removed since setup still
 // leaves its record naming setup's script (#2432, SUPERD6's second point).
 test("after setup 0.25.1 for Codex whose config folder is gone since, a connect still brings setup's script to the current build", () => withSetup('codex', ({ f, run, recordFile }) => {
