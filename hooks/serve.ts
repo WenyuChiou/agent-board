@@ -1,7 +1,7 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
@@ -1392,7 +1392,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
-  'archiveNow', 'cleanUp', 'stoppedCount',
+  'archiveNow', 'archiveGone', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
@@ -1406,7 +1406,7 @@ const PAGE_WORDS = [
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
-  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
+  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
@@ -5349,7 +5349,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function doneExtra() {
     var wrap = el('div', 'done-acts');
-    var archiveBtn = button('', function () { tidyBoard('recent', '/api/tidy'); }, 'icon-btn done-archive-btn');
+    var archiveBtn = button('', archiveShown, 'icon-btn done-archive-btn');
     archiveBtn.setAttribute('aria-label', w('archiveNow'));
     archiveBtn.setAttribute('title', w('archiveNow'));
     var archiveSvg = cloneIcon('archive-icon');
@@ -5398,7 +5398,25 @@ const PAGE_SCRIPT = String.raw`
     add(box, head, add(fold, add(el('div', 'fold-in'), body)));
     return box;
   }
-  // Archive now moves every finished task at once; Clean up runs the sweep --tidy runs.
+  // The Done icon archives the rows the section shows under the project, agent and search now on (#2499), and offers Undo.
+  function archiveShown() {
+    var rows = [];
+    pg.lis.forEach(function (one) {
+      var row = one.list === 'done' && one.show ? source(one.ref) : null;
+      if (row && row.canArchive && row.fp) rows.push({ key: row.key || one.ref.key, fp: row.fp });
+    });
+    if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
+    say(w('pressPending'), '', 'recent');
+    call('/api/archive-shown', { rows: rows }).then(function (data) {
+      var offer = data.ok && data.canUndo && data.undoToken;
+      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'recent', undefined, undefined, undefined, offer ? 'recent' : undefined, offer ? data.undoToken : undefined);
+      refresh();
+    }, function () {
+      say(w('serveOffline'), 'alert', 'recent');
+      unreachable();
+    });
+  }
+  // Clean up runs the sweep --tidy runs.
   function tidyBoard(key, route) {
     say(w('pressPending'), '', key);
     call(route, {}).then(function (data) {
@@ -5547,12 +5565,8 @@ const PAGE_SCRIPT = String.raw`
           area.setAttribute('data-key', 'approval:' + card.id);
           area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
           area.setAttribute('aria-label', w('approvalDenyWhy'));
-          // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).
-          var sendDeny = button(w('approvalSendDeny'), function () {
-            var reason = area.value.trim();
-            if (reason.length > ${REASON_MAX}) { say(w('approvalReasonTooLong', reason.length, ${REASON_MAX}), 'alert'); return; }
-            pressApproval(card, 'deny', reason, sendDeny);
-          });
+          area.maxLength = 2000;
+          var sendDeny = button(w('approvalSendDeny'), function () { pressApproval(card, 'deny', area.value.trim(), sendDeny); });
           add(why, area, add(el('div', 'answers'), sendDeny));
           add(acts, navButton(w('approvalDenyWhy'), function () { reasonOpen[card.id] = true; why.hidden = false; area.focus(); }));
           add(body, why);
