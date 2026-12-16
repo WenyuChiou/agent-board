@@ -153,6 +153,9 @@ const isWindows = process.platform === 'win32'
 const MAX_BODY = 64 * 1024
 // The most rows one press of a Done section's archive icon takes (#2499).
 const ARCHIVE_SHOWN_LIMIT = 500
+// That press sends each row's key, which holds its task's title, and fingerprint: 500 rows of ordinary titles pass 64 KB,
+// so its body has a budget of its own (Greptile on #2534). The request is checked for its token before the body is read.
+const ARCHIVE_SHOWN_MAX_BODY = 1024 * 1024
 // The page on the local network stops after this long without a request from it, so an
 // address a phone was given does not stay open for the page's whole life.
 const LAN_IDLE = 10 * 60 * 1000
@@ -369,14 +372,14 @@ const json = (res: ServerResponse, status: number, body: unknown): void => {
   res.end(JSON.stringify(body))
 }
 
-// A JSON object of at most 64 KB, or null.
-const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+// A JSON object of at most `max` bytes (64 KB unless a route says otherwise), or null.
+const readBody = (req: IncomingMessage, max = MAX_BODY): Promise<Record<string, unknown> | null> =>
   new Promise(resolve => {
     const chunks: Buffer[] = []
     let size = 0
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY) {
+      if (size > max) {
         resolve(null)
         req.destroy()
         return
@@ -1279,7 +1282,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       return json(res, 404, {})
     }
-    const body = await readBody(req)
+    const body = await readBody(req, url.pathname === '/api/archive-shown' ? ARCHIVE_SHOWN_MAX_BODY : MAX_BODY)
     if (body === null) return json(res, 400, {})
     if (url.pathname === '/api/open-link') {
       if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
