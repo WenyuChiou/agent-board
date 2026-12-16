@@ -13,6 +13,10 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - A setup install updated through the Claude Code plugin (#2488): setup's hook worker stays on 0.25.1, so Delivered can mean the answer is not yet written to the agent. Run `npx @wenyuchiou/agent-board@next` again to update the setup install.
 - A Claude Code CLI session whose answered card is hidden has no row with Send while it sits open and idle, so type your next message in its terminal (#2504).
 - An Antigravity turn summary that quotes its own `[?]` step can add that step as a new question on the board (#2498).
+- Opening the board from Claude Code and then from Codex, or the other way round, can restart it: the page you had open says the board moved to a newer tab and stops updating, so use the newer tab (#2545).
+- A Codex CLI turn that only opens the board can show as a task titled from the board's own setup text, waiting for an answer Codex never asked for, and then read Ended while Codex is still open (#2546).
+- A Claude Code CLI task can stay In progress after its turn ends when a Bash step in it waited for approval (#2547).
+- Archiving a finished task while its Claude Code session is still open can bring it back on that session's next report; archiving it again adds a second archive entry (#2548).
 
 - A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
 
