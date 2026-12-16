@@ -59,7 +59,10 @@ describe('L2 desktop app', () => {
       assert.match(await terminal.screen(world), /\b0 waiting\b/)
 
       // The press redraws from the server's fresh model; the latency budget is checked on the answer above.
-      // A finished task is a line on the Done shelf; Archive now on the shelf moves every finished task out.
+      // A finished task is a line on the Done shelf. The person opens the shelf, and Archive now there moves out the finished
+      // tasks the shelf shows (#2499).
+      await server.openView('all', EN.pgDone)
+      assert.ok((await server.visible()).includes('Publish the docs'), 'The Done shelf shows the finished task')
       noSilentPress(await server.pressPage(EN.archiveNow))
       assert.ok(!(await server.page()).includes('Publish the docs'), 'Archived work leaves the page')
       assert.ok(!world.read('progress.md').includes('Publish the docs'), 'Archived work leaves progress.md')

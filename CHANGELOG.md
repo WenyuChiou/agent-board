@@ -370,6 +370,8 @@ Not working in this pre-release (copy your answer from the board and paste it in
 
 - A board answer reaches an idle OpenClaw chat session as a background turn (#2042).
 
+- The Done archive icon archives only the rows it shows, Undo puts them back, and an auto block is never split; a selection too large to archive at once says so and archives nothing (#2534).
+
 Maintenance (no change you will notice):
 
 - The CLI parity run for each agent on main is recorded, and its parts 5, 6 and 7 add Claude Code and cursor-agent after sign-in, the desktop apps on the owner's install, and the Code tab and Antigravity app (#2423, #2424, #2428, #2430).
