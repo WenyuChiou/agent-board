@@ -1449,7 +1449,9 @@ const setupHookRoots = (text: string): string[] => {
 // a hook of setup's that is gone there is not a reason to add ours. A record for another folder says
 // nothing about this one. One that can't be read leaves the agent held: nothing is added or retired.
 // `boards`: the board script in each data folder whose record lists it, setup's own, for any host folder (#2432).
-export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: string, exists: (file: string) => boolean, read: (file: string) => string | null): { managed: Set<string>; skillOnly: Set<string>; held: Map<string, string>; boards: Set<string> } => {
+// `unreadable`: a record in setup's default data folder, read only to find that script, that cannot be read: it may be the
+// only one naming the script, so it is named; it holds no agent (#2432).
+export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: string, exists: (file: string) => boolean, read: (file: string) => string | null): { managed: Set<string>; skillOnly: Set<string>; held: Map<string, string>; boards: Set<string>; unreadable: Set<string> } => {
   const isWindows = sep === '\\'
   const managed = new Set<string>()
   const skillOnly = new Set<string>()
@@ -1478,11 +1480,15 @@ export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: s
   // An agent with no hook row (DeepSeek) can hold the only record that lists the script: it names a board here, never holds or manages one.
   const board = [home, '.agent-board', 'agent-board.mjs'].join(sep)
   const isBoard = (one: string): boolean => connectPath(one, isWindows) === connectPath(board, isWindows)
+  const unreadable = new Set<string>()
   for (const agent of localAgents) {
     const file = [home, '.agent-board', `install-${agent}.json`].join(sep)
-    if (exists(file) && setupRecordPaths(read(file))?.some(isBoard) && ![...boards].some(isBoard)) boards.add(board)
+    if (!exists(file)) continue
+    const paths = setupRecordPaths(read(file))
+    if (paths === null) { if (![...held.values()].includes(file)) unreadable.add(file); continue }
+    if (paths.some(isBoard) && ![...boards].some(isBoard)) boards.add(board)
   }
-  return { managed, skillOnly, held, boards }
+  return { managed, skillOnly, held, boards, unreadable }
 }
 
 // The agents each board file (`boardCommands`, by its agent) shows the board in.
