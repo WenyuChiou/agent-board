@@ -445,6 +445,8 @@ export const startServer = (o: ServeOptions): void => {
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
   let keepTimer: ReturnType<typeof setTimeout> | null = null
+  // When a page last asked for the board: a page that polls reads the board itself, so the keep timer stands down (#2529).
+  let boardAskedAt = 0
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
     if (wakeTimer !== null || waiters.size === 0) return
@@ -1179,6 +1181,7 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
+        boardAskedAt = Date.now()
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1753,9 +1756,10 @@ export const startServer = (o: ServeOptions): void => {
       let keptStamp = boardStamp()
       let againAt = Date.now() + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)
       const keep = (): void => {
-        // A waiting page reads the board itself when it changes.
-        if (waiters.size > 0) return
         const now = Date.now()
+        // A waiting page reads the board itself when it changes, and so does one that polls: until the settling wait has
+        // passed since its last request, nothing here is read or even looked at.
+        if (waiters.size > 0 || now - boardAskedAt < (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)) return
         const stamp = boardStamp()
         const isChanged = stamp !== keptStamp
         if (!isChanged && (againAt === 0 || now < againAt)) return
