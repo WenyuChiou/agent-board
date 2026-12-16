@@ -72,8 +72,8 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs,
   const origin = `http://127.0.0.1:${url.port}`
   const token = url.searchParams.get('t')
   // The page's board request: with the etag of the board it holds, it waits for a change.
-  const ask = async (etag, { headers = {}, page = 'p-watch' } = {}) => {
-    const response = await fetch(new URL('/api/board', origin), { headers: { 'x-board-token': token, 'x-board-page': page, 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }), ...headers } })
+  const ask = async (etag, { headers = {}, page = 'p-watch', signal } = {}) => {
+    const response = await fetch(new URL('/api/board', origin), { headers: { 'x-board-token': token, 'x-board-page': page, 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }), ...headers }, ...(signal === undefined ? {} : { signal }) })
     const text = await response.text()
     return { status: response.status, etag: response.headers.get('etag'), text, at: performance.now() }
   }
@@ -826,20 +826,47 @@ test('serve: a page that stops polling leaves the keep timer to look within one 
 test('serve: a slow answer to a page\'s poll does not cut the keep timer\'s stand-down short before the next poll (#2529)', async () => {
   // #254's page asks again a set time after each answer; counting the stand-down from the request, a slow answer would
   // leave a gap before the next poll in which the timer reads a board the page is about to read.
-  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, keepPollMs: 1000, shape: view => {
-    const until = Date.now() + 500
+  // A read of 1.5 s and the page's 0.6 s wait after it: counted from the request the gap is 2.1 s, past the 1.5 s
+  // stand-down; counted from the answer it is 0.6 s, which leaves 0.9 s for a stalled runner.
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, keepPollMs: 1500, shape: view => {
+    const until = Date.now() + 1500
     while (Date.now() < until) { /* a slow read */ }
     return view
   } })
   try {
-    for (let n = 0; n < 80 && board.reads === 0; n += 1) await pause(25)
+    for (let n = 0; n < 160 && board.reads === 0; n += 1) await pause(25)
     board.looks.length = 0
-    for (let n = 0; n < 5; n += 1) {
+    for (let n = 0; n < 3; n += 1) {
       assert.equal((await board.ask()).status, 200)
       board.replace(`Slowly polled synthetic task ${n}`)
       await pause(600)
     }
     assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the keep timer read between slow polls: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: an open request the page drops does not hold the keep timer back, so a task finished after the page closed is read (#2529)', async () => {
+  // A closed tab drops its open board request without an answer: the stand-down counts from answers sent, so the timer
+  // looks again at once rather than wait a poll's gap after the drop.
+  await clearOfMinute(5000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 1500, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  try {
+    const { etag } = await board.ask()
+    const dropped = new AbortController()
+    const open = board.ask(etag, { signal: dropped.signal }).catch(() => undefined)
+    // Past the stand-down counted from that request, so only the drop itself could start a new one.
+    await pause(2000)
+    board.looks.length = 0
+    finished.length = 0
+    dropped.abort()
+    await open
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page dropped its request was not read before the newer report: ${JSON.stringify(board.looks)}`)
   } finally { await board.close() }
 })
 
