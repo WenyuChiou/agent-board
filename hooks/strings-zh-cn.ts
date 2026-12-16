@@ -543,6 +543,7 @@ export const ZH_CN: Strings = {
   tidyScheduledNothing: '当前没有可归档的项目；已完成的任务在完成 3 天后可归档。',
   tidyMoved: (n: number): string => `归档了 ${n} 个任务。`,
   archiveShownTooMany: (limit: number): string => `一次最多归档 ${limit} 个任务；请先缩小范围（例如选一个项目），尚未归档任何任务。`,
+  archiveShownTooLarge: '这次选的内容太多，无法一次归档；请先缩小范围（例如选一个项目），尚未归档任何任务。',
   archiveRowStayed: (title: string, why: string): string => `「${title}」没有归档：${why}`,
   tidyBulk: '批量归档',
   tidyStopped: '已停止的对话',

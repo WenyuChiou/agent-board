@@ -544,6 +544,7 @@ export const EN: Strings = {
   tidyScheduledNothing: 'Nothing to archive yet; finished tasks can be archived 3 days after they are done.',
   tidyMoved: (n: number): string => `Archived ${n} ${n === 1 ? 'task' : 'tasks'}.`,
   archiveShownTooMany: (limit: number): string => `At most ${limit} tasks can be archived at once. Narrow the list first (for example, pick one project); nothing was archived.`,
+  archiveShownTooLarge: 'This selection is too large to archive at once. Narrow the list first (for example, pick one project); nothing was archived.',
   archiveRowStayed: (title: string, why: string): string => `“${title}” was not archived: ${why}`,
   tidyBulk: 'Bulk archive',
   tidyStopped: 'Stopped sessions',
