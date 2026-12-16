@@ -1485,7 +1485,9 @@ export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: s
     const file = [home, '.agent-board', `install-${agent}.json`].join(sep)
     if (!exists(file)) continue
     const paths = setupRecordPaths(read(file))
-    if (paths === null) { if (![...held.values()].some(one => connectPath(one, isWindows) === connectPath(file, isWindows))) unreadable.add(file); continue }
+    // Windows paths ignore letter case; elsewhere a backslash is part of a name, so only the same spelling is the same file.
+    const isHeld = [...held.values()].some(one => isWindows ? connectPath(one, true) === connectPath(file, true) : one === file)
+    if (paths === null) { if (!isHeld) unreadable.add(file); continue }
     if (paths.some(isBoard) && ![...boards].some(isBoard)) boards.add(board)
   }
   return { managed, skillOnly, held, boards, unreadable }
