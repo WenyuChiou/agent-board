@@ -8,8 +8,8 @@ Not working in this pre-release (copy your answer from the board and paste it in
 
 - The Claude desktop app's Code tab (#1842, #286): an answer sent from the board is refused, the card says "Not delivered", and the session gets nothing, so use Copy message and paste it into the tab. The board pane does not show there either; the plugin's board tool opens the board page in a browser window. A question from another session can show on the task that reported it, and a question asked in the app's own box does not show on the board (#2502, #2506).
 - The Antigravity desktop app (#1838): an answer sent from the board shows "Queued · at its next turn", but the next turn did not receive it, so type or paste your answer into the app's window.
-- The Codex desktop app (#1840): the reply route was not tested in a live run on this version, and the card says the answer is sent once the app is fully quit, so while the app is open, paste your answer into the thread. If an answer to it fails, the message stays Unsure and holds back the next one: take it back on the board and paste it into the thread (#2501).
-- The Antigravity CLI (agy): its first report can fail with a permission error for the board's script in your home folder, and each report then waits at agy's "Run this command?" prompt, so a card shows only after you press Run (#1847, row 19).
+- The Codex desktop app (#1840): an answer sent from the board while the app was open failed in a live run on this version, and the card says the answer is sent once the app is fully quit (not tested live), so while the app is open, paste your answer into the thread. If an answer to it fails, the message stays Unsure and holds back the next one: take it back on the board and paste it into the thread (#2501).
+- The Antigravity CLI (agy): its first report can fail with a permission error for the board's script in your home folder, and each report then waits at agy's "Run this command?" prompt, so a card shows only after you press Run (#2549).
 - A setup install updated through the Claude Code plugin (#2488): setup's hook worker stays on 0.25.1, so Delivered can mean the answer is not yet written to the agent. Run `npx @wenyuchiou/agent-board@next` again to update the setup install.
 - A Claude Code CLI session whose answered card is hidden has no row with Send while it sits open and idle, so type your next message in its terminal (#2504).
 - An Antigravity turn summary that quotes its own `[?]` step can add that step as a new question on the board (#2498).
@@ -17,6 +17,7 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - A Codex CLI turn that only opens the board can show as a task titled from the board's own setup text, waiting for an answer Codex never asked for, and then read Ended while Codex is still open (#2546).
 - A Claude Code CLI task can stay In progress after its turn ends when a Bash step in it waited for approval (#2547).
 - Archiving a finished task while its Claude Code session is still open can bring it back on that session's next report; archiving it again adds a second archive entry (#2548).
+- After a Claude Code CLI terminal closes, its card can read Paste needed instead of saying the window may be closed (#2550).
 
 - A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
 
@@ -318,7 +319,7 @@ Not working in this pre-release (copy your answer from the board and paste it in
 
 - A confirmation that came late, after a dropped connection or a busy board, is still delivered (#1909).
 
-- A second copy of the same release reuses the board that is already running (#1899).
+- A second copy of the same release reuses the board that is already running (#1899), except when the Claude Code plugin's copy and setup's copy open it in turn (#2545).
 
 - A hand-kept task shows under the AI named in its session line (#1902).
 
