@@ -1187,8 +1187,6 @@ export const startServer = (o: ServeOptions): void => {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
         boardAskedAt = Date.now()
-        // Only an answer sent counts: a request the page dropped (a closed tab's open request) answered nothing.
-        res.once('finish', () => { boardAskedAt = Date.now() })
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1234,11 +1232,19 @@ export const startServer = (o: ServeOptions): void => {
             return true
           }
         }
+        // The keep timer's stand-down counts from the request and from an answer that carried the board. A request the
+        // page dropped (a closed tab's open request) answered nothing, and one told the page moved or left (as
+        // /api/page-gone does to a closing tab's) read no board, so neither holds the timer back (Codex rounds 6 and 7).
+        const answerBoard = (isLast: boolean): boolean => {
+          const isAnswered = answer(isLast)
+          if (isAnswered) boardAskedAt = Date.now()
+          return isAnswered
+        }
         // Only a page that holds the board it would be answered with waits; the terminal board and scripts never do.
         const wantsWait = req.headers['x-board-wait'] === '1' && ifNoneMatch !== undefined && !isStopping
-        if (answer(!wantsWait)) return
+        if (answerBoard(!wantsWait)) return
         const waitingNow = Date.now()
-        holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answer(false), () => answer(true))
+        holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answerBoard(false), () => answerBoard(true))
         return
       }
       // One item whole, by its key, when the page opens it (#2143): the list carries one line of its notes.
