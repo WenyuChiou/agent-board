@@ -632,6 +632,7 @@ export const EN: Strings = {
   connectRemoveIncomplete: 'Cleanup is incomplete. Preserved or unverified files are listed below.',
   connectBoardRetained: (path: string): string => `Kept the shared board script because some command files remain: ${path}`,
   connectSetupBoardKept: (path: string): string => `Kept setup's board script as it is, since it or setup's record of it was edited, or it is newer than this plugin: ${path}. Agents that setup connected may open a different board version; to update it, rename it and run setup again.`,
+  connectSetupWorkerKept: (path: string): string => `Kept setup's hook worker as it is, since it or setup's record of it was edited, or it was written for another home folder or board script: ${path}. Until it is updated, a message the board hands to an agent that setup connected can read Delivered before the agent has it; to update it, rename it and run npx @wenyuchiou/agent-board setup --update.`,
   connectAttention: 'Agent Board setup needs attention',
   connectTooOld: (name: string, version: string, min: string): string => `${name} ${version} is too old to hook in (it takes ${min} or newer), so it was left out. Update it, then run /progress connect.`,
   autoConnectTitle: 'Agent Board connected your other agents',

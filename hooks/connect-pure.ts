@@ -281,6 +281,7 @@ const antigravitySigns = (ctx: ConnectContext): string[] => ['antigravity', 'ant
 export const ANTIGRAVITY_HOOK = 'agent-board'
 const INSTALLER_ANTIGRAVITY_HOOK = 'agent-board-local'
 export const HOOK_WORKER = 'progress-hook.mjs'
+export const SETUP_HOOK_WORKER = 'agent-board-hook.mjs'
 // How many Codex hooks files the connect record holds, and how many worker commands per file. The connect never drops a
 // command still installed to make room: past the limit it leaves Codex out and says so.
 export const CODEX_RECORD_LIMIT = 64
@@ -1212,8 +1213,9 @@ export const setupBoardUpdate = (text: string, root: string, code: string, isWin
 // script. On Windows a path that differs only in letter case is the same file, and the hash moves under the record's own
 // spelling, the one setup's removal looks up (a setup run with `--home` spelled in other case). null when it names the
 // script under another spelling, or its entry is not `"<path>": "<hash>"` written once: then neither the record nor the
-// script changes.
-export const setupRecordUpdate = (text: string, script: string, before: string, after: string, isWindows: boolean): string | null | undefined => {
+// script changes. `before` null moves any other hash the record names (#2488: setup's hook worker already holds the bytes
+// `after` hashes to, and a connect stopped before it moved the record left another hash there).
+export const setupRecordUpdate = (text: string, script: string, before: string | null, after: string, isWindows: boolean): string | null | undefined => {
   let record: unknown
   try { record = JSON.parse(text) } catch { return undefined }
   const files = record !== null && typeof record === 'object' && !Array.isArray(record) ? (record as { files?: unknown }).files : undefined
@@ -1223,8 +1225,8 @@ export const setupRecordUpdate = (text: string, script: string, before: string, 
   const key = names[0]!
   if (names.length > 1 || (key !== script && !(isWindows && key.toLowerCase() === script.toLowerCase()))) return null
   const recorded = (files as Record<string, unknown>)[key]
-  if (recorded !== before) return undefined
-  const entry = `${JSON.stringify(key)}: ${JSON.stringify(before)}`
+  if (typeof recorded !== 'string' || recorded === after || before !== null && recorded !== before) return undefined
+  const entry = `${JSON.stringify(key)}: ${JSON.stringify(recorded)}`
   const parts = text.split(entry)
   if (parts.length !== 2) return null
   const updated = parts.join(`${JSON.stringify(key)}: ${JSON.stringify(after)}`)
@@ -1364,6 +1366,7 @@ export const PROBLEM_ARGS = {
   connectRemoveFailed: ['string'],
   connectBoardRetained: ['string'],
   connectSetupBoardKept: ['string'],
+  connectSetupWorkerKept: ['string'],
   connectBoardReadFailed: ['string'],
   connectBoardFailed: ['string'],
   connectReporterFailed: ['string'],

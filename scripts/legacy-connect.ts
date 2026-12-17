@@ -1,4 +1,4 @@
-import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, setupRecordUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
+import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, setupRecordUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, SETUP_HOOK_WORKER, worseHook } from '../hooks/connect-pure'
 import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
@@ -145,7 +145,8 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // Antigravity's, Hermes' and Codex's commands run the board through this worker, which queues a late event under
   // the data folder the board's Codex reports already use (#285). Written once, when needed.
   const worker = folder + sep + HOOK_WORKER
-  const workerCode = hookWorker(home, board, boardPromptHelper(boardRequestWords(Object.values(STRINGS)), deliveryRequestWords(Object.values(STRINGS))), [home, '.agent-board'].join(sep))
+  const promptHelper = boardPromptHelper(boardRequestWords(Object.values(STRINGS)), deliveryRequestWords(Object.values(STRINGS)))
+  const workerCode = hookWorker(home, board, promptHelper, [home, '.agent-board'].join(sep))
   let workerState: boolean | undefined
   const hasWorker = (): boolean => (workerState ??= hasBoard && sharedFile(worker, workerCode))
   const savedBy = remove ? null : openclawSavedBy(readMaybe([openclawHome, 'openclaw.json'].join(sep)) ?? '')
@@ -218,6 +219,54 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // write fails, the records already moved get their own bytes back, so setup's removal still takes the old script.
   // A setup record that cannot be read may be the only one naming setup's script, which then stays on its older build.
   if (!remove) for (const file of setupUnreadable) warn(`unreadable:${file}`, { message: 'connectBoardReadFailed', args: [file] })
+  // Setup's hook worker beside that script (#2488): setup's hooks run the script through it, and only a worker of this build
+  // takes a message's acceptance after its own write to the agent (#1886). Beside this build's script an older one leaves the
+  // acceptance to the script, so the board can read Delivered for a message the agent never got. Once the script runs this
+  // build, the worker takes this build's text too, as setup writes it for this home and script, when a record of setup's
+  // names its bytes and its text names this home and this script. Any other worker stays and is named; one beside a script
+  // that is not on this build stays unnamed, as the script is named. The worker is written first, then every record of
+  // setup's that names it takes its new hash, so setup's removal still takes it. A connect stopped or failed in between
+  // leaves the worker on this build, and the next connect finds it already written and moves the records left.
+  const updateSetupWorker = (script: string): void => {
+    const folder = script.slice(0, script.lastIndexOf(sep))
+    const worker = [folder, SETUP_HOOK_WORKER].join(sep)
+    let current = worker
+    let before: string, after: string, records: { record: string; names: boolean; update: string | null | undefined }[]
+    try {
+      const text = readMaybe(script)
+      if (text === null || setupBoardUpdate(text, folder, bundle, isWin) !== text || !existsSync(worker)) return
+      before = readLocal(worker)
+      after = hookWorker(home, script, promptHelper)
+      records = localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
+        current = record
+        const saved = readLocal(record)
+        return { record, names: typeof setupRecordUpdate(saved, worker, sha256(before), sha256(after), isWin) === 'string', update: setupRecordUpdate(saved, worker, null, sha256(after), isWin) }
+      })
+    } catch (error) {
+      if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
+      warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
+      return
+    }
+    if (before !== after) {
+      if (!records.some(one => one.names) || records.some(one => one.update === null) || !before.includes(JSON.stringify(home)) || !before.includes(JSON.stringify(script))) {
+        warn(`setupWorkerKept:${worker}`, { message: 'connectSetupWorkerKept', args: [worker] })
+        return
+      }
+      try { writeFile(worker, after) } catch (error) {
+        if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
+        warn(`writeFailed:${worker}`, { message: 'connectBoardFailed', args: [worker] })
+        // A write that landed before the error (saving the connect state after it failed) still moves the records.
+        if (readMaybe(worker) !== after) return
+      }
+    }
+    for (const { record, update } of records) {
+      if (typeof update !== 'string') continue
+      try { writeFile(record, update) } catch (error) {
+        if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
+        warn(`writeFailed:${record}`, { message: 'connectBoardFailed', args: [record] })
+      }
+    }
+  }
   if (!remove) for (const file of setupBoards) {
     if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
     let isReading = true
@@ -252,6 +301,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
         warn(`writeFailed:${record}`, { message: 'connectBoardFailed', args: [record] })
       }
     }
+    updateSetupWorker(file)
   }
   // A file with none of ours is left as it is: taking nothing out could still reformat it.
   // OpenClaw's config names our plugin, not the reporter, and its edit checks for that itself;

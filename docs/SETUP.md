@@ -14,7 +14,7 @@ npx @wenyuchiou/agent-board@next
 
 Answer `Set these up? [Y/n]` to install. To update a setup install, run the second command again; it asks only when it needs a choice.
 
-If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`.
+If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`. When setup also set up agents on this computer, the connect brings setup's board script and hook worker to the plugin's build; a copy you edited stays, and the connect names it with the command that updates it.
 
 ## Set up from a checkout
 
@@ -191,7 +191,9 @@ A board message that a hook hands to an agent reads Delivered only after the ins
 worker wrote it to the agent within the hook's time limit. When the board script stops
 before it finishes, the worker's write fails (`HOOK_WRITE_FAILED` in the local hook
 diagnostics), or the board does not take the acceptance (`HOOK_ACCEPT_FAILED`), the message is not handed out
-again: it reads Unsure, and Read once the agent's reply acknowledges it.
+again: it reads Unsure. It turns Read once the agent's reply acknowledges it only where the hook kept the message's
+code for the end of the turn: Antigravity's hand-overs, Codex's at a step end in a terminal, and Grok's hold. One
+handed over at a Codex, Cursor, Gemini or Muse turn start stays Unsure.
 
 This direct path also stops working if `remove --apply` removes its script. Use
 `npx @wenyuchiou/agent-board --recover-hooks` instead; with no board installed, it

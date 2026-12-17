@@ -2029,15 +2029,20 @@ test("a connect that already brought setup's hook worker to this build writes no
   assert.deepEqual(naming(missing, worker), [])
 }))
 
-test("a second setup writer that changes setup's hook worker while a connect updates it keeps its copy, and the next connect updates that copy", () => withOldSetup(['codex'], ({ f, command, run, worker, records: [record], oldWorker, hashOf }) => {
-  // The second writer: another setup run, landing right after the connect read the worker. Like setup, it writes the
-  // worker and then its record.
-  const other = `${oldWorker}// Synthetic second writer\n`
-  const raced = command('connect', withPreload(f, 'second-worker-writer', `const options = ${JSON.stringify({ worker, record, other })}
-let held = false
+test("a second setup writer that changes setup's hook worker while a connect updates it keeps its copy, and the next connect updates that copy", () => withOldSetup(['codex'], ({ f, command, run, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
+  // The second writer: another setup run, landing right after the connect read the worker, or after it also read setup's
+  // record. Like setup, it writes the worker and then its record. Read before the record, the worker is no longer the bytes
+  // the record names, so it is kept as an edit; read after, the connect's write finds it changed and fails.
+  for (const [after, key, message] of [['worker', 'setupWorkerKept', 'connectSetupWorkerKept'], ['record', 'writeFailed', 'connectBoardFailed']]) {
+    writeFileSync(worker, oldWorker)
+    recordWorker(record, oldWorker)
+    const other = `${oldWorker}// Synthetic second writer after the ${after}\n`
+    const raced = command('connect', withPreload(f, `second-worker-writer-${after}`, `const options = ${JSON.stringify({ worker, record, other, after })}
+let isWorkerRead = false, held = false
 fs.readFileSync = function (file, ...rest) {
   const text = read.call(this, file, ...rest)
-  if (!held && same(file, options.worker)) {
+  if (same(file, options.worker)) isWorkerRead = true
+  if (!held && isWorkerRead && same(file, options[options.after])) {
     held = true
     fs.writeFileSync(options.worker, options.other)
     const saved = JSON.parse(read.call(fs, options.record, 'utf8'))
@@ -2046,18 +2051,19 @@ fs.readFileSync = function (file, ...rest) {
   }
   return text
 }`))
-  assert.equal(raced.status, 0, raced.stderr + raced.stdout)
-  const output = JSON.parse(raced.stdout)
-  assert.equal(readFileSync(worker, 'utf8'), other, "the second writer's copy stays")
-  assert.equal(hashOf(record), digest(other), "and its record")
-  assert.deepEqual(naming(output, worker), [[`writeFailed:${worker}`, 'connectBoardFailed']])
-  assert.equal(linesNaming(output, worker), 1, 'one line names it')
-  assert.equal(output.state.pending, undefined, 'no step is left for a later run to recover')
-  const next = run('connect')
-  const updated = readFileSync(worker, 'utf8')
-  assert.ok(isCurrentWorker(updated), "the next connect brings the second writer's copy to this build")
-  assert.equal(hashOf(record), digest(updated), "and setup's record names it")
-  assert.deepEqual(naming(next, worker), [])
+    assert.equal(raced.status, 0, raced.stderr + raced.stdout)
+    const output = JSON.parse(raced.stdout)
+    assert.equal(readFileSync(worker, 'utf8'), other, `after the ${after}: the second writer's copy stays`)
+    assert.equal(hashOf(record), digest(other), `after the ${after}: and its record`)
+    assert.deepEqual(naming(output, worker), [[`${key}:${worker}`, message]], `after the ${after}`)
+    assert.equal(linesNaming(output, worker), 1, `after the ${after}: one line names it`)
+    assert.equal(output.state.pending, undefined, `after the ${after}: no step is left for a later run to recover`)
+    const next = run('connect')
+    const updated = readFileSync(worker, 'utf8')
+    assert.ok(isCurrentWorker(updated), `after the ${after}: the next connect brings the second writer's copy to this build`)
+    assert.equal(hashOf(record), digest(updated), `after the ${after}: and setup's record names it`)
+    assert.deepEqual(naming(next, worker), [], `after the ${after}`)
+  }
 }))
 
 test("a connect that cannot read or write setup's hook worker names it in one line, and the next connect updates it", () => withOldSetup(['codex'], ({ f, command, run, folder, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
@@ -2108,8 +2114,11 @@ fs.renameSync = function (from, to) {
   }
   return result
 }`))
-    if (way === 'stopped') assert.notEqual(result.status, 0, 'the connect stopped')
-    else {
+    if (way === 'stopped') {
+      assert.notEqual(result.status, 0, 'the connect stopped')
+      // The stopped process held the install lock; an old lock whose owner is gone is taken back.
+      utimesSync(f.lock, new Date(0), new Date(0))
+    } else {
       assert.equal(result.status, 0, result.stderr + result.stdout)
       assert.deepEqual(naming(JSON.parse(result.stdout), record), [[`writeFailed:${record}`, 'connectBoardFailed']], way)
     }
