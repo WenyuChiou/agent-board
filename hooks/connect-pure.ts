@@ -1455,6 +1455,15 @@ const setupRecordPaths = (text: string | null): string[] | null => {
   } catch { return null }
 }
 
+// The home setup ran for, of `homes` in order, as setup's records in `folder` show it: the first under which a record names a
+// file outside that folder, an agent's config or skill, which setup writes under its home (#2488). A hook worker names a home
+// too, but the person can edit that text; setup's records name what setup itself wrote. Null when no record shows one.
+export const setupRecordHome = (records: readonly (string | null)[], folder: string, homes: readonly string[], isWindows: boolean): string | null => {
+  const isUnder = (file: string, dir: string): boolean => connectPath(file, isWindows).startsWith(`${connectPath(dir, isWindows).replace(/\/$/, '')}/`)
+  const files = records.flatMap(text => setupRecordPaths(text) ?? []).filter(file => !isUnder(file, folder))
+  return homes.find(home => files.some(file => isUnder(file, home))) ?? null
+}
+
 // The data folders a config's setup hooks run from.
 const setupHookRoots = (text: string): string[] => {
   const start = String.raw`(?:[A-Za-z]:[\\/]|/)`, worker = String.raw`[\\/](?:agent-board-hook\.mjs|adapters[\\/]openclaw[\\/]agent-board-local\.mjs)`

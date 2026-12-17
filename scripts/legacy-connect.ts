@@ -1,4 +1,4 @@
-import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, setupRecordUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, SETUP_HOOK_WORKER, setupUpdateCommand, setupWorkerPaths, worseHook } from '../hooks/connect-pure'
+import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, setupRecordUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, SETUP_HOOK_WORKER, setupRecordHome, setupUpdateCommand, setupWorkerPaths, worseHook } from '../hooks/connect-pure'
 import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
@@ -225,8 +225,10 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // build, the worker takes this build's text too, as setup writes it for this home and script, when a record of setup's
   // names its bytes and its text names this home and this script, in the worker's own spelling of each (Windows paths
   // ignore letter case). Any other worker stays and is named, with the command that updates setup's files in that folder
-  // for the home the worker names; one that is this build's text for the home and script it names, as setup run for that
-  // home writes it, stays unnamed, and so does one beside a script that is not on this build, as the script is named. The
+  // for the home setup ran for: the worker's spelling of it when setup's records name files under that spelling (setup run
+  // with --home as a link to the home), else this home. One that is this build's text for this script and for the home
+  // setup's records show, as setup's update writes it, stays unnamed, and so does one beside a script that is not on this
+  // build, as the script is named. The
   // worker is written first, then every record of setup's that names it takes its new hash, so setup's removal still takes
   // it. A connect stopped or failed in between leaves the worker on this build, and the next connect finds it already
   // written and moves the records left.
@@ -234,21 +236,25 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
     const folder = script.slice(0, script.lastIndexOf(sep))
     const worker = [folder, SETUP_HOOK_WORKER].join(sep)
     let current = worker
-    let before: string, after: string, own: string | null, setupHome: string, isSetups: boolean, records: { record: string; names: boolean; update: string | null | undefined }[]
+    let before: string, after: string, setupHome: string, isSetups: boolean, isOwn: boolean, records: { record: string; names: boolean; update: string | null | undefined }[]
     try {
       const text = readMaybe(script)
       if (text === null || setupBoardUpdate(text, folder, bundle, isWin) !== text || !existsSync(worker)) return
       before = readLocal(worker)
       const named = setupWorkerPaths(before)
       isSetups = named !== null && connectPath(named.home, isWin) === connectPath(home, isWin) && connectPath(named.script, isWin) === connectPath(script, isWin)
-      own = named === null ? null : hookWorker(named.home, named.script, promptHelper)
-      setupHome = named === null || connectPath(named.home, isWin) === connectPath(home, isWin) ? home : named.home
+      const own = named === null ? null : hookWorker(named.home, named.script, promptHelper)
       after = isSetups && own !== null ? own : hookWorker(home, script, promptHelper)
+      const texts: string[] = []
       records = localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
         current = record
         const saved = readLocal(record)
+        texts.push(saved)
         return { record, names: typeof setupRecordUpdate(saved, worker, sha256(before), sha256(after), isWin) === 'string', update: setupRecordUpdate(saved, worker, null, sha256(after), isWin) }
       })
+      const recorded = setupRecordHome(texts, folder, named === null ? [home] : [named.home, home], isWin)
+      setupHome = recorded ?? home
+      isOwn = named !== null && before === own && recorded !== null && connectPath(recorded, isWin) === connectPath(named.home, isWin) && connectPath(named.script, isWin) === connectPath(script, isWin)
     } catch (error) {
       if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
       warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
@@ -256,7 +262,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
     }
     if (before !== after) {
       if (!isSetups || !records.some(one => one.names) || records.some(one => one.update === null)) {
-        if (before === own) return
+        if (isOwn) return
         warn(`setupWorkerKept:${worker}`, { message: 'connectSetupWorkerKept', args: [worker, setupUpdateCommand(folder, home, sep, setupHome)] })
         return
       }
