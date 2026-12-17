@@ -1273,7 +1273,7 @@ export const ZH_CN: Strings = {
   pgReady: '你的看板准备好了',
   pgUnreadableReply: '无法读取这段回应',
   pgUnknownAge: '时间不明',
-  pgCopyChoice: '复制',
+  pgCopyChoice: '复制选项',
   pgSendChoice: '发送',
   pgCopyFailed: '没能复制，请再试一次。',
   pgOffline: '已关闭',

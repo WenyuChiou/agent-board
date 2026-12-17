@@ -996,6 +996,12 @@ const main = () => {
   const hasChanges = changedAgents.length > 0
   const isRepair = hasChanges && changedAgents.every(agent => touched.includes(agent))
   const isPluginInstallNeeded = isPluginNeeded && !isRepair
+  // Claude Code is here and its plugin is not, but setup cannot install it itself (no claude program it may start, or another
+  // home): the two plugin commands are named, before the question and after the yes, so "connects through its plugin" is not
+  // read as done (#2561). A bare `claude` command in the person's shell sets up their own Claude Code: it is named only when that is
+  // the one setup looked at (its own home, or the folder CLAUDE_CONFIG_DIR names), never for another account's --home.
+  const isOwnClaude = !!process.env.CLAUDE_CONFIG_DIR || homeAt < 0 || resolve(home) === resolve(homedir())
+  const isPluginNamed = isOwnClaude && hasClaude && !isPluginInstalled && !isPluginInstallNeeded && !isRepair
   if (isUpdate) {
     // One plan, then the writes: every file is written only after the yes, or with nothing to ask, so a no, a closed input
     // or no terminal leaves the install as it was (#1314).
@@ -1251,7 +1257,7 @@ const main = () => {
       // its own line already.
       const brief = isVerbose ? lines : lines.flatMap(line => line.split('\n')).filter(line => !line.startsWith('  '))
       const asks = [...approvals.map(agent => agent === 'codex' ? words('trustPartAt', { host: names[agent], codex }) : words('trustPart', { host: names[agent] })), ...(isPluginInstallNeeded ? [words('installPlugin')] : [])]
-      process.stdout.write(`${[...brief, ...asks, ...(codexMissing ? [codexMissing] : [])].join('\n')}\n`)
+      process.stdout.write(`${[...brief, ...asks, ...(codexMissing ? [codexMissing] : []), ...(isPluginNamed ? [words('plugin')] : [])].join('\n')}\n`)
       isCodexMissingSaid = codexMissing !== ''
       hasConsent = askYes()
       process.stdout.write('\n')
@@ -1356,6 +1362,7 @@ const main = () => {
       const skippedAgents = selected.filter((agent, i) => plans[i].conflicts.length)
       if (skippedAgents.length) next.push(words('retry', { command: setupCommand(['--agent', skippedAgents.join(','), '--apply']) }))
       if (!isRepair && hasInstalledPlugin && isPluginDisabled(claudeDirectory)) next.push(enablePluginStep())
+      if (isPluginNamed) next.push(words('plugin'))
       if (!isRepair && isPluginReady) {
         sessions.push('Claude Code')
         ways.set('Claude Code', 'slash')
