@@ -71,7 +71,7 @@ export const LINES = [
 "};",
 "var LINK2 = /https?:\\/\\/[^\\s<>\"'`“”‘’「」『』，。！？、；：（）]*[^\\s<>\"'`“”‘’「」『』.,;:!?？。！，、；：（)\\]）]/g;",
 "var ABBREVIATION = /\\b(?:[Ee]\\.g|[Ii]\\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\\./g;",
-"var INNER_DOT = /\\.(?=[*/\\\\\\u0003\\u0004]|\\.[/\\\\])|(?<!\\.)\\.(?=_|(?![\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Hangul}])[\\p{L}\\p{N}])/gu;",
+"var INNER_DOT = /\\.(?=[*/\\\\\\u0003\\u0004]|\\.[/\\\\])|(?<=[\\p{L}\\p{N}_])\\.(?=\\.(?!\\.))|(?<!\\.\\.)\\.(?=_|(?![\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Hangul}])[\\p{L}\\p{N}])/gu;",
 "var withoutInnerDots = (line) => line.replace(ABBREVIATION, (one) => one.replace(/\\./g, \"\\x02\")).replace(INNER_DOT, \"\\x02\");",
 "var LIST_ITEM = /^( {0,3})(?:(?:[-*+•]|\\d+[.)]|[A-Za-z][.)])\\s+|\\d+、\\s*)(.*)$/;",
 "var isChoice = (item) => {",

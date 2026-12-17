@@ -107,6 +107,7 @@ test('a name with a dot keeps its underscores and stars, and only markers around
   assert.equal(lastQuestion('Done...Should I push it?'), 'Should I push it?')
   assert.equal(lastQuestion('Hmm...Should I check sample.md again?'), 'Should I check sample.md again?')
   assert.equal(lastQuestion('Should I open ../notes.md?'), 'Should I open ../notes.md?')
+  assert.equal(lastQuestion('Should I open foo..json or foo.._bar?'), 'Should I open foo..json or foo.._bar?')
   assert.equal(lastQuestion('Should I open foo.é or résumé.pdf?'), 'Should I open foo.é or résumé.pdf?')
   assert.equal(lastQuestion('Would you prefer automatic or manual mode?\n\n- *Automatic mode is already enabled.*\n- *Manual mode is unavailable.*'), null)
   assert.equal(lastQuestion('Which one should I delete?\n\n- *Postgres*\n- *SQLite*'), 'Which one should I delete?')

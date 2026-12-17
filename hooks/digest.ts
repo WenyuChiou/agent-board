@@ -226,9 +226,10 @@ const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：�
 // A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
 // still ends a sentence, so the sentence before the question is dropped as before.
 const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
-// A dot before a letter that follows another dot ends a sentence after an ellipsis (`Done...Should I …?`). Chinese,
-// Japanese and Korean after a plain dot start a sentence too (`我改好了.要推嗎？`), as `WORD` reads them.
-const INNER_DOT = /\.(?=[*/\\\u0003\u0004]|\.[/\\])|(?<!\.)\.(?=_|(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}])/gu
+// Two dots in a word stay in it (`foo..json`, `a..b`); the last of three ends a sentence before a letter
+// (`Done...Should I …?`). Chinese, Japanese and Korean after a plain dot start a sentence too (`我改好了.要推嗎？`), as
+// `WORD` reads them.
+const INNER_DOT = /\.(?=[*/\\\u0003\u0004]|\.[/\\])|(?<=[\p{L}\p{N}_])\.(?=\.(?!\.))|(?<!\.\.)\.(?=_|(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}])/gu
 const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
 
 // A question whose choices follow as a list (#1243) counts only under every guard below, since
