@@ -803,6 +803,7 @@ export const ZH_TW = {
   pressClosed: '已收合。',
   pressSent: '已送到這個對話。',
   pressEmpty: '請先輸入內容。',
+  replyTooLong: (length: number, max: number): string => `未送出：這段文字有 ${length} 個字元，上限是 ${max}。請縮短後再送出。`,
   pressProgressUnreadable: '讀不到進度檔，請再試一次。',
   pressSessionGone: '這個對話沒有收到訊息，請再試一次。',
   pressAsideReady: '回答顯示在下方。',
