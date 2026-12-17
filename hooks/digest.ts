@@ -113,6 +113,8 @@ export const requestData = (text: string): string => text.slice(0, 1200).replace
 // token in a shape no pattern for tokens knows.
 const withoutEmphasis = (line: string): string =>
   line
+    // A dot that a marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid.
+    .replace(/([.…])(?=(?:\*+|_+|`+)[A-Za-z])/g, '$1 ')
     .replace(/[*#]+/g, '')
     .replace(/^\s*>+\s?/, '')
     .replace(/_+/g, (run, at: number, whole: string) => (/[A-Za-z0-9]/.test(whole[at - 1] ?? '') && /[A-Za-z0-9]/.test(whole[at + run.length] ?? '') ? run : ''))
@@ -171,9 +173,7 @@ const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：�
 // A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
 // still ends a sentence, so the sentence before the question is dropped as before.
 const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
-// A dot before a capitalised word (`Done.Should I …?`, where formatting removed the space) starts a sentence;
-// `Foo.Bar.ts` and `README.MD` keep theirs, since that word runs on into a name or is all capitals.
-const INNER_DOT = /\.(?!(?:[A-Z][a-z]+|I)(?![\w.\/\\-]))(?=[A-Za-z0-9_/\\]|\.[/\\])/g
+const INNER_DOT = /\.(?=[A-Za-z0-9_/\\]|\.[/\\])/g
 const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
 
 // A question whose choices follow as a list (#1243) counts only under every guard below, since

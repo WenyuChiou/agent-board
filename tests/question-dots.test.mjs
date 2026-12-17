@@ -58,13 +58,12 @@ test('a sentence that ends before the question is still dropped (#2562)', () => 
   assert.equal(lastQuestion('Want me to read it?\n\nI read sample.md.'), null)
 })
 
-test('a sentence that starts right after a dot, where formatting removed the space, is still a sentence (#2562)', () => {
+test('a sentence that a marker followed keeps its boundary, and a name with a capital part stays whole (#2562)', () => {
   assert.equal(lastQuestion('Done.**Should I read the notes?**'), 'Should I read the notes?')
-  assert.equal(lastQuestion('Done.**Should I read sample.md?**'), 'Should I read sample.md?')
-  assert.equal(lastQuestion('Hmm...Should I check sample.md again?'), 'Should I check sample.md again?')
-  assert.equal(lastQuestion('Done.I wonder, should I stop?'), 'I wonder, should I stop?')
-  assert.equal(lastQuestion('Ran the job.Which database first?\n\n- SQLite\n- PostgreSQL'), 'Which database first?')
-  // A capitalised word that runs on into a name, or is all capitals, stays inside it.
+  assert.equal(lastQuestion('Hmm...**Should I check sample.md again?**'), 'Should I check sample.md again?')
+  assert.equal(lastQuestion('Ran the job.**Which database first?**\n\n- SQLite\n- PostgreSQL'), 'Which database first?')
+  assert.equal(lastQuestion('Should I open Foo.Bar?'), 'Should I open Foo.Bar?')
+  assert.equal(lastQuestion('Should I update Config.Json?'), 'Should I update Config.Json?')
   assert.equal(lastQuestion('Should I open Foo.Bar.ts or README.MD?'), 'Should I open Foo.Bar.ts or README.MD?')
   assert.equal(lastQuestion('Should I open v0.26.0 or ./run.sh?'), 'Should I open v0.26.0 or ./run.sh?')
 })
