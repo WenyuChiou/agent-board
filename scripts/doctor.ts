@@ -1,4 +1,4 @@
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { isSharedLockAging, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
@@ -38,6 +38,8 @@ const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
 const progressName = '<board>/progress.md'
 const claudeRunFix = '0.26.0'
 const trustTimeoutMs = 1_500
+const pluginMarket = 'agent-board'
+const pluginName = `agent-board@${pluginMarket}`
 
 const readTrust = async (trust: ReadTrust, trustMs = trustTimeoutMs): Promise<boolean | 'unknown' | 'unavailable'> => {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -66,7 +68,7 @@ export const lockState = (c: Pick<Context, 'fs' | 'now' | 'owner'>, file: string
 export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Check[]> => {
   const { fs, progress, now, words: { doctor: d } } = c
   const checks: Check[] = []
-  const group = async (check: keyof typeof d.checks, run: (add: (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => void) => void | Promise<void>) => {
+  const group = async (check: keyof typeof d.checks, run: (add: (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => void) => void | Promise<void>, isOptional = false) => {
     const add = (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => checks.push({
       ...data, check, status: code === 'NOT_CHECKED' ? 'not-checked' : problem === undefined ? 'ok' : code === 'CHECK_UNAVAILABLE' || code === 'SERVER_BUSY' ? 'unavailable' : 'finding',
       ...(code === undefined ? {} : { code }), ...(detail === undefined ? {} : { detail }),
@@ -74,7 +76,8 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     })
     const start = checks.length
     try { await run(add) } catch { add({}, d.unavailable, 'CHECK_UNAVAILABLE') }
-    if (start === checks.length) add({})
+    // A check that may have nothing to look at (Claude Code is not on this machine) adds no line then.
+    if (start === checks.length && !isOptional) add({})
   }
   const lock = sharedLock(progress)
   const gate = `${lock}.recover`
@@ -168,6 +171,25 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     // Before the fix, the run marker can also come from a desktop record.
     if (count > 0) add({ count, fixVersion: claudeRunFix }, d.claude, 'CLAUDE_RUN', `Claude ×${count} (#1879)`)
   })
+
+  // Claude Code's own plugin records say whether the board's plugin loads; the claude program is never run (#2560).
+  await group('plugin', add => {
+    const names = [join('plugins', 'installed_plugins.json'), join('plugins', 'known_marketplaces.json'), 'settings.json']
+    const texts = names.map(name => fs.read(join(c.claude, name)))
+    if (texts.every(text => text === null)) return
+    const [registry, known, settings] = texts.map(text => text === null ? undefined : json(text))
+    const entries = object(object(registry)?.plugins)?.[pluginName]
+    const isInstalled = Array.isArray(entries) ? entries.length > 0 : object(entries) !== undefined
+    const market = object(object(known)?.[pluginMarket])
+    const source = object(market?.source)
+    const place = typeof market?.installLocation === 'string' ? market.installLocation : source?.source === 'directory' && typeof source.path === 'string' ? source.path : undefined
+    // A marketplace folder is there while its marketplace.json is; one with none cannot list the plugin.
+    const isMarketGone = place !== undefined && isAbsolute(place) && fs.mtime(/\.json$/i.test(place) ? place : join(place, '.claude-plugin', 'marketplace.json')) === null
+    if (isMarketGone) add({}, d.pluginGone, 'PLUGIN_NOT_LOADED', pluginMarket)
+    else if (!isInstalled) add({}, market === undefined ? d.pluginMissing : d.pluginMissingKnown, 'PLUGIN_NOT_INSTALLED', pluginName)
+    else if (object(object(settings)?.enabledPlugins)?.[pluginName] === false) add({}, d.pluginOff, 'PLUGIN_DISABLED', pluginName)
+    else add({ version: plugin ?? null }, undefined, undefined, plugin)
+  }, true)
 
   await group('crash', add => {
     const sources = [[progress, progressName], [questionsPath(progress), '<board>/progress-questions.json'], [answeredPath(progress), '<board>/progress-answered.json']] as const
@@ -304,6 +326,10 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
     else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent))
     else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
+    // The fix is the problem's own, so plain output, --json and the exit code name the same step.
+    else if (code === 'PLUGIN_NOT_LOADED') add(p.pluginNotLoaded, String(check.fix))
+    else if (code === 'PLUGIN_NOT_INSTALLED') add(p.pluginNotInstalled, String(check.fix))
+    else if (code === 'PLUGIN_DISABLED') add(p.pluginDisabled, String(check.fix))
     else if (code === 'CLAUDE_RUN') add(p.claudeRun(Number(check.count)), p.steps.updatePlugin)
     else if (code === 'NUL_BYTES' || code === 'TORN_FILE') add(p.torn(String(check.file)), p.steps.restoreFile(String(check.file)))
     else if (code === 'TEMP_LEFTOVER') add(p.temps(Number(check.count)), fixStep)
@@ -342,7 +368,7 @@ const plainDetails = (key: string, group: Check[], s: Strings): string => {
   const ok = group.filter(check => check.status === 'ok')
   if (ok.length === 0) return group.every(check => check.status === 'not-checked') ? s.doctor.notChecked : ''
   if (key === 'lock') return typeof ok[0]?.owner === 'string' ? s.doctor.owners[ok[0].owner as keyof typeof s.doctor.owners] ?? '' : ''
-  if (key === 'gate' || key === 'settings' || key === 'versions') return ok.map(check => check.detail).filter(Boolean).join(', ')
+  if (key === 'gate' || key === 'settings' || key === 'versions' || key === 'plugin') return ok.map(check => check.detail).filter(Boolean).join(', ')
   return ''
 }
 
@@ -350,6 +376,8 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
   const status = checks.some(check => check.status === 'unavailable') ? 2 : checks.some(check => check.status === 'finding') ? 1 : 0
   const text = isJson ? JSON.stringify({ checks }) : Object.entries(s.doctor.checks).map(([key, label]) => {
     const group = checks.filter(check => check.check === key)
+    // Claude Code is not on this machine: no plugin line.
+    if (key === 'plugin' && group.length === 0) return ''
     const problems = group.filter(check => check.status === 'finding' || check.status === 'unavailable')
     if (problems.length === 0) {
       const details = plainDetails(key, group, s)
@@ -358,6 +386,6 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
     const found = plainProblems(problems, s, now)
     const unknown = key === 'setup' ? group.flatMap(check => setupUnknown(s, check)) : []
     return s.doctor.plain.line(label, [...found.problems, ...unknown].join(s.doctor.plain.and), found.breaks.join(s.doctor.plain.and), s.doctor.plain.next(found.steps.join(s.doctor.plain.and)))
-  }).join('\n')
+  }).filter(line => line !== '').join('\n')
   return { text: `${text}\n`, status }
 }
