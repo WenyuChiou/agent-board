@@ -1,7 +1,7 @@
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, geminiBoardCommand, inboxTurnKeySource, normalizeCommandPath, opencodeBoardCommand } from './board-commands'
 import { HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
 import { INBOX_DROPPED_COPY, INBOX_DROPPED_FILE, INBOX_DROPPED_FOLD_BYTES, INBOX_DROPPED_KEEP_DAYS, INBOX_DROPPED_STALE_MINUTES, INBOX_MAX_BYTES, INBOX_MAX_FILES } from './hook-reporters'
-import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, planEvents, windowsHookCommand } from './local-agents'
+import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, localAgents, planEvents, windowsHookCommand } from './local-agents'
 import { legacyOpenClawPlugin, legacyOpenCodePlugin } from './legacy-hook-plugins'
 import { LANGS, ZH_TW } from './i18n'
 import type { Strings } from './i18n'
@@ -1209,8 +1209,10 @@ export const setupBoardUpdate = (text: string, root: string, code: string, isWin
 // to `after` (of the bytes it writes), so setup's removal, which takes only the bytes recorded under the exact path, still
 // takes the script (#2432). Only that hash text changes: every other byte stays, as setup or the person wrote it.
 // undefined when the record does not name the script, or names other bytes: it stays, and so does setup's removal of the
-// script. null when it names the script under another spelling, or its entry is not `"<path>": "<hash>"` written once:
-// then neither the record nor the script changes.
+// script. On Windows a path that differs only in letter case is the same file, and the hash moves under the record's own
+// spelling, the one setup's removal looks up (a setup run with `--home` spelled in other case). null when it names the
+// script under another spelling, or its entry is not `"<path>": "<hash>"` written once: then neither the record nor the
+// script changes.
 export const setupRecordUpdate = (text: string, script: string, before: string, after: string, isWindows: boolean): string | null | undefined => {
   let record: unknown
   try { record = JSON.parse(text) } catch { return undefined }
@@ -1218,14 +1220,15 @@ export const setupRecordUpdate = (text: string, script: string, before: string, 
   if (files === null || typeof files !== 'object' || Array.isArray(files)) return undefined
   const names = Object.keys(files).filter(file => connectPath(file, isWindows) === connectPath(script, isWindows))
   if (names.length === 0) return undefined
-  if (names.length > 1 || names[0] !== script) return null
-  const recorded = (files as Record<string, unknown>)[script]
+  const key = names[0]!
+  if (names.length > 1 || (key !== script && !(isWindows && key.toLowerCase() === script.toLowerCase()))) return null
+  const recorded = (files as Record<string, unknown>)[key]
   if (recorded !== before) return undefined
-  const entry = `${JSON.stringify(script)}: ${JSON.stringify(before)}`
+  const entry = `${JSON.stringify(key)}: ${JSON.stringify(before)}`
   const parts = text.split(entry)
   if (parts.length !== 2) return null
-  const updated = parts.join(`${JSON.stringify(script)}: ${JSON.stringify(after)}`)
-  try { return (JSON.parse(updated) as { files: Record<string, unknown> }).files[script] === after ? updated : null } catch { return null }
+  const updated = parts.join(`${JSON.stringify(key)}: ${JSON.stringify(after)}`)
+  try { return (JSON.parse(updated) as { files: Record<string, unknown> }).files[key] === after ? updated : null } catch { return null }
 }
 
 // The board script needs this Node.js or newer (the README says so): its commands run it, and
@@ -1446,7 +1449,9 @@ const setupHookRoots = (text: string): string[] => {
 // a hook of setup's that is gone there is not a reason to add ours. A record for another folder says
 // nothing about this one. One that can't be read leaves the agent held: nothing is added or retired.
 // `boards`: the board script in each data folder whose record lists it, setup's own, for any host folder (#2432).
-export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: string, exists: (file: string) => boolean, read: (file: string) => string | null): { managed: Set<string>; skillOnly: Set<string>; held: Map<string, string>; boards: Set<string> } => {
+// `unreadable`: a record in setup's default data folder, read only to find that script, that cannot be read: it may be the
+// only one naming the script, so it is named; it holds no agent (#2432).
+export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: string, exists: (file: string) => boolean, read: (file: string) => string | null): { managed: Set<string>; skillOnly: Set<string>; held: Map<string, string>; boards: Set<string>; unreadable: Set<string> } => {
   const isWindows = sep === '\\'
   const managed = new Set<string>()
   const skillOnly = new Set<string>()
@@ -1472,7 +1477,20 @@ export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: s
       managed.add(hook.agent)
     }
   }
-  return { managed, skillOnly, held, boards }
+  // An agent with no hook row (DeepSeek) can hold the only record that lists the script: it names a board here, never holds or manages one.
+  const board = [home, '.agent-board', 'agent-board.mjs'].join(sep)
+  const isBoard = (one: string): boolean => connectPath(one, isWindows) === connectPath(board, isWindows)
+  const unreadable = new Set<string>()
+  for (const agent of localAgents) {
+    const file = [home, '.agent-board', `install-${agent}.json`].join(sep)
+    if (!exists(file)) continue
+    const paths = setupRecordPaths(read(file))
+    // Windows paths ignore letter case; elsewhere a backslash is part of a name, so only the same spelling is the same file.
+    const isHeld = [...held.values()].some(one => isWindows ? connectPath(one, true) === connectPath(file, true) : one === file)
+    if (paths === null) { if (!isHeld) unreadable.add(file); continue }
+    if (paths.some(isBoard) && ![...boards].some(isBoard)) boards.add(board)
+  }
+  return { managed, skillOnly, held, boards, unreadable }
 }
 
 // The agents each board file (`boardCommands`, by its agent) shows the board in.

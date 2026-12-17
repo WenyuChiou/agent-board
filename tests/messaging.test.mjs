@@ -12965,3 +12965,30 @@ test('an OpenCode unconfirmed wake frees its card and attempt id for the same wo
   assert.deepEqual(cxLocal.holdingIds, ['m-cx-unc'])
 })
 
+
+test('a session has a message waiting while one sent to it is queued, in doubt or accepted, never after its receipt, and no other session does (idle CPU)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'waiting-for-'))
+  let hub
+  try {
+    const now = Date.now()
+    hub = createMessaging(dir)
+    const live = hub.act('register', { agent: 'codex', session: 'waiting-session', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+    const waits = () => [hub.hasWaitingFor('codex', 'waiting-session'), hub.hasWaitingFor('codex', 'other-session'), hub.hasWaitingFor('openclaw', 'waiting-session')]
+    assert.deepEqual(waits(), [false, false, false], 'nothing sent yet')
+    hub.act('send', { id: 'AB-WAITING-1', target: live.id, turn: 'turn1', text: 'Teal.' }, now)
+    assert.deepEqual(waits(), [true, false, false], 'queued')
+    const [claimed] = hub.act('poll', { connection: live.id, secret: live.secret, turn: 'turn1' }, now + 1).messages
+    assert.equal(claimed.status, 'uncertain')
+    assert.deepEqual(waits(), [true, false, false], 'in doubt')
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-1', nonce: claimed.nonce, status: 'accepted' }, now + 2)
+    assert.equal(hub.snapshot(now + 2).messages[0].status, 'accepted')
+    assert.deepEqual(waits(), [true, false, false], 'accepted')
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-1', nonce: claimed.nonce, status: 'acknowledged', reply: `ACK ${claimed.nonce} Teal.` }, now + 3)
+    assert.deepEqual(waits(), [false, false, false], 'after its receipt')
+    // A refused message is finished too.
+    hub.act('send', { id: 'AB-WAITING-2', target: live.id, turn: 'turn1', text: 'Pink.' }, now + 4)
+    const [second] = hub.act('poll', { connection: live.id, secret: live.secret, turn: 'turn1' }, now + 5).messages
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-2', nonce: second.nonce, status: 'rejected', error: 'BUSY' }, now + 6)
+    assert.deepEqual(waits(), [false, false, false], 'after a refusal')
+  } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
