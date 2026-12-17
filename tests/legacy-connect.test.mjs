@@ -2215,6 +2215,23 @@ test("a connect names setup's edited hook worker in a data folder of setup's own
   assert.equal(existsSync(join(f.home, '.agent-board', 'agent-board-hook.mjs')), false, 'and none in the default folder')
 }, { data: home => join(home, 'setup data') }))
 
+// PowerShell ends a single-quoted string at a curly single quote too (U+2018 to U+201B, #1303), so the folder the printed
+// command names must come back whole when PowerShell reads that command's text.
+test("on Windows a connect names setup's hook worker in a data folder whose name has a curly apostrophe with a command PowerShell reads as that folder", { skip: process.platform === 'win32' ? false : 'only PowerShell ends a quoted string at a curly apostrophe' }, () => withOldSetup(['cursor'], ({ run, folder, worker }) => {
+  assert.ok(folder.includes('’'), "the folder's name has a curly apostrophe")
+  run('connect')
+  writeFileSync(worker, `${readFileSync(worker, 'utf8')}// Synthetic personal edit\n`)
+  const output = run('connect')
+  assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+  const line = output.result.text.split('\n').find(one => one.includes('--data-dir '))
+  assert.ok(line, 'the line names the folder')
+  const quoted = line.slice(line.indexOf('--data-dir ') + '--data-dir '.length).replace(/\.\s*$/, '')
+  const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output ${quoted}`
+  const read = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  assert.equal(read.status, 0, read.stderr)
+  assert.equal(read.stdout.trim(), folder, 'PowerShell reads the folder back whole')
+}, { data: home => join(home, 'Sam’s board') }))
+
 test("a connect changes only the worker's hash in setup's record, and leaves the worker when the record names it under another spelling", () => withOldSetup(['codex'], ({ run, folder, script, worker, records: [record], oldWorker }) => {
   const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
   const oldScript = readFileSync(script, 'utf8')
