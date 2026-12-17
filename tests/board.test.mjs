@@ -16180,6 +16180,33 @@ test('a reason for Deny over 2,000 characters is not sent from the page: it says
   }
 })
 
+test('a reason for Deny the page would not send stays on the card, read-only, when the press time runs out and the host asks in its own window (#2496)', async () => {
+  const { servePage } = await sourceBoard()
+  const model = redesignModel()
+  const card = { id: 'synthetic-late-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-production', turn: 'synthetic-turn-1', state: 'shown', canPress: true, canMessage: true }
+  const other = { id: 'synthetic-no-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-staging', turn: 'synthetic-turn-2', state: 'shown', canPress: true, canMessage: true }
+  const dom = await pageDom(servePage(EN, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card, other] } }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: EN.approvalDenied }) }) })
+  const board = () => dom.node('board')
+  const boxes = () => pressWalk(board()).filter(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
+  pressWalk(board()).find(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy).click()
+  const long = 'x'.repeat(2001)
+  boxes().find(box => box.getAttribute('data-key') === `approval:${card.id}`).value = long
+  pressWalk(board()).find(node => node.tag === 'button' && node.textContent === EN.approvalSendDeny).click()
+  await dom.settle()
+  assert.equal(dom.node('note').textContent, EN.approvalReasonTooLong(2001, 2000))
+  // The press time runs out for both: the host asks in its own window, and neither card has a button.
+  for (const one of [card, other]) Object.assign(one, { state: 'window', canPress: false, note: EN.approvalAskedInWindow })
+  await dom.redraw(model)
+  assert.equal(pressWalk(board()).some(node => node.tag === 'button' && node.textContent === EN.approvalSendDeny), false)
+  // Only the card with a reason typed keeps a box, with all of it, and nobody can type in it there.
+  assert.deepEqual(boxes().map(box => box.getAttribute('data-key')), [`approval:${card.id}`])
+  assert.equal(boxes()[0].value, long)
+  assert.equal(boxes()[0].readOnly, true)
+  // It stays across the next redraw.
+  await dom.redraw(model)
+  assert.equal(boxes()[0].value, long)
+})
+
 test('an approval still comes first ahead of sendable and paste-only asks', async () => {
   const source = [
     groupedBlock('49930001', 'gemini', 'waiting', 'release-plan', 'Paste a reply', ['- [?] Paste this?'], 3),
