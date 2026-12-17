@@ -25,17 +25,57 @@ const field = (lines: readonly string[], key: string): string => {
   return ''
 }
 
-// The model's five lines; null when none of them came back.
-export const parseDigest = (answer: string): Digest | null => {
+// A question the reply quotes (`Code tab b 在等「Red or blue?」`), as written, one per quote that
+// holds a question mark.
+const QUOTED_QUESTION = /「([^」]*[?？][^」]*)」|『([^』]*[?？][^』]*)』|“([^”]*[?？][^”]*)”|"([^"\n]*[?？][^"\n]*)"/g
+const quotedQuestions = (reply: string): string[] =>
+  [...reply.matchAll(QUOTED_QUESTION)].map(found => (found.slice(1).find(one => one !== undefined) ?? '').trim()).filter(one => one !== '')
+// Words that may put a question to the person, deliberately broad: a hit only ever keeps an ASK.
+const REQUEST = /\b(?:please|(?:can|could|would) you|tell me|let me know|answer|reply|respond|pick|choose|confirm)\b|請|请|回答|回覆|回复|回應|回应|選|选|告訴我|告诉我|確認|确认/i
+const fold = (text: string): string => text.replace(/\s+/g, ' ').toLowerCase()
+// `text` holds `words` as whole words: not run on into a Latin letter or a digit either side.
+const holdsWhole = (text: string, words: string): boolean => {
+  const hay = fold(text)
+  const needle = fold(words)
+  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + 1)) {
+    if (!/[a-z0-9]/.test(hay[at - 1] ?? '') && !/[a-z0-9]/.test(hay[at + needle.length] ?? '')) return true
+  }
+  return false
+}
+
+// Whether a summary's question is one the turn only told about (#2502). The code drops an ASK only
+// in a plain case; any doubt keeps it, since a false question costs less than a lost one (#2510).
+// `part` is the ASK's question, after its label. A: the summary kept the quote marks, the last `?`
+// sits in a quote after other words, and no request word is there. B: the summarizer dropped the
+// marks (`看板上的 Red or blue? 等你回答` from `等「Red or blue?」`): the reply asks nothing, holds no
+// request word anywhere, and quotes a question the ASK holds as whole words. A link's own `?` is no
+// question mark here.
+const isToldQuestion = (part: string, reply: string): boolean => {
+  const line = part.replace(LINK, link => link.replace(/[?？]/g, '_'))
+  const mark = Math.max(line.lastIndexOf('?'), line.lastIndexOf('？'))
+  if (mark < 0) return false
+  if (isQuoted(line, mark)) return !REQUEST.test(line)
+  if (reply === '' || lastQuestion(reply) !== null || REQUEST.test(reply)) return false
+  return quotedQuestions(reply).some(quoted => holdsWhole(line, quoted))
+}
+
+// The model's five lines; null when none of them came back. `reply` is the turn's reply the
+// summary read, when the caller has it: a question it only quotes is not asked again.
+export const parseDigest = (answer: string, reply = ''): Digest | null => {
   const lines = answer.split(/\r?\n/)
   const title = field(lines, 'TITLE')
   const context = field(lines, 'CONTEXT')
   const done = field(lines, 'DONE')
   const next = field(lines, 'NEXT')
   const normalized = normalizeReplyValue(field(lines, 'ASK'))
-  const ask = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
+  const asked = normalized.text === null ? '' : normalized.isStructured ? lastQuestionInProse(normalized.text, true) ?? '' : normalized.text
   const handoffTo = field(lines, 'HANDOFF').replace(/\s+/g, ' ').trim()
-  if ([title, context, done, next, ask].every(value => value === '')) return null
+  if ([title, context, done, next, asked].every(value => value === '')) return null
+  // Only the question is read (`label — question`, the prompt's shape), never the label, against
+  // the reply as the summarizer saw it.
+  const at = asked.search(/\s[—–-]{1,2}\s/)
+  const question = at < 0 ? asked : asked.slice(at).replace(/^\s[—–-]{1,2}\s/, '')
+  const ask = isToldQuestion(question, reply === '' ? '' : replyData(reply)) ? '' : asked
   const split = ask.search(/\s[—–-]{1,2}\s/)
   const label = split < 0 ? ask : ask.slice(0, split)
   const why = split < 0 ? '' : ask.slice(split).replace(/^\s[—–-]{1,2}\s/, '')
@@ -304,7 +344,11 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     seq += 1
     return `t${seq}`
   }
-  const finished = digest.done === '' ? done : [...done, task(id(), digest.done, 'completed', null)]
+  // A summary of the same work that finishes the step the last one finished adds it once (#2502);
+  // under another title it is a step of its own.
+  const isSameWork = digest.title === '' || digest.title === mirror.title
+  const isRepeat = digest.done !== '' && isSameWork && done.at(-1)?.subject === digest.done
+  const finished = digest.done === '' || isRepeat ? done : [...done, task(id(), digest.done, 'completed', null)]
   // The ask step is a new producer ask with a revision of its own, as markAsked gives one:
   // a later digest asking the same words, even under a reused id, is told apart from it,
   // so a press on this question's card never answers that one (#2106).

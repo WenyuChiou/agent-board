@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { cpSync, existsSync, readFileSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -12,10 +11,11 @@ import { ZH_TW } from '../../hooks/i18n.ts'
 import { setupPrograms } from '../helpers/setup-programs.mjs'
 import { capsOf } from '../kit/check-caps.mjs'
 import { heavyProgress } from '../kit/heavy-progress.mjs'
+import { hidePage } from '../kit/hidden-page.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
-import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, warmBrowser } from '../kit/page-measure.mjs'
+import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser } from '../kit/page-measure.mjs'
 import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
@@ -36,6 +36,8 @@ const agentSession = '60300000-2222-4333-8444-555555555555'
 const idleSession = '60300000-2222-4333-8444-555555555556'
 const setupHome = () => makeWorld({ lang })
 let hugePreset
+// What the Windows warm-up draw took, for a cold draw that passes its limit later.
+let warmUp = 'no warm-up draw on this system'
 const command = (world, args, input, entry = launcher) => runProcess(process.execPath, [entry, ...args], {
   cwd: world.root, env: world.env, input,
 })
@@ -138,36 +140,6 @@ const foregroundBoard = world => {
   })
 }
 
-const askPage = async (server, headers, signal = AbortSignal.timeout(5000)) => {
-  const url = new URL(server.url)
-  return fetch(new URL('/api/board', url), {
-    headers: { 'x-board-token': url.searchParams.get('t'), ...headers }, signal,
-  })
-}
-
-// Each hidden page needs its own id: the server retires a page id once a newer page replaces it, and answers a
-// retired id's poll with { moved: true } and no ETag.
-let hiddenPages = 0
-const hidePage = async server => {
-  const headers = { 'x-board-page': 'p-lifecycle-hidden-' + ++hiddenPages, 'x-board-visible': '0' }
-  const first = await askPage(server, headers)
-  assert.equal(first.status, 200, 'Hidden page got its first board')
-  await first.arrayBuffer()
-  const etag = first.headers.get('etag')
-  assert.ok(etag, 'Hidden page board ETag')
-  const abort = new AbortController()
-  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(4000)])
-  const held = askPage(server, { ...headers, 'if-none-match': etag, 'x-board-wait': '1' }, signal)
-    .then(async response => {
-      if (response.status === 200) return { ...await response.json(), receivedAt: performance.now() }
-      await response.arrayBuffer()
-      return null
-    })
-    .catch(() => null)
-  // The first request already registered this exact page as hidden. The held request models its next poll.
-  return { held, stop: async () => { abort.abort(); await held } }
-}
-
 const snapshot = async server => (await server.get('/api/board')).json()
 const waitForReceipt = (server, id, wanted) => seenWithin(
   async () => (await snapshot(server)).messaging.messages.find(message => message.id === id)?.status,
@@ -238,11 +210,17 @@ const steps = [
     const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began })
     const failures = []
     const coldMs = coldOpenMs(page)
-    // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw.
-    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)})`)
+    // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw, and
+    // the page's own times whether the board's answers or the browser around them took long.
+    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)}: ${page.times})`)
     // G3 (#2190) is 4,000 ms on the owner's computer. A shared CI runner gets COLD_DRAW_CI_MS (budget.ts): this total holds
     // the launch and a real browser's start and first draw, more than the page-open time the start-up journey takes.
     requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? COLD_DRAW_CI_MS : 4000)
+    // Past the limit on CI, the same browser draws a page with no board, right after and outside the timed part. It changes
+    // no verdict: the failure says whether this runner was slow for any page, which is what #1827 asks before a rerun.
+    if (failures.length && process.env.CI) {
+      failures[0] += ` (${page.times}; a page with no board right after: ${await tellBarePage({ limitMs: 60_000, pollMs: 40 })}; before the first world: ${warmUp})`
+    }
     if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
   }),
@@ -263,7 +241,8 @@ const steps = [
         if (!existsSync(marker)) failures.push('the hidden window was not brought forward')
         else {
           const focused = await page.held
-          assert.ok(focused?.front === readFileSync(marker, 'utf8'), 'The existing window heard the front mark')
+          const mark = readFileSync(marker, 'utf8')
+          assert.ok(focused?.front === mark, 'The existing window heard the front mark (mark ' + mark + '; page answers: ' + page.answers.join('; ') + ')')
           const frontMs = focused.receivedAt - began
           t.diagnostic('window front ms: ' + Math.round(frontMs))
           requireCap(failures, 'window front ms', frontMs, 1500)
@@ -522,30 +501,14 @@ test('the setup guide and README show the same setup, open and update on their f
 // Windows (#2443): the first world of a run was the slow one in every journeys job log read (ten runs, ids in the pull
 // request): browser start 0.9-2.4 s and first draw 2.4-15.4 s, against 0.3-0.7 s and 1.8-2.9 s in the three worlds after
 // it, whose whole cold draw was 3.2-4.8 s. The warm-up above (a headless start on about:blank) never drew a page and
-// was judged slower on Windows. This one starts the measuring browser as a timed read does and draws a one-element board
-// page from a local server, so the browser's first start and first drawn frame are paid here, untimed and reported. The
+// was judged slower on Windows. This one starts the measuring browser as a timed read does and draws a page with
+// no board (tellBarePage), so the browser's first start and first drawn frame are paid here, untimed and reported. The
 // board's own launch and page stay cold in every timed world, and the 4,000 ms limit off CI is unchanged.
-const warmPageDraw = async () => {
-  const page = createServer((_, answer) => {
-    answer.setHeader('content-type', 'text/html')
-    answer.end('<!doctype html><title>warm-up</title><div id="shell"><div id="board"><p>warm-up</p></div></div>')
-  })
-  const began = performance.now()
-  try {
-    await new Promise((done, failed) => { page.once('error', failed); page.listen(0, '127.0.0.1', done) })
-    await readInBrowser('http://127.0.0.1:' + page.address().port + '/', { limitMs: 60_000, pollMs: 40 })
-    return Math.round(performance.now() - began) + ' ms'
-  } catch (error) {
-    // Best effort: a browser that cannot start here fails the timed read below with its own message.
-    return 'failed after ' + Math.round(performance.now() - began) + ' ms (' + error.name + ')'
-  } finally {
-    page.closeAllConnections()
-    await new Promise(done => page.close(done))
-  }
-}
 before(async t => {
   if (process.platform !== 'win32') return void await warmBrowser()
-  t.diagnostic('browser warm-up draw: ' + await warmPageDraw())
+  // Best effort: a browser that cannot start here fails the timed read below with its own message.
+  warmUp = await tellBarePage({ limitMs: 60_000, pollMs: 40 })
+  t.diagnostic('browser warm-up draw: ' + warmUp)
 })
 
 for (const shape of ['setup', 'plugin']) {
