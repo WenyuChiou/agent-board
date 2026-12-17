@@ -124,10 +124,9 @@ const runsOf = (line: string, mark: string): Run[] =>
     // One marker that touches a dot is part of a name or a glob, on either side of it (`*.md`, `logs.*`).
     const isOfName = (inner: string): boolean => /[\s/\\]/.test(inner) || size === 1 && inner === '.'
     const isBold = mark === '*' && size > 1
-    // Stars after a sentence's dot open bold before a word (`Done.**Should I …?**`) and italics before a capital
-    // (`Ran the job.*Which one?*`); a glob there goes on in lowercase (`a.*b`), `_` there is a name (`self._cache`), and
-    // a dot with no word before it starts a pattern (`.*Test`).
-    const opensSentence = mark === '*' && (isBold ? /\p{L}/u.test(after) : WORD.test(line[at - 2] ?? ' ') && /\p{Lu}/u.test(after))
+    // Bold after a sentence's dot opens before a word (`Done.**Should I …?**`). One `*` there is a pattern, even before a
+    // capital (`a.*b`, `foo.*Test*`), and `_` there is a name (`self._cache`).
+    const opensSentence = isBold && /\p{L}/u.test(after)
     return {
       at,
       size,

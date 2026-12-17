@@ -8,7 +8,7 @@ export const LINES = [
 "  const [before, after] = [line[at - 1] ?? \" \", line[at + size] ?? \" \"];",
 "  const isOfName = (inner) => /[\\s/\\\\]/.test(inner) || size === 1 && inner === \".\";",
 "  const isBold = mark === \"*\" && size > 1;",
-"  const opensSentence = mark === \"*\" && (isBold ? /\\p{L}/u.test(after) : WORD.test(line[at - 2] ?? \" \") && /\\p{Lu}/u.test(after));",
+"  const opensSentence = isBold && /\\p{L}/u.test(after);",
 "  return {",
 "    at,",
 "    size,",

@@ -101,7 +101,7 @@ test('a name with a dot keeps its underscores and stars, and only markers around
   assert.equal(lastQuestion('**Done.**Should I push?'), 'Should I push?')
   assert.equal(lastQuestion('Done.**Should I push?**'), 'Should I push?')
   assert.equal(lastQuestion('Done. *Should I push?'), 'Should I push?')
-  assert.equal(lastQuestion('Ran the job.*Which database first?*\n\n- SQLite\n- Postgres'), 'Which database first?')
+  assert.equal(lastQuestion('Should I use foo.*Test* or wait?'), 'Should I use foo.*Test* or wait?')
   assert.equal(lastQuestion('Should I run the tests matching .*Test?'), 'Should I run the tests matching .*Test?')
   assert.equal(lastQuestion('Should I use .*Test.* or wait?'), 'Should I use .*Test.* or wait?')
   assert.equal(lastQuestion('Should I use foo.*Test.* or wait?'), 'Should I use foo.*Test.* or wait?')
