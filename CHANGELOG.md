@@ -19,7 +19,7 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - Archiving a finished task while its Claude Code session is still open can bring it back on that session's next report; archiving it again adds a second archive entry (#2548).
 - After a Claude Code CLI terminal closes, its card can read Paste needed instead of saying the window may be closed (#2550).
 - A Codex CLI session that has stopped, or whose row is Done, has no Send on the board, so type your message in its terminal (#318).
-- Archive now on a Done section can also take an open task whose session has stopped, without saying so first: 復原 (Undo) brings it back within 8 seconds, and after that it is in the month's archive file (#2539).
+- Archive now on a Done section can also take an open task whose session has stopped, without saying so first: Undo brings it back within 8 seconds, and after that it is in the month's archive file (#2539).
 
 - A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
 
