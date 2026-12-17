@@ -14,7 +14,7 @@ npx @wenyuchiou/agent-board@next
 
 Answer `Set these up? [Y/n]` to install. To update a setup install, run the second command again; it asks only when it needs a choice.
 
-If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`. When setup also set up agents on this computer, the connect brings setup's board script and hook worker to the plugin's build; a copy you edited stays, and the connect names it with the command that updates it.
+If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`.
 
 ## Set up from a checkout
 
@@ -299,7 +299,9 @@ message (the notice, "could not start", "not set up") shows a path under your ho
 other path as "a folder outside this home"; a command that would hold a path outside it is not
 printed: the notice asks you to open the board in a terminal on that computer. An install with no records keeps the
 plain `setup` preview, to which you add `--apply`. For the Claude Code
-plugin's copy, it is updating the plugin, then `/progress connect`. Installing runs nothing: the package has no
+plugin's copy, it is updating the plugin, then `/progress connect`. When setup also set up agents on this
+computer, that connect brings setup's board script and hook worker to the plugin's build; a copy you edited stays,
+and the connect names it with the command that updates it. Installing runs nothing: the package has no
 dependencies and no install scripts. Pre-releases are on the `next` tag
 (`npx @wenyuchiou/agent-board@next setup`); what makes a release stable is in [RELEASING.md](RELEASING.md).
 
