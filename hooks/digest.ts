@@ -108,6 +108,22 @@ export const replyData = (answer: string): string => answer.slice(-3000).replace
 // reply is.
 export const requestData = (text: string): string => text.slice(0, 1200).replace(FENCE_TAG, '')
 
+// A name with a dot in it (`pkg.__init__`, `archive._draft.md`, `a.*b`, `*.md`) keeps the `_` and `*` it is written with:
+// without them the question names another file or pattern (#2562). Markers that wrap the whole name are emphasis
+// (`**old.log**`, `_notes.md_`), and so are a `*` after its last letter or digit (`**Delete old.log**?`) and any marker
+// after the mark that ends it (`old.log?**`). A kept marker stands in as a private character until the line is clean.
+const DOTTED_NAME = /\S*[A-Za-z0-9_*]\.[A-Za-z0-9_*]\S*/g
+const keptName = (token: string): string => {
+  // The name ends on a letter or digit, or on one `*` after a dot or slash (`logs.*`, `src/*`); `.**` closes bold.
+  const parts = /^([("'“「]*)([*_]*)(.*(?:[A-Za-z0-9]|[./\\]\*(?!\*)))([*_]*)([^A-Za-z0-9]*)$/s.exec(token)
+  if (parts === null) return token
+  const [, open = '', lead = '', core = '', edge = '', end = ''] = parts
+  const isWrapped = lead !== '' && edge.endsWith(lead)
+  const isClosed = lead !== '' && end.includes(lead)
+  const name = (isWrapped || isClosed ? '' : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\*+$/, '')
+  return open + name.replace(/\*/g, '').replace(/_/g, '') + end.replace(/[*_]/g, '')
+}
+
 // Markdown's `_` marks emphasis at the edge of a word; inside one (`snake_case`, `ghp_16C7`,
 // `sk_live_abc`) it is part of the word and stays. Dropping it changed the word, and left a
 // token in a shape no pattern for tokens knows.
@@ -116,9 +132,12 @@ const withoutEmphasis = (line: string): string =>
     // A dot that a bold marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid. Only `**`:
     // a dot before `_` or `__` is also how a name is written (`self._cache`, `pkg.__init__`), and before one `*` a glob (`a.*b`).
     .replace(/([.…])(?=\*{2,}[A-Za-z])/g, '$1 ')
+    .replace(DOTTED_NAME, keptName)
     .replace(/[*#]+/g, '')
     .replace(/^\s*>+\s?/, '')
     .replace(/_+/g, (run, at: number, whole: string) => (/[A-Za-z0-9]/.test(whole[at - 1] ?? '') && /[A-Za-z0-9]/.test(whole[at + run.length] ?? '') ? run : ''))
+    .replace(//g, '*')
+    .replace(//g, '_')
 
 // JSON objects and arrays are data, not prose. Only a top-level, nonempty string can
 // say what an object means; arrays have no usable field. Scalars stay as written.
@@ -174,7 +193,7 @@ const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：�
 // A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
 // still ends a sentence, so the sentence before the question is dropped as before.
 const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
-const INNER_DOT = /\.(?=[A-Za-z0-9_/\\]|\.[/\\])/g
+const INNER_DOT = /\.(?=[A-Za-z0-9_*/\\]|\.[/\\])/g
 const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
 
 // A question whose choices follow as a list (#1243) counts only under every guard below, since

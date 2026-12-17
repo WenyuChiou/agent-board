@@ -73,3 +73,22 @@ test('a sentence that a marker followed keeps its boundary, and a name with a ca
   assert.match(lastQuestion('Should I delete a.*b?') ?? '', /^Should I delete a\./)
   assert.match(lastQuestion('Should I check build.*test?') ?? '', /^Should I check build\./)
 })
+
+test('a name with a dot keeps its underscores and stars, and only markers around it are dropped (#2562)', () => {
+  assert.equal(lastQuestion('Should I edit pkg.__init__?'), 'Should I edit pkg.__init__?')
+  assert.equal(lastQuestion('Should I remove archive._draft.md?'), 'Should I remove archive._draft.md?')
+  assert.equal(lastQuestion('Should I clear self._cache?'), 'Should I clear self._cache?')
+  assert.equal(lastQuestion('Should I delete `a.*b`?'), 'Should I delete a.*b?')
+  assert.equal(lastQuestion('Should I check build.*test?'), 'Should I check build.*test?')
+  assert.equal(lastQuestion('Should I delete every *.md file?'), 'Should I delete every *.md file?')
+  assert.equal(lastQuestion('Should I edit __init__.py?'), 'Should I edit __init__.py?')
+  assert.equal(lastQuestion('Would you prefer a.*b or a.*c?\n\n- a.*b\n- a.*c'), 'Would you prefer a.*b or a.*c?')
+  assert.equal(lastQuestion('Should I delete logs.*?'), 'Should I delete logs.*?')
+  assert.equal(lastQuestion('**I updated progress.md.** Should I push it?'), 'Should I push it?')
+  // Markers around the name, or around the whole question, are still emphasis.
+  assert.equal(lastQuestion('Should I delete **old.log**?'), 'Should I delete old.log?')
+  assert.equal(lastQuestion('**Should I delete old.log**?'), 'Should I delete old.log?')
+  assert.equal(lastQuestion('**Should I delete old.log?**'), 'Should I delete old.log?')
+  assert.equal(lastQuestion('Should I open _notes.md_?'), 'Should I open notes.md?')
+  assert.equal(lastQuestion('_Should I open notes.md?_'), 'Should I open notes.md?')
+})
