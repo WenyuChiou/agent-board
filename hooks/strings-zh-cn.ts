@@ -915,6 +915,7 @@ export const ZH_CN: Strings = {
   approvalDenyWhy: '拒绝并说明原因',
   approvalReasonPlaceholder: '原因：代理会读到这段话',
   approvalSendDeny: '发送拒绝',
+  approvalReasonTooLong: (length: number, max: number): string => `未发送：这段原因有 ${length} 个字符，上限是 ${max}。请缩短后再发送。`,
   approvalSubagent: '子代理请求',
   approvalShowing: '正在显示到看板上…',
   approvalAskedInWindow: '已在它的窗口询问，请在那里回答。',
