@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
-import { fixture } from './helpers/setup-fixture.mjs'
+import { fixture, fixtureAsync, runNode } from './helpers/setup-fixture.mjs'
 
 // #2563: a command setup prints keeps what the person ran, so `npx @wenyuchiou/agent-board@next setup` prints commands that
 // run the version they previewed. npx records the words it was given in its cache folder (`_npx/<hash>/package.json`).
@@ -15,15 +15,17 @@ const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
 const name = manifest.name
 
 // The package as npx lays it out, or as a plain folder: the files npm packs, with the version `version`.
-const installPackage = (folder, { version = manifest.version, typed } = {}) => {
-  const pkg = typed ? join(folder, '_npx', 'a1b2c3d4e5f60718', 'node_modules', ...name.split('/')) : join(folder, 'plain', ...name.split('/'))
+// `folderOf` is an npm before 11.2.0: no `_npx` record, only the folder's name (libnpmexec: 16 hex digits of a sha512 of the words typed).
+const installPackage = (folder, { version = manifest.version, typed, folderOf } = {}) => {
+  const hash = folderOf ? createHash('sha512').update(folderOf).digest('hex').slice(0, 16) : 'a1b2c3d4e5f60718'
+  const pkg = typed || folderOf ? join(folder, '_npx', hash, 'node_modules', ...name.split('/')) : join(folder, 'plain', ...name.split('/'))
   mkdirSync(pkg, { recursive: true })
   for (const file of manifest.files) {
     mkdirSync(dirname(join(pkg, file)), { recursive: true })
     cpSync(join(source, file), join(pkg, file))
   }
   writeFileSync(join(pkg, 'package.json'), JSON.stringify({ ...manifest, version }))
-  if (typed) writeFileSync(join(pkg, '..', '..', '..', 'package.json'), JSON.stringify({ dependencies: { [name]: `^${version}` }, _npx: { packages: typed } }))
+  if (typed || folderOf) writeFileSync(join(pkg, '..', '..', '..', 'package.json'), JSON.stringify({ dependencies: { [name]: `^${version}` }, ...(typed ? { _npx: { packages: typed } } : {}) }))
   return join(pkg, 'bin', 'agent-board.mjs')
 }
 const launch = (entry, f, words, lang = 'en') => {
@@ -99,4 +101,19 @@ test('the older-board update notice keeps the tag the person ran, and with no np
   assert.deepEqual([...new Set(npxWords(notice([`${name}@next`])))], [`${name}@next`])
   assert.deepEqual([...new Set(npxWords(notice([name])))], [name])
   assert.deepEqual([...new Set(npxWords(notice(undefined)))], [`${name}@${manifest.version}`])
+}))
+
+// npm before 11.2.0 writes no `_npx` record (#2563): the folder's name, the hash of what was typed, says which words it was.
+// The runs go side by side so the file stays inside its time budget.
+test('with no `_npx` record the cache folder name tells the tag the person ran, and a name no typed words give is not used (#2563)', () => fixtureAsync(async (unused, f) => {
+  const said = async (folderOf, i) => {
+    const entry = installPackage(join(f.root, `old-${i}`), { version: '0.26.0', folderOf })
+    const result = await runNode([entry, 'setup', '--agent', 'codex', '--lang', 'en', '--home', f.env.HOME, '--data-dir', join(f.root, `data-${i}`), '--progress-file', f.env.CLAUDE_PROGRESS_FILE], { env: f.env })
+    assert.equal(result.status, 0, result.stderr)
+    return [...new Set(npxWords(result.stdout))]
+  }
+  // A folder made for other words (here a range) matches none of the likely ones: today's answer stays.
+  const cases = [[`${name}@next`, `${name}@next`], [`${name}@0.26.0`, `${name}@0.26.0`], [`${name}@>=0.25 <0.27`, name]]
+  const got = await Promise.all(cases.map(([typed], i) => said(typed, i)))
+  assert.deepEqual(got, cases.map(([, expected]) => [expected]))
 }))

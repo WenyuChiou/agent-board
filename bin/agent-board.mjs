@@ -14,7 +14,7 @@ const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 
 // The package as the person typed it after npx (`@wenyuchiou/agent-board@next`), so a command printed for them runs the version
 // they previewed (#2563). npx records the words it was given in its cache folder's package.json (`_npx.packages`), beside
 // `node_modules` where this package sits. A record that is not this package with a plain tag or version, or no npx folder at
-// all, gives no answer: then only a pre-release adds its own version, and a stable version is never written into a command.
+// all, gives no answer (an older npm writes no record: the folder's name then stands in for it): then only a pre-release adds its own version, and a stable version is never written into a command.
 const npxSpec = () => {
   try {
     const parts = name.split('/').length
@@ -22,6 +22,9 @@ const npxSpec = () => {
     for (let i = 0; i <= parts; i++) root = dirname(root)
     if (basename(dirname(root)) !== '_npx') return undefined
     const typed = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8').replace(/^\uFEFF/, ''))?._npx?.packages
+    // npm before 11.2.0 does not write `_npx`. Its folder name is still the first 16 hex digits of a sha512 of the words typed
+    // (libnpmexec), so the words are the one of a few likely ones whose hash is this folder's name; no match gives no answer.
+    if (!Array.isArray(typed)) return [`${name}@next`, `${name}@latest`, `${name}@${v}`, name].find(one => createHash('sha512').update(one).digest('hex').slice(0, 16) === basename(root))
     return Array.isArray(typed) ? typed.find(one => typeof one === 'string' && (one === name || (one.startsWith(`${name}@`) && /^[A-Za-z0-9][\w.-]*$/.test(one.slice(name.length + 1))))) : undefined
   } catch { return undefined }
 }
