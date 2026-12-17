@@ -113,16 +113,17 @@ export const requestData = (text: string): string => text.slice(0, 1200).replace
 // (`**old.log**`, `_notes.md_`), and so are a `*` after its last letter or digit (`**Delete old.log**?`) and any marker
 // after the mark that ends it (`old.log?**`). A kept marker stands in as a private character until the line is clean.
 const DOTTED_NAME = /\S*[A-Za-z0-9_*]\.[A-Za-z0-9_*]\S*/g
-const keptName = (token: string): string => {
+const keptName = (whole: string): string => {
+  // Bold comes in pairs, an opening `**` before a letter and a closing one after it (`**foo.bar**/**bar.baz**`);
+  // an unpaired `**` is a glob (`src/**foo.log`, `src/**/*.log`) and stays.
+  const token = whole.replace(/(\*{2,})(?=[A-Za-z0-9_])([^*\s]*?[A-Za-z0-9_])\1(?!\*)/g, '$2')
   // The name ends on a letter or digit, or on one `*` after a dot or slash (`logs.*`, `src/*`); `.**` closes bold.
-  const parts = /^([("'“「]*)([*_]*)(.*(?:[A-Za-z0-9]|[./\\]\*(?!\*)))([*_]*)([^A-Za-z0-9]*)$/s.exec(token)
+  const parts =/^([("'“「]*)([*_]*)(.*(?:[A-Za-z0-9]|[./\\]\*(?!\*)))([*_]*)([^A-Za-z0-9]*)$/s.exec(token)
   if (parts === null) return token
   const [, open = '', lead = '', core = '', edge = '', end = ''] = parts
   const isWrapped = lead !== '' && edge.endsWith(lead)
   const isClosed = lead !== '' && end.includes(lead)
-  // Two or more stars against a letter or digit are bold (`**foo.bar**/**bar.baz**`); a glob's `**` sits between slashes.
-  const name = ((isWrapped || isClosed ? '' : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\*+$/, ''))
-    .replace(/(?<=[A-Za-z0-9])\*{2,}|\*{2,}(?=[A-Za-z0-9])/g, '')
+  const name = (isWrapped || isClosed ? '' : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\*+$/, '')
   return open + name.replace(/\*/g, '').replace(/_/g, '') + end.replace(/[*_]/g, '')
 }
 
