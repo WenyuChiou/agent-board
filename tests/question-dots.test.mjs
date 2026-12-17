@@ -103,7 +103,7 @@ test('a name with a dot keeps its underscores and stars, and only markers around
   assert.equal(lastQuestion('Done.**Should I push?**'), 'Should I push?')
   assert.equal(lastQuestion('Done. _Config.py exists?'), '_Config.py exists?')
   assert.equal(lastQuestion('Done. *Test.py exists?'), '*Test.py exists?')
-  assert.equal(lastQuestion('Done. **Should I push?'), 'Should I push?')
+  assert.equal(lastQuestion('Done. **test.log exists?'), '**test.log exists?')
   assert.equal(lastQuestion('Should I use foo.*Test* or wait?'), 'Should I use foo.*Test* or wait?')
   assert.equal(lastQuestion('Should I rename `_file_name_` to `file_name`?'), 'Should I rename _file_name_ to file_name?')
   assert.equal(lastQuestion('Should I edit `__init__`?'), 'Should I edit __init__?')

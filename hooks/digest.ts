@@ -168,10 +168,8 @@ const withoutEmphasis = (line: string): string => {
   const kept = emphasisRuns(plain).reduce((text, run) => text.slice(0, run.at)
     + (/[.…]/.test(text[run.at - 1] ?? '') && /\p{L}/u.test(text[run.at + run.size] ?? '') ? ' ' : '')
     + text.slice(run.at + run.size), plain)
-  // Bold that starts a sentence before a word and never closes (`**Should I push this?`, `Done.**Should I push?`) lost
-  // its partner, not its meaning. One `*` or `_` there stays: it starts names and globs too (`_Config.py`, `*Test.py`).
-  return kept.replace(/(^\s*|[.!?…]\s*)\*{2,}(?=[\p{L}\p{N}])/gu, (all: string, lead: string, at: number) =>
-    kept.includes('*', at + all.length) ? all : lead + (/[.!?…]$/.test(lead) ? ' ' : ''))
+  // Bold that opens the line before a word and never closes (`**Should I push this?`) lost its partner, not its meaning.
+  return kept.replace(/^(\s*)\*{2,}(?=[\p{L}\p{N}])(?!.*\*)/u, '$1')
 }
 
 // JSON objects and arrays are data, not prose. Only a top-level, nonempty string can

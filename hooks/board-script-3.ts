@@ -36,7 +36,7 @@ export const LINES = [
 "var withoutEmphasis = (line) => {",
 "  const plain = line.replace(/#+/g, \"\").replace(/^\\s*>+\\s?/, \"\");",
 "  const kept = emphasisRuns(plain).reduce((text, run) => text.slice(0, run.at) + (/[.…]/.test(text[run.at - 1] ?? \"\") && /\\p{L}/u.test(text[run.at + run.size] ?? \"\") ? \" \" : \"\") + text.slice(run.at + run.size), plain);",
-"  return kept.replace(/(^\\s*|[.!?…]\\s*)\\*{2,}(?=[\\p{L}\\p{N}])/gu, (all, lead, at) => kept.includes(\"*\", at + all.length) ? all : lead + (/[.!?…]$/.test(lead) ? \" \" : \"\"));",
+"  return kept.replace(/^(\\s*)\\*{2,}(?=[\\p{L}\\p{N}])(?!.*\\*)/u, \"$1\");",
 "};",
 "var normalizeReplyValue = (answer) => {",
 "  let parsed;",
