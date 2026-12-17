@@ -538,7 +538,7 @@ test('doctor names a Claude Code plugin whose marketplace folder is gone, in pla
   }
 })
 
-test('doctor names a Claude Code plugin that is installed but turned off, with setup\'s enable command', t => {
+test('doctor names a Claude Code plugin that is installed but turned off, with the enable command setup gives', t => {
   const f = fixture(t)
   claudeRecords(f, { marketplace: liveMarketplace(f), enabled: false })
   const found = readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin')
@@ -549,7 +549,7 @@ test('doctor names a Claude Code plugin that is installed but turned off, with s
   assert.match(pluginLines(plain)[0], /^Claude Code plugin: the plugin is installed but turned off .* — Next: run claude plugin enable agent-board@agent-board --scope user, then open a new Claude Code session$/)
 })
 
-test('doctor names a Claude Code plugin that is not installed while Claude Code\'s settings are there', t => {
+test('doctor names a Claude Code plugin that is not installed while the Claude Code settings are there', t => {
   const f = fixture(t)
   claudeRecords(f, { installed: false })
   const found = readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin')
