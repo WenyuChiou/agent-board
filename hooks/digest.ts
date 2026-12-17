@@ -132,9 +132,8 @@ const runsOf = (line: string, mark: string): Run[] =>
       at,
       size,
       // Bold may sit inside a word (`**A**or**B**`); one `*` there multiplies (`2*3`) and `_` joins a name (`snake_case`).
-      // Bold before a slash opens only at a word's start (`**/opt/config**`); `src/**/*.log` is a glob.
-      opens: (isBold || !WORD.test(before)) && (before !== '.' || opensSentence)
-        && (!isOfName(after) || isBold && after === '/' && /\s/.test(before)),
+      // Stars beside a slash are a glob (`**/test**`, `src/**/*.log`), even where bold around a path would read the same.
+      opens: (isBold || !WORD.test(before)) && (before !== '.' || opensSentence) && !isOfName(after),
       // One marker after a dot closes only before a space or the line's end (`*Done.* Should I …?`): `logs.*?` is a glob.
       closes: (!isOfName(before) || before === '.' && /\s/.test(after)) && (isBold || !WORD.test(after))
         && !NAME_GOES_ON.test(line.slice(at + size)),

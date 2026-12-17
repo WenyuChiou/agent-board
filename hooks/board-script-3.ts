@@ -12,7 +12,7 @@ export const LINES = [
 "  return {",
 "    at,",
 "    size,",
-"    opens: (isBold || !WORD.test(before)) && (before !== \".\" || opensSentence) && (!isOfName(after) || isBold && after === \"/\" && /\\s/.test(before)),",
+"    opens: (isBold || !WORD.test(before)) && (before !== \".\" || opensSentence) && !isOfName(after),",
 "    closes: (!isOfName(before) || before === \".\" && /\\s/.test(after)) && (isBold || !WORD.test(after)) && !NAME_GOES_ON.test(line.slice(at + size)),",
 "    isInner: WORD.test(before) && WORD.test(after),",
 "    isAfterDot: before === \".\"",
