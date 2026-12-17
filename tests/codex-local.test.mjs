@@ -215,6 +215,17 @@ const importTs = async path => {
 const launchOf = command => Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
 const turnOf = f => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json'))).turn
 
+// The environment that starts a process with another clock for the limit on a hook's replay: 2.4 s after its process
+// started (the retry deadline in scripts/codex-local.ts), which a busy runner can use up before the hook gets to work (#1827).
+// `0` stands still; `now() + 2500` is a process that started past the limit.
+const replayClock = (f, now) => {
+  const preload = join(f.home, 'replay-clock.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const now = performance.now.bind(performance)
+Object.defineProperty(performance, 'now', { configurable: true, value: () => ${now} })
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
 const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
 
 const hookFailure = result => JSON.stringify({ status: result.status, signal: result.signal, error: result.error && { code: result.error.code, message: result.error.message }, termination: result.termination, stdout: result.stdout, stderr: result.stderr })
@@ -4929,7 +4940,7 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   holdAutomaticRecovery(f)
   const conversationId = 'synthetic-delayed-antigravity-241'
   const old = Date.now() - 11000, newer = Date.now() - 1000
-  const report = (state, event, at) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--hook-started', String(at)], { conversationId })
+  const report = (state, event, at, extraEnv) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--hook-started', String(at)], { conversationId }, extraEnv)
   assert.equal(report('working', 'PreInvocation', newer).status, 0)
   const before = readFileSync(f.progress)
   const result = spawnSync(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(old)], {
@@ -4940,7 +4951,10 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   assert.equal(queued.length, 1, 'the late worker must queue its expired event instead of re-dating it')
   assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', queued[0]), 'utf8')).at, old)
   assert.deepEqual(readFileSync(f.progress), before)
-  assert.equal(report('working', 'PreInvocation', newer).status, 0)
+  // The next report empties the queue. One that starts past the replay limit joins the queue instead, as it should, and that
+  // failed this test on a slow runner (#1827): the limit is not what it tests, so this report's clock stands still.
+  assert.equal(report('working', 'PreInvocation', newer, replayClock(f, '0')).status, 0)
+  assert.match(hookLog(f), /PENDING_DROPPED_OVERDUE/, 'the late Stop is dropped for the newer work, not applied')
   assert.deepEqual(pendingFiles(f), [])
   assert.deepEqual(readFileSync(f.progress), before)
   const owner = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex')
@@ -14284,8 +14298,12 @@ test('queued hook events stop at 64 and the next one fails in one plain line', (
 }))
 
 // Exercise the current TypeScript source without changing the checked-in board bundle.
+// The hook gives up its replay 2.4 s after its process started (the retry deadline in scripts/codex-local.ts) and keeps
+// its event queued, as it should. Loading the sources spends that time here and no bundle does, so on a slow runner
+// the tests below found the events they replay still queued (#1827). None of them is about that limit: the clock it reads stands still.
 const useSourceForPendingReplay = f => {
-  f.save(f.script, `import { registerHooks } from 'node:module'
+  f.save(f.script, `import { performance } from 'node:perf_hooks'
+import { registerHooks } from 'node:module'
 import { extname } from 'node:path'
 registerHooks({ resolve(specifier, context, nextResolve) {
   if ((specifier.startsWith('./') || specifier.startsWith('../')) && !extname(specifier)) specifier += '.ts'
@@ -14293,6 +14311,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 } })
 const { runCodexLocal } = await import(${JSON.stringify(pathToFileURL(resolve('scripts/codex-local.ts')).href)})
 const { STRINGS } = await import(${JSON.stringify(pathToFileURL(resolve('hooks/strings.ts')).href)})
+Object.defineProperty(performance, 'now', { value: () => 0 })
 try { await runCodexLocal(process.argv.slice(2), ${JSON.stringify(f.progress)}, STRINGS.en) }
 catch (error) { process.stderr.write(String(error.stack || error) + '\\n'); process.exitCode = 1 }
 `)
@@ -14366,7 +14385,7 @@ test('a pending event with an unknown version is logged and another board event 
   const foreign = join(f.root, 'pending', '002.json')
   const foreignEntry = JSON.stringify({ ...entry, progress: join(f.home, 'other-progress.md') })
   f.save(foreign, foreignEntry)
-  const result = f.event('SessionStart')
+  const result = f.event('SessionStart', 'turn-1', {}, replayClock(f, 'now() + 2500'))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), ['002.json'])
   assert.equal(readFileSync(foreign, 'utf8'), foreignEntry)
