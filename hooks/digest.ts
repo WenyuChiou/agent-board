@@ -113,7 +113,7 @@ export const requestData = (text: string): string => text.slice(0, 1200).replace
 // Any other run is a character the reply wrote, and stays: inside a word (`snake_case`), after a name's dot
 // (`self._cache`, `pkg.__init__`, `a.*b`), before one (`__init__.py`, `*.md`), beside a slash (`src/**/*.log`), or
 // with no partner (`src/**foo.log`). Dropping one made the question name another file or pattern (#2562).
-type Run = { at: number; size: number; opens: boolean; closes: boolean; isInner: boolean }
+type Run = { at: number; size: number; opens: boolean; closes: boolean; isInner: boolean; isAfterDot: boolean }
 // Chinese, Japanese and Korean put no space between words, so a marker beside their letters is at a word's edge.
 const WORD = /(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}]/u
 const NAME_GOES_ON = /^\.[\p{L}\p{N}_*]/u
@@ -125,8 +125,9 @@ const runsOf = (line: string, mark: string): Run[] =>
     const isOfName = (inner: string): boolean => /[\s/\\]/.test(inner) || size === 1 && inner === '.'
     const isBold = mark === '*' && size > 1
     // Stars after a sentence's dot open bold before a word (`Done.**Should I …?**`) and italics before a capital
-    // (`Ran the job.*Which one?*`); a glob there goes on in lowercase (`a.*b`), and `_` there is a name (`self._cache`).
-    const opensSentence = mark === '*' && (isBold ? /\p{L}/u : /\p{Lu}/u).test(after)
+    // (`Ran the job.*Which one?*`); a glob there goes on in lowercase (`a.*b`), `_` there is a name (`self._cache`), and
+    // a dot with no word before it starts a pattern (`.*Test`).
+    const opensSentence = mark === '*' && (isBold ? /\p{L}/u.test(after) : WORD.test(line[at - 2] ?? ' ') && /\p{Lu}/u.test(after))
     return {
       at,
       size,
@@ -138,20 +139,22 @@ const runsOf = (line: string, mark: string): Run[] =>
       closes: (!isOfName(before) || before === '.' && /\s/.test(after)) && (isBold || !WORD.test(after))
         && !NAME_GOES_ON.test(line.slice(at + size)),
       isInner: WORD.test(before) && WORD.test(after),
+      isAfterDot: before === '.',
     }
   })
 // The runs that are emphasis. A closing run pairs only with the nearest earlier run of its length, so a name's own
 // run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it. Two runs that are
 // both inside words never pair: bold inside a word has a partner at a word's edge (`**A**or**B**`), while two
 // names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns. A run inside a word that can
-// neither open nor close (`snake_case`, `2*3`) is part of that word, and an opening run reaches past it.
+// neither open nor close (`snake_case`, `2*3`) is part of that word, and an opening run reaches past it. Two runs
+// that both follow a dot are one pattern (`foo.*Test.*`), not emphasis.
 const emphasisRuns = (line: string): Run[] => {
   const paired: Run[] = []
   for (const mark of ['*', '_']) {
     const last = new Map<number, Run>()
     for (const run of runsOf(line, mark)) {
       const open = last.get(run.size)
-      if (run.closes && open?.opens === true && !(open.isInner && run.isInner)) {
+      if (run.closes && open?.opens === true && !(open.isInner && run.isInner) && !(open.isAfterDot && run.isAfterDot)) {
         paired.push(open, run)
         last.delete(run.size)
       } else if (run.opens || run.closes || !run.isInner) last.set(run.size, run)
