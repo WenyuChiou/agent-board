@@ -13,7 +13,8 @@ type ReadTrust = (deadline: number) => Promise<boolean | 'unknown'>
 type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown' }
 export type Context = {
   home: string; data: string; progress: string; claude: string; now: number; words: Strings
-  fs: { read: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
+  // readLinked: like read, but a link to a regular file is followed (a dotfiles-managed Claude Code file).
+  fs: { read: (file: string) => string | null; readLinked?: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
   owner: (pid: number) => 'alive' | 'dead' | 'unknown'
   connected: () => string[]
   setup: (agent: string, connector: boolean) => Promise<Setup>
@@ -175,7 +176,8 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   // Claude Code's own plugin records say whether the board's plugin loads; the claude program is never run (#2560).
   await group('plugin', add => {
     const names = [join('plugins', 'installed_plugins.json'), join('plugins', 'known_marketplaces.json'), 'settings.json']
-    const texts = names.map(name => fs.read(join(c.claude, name)))
+    const readClaude = fs.readLinked ?? fs.read
+    const texts = names.map(name => readClaude(join(c.claude, name)))
     if (texts.every(text => text === null)) return
     const [registry, known, settings] = texts.map(text => text === null ? undefined : json(text))
     // An install under another marketplace name (a dev install) counts, with that marketplace's own folder and switch.
@@ -187,17 +189,31 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     const source = object(market?.source)
     const place = typeof market?.installLocation === 'string' ? market.installLocation : source?.source === 'directory' && typeof source.path === 'string' ? source.path : undefined
     // A marketplace folder is there while its marketplace.json is; one with none cannot list the plugin.
-    const isMarketGone = place !== undefined && isAbsolute(place) && fs.mtime(/\.json$/i.test(place) ? place : join(place, '.claude-plugin', 'marketplace.json')) === null
+    const manifest = place === undefined || !isAbsolute(place) ? undefined : /\.json$/i.test(place) ? place : join(place, '.claude-plugin', 'marketplace.json')
+    const isMarketGone = manifest !== undefined && fs.mtime(manifest) === null
+    const fixFor = (words: readonly [string, string], name: string): readonly [string, string] => [words[0], words[1].replaceAll(pluginName, name)]
+    // The chosen install's own folder must be there too: Claude Code loads the plugin from it.
+    const one = key === undefined ? undefined : records?.[key]
+    const install = object(Array.isArray(one) ? one[0] : one)
+    const where = typeof install?.installPath === 'string' && isAbsolute(install.installPath) ? install.installPath : undefined
+    const isInstallGone = where !== undefined && fs.mtime(join(where, '.claude-plugin', 'plugin.json')) === null
     if (isMarketGone) add({}, d.pluginGone, 'PLUGIN_NOT_LOADED', marketName)
+    else if (key !== undefined && isInstallGone) add({}, fixFor(d.pluginReinstall, key), 'PLUGIN_NOT_LOADED', key)
     else if (key === undefined) {
       // A settings file alone does not show the person wants Claude Code on the board: say nothing without a sign they did.
-      let isWanted = object(object(known)?.[pluginMarket]) !== undefined
+      let isWanted = market !== undefined
       if (!isWanted) try { isWanted = c.connected().includes('claude') } catch { /* no sign */ }
-      if (isWanted) add({}, object(object(known)?.[pluginMarket]) === undefined ? d.pluginMissing : d.pluginMissingKnown, 'PLUGIN_NOT_INSTALLED', pluginName)
+      // A readable marketplace that does not list the plugin cannot install it: refresh the marketplace first.
+      let isListed = true
+      if (manifest !== undefined) try {
+        const text = readClaude(manifest)
+        const listed = text === null ? undefined : object(json(text))?.plugins
+        if (Array.isArray(listed)) isListed = listed.some(entry => object(entry)?.name === 'agent-board')
+      } catch { /* unreadable: treat as listed */ }
+      if (isWanted) add({}, market === undefined ? d.pluginMissing : isListed ? d.pluginMissingKnown : d.pluginStale, 'PLUGIN_NOT_INSTALLED', pluginName)
     }
-    else if (object(object(settings)?.enabledPlugins)?.[key] === false) add({}, d.pluginOff, 'PLUGIN_DISABLED', key)
+    else if (object(object(settings)?.enabledPlugins)?.[key] === false) add({}, fixFor(d.pluginOff, key), 'PLUGIN_DISABLED', key)
     else {
-      const one = records?.[key]
       const version = [...(Array.isArray(one) ? one : [one])].map(entry => versionOf(object(entry)?.version)).find(value => value !== undefined) ?? plugin
       add({ version: version ?? null }, undefined, undefined, version)
     }

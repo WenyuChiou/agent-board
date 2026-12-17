@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { fork, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -487,11 +487,11 @@ test('a run-marked desktop Claude record is named with its fixing version', t =>
 })
 
 // Claude Code's own records: the plugin registry, the marketplace list and the user settings (#2560).
-const claudeRecords = (f, { marketplace, installed = true, enabled, market = 'agent-board', installedAs = 'agent-board@agent-board' } = {}) => {
+const claudeRecords = (f, { marketplace, installed = true, enabled, market = 'agent-board', installedAs = 'agent-board@agent-board', installPath } = {}) => {
   const claude = join(f.home, '.claude')
   const plugins = join(claude, 'plugins')
   mkdirSync(plugins, { recursive: true })
-  writeFileSync(join(plugins, 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: installed ? { [installedAs]: [{ scope: 'user', version: '0.25.1' }] } : {} }))
+  writeFileSync(join(plugins, 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: installed ? { [installedAs]: [{ scope: 'user', version: '0.25.1', ...(installPath === undefined ? {} : { installPath }) }] } : {} }))
   if (marketplace !== undefined) {
     writeFileSync(join(plugins, 'known_marketplaces.json'), JSON.stringify({ [market]: { source: { source: 'directory', path: marketplace }, installLocation: marketplace } }))
   }
@@ -500,6 +500,11 @@ const claudeRecords = (f, { marketplace, installed = true, enabled, market = 'ag
 const liveMarketplace = f => {
   const folder = join(f.home, 'market')
   mkdirSync(join(folder, '.claude-plugin'), { recursive: true })
+  writeFileSync(join(folder, '.claude-plugin', 'marketplace.json'), '{"name":"agent-board","plugins":[{"name":"agent-board"}]}')
+  return folder
+}
+const staleMarketplace = f => {
+  const folder = liveMarketplace(f)
   writeFileSync(join(folder, '.claude-plugin', 'marketplace.json'), '{"name":"agent-board","plugins":[]}')
   return folder
 }
@@ -522,19 +527,20 @@ test('doctor names a Claude Code plugin whose marketplace folder is gone, in pla
   assert.equal(found.length, 1)
   assert.equal(found[0].status, 'finding')
   assert.equal(found[0].code, 'PLUGIN_NOT_LOADED')
-  assert.match(found[0].fix, /^run claude plugin marketplace remove agent-board, then claude plugin marketplace add WenyuChiou\/agent-board, then claude plugin install agent-board@agent-board/)
+  // The saved options go with the marketplace, so the note comes before the removal.
+  assert.match(found[0].fix, /^removing the marketplace clears the plugin's saved options, so first note them .*\/plugin.*; then run claude plugin marketplace remove agent-board, then claude plugin marketplace add WenyuChiou\/agent-board, then claude plugin install agent-board@agent-board, then set the options again/)
   const plain = f.doctor()
   assert.equal(plain.status, 1, plain.stderr)
   const lines = pluginLines(plain)
   assert.equal(lines.length, 1)
-  assert.match(lines[0], /^Claude Code plugin: the plugin did not load: .*marketplace.* — Claude Code sessions do not reach the board — Next: run claude plugin marketplace remove agent-board, then /)
+  assert.match(lines[0], /^Claude Code plugin: the plugin did not load: .*marketplace.* — Claude Code sessions do not reach the board — Next: removing the marketplace clears the plugin's saved options, .*then run claude plugin marketplace remove agent-board, then /)
   assert.doesNotMatch(lines[0], /nothing to do/i)
   // The other two languages say the same thing in their own words.
   for (const [lang, label, problem] of [['zh-TW', 'Claude Code 外掛', '外掛沒有載入'], ['zh-CN', 'Claude Code 插件', '插件没有加载']]) {
     const result = f.doctor('--lang', lang)
     assert.equal(result.status, 1, result.stderr)
     const line = result.stdout.split(/\r?\n/).find(line => line.startsWith(`${label}：`))
-    assert.ok(line?.includes(problem) && line.includes('claude plugin marketplace remove agent-board'), line)
+    assert.ok(line?.includes(problem) && line.includes('claude plugin marketplace remove agent-board') && line.includes('/plugin') && line.indexOf('/plugin') < line.indexOf('marketplace remove'), line)
   }
 })
 
@@ -579,6 +585,68 @@ test('doctor counts a plugin installed under another marketplace name, and check
   assert.deepEqual(readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin').map(check => check.code), ['PLUGIN_NOT_LOADED'])
   claudeRecords(f, { installedAs: 'agent-board@ab-main', market: 'ab-main', marketplace: liveMarketplace(f), enabled: false })
   assert.deepEqual(readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin').map(check => check.code), ['PLUGIN_DISABLED'])
+})
+
+test('doctor reads a Claude Code settings.json that is a link to a regular file', t => {
+  const f = fixture(t)
+  claudeRecords(f, { marketplace: liveMarketplace(f), enabled: true })
+  const real = join(f.home, 'dotfiles-settings.json')
+  const link = join(f.home, '.claude', 'settings.json')
+  writeFileSync(real, readFileSync(link))
+  unlinkSync(link)
+  try { symlinkSync(real, link, 'file') } catch (error) { if (error.code === 'EPERM') return t.skip('this machine does not allow symbolic links'); throw error }
+  assert.deepEqual(readChecks(f.doctor('--json'), 0).filter(check => check.check === 'plugin').map(check => check.status), ['ok'])
+  writeFileSync(real, JSON.stringify({ enabledPlugins: { 'agent-board@agent-board': false } }))
+  assert.deepEqual(readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin').map(check => check.code), ['PLUGIN_DISABLED'])
+})
+
+test('doctor reads the Claude Code files through the link-following reader, not the board reader that refuses links', async () => {
+  const [{ diagnose }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
+  const files = {
+    'plugins/installed_plugins.json': JSON.stringify({ plugins: { 'agent-board@agent-board': [{ version: '0.25.1' }] } }),
+    'plugins/known_marketplaces.json': '{}',
+    'settings.json': JSON.stringify({ enabledPlugins: { 'agent-board@agent-board': true } }),
+  }
+  const pick = file => Object.entries(files).find(([name]) => file.replaceAll('\\', '/').endsWith(`/.claude/${name}`))?.[1] ?? null
+  const refuse = file => { if (pick(file) !== null) throw new Error('link refused'); return null }
+  const ctx = {
+    home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now: Date.now(),
+    words: EN, owner: () => 'alive', connected: () => [], setup: async () => ({ installed: true }), trustMs: 10, trust: async () => 'unknown',
+    versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }),
+  }
+  const plugin = checks => checks.filter(check => check.check === 'plugin').map(check => check.status)
+  assert.deepEqual(plugin(await diagnose({ ...ctx, fs: { read: refuse, mtime: () => null, list: () => [] } })), ['unavailable'])
+  assert.deepEqual(plugin(await diagnose({ ...ctx, fs: { read: refuse, readLinked: pick, mtime: () => null, list: () => [] } })), ['ok'])
+})
+
+test('doctor names a Claude Code plugin whose installed copy is gone while the marketplace is there', t => {
+  const f = fixture(t)
+  const installPath = join(f.home, 'cache', 'agent-board')
+  claudeRecords(f, { marketplace: liveMarketplace(f), enabled: true, installPath })
+  const found = readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin')
+  assert.deepEqual(found.map(check => [check.status, check.code]), [['finding', 'PLUGIN_NOT_LOADED']])
+  assert.equal(found[0].fix, 'run claude plugin install agent-board@agent-board, then open a new Claude Code session')
+  mkdirSync(join(installPath, '.claude-plugin'), { recursive: true })
+  writeFileSync(join(installPath, '.claude-plugin', 'plugin.json'), '{"name":"agent-board"}')
+  assert.deepEqual(readChecks(f.doctor('--json'), 0).filter(check => check.check === 'plugin').map(check => check.status), ['ok'])
+})
+
+test('doctor tells a marketplace that does not list the plugin to update first', t => {
+  const f = fixture(t)
+  claudeRecords(f, { installed: false, marketplace: staleMarketplace(f) })
+  const found = readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin')
+  assert.deepEqual(found.map(check => [check.status, check.code]), [['finding', 'PLUGIN_NOT_INSTALLED']])
+  assert.equal(found[0].fix, 'run claude plugin marketplace update agent-board, then claude plugin install agent-board@agent-board, then open a new Claude Code session')
+  assert.match(pluginLines(f.doctor())[0], /Next: run claude plugin marketplace update agent-board, then claude plugin install agent-board@agent-board/)
+})
+
+test('doctor names the real plugin key in the fix for a plugin under another marketplace', t => {
+  const f = fixture(t)
+  claudeRecords(f, { installedAs: 'agent-board@ab-main', market: 'ab-main', marketplace: liveMarketplace(f), enabled: false })
+  const found = readChecks(f.doctor('--json'), 1).filter(check => check.check === 'plugin')
+  assert.match(found[0].fix, /claude plugin enable agent-board@ab-main --scope user/)
+  assert.doesNotMatch(found[0].fix, /agent-board@agent-board/)
+  assert.match(pluginLines(f.doctor())[0], /Next: run claude plugin enable agent-board@ab-main --scope user, then open a new Claude Code session$/)
 })
 
 test('doctor passes a Claude Code plugin that is installed, on and listed by a marketplace folder that is there', t => {

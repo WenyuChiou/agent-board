@@ -4400,6 +4400,11 @@ const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
       if (found.kind === 'unsafe') throw new Error()
       return found.kind === 'ok' ? found.text : null
     },
+    readLinked: file => optionalDoctorFile(() => {
+      // A link to a regular file is followed; anything else (a folder, a device) is refused.
+      if (!statSync(file).isFile()) throw new Error()
+      return readFileSync(file, 'utf8')
+    }),
     mtime: file => optionalDoctorFile(() => {
       const stat = lstatSync(file)
       if (!stat.isFile()) throw new Error()
