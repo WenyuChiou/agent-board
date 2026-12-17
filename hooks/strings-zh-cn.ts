@@ -635,6 +635,7 @@ export const ZH_CN: Strings = {
   connectRemoveIncomplete: '清理尚未完成。下方列出已保留或无法确认移除的文件。',
   connectBoardRetained: (path: string): string => `仍有命令文件未移除，因此保留共享看板程序：${path}`,
   connectSetupBoardKept: (path: string): string => `已保留 setup 的看板程序，因为它或 setup 对它的记录被修改过，或它比这个插件新：${path}。setup 接上的 agent 可能会打开另一个版本的看板；如需更新，请先把它改成别的名称，再运行一次 setup。`,
+  connectSetupWorkerKept: (path: string, command: string): string => `已保留 setup 的 hook 程序，因为它或 setup 对它的记录被修改过，或它是为另一个主目录或看板程序写的：${path}。在它更新前，看板交给 setup 接上的 agent 的消息，可能在 agent 收到前就显示「已送达」；如需更新，请先把它改成别的名称，再运行 ${command}。`,
   connectAttention: 'Agent Board 配置需要处理',
   connectTooOld: (name: string, version: string, min: string): string => `${name} ${version} 太旧，要 ${min} 以上才接得上，所以没有接它。更新之后再运行 /progress connect。`,
   autoConnectTitle: 'Agent Board 接上了其他 agent',

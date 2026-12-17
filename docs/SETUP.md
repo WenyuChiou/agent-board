@@ -191,7 +191,9 @@ A board message that a hook hands to an agent reads Delivered only after the ins
 worker wrote it to the agent within the hook's time limit. When the board script stops
 before it finishes, the worker's write fails (`HOOK_WRITE_FAILED` in the local hook
 diagnostics), or the board does not take the acceptance (`HOOK_ACCEPT_FAILED`), the message is not handed out
-again: it reads Unsure, and Read once the agent's reply acknowledges it.
+again: it reads Unsure. It turns Read once the agent's reply acknowledges it only where the hook kept the message's
+code for the end of the turn: Antigravity's hand-overs, Codex's at a step end in a terminal, and Grok's hold. One
+handed over at a Codex, Cursor, Gemini or Muse turn start stays Unsure.
 
 This direct path also stops working if `remove --apply` removes its script. Use
 `npx @wenyuchiou/agent-board --recover-hooks` instead; with no board installed, it
@@ -297,7 +299,9 @@ message (the notice, "could not start", "not set up") shows a path under your ho
 other path as "a folder outside this home"; a command that would hold a path outside it is not
 printed: the notice asks you to open the board in a terminal on that computer. An install with no records keeps the
 plain `setup` preview, to which you add `--apply`. For the Claude Code
-plugin's copy, it is updating the plugin, then `/progress connect`. Installing runs nothing: the package has no
+plugin's copy, it is updating the plugin, then `/progress connect`. When setup also set up agents on this
+computer, that connect brings setup's board script and hook worker to the plugin's build. A copy you edited stays, as
+does a hook worker written for another home folder or board script, and the connect names it and says how to update it. Installing runs nothing: the package has no
 dependencies and no install scripts. Pre-releases are on the `next` tag
 (`npx @wenyuchiou/agent-board@next setup`); what makes a release stable is in [RELEASING.md](RELEASING.md).
 
