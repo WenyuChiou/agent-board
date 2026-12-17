@@ -267,6 +267,33 @@ const isQuoted = (line: string, mark: number): boolean => {
   })
 }
 
+// A progress step's mark (`- [?] Cats or dogs?`). At the start of a line, indented or not, it
+// only marks the step: the words after it are the line. Inside a line a quoted step's `?` is never
+// the sentence's `?` (#2498): each step span, or a mark alone, stands in as \u0003 with its index
+// and is put back in the question, so the sentence asks only if a `?` remains outside every span.
+// A span owns a `?` only when the line goes on after it. A span is one of:
+// 1. a step in brackets or quotes: an opener, an optional list marker, the mark, at least one
+//    word (not `?`), up to the closer, which stays to close its pair, and only when the line goes
+//    on after the closer (`(1. [?] Cats or dogs?) → done.`). Otherwise only the mark is hidden, so
+//    `Should I mark this ([!]?)` and `Should I use "[?]" for a waiting task?` still ask;
+// 2. a bare `[?]` with words up to its own question mark, only when the line runs on in lower case
+//    or in an uncased letter such as CJK (`Moved step [?] Cats or dogs? to done.`);
+// 3. any other mark, the mark alone (`Should the [!] status be A or B?`).
+// A number marker right before a mark (`1. [?]`) is hidden with it, so its period ends no
+// sentence. A span is hidden only from the sentence search: isQuoted reads the line with every
+// span put back, so a span never changes which quote marks pair. A bare step's words stop at a
+// quote mark, except an apostrophe inside a word (`Don't`, `Don’t`). A step's words keep a period
+// inside a word (`Node.js`) and stop at a sentence's end.
+// They are bounded, so an unclosed bracket costs no more than a closed one.
+const LEAD_STEP_MARK = /^\s*\[[ xX~?？!！>-]\]\s+/
+const STEP_WORDS = String.raw`(?:[^?？(（)）「」『』"“”‘’'。！!.]|(?<=[\p{L}\p{N}])'|(?<=[\p{sc=Latin}\p{N}]\p{M}*)’(?=\p{sc=Latin})|\.(?!\s|$)){0,300}[?？]`
+const NUM = String.raw`(?:(?<![\p{L}\p{N}])\d+\.\s+)?`
+const STEP_MARK = new RegExp([
+  String.raw`(?<=[(（“"「『]\s*)(?:(?:[-*+]|\d+\.)\s+)?\[[?？!！]\]\s*[^)）“”"「」『』\s?？][^)）“”"「」『』]{0,300}(?=[)）”"」』](?:[.。,，?？]|\s*(?:[a-z\p{Lo}→]|->)))`,
+  NUM + String.raw`\[[?？]\]` + STEP_WORDS + String.raw`(?=\s*[a-z\p{Lo}])`,
+  NUM + String.raw`\[[?？!！]\]`,
+].join('|'), 'gu')
+
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
   // A straight quote in code (`name"`) is a character the reply shows, not a quotation: it stands
@@ -277,12 +304,20 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   if (last === undefined) return null
   const lines = last
     .split(/\r?\n/)
-    .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')).trim())
+    .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(LEAD_STEP_MARK, '')).trim())
     .filter(line => line !== '')
+  // A last line that is itself a waiting step (`- [?] Confirm deployment`) asks its words, with a
+  // question mark or without one.
+  const lastRaw = last.split(/\r?\n/).filter(line => line.trim() !== '').at(-1) ?? ''
+  const tailWords = (lines.at(-1) ?? '').replace(/\u0001/g, '"')
+  if (/^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[[?？]\]\s+\S/.test(lastRaw) && !/[?？]/.test(tailWords.replace(LINK, ''))) return isFull ? tailWords : clip(tailWords, 120)
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
   // (#1108): each link stands in as a mark with neither, and is put back in the question.
   const links: string[] = []
+  // A step span or a mark stands in as \u0003 with its index, and is put back in the question.
+  const marks: string[] = []
   const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
+    .replace(STEP_MARK, span => `\u0003${marks.push(span) - 1}\u0003`)
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -299,8 +334,14 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   // a wrapped question from a word's own leading apostrophe, such as '90s.
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
-  if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
-  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
+  // isQuoted reads the line as written, every step span put back, so no span can change which
+  // quote marks pair (#2498): a span hides a step's `?` and `.` from the sentence, never a quote
+  // mark from the pairing.
+  const shown = (text: string): string => text.replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '')
+  const mark = (sentence.index ?? 0) + sentence[0].search(/[?？]/)
+  const before = shown(tail.slice(0, mark))
+  if (isQuoted(before + shown(tail.slice(mark)), before.length)) return null
+  const question = sentence[0].replace(/\u0003(\d+)\u0003/g, (_, at: string) => marks[Number(at)] ?? '').replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
   if (isOverList && !asksToPick(question, isHeading)) return null
