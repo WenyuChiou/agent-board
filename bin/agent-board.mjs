@@ -25,7 +25,8 @@ const npxSpec = () => {
     return Array.isArray(typed) ? typed.find(one => typeof one === 'string' && (one === name || (one.startsWith(`${name}@`) && /^[A-Za-z0-9][\w.-]*$/.test(one.slice(name.length + 1))))) : undefined
   } catch { return undefined }
 }
-const spec = npxSpec() ?? (v.includes('-') ? `${name}@${v}` : name)
+const typedSpec = npxSpec()
+const spec = typedSpec ?? (v.includes('-') ? `${name}@${v}` : name)
 const args = process.argv.slice(2)
 // A command typed after options (`--lang zh-CN doctor`, `--agent codex setup`) runs as it does typed first (#2306, #2464).
 // It moves only across the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's
@@ -447,7 +448,7 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         const chat = { platform: process.platform, isChat, home }
         const lines = plan.commands.map(one => renderCommand(one.argv, { ...chat, profile: process.env.USERPROFILE }))
         // With --chat no command holds a path outside this account's home: the notice then asks for a terminal on that computer.
-        const prefix = `npx ${name}@${v} `
+        const prefix = `npx ${typedSpec ?? `${name}@${v}`} `
         const shownLines = lines.map(line => `${prefix}${line}`).join('\n  ')
         const gone = plan.missing.map(one => showPath(one, chat)).filter(Boolean).join(', ')
         const tail = lines.includes(null) ? message(' To update it, open the board in a terminal on that computer.', '更新請在那台電腦的終端機裡打開看板。', '更新请在那台电脑的终端里打开看板。')
@@ -465,7 +466,7 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
           console.log(message('Checking update...', '正在檢查更新...', '正在检查更新...'))
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
-          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
+          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${typedSpec ?? `${name}@${v}`} setup`), windowsHide: true })
           if (update.signal) { process.kill(process.pid, update.signal); process.exit(1) }
           // A setup that could not start printed nothing, and one that did not finish (a conflict, an install it does
           // not find from here) may leave the older script as it was: then the notice names the command too (#1783).

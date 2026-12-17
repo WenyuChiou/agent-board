@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { fixture } from './helpers/setup-fixture.mjs'
 
 // #2563: a command setup prints keeps what the person ran, so `npx @wenyuchiou/agent-board@next setup` prints commands that
@@ -53,8 +55,8 @@ test('apply and remove keep the tag the person ran (#2563)', () => fixture((unus
   assert.match(preview, new RegExp(`Apply this removal: npx ${name}@next remove .*--agent codex --apply`), preview)
   const removed = launch(entry, f, ['remove', '--agent', 'codex', '--apply'])
   assert.deepEqual([...new Set(npxWords(removed))], [`${name}@next`], removed)
-  for (const lang of ['zh-TW', 'zh-CN']) {
-    const said = launch(entry, f, ['setup', '--agent', 'codex', '--apply'], lang) + launch(entry, f, ['remove', '--agent', 'codex'], lang)
+  for (const [lang, words] of [['zh-TW', ['setup', '--agent', 'codex', '--apply']], ['zh-CN', ['remove', '--agent', 'codex']]]) {
+    const said = launch(entry, f, words, lang)
     assert.deepEqual([...new Set(npxWords(said))], [`${name}@next`], said)
   }
 }))
@@ -75,4 +77,26 @@ test('with no npx record a stable version is never written into a command, a pre
     const said = launch(installPackage(f.root, { typed }), f, ['setup', '--agent', 'codex'])
     assert.deepEqual([...new Set(npxWords(said))], [name], `${JSON.stringify(typed)}\n${said}`)
   }
+}))
+
+// The older-board notice (and the update setup starts) names what the person typed, not the running version (#2563).
+test('the older-board update notice keeps the tag the person ran, and with no npx record pins the running version (#2563)', () => fixture((unused, f) => {
+  const notice = (typed, lang = 'en') => {
+    const entry = installPackage(f.root, { typed })
+    const pkg = join(dirname(entry), '..')
+    const data = join(f.root, 'data')
+    mkdirSync(data, { recursive: true })
+    writeFileSync(join(data, 'install-codex.json'), '{}')
+    const text = `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: data, lang })}\n${bundleFromDir(pkg)}\n// older`
+    writeFileSync(join(data, 'agent-board.mjs'), text)
+    const digest = createHash('sha256').update(text.slice(text.indexOf('\n') + 1)).digest('hex')
+    writeFileSync(join(pkg, 'hooks', 'released.ts'), `export const RELEASED = [{ version: '0.0.1', board: ['${digest}'] }]\n`)
+    const result = spawnSync(process.execPath, [entry, '--json', '--data-dir', data, '--lang', lang], { env: { ...f.env, AGENT_BOARD_TEST_PID: String(process.pid) }, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+    assert.ifError(result.error)
+    assert.match(result.stderr, /is from 0\.0\.1\. To update it, run: /, result.stderr)
+    return result.stderr
+  }
+  assert.deepEqual([...new Set(npxWords(notice([`${name}@next`])))], [`${name}@next`])
+  assert.deepEqual([...new Set(npxWords(notice([name])))], [name])
+  assert.deepEqual([...new Set(npxWords(notice(undefined)))], [`${name}@${manifest.version}`])
 }))
