@@ -1208,6 +1208,29 @@ test('a deny with a reason reaches the hook output as the message the model read
   assert.match(board.journal[0].step, /^Approval on the board: Denied · Bash · psql synthetic-production … #[0-9a-f]{12}$/)
 })
 
+test('a reason for Deny over 2,000 characters is refused whole, with its length and the limit, and none of it reaches the agent (#2496)', async () => {
+  const board = await startBoard()
+  const page = await openPage(board)
+  const waiting = runHook(board, request('psql synthetic-long-reason'))
+  const card = await page.show('psql synthetic-long-reason')
+  const over = await page.press(card, 'deny', { reason: 'x'.repeat(2001), confirmed: true })
+  assert.equal(over.status, 409)
+  assert.equal(over.body.note, EN.approvalReasonTooLong(2001, 2000))
+  assert.equal(waiting.isRunning(), true, 'the request still waits for a press')
+  assert.equal(board.journal.length, 0)
+  // The count is of the reason as it is sent: the spaces at both ends do not count against it.
+  const full = `${'y'.repeat(1999)}z`
+  assert.equal((await page.press(card, 'deny', { reason: `  ${full}\n `, confirmed: true })).status, 200)
+  assert.deepEqual((await waiting.done).decision, { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: EN.approvalDeniedWhy(full) } } })
+})
+
+test('the refusal of a reason for Deny over 2,000 characters names both numbers in en, zh-TW and zh-CN (#2496)', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const note = s.approvalReasonTooLong(2001, 2000)
+    assert.ok(note.includes('2001') && note.includes('2000'), note)
+  }
+})
+
 test('no decision is made in bypassPermissions or dontAsk mode, or for a request with no turn', async () => {
   const board = await startBoard()
   const page = await openPage(board)
