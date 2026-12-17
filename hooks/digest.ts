@@ -120,7 +120,9 @@ const keptName = (token: string): string => {
   const [, open = '', lead = '', core = '', edge = '', end = ''] = parts
   const isWrapped = lead !== '' && edge.endsWith(lead)
   const isClosed = lead !== '' && end.includes(lead)
-  const name = (isWrapped || isClosed ? '' : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\*+$/, '')
+  // Two or more stars against a letter or digit are bold (`**foo.bar**/**bar.baz**`); a glob's `**` sits between slashes.
+  const name = ((isWrapped || isClosed ? '' : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\*+$/, ''))
+    .replace(/(?<=[A-Za-z0-9])\*{2,}|\*{2,}(?=[A-Za-z0-9])/g, '')
   return open + name.replace(/\*/g, '').replace(/_/g, '') + end.replace(/[*_]/g, '')
 }
 

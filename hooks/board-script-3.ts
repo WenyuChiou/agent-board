@@ -9,7 +9,7 @@ export const LINES = [
 "  const [, open = \"\", lead = \"\", core = \"\", edge = \"\", end = \"\"] = parts;",
 "  const isWrapped = lead !== \"\" && edge.endsWith(lead);",
 "  const isClosed = lead !== \"\" && end.includes(lead);",
-"  const name = (isWrapped || isClosed ? \"\" : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\\*+$/, \"\");",
+"  const name = ((isWrapped || isClosed ? \"\" : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\\*+$/, \"\")).replace(/(?<=[A-Za-z0-9])\\*{2,}|\\*{2,}(?=[A-Za-z0-9])/g, \"\");",
 "  return open + name.replace(/\\*/g, \"\").replace(/_/g, \"\") + end.replace(/[*_]/g, \"\");",
 "};",
 "var withoutEmphasis = (line) => line.replace(/([.…])(?=\\*{2,}[A-Za-z])/g, \"$1 \").replace(DOTTED_NAME, keptName).replace(/[*#]+/g, \"\").replace(/^\\s*>+\\s?/, \"\").replace(/_+/g, (run, at, whole) => /[A-Za-z0-9]/.test(whole[at - 1] ?? \"\") && /[A-Za-z0-9]/.test(whole[at + run.length] ?? \"\") ? run : \"\").replace(//g, \"*\").replace(//g, \"_\");",

@@ -85,6 +85,8 @@ test('a name with a dot keeps its underscores and stars, and only markers around
   assert.equal(lastQuestion('Would you prefer a.*b or a.*c?\n\n- a.*b\n- a.*c'), 'Would you prefer a.*b or a.*c?')
   assert.equal(lastQuestion('Should I delete logs.*?'), 'Should I delete logs.*?')
   assert.equal(lastQuestion('**I updated progress.md.** Should I push it?'), 'Should I push it?')
+  assert.equal(lastQuestion('Should I use **foo.bar**/**bar.baz**?'), 'Should I use foo.bar/bar.baz?')
+  assert.equal(lastQuestion('Should I delete src/**/*.log?'), 'Should I delete src/**/*.log?')
   // Markers around the name, or around the whole question, are still emphasis.
   assert.equal(lastQuestion('Should I delete **old.log**?'), 'Should I delete old.log?')
   assert.equal(lastQuestion('**Should I delete old.log**?'), 'Should I delete old.log?')
