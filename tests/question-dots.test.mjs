@@ -92,6 +92,8 @@ test('a name with a dot keeps its underscores and stars, and only markers around
   assert.equal(lastQuestion('Should I use **build.*test**/results.json?'), 'Should I use build.*test/results.json?')
   assert.equal(lastQuestion('Should I edit __init__.py or pkg.__init__?'), 'Should I edit __init__.py or pkg.__init__?')
   assert.equal(lastQuestion('**Should I push this?'), 'Should I push this?')
+  assert.equal(lastQuestion('Should I open foo**bar.log or baz**qux.log?'), 'Should I open foo**bar.log or baz**qux.log?')
+  assert.equal(lastQuestion('Should I keep **A**or**B**?'), 'Should I keep AorB?')
   // Markers around the name, or around the whole question, are still emphasis.
   assert.equal(lastQuestion('Should I delete **old.log**?'), 'Should I delete old.log?')
   assert.equal(lastQuestion('**Should I delete old.log**?'), 'Should I delete old.log?')

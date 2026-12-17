@@ -113,7 +113,7 @@ export const requestData = (text: string): string => text.slice(0, 1200).replace
 // Any other run is a character the reply wrote, and stays: inside a word (`snake_case`), after a name's dot
 // (`self._cache`, `pkg.__init__`, `a.*b`), before one (`__init__.py`, `*.md`), beside a slash (`src/**/*.log`), or
 // with no partner (`src/**foo.log`). Dropping one made the question name another file or pattern (#2562).
-type Run = { at: number; size: number; opens: boolean; closes: boolean }
+type Run = { at: number; size: number; opens: boolean; closes: boolean; isInner: boolean }
 // Chinese, Japanese and Korean put no space between words, so a marker beside their letters is at a word's edge.
 const WORD = /(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}]/u
 const NAME_GOES_ON = /^\.[\p{L}\p{N}_*]/u
@@ -130,17 +130,20 @@ const runsOf = (line: string, mark: string): Run[] =>
       // Bold may sit inside a word (`**A**or**B**`); one `*` there multiplies (`2*3`) and `_` joins a name (`snake_case`).
       opens: (isBold || !WORD.test(before)) && before !== '.' && !isOfName(after),
       closes: !isOfName(before) && (isBold || !WORD.test(after)) && !NAME_GOES_ON.test(line.slice(at + size)),
+      isInner: WORD.test(before) && WORD.test(after),
     }
   })
 // The runs that are emphasis. A closing run pairs only with the nearest earlier run of its length, so a name's own
-// run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it.
+// run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it. Two runs that are
+// both inside words never pair: bold inside a word has a partner at a word's edge (`**A**or**B**`), while two
+// names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns.
 const emphasisRuns = (line: string): Run[] => {
   const paired: Run[] = []
   for (const mark of ['*', '_']) {
     const last = new Map<number, Run>()
     for (const run of runsOf(line, mark)) {
       const open = last.get(run.size)
-      if (run.closes && open?.opens === true) {
+      if (run.closes && open?.opens === true && !(open.isInner && run.isInner)) {
         paired.push(open, run)
         last.delete(run.size)
       } else last.set(run.size, run)
