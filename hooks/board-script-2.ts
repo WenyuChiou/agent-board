@@ -2582,6 +2582,7 @@ export const LINES = [
 "      return s[problem.message](...problem.args);",
 "    case \"connectReadFailed\":",
 "    case \"connectSkipped\":",
+"    case \"connectSetupWorkerKept\":",
 "    case \"connectFailed\":",
 "      return s[problem.message](problem.args[0], problem.args[1]);",
 "    default:",
