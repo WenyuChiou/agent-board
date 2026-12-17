@@ -32,6 +32,7 @@ const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { messagingReceiver: cliRecord } = await import('../hooks/receivers/codex-cli.ts')
 const { routeText } = await import('../hooks/serve.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { isDaemonsThread, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
 const { startCodexReceiver } = await import('../scripts/codex-receiver.mjs')
 
@@ -311,10 +312,10 @@ test('codex-cli-resume: never mid-turn, and a listing, a refused starting receip
 
 test('codex-cli-resume: a run that may have reached the model without an ACK is uncertain and never run again', async () => {
   for (const [result, code] of [
-    [{ ...answered, stdout: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
-    [{ ...answered, exitCode: null, timedOut: true, stdout: '' }, 'EXIT_TIMEOUT'],
+    [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n', stdoutHead: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
     [{ ...writerHeld, isOutputOpen: true }, 'EXIT_FAILED'],
     [{ ...writerHeld, isStderrCut: true }, 'EXIT_FAILED'],
   ]) {
@@ -323,6 +324,29 @@ test('codex-cli-resume: a run that may have reached the model without an ACK is 
     const cb = callbacks()
     await assert.rejects(deliverWith(one, cb), new RegExp(code))
     assert.deepEqual(cb.said, ['starting', 'begin'], code)
+    r.app.kill()
+  }
+})
+
+// A stand-in Codex: this Node, printing the ACK line first and then a reply longer than the 8,000 characters kept at the end of the output (#2486).
+const longReply = (ack, characters) => ({ command: process.execPath, isShell: false, args: ['-e', `process.stdout.write(${JSON.stringify(ack)} + '\\n'); for (let n = 0; n < ${characters} / 11; n += 1) process.stdout.write('Blue it is\\n')`] })
+
+test('codex-cli-resume: a reply of 9,000 characters with the right ACK on its first line is read, with the ACK in the part kept at the start (#2486)', async () => {
+  const r = receiver({ run: (program, options) => runBackgroundProcess(longReply(`ACK ${NONCE}`, 9000), { cwd: options.cwd, maxWaitMs: 20_000 }) })
+  const one = await attachedOne(r)
+  const cb = callbacks()
+  const reply = await deliverWith(one, cb)
+  assert.ok(reply.startsWith(`ACK ${NONCE} Blue it is`), reply)
+  assert.deepEqual(cb.said, ['starting', 'begin'])
+  r.app.kill()
+})
+
+test('codex-cli-resume: a reply of 9,000 characters with no ACK, the wrong one, or the right one only as an example further down, is still uncertain (#2486)', async () => {
+  for (const ack of ['Blue it is', 'ACK FFFFFF', `The line to send is:\n\`\`\`\nACK ${NONCE}\n\`\`\``]) {
+    const r = receiver({ run: (program, options) => runBackgroundProcess(longReply(ack, 9000), { cwd: options.cwd, maxWaitMs: 20_000 }) })
+    const one = await attachedOne(r)
+    const cb = callbacks()
+    await assert.rejects(deliverWith(one, cb), /ACK_REQUIRED/, ack)
     r.app.kill()
   }
 })
