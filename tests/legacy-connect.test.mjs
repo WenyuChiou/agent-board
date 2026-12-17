@@ -1825,17 +1825,20 @@ test("a connect keeps the progress.md the person set by hand in setup's board sc
 // for a message the agent never got.
 const HOOK_ACCEPTS = 'AGENT_BOARD_HOOK_ACCEPTS'
 const isCurrentWorker = text => text.includes(HOOK_ACCEPTS)
-const withOldSetup = (agents, check) => fixture(async f => {
+// `homeAs`: the spelling of the home setup is given with --home; `data`: a data folder setup is given with --data-dir.
+const withOldSetup = (agents, check, { homeAs = home => home, data } = {}) => fixture(async f => {
   const env = setupEnv(f.home)
   const release = join(f.home, 'setup-0.25.1', 'agent-board.mjs')
   mkdirSync(dirname(release))
   writeFileSync(release, taggedBoard(...SETUP_0_25_1))
+  const setupHome = homeAs(f.home)
+  const dataArgs = data === undefined ? [] : ['--data-dir', data(f.home)]
   for (const agent of agents) {
     mkdirSync(join(f.home, SETUP_SIGNS[agent]), { recursive: true })
-    const installed = spawnSync(process.execPath, [release, '--codex-setup', '--home', f.home, '--json', '--agent', agent, '--apply'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+    const installed = spawnSync(process.execPath, [release, '--codex-setup', '--home', setupHome, ...dataArgs, '--json', '--agent', agent, '--apply'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
     assert.equal(installed.status, 0, installed.stderr + installed.stdout)
   }
-  const folder = join(f.home, '.agent-board')
+  const folder = data === undefined ? join(setupHome, '.agent-board') : data(f.home)
   const script = join(folder, 'agent-board.mjs'), worker = join(folder, 'agent-board-hook.mjs')
   const records = agents.map(agent => join(folder, `install-${agent}.json`))
   const oldWorker = readFileSync(worker, 'utf8')
@@ -1850,7 +1853,7 @@ const withOldSetup = (agents, check) => fixture(async f => {
   }
   // Setup from this tree: its next run, or its removal through the script in its folder.
   const setup = (agent, action) => {
-    const done = spawnSync(process.execPath, action === 'apply' ? [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--agent', agent, '--apply', '--json'] : [script, '--codex-remove', '--agent', agent, '--apply'], {
+    const done = spawnSync(process.execPath, action === 'apply' ? [resolve('scripts/setup-agent.mjs'), '--home', setupHome, ...dataArgs, '--agent', agent, '--apply', '--json'] : [script, '--codex-remove', '--agent', agent, '--apply'], {
       cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
     })
     assert.equal(done.status, 0, done.stderr + done.stdout)
@@ -1861,7 +1864,7 @@ const withOldSetup = (agents, check) => fixture(async f => {
     const saved = JSON.parse(readFileSync(record, 'utf8'))
     writeFileSync(record, `${JSON.stringify({ ...saved, files: { ...saved.files, [worker]: digest(text) } }, null, 2)}\n`)
   }
-  await check({ f, env, command, run, setup, folder, script, worker, records, oldWorker, hashOf, recordWorker })
+  await check({ f, env, command, run, setup, setupHome, folder, script, worker, records, oldWorker, hashOf, recordWorker })
 })
 // The problems of a connect's output that name a file, and the lines of its reply that do.
 const naming = (output, file) => output.result.problems.filter(problem => problem.args?.includes(file)).map(problem => [problem.key, problem.message])
@@ -1977,6 +1980,7 @@ test("a connect leaves setup's edited hook worker as it is and names it in one l
       assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']], time)
       assert.equal(linesNaming(output, worker), 1, `${time}: one line names it`)
       assert.ok(output.result.text.includes('npx @wenyuchiou/agent-board setup --update'), `${time}: with the command that updates it`)
+      assert.equal(output.result.text.includes('--data-dir'), false, `${time}: setup's default folder needs no --data-dir`)
     }
   }
   // What the line says: with the edited copy renamed, setup writes this build's worker.
@@ -2172,6 +2176,43 @@ test("on Windows a connect brings setup's hook worker to the current build when 
   assert.equal(JSON.parse(readFileSync(record, 'utf8')).files[spelled], digest(updated), "the hash moves under the record's own spelling")
   assert.deepEqual(naming(output, worker), [])
 }))
+
+// Setup run with --home in other letter case writes that spelling into the worker; the connect finds setup's files under its
+// own spelling of the home.
+test("on Windows a connect brings setup's hook worker to the current build when setup ran with its home in other letter case, and setup's next run leaves it", { skip: process.platform === 'win32' ? false : 'only Windows paths ignore letter case' }, () => withOldSetup(['codex'], ({ f, run, setup, setupHome, worker, records: [record], hashOf }) => {
+  assert.notEqual(setupHome, f.home, 'setup ran with another spelling of the home')
+  const output = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), "setup's worker runs the current build")
+  assert.ok(updated.includes(JSON.stringify(setupHome)), 'with the home as setup spelled it')
+  assert.equal(hashOf(record), digest(updated), "setup's record names its new bytes")
+  assert.deepEqual(output.result.problems.filter(problem => problem.key.toLowerCase().includes('agent-board-hook')), [], 'nothing names the worker')
+  setup('codex', 'apply')
+  assert.equal(readFileSync(worker, 'utf8'), updated, "setup's next run with that spelling leaves the worker")
+}, { homeAs: home => home.toUpperCase() }))
+
+// Setup run with --data-dir keeps its records there, and setup --update looks for them only in the folder it is given.
+test("a connect names setup's edited hook worker in a data folder of setup's own with the command that updates that folder, and that command does", () => withOldSetup(['codex'], ({ f, env, run, folder, worker, records: [record], hashOf }) => {
+  assert.notEqual(folder, join(f.home, '.agent-board'), "setup's data folder is not the home's default")
+  const first = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), 'the connect updates the worker in that folder')
+  assert.equal(hashOf(record), digest(updated), "setup's record names its new bytes")
+  assert.deepEqual(naming(first, worker), [])
+  writeFileSync(worker, `${updated}// Synthetic personal edit\n`)
+  const output = run('connect')
+  assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+  assert.equal(linesNaming(output, worker), 1, 'one line names it')
+  // Quoted as setup quotes the commands it prints (scripts/setup-agent.mjs `quote`).
+  const quoted = `'${folder.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''")}'`
+  assert.ok(output.result.text.includes(`npx @wenyuchiou/agent-board setup --update --data-dir ${quoted}`), 'the command names that folder')
+  // What the line says, done: with the edited copy renamed, that command writes this build's worker in that folder.
+  renameSync(worker, `${worker}.mine`)
+  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--data-dir', folder], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  assert.equal(done.status, 0, done.stderr + done.stdout)
+  assert.ok(existsSync(worker) && isCurrentWorker(readFileSync(worker, 'utf8')), "setup's update writes the current worker in that folder")
+  assert.equal(existsSync(join(f.home, '.agent-board', 'agent-board-hook.mjs')), false, 'and none in the default folder')
+}, { data: home => join(home, 'setup data') }))
 
 test("a connect changes only the worker's hash in setup's record, and leaves the worker when the record names it under another spelling", () => withOldSetup(['codex'], ({ run, folder, script, worker, records: [record], oldWorker }) => {
   const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
