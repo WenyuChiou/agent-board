@@ -108,14 +108,72 @@ export const replyData = (answer: string): string => answer.slice(-3000).replace
 // reply is.
 export const requestData = (text: string): string => text.slice(0, 1200).replace(FENCE_TAG, '')
 
-// Markdown's `_` marks emphasis at the edge of a word; inside one (`snake_case`, `ghp_16C7`,
-// `sk_live_abc`) it is part of the word and stays. Dropping it changed the word, and left a
-// token in a shape no pattern for tokens knows.
-const withoutEmphasis = (line: string): string =>
-  line
-    .replace(/[*#]+/g, '')
-    .replace(/^\s*>+\s?/, '')
-    .replace(/_+/g, (run, at: number, whole: string) => (/[A-Za-z0-9]/.test(whole[at - 1] ?? '') && /[A-Za-z0-9]/.test(whole[at + run.length] ?? '') ? run : ''))
+// A run of `*` or `_` is emphasis only as one of a pair: an opening run at the start of a word and the next run of
+// the same marker and length, closing at the end of one (`**old.log**`, `_notes.md_`, `**foo.bar**/**bar.baz**`).
+// Any other run is a character the reply wrote, and stays: inside a word (`snake_case`), after a name's dot
+// (`self._cache`, `pkg.__init__`, `a.*b`), before one (`__init__.py`, `*.md`), beside a slash (`src/**/*.log`), or
+// with no partner (`src/**foo.log`). Dropping one made the question name another file or pattern (#2562).
+type Run = { at: number; size: number; opens: boolean; closes: boolean; isInner: boolean; isAfterDot: boolean }
+// Chinese, Japanese and Korean put no space between words, so a marker beside their letters is at a word's edge.
+const WORD = /(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}]/u
+const NAME_GOES_ON = /^\.[\p{L}\p{N}_*]/u
+const runsOf = (line: string, mark: string): Run[] =>
+  [...line.matchAll(mark === '*' ? /\*+/g : /_+/g)].map(found => {
+    const [at, size] = [found.index, found[0].length]
+    const [before, after] = [line[at - 1] ?? ' ', line[at + size] ?? ' ']
+    // One marker that touches a dot is part of a name or a glob, on either side of it (`*.md`, `logs.*`).
+    const isOfName = (inner: string): boolean => /[\s/\\]/.test(inner) || size === 1 && inner === '.'
+    const isBold = mark === '*' && size > 1
+    // Bold after a sentence's dot opens before a word (`Done.**Should I …?**`). One `*` there is a pattern, even before a
+    // capital (`a.*b`, `foo.*Test*`), and `_` there is a name (`self._cache`).
+    const opensSentence = isBold && /\p{L}/u.test(after)
+    return {
+      at,
+      size,
+      // Bold may sit inside a word (`**A**or**B**`); one `*` there multiplies (`2*3`) and `_` joins a name (`snake_case`).
+      // Stars beside a slash are a glob (`**/test**`, `src/**/*.log`), even where bold around a path would read the same.
+      opens: (isBold || !WORD.test(before)) && (before !== '.' || opensSentence) && !isOfName(after),
+      // One marker after a dot never closes: a glob ends that way (`logs.*`), and so does a word in a sentence (`*Done.*`).
+      closes: !isOfName(before) && (isBold || !WORD.test(after))
+        && !NAME_GOES_ON.test(line.slice(at + size)),
+      isInner: WORD.test(before) && WORD.test(after),
+      isAfterDot: before === '.',
+    }
+  })
+// The runs that are emphasis. A closing run pairs only with the nearest earlier run of its length, so a name's own
+// run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it. Two runs that are
+// both inside words never pair: bold inside a word has a partner at a word's edge (`**A**or**B**`), while two
+// names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns. A run inside a word stops a far
+// opening run too, even one that cannot open (`_private_name_`, `*test*unit*`), so the name stays whole. Two runs
+// that both follow a dot are one pattern (`foo.*Test.*`), not emphasis.
+const emphasisRuns = (line: string): Run[] => {
+  const paired: Run[] = []
+  for (const mark of ['*', '_']) {
+    const last = new Map<number, Run>()
+    for (const run of runsOf(line, mark)) {
+      const open = last.get(run.size)
+      if (run.closes && open?.opens === true && !(open.isInner && run.isInner) && !(open.isAfterDot && run.isAfterDot)) {
+        paired.push(open, run)
+        last.delete(run.size)
+      } else last.set(run.size, run)
+    }
+  }
+  return paired.sort((a, b) => b.at - a.at)
+}
+
+const withoutEmphasis = (line: string): string => {
+  const plain = line.replace(/#+/g, '').replace(/^\s*>+\s?/, '')
+  // A marker between a sentence's dot and the next word (`**Done.**Should I …?`, `Done.**Should I …?**`) hid the
+  // space that ends the sentence: dropping it gives the space back.
+  const kept = emphasisRuns(plain).reduce((text, run) => text.slice(0, run.at)
+    + (/[.…]/.test(text[run.at - 1] ?? '') && /\p{L}/u.test(text[run.at + run.size] ?? '') ? ' ' : '')
+    + text.slice(run.at + run.size), plain)
+    // Bold left after a sentence's dot with no partner (`Done.**Should I push?`) still starts the next sentence.
+    // Spacing it only now, after pairing, keeps a closer from turning into an opener (`**Done.**Should I push?`).
+    .replace(/([.…])(?=\*{2,}\p{L})/gu, '$1 ')
+  // Bold that opens the line before a word and never closes (`**Should I push this?`) lost its partner, not its meaning.
+  return kept.replace(/^(\s*)\*{2,}(?=[\p{L}\p{N}])(?!.*\*)/u, '$1')
+}
 
 // JSON objects and arrays are data, not prose. Only a top-level, nonempty string can
 // say what an object means; arrays have no usable field. Scalars stay as written.
@@ -164,6 +222,19 @@ export const lastQuestion = (answer: string, isFull = false): string | null => {
 // (`… at https://x.dev/a?`, `“Review https://x.dev/a?”`).
 const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：（）]*[^\s<>"'`“”‘’「」『』.,;:!?？。！，、；：（)\]）]/g
 
+// A dot that does not end a sentence (#2562): inside a file name (`progress.md`, `README.zh-TW.md`,
+// `.gitignore`), a version (`v1.2.3`), a path (`./a`, `../a`) or a bare address (`example.com`), it has a
+// letter, digit, underscore or slash right after it. The dots of a common abbreviation do not end
+// one either (`e.g.`, `i.e.`, `vs.`, `cf.`, `Mr.`, `Mrs.`, `Ms.`, `Dr.`), even with a space after.
+// A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
+// still ends a sentence, so the sentence before the question is dropped as before.
+const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
+// Two dots in a word stay in it (`foo..json`, `a..b`); the last of three ends a sentence before a letter
+// (`Done...Should I …?`). Chinese, Japanese and Korean after a plain dot start a sentence too (`我改好了.要推嗎？`), as
+// `WORD` reads them.
+const INNER_DOT = /\.(?=[*/\\\u0003\u0004]|\.[/\\])|(?<=[\p{L}\p{N}_])\.(?=\.(?!\.))|(?<!\.\.)\.(?=_|(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}])/gu
+const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
+
 // A question whose choices follow as a list (#1243) counts only under every guard below, since
 // a false question under Needs you costs more trust than a missed one. A summary's heading
 // (`What changed?`), a recap (`What did you ask for?`) and an answered FAQ (`**Should I make
@@ -206,6 +277,10 @@ const IS_HEADING = /^\s*(?:#|>|(?:Q|問|问)\s*[:：.])|^\s*([*_]{1,3})\S.*\1\s*
 // A question introduced by a label (`Survey results:`, `The CI timeline:`) or a caption with no
 // end mark (`Completed intake form with the customer's answers`) heads a section of a report,
 // so it is null too. A sentence the agent ends before it (`Done.`) leaves the question its own.
+// An item is judged by its words: italics around all of it (`*macOS is already selected.*`) are no part of them, even
+// where one `*` after a dot stays in the text. An item that reads as a sentence that way is a note, not a choice, as on
+// main, even when it was meant as a pattern (`*error logs.*`): no card is safer than a card of notes.
+const unwrapped = (item: string): string => item.replace(/^([*_])(?=[\p{L}\p{N}])(.*\S)\1$/u, '$2')
 const lineOverChoices = (prose: string): string | null => {
   const lines = prose.split(/\r?\n/)
   let at = lines.length
@@ -215,7 +290,7 @@ const lineOverChoices = (prose: string): string | null => {
   while (at > 0) {
     const line = lines[at - 1] ?? ''
     const item = LIST_ITEM.exec(line)
-    if (line.trim() !== '' && (item === null || item[1] !== (indent ??= item[1]) || !isChoice(withoutEmphasis(item[2] ?? '').trim()))) break
+    if (line.trim() !== '' && (item === null || item[1] !== (indent ??= item[1]) || !isChoice(unwrapped(withoutEmphasis(item[2] ?? '').trim())))) break
     if (item !== null) count += 1
     at -= 1
   }
@@ -269,9 +344,10 @@ const isQuoted = (line: string, mark: number): boolean => {
 
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
-  // A straight quote in code (`name"`) is a character the reply shows, not a quotation: it stands
-  // in as another mark until the question is put back together.
-  const prose = answer.replace(/```[\s\S]*?```/g, '\n\n').replace(/`([^`]*)`/g, (_, code: string) => code.replace(/"/g, '\u0001'))
+  // A straight quote in code (`name"`) is a character the reply shows, not a quotation, and a `*` or `_` there
+  // (`_file_name_`, `a.*b`) is no emphasis: each stands in as another mark until the question is put back together.
+  const prose = answer.replace(/```[\s\S]*?```/g, '\n\n')
+    .replace(/`([^`]*)`/g, (_, code: string) => code.replace(/"/g, '\u0001').replace(/\*/g, '\u0003').replace(/_/g, '\u0004'))
   const paragraphs = prose.split(/\n\s*\n/).map(one => one.trim()).filter(one => one !== '')
   const last = paragraphs.at(-1)
   if (last === undefined) return null
@@ -280,9 +356,10 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
     .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')).trim())
     .filter(line => line !== '')
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
-  // (#1108): each link stands in as a mark with neither, and is put back in the question.
+  // (#1108): each link stands in as a mark with neither, and is put back in the question. So does
+  // each dot that ends no sentence (#2562).
   const links: string[] = []
-  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
+  const hidden = (line: string): string => withoutInnerDots(line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`))
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -300,7 +377,8 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
   if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
-  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
+  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').replace(/\u0002/g, '.')
+    .replace(/\u0003/g, '*').replace(/\u0004/g, '_').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
   if (isOverList && !asksToPick(question, isHeading)) return null
