@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -97,27 +97,31 @@ const snapshot = directory => Object.fromEntries(readdirSync(directory, { withFi
   return entry.isDirectory() ? Object.entries(snapshot(path)) : [[path, readFileSync(path, 'utf8')]]
 }))
 
+// The folder whose presence makes setup find each agent, and the environment setup and the connect run in: every agent's
+// home inside the test's own home.
+const SETUP_SIGNS = {
+  codex: '.codex', cursor: '.cursor', opencode: '.config/opencode', gemini: '.gemini', antigravity: '.gemini/antigravity',
+  grok: '.grok/sessions', muse: '.config/muse', hermes: '.hermes', openclaw: '.openclaw', deepseek: '.dsh',
+}
+const setupEnv = home => ({
+  ...process.env, HOME: home, USERPROFILE: home, LANG: 'en', AGENT_BOARD_SETUP_COMMAND: '',
+  APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local'),
+  CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PROGRESS_FILE: '',
+  CODEX_HOME: join(home, '.codex'), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
+  XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
+  OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
+})
+
 // Keep setup and the probe in separate processes, outside the source checkout, as the
 // installed plugin runs them. The target was absent from the first connect's scope.
-const withSetup = (agent, check, setupArgs = home => []) => fixture(async f => {
+const withSetup =(agent, check, setupArgs = home => []) => fixture(async f => {
   const dirs = agent === 'codex' ? { codex: join(f.home, 'absent-codex') } : undefined
   if (agent === 'codex') mkdirSync(join(f.home, '.cursor'))
   const initial = f.run(f.request('connect', { dirs }))
   assert.ok(initial.state.setup.agents.some(one => one.hook === 'configured'))
   assert.equal(initial.state.setup.agents.some(one => one.agent === agent), false)
-  const signs = {
-    codex: '.codex', cursor: '.cursor', opencode: '.config/opencode', gemini: '.gemini', antigravity: '.gemini/antigravity',
-    grok: '.grok/sessions', muse: '.config/muse', hermes: '.hermes', openclaw: '.openclaw', deepseek: '.dsh',
-  }
-  mkdirSync(join(f.home, signs[agent]), { recursive: true })
-  const env = {
-    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', AGENT_BOARD_SETUP_COMMAND: '',
-    APPDATA: join(f.home, 'AppData', 'Roaming'), LOCALAPPDATA: join(f.home, 'AppData', 'Local'),
-    CLAUDE_CONFIG_DIR: join(f.home, '.claude'), CLAUDE_PROGRESS_FILE: '',
-    CODEX_HOME: join(f.home, '.codex'), GROK_HOME: join(f.home, '.grok'), HERMES_HOME: join(f.home, '.hermes'),
-    XDG_CONFIG_HOME: join(f.home, '.config'), OPENCODE_CONFIG_DIR: join(f.home, '.config', 'opencode'),
-    OPENCLAW_STATE_DIR: join(f.home, '.openclaw'), DSH_HOME: join(f.home, '.dsh'),
-  }
+  mkdirSync(join(f.home, SETUP_SIGNS[agent]), { recursive: true })
+  const env = setupEnv(f.home)
   const installed = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--agent', agent, '--apply', '--json', ...setupArgs(f.home)], {
     cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
   })
@@ -1812,6 +1816,376 @@ test("a connect keeps the progress.md the person set by hand in setup's board sc
   assert.equal(digest(readFileSync(script, 'utf8')), digest(line + body), 'the hand-set progress.md stays, with the current build')
   assert.equal(readFileSync(recordFile, 'utf8'), written, "setup's record stays on the bytes setup wrote")
   assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
+// #2488: setup 0.25.1's own install, written by that release's bundle run as setup runs it (scripts/setup-codex.mjs): its
+// board script, its hook worker agent-board-hook.mjs, one file for every agent setup set up in the folder, and a record per
+// agent naming the bytes of each. A board script of this build leaves a message's acceptance to the worker only when the
+// worker takes it (#1886), which 0.25.1's does not, so with only the script updated (#2432) the board could read Delivered
+// for a message the agent never got.
+const HOOK_ACCEPTS = 'AGENT_BOARD_HOOK_ACCEPTS'
+const isCurrentWorker = text => text.includes(HOOK_ACCEPTS)
+const withOldSetup = (agents, check) => fixture(async f => {
+  const env = setupEnv(f.home)
+  const release = join(f.home, 'setup-0.25.1', 'agent-board.mjs')
+  mkdirSync(dirname(release))
+  writeFileSync(release, taggedBoard(...SETUP_0_25_1))
+  for (const agent of agents) {
+    mkdirSync(join(f.home, SETUP_SIGNS[agent]), { recursive: true })
+    const installed = spawnSync(process.execPath, [release, '--codex-setup', '--home', f.home, '--json', '--agent', agent, '--apply'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+    assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  }
+  const folder = join(f.home, '.agent-board')
+  const script = join(folder, 'agent-board.mjs'), worker = join(folder, 'agent-board-hook.mjs')
+  const records = agents.map(agent => join(folder, `install-${agent}.json`))
+  const oldWorker = readFileSync(worker, 'utf8')
+  assert.equal(isCurrentWorker(oldWorker), false, "setup 0.25.1's worker leaves the acceptance to the board script")
+  const hashOf = (record, file = worker) => JSON.parse(readFileSync(record, 'utf8')).files[file]
+  for (const record of records) assert.equal(hashOf(record), digest(oldWorker), `${basename(record)} names the worker's bytes`)
+  const command = (mode, extra = {}) => f.command(f.request(mode, { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, ...extra } })
+  const run = (mode, extra) => {
+    const result = command(mode, extra)
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  // Setup from this tree: its next run, or its removal through the script in its folder.
+  const setup = (agent, action) => {
+    const done = spawnSync(process.execPath, action === 'apply' ? [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--agent', agent, '--apply', '--json'] : [script, '--codex-remove', '--agent', agent, '--apply'], {
+      cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    })
+    assert.equal(done.status, 0, done.stderr + done.stdout)
+    return done.stdout
+  }
+  // Setup's record of the worker set to name these bytes.
+  const recordWorker = (record, text) => {
+    const saved = JSON.parse(readFileSync(record, 'utf8'))
+    writeFileSync(record, `${JSON.stringify({ ...saved, files: { ...saved.files, [worker]: digest(text) } }, null, 2)}\n`)
+  }
+  await check({ f, env, command, run, setup, folder, script, worker, records, oldWorker, hashOf, recordWorker })
+})
+// The problems of a connect's output that name a file, and the lines of its reply that do.
+const naming = (output, file) => output.result.problems.filter(problem => problem.args?.includes(file)).map(problem => [problem.key, problem.message])
+const linesNaming = (output, file) => output.result.text.split('\n').filter(line => line.includes(file)).length
+const withPreload = (f, name, source) => {
+  const file = join(f.home, `intercept-${name}.mjs`)
+  writeFileSync(file, `import fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import { basename, resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const same = (file, other) => typeof file === 'string' && resolve(file).toLowerCase() === resolve(other).toLowerCase()
+const denied = () => Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+const read = fs.readFileSync, rename = fs.renameSync
+${source}
+syncBuiltinESMExports()
+`)
+  return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` }
+}
+
+test("after setup 0.25.1, a connect brings setup's hook worker to the board script's build, and setup's next run changes neither", () => withOldSetup(['codex'], ({ run, setup, script, worker, records: [record], oldWorker, hashOf }) => {
+  // A connect by hand on setup 0.25.1's files; then the session start's connect, after an earlier connect updated only the script.
+  for (const mode of ['connect', 'auto']) {
+    const output = run(mode)
+    const updated = readFileSync(worker, 'utf8')
+    assert.ok(isCurrentWorker(updated), `${mode}: setup's worker takes the acceptance after its own write to the agent`)
+    assert.equal(hashOf(record), digest(updated), `${mode}: setup's record names the worker's new bytes`)
+    assert.equal(hashOf(record, script), digest(readFileSync(script, 'utf8')), `${mode}: and the board script's`)
+    assert.deepEqual(naming(output, worker), [], mode)
+    assert.equal(output.state.owned[worker], undefined, `${mode}: the plugin does not take setup's worker as its own`)
+    if (mode === 'connect') {
+      writeFileSync(worker, oldWorker)
+      writeFileSync(record, readFileSync(record, 'utf8').replace(digest(updated), digest(oldWorker)))
+    }
+  }
+  // Setup rewrites a file of its own that is not what it writes: the connect wrote setup's own worker for this home and script.
+  const worked = readFileSync(worker, 'utf8'), board = readFileSync(script, 'utf8')
+  setup('codex', 'apply')
+  assert.equal(readFileSync(worker, 'utf8'), worked, "setup's next run keeps the worker as the connect wrote it")
+  assert.equal(readFileSync(script, 'utf8'), board, 'and the board script')
+  assert.equal(hashOf(record), digest(worked), 'and its record names the same bytes')
+}))
+
+test("after setup 0.25.1 and a connect that updates its hook worker, setup's removal takes the worker and nothing of the person's", () => withOldSetup(['codex'], ({ f, run, setup, folder, script, worker, records: [record] }) => {
+  const notes = join(folder, 'my-notes.txt')
+  writeFileSync(notes, 'the person\'s own file in setup\'s folder\n')
+  run('connect')
+  assert.ok(isCurrentWorker(readFileSync(worker, 'utf8')), 'the connect updates the worker')
+  const saved = JSON.parse(readFileSync(record, 'utf8'))
+  const key = file => resolve(file).toLowerCase()
+  const setups = new Set([...Object.keys(saved.files), record].map(key))
+  const before = snapshot(f.home)
+  setup('codex', 'remove')
+  assert.equal(existsSync(worker), false, "setup's removal takes the worker")
+  assert.equal(existsSync(script), false, 'and the board script')
+  const after = snapshot(f.home)
+  assert.deepEqual(Object.keys(before).filter(file => !(file in after) && !setups.has(key(file))), [], "setup's removal takes no file of the person's")
+  assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
+}))
+
+test("a remove leaves setup's hook worker and setup's records as they are", () => withOldSetup(['codex'], ({ run, worker, records: [record], oldWorker }) => {
+  run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), 'the connect updates the worker')
+  // Setup 0.25.1's worker and hash back: the plugin's remove takes its own connection away and changes nothing of setup's.
+  writeFileSync(worker, oldWorker)
+  writeFileSync(record, readFileSync(record, 'utf8').replace(digest(updated), digest(oldWorker)))
+  const recorded = readFileSync(record, 'utf8')
+  run('remove')
+  assert.equal(readFileSync(worker, 'utf8'), oldWorker, 'the worker stays')
+  assert.equal(readFileSync(record, 'utf8'), recorded, "and setup's record")
+}))
+
+test("after setup 0.25.1 for two agents that share one hook worker, a connect moves the worker's hash in each record that names it", () => withOldSetup(['codex', 'antigravity'], ({ run, setup, worker, records, oldWorker, hashOf }) => {
+  const [codex, antigravity] = records
+  // Antigravity's record names other bytes for the worker, as one an earlier setup run may have left; Codex's names these.
+  const other = readFileSync(antigravity, 'utf8').replace(digest(oldWorker), 'f'.repeat(64))
+  writeFileSync(antigravity, other)
+  const output = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), 'one write updates the worker both agents run')
+  for (const record of records) assert.equal(hashOf(record), digest(updated), `${basename(record)} names the new bytes`)
+  assert.deepEqual(naming(output, worker), [])
+  // Each agent's removal leaves the worker while the other still uses it; the last one takes it.
+  setup('codex', 'remove')
+  assert.ok(existsSync(worker), "Codex's removal leaves the worker Antigravity runs")
+  assert.equal(existsSync(codex), false)
+  setup('antigravity', 'remove')
+  assert.equal(existsSync(worker), false, "Antigravity's removal takes it")
+}))
+
+test("after setup 0.25.1 whose only record is DeepSeek's, a connect brings setup's hook worker to the current build and setup's removal takes it", () => withOldSetup(['deepseek'], ({ run, setup, folder, worker, records: [record], hashOf }) => {
+  assert.deepEqual(readdirSync(folder).filter(name => /^install-.*\.json$/.test(name)), ['install-deepseek.json'], "DeepSeek's is the only setup record")
+  const output = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), "setup's worker runs the current build")
+  assert.equal(hashOf(record), digest(updated), "DeepSeek's record names the new bytes")
+  assert.deepEqual(naming(output, worker), [])
+  setup('deepseek', 'remove')
+  assert.equal(existsSync(worker), false, "setup's removal takes the worker")
+}))
+
+test("a connect leaves setup's edited hook worker as it is and names it in one line with the command that updates it", () => withOldSetup(['codex'], ({ run, setup, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
+  // The worker edited after setup wrote it; then the worker as setup wrote it, with setup's record of it edited.
+  for (const [text, hash] of [[`${oldWorker}// Synthetic personal edit\n`, digest(oldWorker)], [oldWorker, 'e'.repeat(64)]]) {
+    writeFileSync(worker, text)
+    const saved = JSON.parse(readFileSync(record, 'utf8'))
+    writeFileSync(record, `${JSON.stringify({ ...saved, files: { ...saved.files, [worker]: hash } }, null, 2)}\n`)
+    // Said again by the next connect, in one line each time.
+    for (const time of ['first', 'next']) {
+      const output = run('connect')
+      assert.equal(readFileSync(worker, 'utf8'), text, `${time}: the worker stays`)
+      assert.equal(hashOf(record), hash, `${time}: and setup's record of it`)
+      assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']], time)
+      assert.equal(linesNaming(output, worker), 1, `${time}: one line names it`)
+      assert.ok(output.result.text.includes('npx @wenyuchiou/agent-board setup --update'), `${time}: with the command that updates it`)
+    }
+  }
+  // What the line says: with the edited copy renamed, setup writes this build's worker.
+  renameSync(worker, `${worker}.mine`)
+  recordWorker(record, oldWorker)
+  setup('codex', 'apply')
+  assert.ok(isCurrentWorker(readFileSync(worker, 'utf8')), "setup's run writes the current worker")
+}))
+
+test("a connect leaves a hook worker written for another home or another board script as it is and names it in one line", () => withOldSetup(['codex'], ({ f, run, script, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
+  for (const [from, to] of [[f.home, join(f.home, 'another-home')], [script, join(f.home, 'elsewhere', 'agent-board.mjs')]]) {
+    const text = oldWorker.split(JSON.stringify(from)).join(JSON.stringify(to))
+    assert.notEqual(text, oldWorker, `the worker names ${basename(from)}`)
+    writeFileSync(worker, text)
+    recordWorker(record, text)
+    const output = run('connect')
+    assert.equal(readFileSync(worker, 'utf8'), text, 'the worker stays')
+    assert.equal(hashOf(record), digest(text), "and setup's record of it")
+    assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+    assert.equal(linesNaming(output, worker), 1, 'one line names it')
+  }
+}))
+
+test("a connect that keeps setup's board script leaves its hook worker unnamed, and the connect after the script is setup's again updates both", () => withOldSetup(['codex'], ({ run, script, worker, records: [record], oldWorker, hashOf }) => {
+  const original = readFileSync(script, 'utf8')
+  writeFileSync(script, `${original}\n// Synthetic personal edit\n`)
+  const kept = run('connect')
+  assert.equal(readFileSync(worker, 'utf8'), oldWorker, 'the worker stays beside the kept script')
+  assert.deepEqual(naming(kept, script).map(([key]) => key), [`setupBoardKept:${script}`], 'the script is named')
+  assert.deepEqual(naming(kept, worker), [], 'the worker is not')
+  writeFileSync(script, original)
+  const output = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), 'the worker takes the build of the script beside it')
+  assert.equal(hashOf(record), digest(updated))
+  assert.deepEqual(naming(output, worker), [])
+}))
+
+test("a connect that already brought setup's hook worker to this build writes nothing more, and one that finds no worker writes none", () => withOldSetup(['codex'], ({ run, worker, records: [record] }) => {
+  run('connect')
+  assert.ok(isCurrentWorker(readFileSync(worker, 'utf8')), 'the first connect updates the worker')
+  const past = Math.floor(Date.now() / 1000) - 3600
+  for (const file of [worker, record]) utimesSync(file, past, past)
+  const output = run('connect')
+  for (const file of [worker, record]) assert.equal(Math.floor(statSync(file).mtimeMs / 1000), past, `${basename(file)} is not written again`)
+  assert.deepEqual(naming(output, worker), [])
+  unlinkSync(worker)
+  const missing = run('connect')
+  assert.equal(existsSync(worker), false, 'no worker is created')
+  assert.deepEqual(naming(missing, worker), [])
+}))
+
+test("a second setup writer that changes setup's hook worker while a connect updates it keeps its copy, and the next connect updates that copy", () => withOldSetup(['codex'], ({ f, command, run, worker, records: [record], oldWorker, hashOf }) => {
+  // The second writer: another setup run, landing right after the connect read the worker. Like setup, it writes the
+  // worker and then its record.
+  const other = `${oldWorker}// Synthetic second writer\n`
+  const raced = command('connect', withPreload(f, 'second-worker-writer', `const options = ${JSON.stringify({ worker, record, other })}
+let held = false
+fs.readFileSync = function (file, ...rest) {
+  const text = read.call(this, file, ...rest)
+  if (!held && same(file, options.worker)) {
+    held = true
+    fs.writeFileSync(options.worker, options.other)
+    const saved = JSON.parse(read.call(fs, options.record, 'utf8'))
+    saved.files[options.worker] = createHash('sha256').update(options.other).digest('hex')
+    fs.writeFileSync(options.record, JSON.stringify(saved, null, 2) + '\\n')
+  }
+  return text
+}`))
+  assert.equal(raced.status, 0, raced.stderr + raced.stdout)
+  const output = JSON.parse(raced.stdout)
+  assert.equal(readFileSync(worker, 'utf8'), other, "the second writer's copy stays")
+  assert.equal(hashOf(record), digest(other), "and its record")
+  assert.deepEqual(naming(output, worker), [[`writeFailed:${worker}`, 'connectBoardFailed']])
+  assert.equal(linesNaming(output, worker), 1, 'one line names it')
+  assert.equal(output.state.pending, undefined, 'no step is left for a later run to recover')
+  const next = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), "the next connect brings the second writer's copy to this build")
+  assert.equal(hashOf(record), digest(updated), "and setup's record names it")
+  assert.deepEqual(naming(next, worker), [])
+}))
+
+test("a connect that cannot read or write setup's hook worker names it in one line, and the next connect updates it", () => withOldSetup(['codex'], ({ f, command, run, folder, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
+  // A preload refuses the connect's read of the worker, or its write over the worker, as a denied disk would.
+  for (const [failure, key, message] of [['read', 'unreadable', 'connectBoardReadFailed'], ['write', 'writeFailed', 'connectBoardFailed']]) {
+    writeFileSync(worker, oldWorker)
+    recordWorker(record, oldWorker)
+    const failed = command('connect', withPreload(f, `setup-worker-${failure}`, `const options = ${JSON.stringify({ worker, failure })}
+fs.readFileSync = function (file, ...rest) {
+  if (options.failure === 'read' && same(file, options.worker)) throw denied()
+  return read.call(this, file, ...rest)
+}
+fs.renameSync = function (from, to) {
+  if (options.failure === 'write' && same(to, options.worker)) throw denied()
+  return rename.call(this, from, to)
+}`))
+    assert.equal(failed.status, 0, failed.stderr + failed.stdout)
+    const output = JSON.parse(failed.stdout)
+    assert.equal(readFileSync(worker, 'utf8'), oldWorker, `${failure}: the worker stays as it was`)
+    assert.equal(hashOf(record), digest(oldWorker), `${failure}: and setup's record of it`)
+    assert.deepEqual(naming(output, worker), [[`${key}:${worker}`, message]], failure)
+    assert.equal(linesNaming(output, worker), 1, `${failure}: one line names it`)
+    assert.equal(output.state.pending, undefined, `${failure}: no step is left for a later run to recover`)
+    assert.deepEqual(readdirSync(folder).filter(name => name.endsWith('.tmp')), [], `${failure}: no temporary file is left`)
+    const next = run('connect')
+    const updated = readFileSync(worker, 'utf8')
+    assert.ok(isCurrentWorker(updated), `${failure}: the next connect updates the worker`)
+    assert.equal(hashOf(record), digest(updated), `${failure}: and setup's record names it`)
+    assert.deepEqual(naming(next, worker), [], failure)
+  }
+}))
+
+test("a connect stopped after setup's hook worker landed and before its records is finished by the next connect, so setup's removal takes the worker", () => withOldSetup(['codex'], ({ f, command, run, setup, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
+  // Stopped: the connect's process ends right after the worker's rename. Refused: the rename over the record fails. Changed:
+  // another writer changes the record after the connect read it.
+  for (const way of ['stopped', 'refused', 'changed']) {
+    writeFileSync(worker, oldWorker)
+    recordWorker(record, oldWorker)
+    const result = command('connect', withPreload(f, `worker-then-record-${way}`, `const options = ${JSON.stringify({ worker, record, way })}
+let isLanded = false
+fs.renameSync = function (from, to) {
+  if (isLanded && options.way === 'refused' && same(to, options.record)) throw denied()
+  const result = rename.call(this, from, to)
+  if (!isLanded && same(to, options.worker)) {
+    isLanded = true
+    if (options.way === 'stopped') process.kill(process.pid, 'SIGKILL')
+    if (options.way === 'changed') fs.writeFileSync(options.record, read.call(fs, options.record, 'utf8').replace('{', '{\\n  "note": "another writer",'))
+  }
+  return result
+}`))
+    if (way === 'stopped') assert.notEqual(result.status, 0, 'the connect stopped')
+    else {
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(naming(JSON.parse(result.stdout), record), [[`writeFailed:${record}`, 'connectBoardFailed']], way)
+    }
+    const landed = readFileSync(worker, 'utf8')
+    assert.ok(isCurrentWorker(landed), `${way}: the worker stays on this build`)
+    assert.equal(hashOf(record), digest(oldWorker), `${way}: setup's record still names the old bytes`)
+    const next = run('connect')
+    assert.equal(readFileSync(worker, 'utf8'), landed, `${way}: the next connect writes no worker`)
+    assert.equal(hashOf(record), digest(landed), `${way}: and moves setup's record to the worker's bytes`)
+    if (way === 'changed') assert.equal(JSON.parse(readFileSync(record, 'utf8')).note, 'another writer', "the other writer's change stays")
+    assert.deepEqual([...naming(next, worker), ...naming(next, record)], [], way)
+  }
+  setup('codex', 'remove')
+  assert.equal(existsSync(worker), false, "setup's removal takes the worker")
+}))
+
+test("a connect whose worker write lands but whose state save then fails keeps setup's records on the new bytes, so setup's removal takes the worker", () => withOldSetup(['codex'], ({ f, command, setup, worker, records: [record], hashOf }) => {
+  // The rename over the worker lands; the connect's next save of its own state (legacy-connect.json) is refused once.
+  const result = command('connect', withPreload(f, 'save-after-worker', `const options = ${JSON.stringify({ worker })}
+let isLanded = false, isRefused = false
+fs.renameSync = function (from, to) {
+  if (isLanded && !isRefused && typeof to === 'string' && basename(to) === 'legacy-connect.json') {
+    isRefused = true
+    throw denied()
+  }
+  const result = rename.call(this, from, to)
+  if (same(to, options.worker)) isLanded = true
+  return result
+}`))
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const output = JSON.parse(result.stdout)
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), 'the worker write landed')
+  assert.equal(hashOf(record), digest(updated), "setup's record names the new bytes")
+  assert.deepEqual(naming(output, worker), [[`writeFailed:${worker}`, 'connectBoardFailed']], 'one line names the failed save')
+  setup('codex', 'remove')
+  assert.equal(existsSync(worker), false, "setup's removal takes the worker")
+}))
+
+// Windows finds a path in any letter case: a setup run with `--home` spelled in other case records the worker that way, and
+// the hash moves under that spelling, the one setup's removal looks up.
+test("on Windows a connect brings setup's hook worker to the current build when setup's record spells its path in other letter case", { skip: process.platform === 'win32' ? false : 'only Windows paths ignore letter case' }, () => withOldSetup(['codex'], ({ run, worker, records: [record] }) => {
+  const saved = JSON.parse(readFileSync(record, 'utf8'))
+  const spelled = worker.toUpperCase()
+  const files = Object.fromEntries(Object.entries(saved.files).map(([file, hash]) => file === worker ? [spelled, hash] : [file, hash]))
+  assert.ok(spelled in files, 'the record lists the worker')
+  writeFileSync(record, `${JSON.stringify({ ...saved, files }, null, 2)}\n`)
+  const output = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), "setup's worker runs the current build")
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).files[spelled], digest(updated), "the hash moves under the record's own spelling")
+  assert.deepEqual(naming(output, worker), [])
+}))
+
+test("a connect changes only the worker's hash in setup's record, and leaves the worker when the record names it under another spelling", () => withOldSetup(['codex'], ({ run, folder, script, worker, records: [record], oldWorker }) => {
+  const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
+  const oldScript = readFileSync(script, 'utf8')
+  // The person's own spacing and a number above JavaScript's safe range: a parse and a rewrite would change both.
+  const odd = readFileSync(record, 'utf8').replace('{\n', '{   "count" :  12345678901234567890123,\n\n').replace(/\n}\n$/, '\n   }  \n')
+  writeFileSync(record, odd)
+  run('connect')
+  const updated = readFileSync(worker, 'utf8'), board = readFileSync(script, 'utf8')
+  assert.ok(isCurrentWorker(updated), 'the worker takes the current build')
+  const moved = odd.replace(entry(worker, oldWorker), entry(worker, updated)).replace(entry(script, oldScript), entry(script, board))
+  assert.equal(readFileSync(record, 'utf8'), moved, "only the worker's and the script's hashes change")
+  // The same path with a `.` folder in it: setup's removal looks up the exact path, so this entry would not take the worker.
+  const slash = worker.includes('\\') ? '\\' : '/'
+  const other = `${folder}${slash}.${slash}agent-board-hook.mjs`
+  const spelled = moved.replace(entry(worker, updated), `${JSON.stringify(other)}: ${JSON.stringify(digest(oldWorker))}`)
+  writeFileSync(worker, oldWorker)
+  writeFileSync(record, spelled)
+  const output = run('connect')
+  assert.equal(readFileSync(worker, 'utf8'), oldWorker, 'the worker stays as it was')
+  assert.equal(readFileSync(record, 'utf8'), spelled, 'and the record')
+  assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+  assert.equal(linesNaming(output, worker), 1, 'one line names it')
 }))
 
 const waitFor = async file => {
