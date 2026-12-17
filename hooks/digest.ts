@@ -232,7 +232,7 @@ const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：�
 // A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
 // still ends a sentence, so the sentence before the question is dropped as before.
 const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
-const INNER_DOT = /\.(?=[A-Za-z0-9_*/\\]|\.[/\\])/g
+const INNER_DOT = /\.(?=[A-Za-z0-9_*/\\\u0003\u0004]|\.[/\\])/g
 const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
 
 // A question whose choices follow as a list (#1243) counts only under every guard below, since
@@ -340,9 +340,10 @@ const isQuoted = (line: string, mark: number): boolean => {
 
 // For callers that already normalized the reply: do not parse it a second time.
 export const lastQuestionInProse = (answer: string, isFull = false): string | null => {
-  // A straight quote in code (`name"`) is a character the reply shows, not a quotation: it stands
-  // in as another mark until the question is put back together.
-  const prose = answer.replace(/```[\s\S]*?```/g, '\n\n').replace(/`([^`]*)`/g, (_, code: string) => code.replace(/"/g, '\u0001'))
+  // A straight quote in code (`name"`) is a character the reply shows, not a quotation, and a `*` or `_` there
+  // (`_file_name_`, `a.*b`) is no emphasis: each stands in as another mark until the question is put back together.
+  const prose = answer.replace(/```[\s\S]*?```/g, '\n\n')
+    .replace(/`([^`]*)`/g, (_, code: string) => code.replace(/"/g, '\u0001').replace(/\*/g, '\u0003').replace(/_/g, '\u0004'))
   const paragraphs = prose.split(/\n\s*\n/).map(one => one.trim()).filter(one => one !== '')
   const last = paragraphs.at(-1)
   if (last === undefined) return null
@@ -372,7 +373,8 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
   if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
-  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').replace(/\u0002/g, '.').trim()
+  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').replace(/\u0002/g, '.')
+    .replace(/\u0003/g, '*').replace(/\u0004/g, '_').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
   if (isOverList && !asksToPick(question, isHeading)) return null
