@@ -168,6 +168,9 @@ const withoutEmphasis = (line: string): string => {
   const kept = emphasisRuns(plain).reduce((text, run) => text.slice(0, run.at)
     + (/[.…]/.test(text[run.at - 1] ?? '') && /\p{L}/u.test(text[run.at + run.size] ?? '') ? ' ' : '')
     + text.slice(run.at + run.size), plain)
+    // Bold left after a sentence's dot with no partner (`Done.**Should I push?`) still starts the next sentence.
+    // Spacing it only now, after pairing, keeps a closer from turning into an opener (`**Done.**Should I push?`).
+    .replace(/([.…])(?=\*{2,}\p{L})/gu, '$1 ')
   // Bold that opens the line before a word and never closes (`**Should I push this?`) lost its partner, not its meaning.
   return kept.replace(/^(\s*)\*{2,}(?=[\p{L}\p{N}])(?!.*\*)/u, '$1')
 }
@@ -274,9 +277,10 @@ const IS_HEADING = /^\s*(?:#|>|(?:Q|問|问)\s*[:：.])|^\s*([*_]{1,3})\S.*\1\s*
 // A question introduced by a label (`Survey results:`, `The CI timeline:`) or a caption with no
 // end mark (`Completed intake form with the customer's answers`) heads a section of a report,
 // so it is null too. A sentence the agent ends before it (`Done.`) leaves the question its own.
-// An item is judged by its words: italics around all of a note that starts a sentence (`*Automatic mode is on.*`) are
-// no part of them, even where one `*` after a dot stays in the text. A glob starts in lowercase (`*error logs.*`).
-const unwrapped = (item: string): string => item.replace(/^([*_])(?=\p{Lu})(.*\S)\1$/u, '$2')
+// An item is judged by its words: italics around all of it (`*macOS is already selected.*`) are no part of them, even
+// where one `*` after a dot stays in the text. An item that reads as a sentence that way is a note, not a choice, as on
+// main, even when it was meant as a pattern (`*error logs.*`): no card is safer than a card of notes.
+const unwrapped = (item: string): string => item.replace(/^([*_])(?=[\p{L}\p{N}])(.*\S)\1$/u, '$2')
 const lineOverChoices = (prose: string): string | null => {
   const lines = prose.split(/\r?\n/)
   let at = lines.length
