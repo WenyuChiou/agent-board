@@ -108,39 +108,55 @@ export const replyData = (answer: string): string => answer.slice(-3000).replace
 // reply is.
 export const requestData = (text: string): string => text.slice(0, 1200).replace(FENCE_TAG, '')
 
-// A name with a dot in it (`pkg.__init__`, `archive._draft.md`, `a.*b`, `*.md`) keeps the `_` and `*` it is written with:
-// without them the question names another file or pattern (#2562). Markers that wrap the whole name are emphasis
-// (`**old.log**`, `_notes.md_`), and so are a `*` after its last letter or digit (`**Delete old.log**?`) and any marker
-// after the mark that ends it (`old.log?**`). A kept marker stands in as a private character until the line is clean.
-const DOTTED_NAME = /\S*[A-Za-z0-9_*]\.[A-Za-z0-9_*]\S*/g
-const keptName = (whole: string): string => {
-  // Bold comes in pairs, an opening `**` before a letter and a closing one after it (`**foo.bar**/**bar.baz**`);
-  // an unpaired `**` is a glob (`src/**foo.log`, `src/**/*.log`) and stays.
-  const token = whole.replace(/(\*{2,})(?=[A-Za-z0-9_])([^*\s]*?[A-Za-z0-9_])\1(?!\*)/g, '$2')
-  // The name ends on a letter or digit, or on one `*` after a dot or slash (`logs.*`, `src/*`); `.**` closes bold.
-  const parts =/^([("'“「]*)([*_]*)(.*(?:[A-Za-z0-9]|[./\\]\*(?!\*)))([*_]*)([^A-Za-z0-9]*)$/s.exec(token)
-  if (parts === null) return token
-  const [, open = '', lead = '', core = '', edge = '', end = ''] = parts
-  const isWrapped = lead !== '' && edge.endsWith(lead)
-  const isClosed = lead !== '' && end.includes(lead)
-  const name = (isWrapped || isClosed ? '' : lead) + core + (isWrapped ? edge.slice(0, -lead.length) : edge).replace(/\*+$/, '')
-  return open + name.replace(/\*/g, '').replace(/_/g, '') + end.replace(/[*_]/g, '')
+// A run of `*` or `_` is emphasis only as one of a pair: an opening run at the start of a word and the next run of
+// the same marker and length, closing at the end of one (`**old.log**`, `_notes.md_`, `**foo.bar**/**bar.baz**`).
+// Any other run is a character the reply wrote, and stays: inside a word (`snake_case`), after a name's dot
+// (`self._cache`, `pkg.__init__`, `a.*b`), before one (`__init__.py`, `*.md`), beside a slash (`src/**/*.log`), or
+// with no partner (`src/**foo.log`). Dropping one made the question name another file or pattern (#2562).
+type Run = { at: number; size: number; opens: boolean; closes: boolean }
+// Chinese, Japanese and Korean put no space between words, so a marker beside their letters is at a word's edge.
+const WORD = /(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}]/u
+const NAME_GOES_ON = /^\.[\p{L}\p{N}_*]/u
+const runsOf = (line: string, mark: string): Run[] =>
+  [...line.matchAll(mark === '*' ? /\*+/g : /_+/g)].map(found => {
+    const [at, size] = [found.index, found[0].length]
+    const [before, after] = [line[at - 1] ?? ' ', line[at + size] ?? ' ']
+    // One marker that touches a dot is part of a name or a glob, on either side of it (`*.md`, `logs.*`).
+    const isOfName = (inner: string): boolean => /[\s/\\]/.test(inner) || size === 1 && inner === '.'
+    const isBold = mark === '*' && size > 1
+    return {
+      at,
+      size,
+      // Bold may sit inside a word (`**A**or**B**`); one `*` there multiplies (`2*3`) and `_` joins a name (`snake_case`).
+      opens: (isBold || !WORD.test(before)) && before !== '.' && !isOfName(after),
+      closes: !isOfName(before) && (isBold || !WORD.test(after)) && !NAME_GOES_ON.test(line.slice(at + size)),
+    }
+  })
+// The runs that are emphasis. A closing run pairs only with the nearest earlier run of its length, so a name's own
+// run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it.
+const emphasisRuns = (line: string): Run[] => {
+  const paired: Run[] = []
+  for (const mark of ['*', '_']) {
+    const last = new Map<number, Run>()
+    for (const run of runsOf(line, mark)) {
+      const open = last.get(run.size)
+      if (run.closes && open?.opens === true) {
+        paired.push(open, run)
+        last.delete(run.size)
+      } else last.set(run.size, run)
+    }
+  }
+  return paired.sort((a, b) => b.at - a.at)
 }
 
-// Markdown's `_` marks emphasis at the edge of a word; inside one (`snake_case`, `ghp_16C7`,
-// `sk_live_abc`) it is part of the word and stays. Dropping it changed the word, and left a
-// token in a shape no pattern for tokens knows.
-const withoutEmphasis = (line: string): string =>
-  line
-    // A dot that a bold marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid. Only `**`:
-    // a dot before `_` or `__` is also how a name is written (`self._cache`, `pkg.__init__`), and before one `*` a glob (`a.*b`).
-    .replace(/([.…])(?=\*{2,}[A-Za-z])/g, '$1 ')
-    .replace(DOTTED_NAME, keptName)
-    .replace(/[*#]+/g, '')
-    .replace(/^\s*>+\s?/, '')
-    .replace(/_+/g, (run, at: number, whole: string) => (/[A-Za-z0-9]/.test(whole[at - 1] ?? '') && /[A-Za-z0-9]/.test(whole[at + run.length] ?? '') ? run : ''))
-    .replace(//g, '*')
-    .replace(//g, '_')
+const withoutEmphasis = (line: string): string => {
+  // A dot that a bold marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid. Only `**`:
+  // a dot before `_` or `__` is also how a name is written (`self._cache`, `pkg.__init__`), and before one `*` a glob (`a.*b`).
+  const spaced = line.replace(/([.…])(?=\*{2,}[A-Za-z])/g, '$1 ').replace(/#+/g, '').replace(/^\s*>+\s?/, '')
+  // Bold that opens the line before a word and never closes (`**Should I push this?`) lost its partner, not its meaning.
+  return emphasisRuns(spaced).reduce((text, run) => text.slice(0, run.at) + text.slice(run.at + run.size), spaced)
+    .replace(/^(\s*)\*{2,}(?=[\p{L}\p{N}])(?!.*\*)/u, '$1')
+}
 
 // JSON objects and arrays are data, not prose. Only a top-level, nonempty string can
 // say what an object means; arrays have no usable field. Scalars stay as written.
