@@ -1265,16 +1265,19 @@ export const setupWorkerPaths = (text: string): { home: string; script: string }
   try { return { home: JSON.parse(home) as string, script: JSON.parse(script) as string } } catch { return null }
 }
 
-// The command that updates setup's files in `folder`: setup --update looks for setup's records only in the data folder it
-// is given, so a folder that is not the home's default is named, quoted as setup quotes the commands it prints (`quote` in
-// scripts/setup-agent.mjs) (#2488): PowerShell ends a single-quoted string at the curly single quotes too, so on Windows each
-// is doubled like ' (#1303).
-export const setupUpdateCommand = (folder: string, home: string, sep: string): string => {
+// The command that updates setup's files in `folder` for `setupHome`, the home setup's worker names (#2488). Setup run for
+// another spelling of that home, such as a link to it, finds its records' paths outside that home and refuses to update, so
+// a home that is not the connect's is named. Setup --update looks for its records only in the data folder it is given, so a
+// folder that is not that home's default is named too. Each is quoted as setup quotes the commands it prints (`quote` in
+// scripts/setup-agent.mjs): PowerShell ends a single-quoted string at the curly single quotes too, so on Windows each is
+// doubled like ' (#1303).
+export const setupUpdateCommand = (folder: string, home: string, sep: string, setupHome: string = home): string => {
   const isWindows = sep === '\\'
   const quote = (value: string): string => /^[\w./:@=,-]+$/.test(value) ? value : isWindows
     ? `'${value.replace(/['‘’‚‛]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
-  const isDefault = connectPath(folder, isWindows) === connectPath([home, '.agent-board'].join(sep), isWindows)
-  return `npx @wenyuchiou/agent-board setup --update${isDefault ? '' : ` --data-dir ${quote(folder)}`}`
+  const isHome = connectPath(setupHome, isWindows) === connectPath(home, isWindows)
+  const isDefault = connectPath(folder, isWindows) === connectPath([setupHome, '.agent-board'].join(sep), isWindows)
+  return `npx @wenyuchiou/agent-board setup --update${isHome ? '' : ` --home ${quote(setupHome)}`}${isDefault ? '' : ` --data-dir ${quote(folder)}`}`
 }
 
 // Another folder's unfinished connection whose file stays unreadable names that file error.
