@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -107,7 +107,7 @@ const withSetup = (agent, check, setupArgs = home => []) => fixture(async f => {
   assert.equal(initial.state.setup.agents.some(one => one.agent === agent), false)
   const signs = {
     codex: '.codex', cursor: '.cursor', opencode: '.config/opencode', gemini: '.gemini', antigravity: '.gemini/antigravity',
-    grok: '.grok/sessions', muse: '.config/muse', hermes: '.hermes', openclaw: '.openclaw',
+    grok: '.grok/sessions', muse: '.config/muse', hermes: '.hermes', openclaw: '.openclaw', deepseek: '.dsh',
   }
   mkdirSync(join(f.home, signs[agent]), { recursive: true })
   const env = {
@@ -1484,6 +1484,69 @@ test("after setup 0.25.1 and a connect that updates its board script, setup's re
   assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
 }))
 
+// The record of an agent with no hook row (DeepSeek) can be the only one that lists setup's script and the shared skill (#2432).
+test("after setup 0.25.1 whose only record naming its board is DeepSeek's, a connect brings setup's script to the current build and setup's removal takes it", () => withSetup('deepseek', ({ f, run, setup, recordFile }) => {
+  // Codex is installed, but not through setup: its skill is the one setup wrote for DeepSeek.
+  mkdirSync(join(f.home, '.codex'), { recursive: true })
+  const { script, current, head } = setupBoard(f)
+  const skillFile = join(f.home, '.agents', 'skills', 'agent-board', 'SKILL.md')
+  const skill = readFileSync(skillFile, 'utf8')
+  assert.ok(skill.includes(script), "the skill runs setup's own script")
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  assert.ok(Object.keys(record.files).some(file => resolve(file).toLowerCase() === resolve(script).toLowerCase()), 'the DeepSeek record lists the script')
+  writeFileSync(recordFile, `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`)
+  const records = readdirSync(join(f.home, '.agent-board')).filter(name => /^install-.*\.json$/.test(name))
+  assert.deepEqual(records, ['install-deepseek.json'], "DeepSeek's is the only setup record")
+  const notes = join(f.home, '.agent-board', 'my-notes.txt')
+  writeFileSync(notes, 'the person\'s own file in setup\'s folder\n')
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  assert.equal(JSON.parse(readFileSync(recordFile, 'utf8')).files[script], digest(current), "DeepSeek's record names the new bytes")
+  assert.equal(readFileSync(skillFile, 'utf8'), skill, "setup's skill stays setup's")
+  assert.equal(output.state.owned[script], undefined, "the plugin does not take setup's script as its own")
+  const saved = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const key = file => resolve(file).toLowerCase()
+  // The config setup created for DeepSeek goes with it once nothing else is in it.
+  const setups = new Set([...Object.keys(saved.files), recordFile, join(f.home, '.dsh', 'cordis.patch.yml')].map(key))
+  const before = snapshot(f.home)
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+  const after = snapshot(f.home)
+  assert.deepEqual(Object.keys(before).filter(file => !(file in after) && !setups.has(key(file))), [], "setup's removal takes no file of the person's")
+  assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
+}))
+
+// A record that cannot be read can be the only one naming setup's script: the connect names it rather than say nothing
+// while Codex still runs the older board (#2432, Greptile's review).
+test("after setup 0.25.1 whose only record naming its board is DeepSeek's, a connect that cannot read that record names it and leaves the script", () => withSetup('deepseek', ({ f, run, recordFile }) => {
+  const { script, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  // A folder in the record's place: it exists, and reading it fails on every system.
+  renameSync(recordFile, `${recordFile}.moved`)
+  mkdirSync(recordFile)
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(old), "setup's script stays as it was")
+  const named = output.result.problems.filter(problem => problem.args?.includes(recordFile))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`unreadable:${recordFile}`, 'connectBoardReadFailed']])
+}))
+
+// The record is read before the agent's config folder is looked for: one that was moved or removed since setup still
+// leaves its record naming setup's script (#2432, SUPERD6's second point).
+test("after setup 0.25.1 for Codex whose config folder is gone since, a connect still brings setup's script to the current build", () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  writeFileSync(recordFile, `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`)
+  renameSync(join(f.home, '.codex'), join(f.home, '.codex-moved'))
+  run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  assert.equal(JSON.parse(readFileSync(recordFile, 'utf8')).files[script], digest(current), "Codex's record names the new bytes")
+}))
+
 test("a connect leaves setup's edited board script as it is and names it in one line", () => withSetup('codex', ({ f, run }) => {
   const { script, head } = setupBoard(f)
   const old = taggedBoard(...SETUP_0_25_1)
@@ -1712,6 +1775,43 @@ test("a connect changes only the script's hash in setup's record, and changes no
   const named = output.result.problems.filter(problem => problem.args?.includes(script))
   assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`setupBoardKept:${script}`, 'connectSetupBoardKept']])
   assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
+}))
+
+// Windows finds a path in any letter case: a setup run with `--home` spelled in other case records the script that way,
+// and the hash moves under that spelling, the one setup's removal looks up (#2432).
+test("on Windows a connect brings setup's script to the current build when setup's record spells its path in other letter case", { skip: process.platform === 'win32' ? false : 'only Windows paths ignore letter case' }, () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const spelled = script.toUpperCase()
+  const files = Object.fromEntries(Object.entries(record.files).map(([file, hash]) => file === script ? [spelled, digest(old)] : [file, hash]))
+  assert.ok(spelled in files, "the record lists the script")
+  const written = `${JSON.stringify({ ...record, files }, null, 2)}\n`
+  writeFileSync(script, old)
+  writeFileSync(recordFile, written)
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  const entry = text => `${JSON.stringify(spelled)}: ${JSON.stringify(digest(text))}`
+  assert.equal(readFileSync(recordFile, 'utf8'), written.replace(entry(old), entry(current)), "only the hash changes, under the record's own spelling")
+  assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
+// A progress.md the person picked by hand in setup's settings line is theirs: it stays, and only the build changes. The
+// record names the bytes setup wrote, not the edited ones, so it stays as it is, and setup's removal leaves the script as
+// it did before the connect (#2432).
+test("a connect keeps the progress.md the person set by hand in setup's board script and brings the rest to the current build", () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, head, body } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const written = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`
+  writeFileSync(recordFile, written)
+  const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  const line = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, path: join(f.home, 'notes', 'progress.md') })}\n`
+  writeFileSync(script, line + taggedBoard(...SETUP_0_25_1))
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(line + body), 'the hand-set progress.md stays, with the current build')
+  assert.equal(readFileSync(recordFile, 'utf8'), written, "setup's record stays on the bytes setup wrote")
+  assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false)
 }))
 
 const waitFor = async file => {

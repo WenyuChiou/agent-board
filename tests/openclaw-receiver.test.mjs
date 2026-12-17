@@ -114,16 +114,19 @@ const receiver = (w, over = {}) => {
   let clock = 0
   const state = new Map([[SESSION, 'idle']])
   let listed = over.sessions ?? [{ id: SESSION, dir: w.dir }]
+  let reads = 0
   const app = startOpenclawReceiver({
     boardUrl: 'http://127.0.0.1:9/?t=synthetic', client, executable: over.executable ?? join(w.bin, 'openclaw.mjs'), openclawHome: w.home,
     tickMs: 60_000, retryMs: 30_000, maxWaitMs: over.maxWaitMs ?? 30_000, killWaitMs: 2_000, tempDir: over.tempDir ?? w.temp, giveBackWaitMs: 0,
     sessions: () => listed,
-    stateOf: id => state.get(id),
+    // Each reading of a session reads the whole board (idle CPU), so the harness counts them.
+    stateOf: id => { reads += 1; return state.get(id) },
+    ...(over.hasWaiting === undefined ? {} : { hasWaiting: over.hasWaiting }),
     now: () => clock,
     onError: over.onError,
     env: { ...process.env, AGENT_BOARD_TOKEN_SYNTHETIC: 'x' },
   })
-  return { app, client, state, advance: ms => { clock += ms }, list: next => { listed = next } }
+  return { app, client, state, reads: () => reads, advance: ms => { clock += ms }, list: next => { listed = next } }
 }
 // As the board client does it: the delivery counts as in flight until its receipt has been sent, after the run is over.
 const processWith = async (one, cb, what = message) => {
@@ -536,4 +539,24 @@ test('an OpenClaw card imported from another machine, with no resume id, is not 
   assert.deepEqual(openclawSessionsIn(imported), [])
   const local = imported.replace('state=waiting', `state=waiting resume=${SESSION}`)
   assert.deepEqual(openclawSessionsIn(local).map(one => one.id), [SESSION], 'the same row with its host id is listed')
+})
+
+test('an OpenClaw session with nothing waiting for it answers the poll without reading the board; one with a message waiting reads it as before (idle CPU)', async () => {
+  const w = world([ACKED])
+  let isWaiting = false
+  const asked = []
+  const { app, client, reads } = receiver(w, { hasWaiting: id => { asked.push(id); return isWaiting } })
+  try {
+    await app.tick()
+    const one = client.attached.get(SESSION)
+    assert.ok(one, 'attached')
+    const before = reads()
+    for (let poll = 0; poll < 5; poll++) assert.equal(await one.options.canReceive(), false, 'nothing waits')
+    assert.equal(reads(), before, 'no board read while nothing waits')
+    assert.deepEqual([...new Set(asked)], [SESSION], 'asked for its own session')
+    isWaiting = true
+    assert.equal(await one.options.canReceive(), true, 'a message waits')
+    assert.ok(reads() > before, 'a waiting message still reads the board\'s state')
+    assert.equal(w.calls().length, 0, 'no run without a delivery')
+  } finally { app.kill(); w.done() }
 })

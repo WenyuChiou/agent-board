@@ -235,17 +235,19 @@ test('Undo after Archive puts the task back and removes its archive entry', { ti
     assert.ok(afterSolo.indexOf('## alpha') >= 0 && afterSolo.indexOf('## alpha') < afterSolo.indexOf('## beta'), afterSolo)
   } finally { await soloOrder.close() }
 
-  // Regression Greptile 4725809569: consecutive duplicate ## alpha sections restore #1 before #2 after concurrent ## beta edit.
+  // Greptile 4725809569: consecutive duplicate ## alpha sections. Owner's call on #2512 (fail closed): with two or more
+  // sections of the project's name, Undo after a concurrent ## beta edit refuses and changes nothing.
   const consecDup = await startBoard(`# Progress\n\n## alpha\n${autoStopped('a4445555', 'alpha', 'Alpha solo one')}\n\n## alpha\n### Alpha second keeper\n- [ ] Stay\n\n## beta\n### Beta task\n- [ ] Open\n`)
   try {
     const row1 = await consecDup.rowOf('Alpha solo one')
     const p1 = await consecDup.call('POST', '/api/act', { key: row1.key, type: 'archive', fp: row1.fp })
     assert.equal(p1.status, 200)
     writeFileSync(consecDup.path, readFileSync(consecDup.path, 'utf8').replace('- [ ] Open', '- [ ] Beta edited'))
+    const edited1 = readFileSync(consecDup.path, 'utf8')
     const u1 = await consecDup.call('POST', '/api/undo', { token: p1.json().undoToken })
-    assert.equal(u1.status, 200, u1.body)
-    const after1 = readFileSync(consecDup.path, 'utf8')
-    assert.ok(after1.indexOf('Alpha solo one') > 0 && after1.indexOf('Alpha solo one') < after1.indexOf('Alpha second keeper'), after1)
+    assert.equal(u1.status, 409, u1.body)
+    assert.equal(readFileSync(consecDup.path, 'utf8'), edited1)
+    assert.ok(readFileSync(join(consecDup.dir, archiveName()), 'utf8').includes('Alpha solo one'))
   } finally { await consecDup.close() }
 
   // Regression Greptile #1: archiving one of two blocks sharing a session still allows Undo.
@@ -313,7 +315,8 @@ test('Undo after Archive puts the task back and removes its archive entry', { ti
     assert.ok(!fs.existsSync(archTwin) || !readFileSync(archTwin, 'utf8').includes('Twin task'))
   } finally { await twinBoard.close() }
 
-  // Regression Greptile 4728988199: empty ## alpha before two twin ## alpha sections re-locates remaining twin after empty-section removal.
+  // Greptile 4728988199: an empty ## alpha before two twin ## alpha sections. Owner's call on #2512 (fail closed): with two or
+  // more sections of the project's name, Undo after another write refuses and changes nothing.
   const emptyLeadTwin = await startBoard(`# Progress\n\n## alpha\n\n## alpha\n${olderTwin}\n\n## alpha\n${newerTwin}\n\n## gamma\n### Keeper\n- [ ] Open gamma\n`)
   try {
     const rowLead = await emptyLeadTwin.rowOf('Twin task')
@@ -321,14 +324,11 @@ test('Undo after Archive puts the task back and removes its archive entry', { ti
     const pLead = await emptyLeadTwin.call('POST', '/api/act', { key: rowLead.key, type: 'archive', fp: rowLead.fp })
     assert.equal(pLead.status, 200, pLead.body)
     writeFileSync(emptyLeadTwin.path, readFileSync(emptyLeadTwin.path, 'utf8').replace('- [ ] Open gamma', '- [ ] Edited in gamma'))
+    const editedLead = readFileSync(emptyLeadTwin.path, 'utf8'), archLead = join(emptyLeadTwin.dir, archiveName()), archBefore = readFileSync(archLead, 'utf8')
     const uLead = await emptyLeadTwin.call('POST', '/api/undo', { token: pLead.json().undoToken })
-    assert.equal(uLead.status, 200, uLead.body)
-    assert.equal(
-      readFileSync(emptyLeadTwin.path, 'utf8'),
-      `# Progress\n\n## alpha\n${olderTwin}\n\n## alpha\n${newerTwin}\n\n## gamma\n### Keeper\n- [ ] Edited in gamma\n`,
-    )
-    const archLead = join(emptyLeadTwin.dir, archiveName())
-    assert.ok(!fs.existsSync(archLead) || !readFileSync(archLead, 'utf8').includes('Twin task'))
+    assert.equal(uLead.status, 409, uLead.body)
+    assert.equal(readFileSync(emptyLeadTwin.path, 'utf8'), editedLead)
+    assert.equal(readFileSync(archLead, 'utf8'), archBefore)
   } finally { await emptyLeadTwin.close() }
 
   // Regression Greptile 4729034204 / Codex 4729031957: empty ## ALPHA before ## alpha keeps ## ALPHA and restores under ## alpha.

@@ -449,22 +449,37 @@ describe('setup --remove', { concurrency: 4 }, () => {
     }
   })
 
-  test('a single remove in a terminal names the lock file doctor moved aside and the direct-command sentence (#2311)', () => removeHome('setup-remove-2311-terminal-aside-', async ({ home }) => {
-    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
-    const second = 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside'
+  // #2378: when something is removed and doctor moved lock files aside, the closing text is exactly two lines: the removal line
+  // names the agents, progress.md, the history and both .aside files (#2359), and the second line is the direct-command sentence.
+  // The expected words are literals in each language, not read from setup's string table, so a table that drifts fails here.
+  // Each line is compared whole: the board file's path is the start of both aside paths, so no part of the line can stand for it.
+  test('a single remove in a terminal ends with two lines in each language: the removal line naming the aside files, then the direct-command sentence (#2378)', async () => {
+    const asides = ['progress.md.agent-board-lock.doctor-20261201T120000000Z.aside', 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside']
     const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
-    for (const name of [aside, second, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
-    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
-    assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [, after] = splitAt(result)
-    const text = after.join(' ')
-    assert.ok(text.includes('The direct node command stops working'), result.stdout)
-    assert.ok(text.includes(aside) && text.includes(second), result.stdout)
-    // Both facts fit the two lines the life cycle allows after the question (#2359): the aside files are said in the removal line.
-    assert.ok(after.length <= 2, `two lines after the question\n${result.stdout}`)
-    assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
-    for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
-  }))
+    const at = name => join('~', '.agent-board', name)
+    // Setup sorts the aside names, and `-` sorts before `.`, so the -2 file comes first.
+    const [first, second] = [at(asides[1]), at(asides[0])]
+    const closings = {
+      en: { question: 'Remove now? [y/N]', removal: `Removed from: Codex, Cursor. ${at('progress.md')}, its history and the lock files doctor moved aside (${first}, ${second}) stay.`, sentence: 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.' },
+      'zh-TW': { question: '現在移除嗎？[y/N]', removal: `已從這些 AI 移除：Codex、Cursor。${at('progress.md')}、歷史紀錄與 doctor 移開的鎖檔（${first}, ${second}）都保留。`, sentence: '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。' },
+      'zh-CN': { question: '现在移除吗？[y/N]', removal: `已从这些 AI 移除：Codex、Cursor。${at('progress.md')}、历史记录与 doctor 移开的锁文件（${first}, ${second}）都保留。`, sentence: '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。' },
+    }
+    for (const [lang, { question, removal: line, sentence }] of Object.entries(closings)) {
+      await removeHome(`setup-remove-2378-${lang}-`, async ({ home }) => {
+        for (const name of [...asides, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
+        const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+        assert.equal(result.status, 0, result.stderr + result.stdout)
+        const [, after] = splitAt(result, question)
+        assert.equal(after.length, 2, `${lang}: exactly two non-empty lines after the question\n${result.stdout}`)
+        const [removal, direct] = after
+        assert.equal(removal, line, `${lang}: the removal line`)
+        assert.ok(!result.stdout.includes('doctor-manual'), `${lang}: a hand-named .aside is not named`)
+        assert.equal(direct, sentence, `${lang}: the second line is the direct-command sentence`)
+        assert.ok(!existsSync(join(home, '.agent-board', 'agent-board.mjs')), `${lang}: the board script is gone`)
+        for (const name of [...asides, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${lang}: ${name} stays`)
+      })
+    }
+  })
 
   test('a remove in a terminal names the doctor lock files of the board it removes, not those CLAUDE_PROGRESS_FILE names (#2311)', () => removeHome('setup-remove-2311-aside-other-', async ({ home }) => {
     const own = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
@@ -707,9 +722,15 @@ describe('setup --remove', { concurrency: 4 }, () => {
       : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
     await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
     const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
-    // The stand-in itself too: under a shell it is not the child, and one left running would keep the test file open.
+    // Stopped by its handle, never by its number: most stand-ins have ended by then, and Windows may have given the number
+    // to another test's installer, which then ends with exit 1 and no words (#2329). Only under a shell, where it is not the
+    // child, is the stand-in itself ended by number: ended or not, it keeps that number while the shell lives.
     const pid = JSON.parse(readFileSync(file, 'utf8')).pid
-    return { child, requests, stop: () => { for (const one of [pid, child.pid]) { try { process.kill(one) } catch {} } } }
+    const stop = () => {
+      if (isUnreaped && child.exitCode === null && child.signalCode === null) { try { process.kill(pid) } catch {} }
+      child.kill()
+    }
+    return { child, requests, stop }
   }
   const removeYes = (home, env = {}) => answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, ...env }, input: 'y\n' })
   const stoppedNothing = (home, result, read, before) => {
@@ -938,6 +959,12 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   test('terminal remove removes nothing while the board\'s address record cannot be read', () => removeHome('setup-remove-2146-unread-', async ({ home }) => {
+    // With no page open the board reads the board on disk once its settling wait has passed (#2529), and that read
+    // records first sightings in progress-seen.json. Its record is here already, for the one task and the sweep's
+    // start, so the read finds nothing new and writes nothing, and the whole tree is compared.
+    const sha = text => createHash('sha256').update(text).digest('hex')
+    const since = Date.now() - 60_000
+    writeFileSync(join(home, '.agent-board', 'progress-seen.json'), `${JSON.stringify({ seen: { [sha('hand-kept-sweep-armed')]: since, [sha(JSON.stringify(['Home', 'Keep this task', [['todo', 'A step']]]))]: since } }, null, 2)}\n`)
     const address = await serveBoard(home, makeEnv(home))
     let token = ''
     try {

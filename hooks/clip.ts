@@ -8,9 +8,6 @@ export const LABEL_ROOM = 36
 // The board page's list sends each item's notes as one line of this many characters; the whole notes load when
 // the item opens (#2143).
 export const LIST_ROOM = 160
-// A reason for Deny on an approval card is at most this long. Nothing is cut from it: a longer one is refused whole,
-// by the page and the server alike (#2496). Here, in a module with no imports, so the page script can read it as it is built.
-export const REASON_MAX = 2_000
 
 // The text on one line: every run of spaces, tabs and line breaks (a pasted step can hold
 // CRLF) is one space, and what does not fit in `room` characters is replaced by `…`. It counts
