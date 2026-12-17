@@ -4,7 +4,7 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -22,7 +22,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -82,6 +82,8 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
+  // The rows a Done section shows, archived together under one Undo offer (#2499).
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -130,7 +132,7 @@ export type ServeOptions = {
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
-  boardTimes?: { holdMs?: number; fallbackMs?: number }
+  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number; keepPollMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
   // Wall clock override and one-use open-link lifetime override for tests.
@@ -149,6 +151,16 @@ type Result = { ok: boolean; note: string }
 const isWindows = process.platform === 'win32'
 
 const MAX_BODY = 64 * 1024
+// The most rows one press of a Done section's archive icon takes (#2499).
+const ARCHIVE_SHOWN_LIMIT = 500
+// That press sends each row's key, which holds its project heading and task title, and fingerprint: 500 rows of ordinary
+// titles pass 64 KB, and short titles under one long heading pass 1 MB, so its body from the computer has a budget of its
+// own, 500 rows of about 8,000 characters each (Greptile and Codex on #2534). The page on the network keeps 64 KB. The
+// request is checked for its token before the body is read.
+const ARCHIVE_SHOWN_MAX_BODY = 4 * 1024 * 1024
+// A selection over its budget, up to this size, is read to its end and dropped, and the page is told why rather than
+// finding the board gone; a larger one is cut off.
+const ARCHIVE_SHOWN_DRAIN_MAX = 16 * 1024 * 1024
 // The page on the local network stops after this long without a request from it, so an
 // address a phone was given does not stay open for the page's whole life.
 const LAN_IDLE = 10 * 60 * 1000
@@ -171,6 +183,18 @@ const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
+// With no page waiting, progress.md and the inbox folder are stat-ed this often (no file is read), and the board is read
+// once after either changed (#2529): the board's own reading journals a finished task and keeps a question's words before
+// a newer report replaces them, which the receivers' polls used to do every 2 s whether or not anything changed.
+const BOARD_KEEP_MS = 2000
+// After a read for a change, the board is read once more when nothing changed for this long: a report still being written
+// is kept only once its last block settles (CUT_SETTLE_MS, 10 s, in hooks/blocks.ts), a question once the file held still,
+// and a read that failed or could not save is tried again at this pace.
+const BOARD_KEEP_SETTLE_MS = 12_000
+// A page that asks without waiting (#254's poll: 3 s after each answer) reads the board itself, so the keep timer stands
+// down this long after the last answer, then looks at once: a change after the polls stop is read within about one poll's
+// gap, and a slow answer does not cut the stand-down short before the next poll.
+const BOARD_KEEP_POLL_MS = 3500
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -365,21 +389,26 @@ const json = (res: ServerResponse, status: number, body: unknown): void => {
   res.end(JSON.stringify(body))
 }
 
-// A JSON object of at most 64 KB, or null.
-const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+// A JSON object of at most `max` bytes, or null. With `drainMax` above `max`, a body between the two is read to its end
+// and dropped, and the answer is 'large'; past `drainMax`, or past `max` without it, the request is cut off.
+const readBodyOf = (req: IncomingMessage, max: number, drainMax: number): Promise<Record<string, unknown> | null | 'large'> =>
   new Promise(resolve => {
     const chunks: Buffer[] = []
     let size = 0
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY) {
+      if (size > Math.max(max, drainMax)) {
         resolve(null)
         req.destroy()
         return
       }
-      chunks.push(chunk)
+      if (size <= max) chunks.push(chunk)
     })
     req.on('end', () => {
+      if (size > max) {
+        resolve('large')
+        return
+      }
       try {
         const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
         resolve(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null)
@@ -389,6 +418,10 @@ const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null>
     })
     req.on('error', () => resolve(null))
   })
+
+// A JSON object of at most 64 KB, or null.
+const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+  readBodyOf(req, MAX_BODY, MAX_BODY).then(body => (body === 'large' ? null : body))
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 
@@ -436,6 +469,10 @@ export const startServer = (o: ServeOptions): void => {
   let wakeTimer: ReturnType<typeof setTimeout> | null = null
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
+  let keepTimer: ReturnType<typeof setTimeout> | null = null
+  // When a page last asked for the board, or was last answered: a page that polls reads the board itself, so the keep timer
+  // stands down (#2529).
+  let boardAskedAt = 0
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
     if (wakeTimer !== null || waiters.size === 0) return
@@ -829,6 +866,7 @@ export const startServer = (o: ServeOptions): void => {
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
+    if (keepTimer !== null) clearTimeout(keepTimer)
     clearDeadline()
     server.close()
     server.closeAllConnections()
@@ -1169,6 +1207,7 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
+        boardAskedAt = Date.now()
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1214,11 +1253,24 @@ export const startServer = (o: ServeOptions): void => {
             return true
           }
         }
+        // The keep timer's stand-down counts from the request and from an answer of the board the page received: one
+        // whose write ended. A request the page dropped (a closed tab's open request) answered nothing, one told the page
+        // moved or left (as /api/page-gone does to a closing tab's) read no board, a board answer still being written
+        // when the tab closed reached no page, and one whose write ended after the page said it left reached a page that
+        // asks no more, so none of them holds the timer back (Codex rounds 6 to 9).
+        let isBoardAnswer = false
+        const askingPage = isLan ? '' : pageIdOf(req.headers)
+        res.once('finish', () => { if (isBoardAnswer && (askingPage === '' || !isRetiredPage(askingPage))) boardAskedAt = Date.now() })
+        const answerBoard = (isLast: boolean): boolean => {
+          const isAnswered = answer(isLast)
+          if (isAnswered) isBoardAnswer = true
+          return isAnswered
+        }
         // Only a page that holds the board it would be answered with waits; the terminal board and scripts never do.
         const wantsWait = req.headers['x-board-wait'] === '1' && ifNoneMatch !== undefined && !isStopping
-        if (answer(!wantsWait)) return
+        if (answerBoard(!wantsWait)) return
         const waitingNow = Date.now()
-        holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answer(false), () => answer(true))
+        holdBoard(res, { id: askingPage, secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answerBoard(false), () => answerBoard(true))
         return
       }
       // One item whole, by its key, when the page opens it (#2143): the list carries one line of its notes.
@@ -1275,7 +1327,9 @@ export const startServer = (o: ServeOptions): void => {
       }
       return json(res, 404, {})
     }
-    const body = await readBody(req)
+    // The Done archive press has a budget of its own, on the computer only, and one over it is told so (Codex on #2534).
+    const body = url.pathname === '/api/archive-shown' ? await readBodyOf(req, isLan ? MAX_BODY : ARCHIVE_SHOWN_MAX_BODY, ARCHIVE_SHOWN_DRAIN_MAX) : await readBody(req)
+    if (body === 'large') return json(res, 413, { ok: false, note: o.s.archiveShownTooLarge })
     if (body === null) return json(res, 400, {})
     if (url.pathname === '/api/open-link') {
       if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
@@ -1572,7 +1626,11 @@ export const startServer = (o: ServeOptions): void => {
           const card = boardItems(o.view(), o.pending(), true, false).find(one => one.key === text(body.key))
           const cardAgent = card === undefined ? agentOf(known.to) : card.type === 'ask' ? card.ask.agent || 'claude' : card.type === 'row' ? card.row.agent || 'claude' : ''
           if (known.from !== 'board' || known.to !== address(cardAgent, text(body.session))) return json(res, 409, { note: o.s.messagesConflict })
-          return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: replyText(text(body.text)) }, agentOf(known.to))
+          // A longer text under this id is refused, never cut until it reads as the stored one (#2483).
+          const again = replyText(text(body.text))
+          const tooLong = tooLongNote(again, o.s)
+          if (tooLong !== '') return json(res, 409, { note: tooLong })
+          return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
@@ -1603,6 +1661,34 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/undo') {
         if (o.undo === undefined) return json(res, 409, { ok: false, note: o.s.undoNothing })
         const result = o.undo(text(body.token))
+        return json(res, result.ok ? 200 : 409, result)
+      }
+      if (url.pathname === '/api/archive-shown') {
+        if (o.archiveMany === undefined) return json(res, 400, { note: o.s.pressFailed })
+        // Only the rows the page drew, each checked against its fingerprint like a single Archive press.
+        // A selection over the limit is refused whole: nothing is written for a part of it.
+        const rows: unknown[] = Array.isArray(body.rows) ? body.rows : []
+        if (rows.length > ARCHIVE_SHOWN_LIMIT) return json(res, 413, { ok: false, note: o.s.archiveShownTooMany(ARCHIVE_SHOWN_LIMIT) })
+        // Every row is resolved once, against one look at the board, as a single press of its own; the press itself
+        // takes them together from the file in one write (#2499).
+        const view = o.view()
+        const items = boardItems(view, o.pending(), true, false, true)
+        const hidden = view.hidden.map(item => item.hideKey)
+        const actions: Array<Extract<BoardAction, { type: 'archive' }>> = []
+        const refusals: Array<{ title: string; note: string }> = []
+        const seen = new Set<string>()
+        for (const row of rows) {
+          const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
+          const key = text(one.key)
+          if (seen.has(key)) continue
+          seen.add(key)
+          const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
+          if (action.type === 'archive') { actions.push(action); continue }
+          const named = items.find(item => item.type === 'row' && item.row.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+        }
+        if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(actions, refusals)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {
@@ -1732,6 +1818,50 @@ export const startServer = (o: ServeOptions): void => {
     messaging.markPublished()
     if (o.watch !== undefined) {
       const { progress, inbox, fs, isOwn } = o.watch
+      // With no page waiting, the keep timer stats progress.md and the inbox folder (no file is read) and reads the board
+      // once after either changed (#2529). It does not follow the watch: the companion files other sessions write every
+      // second (progress-page-state*.json) are changes to a page but not to what a reading keeps.
+      const stampOf = (file: string): string => { try { const one = statSync(file); return `${one.ino}:${one.size}:${one.mtimeMs}` } catch (error) { return `none:${(error as NodeJS.ErrnoException).code ?? ''}` } }
+      const boardStamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
+      // The board on disk at the start is read once the settling wait has passed, as after a change: a finished task already
+      // there is kept too, but a cold read of a large home (seconds) never holds up the command's request for its link or
+      // the page it opens, which reads the board itself (#2529).
+      let keptStamp = boardStamp()
+      let againAt = Date.now() + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)
+      // Each look returns when to look next.
+      const keep = (): number => {
+        const now = Date.now()
+        const keepMs = o.boardTimes?.keepMs ?? BOARD_KEEP_MS
+        // A waiting page reads the board itself when it changes, and so does one that polls: until a poll's gap has passed
+        // since its last answer, nothing here is read or even looked at, and the next look is when that gap ends.
+        if (waiters.size > 0) return keepMs
+        const pollLeft = boardAskedAt + (o.boardTimes?.keepPollMs ?? BOARD_KEEP_POLL_MS) - now
+        if (pollLeft > 0) return pollLeft
+        const stamp = boardStamp()
+        const isChanged = stamp !== keptStamp
+        if (!isChanged && (againAt === 0 || now < againAt)) return keepMs
+        // Taken before the read, so a report written while it reads is read next time.
+        keptStamp = stamp
+        let isKept = false
+        try {
+          // A fresh read, not the idle poll's kept copies: a file written after their last look could be missing (#254).
+          const shown = o.view()
+          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true && shown.isUnsaved !== true
+        } catch {
+          // Tried again below, as a read that could not save is.
+        }
+        againAt = isChanged || !isKept ? now + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS) : 0
+        return keepMs
+      }
+      // Each wait starts when a read ends, so a slow read is never followed at once by the next.
+      const keepNext = (delay: number): void => {
+        keepTimer = setTimeout(() => {
+          if (isFinished) return
+          const next = keep()
+          if (!isFinished) keepNext(next)
+        }, delay)
+      }
+      keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
@@ -1780,6 +1910,8 @@ export const startServer = (o: ServeOptions): void => {
           // The Codex home the conversations were found in, so their runs resume from it too.
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          // A conversation with no message waiting is not read from the board at each poll (idle CPU).
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           // The daemon receiver has a conversation it is attached to; two connections would contest its card.
           isTaken: id => codexReceiver?.attached().includes(id) === true,
         })
@@ -1791,6 +1923,7 @@ export const startServer = (o: ServeOptions): void => {
           boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           isTaken: id => isDaemonsThread(codexReceiver, id),
         })
         process.once('exit', () => codexCliReceiver?.kill())
@@ -1801,6 +1934,7 @@ export const startServer = (o: ServeOptions): void => {
       openclawReceiver = startOpenclawReceiver({
         boardUrl: url, executable, sessions, openclawHome: home, ...(stateDir === undefined ? {} : { stateDir }),
         stateOf: id => sessionState(o.view(), 'openclaw', id),
+        hasWaiting: id => messaging.hasWaitingFor('openclaw', id),
       })
       process.once('exit', () => openclawReceiver?.kill())
     }

@@ -209,13 +209,15 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   const hooks = agentHooks(hookContext)
   let hasCodexLanded = false
-  const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld, boards: setupBoards } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
+  const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld, boards: setupBoards, unreadable: setupUnreadable } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
   // Setup's skill and hooks run setup's own board script, not this one (#2432), so after the plugin updates they would start
   // an older board on a page of its own. A copy a release wrote as it is takes this build, in the form setup writes it, and is
   // never recorded as ours: a remove leaves it to setup. One the person edited, or a newer one, stays and is named.
   // Setup's removal takes only the bytes its record names, so each of setup's records that names the bytes read here takes
   // the new bytes first; a run stopped between the two finds those records already moved and writes the script. When a
   // write fails, the records already moved get their own bytes back, so setup's removal still takes the old script.
+  // A setup record that cannot be read may be the only one naming setup's script, which then stays on its older build.
+  if (!remove) for (const file of setupUnreadable) warn(`unreadable:${file}`, { message: 'connectBoardReadFailed', args: [file] })
   if (!remove) for (const file of setupBoards) {
     if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
     let isReading = true
