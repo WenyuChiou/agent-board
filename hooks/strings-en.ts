@@ -1271,7 +1271,7 @@ export const EN: Strings = {
   pgReady: 'Your board is ready',
   pgUnreadableReply: 'Could not read this response',
   pgUnknownAge: 'Unknown time',
-  pgCopyChoice: 'Copy answer',
+  pgCopyChoice: 'Copy choice',
   pgSendChoice: 'Send',
   pgCopyFailed: "Couldn't copy. Try again.",
   pgOffline: 'closed',

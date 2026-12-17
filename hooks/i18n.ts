@@ -1310,7 +1310,7 @@ export const ZH_TW = {
   pgReady: '你的看板準備好了',
   pgUnreadableReply: '無法讀取這段回應',
   pgUnknownAge: '時間不明',
-  pgCopyChoice: '複製回答',
+  pgCopyChoice: '複製選項',
   pgSendChoice: '傳送',
   pgCopyFailed: '沒能複製，請再試一次。',
   pgOffline: '已關閉',

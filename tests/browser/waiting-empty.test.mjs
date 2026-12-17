@@ -345,7 +345,7 @@ test('each agent row in the sidebar carries the agent name as a tooltip and acce
   assert.deepEqual(missing, [], 'every agent row names its agent in its tooltip and its accessible name')
 })
 
-test('a pick on a copy-only Needs you card shows a labeled Copy answer step, and the question wraps to two lines before it cuts (#2564)', { timeout: 90_000 }, async () => {
+test('a pick on a copy-only Needs you card shows a labeled Copy choice step, and the question wraps to two lines before it cuts (#2564)', { timeout: 90_000 }, async () => {
   const shortQuestion = 'Should I keep the old login page for 24 hours or 7 days?'
   const longQuestion = 'Should I keep the old login page, the old signup page and the old password reset page for 24 hours or for 7 days while we check that nobody still uses them, or remove them now?'
   const source = ['## Synthetic login cleanup', ...[['abcd1111', shortQuestion], ['abcd1112', longQuestion]].map(([id, question]) => [
@@ -411,7 +411,7 @@ test('a pick on a copy-only Needs you card shows a labeled Copy answer step, and
           const box = await label.boundingBox()
           const shown = await label.evaluate(node => { const style = getComputedStyle(node); return style.position !== 'absolute' && style.clipPath === 'none' })
           if (!shown || !box || box.width < 20 || box.height < 8 || (await label.textContent()) !== s.pgCopyChoice) problems.push(`${at}: the next step shows no visible label ${s.pgCopyChoice}`)
-          if (lang === 'en' && s.pgCopyChoice !== 'Copy answer') problems.push(`${at}: the label reads ${s.pgCopyChoice}`)
+          if (lang === 'en' && s.pgCopyChoice !== 'Copy choice') problems.push(`${at}: the label reads ${s.pgCopyChoice}`)
           const stepBox = await step.boundingBox()
           const cardBox = await card.boundingBox()
           if (stepBox.x < cardBox.x - 1 || stepBox.x + stepBox.width > cardBox.x + cardBox.width + 1) problems.push(`${at}: the step sticks out of the card`)
