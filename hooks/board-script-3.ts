@@ -3107,7 +3107,7 @@ export const LINES = [
 "import { readFile as readFileAsync, stat as statAsync } from \"node:fs/promises\";",
 "import { createHash as createHash9, randomBytes as randomBytes10, randomUUID as randomUUID3 } from \"node:crypto\";",
 "import { homedir as homedir7, tmpdir as tmpdir2 } from \"node:os\";",
-"import { basename as basename13, dirname as dirname17, isAbsolute as isAbsolute15, join as join30, resolve as resolve19 } from \"node:path\";",
+"import { basename as basename13, dirname as dirname17, isAbsolute as isAbsolute16, join as join30, resolve as resolve19 } from \"node:path\";",
 "",
 "// hooks/history.ts",
 "var HISTORY_DAYS = 7;",
