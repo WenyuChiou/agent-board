@@ -164,6 +164,16 @@ export const lastQuestion = (answer: string, isFull = false): string | null => {
 // (`… at https://x.dev/a?`, `“Review https://x.dev/a?”`).
 const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：（）]*[^\s<>"'`“”‘’「」『』.,;:!?？。！，、；：（)\]）]/g
 
+// A dot that does not end a sentence (#2562): inside a file name (`progress.md`, `README.zh-TW.md`,
+// `.gitignore`), a version (`v1.2.3`), a path (`./a`, `../a`) or a bare address (`example.com`), it has a
+// letter, digit, underscore or slash right after it. The dots of a common abbreviation do not end
+// one either (`e.g.`, `i.e.`, `vs.`, `cf.`, `Mr.`, `Mrs.`, `Ms.`, `Dr.`), even with a space after.
+// A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
+// still ends a sentence, so the sentence before the question is dropped as before.
+const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
+const INNER_DOT = /\.(?=[A-Za-z0-9_/\\]|\.[/\\])/g
+const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
+
 // A question whose choices follow as a list (#1243) counts only under every guard below, since
 // a false question under Needs you costs more trust than a missed one. A summary's heading
 // (`What changed?`), a recap (`What did you ask for?`) and an answered FAQ (`**Should I make
@@ -280,9 +290,10 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
     .map(line => withoutEmphasis(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')).trim())
     .filter(line => line !== '')
   // A link's own `?` and `.` (`http://127.0.0.1:5173/?t=…`) neither ask nor end a sentence
-  // (#1108): each link stands in as a mark with neither, and is put back in the question.
+  // (#1108): each link stands in as a mark with neither, and is put back in the question. So does
+  // each dot that ends no sentence (#2562).
   const links: string[] = []
-  const hidden = (line: string): string => line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`)
+  const hidden = (line: string): string => withoutInnerDots(line.replace(LINK, link => `\u0000${links.push(link) - 1}\u0000`))
   let tail = hidden(lines.at(-1) ?? '')
   const isOverList = !/[?？]/.test(tail)
   let isHeading = false
@@ -300,7 +311,7 @@ export const lastQuestionInProse = (answer: string, isFull = false): string | nu
   const sentence = [...tail.matchAll(/[^.。!！?？]*[?？]["'”」』)]*/g)].at(-1)
   if (sentence === undefined) return null
   if (isQuoted(tail, (sentence.index ?? 0) + sentence[0].search(/[?？]/))) return null
-  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').trim()
+  const question = sentence[0].replace(/\u0000(\d+)\u0000/g, (_, at: string) => links[Number(at)] ?? '').replace(/\u0001/g, '"').replace(/\u0002/g, '.').trim()
   // The question itself must be put to the person, not the line it ends: `You asked for a
   // summary. What changed?` over a list asks nothing.
   if (isOverList && !asksToPick(question, isHeading)) return null

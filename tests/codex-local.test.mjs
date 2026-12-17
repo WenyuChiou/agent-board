@@ -9949,6 +9949,19 @@ test('Codex, Cursor and --agent-status keep the plain closing question when a re
   assert.ok(!opencodeBoard.includes('Alpha'), opencodeBoard)
 }))
 
+test('an OpenCode turn that ends asking about a file by name puts the whole question in progress.md (#2562)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'synthetic-opencode-file-question'
+  assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', 'working'], { session_id: id, prompt_submitted: true }).status, 0)
+  assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', 'waiting'], {
+    session_id: id,
+    last_assistant_message: 'I read the notes.\n\nWant me to read progress.md next?',
+  }).status, 0)
+  const board = readFileSync(f.progress, 'utf8')
+  assert.ok(board.includes('- [?] Want me to read progress.md next?'), board)
+  assert.ok(!board.includes('- [?] md next?'), board)
+}))
+
 test('a Codex-family block writes a list its agent gave after checking it as text, and refuses an invalid one whole (#1277)', async () => {
   const { codexEvent, putCodexBlock } = await importTs('../hooks/codex.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
