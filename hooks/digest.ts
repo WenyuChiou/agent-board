@@ -133,8 +133,8 @@ const runsOf = (line: string, mark: string): Run[] =>
       // Bold may sit inside a word (`**A**or**B**`); one `*` there multiplies (`2*3`) and `_` joins a name (`snake_case`).
       // Stars beside a slash are a glob (`**/test**`, `src/**/*.log`), even where bold around a path would read the same.
       opens: (isBold || !WORD.test(before)) && (before !== '.' || opensSentence) && !isOfName(after),
-      // One marker after a dot closes only before a space or the line's end (`*Done.* Should I …?`): `logs.*?` is a glob.
-      closes: (!isOfName(before) || before === '.' && /\s/.test(after)) && (isBold || !WORD.test(after))
+      // One marker after a dot never closes: a glob ends that way (`logs.*`), and so does a word in a sentence (`*Done.*`).
+      closes: !isOfName(before) && (isBold || !WORD.test(after))
         && !NAME_GOES_ON.test(line.slice(at + size)),
       isInner: WORD.test(before) && WORD.test(after),
       isAfterDot: before === '.',
@@ -143,8 +143,8 @@ const runsOf = (line: string, mark: string): Run[] =>
 // The runs that are emphasis. A closing run pairs only with the nearest earlier run of its length, so a name's own
 // run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it. Two runs that are
 // both inside words never pair: bold inside a word has a partner at a word's edge (`**A**or**B**`), while two
-// names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns. A run inside a word that can
-// neither open nor close (`snake_case`, `2*3`) is part of that word, and an opening run reaches past it. Two runs
+// names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns. A run inside a word stops a far
+// opening run too, even one that cannot open (`_private_name_`, `*test*unit*`), so the name stays whole. Two runs
 // that both follow a dot are one pattern (`foo.*Test.*`), not emphasis.
 const emphasisRuns = (line: string): Run[] => {
   const paired: Run[] = []
@@ -155,7 +155,7 @@ const emphasisRuns = (line: string): Run[] => {
       if (run.closes && open?.opens === true && !(open.isInner && run.isInner) && !(open.isAfterDot && run.isAfterDot)) {
         paired.push(open, run)
         last.delete(run.size)
-      } else if (run.opens || run.closes || !run.isInner) last.set(run.size, run)
+      } else last.set(run.size, run)
     }
   }
   return paired.sort((a, b) => b.at - a.at)
