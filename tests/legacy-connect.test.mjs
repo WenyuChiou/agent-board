@@ -2262,6 +2262,39 @@ test("a connect names setup's hook worker written for its home under another pat
   })
 })
 
+// A worker edited to name another home: setup's records still name the files it wrote under the home it ran for, so the
+// command names that home, not the edited one, and setup's update then writes the worker again (#2488).
+test("a connect names setup's hook worker edited to name another home with a command for the home setup's records name, and that command does", () => withOldSetup(['cursor'], ({ f, env, run, worker, records: [record], oldWorker, hashOf }) => {
+  const elsewhere = join(f.home, 'another-home')
+  const edited = oldWorker.split(`'--home', ${JSON.stringify(f.home)}]`).join(`'--home', ${JSON.stringify(elsewhere)}]`)
+  assert.notEqual(edited, oldWorker, 'the worker names another home')
+  writeFileSync(worker, edited)
+  const first = run('connect')
+  assert.deepEqual(naming(first, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+  assert.ok(first.result.text.includes('npx @wenyuchiou/agent-board setup --update.'), "the command is setup's own update, for the home setup ran for")
+  renameSync(worker, `${worker}.mine`)
+  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  assert.equal(done.status, 0, done.stderr + done.stdout)
+  const written = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(written), "setup's update writes the current worker")
+  assert.equal(hashOf(record), digest(written), "setup's record names its bytes")
+  assert.deepEqual(naming(run('connect'), worker), [], 'the next connect names nothing')
+}))
+
+// The same worker on this build, as setup run for it would write it, is still named while it names a home setup's records
+// do not, so a hand edit of the home never goes quiet (#2488).
+test("a connect names setup's hook worker on this build that names a home setup's records do not", () => withOldSetup(['cursor'], ({ f, run, worker }) => {
+  run('connect')
+  const current = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(current), 'the connect brings the worker to this build')
+  const edited = current.split(JSON.stringify(f.home)).join(JSON.stringify(join(f.home, 'another-home')))
+  assert.notEqual(edited, current, 'the worker names another home')
+  writeFileSync(worker, edited)
+  const output = run('connect')
+  assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+  assert.equal(readFileSync(worker, 'utf8'), edited, 'the worker stays')
+}))
+
 test("a connect changes only the worker's hash in setup's record, and leaves the worker when the record names it under another spelling", () => withOldSetup(['codex'], ({ run, folder, script, worker, records: [record], oldWorker }) => {
   const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
   const oldScript = readFileSync(script, 'utf8')
