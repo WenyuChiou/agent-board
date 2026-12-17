@@ -4230,7 +4230,8 @@ test('the serve page and the terminal board answer every action with a visible l
       asks: [{ key: 'ask-demo', task: 'Question card', project: 'Demo', text: 'Ship it, OK?', kind: 'confirm', chip: 'Confirm', answers: ['Yes', 'No'], canTick: true, canHide: true, command: 'echo demo', reopen: 'claude --resume synthetic-session', send: 'copy', fp: 'first' }],
       groups: [{ project: 'Demo', rows: [{ key: 'row-demo', title: 'Task card', next: 'Next step', canArchive: true, canConfirm: true, resume: 'claude --resume synthetic-session', steps: [], send: 'copy', hasCopyBox: true, fp: 'first' }] }],
       hidden: [{ key: 'hidden:demo', task: 'Hidden card', text: 'Hidden question', project: 'Demo' }],
-      idle: [], stopped: [], turns: [], recent: [{ project: 'Demo', title: 'Finished card', when: 'Just now' }],
+      // A finished row as the server sends it (key, canArchive, fp): the Done icon archives the rows the section shows (#2499).
+      idle: [], stopped: [], turns: [], recent: [{ key: 'row:demo-finished', project: 'Demo', title: 'Finished card', when: 'Just now', canArchive: true, fp: 'first' }],
     }
     const first = await pageDom(html, model)
     const firstButtons = first.buttons()
@@ -4322,7 +4323,7 @@ const pressRuntime = async () => {
     assert.notEqual(skipped, BOARD_SCRIPT, 'the generated entry point must be disabled before import')
     const old = PRESS_NOW - 10 * 86400000
     const header = `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nconst fixtureClock = { now: ${old} };\nconst Date = class extends globalThis.Date { constructor(...args) { super(...(args.length ? args : [fixtureClock.now])); } static now() { return fixtureClock.now; } };\n`
-    write(script, `${header}${skipped}\nexport { view, pending, act, press, boardItems, boardKey, boardScreen, pinned, emptyBoardState, serveModel, serveAction, tidy, failureNote, s, fixtureClock, path, buildView, parseProgress, fit };\n`)
+    write(script, `${header}${skipped}\nexport { view, pending, act, archiveMany, press, boardItems, boardKey, boardScreen, pinned, emptyBoardState, serveModel, serveAction, tidy, failureNote, s, fixtureClock, path, buildView, parseProgress, fit };\n`)
     const blocks = new Map()
     for (const [index, cell] of PRESS_CELLS.entries()) {
       if (cell.kind === 'inbox') continue
@@ -4590,6 +4591,18 @@ test('every terminal board key on every card kind from every agent answers with 
   } finally { fixture.close() }
 })
 
+// The server sends each Done row with its key, its fingerprint and whether it can be archived (serveModel with its group
+// options). The Done icon archives the rows the section shows (#2499), so the page model here carries them too; each such
+// row also offers its own Archive.
+const pressDoneFields = (runtime, model, view, pending) => {
+  const sent = runtime.serveModel(view, pending, runtime.s, new Set(), false, undefined, false, { now: PRESS_NOW, repoOf: () => null, versions: { board: '0.0.0', package: null }, unreadable: [] })
+  return { ...model, recent: model.recent.map(row => {
+    const one = sent.recent.find(other => other.title === row.title)
+    assert.ok(one?.key && one.canArchive && one.fp, `${row.title}: the server sends the Done row's key and fingerprint`)
+    return { ...row, key: one.key, canArchive: one.canArchive, fp: one.fp }
+  }) }
+}
+
 const pressPageCell = (model, cell) => {
   const ask = model.asks.filter(one => one.task === cell.title || one.text.startsWith(cell.title))
   const groups = model.groups.map(group => ({ ...group, rows: group.rows.filter(row => row.title === cell.title) })).filter(group => group.rows.length)
@@ -4599,7 +4612,7 @@ const pressPageCell = (model, cell) => {
   const row = [...groups.flatMap(group => group.rows), ...selected.idle, ...selected.stopped][0]
   const askButtons = ask.reduce((total, one) => total + Number(one.canTick) + one.answers.length + Number(one.command !== null) + Number(one.reopen !== null) + Number(one.canHide) + Number(!one.canTick), 0)
   const rowButtons = [...groups.flatMap(group => group.rows), ...selected.idle, ...selected.stopped].reduce((total, one) => total + Number(one.next !== null) + Number(one.canArchive || one.archiveNote !== '') + Number(one.canConfirm) + Number(one.resume !== null) + Number(one.send === 'send' || one.send === 'connected' || one.hasCopyBox), 0)
-  const expected = askButtons + rowButtons + selected.hidden.length + Number(selected.recent.length > 0)
+  const expected = askButtons + rowButtons + selected.hidden.length + Number(selected.recent.length > 0) + selected.recent.filter(one => one.canArchive || one.archiveNote).length
   return { model: selected, expected, ask: ask[0], row }
 }
 
@@ -4616,7 +4629,7 @@ test('every serve page action on every card kind from every agent answers with a
   try {
     const html = (await board.call('GET', `/?t=${board.token}`)).body
     for (const cell of PRESS_CELLS) {
-      const original = runtime.serveModel(fixture.fullView, fixture.fullPending, runtime.s)
+      const original = pressDoneFields(runtime, runtime.serveModel(fixture.fullView, fixture.fullPending, runtime.s), fixture.fullView, fixture.fullPending)
       let projected = pressPageCell(original, cell)
       seen.add(cell.title)
       inventory += projected.expected * 2
@@ -4625,7 +4638,7 @@ test('every serve page action on every card kind from every agent answers with a
       groups.add(group)
       expectedActions += projected.expected * 2
       fixture.reset(cell)
-      projected = pressPageCell(runtime.serveModel(runtime.view(), runtime.pending(), runtime.s), cell)
+      projected = pressPageCell(pressDoneFields(runtime, runtime.serveModel(runtime.view(), runtime.pending(), runtime.s), runtime.view(), runtime.pending()), cell)
       for (const failing of [false, true]) for (let index = 0; index < projected.expected; index += 1) {
         fixture.reset(cell)
         let serverNote, serverExpected, actionType, isRefused = false
@@ -4634,8 +4647,28 @@ test('every serve page action on every card kind from every agent answers with a
           fixture.enable(failing)
           try {
             if (request.path === '/api/tidy') { serverNote = runtime.tidy(); serverExpected = runtime.s.tidyMoved(1); if (!failing) assert.equal(runtime.view().recent.length, 0, cell.title) }
+            else if (request.path === '/api/archive-shown') {
+              // The Done icon archives the rows the section shows (#2499): each row is checked as the server checks it, and
+              // the press takes them together.
+              const view = runtime.view()
+              const items = runtime.boardItems(view, runtime.pending(), true, false, true)
+              const hidden = view.hidden.map(item => item.hideKey)
+              const actions = [], refusals = []
+              for (const one of request.body.rows) {
+                const action = runtime.serveAction(items, { key: one.key, type: 'archive', text: '', session: '', asked: '', fp: one.fp, line: undefined, connection: '', turn: '' }, runtime.s, false, [], true, false, undefined, hidden)
+                if (action.type === 'archive') actions.push(action)
+                else refusals.push({ title: one.key, note: action.type === 'refuse' ? action.note : runtime.s.archiveGone })
+              }
+              assert.equal(actions.length, 1, `${cell.title}: the shown Done row is offered for archive`)
+              serverNote = runtime.archiveMany(actions, refusals).note
+              serverExpected = runtime.s.tidyMoved(1)
+              if (!failing) assert.equal(runtime.view().recent.length, 0, cell.title)
+            }
             else {
-              const items = runtime.boardItems(runtime.view(), runtime.pending(), true, true)
+              const base = runtime.boardItems(runtime.view(), runtime.pending(), true, true)
+              // A Done row's own Archive is checked against the Done rows too, as the server checks it.
+              const isDoneRow = ['archive', 'done'].includes(request.body.type) && !base.some(one => one.key === request.body.key)
+              const items = isDoneRow ? runtime.boardItems(runtime.view(), runtime.pending(), true, true, true) : base
               const action = runtime.serveAction(items, request.body, runtime.s)
               actionType = action.type
               isRefused = action.type === 'refuse'
@@ -4674,7 +4707,7 @@ test('every serve page action on every card kind from every agent answers with a
         button.click()
         await dom.flush(); await dom.flush()
         const key = pageCard(button).getAttribute('data-card-key')
-        const card = [...projected.model.asks, ...projected.model.groups.flatMap(group => group.rows), ...projected.model.hidden, ...projected.model.idle, ...projected.model.stopped, ...projected.model.turns].find(one => one.key === key)
+        const card = [...projected.model.asks, ...projected.model.groups.flatMap(group => group.rows), ...projected.model.hidden, ...projected.model.idle, ...projected.model.stopped, ...projected.model.turns, ...projected.model.recent].find(one => one.key === key)
         const label = key === 'recent' ? runtime.s.pgDone : card?.task || card?.title || card?.project
         assert.notEqual(label, undefined, `${cell.title}: the original card has a label`)
         const results = pageHasCard(refreshed, key) ? pageCardResults(dom, key) : pageLostResults(dom, label)
@@ -4713,8 +4746,9 @@ test('every serve page action on every card kind from every agent answers with a
       }
     }
     assert.deepEqual([...seen].sort(), PRESS_CELLS.map(cell => cell.title).sort())
-    assert.equal(inventory, 1052, 'all host/source page controls remain covered by the pure inventory (a running task offers Archive, which the board refuses)')
-    assert.equal(actions, 228, 'distinct normal/refused page controls')
+    // A Done row as the server sends it offers its own Archive beside the Done icon (#2499): 16 Done cells, normal and refused.
+    assert.equal(inventory, 1084, 'all host/source page controls remain covered by the pure inventory (a running task offers Archive, which the board refuses)')
+    assert.equal(actions, 232, 'distinct normal/refused page controls')
     assert.equal(actions, expectedActions, 'exact grouped normal/refused page action inventory')
     console.log(`page runtime matrix: ${seen.size} cells, ${groups.size} groups, ${actions} normal/refused button presses, ${((performance.now() - started) / 1000).toFixed(3)} s`)
   } finally { await board.close(); fixture.close() }
@@ -11217,6 +11251,110 @@ test('question companion polls reuse filename validation until a listed name lea
   } finally { fixture.end() }
 })
 
+test('serve: with no page open, a finished task on disk when the server starts, and one written later, reach the journal before a newer report replaces them (#2529)', async () => {
+  const board = await page()
+  try {
+    // No page request is made: only the server's own keep timer reads the board.
+    // Only a saved journal counts: the server writes a temporary file first and renames it (Codex round 12 note).
+    const journal = () => {
+      const name = readdirSync(board.dir).find(one => /-journal-\d{4}-\d{2}(-\d+)?\.md$/.test(one))
+      try { return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8') } catch { return '' }
+    }
+    const until = async (words, label, tries = 150) => {
+      for (let n = 0; n < tries && !journal().includes(words); n += 1) await delay(100)
+      assert.ok(journal().includes(words), `${label}: ${journal() || '(no journal)'}`)
+    }
+    // Read once the server's 12 s settling wait has passed, not at once.
+    await until('Fix the broken links', 'the finished task on disk at start reached the journal', 300)
+    const before = readFileSync(board.path, 'utf8')
+    const recent = new Date(Date.now() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    writeFileSync(board.path, `${before}\n## release-notes\n<!-- auto session=d4e5f6a7 agent=codex state=done updated=${recent} -->\n### Write the notes\n- [x] Draft them\n<!-- /auto session=d4e5f6a7 -->\n`)
+    await until('Write the notes', 'a finished task written later reached the journal')
+    // The newer report that replaces it leaves the journal as it was.
+    writeFileSync(board.path, before)
+    await delay(3000)
+    assert.ok(journal().includes('Write the notes') && journal().includes('Fix the broken links'))
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a read that could not keep a question is tried again after the companion is repaired, though progress.md and the inbox never changed (#2529)', async () => {
+  // A folder named as a question capture makes every read of the capture files fail, and kept nothing; taking it away
+  // changes neither progress.md nor the inbox folder, so only the keep timer's retry keeps the question.
+  const blocker = dir => join(dir, `progress-questions-source-${'0'.repeat(64)}.json`)
+  const board = await page('', {}, [], undefined, BOARD_SCRIPT, dir => mkdirSync(blocker(dir)))
+  try {
+    const kept = () => readdirSync(board.dir).filter(name => name.includes('-questions-source-')).some(name => {
+      try { return readFileSync(join(board.dir, name), 'utf8').includes('Redis or Memcached?') } catch { return false }
+    })
+    // The first read comes after the server's 12 s settling wait and fails to keep the question.
+    await delay(15_000)
+    assert.equal(kept(), false, 'the question was kept while its companion could not be read')
+    rmdirSync(blocker(board.dir))
+    for (let n = 0; n < 250 && !kept(); n += 1) await delay(100)
+    assert.ok(kept(), 'the question was never kept once its companion could be read again')
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a question gone from an unchanged board when the server starts is retired, so the same words asked again are a new question (#2529)', { timeout: 90_000 }, async () => {
+  // A read retires a question that left progress.md only once the file held still for a second, which the first read
+  // after a start cannot know; with no page open and nothing changing, the keep timer must read once more.
+  const present = dir => {
+    try { return JSON.parse(readFileSync(join(dir, 'progress-questions.json'), 'utf8')).records.filter(record => record.words.includes('Redis or Memcached?') && record.isPresent).length } catch { return null }
+  }
+  const first = await page()
+  let kept
+  try {
+    // Two page reads a second apart record the question as on the board.
+    await first.rows()
+    await delay(1200)
+    await first.rows()
+    assert.equal(present(first.dir), 1, 'the question was not recorded as on the board')
+    kept = readdirSync(first.dir).filter(name => name.startsWith('progress-questions')).map(name => [name, readFileSync(join(first.dir, name))])
+  } finally { await first.close() }
+  // The step was removed while no server ran; the next server starts on that board, with no page open.
+  const second = await page('', {}, [], undefined, BOARD_SCRIPT, (dir, path) => {
+    for (const [name, bytes] of kept) writeFileSync(join(dir, name), bytes)
+    writeFileSync(path, readFileSync(path, 'utf8').replace('- [?] Redis or Memcached?\n', ''))
+  })
+  try {
+    assert.equal(present(second.dir), 1, 'the copied ledger did not hold the question')
+    for (let n = 0; n < 450 && present(second.dir) !== 0; n += 1) await delay(100)
+    assert.equal(present(second.dir), 0, 'a question gone from the board at the start stayed on it with no page open')
+  } finally { await second.close() }
+})
+
+test('question companion watch that drops events checks every stamp and rereads only a moved file, not the whole folder (#2530)', () => {
+  const fixture = questionFilesFixture()
+  const originalRead = fs.readFileSync
+  const opened = []
+  fs.readFileSync = (...args) => {
+    if (String(args[0]).startsWith(fixture.directory)) opened.push(String(args[0]))
+    return originalRead(...args)
+  }
+  syncBuiltinESMExports()
+  try {
+    const names = ['first kept question', 'second kept question', 'third kept question'].map(text => fixture.add(text))
+    const first = fixture.reader.read(false)
+    assert.equal(first.length, 3)
+    assert.equal(opened.length, 3)
+    // Windows reports a change with no name when the watch buffer overflowed.
+    fixture.watchers[0].changed(null)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false), first)
+    assert.deepEqual(opened, [], 'a read after dropped events reopened files whose stamp did not move')
+    fixture.watchers[0].changed(null)
+    const moved = join(fixture.directory, names[1])
+    utimesSync(moved, 5, 5)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false).length, 3)
+    assert.deepEqual(opened, [moved], 'only the file whose stamp moved is read again')
+  } finally {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+    fixture.end()
+  }
+})
+
 test('question companion hints reread a changed file even when its size and modification time stay fixed', () => {
   const fixture = questionFilesFixture()
   try {
@@ -15100,6 +15238,8 @@ test('a sent answer stops counting as waiting for you', async () => {
 test('a filter or a view press keeps hidden-question and recent-action results beside their controls', async () => {
   const model = redesignModel()
   model.hidden = [{ key: 'hidden-demo', project: 'Alpha', agent: 'codex', task: 'Hidden plan', text: 'Hidden question' }]
+  // The finished row as the server sends it (key, canArchive, fp), so the Done icon has a shown row to archive (#2499).
+  model.recent = model.recent.map(one => ({ ...one, key: 'row:finished-plan', canArchive: true, fp: 'synthetic' }))
   const dom = await pageDom(await sourcePage(), model, { post: async () => ({ ok: false, json: async () => ({ note: 'Synthetic refusal' }) }), width: 1280 })
   dom.node('view-needs').click()
   const show = dom.buttons().find(button => button.textContent === EN.showAgain)

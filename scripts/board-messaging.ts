@@ -439,6 +439,13 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // Whether a session's live hold is the long one, as its newest look says: the card's text changes with it (#2045).
     holdIsLong: (id: string, now: number): boolean => holdsOn(now).includes(id) && newestHold(id)?.isLong === true,
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
+    // Whether a message sent to a session is still open (queued, in doubt or accepted), read from memory: this server alone
+    // writes the store while it runs. A receiver whose session has nothing waiting answers its poll without reading the
+    // whole board, which every two seconds per session kept a core busy while nothing happened (idle CPU).
+    hasWaitingFor: (agent: string, session: string): boolean => {
+      const to = address(agent, session)
+      return state.messages.some(one => one.to === to && !isFinished(one))
+    },
     close: (): void => {
       if (isClosed) return
       // Quiesce every store method before releasing the lifetime claim.

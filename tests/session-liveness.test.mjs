@@ -264,10 +264,12 @@ test('source-scan pins every buildView, views.view, takeTask and confirmTask cal
   assert.equal(countMatches(boardCli, /\bbuildView\(/g), 1)
   assert.equal(countMatches(boardCli, /\bviews\.view\(/g), 0)
   assert.equal(countMatches(boardCli, /\bconfirmTask\(/g), 1)
-  assert.equal(countMatches(boardCli, /\btakeTask\(/g), 2)
+  // A single Archive takes the row as the page drew it (#2499), through takeRow, which calls takeTask with the same guards.
+  assert.equal(countMatches(boardCli, /\btakeTask\(/g), 1)
+  assert.equal(countMatches(boardCli, /\btakeRow\(/g), 1)
   assert.match(boardCli, /\): View => buildView\([^;]+, gone\)/)
   assert.match(boardCli, /confirmTask\(text, action\.ref, now, s, lastSeen, staleTimeoutMs\(\), gone\)/)
-  assert.match(boardCli, /takeTask\(text, action\.ref, now, s, lastSeen, staleTimeoutMs\(\), gone\)/)
+  assert.match(boardCli, /takeRow\(text, action\.ref, drawn, now, s, lastSeen, staleTimeoutMs\(\), gone\)/)
   assert.match(boardCli, /takeTask\(text, fresh\.ref, now, s, \{\}, staleMs, gone, false\)/)
 })
 

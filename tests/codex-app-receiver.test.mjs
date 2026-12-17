@@ -87,17 +87,21 @@ const receiver = (over = {}) => {
   let clock = 0
   const state = new Map([[THREAD, 'idle']])
   const results = over.results ?? [answered]
+  // How many times the board's reading of a conversation was asked for: each one reads the whole board (idle CPU).
+  let reads = 0
   const app = startCodexAppReceiver({
     boardUrl: 'http://127.0.0.1:9/?t=synthetic', client, executable: EXE, tickMs: 60_000, retryMs: 30_000,
     sessions: over.sessions ?? (() => [{ id: THREAD, dir: DIR }]),
-    stateOf: id => state.get(id),
+    stateOf: id => { reads += 1; return state.get(id) },
+    ...(over.hasWaiting === undefined ? {} : { hasWaiting: over.hasWaiting }),
+    ...(over.surface === undefined ? {} : { surface: over.surface }),
     isTaken: over.isTaken ?? (() => false),
     now: () => clock,
     run: async (program, options) => { runs.push({ program, options }); return results[Math.min(runs.length - 1, results.length - 1)] },
     giveBackWaitMs: 0, onError: over.onError, ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
     env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, CODEX_HOME: 'synthetic-home' },
   })
-  return { app, client, runs, state, advance: ms => { clock += ms } }
+  return { app, client, runs, state, reads: () => reads, advance: ms => { clock += ms } }
 }
 
 test('the Codex desktop app has its own surface, and its idle route reopens the conversation while the daemon\'s uses "afterWait" (#557, #1814)', () => {
@@ -811,5 +815,25 @@ test('a background run that errors after it started stays started and uncertain,
     assert.deepEqual(cb.said, ['starting', 'begin'])
   } finally {
     app.kill()
+  }
+})
+
+test('a conversation with nothing waiting for it answers the poll without reading the board, on both Codex surfaces; one with a message waiting reads it as before (idle CPU)', async () => {
+  for (const surface of [SURFACE_IDS.codexApp, SURFACE_IDS.codexCli]) {
+    let isWaiting = false
+    const asked = []
+    const { app, client, reads } = receiver({ surface, hasWaiting: id => { asked.push(id); return isWaiting } })
+    try {
+      await app.tick()
+      const one = client.attached.get(THREAD)
+      assert.ok(one, `${surface}: attached`)
+      const before = reads()
+      for (let poll = 0; poll < 5; poll++) assert.equal(await one.options.canReceive(), false, `${surface}: nothing waits`)
+      assert.equal(reads(), before, `${surface}: no board read while nothing waits`)
+      assert.deepEqual([...new Set(asked)], [THREAD], `${surface}: asked for its own conversation`)
+      isWaiting = true
+      assert.equal(await one.options.canReceive(), true, `${surface}: a message waits`)
+      assert.ok(reads() > before, `${surface}: a waiting message still reads the board's state`)
+    } finally { app.kill() }
   }
 })
