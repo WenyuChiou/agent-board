@@ -672,7 +672,7 @@ export const ZH_TW = {
   connectRemoveIncomplete: '清理尚未完成。下方列出已保留或無法確認移除的檔案。',
   connectBoardRetained: (path: string): string => `仍有指令檔未移除，因此保留共用看板程式：${path}`,
   connectSetupBoardKept: (path: string): string => `已保留 setup 的看板程式，因為它或 setup 對它的記錄被修改過，或它比這個外掛新：${path}。setup 接上的 agent 可能會開到另一個版本的看板；若要更新，請先把它改成別的名稱，再執行一次 setup。`,
-  connectSetupWorkerKept: (path: string): string => `已保留 setup 的 hook 程式，因為它或 setup 對它的記錄被修改過，或它是為另一個主目錄或看板程式寫的：${path}。在它更新前，看板交給 setup 接上的 agent 的訊息，可能在 agent 收到前就顯示「已送達」；若要更新，請先把它改成別的名稱，再執行 npx @wenyuchiou/agent-board setup --update。`,
+  connectSetupWorkerKept: (path: string, command: string): string => `已保留 setup 的 hook 程式，因為它或 setup 對它的記錄被修改過，或它是為另一個主目錄或看板程式寫的：${path}。在它更新前，看板交給 setup 接上的 agent 的訊息，可能在 agent 收到前就顯示「已送達」；若要更新，請先把它改成別的名稱，再執行 ${command}。`,
   connectAttention: 'Agent Board 設定需要處理',
   connectTooOld: (name: string, version: string, min: string): string => `${name} ${version} 太舊，要 ${min} 以上才接得上，所以沒有接它。更新之後再跑 /progress connect。`,
   autoConnectTitle: 'Agent Board 接上了其他 agent',

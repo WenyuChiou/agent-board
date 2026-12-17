@@ -1254,6 +1254,28 @@ export const connectPath = (path: string, isWindows: boolean): string => {
   return isWindows ? normalized.toLowerCase() : normalized
 }
 
+// The home folder and board script a hook worker of setup's runs, as the worker spells them (`hookWorker` in
+// hooks/hook-safety.ts writes them so, as setup 0.25.1's did), or null for a worker that names neither (#2488). Setup run
+// with --home in other letter case writes that spelling, which Windows takes as the same folder.
+export const setupWorkerPaths = (text: string): { home: string; script: string } | null => {
+  const string = String.raw`"(?:[^"\\\r\n]|\\.)*"`
+  const home = new RegExp(String.raw`'--home', (${string})\]`).exec(text)?.[1]
+  const script = new RegExp(String.raw`spawnSync\(process\.execPath, \[(${string}), \.\.\.childArgs\]`).exec(text)?.[1]
+  if (home === undefined || script === undefined) return null
+  try { return { home: JSON.parse(home) as string, script: JSON.parse(script) as string } } catch { return null }
+}
+
+// The command that updates setup's files in `folder`: setup --update looks for setup's records only in the data folder it
+// is given, so a folder that is not the home's default is named, quoted as setup quotes the commands it prints (`quote` in
+// scripts/setup-agent.mjs, `quoteArg` in scripts/board-serve.ts) (#2488).
+export const setupUpdateCommand = (folder: string, home: string, sep: string): string => {
+  const isWindows = sep === '\\'
+  const quote = (value: string): string => /^[\w./:@=,-]+$/.test(value) ? value : isWindows
+    ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`
+  const isDefault = connectPath(folder, isWindows) === connectPath([home, '.agent-board'].join(sep), isWindows)
+  return `npx @wenyuchiou/agent-board setup --update${isDefault ? '' : ` --data-dir ${quote(folder)}`}`
+}
+
 // Another folder's unfinished connection whose file stays unreadable names that file error.
 export const recoveryUnreadableCode = (problem: string): string | undefined => /^RECOVERY_UNREADABLE_(E[A-Z]{2,15})$/.exec(problem)?.[1]
 export const connectRecordPath = (home: string): string => [home.replace(/[\\/]+$/, ''), '.agent-board', 'legacy-connect.json'].join(home.includes('\\') ? '\\' : '/')
@@ -1366,7 +1388,7 @@ export const PROBLEM_ARGS = {
   connectRemoveFailed: ['string'],
   connectBoardRetained: ['string'],
   connectSetupBoardKept: ['string'],
-  connectSetupWorkerKept: ['string'],
+  connectSetupWorkerKept: ['string', 'string'],
   connectBoardReadFailed: ['string'],
   connectBoardFailed: ['string'],
   connectReporterFailed: ['string'],
