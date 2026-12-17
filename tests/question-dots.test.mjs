@@ -69,4 +69,7 @@ test('a sentence that a marker followed keeps its boundary, and a name with a ca
   // A dot before an underscore is a name, not a marker: the question is not cut there.
   assert.match(lastQuestion('Should I clear self._cache?') ?? '', /^Should I clear self\./)
   assert.match(lastQuestion('Should I edit pkg.__init__?') ?? '', /^Should I edit pkg\./)
+  // A dot before one star is a glob, not a marker.
+  assert.match(lastQuestion('Should I delete a.*b?') ?? '', /^Should I delete a\./)
+  assert.match(lastQuestion('Should I check build.*test?') ?? '', /^Should I check build\./)
 })
