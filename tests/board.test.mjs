@@ -16180,6 +16180,86 @@ test('a six-day-old inbox question sits under Earlier', async () => {
   assert.equal(dom.title(), 'Agent Board')
 })
 
+test('a reason for Deny over 2,000 characters is not sent from the page: it says how long it is and keeps all of it in the box, in en, zh-TW and zh-CN (#2496)', async () => {
+  const { servePage } = await sourceBoard()
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const model = redesignModel()
+    const card = { id: 'synthetic-long-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-production', turn: 'synthetic-turn-1', state: 'shown', canPress: true, canMessage: true }
+    const dom = await pageDom(servePage(s, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: s.approvalDenied }) }) })
+    const board = () => dom.node('board')
+    const presses = () => dom.requests.filter(one => one.path === '/api/approvals/press').map(one => one.body.reason)
+    pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalDenyWhy).click()
+    const box = () => pressWalk(board()).find(node => node.tag === 'textarea')
+    assert.equal(box().getAttribute('data-key'), `approval:${card.id}`)
+    // The box takes all of a paste; the press, not the box, says it is too long.
+    assert.notEqual(box().maxLength, 2000)
+    const send = async () => {
+      pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalSendDeny).click()
+      await dom.settle()
+    }
+    const long = 'x'.repeat(2001)
+    box().value = long
+    await send()
+    assert.deepEqual(presses(), [], 'nothing was sent')
+    assert.equal(dom.node('note').textContent, s.approvalReasonTooLong(2001, 2000))
+    assert.equal(box().value, long)
+    // The count is of the reason as it would be sent, so the spaces at both ends do not count.
+    box().value = `  ${'y'.repeat(1999)}z\n `
+    await send()
+    assert.deepEqual(presses(), [`${'y'.repeat(1999)}z`])
+  }
+})
+
+test('a reason for Deny the page would not send stays under Needs, read-only, after the press time runs out and after the board lets the card go, until it is closed; a sent reason is not kept (#2496)', async () => {
+  const { servePage } = await sourceBoard()
+  const model = redesignModel()
+  const card = { id: 'synthetic-late-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-production', turn: 'synthetic-turn-1', state: 'shown', canPress: true, canMessage: true }
+  const other = { id: 'synthetic-no-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-staging', turn: 'synthetic-turn-2', state: 'shown', canPress: true, canMessage: true }
+  const sent = { id: 'synthetic-sent-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-test', turn: 'synthetic-turn-3', state: 'shown', canPress: true, canMessage: true }
+  let cards = [card, other, sent]
+  const dom = await pageDom(servePage(EN, 'synthetic'), model, { currentBoard: () => ({ approvals: cards.length ? { cards } : undefined }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: EN.approvalDenied }) }) })
+  const board = () => dom.node('board')
+  const boxes = () => pressWalk(board()).filter(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
+  const boxOf = one => boxes().find(box => box.getAttribute('data-key') === `approval:${one.id}`)
+  const sectionOf = node => { for (let up = node; up; up = up.parentNode) if (up.getAttribute?.('data-sec') !== null && up.getAttribute?.('data-sec') !== undefined) return up.getAttribute('data-sec'); return null }
+  const press = (owner, label) => {
+    for (let up = owner; up; up = up.parentNode) if (up.tag === 'article') return pressWalk(up).find(node => node.tag === 'button' && node.textContent === label).click()
+    assert.fail(`no card holds ${label}`)
+  }
+  for (const one of [card, sent]) pressWalk(board()).filter(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy)[[card, other, sent].indexOf(one)].click()
+  const long = 'x'.repeat(2001)
+  boxOf(card).value = long
+  press(boxOf(card), EN.approvalSendDeny)
+  await dom.settle()
+  assert.equal(dom.node('note').textContent, EN.approvalReasonTooLong(2001, 2000))
+  // A reason that is sent is answered: the board lets that card go, and nothing of it is kept.
+  boxOf(sent).value = 'Synthetic reason, sent'
+  press(boxOf(sent), EN.approvalSendDeny)
+  await dom.settle()
+  assert.equal(dom.requests.filter(one => one.path === '/api/approvals/press').length, 1)
+  cards = [card, other]
+  // The press time runs out for both: the host asks in its own window, and neither card has a button.
+  for (const one of [card, other]) Object.assign(one, { state: 'window', canPress: false, note: EN.approvalAskedInWindow })
+  await dom.redraw(model)
+  assert.equal(pressWalk(board()).some(node => node.tag === 'button' && node.textContent === EN.approvalSendDeny), false)
+  // Only the reason typed and not sent is kept, all of it, read-only, under Needs: the view the page opens on.
+  assert.deepEqual(boxes().map(box => box.getAttribute('data-key')), [`approval:${card.id}`])
+  assert.equal(boxOf(card).value, long)
+  assert.equal(boxOf(card).readOnly, true)
+  assert.equal(sectionOf(boxOf(card)), 'needs')
+  // The board lets the card go a minute later: the reason stays.
+  cards = []
+  await dom.redraw(model)
+  assert.equal(boxOf(card)?.value, long)
+  assert.equal(sectionOf(boxOf(card)), 'needs')
+  // Closed by the person: gone, and it does not come back.
+  press(boxOf(card), EN.awayDismiss)
+  await dom.settle()
+  assert.deepEqual(boxes(), [])
+  await dom.redraw(model)
+  assert.deepEqual(boxes(), [])
+})
+
 test('an approval still comes first ahead of sendable and paste-only asks', async () => {
   const source = [
     groupedBlock('49930001', 'gemini', 'waiting', 'release-plan', 'Paste a reply', ['- [?] Paste this?'], 3),

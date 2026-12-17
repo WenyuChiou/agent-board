@@ -1,7 +1,7 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
@@ -1412,7 +1412,7 @@ const PAGE_WORDS = [
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
-  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
+  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
@@ -3161,7 +3161,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, keptReasons: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -5526,6 +5526,8 @@ const PAGE_SCRIPT = String.raw`
         return;
       }
       say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert');
+      // Answered from this page: its reason, if any, has nothing left to keep (#2496).
+      if (data.ok) delete pg.keptReasons[card.id];
       refresh();
     }, function () { busyOff(go); say(w('serveOffline'), 'alert'); });
   }
@@ -5533,8 +5535,20 @@ const PAGE_SCRIPT = String.raw`
     var n = approvalsWaiting(approvals);
     return add(el('div', 'sec-head'), el('h2', '', w('approvalHead')), el('span', 'count', n > 0 ? String(n) : ''));
   }
+  // A reason typed for an approval this page can no longer press: the press time ran out and the host asks in its own
+  // window, or the board has since let the card go. The reason stays under Needs, read-only, to copy there, until the
+  // person closes it, whatever the server still lists (#2496).
+  function keptReasons(approvals) {
+    var pressable = {};
+    ((approvals && approvals.cards) || []).forEach(function (card) { if (card.canPress) pressable[card.id] = true; });
+    return Object.keys(pg.keptReasons).filter(function (id) {
+      return !pressable[id] && String(pg.drafts['approval:' + id] || '').trim() !== '';
+    });
+  }
   function approvalSection(approvals, isEarlier) {
-    if (!approvals) return null;
+    var kept = isEarlier || (approvals && !approvals.cards) ? [] : keptReasons(approvals);
+    if (!approvals && !kept.length) return null;
+    approvals = approvals || { cards: [] };
     if (!approvals.cards) {
       var lanWrap = el('section', 'needs-wrap approvals');
       lanWrap.setAttribute('data-sec', 'needs');
@@ -5544,7 +5558,7 @@ const PAGE_SCRIPT = String.raw`
     var cards = approvals.cards.filter(function (card) { return (card.state === 'window') === !!isEarlier; });
     var hasCards = cards.length > 0;
     var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
-    if (!hasCards && !approvals.refusal && !showNote) return null;
+    if (!hasCards && !approvals.refusal && !showNote && !kept.length) return null;
     var wrap = el('section', 'needs-wrap approvals');
     wrap.setAttribute('data-sec', isEarlier ? 'others' : 'needs');
     add(wrap, approvalHeading(approvals));
@@ -5555,7 +5569,7 @@ const PAGE_SCRIPT = String.raw`
       refusal.setAttribute('data-approval-refusal', approvals.refusal.reason);
       add(wrap, refusal);
     }
-    if (!hasCards) return wrap;
+    if (!hasCards && !kept.length) return wrap;
     var list = el('ul', 'cards');
     var drawn = [];
     (isEarlier || opened['needs:all'] ? cards : cards.slice(0, ${NEEDS_SHOWN})).forEach(function (card) {
@@ -5572,14 +5586,19 @@ const PAGE_SCRIPT = String.raw`
         add(acts, allow, deny);
         add(body, acts);
         if (card.canMessage) {
+          pg.keptReasons[card.id] = { agent: card.agent, title: card.title, tool: card.tool };
           var why = el('div', 'approval-why');
           why.hidden = !reasonOpen[card.id];
           var area = el('textarea');
           area.setAttribute('data-key', 'approval:' + card.id);
           area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
           area.setAttribute('aria-label', w('approvalDenyWhy'));
-          area.maxLength = 2000;
-          var sendDeny = button(w('approvalSendDeny'), function () { pressApproval(card, 'deny', area.value.trim(), sendDeny); });
+          // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).
+          var sendDeny = button(w('approvalSendDeny'), function () {
+            var reason = area.value.trim();
+            if (reason.length > ${REASON_MAX}) { say(w('approvalReasonTooLong', reason.length, ${REASON_MAX}), 'alert'); return; }
+            pressApproval(card, 'deny', reason, sendDeny);
+          });
           add(why, area, add(el('div', 'answers'), sendDeny));
           add(acts, navButton(w('approvalDenyWhy'), function () { reasonOpen[card.id] = true; why.hidden = false; area.focus(); }));
           add(body, why);
@@ -5587,6 +5606,23 @@ const PAGE_SCRIPT = String.raw`
       } else if (card.state === 'asking' && approveSecret) drawn.push({ id: card.id, turn: card.turn, state: card.state });
       if (card.note) add(body, el('p', 'note', card.note));
       add(list, add(el('li'), add(box, body)));
+    });
+    kept.forEach(function (id) {
+      var one = pg.keptReasons[id];
+      var keptBody = el('div', 'c-body');
+      add(keptBody, add(el('div', 'c-meta'), el('span', 'who', agentName(one.agent)), el('span', '', one.title)), el('p', 'q', one.tool), el('p', 'note', w('approvalAskedInWindow')));
+      var keptBox = el('textarea');
+      keptBox.readOnly = true;
+      keptBox.setAttribute('data-key', 'approval:' + id);
+      keptBox.setAttribute('aria-label', w('approvalDenyWhy'));
+      var close = button(w('awayDismiss'), function () {
+        delete pg.keptReasons[id];
+        delete pg.drafts['approval:' + id];
+        keptBox.value = '';
+        if (pg.model) draw(pg.model);
+      });
+      add(keptBody, keptBox, add(el('div', 'answers'), close));
+      add(list, add(el('li'), add(el('article', 'card approval-card approval-kept'), keptBody)));
     });
     add(wrap, add(el('div', 'sheet'), list));
     // The board waits for a press only once this page says it drew the request.

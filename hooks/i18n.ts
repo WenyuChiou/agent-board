@@ -962,6 +962,7 @@ export const ZH_TW = {
   approvalDenyWhy: '拒絕並說明原因',
   approvalReasonPlaceholder: '原因：代理程式會讀到這段話',
   approvalSendDeny: '送出拒絕',
+  approvalReasonTooLong: (length: number, max: number): string => `未送出：這段原因有 ${length} 個字元，上限是 ${max}。請縮短後再送出。`,
   approvalSubagent: '子代理程式請求',
   approvalShowing: '正在顯示到看板上…',
   approvalAskedInWindow: '已在它的視窗詢問，請在那裡回答。',
