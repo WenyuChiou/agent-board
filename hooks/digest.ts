@@ -171,7 +171,9 @@ const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：�
 // A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
 // still ends a sentence, so the sentence before the question is dropped as before.
 const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
-const INNER_DOT = /\.(?=[A-Za-z0-9_/\\]|\.[/\\])/g
+// A dot before a capitalised word (`Done.Should I …?`, where formatting removed the space) starts a sentence;
+// `Foo.Bar.ts` and `README.MD` keep theirs, since that word runs on into a name or is all capitals.
+const INNER_DOT = /\.(?!(?:[A-Z][a-z]+|I)(?![\w.\/\\-]))(?=[A-Za-z0-9_/\\]|\.[/\\])/g
 const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
 
 // A question whose choices follow as a list (#1243) counts only under every guard below, since

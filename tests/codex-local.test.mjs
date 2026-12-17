@@ -9955,11 +9955,11 @@ test('an OpenCode turn that ends asking about a file by name puts the whole ques
   assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', 'working'], { session_id: id, prompt_submitted: true }).status, 0)
   assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', 'waiting'], {
     session_id: id,
-    last_assistant_message: 'I read the notes.\n\nWant me to read progress.md next?',
+    last_assistant_message: 'I read the notes.\n\nShould I check sample.md again?',
   }).status, 0)
   const board = readFileSync(f.progress, 'utf8')
-  assert.ok(board.includes('- [?] Want me to read progress.md next?'), board)
-  assert.ok(!board.includes('- [?] md next?'), board)
+  assert.ok(board.includes('- [?] Should I check sample.md again?'), board)
+  assert.ok(!board.includes('- [?] md again?'), board)
 }))
 
 test('a Codex-family block writes a list its agent gave after checking it as text, and refuses an invalid one whole (#1277)', async () => {

@@ -9,23 +9,23 @@ const loader = registerHooks({ resolve(specifier, context, next) {
 const { lastQuestion, lastQuestionInProse } = await import('../hooks/digest.ts')
 loader.deregister()
 
-// #2562: a real OpenCode turn ended on `Want me to read progress.md next?` and the card showed `md next?`. The
-// closing question is cut at the last dot that ends a sentence, and the dot inside a file name does not.
+// #2562: a closing question that named a file showed only the part after the file's dot. The
+// question is cut at the last dot that ends a sentence, and the dot inside a file name does not.
 test('a question that names a file is kept whole (#2562)', () => {
-  assert.equal(lastQuestion('Want me to read progress.md next?'), 'Want me to read progress.md next?')
-  assert.equal(lastQuestion('Want me to read progress.md next?', true), 'Want me to read progress.md next?')
-  assert.equal(lastQuestionInProse('Want me to read progress.md next?', true), 'Want me to read progress.md next?')
+  assert.equal(lastQuestion('Should I check sample.md again?'), 'Should I check sample.md again?')
+  assert.equal(lastQuestion('Should I check sample.md again?', true), 'Should I check sample.md again?')
+  assert.equal(lastQuestionInProse('Should I check sample.md again?', true), 'Should I check sample.md again?')
   assert.equal(lastQuestion('Should I update README.zh-TW.md too?'), 'Should I update README.zh-TW.md too?')
   assert.equal(lastQuestion('Want me to edit .gitignore?'), 'Want me to edit .gitignore?')
   assert.equal(lastQuestion('Should I open ./scripts/build.mjs or ../docs/a.md?'), 'Should I open ./scripts/build.mjs or ../docs/a.md?')
-  assert.equal(lastQuestion('Should I read C:\\Users\\me\\progress.md?'), 'Should I read C:\\Users\\me\\progress.md?')
+  assert.equal(lastQuestion('Should I read C:\\Users\\me\\sample.md?'), 'Should I read C:\\Users\\me\\sample.md?')
   // A file name inside code marks is shown without the marks, as before.
-  assert.equal(lastQuestion('Want me to read `progress.md` next?'), 'Want me to read progress.md next?')
+  assert.equal(lastQuestion('Should I check `sample.md` again?'), 'Should I check sample.md again?')
   // A Chinese question keeps the name too.
-  assert.equal(lastQuestion('要我接著讀 progress.md 嗎？'), '要我接著讀 progress.md 嗎？')
+  assert.equal(lastQuestion('要我接著讀 sample.md 嗎？'), '要我接著讀 sample.md 嗎？')
   // A name that ends the sentence before the question is still dropped with that sentence.
-  assert.equal(lastQuestion('I updated progress.md. Want me to read it?'), 'Want me to read it?')
-  assert.equal(lastQuestion('Updated README.md.\n\nWant me to read progress.md next?'), 'Want me to read progress.md next?')
+  assert.equal(lastQuestion('I updated sample.md. Want me to read it?'), 'Want me to read it?')
+  assert.equal(lastQuestion('Updated README.md.\n\nShould I check sample.md again?'), 'Should I check sample.md again?')
 })
 
 test('a version, an address and a number keep their dots in the question (#2562)', () => {
@@ -38,7 +38,7 @@ test('a version, an address and a number keep their dots in the question (#2562)
 })
 
 test('a common abbreviation does not end the sentence before the question (#2562)', () => {
-  assert.equal(lastQuestion('Should I add one more file, e.g. progress.md?'), 'Should I add one more file, e.g. progress.md?')
+  assert.equal(lastQuestion('Should I add one more file, e.g. sample.md?'), 'Should I add one more file, e.g. sample.md?')
   assert.equal(lastQuestion('Should I use a hook (e.g., a Stop hook) here?'), 'Should I use a hook (e.g., a Stop hook) here?')
   assert.equal(lastQuestion('Should I stop the old one, i.e. the second run?'), 'Should I stop the old one, i.e. the second run?')
   assert.equal(lastQuestion('Should I keep A vs. B?'), 'Should I keep A vs. B?')
@@ -48,12 +48,23 @@ test('a common abbreviation does not end the sentence before the question (#2562
 
 test('a sentence that ends before the question is still dropped (#2562)', () => {
   assert.equal(lastQuestion('Done. Should I also bump the version? Or leave it?'), 'Or leave it?')
-  assert.equal(lastQuestion('I read the notes. Want me to read progress.md next?'), 'Want me to read progress.md next?')
+  assert.equal(lastQuestion('I read the notes. Should I check sample.md again?'), 'Should I check sample.md again?')
   assert.equal(lastQuestion('It took 20 ms. Should I keep going?'), 'Should I keep going?')
   assert.equal(lastQuestion('I fixed v1.2.3. Ship it?'), 'Ship it?')
-  assert.equal(lastQuestion('改好了。要我讀 progress.md 嗎？'), '要我讀 progress.md 嗎？')
-  assert.equal(lastQuestion('Hmm... Want me to read progress.md next?'), 'Want me to read progress.md next?')
+  assert.equal(lastQuestion('改好了。要我讀 sample.md 嗎？'), '要我讀 sample.md 嗎？')
+  assert.equal(lastQuestion('Hmm... Should I check sample.md again?'), 'Should I check sample.md again?')
   // Nothing asked: a file name ending a statement is not a question.
-  assert.equal(lastQuestion('I read progress.md next.'), null)
-  assert.equal(lastQuestion('Want me to read it?\n\nI read progress.md.'), null)
+  assert.equal(lastQuestion('I read sample.md next.'), null)
+  assert.equal(lastQuestion('Want me to read it?\n\nI read sample.md.'), null)
+})
+
+test('a sentence that starts right after a dot, where formatting removed the space, is still a sentence (#2562)', () => {
+  assert.equal(lastQuestion('Done.**Should I read the notes?**'), 'Should I read the notes?')
+  assert.equal(lastQuestion('Done.**Should I read sample.md?**'), 'Should I read sample.md?')
+  assert.equal(lastQuestion('Hmm...Should I check sample.md again?'), 'Should I check sample.md again?')
+  assert.equal(lastQuestion('Done.I wonder, should I stop?'), 'I wonder, should I stop?')
+  assert.equal(lastQuestion('Ran the job.Which database first?\n\n- SQLite\n- PostgreSQL'), 'Which database first?')
+  // A capitalised word that runs on into a name, or is all capitals, stays inside it.
+  assert.equal(lastQuestion('Should I open Foo.Bar.ts or README.MD?'), 'Should I open Foo.Bar.ts or README.MD?')
+  assert.equal(lastQuestion('Should I open v0.26.0 or ./run.sh?'), 'Should I open v0.26.0 or ./run.sh?')
 })

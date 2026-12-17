@@ -35,7 +35,7 @@ export const LINES = [
 "};",
 "var LINK2 = /https?:\\/\\/[^\\s<>\"'`“”‘’「」『』，。！？、；：（）]*[^\\s<>\"'`“”‘’「」『』.,;:!?？。！，、；：（)\\]）]/g;",
 "var ABBREVIATION = /\\b(?:[Ee]\\.g|[Ii]\\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\\./g;",
-"var INNER_DOT = /\\.(?=[A-Za-z0-9_/\\\\]|\\.[/\\\\])/g;",
+"var INNER_DOT = /\\.(?!(?:[A-Z][a-z]+|I)(?![\\w.\\/\\\\-]))(?=[A-Za-z0-9_/\\\\]|\\.[/\\\\])/g;",
 "var withoutInnerDots = (line) => line.replace(ABBREVIATION, (one) => one.replace(/\\./g, \"\\x02\")).replace(INNER_DOT, \"\\x02\");",
 "var LIST_ITEM = /^( {0,3})(?:(?:[-*+•]|\\d+[.)]|[A-Za-z][.)])\\s+|\\d+、\\s*)(.*)$/;",
 "var isChoice = (item) => {",
