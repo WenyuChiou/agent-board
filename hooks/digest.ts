@@ -273,9 +273,9 @@ const IS_HEADING = /^\s*(?:#|>|(?:Q|問|问)\s*[:：.])|^\s*([*_]{1,3})\S.*\1\s*
 // A question introduced by a label (`Survey results:`, `The CI timeline:`) or a caption with no
 // end mark (`Completed intake form with the customer's answers`) heads a section of a report,
 // so it is null too. A sentence the agent ends before it (`Done.`) leaves the question its own.
-// An item is judged by its words: italics around all of it (`*Automatic mode is on.*`) are no part of them, even where
-// one `*` after a dot stays in the text (`logs.*`).
-const unwrapped = (item: string): string => item.replace(/^([*_])(?=\S)(.*\S)\1$/, '$2')
+// An item is judged by its words: italics around all of a note that starts a sentence (`*Automatic mode is on.*`) are
+// no part of them, even where one `*` after a dot stays in the text. A glob starts in lowercase (`*error logs.*`).
+const unwrapped = (item: string): string => item.replace(/^([*_])(?=\p{Lu})(.*\S)\1$/u, '$2')
 const lineOverChoices = (prose: string): string | null => {
   const lines = prose.split(/\r?\n/)
   let at = lines.length

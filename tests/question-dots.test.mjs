@@ -111,6 +111,7 @@ test('a name with a dot keeps its underscores and stars, and only markers around
   assert.equal(lastQuestion('Would you prefer automatic or manual mode?\n\n- *Automatic mode is already enabled.*\n- *Manual mode is unavailable.*'), null)
   assert.equal(lastQuestion('Which one should I delete?\n\n- *Postgres*\n- *SQLite*'), 'Which one should I delete?')
   assert.equal(lastQuestion('Which pattern should I delete?\n\n- logs.*\n- tmp.*'), 'Which pattern should I delete?')
+  assert.equal(lastQuestion('Which pattern should I delete?\n\n- *error logs.*\n- tmp.*'), 'Which pattern should I delete?')
   assert.equal(lastQuestion('Should I use foo.*Test* or wait?'), 'Should I use foo.*Test* or wait?')
   assert.equal(lastQuestion('Should I rename `_file_name_` to `file_name`?'), 'Should I rename _file_name_ to file_name?')
   assert.equal(lastQuestion('Should I edit `__init__`?'), 'Should I edit __init__?')

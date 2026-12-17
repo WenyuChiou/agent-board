@@ -92,7 +92,7 @@ export const LINES = [
 "  return PICKS.test(question) && ASKS_ME.test(question) || ASKS_ORDER.test(question);",
 "};",
 "var IS_HEADING = /^\\s*(?:#|>|(?:Q|問|问)\\s*[:：.])|^\\s*([*_]{1,3})\\S.*\\1\\s*$/i;",
-"var unwrapped = (item) => item.replace(/^([*_])(?=\\S)(.*\\S)\\1$/, \"$2\");",
+"var unwrapped = (item) => item.replace(/^([*_])(?=\\p{Lu})(.*\\S)\\1$/u, \"$2\");",
 "var lineOverChoices = (prose) => {",
 "  const lines = prose.split(/\\r?\\n/);",
 "  let at = lines.length;",
