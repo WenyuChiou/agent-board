@@ -215,6 +215,17 @@ const importTs = async path => {
 const launchOf = command => Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
 const turnOf = f => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json'))).turn
 
+// The environment that starts a process with another clock for the limit on a hook's replay: 2.4 s after its process
+// started (the retry deadline in scripts/codex-local.ts), which a busy runner can use up before the hook gets to work (#1827).
+// `0` stands still; `now() + 2500` is a process that started past the limit.
+const replayClock = (f, now) => {
+  const preload = join(f.home, 'replay-clock.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const now = performance.now.bind(performance)
+Object.defineProperty(performance, 'now', { configurable: true, value: () => ${now} })
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
 const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
 
 const hookFailure = result => JSON.stringify({ status: result.status, signal: result.signal, error: result.error && { code: result.error.code, message: result.error.message }, termination: result.termination, stdout: result.stdout, stderr: result.stderr })
@@ -4929,7 +4940,7 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   holdAutomaticRecovery(f)
   const conversationId = 'synthetic-delayed-antigravity-241'
   const old = Date.now() - 11000, newer = Date.now() - 1000
-  const report = (state, event, at) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--hook-started', String(at)], { conversationId })
+  const report = (state, event, at, extraEnv) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--hook-started', String(at)], { conversationId }, extraEnv)
   assert.equal(report('working', 'PreInvocation', newer).status, 0)
   const before = readFileSync(f.progress)
   const result = spawnSync(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(old)], {
@@ -4940,7 +4951,10 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   assert.equal(queued.length, 1, 'the late worker must queue its expired event instead of re-dating it')
   assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', queued[0]), 'utf8')).at, old)
   assert.deepEqual(readFileSync(f.progress), before)
-  assert.equal(report('working', 'PreInvocation', newer).status, 0)
+  // The next report empties the queue. One that starts past the replay limit joins the queue instead, as it should, and that
+  // failed this test on a slow runner (#1827): the limit is not what it tests, so this report's clock stands still.
+  assert.equal(report('working', 'PreInvocation', newer, replayClock(f, '0')).status, 0)
+  assert.match(hookLog(f), /PENDING_DROPPED_OVERDUE/, 'the late Stop is dropped for the newer work, not applied')
   assert.deepEqual(pendingFiles(f), [])
   assert.deepEqual(readFileSync(f.progress), before)
   const owner = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex')
@@ -14284,8 +14298,12 @@ test('queued hook events stop at 64 and the next one fails in one plain line', (
 }))
 
 // Exercise the current TypeScript source without changing the checked-in board bundle.
+// The hook gives up its replay 2.4 s after its process started (the retry deadline in scripts/codex-local.ts) and keeps
+// its event queued, as it should. Loading the sources spends that time here and no bundle does, so on a slow runner
+// the tests below found the events they replay still queued (#1827). None of them is about that limit: the clock it reads stands still.
 const useSourceForPendingReplay = f => {
-  f.save(f.script, `import { registerHooks } from 'node:module'
+  f.save(f.script, `import { performance } from 'node:perf_hooks'
+import { registerHooks } from 'node:module'
 import { extname } from 'node:path'
 registerHooks({ resolve(specifier, context, nextResolve) {
   if ((specifier.startsWith('./') || specifier.startsWith('../')) && !extname(specifier)) specifier += '.ts'
@@ -14293,6 +14311,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 } })
 const { runCodexLocal } = await import(${JSON.stringify(pathToFileURL(resolve('scripts/codex-local.ts')).href)})
 const { STRINGS } = await import(${JSON.stringify(pathToFileURL(resolve('hooks/strings.ts')).href)})
+Object.defineProperty(performance, 'now', { value: () => 0 })
 try { await runCodexLocal(process.argv.slice(2), ${JSON.stringify(f.progress)}, STRINGS.en) }
 catch (error) { process.stderr.write(String(error.stack || error) + '\\n'); process.exitCode = 1 }
 `)
@@ -14366,7 +14385,7 @@ test('a pending event with an unknown version is logged and another board event 
   const foreign = join(f.root, 'pending', '002.json')
   const foreignEntry = JSON.stringify({ ...entry, progress: join(f.home, 'other-progress.md') })
   f.save(foreign, foreignEntry)
-  const result = f.event('SessionStart')
+  const result = f.event('SessionStart', 'turn-1', {}, replayClock(f, 'now() + 2500'))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), ['002.json'])
   assert.equal(readFileSync(foreign, 'utf8'), foreignEntry)
@@ -15381,6 +15400,8 @@ test('manual hook recovery drops stale metadata and leaves other boards and mess
 const automaticRecoveryFixture = f => {
   const pidFile = join(f.home, 'automatic-recovery.pid')
   const attemptsFile = join(f.home, 'automatic-recovery-attempts')
+  // How long after the job's creation each pass was told to stop, one number a line.
+  const deadlinesFile = join(f.home, 'automatic-recovery-deadlines')
   const preload = join(f.home, 'observe-automatic-recovery.cjs')
   f.save(preload, `const child = require('node:child_process')
 const fs = require('node:fs')
@@ -15392,7 +15413,11 @@ child.spawn = (executable, args, options) => {
   return result
 }
 child.spawnSync = (executable, args, options) => {
-  if (Array.isArray(args) && args.includes('--recover-hooks')) fs.appendFileSync(${JSON.stringify(attemptsFile)}, '1\\n')
+  if (Array.isArray(args) && args.includes('--recover-hooks')) {
+    fs.appendFileSync(${JSON.stringify(attemptsFile)}, '1\\n')
+    const number = name => Number(args[args.indexOf(name) + 1])
+    fs.appendFileSync(${JSON.stringify(deadlinesFile)}, (number('--hook-deadline') - number('--recovery-owner-created')) + '\\n')
+  }
   return spawnSync(executable, args, options)
 }
 require('node:module').syncBuiltinESMExports()
@@ -15403,7 +15428,7 @@ require('node:module').syncBuiltinESMExports()
   const conversationId = 'synthetic-automatic-recovery-session'
   const payload = JSON.stringify({ conversationId, invocationNum: 0, prompt: 'PRIVATE_PROMPT', approval: 'PRIVATE_APPROVAL' })
   const record = join(f.root, 'sessions', createHash('sha256').update(`antigravity:${conversationId}`).digest('hex') + '.json')
-  return { pidFile, attemptsFile, preload, lease, hooks, conversationId, payload, record }
+  return { pidFile, attemptsFile, deadlinesFile, preload, lease, hooks, conversationId, payload, record }
 }
 
 // A message may be a function, so a failed wait can say what it saw when it gave up (#1781).
@@ -15411,6 +15436,12 @@ const waitForAutomaticRecovery = async (condition, message, limit = 10000) => {
   const until = Date.now() + limit
   while (!condition() && Date.now() < until) await new Promise(done => setTimeout(done, 25))
   if (!condition()) assert.fail(typeof message === 'function' ? message() : message)
+}
+// A preload that makes each --recover-hooks pass take 2 s longer to start, as on a loaded computer (#626).
+const slowRecoveryPass = f => {
+  const file = join(f.home, 'slow-recovery-pass.cjs')
+  f.save(file, `if (process.argv.includes('--recover-hooks')) { const until = Date.now() + 2000; while (Date.now() < until) {} }\n`)
+  return file
 }
 const recoverySeen = (f, recovery) => () => `pid file ${existsSync(recovery.pidFile) ? 'written' : 'missing'}, queued ${JSON.stringify(pendingFiles(f))}, hook log ends ${JSON.stringify(hookLog(f).split(/\r?\n/).filter(Boolean).slice(-3))}`
 
@@ -15439,7 +15470,7 @@ test('automatic hook recovery applies a queued Antigravity Stop after the lock i
     assert.equal(source.event, 'Stop')
     assert.doesNotMatch(JSON.stringify(source), /PRIVATE_/)
     unlinkSync(locked.marker)
-    await waitForAutomaticRecovery(() => pendingFiles(f).length === 0 && !existsSync(recovery.lease) && JSON.parse(readFileSync(recovery.record, 'utf8')).state === 'waiting', 'automatic recovery must drain the selected queue, remove its lease and apply waiting')
+    await waitForAutomaticRecovery(() => pendingFiles(f).length === 0 && !existsSync(recovery.lease) && JSON.parse(readFileSync(recovery.record, 'utf8')).state === 'waiting', () => 'automatic recovery must drain the selected queue, remove its lease and apply waiting: ' + recoverySeen(f, recovery)())
     await waitForAutomaticRecovery(() => !isReporterAlive(recoveryPid), 'the owned automatic recovery helper must exit after draining', 3000)
     const saved = JSON.parse(readFileSync(recovery.record, 'utf8'))
     assert.equal(saved.appliedAt, source.at)
@@ -15452,13 +15483,44 @@ test('automatic hook recovery applies a queued Antigravity Stop after the lock i
   }
 }))
 
-test('automatic hook recovery gives up within its deadline while the lock is held and leaves manual recovery possible', { timeout: 30000 }, () => fixture(async f => {
+// A loaded Windows runner can take seconds to start a recovery pass. Each pass used to get its time from when the
+// helper spawned it, so a pass that took longer than that to start timed out before it read the queue, and the whole
+// recovery gave up with seconds of its 8 s left (#626).
+test('automatic hook recovery applies a queued Antigravity Stop when each recovery pass takes 2 s to start', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const started = await fireCommand(f, recovery.hooks.PreInvocation[0].command, recovery.payload)
+  assert.equal(started.status, 0, hookFailure(started))
+  const slowStart = slowRecoveryPass(f)
+  const locked = lockedProgress(f)
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)} --require ${JSON.stringify(slowStart)}` }
+  let recoveryPid
+  try {
+    const stopped = await fireCommand({ ...f, env }, recovery.hooks.Stop[0].command, recovery.payload)
+    assert.equal(stopped.status, 0, hookFailure(stopped))
+    await waitForAutomaticRecovery(() => existsSync(recovery.pidFile) && pendingFiles(f).length === 1, () => 'the installed Stop hook must queue once and launch its owned recovery helper: ' + recoverySeen(f, recovery)())
+    recoveryPid = Number(readFileSync(recovery.pidFile, 'utf8'))
+    assert.ok(isReporterAlive(recoveryPid), 'the tracked automatic recovery helper must be live before the lock is released')
+    const [queuedName] = pendingFiles(f)
+    const source = JSON.parse(readFileSync(join(f.root, 'pending', queuedName), 'utf8'))
+    unlinkSync(locked.marker)
+    await waitForAutomaticRecovery(() => pendingFiles(f).length === 0 && !existsSync(recovery.lease) && JSON.parse(readFileSync(recovery.record, 'utf8')).state === 'waiting', () => 'a recovery pass that is slow to start must still drain the queue, remove its lease and apply waiting: ' + recoverySeen(f, recovery)())
+    await waitForAutomaticRecovery(() => !isReporterAlive(recoveryPid), 'the owned automatic recovery helper must exit after draining', 3000)
+    assert.equal(JSON.parse(readFileSync(recovery.record, 'utf8')).appliedAt, source.at)
+    assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
+  } finally {
+    rmSync(locked.marker, { force: true })
+    if (Number.isInteger(recoveryPid) && isReporterAlive(recoveryPid)) await stopReporter(recoveryPid)
+  }
+}))
+
+const heldLockRecovery = async (f, slowStart) => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
   const started = await fireCommand(f, recovery.hooks.PreInvocation[0].command, recovery.payload)
   assert.equal(started.status, 0, hookFailure(started))
   const locked = lockedProgress(f)
-  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)}` }
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)}${slowStart === undefined ? '' : ` --require ${JSON.stringify(slowStart)}`}` }
   let recoveryPid
   try {
     const stopped = await fireCommand({ ...f, env }, recovery.hooks.Stop[0].command, recovery.payload)
@@ -15466,11 +15528,13 @@ test('automatic hook recovery gives up within its deadline while the lock is hel
     await waitForAutomaticRecovery(() => existsSync(recovery.pidFile) && pendingFiles(f).length === 1, () => 'the installed Stop hook must launch recovery for its queued metadata: ' + recoverySeen(f, recovery)())
     recoveryPid = Number(readFileSync(recovery.pidFile, 'utf8'))
     await waitForAutomaticRecovery(() => !isReporterAlive(recoveryPid), 'the bounded automatic helper must exit while the synthetic lock remains held')
-    // The helper has one 8 s deadline from the job's creation, gives each attempt up to 2 s and starts none with
-    // less than 0.4 s left (hooks/hook-recovery.ts). On a slow runner, attempts that each meet the held lock can
+    // The helper has one 8 s deadline from the job's creation, each attempt bounds its own work to 1.8 s from its
+    // start, and none starts with less than 0.4 s left (hooks/hook-recovery.ts). On a slow runner, attempts that each meet the held lock can
     // spend it in two (#1745). The promise is at most three, at least one, and then the manual-recovery log line.
     const attempts = readFileSync(recovery.attemptsFile, 'utf8')
     assert.match(attempts, /^(?:1\n){1,3}$/, `attempts made: ${JSON.stringify(attempts)}`)
+    // Every pass is told to stop 200 ms before the job's own 8 s end, whenever it starts. How many fit depends on the computer (#626).
+    assert.deepEqual([...new Set(readFileSync(recovery.deadlinesFile, 'utf8').trim().split('\n'))], ['7800'])
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED\r?\n$/)
     assert.equal(existsSync(recovery.lease), false)
     assert.equal(pendingFiles(f).length, 1)
@@ -15485,7 +15549,12 @@ test('automatic hook recovery gives up within its deadline while the lock is hel
     rmSync(locked.marker, { force: true })
     if (Number.isInteger(recoveryPid) && isReporterAlive(recoveryPid)) await stopReporter(recoveryPid)
   }
-}))
+}
+
+test('automatic hook recovery gives up within its deadline while the lock is held and leaves manual recovery possible', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f)))
+
+// Before #626 was fixed, a pass was told to stop 1.8 s after the helper spawned it, so one that took 2 s to start never read the queue.
+test('automatic hook recovery gives each pass that takes 2 s to start the whole 8 s job, and still gives up within it while the lock is held', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f, slowRecoveryPass(f))))
 
 // The board script queues its own copy of an event when the lock is busy. If the worker then stops it at the deadline, that
 // copy is the event's, and the worker must not save a second, raw one: recovery would hold two copies of one Stop (#1781).

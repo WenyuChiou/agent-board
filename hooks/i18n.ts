@@ -522,9 +522,9 @@ export const ZH_TW = {
     '只回下面六行，用繁體中文，不要引號，沒有就寫 -：\n' +
     'TITLE: 這件工作的名稱，4 到 14 個字，白話具體；目標沒變就照抄目前的名稱\n' +
     'CONTEXT: 一句 40 字以內的背景，為什麼做、做完會怎樣；目標沒變就照抄\n' +
-    'DONE: 這一回合做完的事，20 字以內；只是回答問題就寫 -\n' +
+    'DONE: 這一回合做完的事，20 字以內；只是回答問題或沒有新做完的事就寫 -\n' +
     'NEXT: 接下來要做的一步，20 字以內；都做完了就寫 -\n' +
-    'ASK: AI 最後在等使用者回答或動手的事，寫成「短標題 — 原本的問題」；沒有就寫 -\n' +
+    'ASK: AI 最後在等使用者回答或動手的事，寫成「短標題 — 原本的問題」；沒有就寫 -。只寫這則回覆自己問使用者的事：轉述別的 session、工具、對話框或測試的問題寫 -\n' +
     'HANDOFF: 回覆明確說已接手 NEXT 的 session 或 agent 名稱；計畫、建議、問題、CI 或仍由本 session 負責就寫 -。NEXT 保留已交接的工作。這只記錄來源的交接聲明，不證明訊息送達。',
   transferredTo: (name: string): string => `已交給 ${name}`,
   claudeApprovalStep: (tool: string): string => `Claude 請你核准 ${tool}`,
@@ -583,6 +583,9 @@ export const ZH_TW = {
   tidyNothing: '沒有可以封存的。做完的工作會馬上封存；停掉的對話要 3 天沒動靜才會；這個對話自己的區塊不會封存。',
   tidyScheduledNothing: '目前沒有可封存的項目；已完成的任務在完成 3 天後可封存。',
   tidyMoved: (n: number): string => `封存了 ${n} 個任務。`,
+  archiveShownTooMany: (limit: number): string => `一次最多封存 ${limit} 個任務；請先縮小範圍（例如選一個專案），尚未封存任何任務。`,
+  archiveShownTooLarge: '這次選的內容太多，無法一次封存；請先縮小範圍（例如選一個專案），尚未封存任何任務。',
+  archiveRowStayed: (title: string, why: string): string => `「${title}」沒有封存：${why}`,
   tidyBulk: '批次封存',
   tidyStopped: '已停掉的對話',
   tidyAgent: '某個 agent',
@@ -800,6 +803,7 @@ export const ZH_TW = {
   pressClosed: '已收合。',
   pressSent: '已送到這個對話。',
   pressEmpty: '請先輸入內容。',
+  replyTooLong: (length: number, max: number): string => `未送出：這段文字有 ${length} 個字元，上限是 ${max}。請縮短後再送出。`,
   pressProgressUnreadable: '讀不到進度檔，請再試一次。',
   pressSessionGone: '這個對話沒有收到訊息，請再試一次。',
   pressAsideReady: '回答顯示在下方。',
@@ -958,6 +962,7 @@ export const ZH_TW = {
   approvalDenyWhy: '拒絕並說明原因',
   approvalReasonPlaceholder: '原因：代理程式會讀到這段話',
   approvalSendDeny: '送出拒絕',
+  approvalReasonTooLong: (length: number, max: number): string => `未送出：這段原因有 ${length} 個字元，上限是 ${max}。請縮短後再送出。`,
   approvalSubagent: '子代理程式請求',
   approvalShowing: '正在顯示到看板上…',
   approvalAskedInWindow: '已在它的視窗詢問，請在那裡回答。',

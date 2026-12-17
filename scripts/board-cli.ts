@@ -26,11 +26,11 @@ import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings 
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
 import type { BarStyle } from '../hooks/progress-bar'
-import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeTask, setManualStep } from '../hooks/blocks'
+import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
 import type { UndoRecord } from '../hooks/undo'
-import type { ProgressProject } from '../types'
+import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
@@ -67,7 +67,7 @@ import { RELEASED } from '../hooks/released'
 import type { AnswerRoute, BoardAction, BoardState, PendingTurn } from '../hooks/board'
 import { inboxTime, LOG_TAIL, isInboxFile, keepInboxDone } from '../hooks/inbox'
 import { oldMonthFiles, OLD_MONTHS_FOLDER } from '../hooks/old-months'
-import { appendJournal, archivePath, countDay, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
+import { appendJournal, archivePath, countDay, dropArchiveEntries, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
 import type { PendingArchiveRecord } from '../hooks/journal'
 import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, storageDetails } from '../hooks/retention'
 import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
@@ -1007,6 +1007,11 @@ const readBoardView = (source: string, now: number) => {
       }
     }
   }
+  // A writer that kept nothing this time says so: with no page open, the only copy of a question may be a report the next
+  // one replaces, so the server reads again rather than count this read as kept (#2529). So does one that read progress.md
+  // before it had held still for a second, the first read after a start included: only a settled read retires a question
+  // that left the board, and the same words asked later would otherwise be taken for the old, perhaps hidden, one.
+  const isUnsaved = isQuestionWriter && (questions === null || (stat !== '' && projects.length > 0 && !isSettled))
   questions ??= observeWriterQuestions(lastQuestions, projects, null, answered, now, isSettled, 'preview', previewProofs ?? undefined, turns, [], frozen).ledger
   // A record that left the ledger while its capture is still pending (retired
   // in a later pass) stays visible until the flush lands, as a synchronous
@@ -1032,13 +1037,17 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(isUnsaved ? { isUnsaved: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
   isViewQuestionRead = true
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
 }
+
+// The text the board was last drawn from: the read a press's fingerprints were checked against (#2499). The page answers a
+// press, and the terminal board a key, from a view drawn just before it; with none drawn yet, the file as it is now.
+const drawnText = (): string => progressProjectCache?.source ?? read(path)
 
 // The board as it is now. Only the page server's poll (`isPoll`) reads what idleReads kept (#254):
 // a press, a send or a lookup that decides one reads the files fresh.
@@ -1604,6 +1613,15 @@ const isSymlinkOrNonRegular = (file: string): boolean => {
 // the same entry text, and both leave (#231).
 type ArchiveCapture = { before: string; after: string; span?: BlockSpan; spans?: readonly BlockSpan[]; archiveFile?: string; archiveAfter?: string; entries: string[] }
 
+// The entries a press appended on its earlier tries (`written`) that this try no longer takes: of each text, the copies the
+// press counts as archived beyond those this try takes, at most as many as it appended itself. An entry an interrupted
+// earlier save left (taken over from the pending note) stays where it is.
+const givenBack = (written: readonly string[], taken: readonly string[], counted: ReadonlyMap<string, number>): string[] =>
+  [...new Set(written)].flatMap(entry => {
+    const extra = Math.min(written.filter(one => one === entry).length, (counted.get(entry) ?? 0) - taken.filter(one => one === entry).length)
+    return extra > 0 ? Array.from({ length: extra }, () => entry) : []
+  })
+
 const archiveOut = (take: (text: string, isLast: boolean) => { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] } | null | typeof AGAIN, now: number, onReplaced?: () => void, onArchived?: (details: ArchiveCapture) => void): number | null => {
   const archived = new Map<string, number>()
   const pendingFile = pendingArchivePath(path)
@@ -1618,31 +1636,51 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
   let archiveAfter: string | undefined
   const writtenAll: string[] = []
   let lastCapture: ArchiveCapture | null = null
+  // A press (an Archive or a bulk archive, which asks what it archived) is one transaction (#2499): the archive is written in
+  // one part for the whole press, a try that no longer takes a row gives back the entry an earlier try appended for it, and
+  // once the progress file is replaced the press takes nothing more. Tidy sweeps keep their retries as they were.
+  const isPress = onArchived !== undefined
+  let isReplaced = false
+  let pressPart: string | undefined
   const wrote = rewrite(path, (text, isLast) => {
+    // Read back after the replace, another writer's file is that writer's: the press's write and its Undo stand as made.
+    if (isPress && isReplaced) return text
     didRemove = false
     lastCapture = null
     const currentBoardHash = createHash('sha256').update(text).digest('hex')
-    const taken = take(text, isLast)
-    if (taken === AGAIN) return AGAIN
-    if (taken === null) return text
+    const result = take(text, isLast)
+    if (result === AGAIN) return AGAIN
+    const taken: { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] } = result ?? { text, entries: [] }
+    // This press's own appends beyond what this try takes: their rows were edited or removed since an earlier try.
+    const dropped = isPress ? givenBack(writtenAll, taken.entries, archived) : []
     // Text changed with nothing to archive (a hidden date added to a finished step, #922).
-    if (taken.entries.length === 0) return taken.text
-    didRemove = true
-    const fresh = unwrittenEntries(taken.entries, archived)
+    if (taken.entries.length === 0 && dropped.length === 0) return result === null ? text : taken.text
+    didRemove = taken.entries.length > 0
+    const counted = new Map(archived)
+    for (const entry of dropped) counted.set(entry, (counted.get(entry) ?? 0) - 1)
+    for (const [entry, count] of counted) if (count <= 0) counted.delete(entry)
+    const fresh = unwrittenEntries(taken.entries, counted)
     let batchMissing: string[] = []
-    if (fresh.length > 0 || archived.size > 0) {
+    if (fresh.length > 0 || counted.size > 0 || dropped.length > 0) {
       const month = archivePath(path, now)
-      const part = partOf(month)
+      const part = isPress ? (pressPart ??= partOf(month)) : partOf(month)
       // Earlier parts of this month keep the copy-count baseline stable across part rotations.
       const earlier = monthParts(month, existsSync).filter(one => one !== part).map(read)
-      const kept = rewrite(part, past => {
+      const kept = rewrite(part, written => {
+        const past = dropped.length === 0 ? written : dropArchiveEntries(written, dropped, s.archiveTitle)
         // A previous process may have saved the archive but failed to remove the task.
-        const planned = nextPendingArchive([past, ...earlier], fresh, archived, pending, currentBoardHash)
+        const planned = nextPendingArchive([past, ...earlier], fresh, counted, pending, currentBoardHash)
         archiveFile = part
         batchMissing = planned.missing
-        if (planned.missing.length === 0 && archived.size === 0) return past
+        if (planned.missing.length === 0 && counted.size === 0 && past === written) return past
         if (isSymlinkOrNonRegular(pendingFile)) {
           throw fileError(pendingFile, Object.assign(new Error('EEXIST: refusing to write symlinked or non-regular pending note'), { code: 'EEXIST' }))
+        }
+        // With every entry given back, no save of this press is pending any more.
+        if (planned.records.length === 0) {
+          try { if (isRegularFile(pendingFile)) unlinkSync(pendingFile) } catch (error) { throw fileError(part, error) }
+          pending = []
+          return past
         }
         const temp = `${pendingFile}.${process.pid}.${Date.now().toString(36)}.board-tmp`
         try {
@@ -1659,12 +1697,16 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
       })
       if (kept === null) return null
       archiveAfter = kept
+      for (const entry of dropped) writtenAll.splice(writtenAll.lastIndexOf(entry), 1)
+      archived.clear()
+      for (const [entry, count] of counted) archived.set(entry, count)
       writtenAll.push(...batchMissing)
       for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     }
-    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...writtenAll] }
+    // Undo puts back the pass that is written: its rows, and the entries of exactly those rows.
+    if (taken.entries.length > 0) lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...taken.entries] }
     return taken.text
-  }, () => { onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
+  }, () => { isReplaced = true; onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
 
   if (wrote !== null && didRemove && isRegularFile(pendingFile)) {
     try {
@@ -1712,7 +1754,7 @@ const undoJournal = (added: Map<string, number>, journal: string, writesBefore: 
 }
 
 // Only the latest Confirm done or Archive press in this server process can be undone (#566).
-let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal' } | null = null
+let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal' | 'done'; label?: string } | null = null
 const undoProject = (text: string, project: string): string => project === s.uncategorized && sectionOfProject(seenOf(linesOf(text)), project) === null ? '' : project
 
 const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?: boolean } => {
@@ -1734,16 +1776,106 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
     })
     if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? s.undoChanged : s.boardWriteFailed }
   }
-  const failStage = (stage: 'archive' | 'journal') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
-  if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0) {
+  const failStage = (stage: 'archive' | 'journal' | 'done') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
+  // The archive step is one write for the whole press. Once the file is replaced it is done, even if reading it back failed:
+  // a retry never takes the entries out a second time.
+  if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0 && entry.stage !== 'done') {
+    let isReplaced = false
     try {
-      if (rewrite(record.archiveFile, past => { const c = applyArchiveUndo(past, record, s.archiveTitle); return c.ok ? c.text : null }) === null) return failStage('archive')
-    } catch { return failStage('archive') }
+      if (rewrite(record.archiveFile, past => { const c = applyArchiveUndo(past, record, s.archiveTitle); return c.ok ? c.text : null }, () => { isReplaced = true }) === null && !isReplaced) return failStage('archive')
+    } catch { return failStage(isReplaced ? 'done' : 'archive') }
   } else if (record.kind === 'done' && record.journalFile !== undefined && record.journalLines.length > 0) {
     try { undoJournal(new Map(record.journalLines), record.journalFile, writes) } catch { return failStage('journal') }
   }
   try { view() } catch {}
-  return { ok: true, note: s.undoneOne(record.title) }
+  return { ok: true, note: s.undoneOne(entry.label ?? record.title) }
+}
+
+// The rows a Done section shows, taken in one press (#2499): every row was resolved against one view of the board, they
+// are looked up together in the file, and the progress file and the archive are each written once. One Undo record keeps
+// the whole press, and one archive step takes its entries back out. A row that stays is named; if the progress file was
+// replaced but could not be read back, the rows still count as moved and the Undo is kept.
+type ArchiveAsk = Extract<BoardAction, { type: 'archive' }>
+// The task a row's reference names (review of #2512): a hand-kept namesake at another line of the project is not this row, so
+// its questions neither hold this row back nor count as this row's.
+const rowTasks = (projects: readonly ProgressProject[], ref: TaskRef): ProgressTask[] => {
+  const tasks = refTasks(projects, ref)
+  if (ref.session !== null || tasks.length < 2) return tasks
+  return tasks.filter(task => task.line === ref.line)
+}
+type ManyPass = { taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }> }
+const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
+  lastUndo = null
+  const now = Date.now()
+  const stayed = refusals.map(one => s.archiveRowStayed(one.title, one.note))
+  if (actions.length === 0) return { ok: false, note: stayed.length > 0 ? stayed.join(' ') : s.archiveGone }
+  // Each row as the page drew it, from the read its fingerprint was checked against: the press takes that text or nothing (#2499).
+  const drawnSource = drawnText()
+  const drawnGone = goneBlocksOf(parseProgress(drawnSource))
+  const drawn = new Map<TaskRef, string>()
+  for (const action of actions) {
+    const one = rowText(drawnSource, action.ref, now, s, lastSeen, staleTimeoutMs(), drawnGone)
+    if (one !== null) drawn.set(action.ref, one)
+  }
+  view()
+  const projects = parseProgress(read(path))
+  const ledger = readQuestions(questionsPath(path))
+  const eligible: ArchiveAsk[] = []
+  for (const action of actions) {
+    const hasQuestions = rowTasks(projects, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
+    if (hasQuestions && (ledger === null || !archiveQuestionsKept(projects, action.ref, ledger))) stayed.push(s.archiveRowStayed(action.title, s.questionRetentionFailed))
+    else eligible.push(action)
+  }
+  if (eligible.length === 0) return { ok: false, note: stayed.join(' ') }
+  const byRef = new Map(eligible.map(action => [action.ref, action] as const))
+  const rowsOf = (refs: readonly TaskRef[]): ArchiveAsk[] => refs.flatMap(ref => byRef.get(ref) ?? [])
+  // What the latest look at the file found, and the look of the one write the press made (#2499: one press, one write).
+  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [] }
+  let committed: { details: ArchiveCapture; pass: ManyPass } | null = null
+  let count: number | null = null
+  let failure: unknown = null
+  try {
+    count = archiveOut(text => {
+      const current = parseProgress(text)
+      let frozen: ReadonlySet<string> | null = null
+      const skip = (ref: TaskRef): boolean => {
+        const asking = rowTasks(current, ref).some(task => task.steps.some(step => step.status === 'waiting'))
+        frozen ??= cutOffScopes(current, cutOffSpans(text, isCutSettledAt(now)))
+        return asking && !keepAskedQuestions(current, ref, now, frozen)
+      }
+      const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
+      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners }
+      return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
+    }, now, undefined, details => { committed = { details, pass } })
+  } catch (error) {
+    failure = error
+  }
+  const wrote = committed as { details: ArchiveCapture; pass: ManyPass } | null
+  const named = (one: ManyPass): string[] => [
+    ...one.retention.map(action => s.archiveRowStayed(action.title, s.questionRetentionFailed)),
+    ...one.missed.map(action => s.archiveRowStayed(action.title, s.archiveGone)),
+  ]
+  if (wrote === null) {
+    if (failure !== null) throw failure
+    if (count === null) return { ok: false, note: s.boardWriteFailed }
+    return { ok: false, note: [...stayed, ...named(pass)].join(' ') }
+  }
+  // Undo puts back the pass that was written: its rows, their spans and owners, and their entries.
+  const { details, pass: took } = wrote
+  const note = [s.tidyMoved(took.taken.length), ...stayed, ...named(took)].join(' ')
+  try { trimQuestionFiles(now) } catch {}
+  const { before, after, spans, archiveFile, archiveAfter, entries } = details
+  const first = took.owners[0]
+  if (spans === undefined || spans.length === 0 || first === undefined || took.taken[0] === undefined) return { ok: true, note }
+  const record = recordUndo(before, after, {
+    kind: 'archive', title: first.title, project: undoProject(before, took.taken[0].ref.project), session: first.session, start: spans[0]!.start, end: first.last ?? spans[0]!.end,
+    ...(spans.length > 1 ? { spans, owners: took.owners } : {}),
+    ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), archiveEntries: entries,
+  })
+  const titles = took.taken.map(action => action.title)
+  const token = randomUUID()
+  lastUndo = { token, record, label: titles.length > 3 ? `${titles.slice(0, 3).join(', ')}, …` : titles.join(', ') }
+  return { ok: true, note, canUndo: true, undoToken: token }
 }
 
 // What a key's action does to the files, and the line the board shows after it.
@@ -1845,6 +1977,10 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     return done(s.boardTicked(action.ref.step))
   }
   if (action.type === 'archive') {
+    // The task as the board drew it, from the read the press was checked against: the press takes that text or nothing (#2499).
+    const drawnSource = drawnText()
+    const drawn = rowText(drawnSource, action.ref, now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(parseProgress(drawnSource)))
+    if (drawn === null) return s.archiveGone
     view()
     const projects = parseProgress(read(path))
     const ledger = readQuestions(questionsPath(path))
@@ -1860,7 +1996,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
         return { text, entries: [] }
       }
       const gone = goneBlocksOf(current)
-      return takeTask(text, action.ref, now, s, lastSeen, staleTimeoutMs(), gone)
+      return takeRow(text, action.ref, drawn, now, s, lastSeen, staleTimeoutMs(), gone)
     }, now, undefined, details => { captured = details })
     if (retentionFailed) return s.questionRetentionFailed
     if (count === null) return s.boardWriteFailed
@@ -2845,6 +2981,7 @@ const serveChild = (): void => {
       // The poll's second look at the inbox, after its view, reads what that view kept (#254).
       pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,
+      archiveMany,
       undo: undoLastPress,
       undoToken: () => lastUndo?.token ?? null,
       dropUndo: () => { lastUndo = null },

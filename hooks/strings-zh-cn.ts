@@ -481,9 +481,9 @@ export const ZH_CN: Strings = {
     '只回下面六行，用简体中文，不要引号，没有就写 -：\n' +
     'TITLE: 这件工作的名称，4 到 14 个字，白话具体；目标没变就照抄当前的名称\n' +
     'CONTEXT: 一句 40 字以内的背景，为什么做、做完会怎样；目标没变就照抄\n' +
-    'DONE: 这一回合做完的事，20 字以内；只是回答问题就写 -\n' +
+    'DONE: 这一回合做完的事，20 字以内；只是回答问题或没有新做完的事就写 -\n' +
     'NEXT: 接下来要做的一步，20 字以内；都做完了就写 -\n' +
-    'ASK: AI 最后在等用户回答或动手的事，写成「短标题 — 原本的问题」；没有就写 -\n' +
+    'ASK: AI 最后在等用户回答或动手的事，写成「短标题 — 原本的问题」；没有就写 -。只写这条回复自己问用户的事：转述别的 session、工具、对话框或测试的问题写 -\n' +
     'HANDOFF: 回复明确说已接手 NEXT 的 session 或 agent 名称；计划、建议、问题、CI 或仍由本 session 负责就写 -。NEXT 保留已交接的工作。这只记录来源的交接声明，不证明消息送达。',
   transferredTo: (name: string): string => `已交给 ${name}`,
   claudeApprovalStep: (tool: string): string => `Claude 请你批准 ${tool}`,
@@ -542,6 +542,9 @@ export const ZH_CN: Strings = {
   tidyNothing: '没有可以归档的。做完的工作会马上归档；停掉的对话要 3 天没动静才会；这个对话自己的区块不会归档。',
   tidyScheduledNothing: '当前没有可归档的项目；已完成的任务在完成 3 天后可归档。',
   tidyMoved: (n: number): string => `归档了 ${n} 个任务。`,
+  archiveShownTooMany: (limit: number): string => `一次最多归档 ${limit} 个任务；请先缩小范围（例如选一个项目），尚未归档任何任务。`,
+  archiveShownTooLarge: '这次选的内容太多，无法一次归档；请先缩小范围（例如选一个项目），尚未归档任何任务。',
+  archiveRowStayed: (title: string, why: string): string => `「${title}」没有归档：${why}`,
   tidyBulk: '批量归档',
   tidyStopped: '已停止的对话',
   tidyAgent: '某个 agent',
@@ -754,6 +757,7 @@ export const ZH_CN: Strings = {
   pressClosed: '已收起。',
   pressSent: '已发送到这个对话。',
   pressEmpty: '请先输入内容。',
+  replyTooLong: (length: number, max: number): string => `未发送：这段文字有 ${length} 个字符，上限是 ${max}。请缩短后再发送。`,
   pressProgressUnreadable: '无法读取进度文件，请重试。',
   pressSessionGone: '这个对话没有收到消息，请重试。',
   pressAsideReady: '回答显示在下方。',
@@ -912,6 +916,7 @@ export const ZH_CN: Strings = {
   approvalDenyWhy: '拒绝并说明原因',
   approvalReasonPlaceholder: '原因：代理会读到这段话',
   approvalSendDeny: '发送拒绝',
+  approvalReasonTooLong: (length: number, max: number): string => `未发送：这段原因有 ${length} 个字符，上限是 ${max}。请缩短后再发送。`,
   approvalSubagent: '子代理请求',
   approvalShowing: '正在显示到看板上…',
   approvalAskedInWindow: '已在它的窗口询问，请在那里回答。',

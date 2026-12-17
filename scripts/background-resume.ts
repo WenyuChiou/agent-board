@@ -306,6 +306,20 @@ export const parseResumeOutput = (stdout: string, nonce: string): ParsedResumeOu
   return { ack, reply, receiptReply: combined }
 }
 
+// Reads the ACK of a finished run. A reply is asked to start with its ACK line, so one longer than the part kept at the end has
+// it only in the output's first part: that one is read when the output was cut and the last part has no ACK (#2486). There the
+// ACK counts only on the first line with words, as a line further down may be an example in the reply, and only with the space
+// or line end after the code, as the first part may have been cut inside a longer, wrong code.
+export const parseRunOutput = (result: Pick<ProcessResult, 'stdout' | 'stdoutHead'>, nonce: string): ParsedResumeOutput => {
+  const last = parseResumeOutput(result.stdout, nonce)
+  if (last.receiptReply !== null || result.stdoutHead === result.stdout) return last
+  const prefix = `ACK ${nonce}`
+  const lines = result.stdoutHead.split(/\r?\n/)
+  const at = lines.findIndex(line => line.trim() !== '')
+  const isReceipt = at >= 0 && (lines[at]!.startsWith(`${prefix} `) || (lines[at] === prefix && at < lines.length - 1))
+  return isReceipt ? parseResumeOutput(result.stdoutHead, nonce) : last
+}
+
 const isSafeConversation = (conversation: string): boolean =>
   /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(conversation)
 
@@ -495,11 +509,13 @@ export const runBackgroundResume = async (
       await context.recordReceipt?.(receipt)
       return { ...receipt, ok: false, note: s.serveSendFailed(label, s.serveSendTimeout) }
     }
-    const parsed = parseResumeOutput(result.stdout, nonce)
+    const parsed = parseRunOutput(result, nonce)
     if (result.exitCode !== 0) {
-      const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: 'EXIT_FAILED' }
+      // What the run printed last says why it failed, so the text shown is the last part's; the ACK is read from either part.
+      const last = parseResumeOutput(result.stdout, nonce)
+      const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: parsed.ack, reply: last.reply, receiptReply: parsed.receiptReply, error: 'EXIT_FAILED' }
       await context.recordReceipt?.(receipt)
-      return { ...receipt, ok: false, note: s.serveSendFailed(label, `${s.serveSendExit(result.exitCode ?? -1)} ${parsed.reply}`.trim()) }
+      return { ...receipt, ok: false, note: s.serveSendFailed(label, `${s.serveSendExit(result.exitCode ?? -1)} ${last.reply}`.trim()) }
     }
     if (parsed.ack === null || parsed.receiptReply === null) {
       const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'uncertain', ack: null, reply: parsed.reply, receiptReply: null, error: 'ACK_REQUIRED' }

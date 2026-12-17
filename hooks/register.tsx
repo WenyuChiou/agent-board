@@ -2426,7 +2426,7 @@ const summarize = async (
     if (onSilence === 'retry') throw new Error(NO_SUMMARY)
     if (onSilence === 'keep') return null
   }
-  const parsed = asked?.isAnswered === true ? parseDigest(asked.text) : null
+  const parsed = asked?.isAnswered === true ? parseDigest(asked.text, answer) : null
   const empty: Digest = { title: '', context: '', done: '', next: '', ask: '', why: '' }
   const digest: Digest = { ...empty, ...parsed }
   if (isQuestionDropped) {

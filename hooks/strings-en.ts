@@ -482,9 +482,9 @@ export const EN: Strings = {
     'Reply with exactly these six lines, in English, no quotes, - when there is nothing:\n' +
     'TITLE: a title for the work, 3 to 7 words, naming what it should produce; copy the current one if the goal has not changed\n' +
     'CONTEXT: one sentence of background, under 20 words: why and what it leads to; copy the current one if the goal has not changed\n' +
-    'DONE: what this turn finished, under 10 words; - if it only answered a question\n' +
+    'DONE: what this turn finished, under 10 words; - if it only answered a question or nothing new finished\n' +
     'NEXT: the next step, under 10 words; - if everything is done\n' +
-    'ASK: what the AI is waiting for the user to answer or do, as "short label — the question as asked"; - if nothing\n' +
+    'ASK: what the AI is waiting for the user to answer or do, as "short label — the question as asked"; - if nothing. Only what this reply itself puts to the user: a question it reports from another session, tool, dialog or test is -\n' +
     'HANDOFF: name of the session or agent that the reply explicitly says has taken over NEXT; - for a plan, proposal, question, CI, or work still owned here. Keep the transferred work in NEXT. This records the owner declaration, not verified delivery.',
   transferredTo: (name: string): string => `Handed to ${name}`,
   claudeApprovalStep: (tool: string): string => `Claude asks to run ${tool}`,
@@ -543,6 +543,9 @@ export const EN: Strings = {
   tidyNothing: 'Nothing to archive. Finished work goes at once; a stopped session goes after 3 days without a word; this session\'s own block stays.',
   tidyScheduledNothing: 'Nothing to archive yet; finished tasks can be archived 3 days after they are done.',
   tidyMoved: (n: number): string => `Archived ${n} ${n === 1 ? 'task' : 'tasks'}.`,
+  archiveShownTooMany: (limit: number): string => `At most ${limit} tasks can be archived at once. Narrow the list first (for example, pick one project); nothing was archived.`,
+  archiveShownTooLarge: 'This selection is too large to archive at once. Narrow the list first (for example, pick one project); nothing was archived.',
+  archiveRowStayed: (title: string, why: string): string => `“${title}” was not archived: ${why}`,
   tidyBulk: 'Bulk archive',
   tidyStopped: 'Stopped sessions',
   tidyAgent: 'One agent',
@@ -757,6 +760,7 @@ export const EN: Strings = {
   pressClosed: 'Closed.',
   pressSent: 'Sent to this session.',
   pressEmpty: 'Type something first.',
+  replyTooLong: (length: number, max: number): string => `Not sent: your text is ${length} characters, and the limit is ${max}. Shorten it and send again.`,
   pressProgressUnreadable: 'Could not read the progress file. Please try again.',
   pressSessionGone: 'This session did not take the message. Please try again.',
   pressAsideReady: 'Answer shown below.',
@@ -919,6 +923,7 @@ export const EN: Strings = {
   approvalDenyWhy: 'Deny and say why',
   approvalReasonPlaceholder: 'Why: the agent reads this',
   approvalSendDeny: 'Send the denial',
+  approvalReasonTooLong: (length: number, max: number): string => `Not sent: your reason is ${length} characters, and the limit is ${max}. Shorten it and send again.`,
   approvalSubagent: 'A sub-agent asks',
   approvalShowing: 'Showing it on the board…',
   approvalAskedInWindow: 'Asked in its window: answer it there.',
