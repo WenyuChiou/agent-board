@@ -31,6 +31,7 @@ const { CODEX_TERMINAL_LINES, SURFACE_IDS, isHeldTooLong, OPEN_LIMIT_MS, routeLi
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { messagingReceiver: cliRecord } = await import('../hooks/receivers/codex-cli.ts')
 const { routeText } = await import('../hooks/serve.ts')
+const { messageStatus } = await import('../hooks/message-status.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
 const { runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { isDaemonsThread, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
@@ -471,6 +472,9 @@ const withHub = async fn => {
   const token = 'synthetic-2037-token'
   const messaging = createMessaging(join(dir, 'messages'), false, { stateOfSession: () => 'idle', routes: ROUTES })
   const started = []
+  // A test's own hooks (#2487): before(action, body) runs before the board acts on a request and may hold it; after(action, body,
+  // result, error) runs once it has, before its answer goes back. `seen` lists every request with the board's result or error.
+  const hooks = {}, seen = []
   const server = createServer((req, res) => {
     if (req.headers['x-board-token'] !== token) { res.writeHead(403); return res.end('{}') }
     if (req.url === '/api/board' && req.method === 'GET') {
@@ -480,9 +484,15 @@ const withHub = async fn => {
     if (req.url?.startsWith('/api/messages/') && req.method === 'POST') {
       let raw = ''
       req.on('data', chunk => { raw += chunk })
-      req.on('end', () => {
+      req.on('end', async () => {
         try {
-          const result = messaging.act(req.url.slice('/api/messages/'.length), JSON.parse(raw || '{}'), Date.now())
+          const action = req.url.slice('/api/messages/'.length), body = JSON.parse(raw || '{}')
+          await hooks.before?.(action, body)
+          let result, failure
+          try { result = messaging.act(action, body, Date.now()) } catch (error) { failure = error }
+          seen.push({ action, body, ...(failure === undefined ? { result } : { error: failure instanceof Error ? failure.message : 'ERROR' }) })
+          await hooks.after?.(action, body, result, failure)
+          if (failure !== undefined) throw failure
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(JSON.stringify(result))
         } catch (error) {
@@ -516,7 +526,7 @@ const withHub = async fn => {
     // The connection the board has now. Its receiver may let go of it and register another while a test waits (a listing older
     // than two ticks, #2297), so a send after any wait looks it up again and goes out before anything else can run.
     const connectionOn = surface => waitFor(() => snapshot().connections.find(one => one.session === THREAD && one.surface === surface), 10_000, `${surface} connection`)
-    await fn({ dir, snapshot, daemon: (name, config) => mockDaemon(dir, name, config), startDaemon, startResume, send, messageOf, connectionOn, receivers: () => ({ daemon: daemonReceiver, resume: resumeReceiver }) })
+    await fn({ dir, snapshot, daemon: (name, config) => mockDaemon(dir, name, config), startDaemon, startResume, send, messageOf, connectionOn, receivers: () => ({ daemon: daemonReceiver, resume: resumeReceiver }), hooks, seen })
   } finally {
     for (const stop of started.reverse()) await Promise.resolve(stop()).catch(() => {})
     server.closeAllConnections?.()
@@ -655,4 +665,113 @@ test('codex-cli-resume: a window closed while the daemon route holds the answer 
   await new Promise(done => setTimeout(done, 400))
   assert.equal(runs.length, 1)
   assert.equal(d.starts(), 0)
+}))
+
+// #2487: the daemon receiver took the answer just as the window closed. The claim's check finds the thread unloaded and gives the
+// answer back, and the background resume receiver takes it over. While `board` is 'unreadable', the daemon receiver's board read
+// fails, so each of its ticks stops before it looks at the daemon: the claim's own check is the next listing asked for.
+const closingWindow = (f, name) => {
+  const person = join(f.dir, 'person-' + name), unload = join(f.dir, 'unload-' + name)
+  writeFileSync(person, '')
+  // unreadable: how many of the daemon receiver's board reads failed.
+  const closing = { d: f.daemon(name, { loaded: [THREAD], person, unloadOnList: unload }), board: 'listed', claimAt: -1, unreadable: 0 }
+  f.startDaemon(closing.d, { threads: () => { if (closing.board === 'unreadable') { closing.unreadable += 1; throw new Error('SYNTHETIC_BOARD_UNREADABLE') } return [THREAD] } })
+  // The daemon receiver has the answer: the person quits the window as its check asks for the listing, so the daemon unloads the
+  // thread, tells the receiver, and then answers with no thread. The receiver lets the thread go on that notice, and its goodbye
+  // waits (in each test's hook) until the check's receipt has reached the board, which is where main's refusal lands. The poll's
+  // answer waits here until a tick has found the board unreadable: ticks run one at a time (codex-receiver.mjs, tick), so a listing
+  // an earlier tick had asked for has its answer by then, and the window closes on the listing the claim's check asks for.
+  closing.onClaim = async (action, body, result, id) => {
+    if (action !== 'poll' || closing.claimAt >= 0 || !result?.messages?.some(one => one.id === id)) return
+    closing.claimAt = f.seen.length - 1
+    closing.board = 'unreadable'
+    const from = closing.unreadable
+    await waitFor(() => closing.unreadable > from, 10_000, 'a tick that found the board unreadable')
+    writeFileSync(unload, '')
+  }
+  return closing
+}
+
+test('an answer taken as its Codex window closed goes back and runs once in the background (#2487)', { timeout: 30_000 }, () => withHub(async f => {
+  const id = 'AB-CLI-2487-CLOSED'
+  const closing = closingWindow(f, 'closed-2487')
+  const runs = []
+  let back = null, card = null
+  f.startResume(ackRun(runs))
+  const conn = await f.connectionOn(SURFACE_IDS.codexDaemon)
+  f.hooks.before = async (action, body) => {
+    // A goodbye after the claim waits for the check's receipt, so that receipt reaches the board first, here as on main.
+    if (action === 'disconnect' && closing.claimAt >= 0) await waitFor(() => back !== null, 10_000, 'the check\'s receipt').catch(() => undefined)
+    // What the card reads once the answer is on the resume route, queued, before the resume receiver takes it.
+    const shown = f.messageOf(id)
+    if (action === 'poll' && card === null && shown?.status === 'queued' && shown.line === 'reopen' && shown.target === body.connection) card = messageStatus(shown, Date.now(), EN)?.line ?? ''
+  }
+  f.hooks.after = async (action, body, result) => {
+    await closing.onClaim(action, body, result, id)
+    if (action === 'receipt' && body.id === id && back === null) { back = { status: body.status, message: f.messageOf(id) }; closing.board = 'listed' }
+  }
+  f.send(conn, id)
+  await waitFor(() => back !== null, 15_000, 'the check\'s receipt')
+  assert.equal(back.status, 'unsent')
+  assert.equal(back.message.status, 'queued')
+  await waitFor(() => ['acknowledged', 'rejected'].includes(f.messageOf(id)?.status), 20_000, 'the answer settled')
+  assert.equal(f.messageOf(id).status, 'acknowledged')
+  assert.equal(f.messageOf(id).line, 'reopen')
+  assert.ok(card?.startsWith(EN.statusQueued(EN.statusWhenBackground)), String(card))
+  await new Promise(done => setTimeout(done, 400))
+  assert.equal(runs.length, 1)
+  assert.equal(closing.d.starts(), 0)
+}))
+
+test('an answer going back while the resume receiver takes its thread over runs once, by one receiver (#2487)', { timeout: 30_000 }, () => withHub(async f => {
+  const id = 'AB-CLI-2487-TAKEOVER'
+  const closing = closingWindow(f, 'takeover-2487')
+  const runs = []
+  let isHeld = false, receiptAt = -1, inGap
+  const isResumeRegister = one => one.action === 'register' && one.body.surface === SURFACE_IDS.codexCli
+  f.startResume(ackRun(runs))
+  const conn = await f.connectionOn(SURFACE_IDS.codexDaemon)
+  f.hooks.before = async (action, body) => {
+    // The check's receipt is on its way: it reaches the board once the resume receiver, which the daemon receiver's fresh listings
+    // now leave the thread to, has asked for it. The daemon receiver's goodbye waits behind the receipt.
+    if (action === 'receipt' && body.id === id && !isHeld) {
+      isHeld = true
+      const from = f.seen.length
+      closing.board = 'listed'
+      await waitFor(() => f.seen.slice(from).some(isResumeRegister), 4000, 'the resume receiver asking for the thread').catch(() => undefined)
+    }
+    if (action === 'disconnect' && body.connection === conn.id) {
+      await waitFor(() => receiptAt >= 0, 10_000, 'the check\'s receipt').catch(() => undefined)
+      // The gap the board must keep shut: the answer is given back and the daemon receiver's connection still lives. The goodbye
+      // waits, at most 2 s (the resume receiver asks every 100 ms), until the board has had a registration from the resume
+      // receiver in that gap; the test reads below what the board answered it.
+      if (inGap === undefined && receiptAt >= 0) {
+        inGap = null
+        await waitFor(() => f.seen.slice(receiptAt + 1).some(isResumeRegister), 2000, 'a resume registration after the give-back').catch(() => undefined)
+        inGap = f.seen.slice(receiptAt + 1).find(isResumeRegister) ?? null
+      }
+    }
+  }
+  f.hooks.after = async (action, body, result) => {
+    await closing.onClaim(action, body, result, id)
+    if (action === 'receipt' && body.id === id && receiptAt < 0) receiptAt = f.seen.length - 1
+  }
+  f.send(conn, id)
+  await waitFor(() => ['acknowledged', 'rejected'].includes(f.messageOf(id)?.status), 25_000, 'the answer settled')
+  assert.equal(f.seen[receiptAt].body.status, 'unsent')
+  assert.equal(f.messageOf(id).status, 'acknowledged')
+  // The resume receiver was refused while the daemon receiver's connection lived: after the claim, before the receipt landed.
+  const refused = f.seen.findIndex((one, at) => at > closing.claimAt && isResumeRegister(one) && one.error === 'TARGET_CLAIMED')
+  assert.ok(refused > closing.claimAt && refused < receiptAt, `claim ${closing.claimAt}, refused ${refused}, receipt ${receiptAt}`)
+  // In the gap between the give-back and the daemon receiver's goodbye, the resume receiver asked for the thread and was refused.
+  assert.equal(inGap?.error, 'TARGET_CLAIMED')
+  // The board had the daemon receiver's goodbye before the resume receiver's first registration that it took: the answer was
+  // given back, then the daemon connection ended, then the resume receiver took the thread, in that order.
+  const goodbye = f.seen.findIndex(one => one.action === 'disconnect' && one.body.connection === conn.id && one.error === undefined)
+  const registered = f.seen.findIndex((one, at) => at > closing.claimAt && isResumeRegister(one) && one.error === undefined)
+  assert.ok(receiptAt < goodbye && goodbye < registered, `receipt ${receiptAt}, goodbye ${goodbye}, registered ${registered}`)
+  await new Promise(done => setTimeout(done, 400))
+  assert.equal(runs.length, 1)
+  assert.equal(closing.d.starts(), 0)
+  assert.equal(f.messageOf(id).line, 'reopen')
 }))

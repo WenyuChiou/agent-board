@@ -92,7 +92,21 @@ export const boardClient = address => {
         let hasStarted = false
         inFlight += 1
         try {
-          if (!await verify()) { await receipt(message, 'rejected'); return }
+          // The check comes before anything is asked of the host. An automatic receiver (`unclaimed`) whose check fails or throws
+          // gives the message back to the board's queue, text and all, for its next receiver: its host connection ending is no
+          // sign the session did (#2487, #318). A give-back the board did not take is not followed by a refusal: the board puts
+          // the claim back when this connection ends, or refuses it at its own limit. A connector bound to one owner or turn
+          // still refuses: the owner or the turn it was made for is gone for good.
+          let isThere = false
+          try { isThere = await verify() } catch (error) {
+            if (!unclaimed) throw error
+            onError(error)
+          }
+          if (!isThere) {
+            if (unclaimed) await receipt(message, 'unsent').catch(onError)
+            else await receipt(message, 'rejected')
+            return
+          }
           const begin = () => { hasStarted = true }
           const accept = () => { begin(); return receipt(message, 'accepted') }
           // For a delivery that never asked for any of the message to be sent: the board puts it back in the queue (#1578).

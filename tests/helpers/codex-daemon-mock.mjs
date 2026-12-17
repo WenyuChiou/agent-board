@@ -59,6 +59,12 @@
 //   loadFlag   a file: until it appears the daemon has not loaded the thread (thread/loaded/list is empty); when it appears the
 //              thread is listed and the connection is told of it by one status notice (idle) and no thread/started, as a thread
 //              that `codex resume` loads is
+//   listMute   a file holding a count: that many of the next thread/loaded/list requests get no answer at all (the count goes
+//              down with each), as a daemon that stops answering for a moment (#2487)
+//   unlisted   a file holding a count: that many of the next thread/loaded/list requests that are answered show no thread (the
+//              count goes down with each), and no notice says so, as a thread the daemon unloads and loads again in between (#2487)
+//   unloadOnList  a file: the next thread/loaded/list request finds the person gone, and the thread unloads at that moment, so the
+//              notices of the unload go out right before the answer, which lists no thread (#2487)
 //   noMarker   when true, thread/read reports no `updatedAt`
 //   closeFlag  a file whose appearance sends thread/closed for the loaded thread (the list still shows it)
 //   ackDelay   ms before a delivery turn ends (default 50)
@@ -195,7 +201,20 @@ const handle = (value, emit) => {
   }
   if (value.method === 'thread/turns/list' && config.answerOnLookup) isWaiting = false
   if (value.method === 'thread/turns/list') emit({ id: value.id, result: { data: running ? [{ id: running, status: 'inProgress', items: first ? [first] : [] }] : [], nextCursor: null } })
-  if (value.method === 'thread/loaded/list') emit({ id: value.id, result: { data: isListed() ? config.loaded : [], nextCursor: null } })
+  if (value.method === 'thread/loaded/list') {
+    const muted = config.listMute && existsSync(config.listMute) ? Number(readFileSync(config.listMute, 'utf8')) || 0 : 0
+    if (muted > 0) { writeFileSync(config.listMute, String(muted - 1)); return }
+    if (config.unloadOnList && existsSync(config.unloadOnList)) {
+      unlinkSync(config.unloadOnList)
+      if (config.person && existsSync(config.person)) unlinkSync(config.person)
+      // Gone now, with no delay left: isListed() below unloads the thread and tells the connection.
+      hadPerson = false
+      unloadAt = 0
+    }
+    const hidden = config.unlisted && existsSync(config.unlisted) ? Number(readFileSync(config.unlisted, 'utf8')) || 0 : 0
+    if (hidden > 0) writeFileSync(config.unlisted, String(hidden - 1))
+    emit({ id: value.id, result: { data: isListed() && hidden === 0 ? config.loaded : [], nextCursor: null } })
+  }
   if (value.method === 'thread/unsubscribe') {
     const fault = unsubscribeFaults.shift()
     if (fault === 'error') { emit({ id: value.id, error: { code: -32600, message: 'synthetic' } }); return }
