@@ -1267,11 +1267,12 @@ export const setupWorkerPaths = (text: string): { home: string; script: string }
 
 // The command that updates setup's files in `folder`: setup --update looks for setup's records only in the data folder it
 // is given, so a folder that is not the home's default is named, quoted as setup quotes the commands it prints (`quote` in
-// scripts/setup-agent.mjs, `quoteArg` in scripts/board-serve.ts) (#2488).
+// scripts/setup-agent.mjs) (#2488): PowerShell ends a single-quoted string at the curly single quotes too, so on Windows each
+// is doubled like ' (#1303).
 export const setupUpdateCommand = (folder: string, home: string, sep: string): string => {
   const isWindows = sep === '\\'
   const quote = (value: string): string => /^[\w./:@=,-]+$/.test(value) ? value : isWindows
-    ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`
+    ? `'${value.replace(/['‘’‚‛]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
   const isDefault = connectPath(folder, isWindows) === connectPath([home, '.agent-board'].join(sep), isWindows)
   return `npx @wenyuchiou/agent-board setup --update${isDefault ? '' : ` --data-dir ${quote(folder)}`}`
 }

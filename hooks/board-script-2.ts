@@ -2422,7 +2422,7 @@ export const LINES = [
 "};",
 "var setupUpdateCommand = (folder, home, sep) => {",
 "  const isWindows = sep === \"\\\\\";",
-"  const quote = (value) => /^[\\w./:@=,-]+$/.test(value) ? value : isWindows ? `'${value.replaceAll(\"'\", \"''\")}'` : `'${value.replaceAll(\"'\", \"'\\\\''\")}'`;",
+"  const quote = (value) => /^[\\w./:@=,-]+$/.test(value) ? value : isWindows ? `'${value.replace(/['‘’‚‛]/g, \"$&$&\")}'` : `'${value.replaceAll(\"'\", \"'\\\\''\")}'`;",
 "  const isDefault = connectPath(folder, isWindows) === connectPath([home, \".agent-board\"].join(sep), isWindows);",
 "  return `npx @wenyuchiou/agent-board setup --update${isDefault ? \"\" : ` --data-dir ${quote(folder)}`}`;",
 "};",

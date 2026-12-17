@@ -300,8 +300,8 @@ other path as "a folder outside this home"; a command that would hold a path out
 printed: the notice asks you to open the board in a terminal on that computer. An install with no records keeps the
 plain `setup` preview, to which you add `--apply`. For the Claude Code
 plugin's copy, it is updating the plugin, then `/progress connect`. When setup also set up agents on this
-computer, that connect brings setup's board script and hook worker to the plugin's build; a copy you edited stays,
-and the connect names it with the command that updates it. Installing runs nothing: the package has no
+computer, that connect brings setup's board script and hook worker to the plugin's build. A copy you edited stays, as
+does a hook worker written for another home folder or board script, and the connect names it and says how to update it. Installing runs nothing: the package has no
 dependencies and no install scripts. Pre-releases are on the `next` tag
 (`npx @wenyuchiou/agent-board@next setup`); what makes a release stable is in [RELEASING.md](RELEASING.md).
 
