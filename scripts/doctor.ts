@@ -178,17 +178,29 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     const texts = names.map(name => fs.read(join(c.claude, name)))
     if (texts.every(text => text === null)) return
     const [registry, known, settings] = texts.map(text => text === null ? undefined : json(text))
-    const entries = object(object(registry)?.plugins)?.[pluginName]
-    const isInstalled = Array.isArray(entries) ? entries.length > 0 : object(entries) !== undefined
-    const market = object(object(known)?.[pluginMarket])
+    // An install under another marketplace name (a dev install) counts, with that marketplace's own folder and switch.
+    const records = object(object(registry)?.plugins)
+    const installedKeys = Object.keys(records ?? {}).filter(key => key.startsWith('agent-board@')).filter(key => { const one = records?.[key]; return Array.isArray(one) ? one.length > 0 : object(one) !== undefined })
+    const key = installedKeys.includes(pluginName) ? pluginName : installedKeys[0]
+    const marketName = key === undefined ? pluginMarket : key.slice('agent-board@'.length)
+    const market = object(object(known)?.[marketName])
     const source = object(market?.source)
     const place = typeof market?.installLocation === 'string' ? market.installLocation : source?.source === 'directory' && typeof source.path === 'string' ? source.path : undefined
     // A marketplace folder is there while its marketplace.json is; one with none cannot list the plugin.
     const isMarketGone = place !== undefined && isAbsolute(place) && fs.mtime(/\.json$/i.test(place) ? place : join(place, '.claude-plugin', 'marketplace.json')) === null
-    if (isMarketGone) add({}, d.pluginGone, 'PLUGIN_NOT_LOADED', pluginMarket)
-    else if (!isInstalled) add({}, market === undefined ? d.pluginMissing : d.pluginMissingKnown, 'PLUGIN_NOT_INSTALLED', pluginName)
-    else if (object(object(settings)?.enabledPlugins)?.[pluginName] === false) add({}, d.pluginOff, 'PLUGIN_DISABLED', pluginName)
-    else add({ version: plugin ?? null }, undefined, undefined, plugin)
+    if (isMarketGone) add({}, d.pluginGone, 'PLUGIN_NOT_LOADED', marketName)
+    else if (key === undefined) {
+      // A settings file alone does not show the person wants Claude Code on the board: say nothing without a sign they did.
+      let isWanted = object(object(known)?.[pluginMarket]) !== undefined
+      if (!isWanted) try { isWanted = c.connected().includes('claude') } catch { /* no sign */ }
+      if (isWanted) add({}, object(object(known)?.[pluginMarket]) === undefined ? d.pluginMissing : d.pluginMissingKnown, 'PLUGIN_NOT_INSTALLED', pluginName)
+    }
+    else if (object(object(settings)?.enabledPlugins)?.[key] === false) add({}, d.pluginOff, 'PLUGIN_DISABLED', key)
+    else {
+      const one = records?.[key]
+      const version = [...(Array.isArray(one) ? one : [one])].map(entry => versionOf(object(entry)?.version)).find(value => value !== undefined) ?? plugin
+      add({ version: version ?? null }, undefined, undefined, version)
+    }
   }, true)
 
   await group('crash', add => {
