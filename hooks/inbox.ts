@@ -1,4 +1,5 @@
 import { baseName } from './parse'
+import type { Strings } from './i18n'
 import { STRINGS } from './strings'
 import type { ProgressMirror } from '../types'
 import { boardRequestWords, deliveryRequestWords, HOST_TURN_KEYS, inboxTurnKey, isBoardRequest, RECEIPT_FOLDER_KEYS, RECEIPT_SESSION_KEYS } from './board-commands'
@@ -433,22 +434,195 @@ const MARK_COUNTS = Object.values(STRINGS).map(s => {
 
   return new RegExp(`^\\s*(?:${title}\\s+)?⚠\\s*\\d+\\s+${waiting}(?:\\s+◌\\s*${queued})?\\s+◐\\s*\\d+\\s+${active}\\s+⚑\\s*\\d+\\s+${due}\\s+✓\\s*\\d+\\s+${today}\\s*$`)
 })
+// Agents put the board's title in bold, and write ⚠ with the sign that asks for its color picture (U+FE0F): the line
+// is still the one the board prints (#2377).
+const unstyled = (line: string): string => line.replace(/\*\*|[\ufe0e\ufe0f]/g, '')
 // The line is read into text once, however many forms are tried on it.
 const isCountLine = (line: string): boolean => {
-  const text = `${line}`
+  const text = unstyled(`${line}`)
 
   return OLD_COUNTS.test(text) || MARK_COUNTS.some(counts => counts.test(text))
 }
 const COUNTS_MAX = 400
-// What boardText prints below its count line: blank or indented lines, a section or project
-// under its mark, and the line for nothing waiting or nothing open.
-const BOARD_PLAIN = new Set(Object.values(STRINGS).flatMap(s => [s.nothingForYou, s.empty]))
-// ⚠ and ⊗ lead only the board's own headings (#2270): an agent's own warning line after the board stays outside it.
-const BOARD_MARK_HEADS = new Set(Object.values(STRINGS).flatMap(s => [s.sectionWaiting, s.sectionOlderQuestions, s.sectionQuestionReminders].map(word => `⚠ ${word}`).concat(`⊗ ${s.pgNeeds}`)))
-const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim()) || BOARD_MARK_HEADS.has(line.trim())
+
+// What boardText and chatText print below the count line, by its form (#2376): a line is the board's only where the
+// board prints such a line, not whenever it has an indent. The board's own words are compared whole, in any of its
+// languages, with every number in them read as one sign.
+const anyNumber = (line: string): string => line.replace(/\d+/g, '#')
+const wordsOf = (words: (s: Strings) => string[]): ReadonlySet<string> => new Set(Object.values(STRINGS).flatMap(words).map(anyNumber))
+// At the left edge, with nothing of their own below them.
+const BOARD_LINES = wordsOf(s => {
+  const cut = [s.progressIncomplete(1), s.progressIncomplete(2)]
+
+  return [
+    s.nothingForYou, s.empty, s.boardNoAgents, s.sharedLockTerminal, s.hiddenCount(2), s.stoppedAsking(2), s.canArchive(1), s.canArchive(2),
+    ...cut, s.journalFailed, ...cut.map(words => `${words} · ${s.journalFailed}`),
+  ]
+})
+// At the left edge too, with entries below them: the headings (with ● and ◐ where a board from before #2270 has them)
+// and the counts of a folded or open shelf.
+const BOARD_HEADS = wordsOf(s => [
+  ...[s.boardQueuedCount(2), s.groupOlderCount(2), s.groupWaitOthersCount(2), s.idleCount(2), s.stoppedCount(2), `${s.sectionRecent} (2)`].flatMap(shelf => [shelf, `${shelf} · --all`]),
+  s.sectionRecent, `${s.sectionQuestionReminders} (2)`, `${s.sectionOlderQuestions} (2)`, `⚑ ${s.sectionDue}`, `⊗ ${s.pgNeeds}`,
+  ...[s.sectionWaiting, s.sectionOlderQuestions, s.sectionQuestionReminders].flatMap(words => [`⚠ ${words}`, `● ${words}`]),
+  `● ${s.mostNeeded}`, ...[s.boardInbox, s.chatPendingReports].flatMap(words => [`● ${words}`, `◐ ${words}`]),
+  ...['', s.justNow, s.yesterday, s.minutesAgo(2), s.hoursAgo(2), s.daysAgo(1), s.daysAgo(2)].map(when => s.backgroundRuns(2, when)),
+])
+// What is below an entry: nothing, one line of a report, a question after the kind of answer it wants, a task's status
+// and then its steps, or questions as they were asked.
+type BoardBelow = 'nothing' | 'report' | 'ask' | 'task' | 'questions'
+// What is below the entries of each heading. An open shelf has a task's status on the board and its questions in a chat.
+const HEADS_BELOW: ReadonlyArray<readonly [ReadonlySet<string>, BoardBelow | 'shelf']> = [
+  [wordsOf(s => [`⚑ ${s.sectionDue}`]), 'nothing'],
+  [wordsOf(s => [s.boardInbox, s.chatPendingReports].flatMap(words => [`● ${words}`, `◐ ${words}`])), 'report'],
+  [wordsOf(s => [s.idleCount(2), s.stoppedCount(2)]), 'shelf'],
+  [wordsOf(s => [s.sectionRecent, `${s.sectionQuestionReminders} (2)`, `${s.sectionOlderQuestions} (2)`]), 'questions'],
+]
+// How many entries a section left out, the last of its lines; and how many the whole chat board did, the last line it prints.
+const SECTION_COUNTS = wordsOf(s => [s.groupMore(2), s.hiddenCount(2)])
+const CHAT_MORE = wordsOf(s => [s.chatMore(2)])
+// A task done today, in the weekly report's words: `✓ <project> · <task>: <steps>`, or cut before the colon. An agent
+// tells its own work with ✓ too, so these are the board's only as its last lines, in one piece.
+const DONE_LINE = /^✓ \S.* · .*(?:: \S|：\S|…$)/
+const isDoneLine = (line: string): boolean => DONE_LINE.test(line) || line.startsWith('✓ ') && isCut(line)
+const anyOf = (words: (s: Strings) => string[]): string => Object.values(STRINGS).flatMap(words).map(one => escapeWords(anyNumber(one))).join('|')
+// A task of the chat board, its numbers read as one sign: `▸ <project> › <task> …`, or one name when the task is called
+// as its project is, then when it is due, that it was answered, its next step and its runs.
+const TASK_WORDS = anyOf(s => [s.overdue(1), s.overdue(2), s.dueToday, s.daysLeft(1), s.daysLeft(2), s.answeredWaiting])
+const TASK_STARTS = anyOf(s => [s.futureTime(''), s.runsLine(1, '\n', ''), s.runsLine(2, '\n', '')].map(words => words.split('\n')[0] ?? ''))
+const CHAT_TASK = new RegExp(`^[▸⚑] (?:\\S.* › \\S|(\\S.*?)(?:$| · (?:(?:${TASK_WORDS})(?=$| · | — )|${TASK_STARTS})| — (?:${anyOf(s => [s.reportNext('')])})))`)
+const ONE_NAME = /^[\w.~-]+$/
+// Another agent's turn on the chat board. Its one detail is the last line of that agent's report, a list item or not.
+const CHAT_REPORT = new RegExp(`^ {2}\\S.* · (?:${anyOf(s => [s.chatReportTime(''), s.chatReportTime('0').replace('0', '')])})`)
+const ENTRY = /^ {2}\S/
+const DETAIL = /^ {4}\S/
+const STEP = /^ {4}[✓▸○●◐!–] /
+const BULLET = /^[ \t]*[-*+•◦‣]\s/
+// Every mark agents write a list with, the check marks and the Chinese `1、` among them (#2471).
+const LIST_ITEM = /^[ \t]*(?:(?:[-*+•◦‣·–—✓✔☑]|\d+[.)])\s|✅|\d+、)/m
+const isListed = (line: string): boolean => LIST_ITEM.test(line) || BULLET.test(line)
+// A line cut to the board's width, which is 80 columns for an agent's tool, where a name can end before what follows it.
+const isCut = (line: string): boolean => line.endsWith('…') && weight(line) >= 70
+// The longest line either prints: a chat line, where no character takes less than one column.
+const BOARD_COLUMNS = 200
+// The most lines a task has before its steps: its status, its messages, its runs and what it is about. A task's open
+// questions have no such limit on the board, but past this many lines a report told under it is the likelier reading.
+const DETAILS_MAX = 5
+
+// What a line of the board is, by itself and by the one above it, or null for a line that is not the board's. `edge`
+// is a blank line or one at the left edge, with nothing of its own below it; `over` is a blank one after the last part.
+type BoardPart = 'edge' | 'head' | 'task' | 'entry' | 'detail' | 'count' | 'done' | 'over'
+const belowHead = (head: string): BoardBelow | 'shelf' => (head.startsWith('▸ ') ? 'task' : HEADS_BELOW.find(([heads]) => heads.has(anyNumber(head)))?.[1] ?? 'ask')
+// What is below one entry. A question that another agent asked in its turn has no task, and is in its own words; and on
+// an open shelf the board has the project and the task on two lines, a chat on one.
+const belowEntry = (entry: string, section: BoardBelow | 'shelf', above: BoardPart): BoardBelow => {
+  const hasTask = entry.includes(' › ')
+  if (section === 'shelf') return hasTask && above !== 'entry' ? 'questions' : 'task'
+  if (section === 'report') return CHAT_REPORT.test(entry) ? 'report' : 'nothing'
+
+  return section === 'ask' && !hasTask ? 'questions' : section
+}
+
+const boardPart = (lines: readonly string[], at: number, above: BoardPart, section: BoardBelow | 'shelf', names: ReadonlySet<string>): BoardPart | null => {
+  const line = unstyled(lines[at] ?? '').trimEnd()
+  if (line === '') return above === 'done' || above === 'over' ? 'over' : 'edge'
+  if ([...line].length > BOARD_COLUMNS || /^\s*(?:```|~~~)/.test(line) || above === 'over') return null
+  if (above === 'done') return isDoneLine(line.trim()) ? 'done' : null
+  if (DETAIL.test(line)) {
+    return above === 'entry' || above === 'detail' || above === 'task' ? 'detail' : null
+  }
+  const below = lines[at + 1] ?? ''
+  const isTitleBelow = ENTRY.test(below) && DETAIL.test(lines[at + 2] ?? '')
+  if (ENTRY.test(line)) {
+    const words = line.trim()
+    // The chat board's list of what was done today has no heading, only a blank line above it.
+    if (above === 'edge') return isDoneLine(words) && (lines[at - 1] ?? '').trim() === '' ? 'done' : null
+    if (above === 'task') return null
+    if (SECTION_COUNTS.has(anyNumber(words))) return 'count'
+    if (above === 'count') return null
+    // An entry names its project, or is a project over its first task on an open shelf, or has its details below it: a
+    // task's status comes before its steps, and another agent's report can read like one.
+    const isNamed = / › | · [^:]*: /.test(words) || isCut(line)
+
+    const isTask = section === 'task' || section === 'shelf'
+
+    return isNamed || isTask && isTitleBelow || DETAIL.test(below) && !(isTask && STEP.test(below)) ? 'entry' : null
+  }
+  if (/^\s/.test(line)) return null
+  if (isDoneLine(line)) return 'done'
+  if (BOARD_LINES.has(anyNumber(line))) return 'edge'
+  if (BOARD_HEADS.has(anyNumber(line)) || line.startsWith('▸ ') && isTitleBelow) return 'head'
+  if (/^[▸⚑] /.test(line) && isCut(line)) return 'task'
+  const words = anyNumber(line)
+  const task = CHAT_TASK.exec(words)
+  if (task === null) return null
+  const name = task[1]
+
+  // A name with nothing after it could be what the agent did: it is the board's when it is one word, or an entry has it.
+  return name === undefined || names.has(name) || !DONE_WORDS.test(name) && (ONE_NAME.test(name) || name.length + 2 < words.length) ? 'task' : null
+}
+
+// The first line after the board that starts below its count line.
+const boardEnd = (lines: readonly string[], from: number): number => {
+  // The count line counts steps and the list of what was done today has one line for a task, so it has no more lines.
+  const today = Number(/✓\s*(\d+)/.exec(unstyled(lines[from - 1] ?? ''))?.[1] ?? 0)
+  const names = new Set<string>()
+  let above: BoardPart = 'edge'
+  let section: BoardBelow | 'shelf' = 'ask'
+  let under: BoardBelow = 'ask'
+  let details = 0
+  let done = 0
+  // A name, a question as it was asked and what a task is about are the words of a person or an agent, so the board can
+  // print a line there that reads like a list item. An agent's own list can stand there too: it is the board's only
+  // alone, with more of the board below it. `unsure` is the first such line with nothing sure since, `listed` the last.
+  let unsure = -1
+  let listed = -1
+  let at = from
+  for (; at < lines.length; at += 1) {
+    const line = unstyled(lines[at] ?? '').trimEnd()
+    const part = boardPart(lines, at, above, section, names)
+    if (part === null) {
+      if (CHAT_MORE.has(anyNumber(line))) unsure = -1
+      break
+    }
+    if (part === 'head') section = belowHead(line)
+    if (part === 'task') section = under = 'ask'
+    if (part === 'entry') {
+      under = belowEntry(line, section, above)
+      names.add(anyNumber(line).trim().split(/ [·›] /)[0] ?? '')
+    }
+    const isStep = part === 'detail' && under === 'task' && STEP.test(line)
+    // A report is one line, and nothing but steps follows a step.
+    const isAfterStep = under === 'task' && STEP.test(unstyled(lines[at - 1] ?? ''))
+    if (part === 'detail' && (under === 'nothing' || under === 'report' && above !== 'entry' || isAfterStep && !isStep)) break
+    // A report's last line is a list item as often as not, and a task's title can start with a number.
+    const isOwn = part === 'detail' ? isStep || under === 'report' : part !== 'entry' || !BULLET.test(line) && DETAIL.test(lines[at + 1] ?? '')
+    if (!isOwn && isListed(line)) {
+      const canBeListed = part === 'entry' || under === 'questions' || under === 'task' && above === 'detail'
+      if (!canBeListed || listed === at - 1) break
+      listed = at
+      if (unsure < 0) unsure = at
+    } else if (isStep || part !== 'detail' && part !== 'entry' && line !== '') unsure = -1
+    // More lines under one entry than the board prints there are a report told under it, from the first of them on.
+    details = part === 'detail' ? details + (isStep ? 0 : 1) : 0
+    if (details > DETAILS_MAX) {
+      at -= DETAILS_MAX
+      break
+    }
+    if (part === 'done') done += 1
+    if (done > today) {
+      at -= done - 1
+      break
+    }
+    above = part
+  }
+
+  return unsure < 0 ? at : Math.min(unsure, at)
+}
 const BOARD_LEAD = 40
 const BOARD_ASIDE = 160
-const BOARD_LINK = /https?:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/\?t=[\w-]{1,64}/
+const BOARD_LINK = /https?:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/\?t=[\w-]{1,64}/g
+const BOARD_ADDRESS = new Set(Object.values(STRINGS).map(s => s.serveAt('').trim()))
 // A CJK character says about as much as two Latin ones.
 const weight = (text: string): number => [...text.trim()].reduce((sum, char) => sum + (/[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/.test(char) ? 2 : 1), 0)
 
@@ -471,19 +645,27 @@ const isLeadIn = (text: string): boolean => {
 }
 
 const readsAsBoard = (answer: string): boolean => {
-  // The line with the board page's address (`--serve`) goes with the board, after it or inside
-  // the code block the board is shown in.
-  const lines = answer.split('\n').filter(line => !BOARD_LINK.test(line))
+  // The line that gives the board page's address (`--serve`) goes with the board, after it or inside the code block
+  // the board is shown in. From any other line only the address goes, so what the line tells is still read (#2377).
+  const lines = answer.split('\n').flatMap(line => {
+    const rest = line.replace(BOARD_LINK, '')
+
+    return rest !== line && (BOARD_ADDRESS.has(rest.trim()) || isLeadIn(rest)) ? [] : [rest]
+  })
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
-  let end = at + 1
-  while (end < lines.length && isBoardLine(lines[end] ?? '')) end += 1
+  let end = boardEnd(lines, at + 1)
   let from = at
   let open = at - 1
   while (open >= 0 && (lines[open] ?? '').trim() === '') open -= 1
   // A fence goes with the board only when it holds the board and nothing else; blank lines
   // inside it are the board's.
   if (/^\s*```/.test(lines[open] ?? '')) {
+    // A chat board cut to its length ends with how much it left out, and no line after that one is the board's (#2377).
+    if (CHAT_MORE.has(anyNumber(unstyled(lines[end] ?? '').trimEnd()))) {
+      end += 1
+      while (end < lines.length && (lines[end] ?? '').trim() === '') end += 1
+    }
     if (!/^\s*```\s*$/.test(lines[end] ?? '')) return false
     from = open
     end += 1
@@ -492,7 +674,7 @@ const readsAsBoard = (answer: string): boolean => {
   const after = lines.slice(end).join('\n')
   // A code block or a list beside the board (a test log, a diff, what was done) is work.
   // The indent stays on its line, so a run of blank lines is not crossed again from each one.
-  const isAside = (text: string): boolean => !/```|^[ \t]*(?:[-*+]|\d+[.)])\s/m.test(text)
+  const isAside = (text: string): boolean => !/```|~~~/.test(text) && !LIST_ITEM.test(text)
 
   return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after)
 }
@@ -500,8 +682,11 @@ const readsAsBoard = (answer: string): boolean => {
 // A board answer reads as the board as written and again with the text a terminal does not show
 // gone, so nothing the person cannot see can hide a list, a fence or an indent beside it. An answer
 // with a code or a control character is work, a board printed for a color terminal included: an
-// agent's tool output is a pipe, printed with no colors, and a look taken for work leaves a block
-// the person archives, while work taken for a look is lost.
+// agent's tool output is a pipe, printed with no colors.
+// Read as work when in doubt, since work taken for a look is lost without a word. The other mistake has a price too: a
+// look taken for work leaves a block the person archives, and in a session with a question open it counts as the
+// agent's next turn, which settles that question (`takeAgentTurns` in register.tsx). So every line the board prints
+// has to be known here: a new one needs its words in the sets above.
 export const isBoardAnswer = (answer: string): boolean => {
   const text = answer.replace(/\r\n/g, '\n')
   if (CONTROL.test(text)) return false
