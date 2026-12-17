@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { findProgram, startedIn, startOwn } from '../scripts/child-start.mjs'
@@ -11,6 +11,21 @@ import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
+// The package as the person typed it after npx (`@wenyuchiou/agent-board@next`), so a command printed for them runs the version
+// they previewed (#2563). npx records the words it was given in its cache folder's package.json (`_npx.packages`), beside
+// `node_modules` where this package sits. A record that is not this package with a plain tag or version, or no npx folder at
+// all, gives no answer: then only a pre-release adds its own version, and a stable version is never written into a command.
+const npxSpec = () => {
+  try {
+    const parts = name.split('/').length
+    let root = resolve(pkg)
+    for (let i = 0; i <= parts; i++) root = dirname(root)
+    if (basename(dirname(root)) !== '_npx') return undefined
+    const typed = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8').replace(/^\uFEFF/, ''))?._npx?.packages
+    return Array.isArray(typed) ? typed.find(one => typeof one === 'string' && (one === name || (one.startsWith(`${name}@`) && /^[A-Za-z0-9][\w.-]*$/.test(one.slice(name.length + 1))))) : undefined
+  } catch { return undefined }
+}
+const spec = npxSpec() ?? (v.includes('-') ? `${name}@${v}` : name)
 const args = process.argv.slice(2)
 // A command typed after options (`--lang zh-CN doctor`, `--agent codex setup`) runs as it does typed first (#2306, #2464).
 // It moves only across the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's
@@ -171,7 +186,7 @@ All options: agent-board --help all (--watch, --print, --tidy, ...)
 The board runs the board script that setup installed (~/.agent-board/agent-board.mjs, or the
 Claude Code plugin's, beside its progress.md). Other options are passed to it unchanged.
 Guide: https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-Without installing: npx ${name} <the same options>`,
+Without installing: npx ${spec} <the same options>`,
   `agent-board ${v}：給程式 agent 用的本機看板。
 
 設定（每台電腦一次）：
@@ -190,7 +205,7 @@ Without installing: npx ${name} <the same options>`,
 看板執行的是 setup 安裝的看板程式（~/.agent-board/agent-board.mjs，或 Claude Code
 外掛放在 progress.md 旁的那份）。其他選項原樣交給它。
 說明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安裝也能用：npx ${name} <同樣的選項>`,
+不安裝也能用：npx ${spec} <同樣的選項>`,
   `agent-board ${v}：给编程 agent 用的本机看板。
 
 设置（每台电脑一次）：
@@ -209,7 +224,7 @@ Without installing: npx ${name} <the same options>`,
 看板运行的是 setup 安装的看板程序（~/.agent-board/agent-board.mjs，或 Claude Code
 插件放在 progress.md 旁的那份）。其他选项原样交给它。
 说明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安装也能用：npx ${name} <同样的选项>`,
+不安装也能用：npx ${spec} <同样的选项>`,
 ][at]
 const usageAll = [
   `agent-board ${v}: a local board for coding agents.
@@ -239,7 +254,7 @@ The board:
 The board runs the board script that setup installed (~/.agent-board/agent-board.mjs, or the
 Claude Code plugin's, beside its progress.md). Other options are passed to it unchanged.
 Guide: https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-Without installing: npx ${name} <the same options>`,
+Without installing: npx ${spec} <the same options>`,
   `agent-board ${v}：給程式 agent 用的本機看板。
 
 設定（每台電腦一次）：
@@ -267,7 +282,7 @@ Without installing: npx ${name} <the same options>`,
 看板執行的是 setup 安裝的看板程式（~/.agent-board/agent-board.mjs，或 Claude Code
 外掛放在 progress.md 旁的那份）。其他選項原樣交給它。
 說明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安裝也能用：npx ${name} <同樣的選項>`,
+不安裝也能用：npx ${spec} <同樣的選項>`,
   `agent-board ${v}：给编程 agent 用的本机看板。
 
 设置（每台电脑一次）：
@@ -295,7 +310,7 @@ Without installing: npx ${name} <the same options>`,
 看板运行的是 setup 安装的看板程序（~/.agent-board/agent-board.mjs，或 Claude Code
 插件放在 progress.md 旁的那份）。其他选项原样交给它。
 说明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安装也能用：npx ${name} <同样的选项>`,
+不安装也能用：npx ${spec} <同样的选项>`,
 ][at]
 const message = (en, tw, cn) => [en, tw, cn][['en', 'zh-TW', 'zh-CN'].indexOf(language)]
 const isChat = args.includes('--chat')
@@ -309,7 +324,7 @@ const place = path => showPath(path, { platform: process.platform, isChat, home 
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
-  const setupCmd = isRemove ? `npx ${name} remove` : `npx ${name} setup`
+  const setupCmd = isRemove ? `npx ${spec} remove` : `npx ${spec} setup`
   const result = startOwn(path, passed, { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
   if (result.error) {
     console.error(message(`agent-board: could not start ${place(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${place(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${place(path)}（${code(result.error)}）。`))
@@ -361,7 +376,7 @@ let installed = isFileAt(candidates)
 // Setup owns the preview and the single consent question for both entry points.
 if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
   const setup = join(pkg, 'scripts/setup-agent.mjs')
-  const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name} setup` }
+  const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${spec} setup` }
   const result = startOwn(setup, [], { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', env: setupEnv, windowsHide: true })
   process.stderr.write(result.stderr ?? (result.error ? `${result.error.message}\n` : ''))
   if (result.status !== 0) process.exit(result.status ?? 1)
@@ -379,7 +394,7 @@ const unavailableDoctor = (detail, fix) => {
 if (!installed && isDoctor) unavailableDoctor(message('Board script unavailable', '找不到看板程式', '找不到看板程序'), 'agent-board setup')
 if (!installed) {
   const list = candidates.map(path => `  ${place(path)}`).join('\n')
-  console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${name} setup\nThen apply it:               npx ${name} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${name} setup\n再套用：          npx ${name} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${name} setup\n再应用：          npx ${name} setup --apply`))
+  console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${spec} setup\nThen apply it:               npx ${spec} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${spec} setup\n再套用：          npx ${spec} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${spec} setup\n再应用：          npx ${spec} setup --apply`))
   process.exit(1)
 }
 const prelude = doctorScript?.path === installed ? earlyHead : headOf(installed)
