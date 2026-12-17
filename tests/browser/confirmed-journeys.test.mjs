@@ -282,7 +282,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       await question.waitFor()
       // A Copy-only question: its options are choices and one Copy arrow, never a Send (#1107).
       await question.getByRole('button', { name: 'Bold', exact: true }).waitFor()
-      await question.getByRole('button', { name: 'Copy', exact: true }).waitFor()
+      await question.getByRole('button', { name: 'Copy choice', exact: true }).waitFor()
       assert.equal(await question.getByRole('button', { name: /^Send/ }).count(), 0)
       const questionDetail = await board.openQuestion('Bold or quiet?')
       await questionDetail.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
