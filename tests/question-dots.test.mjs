@@ -66,4 +66,7 @@ test('a sentence that a marker followed keeps its boundary, and a name with a ca
   assert.equal(lastQuestion('Should I update Config.Json?'), 'Should I update Config.Json?')
   assert.equal(lastQuestion('Should I open Foo.Bar.ts or README.MD?'), 'Should I open Foo.Bar.ts or README.MD?')
   assert.equal(lastQuestion('Should I open v0.26.0 or ./run.sh?'), 'Should I open v0.26.0 or ./run.sh?')
+  // A dot before an underscore is a name, not a marker: the question is not cut there.
+  assert.match(lastQuestion('Should I clear self._cache?') ?? '', /^Should I clear self\./)
+  assert.match(lastQuestion('Should I edit pkg.__init__?') ?? '', /^Should I edit pkg\./)
 })

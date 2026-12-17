@@ -113,8 +113,9 @@ export const requestData = (text: string): string => text.slice(0, 1200).replace
 // token in a shape no pattern for tokens knows.
 const withoutEmphasis = (line: string): string =>
   line
-    // A dot that a marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid.
-    .replace(/([.…])(?=(?:\*+|_+|`+)[A-Za-z])/g, '$1 ')
+    // A dot that a star marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid. Only stars:
+    // a dot before `_` or `__` is also how a name is written (`self._cache`, `pkg.__init__`).
+    .replace(/([.…])(?=\*+[A-Za-z])/g, '$1 ')
     .replace(/[*#]+/g, '')
     .replace(/^\s*>+\s?/, '')
     .replace(/_+/g, (run, at: number, whole: string) => (/[A-Za-z0-9]/.test(whole[at - 1] ?? '') && /[A-Za-z0-9]/.test(whole[at + run.length] ?? '') ? run : ''))
