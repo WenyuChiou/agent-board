@@ -4,7 +4,9 @@
 //   node tests/kit/page-measure.mjs --preset huge [--ref <commit>] [--look]
 // With --look it prints one line for each of LOOK_WIDTHS instead: radii=N sizes=N overflow_px=N (#2144).
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -215,6 +217,47 @@ export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000
 // start, and from its start through the first drawn frame.
 export const coldOpenMs = ({ beforeLaunchMs = 0, startMs, firstDrawnMs }) => beforeLaunchMs + startMs + firstDrawnMs
 
+// The page's own clock, in ms from the navigation: when its address was asked for and answered, and the same for the
+// board's data. A slow board shows in the answers; a slow browser shows in the gaps around them.
+const READ_TIMES = `(() => {
+  const page = performance.getEntriesByType('navigation')[0]
+  const data = performance.getEntriesByType('resource').find(one => new URL(one.name).pathname === '/api/board')
+  return { origin: performance.timeOrigin, asked: page?.requestStart, answered: page?.responseEnd, dataAsked: data?.requestStart, dataAnswered: data?.responseEnd }
+})()`
+export const pageTimes = (times, navigatedAt) => {
+  const at = value => Number.isFinite(value) ? Math.round(times.origin + value - navigatedAt) : '?'
+  return 'page asked at ' + at(times?.asked) + ' and answered at ' + at(times?.answered) + '; data asked at ' + at(times?.dataAsked) + ' and answered at ' + at(times?.dataAnswered)
+}
+
+// A page with no board on it: what any page here needs of the browser (a style, both scripts of text, a script, one
+// request for data), so its time is the browser's and the computer's alone. `tellBarePage` says it in one line.
+const BARE_PAGE = '<!doctype html><meta charset="utf-8"><title>no board</title><style>body{font:16px system-ui,sans-serif}</style><div id="shell"><div id="board"></div></div>'
+  + '<script>fetch("/api/board").then(answer => answer.text()).then(text => { const line = document.createElement("p"); line.textContent = text; document.getElementById("board").append(line) })</script>'
+const readBarePage = async (options = {}) => {
+  const page = createServer((request, answer) => {
+    const isData = request.url === '/api/board'
+    answer.setHeader('content-type', isData ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8')
+    answer.end(isData ? 'No board here 這裡沒有看板' : BARE_PAGE)
+  })
+  try {
+    await new Promise((done, failed) => { page.once('error', failed); page.listen(0, '127.0.0.1', done) })
+    return await readInBrowser('http://127.0.0.1:' + page.address().port + '/', options)
+  } finally {
+    page.closeAllConnections()
+    await new Promise(done => page.close(done))
+  }
+}
+export const tellBarePage = async options => {
+  const began = performance.now()
+  const took = () => Math.round(performance.now() - began) + ' ms'
+  try {
+    const page = await readBarePage(options)
+    return took() + ' (browser start ' + Math.round(page.startMs) + '; first draw ' + Math.round(page.firstDrawnMs) + ': ' + page.times + ')'
+  } catch (error) {
+    return 'failed after ' + took() + ' (' + error.name + ')'
+  }
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
 // With `since` (a process.hrtime.bigint() from before the launch) the read also gives `beforeLaunchMs`; `startMs` is the
@@ -250,6 +293,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     isConnected = true
     if (width) await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
     const navigated = performance.now()
+    const navigatedAt = performance.timeOrigin + navigated
     // From `since` to the browser's spawn, and from its spawn to the navigation: the first draw is timed from the navigation.
     const startMs = Number(process.hrtime.bigint() - spawnedAt) / 1e6
     const beforeLaunchMs = since === undefined ? 0 : Number(spawnedAt - since) / 1e6
@@ -260,8 +304,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
       return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
     }), startMs, beforeLaunchMs }
-    if (!width) return read
     const evaluate = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value
+    read.times = pageTimes(await evaluate(READ_TIMES), navigatedAt)
+    if (!width) return read
     const look = await evaluate(READ_LOOK)
     if (!look) throw new Error('The headless browser gave no look of the page')
     const seen = {}
@@ -282,7 +327,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
   } finally {
     await closeBrowser(child, exited, send)
     socket?.close()
-    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    // The browser's last process may hold this folder a moment after it ended (Windows). `rm` tries again until it lets go;
+    // rmSync has the same options and gives up at once on a held folder, which failed a read that was already done (#1827).
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
 

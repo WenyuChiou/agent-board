@@ -9,7 +9,7 @@ import { boardItems, boardKey, boardScreen, boardText, CHAT_MAX, chatText, doneT
 import { sweepHistory } from '../hooks/history'
 import { addManualTask, countManualDone, HAND_KEPT_DONE_MS, isArchivable, isHandKeptMoveOn, manualTaskCount, mergeBlock, renderAutoBlock, scanBlocks, setManualStep, takeArchivable, takeManualDone, takeTask, upsertAutoBlock } from '../hooks/blocks'
 import { agentHooks, boardCommands, boardScript, COLLISION, DELETE, generatedFile, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, isSetupState, isWindowsHost, NODE_MIN, nodeVersionOf, openclawPlugin, openclawPrinted, openclawSavedBy, openclawTooOld, PROBLEM_ARGS, readConfig, RELEASE_PATHS, reportCommand, reporterPs1, reporterSh, setupAgents, setupLines, withFlatHook, withGroupedHook, withHermesHooks, withoutHermesHooks, withoutOurHooks, withoutSection } from '../hooks/connect'
-import { connectDataRoots, connectRecordPath, recoveryUnreadableCode } from '../hooks/connect-pure'
+import { connectDataRoots, connectRecordPath, recoveryUnreadableCode, setupOwnership } from '../hooks/connect-pure'
 import { boardRequestWords, boardRun, isBoardRequest } from '../hooks/board-commands'
 import { codexEvent, codexReport, putCodexBlock } from '../hooks/codex'
 import { answerKey, blockId, CLAIM_MS, claimAction, isBoardAnswer, isBoardTurn, isInboxFile, isQuestionStale, isTakenFile, isTextLog, isTranscriptPath, keepInboxDone, keepInboxFailed, MAX_TRIES, promptKey, readClaim, readTurn, takenName, transcriptTail, turnsToDigest } from '../hooks/inbox'
@@ -3652,6 +3652,42 @@ test('the reply to a hand-run connect keeps only what the person must act on, in
   }
 })
 
+// #2379: the agents that still need something share one line, joined by that language's own separators, and Codex's approval is the line after it.
+// The separators are literals here, not read from setupAgentsBrief, so a separator changed to a line break fails this test.
+for (const s of Object.values(STRINGS)) test(`the reply to a hand-run connect is four lines: the agents with something to do share one, then Codex's approval, in ${s.lang}`, () => {
+  const path = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\agent-board-e2e-AbCdEf\\home\\.claude\\agent-board.mjs'
+  const state = {
+    agents: [
+      { agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'cursor', label: 'Cursor', hook: 'setup' as const, board: 'none' as const },
+      { agent: 'hermes', label: 'Hermes Agent', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'openclaw', label: 'OpenClaw', hook: 'configured' as const, board: 'ready' as const },
+    ],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  const separators = { en: { label: ': ', agents: '. ', list: ', ' }, 'zh-TW': { label: '：', agents: '。', list: '、' }, 'zh-CN': { label: '：', agents: '。', list: '、' } }
+  const mark = separators[s.lang]
+  const lines = [s.connectDone(['Codex', 'Hermes Agent', 'OpenClaw'].join(mark.list)), s.boardEverywhere(path), ...setupLines(state, s, true, true)].join('\n').split('\n')
+  expect(lines).toHaveLength(4)
+  expect(lines[2]).toBe([`Cursor${mark.label}${s.setupManaged}`, `Hermes Agent${mark.label}${s.setupHermesTrust}`, `OpenClaw${mark.label}${s.setupOpenclawRestart}`].join(mark.agents))
+  expect(lines[3]).toBe(s.setupCodexApproval())
+})
+
+// #2380: Codex alone, set up, with its approval listed as a problem: the one line is that problem. Its own details line would be empty
+// (an empty line) or say the approval again, so neither is there.
+test('with only Codex connected and its approval listed, the setup lines are the approval problem and nothing else, in each language', () => {
+  const state = {
+    agents: [{ agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const }],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  for (const s of Object.values(STRINGS)) {
+    expect(setupLines(state, s, true, true), s.lang).toEqual([s.setupCodexApproval()])
+    expect(setupLines(state, s, true, true).every(line => line !== ''), s.lang).toBe(true)
+  }
+})
+
 test('a stored setup state is checked before it is shown, so an older or damaged record is not', () => {
   expect(isSetupState({ agents: [{ agent: 'codex', label: 'Codex', hook: 'configured', board: 'ready' }], problems: [{ key: 'node:missing', text: 'x' }], node: null })).toBe(true)
   expect(isSetupState({ agents: [], problems: [{ key: 'node:missing', message: 'setupNodeMissing', args: [NODE_MIN] }], node: null })).toBe(true)
@@ -3977,7 +4013,9 @@ test('a press on the page is worked out from the file as it is now: a line that 
   const working = keyOf(item => item.type === 'row' && item.row.title === 'Dark mode for the settings page')
   expect(resumeAction(items, { key: working, type: 'archive', text: '', session: '' }, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.archiveLive })
   expect(resumeAction(items, { key: grok, type: 'delete', text: '', session: '' }, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.pressNothing })
-  expect(replyText('x'.repeat(5000)).length).toBe(4000)
+  // Nothing is cut from a reply: one over 4,000 characters is refused whole (#2483).
+  expect(replyText('x'.repeat(5000)).length).toBe(5000)
+  expect(serveAction(items, { key: grok, type: 'send', text: 'x'.repeat(4001), session: 'b2c3d4e5' }, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.replyTooLong(4001, 4000) })
 })
 
 test('a press on the page goes through only on the block and step words the page drew, for the block of every agent and for a hand-kept task', () => {
@@ -5283,6 +5321,33 @@ test('a reply to a hand-kept question explains that there is no agent to send to
 test('the connection record path keeps the home separators', () => {
   expect(connectRecordPath('C:\\Users\\Me')).toBe('C:\\Users\\Me\\.agent-board\\legacy-connect.json')
   expect(connectRecordPath('/home/me')).toBe('/home/me/.agent-board/legacy-connect.json')
+})
+
+// #2432, review of #2535 round 4: on Windows a Codex hook can name setup's data folder in other letter case; an unreadable
+// record there holds Codex under the hook's spelling, and the scan for setup's board script names it no second time.
+test("setup's unreadable Codex record is held once and not named again when the Codex hook spells setup's folder in other letter case", () => {
+  const home = 'C:\\Users\\Me'
+  const hook = { agent: 'codex', label: 'Codex', dir: `${home}\\.codex`, file: `${home}\\.codex\\hooks.json` }
+  const command = 'node "C:\\USERS\\ME\\.agent-board\\agent-board-hook.mjs" stop'
+  const record = `${home}\\.agent-board\\install-codex.json`
+  const files = new Map<string, string | null>([[hook.dir, ''], [hook.file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } })], [record, null]])
+  const known = new Map([...files].map(([file, text]) => [file.toLowerCase(), text]))
+  const { held, unreadable } = setupOwnership([hook], home, '\\', file => known.has(file.toLowerCase()), file => known.get(file.toLowerCase()) ?? null)
+  expect([...held.values()].map(file => file.toLowerCase())).toEqual([record.toLowerCase()])
+  expect([...unreadable]).toEqual([])
+})
+
+// #2432, review of #2535 round 5: on macOS and Linux a backslash is part of a folder's name, so a record the Codex hook
+// holds in a folder named `me\.agent-board` is another file, and setup's unreadable record is still named.
+test("on macOS and Linux setup's unreadable record is named when the Codex hook holds a record in a folder whose name has a backslash", () => {
+  const home = '/example/me'
+  const hook = { agent: 'codex', label: 'Codex', dir: `${home}/.codex`, file: `${home}/.codex/hooks.json` }
+  const other = '/example/me\\.agent-board'
+  const record = `${home}/.agent-board/install-codex.json`
+  const files = new Map<string, string | null>([[hook.dir, ''], [hook.file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: `node "${other}/agent-board-hook.mjs" stop` }] }] } })], [record, null], [`${other}/install-codex.json`, null]])
+  const { held, unreadable } = setupOwnership([hook], home, '/', file => files.has(file), file => files.get(file) ?? null)
+  expect([...held.values()]).toEqual([`${other}/install-codex.json`])
+  expect([...unreadable]).toEqual([record])
 })
 
 test("another data folder's unreadable unfinished connection says which error and how to retry", () => {

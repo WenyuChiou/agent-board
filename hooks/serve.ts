@@ -1,7 +1,7 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
@@ -1207,14 +1207,18 @@ export type ServeAction =
 
 const MAX_REPLY = 4000
 
-// A reply as it goes to the agent: one paragraph or more, no control characters, and short
-// enough for one command line on Windows.
+// A reply as it goes to the agent: one paragraph or more, no control characters. Nothing is cut from it: one over
+// MAX_REPLY characters, which keeps it short enough for one command line on Windows, is refused whole (#2483).
+// The page's script holds this same function, so it must not use anything outside itself.
 export const replyText = (raw: string): string =>
   raw
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
     .trim()
-    .slice(0, MAX_REPLY)
+
+// The refusal a reply too long to send gets, or '' when it fits.
+export const tooLongNote = (text: string, s: Strings): string =>
+  text.length > MAX_REPLY ? s.replyTooLong(text.length, MAX_REPLY) : ''
 
 // What a press on the page does, worked out again from the file as it is now: a line that is
 // gone or changed since the page drew it is refused, never taken for the one now in its place.
@@ -1293,6 +1297,8 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (request.type !== 'send' && request.type !== 'message') return { type: 'refuse', note: '' }
   const text = replyText(request.text)
   if (text === '') return { type: 'refuse', note: s.pressEmpty }
+  const tooLong = tooLongNote(text, s)
+  if (tooLong !== '') return { type: 'refuse', note: tooLong }
   if (item.type === 'turn') return { type: 'refuse', note: infoOf(SENDERS.has(item.turn.agent) ? 'open' : 'none', item.turn.agent, '', '', s) }
   const { agent, target } = item.type === 'ask' ? item.ask : item.row
   // A hand-kept question is answered by ticking it: there is no one to send to.
@@ -1392,11 +1398,11 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
-  'archiveNow', 'cleanUp', 'stoppedCount',
+  'archiveNow', 'archiveGone', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
-  'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'pressPending', 'boardCopyFailedBelow',
+  'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'replyTooLong', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
   'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
@@ -1406,7 +1412,7 @@ const PAGE_WORDS = [
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
-  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
+  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
@@ -2852,6 +2858,9 @@ const PAGE_SCRIPT = String.raw`
     if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
   }
+  // The server's own rule for a reply's words and limit, so the box and the server count the same.
+  var replyText = ${replyText};
+  var MAX_REPLY = ${MAX_REPLY};
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.
   // extras.onCancel adds a Cancel button; extras.onDone(text) runs once the text was sent or copied.
   function replyBox(key, placeholder, mode, agent, where, isSending, session, asked, fp, delivery, extras) {
@@ -2876,6 +2885,10 @@ const PAGE_SCRIPT = String.raw`
       ? button(w(isWaiting ? (line === 'chatOpen' ? 'serveQueueNextOpen' : 'serveQueueNextTurn') : 'serveSend', mode === 'connected' && isClaudeAgent(agent) ? 'Claude' : agentName(agent)), function () {
         var text = input.value.trim();
         if (!text) { say(w('pressEmpty'), 'alert', key); return; }
+        // A text over the limit is not sent and stays in the box, with how long it is (#2483). The server refuses it too;
+        // asking here as well also covers a paste too big for one request (64 KB), which gets no answer to show.
+        var size = replyText(text).length;
+        if (size > MAX_REPLY) { say(w('replyTooLong', size, MAX_REPLY), 'alert', key); return; }
         // The same text goes again through the same path; the box keeps it until it was sent.
         var run = function () {
           var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go);
@@ -3150,7 +3163,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, keptReasons: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -5351,7 +5364,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function doneExtra() {
     var wrap = el('div', 'done-acts');
-    var archiveBtn = button('', function () { tidyBoard('recent', '/api/tidy'); }, 'icon-btn done-archive-btn');
+    var archiveBtn = button('', archiveShown, 'icon-btn done-archive-btn');
     archiveBtn.setAttribute('aria-label', w('archiveNow'));
     archiveBtn.setAttribute('title', w('archiveNow'));
     var archiveSvg = cloneIcon('archive-icon');
@@ -5400,7 +5413,25 @@ const PAGE_SCRIPT = String.raw`
     add(box, head, add(fold, add(el('div', 'fold-in'), body)));
     return box;
   }
-  // Archive now moves every finished task at once; Clean up runs the sweep --tidy runs.
+  // The Done icon archives the rows the section shows under the project, agent and search now on (#2499), and offers Undo.
+  function archiveShown() {
+    var rows = [];
+    pg.lis.forEach(function (one) {
+      var row = one.list === 'done' && one.show ? source(one.ref) : null;
+      if (row && row.canArchive && row.fp) rows.push({ key: row.key || one.ref.key, fp: row.fp });
+    });
+    if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
+    say(w('pressPending'), '', 'recent');
+    call('/api/archive-shown', { rows: rows }).then(function (data) {
+      var offer = data.ok && data.canUndo && data.undoToken;
+      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'recent', undefined, undefined, undefined, offer ? 'recent' : undefined, offer ? data.undoToken : undefined);
+      refresh();
+    }, function () {
+      say(w('serveOffline'), 'alert', 'recent');
+      unreachable();
+    });
+  }
+  // Clean up runs the sweep --tidy runs.
   function tidyBoard(key, route) {
     say(w('pressPending'), '', key);
     call(route, {}).then(function (data) {
@@ -5497,6 +5528,8 @@ const PAGE_SCRIPT = String.raw`
         return;
       }
       say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert');
+      // Answered from this page: its reason, if any, has nothing left to keep (#2496).
+      if (data.ok) delete pg.keptReasons[card.id];
       refresh();
     }, function () { busyOff(go); say(w('serveOffline'), 'alert'); });
   }
@@ -5504,8 +5537,20 @@ const PAGE_SCRIPT = String.raw`
     var n = approvalsWaiting(approvals);
     return add(el('div', 'sec-head'), el('h2', '', w('approvalHead')), el('span', 'count', n > 0 ? String(n) : ''));
   }
+  // A reason typed for an approval this page can no longer press: the press time ran out and the host asks in its own
+  // window, or the board has since let the card go. The reason stays under Needs, read-only, to copy there, until the
+  // person closes it, whatever the server still lists (#2496).
+  function keptReasons(approvals) {
+    var pressable = {};
+    ((approvals && approvals.cards) || []).forEach(function (card) { if (card.canPress) pressable[card.id] = true; });
+    return Object.keys(pg.keptReasons).filter(function (id) {
+      return !pressable[id] && String(pg.drafts['approval:' + id] || '').trim() !== '';
+    });
+  }
   function approvalSection(approvals, isEarlier) {
-    if (!approvals) return null;
+    var kept = isEarlier || (approvals && !approvals.cards) ? [] : keptReasons(approvals);
+    if (!approvals && !kept.length) return null;
+    approvals = approvals || { cards: [] };
     if (!approvals.cards) {
       var lanWrap = el('section', 'needs-wrap approvals');
       lanWrap.setAttribute('data-sec', 'needs');
@@ -5515,7 +5560,7 @@ const PAGE_SCRIPT = String.raw`
     var cards = approvals.cards.filter(function (card) { return (card.state === 'window') === !!isEarlier; });
     var hasCards = cards.length > 0;
     var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
-    if (!hasCards && !approvals.refusal && !showNote) return null;
+    if (!hasCards && !approvals.refusal && !showNote && !kept.length) return null;
     var wrap = el('section', 'needs-wrap approvals');
     wrap.setAttribute('data-sec', isEarlier ? 'others' : 'needs');
     add(wrap, approvalHeading(approvals));
@@ -5526,7 +5571,7 @@ const PAGE_SCRIPT = String.raw`
       refusal.setAttribute('data-approval-refusal', approvals.refusal.reason);
       add(wrap, refusal);
     }
-    if (!hasCards) return wrap;
+    if (!hasCards && !kept.length) return wrap;
     var list = el('ul', 'cards');
     var drawn = [];
     (isEarlier || opened['needs:all'] ? cards : cards.slice(0, ${NEEDS_SHOWN})).forEach(function (card) {
@@ -5543,14 +5588,19 @@ const PAGE_SCRIPT = String.raw`
         add(acts, allow, deny);
         add(body, acts);
         if (card.canMessage) {
+          pg.keptReasons[card.id] = { agent: card.agent, title: card.title, tool: card.tool };
           var why = el('div', 'approval-why');
           why.hidden = !reasonOpen[card.id];
           var area = el('textarea');
           area.setAttribute('data-key', 'approval:' + card.id);
           area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
           area.setAttribute('aria-label', w('approvalDenyWhy'));
-          area.maxLength = 2000;
-          var sendDeny = button(w('approvalSendDeny'), function () { pressApproval(card, 'deny', area.value.trim(), sendDeny); });
+          // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).
+          var sendDeny = button(w('approvalSendDeny'), function () {
+            var reason = area.value.trim();
+            if (reason.length > ${REASON_MAX}) { say(w('approvalReasonTooLong', reason.length, ${REASON_MAX}), 'alert'); return; }
+            pressApproval(card, 'deny', reason, sendDeny);
+          });
           add(why, area, add(el('div', 'answers'), sendDeny));
           add(acts, navButton(w('approvalDenyWhy'), function () { reasonOpen[card.id] = true; why.hidden = false; area.focus(); }));
           add(body, why);
@@ -5558,6 +5608,23 @@ const PAGE_SCRIPT = String.raw`
       } else if (card.state === 'asking' && approveSecret) drawn.push({ id: card.id, turn: card.turn, state: card.state });
       if (card.note) add(body, el('p', 'note', card.note));
       add(list, add(el('li'), add(box, body)));
+    });
+    kept.forEach(function (id) {
+      var one = pg.keptReasons[id];
+      var keptBody = el('div', 'c-body');
+      add(keptBody, add(el('div', 'c-meta'), el('span', 'who', agentName(one.agent)), el('span', '', one.title)), el('p', 'q', one.tool), el('p', 'note', w('approvalAskedInWindow')));
+      var keptBox = el('textarea');
+      keptBox.readOnly = true;
+      keptBox.setAttribute('data-key', 'approval:' + id);
+      keptBox.setAttribute('aria-label', w('approvalDenyWhy'));
+      var close = button(w('awayDismiss'), function () {
+        delete pg.keptReasons[id];
+        delete pg.drafts['approval:' + id];
+        keptBox.value = '';
+        if (pg.model) draw(pg.model);
+      });
+      add(keptBody, keptBox, add(el('div', 'answers'), close));
+      add(list, add(el('li'), add(el('article', 'card approval-card approval-kept'), keptBody)));
     });
     add(wrap, add(el('div', 'sheet'), list));
     // The board waits for a press only once this page says it drew the request.

@@ -69,7 +69,7 @@ export const openclawSessionsIn = (text: string): OpenclawSession[] =>
 type Attached = Awaited<ReturnType<ReturnType<typeof boardClient>['attach']>>
 
 export const startOpenclawReceiver = ({
-  boardUrl, sessions, stateOf, executable, openclawHome, stateDir, client,
+  boardUrl, sessions, stateOf, hasWaiting = () => true, executable, openclawHome, stateDir, client,
   tickMs = TICK_MS, retryMs = RETRY_MS, pollMs = 2000, maxWaitMs = MAX_RESUME_WAIT, killWaitMs = KILL_RESUME_WAIT,
   now = () => performance.now(), env = process.env, tempDir = tmpdir(), giveBackWaitMs = GIVE_BACK_WAIT_MS, onError = () => undefined,
 }: {
@@ -78,6 +78,9 @@ export const startOpenclawReceiver = ({
   sessions: () => readonly OpenclawSession[]
   // The board's reading of a session now; only `idle` takes a message.
   stateOf: (id: string) => RowState | undefined
+  // Whether the board holds a message for a session that is not finished. With none, a poll is answered before the board
+  // is read for the session's state, a read of the whole board (idle CPU); none given reads it at every poll.
+  hasWaiting?: (id: string) => boolean
   executable: string
   // The OpenClaw state folder its transcripts are in (for the lock), and the one to hand the run when the board was given one.
   openclawHome: string
@@ -129,7 +132,7 @@ export const startOpenclawReceiver = ({
     const one = await board.attach({
       agent: 'openclaw', session: id, scope: 'session', turn: 'session', surface: SURFACE, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
-      canReceive: async () => isFree(id) && !isSending(id) && now() >= (lockedUntil.get(id) ?? 0),
+      canReceive: async () => hasWaiting(id) && isFree(id) && !isSending(id) && now() >= (lockedUntil.get(id) ?? 0),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>) => {
         const dir = listed.get(id) ?? openclawHome
         // Never mid-turn: a session not idle, or with a run of this receiver, gets nothing and the claim goes back.
