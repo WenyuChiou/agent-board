@@ -2192,7 +2192,8 @@ test("on Windows a connect brings setup's hook worker to the current build when 
 }, { homeAs: home => home.toUpperCase() }))
 
 // Setup run with --data-dir keeps its records there, and setup --update looks for them only in the folder it is given.
-test("a connect names setup's edited hook worker in a data folder of setup's own with the command that updates that folder, and that command does", () => withOldSetup(['codex'], ({ f, env, run, folder, worker, records: [record], hashOf }) => {
+// Cursor's: an update asks no host about its hooks, so the command runs here without a yes and starts no Codex.
+test("a connect names setup's edited hook worker in a data folder of setup's own with the command that updates that folder, and that command does", () => withOldSetup(['cursor'], ({ f, env, run, folder, worker, records: [record], hashOf }) => {
   assert.notEqual(folder, join(f.home, '.agent-board'), "setup's data folder is not the home's default")
   const first = run('connect')
   const updated = readFileSync(worker, 'utf8')
