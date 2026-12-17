@@ -1460,6 +1460,55 @@ test('a no-question update puts the kept-file lines in the details file and name
   assert.ok(readFileSync(skill, 'utf8').includes('My own note.'), 'the edited file is kept')
 })
 
+// #2455: an update that asked nothing leaves a details file that says what was done, in the past tense, with no question
+// text and no raw hook command.
+test('the details file of an update that asked nothing is in the past tense, in each language (#2455)', async () => {
+  const wants = {
+    en: { done: 'was updated. What was done:', ask: 'Before it updates', kept: 'the new version was written to' },
+    'zh-TW': { done: '已更新。做了這些事：', ask: '需要你同意', kept: '新版已寫在' },
+    'zh-CN': { done: '已更新。做了这些事：', ask: '需要你同意', kept: '新版已写在' },
+  }
+  for (const [lang, want] of Object.entries(wants)) {
+    const f = fixture(['.cursor', '.config/opencode'])
+    await apply(f, ['cursor', 'opencode'])
+    olderScript(f)
+    const skill = sharedSkill(f)
+    writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+    const result = await run(f, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', lang, '--update'], { input: '', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+    checked(result, `setup --update in ${lang}`)
+    const details = readFileSync(detailsFile(f), 'utf8')
+    assert.ok(details.startsWith('Agent Board '), details)
+    assert.ok(details.includes(want.done), `${lang}: says what was done\n${details}`)
+    assert.ok(details.includes(want.kept) && details.includes('SKILL.md.new'), `${lang}: names where the new text went\n${details}`)
+    assert.equal(details.includes(want.ask), false, `${lang}: no question text\n${details}`)
+    assert.equal(details.includes('Buffer.from('), false, `${lang}: no raw command\n${details}`)
+  }
+})
+
+// #2455 review: an update whose file write failed does not leave a details file that says the files were written.
+test('an update whose write failed writes no "was updated" details file (#2455)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  const skill = sharedSkill(f)
+  writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const preload = join(f.home, 'failing-write.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+for (const name of ['linkSync', 'renameSync']) {
+  const real = fs[name]
+  fs[name] = function (from, to, ...rest) {
+    if (String(to).endsWith('.new')) throw new Error('disk full')
+    return real.call(this, from, to, ...rest)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, [], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.notEqual(result.status, 0, `the update reports the failure\n${result.stdout}\n${result.stderr}`)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'Agent Board 0.0.1 is ready.\n', `no details file claims a write that failed\n${result.stdout}`)
+})
+
 // #2317: the update asks nothing (#2242) and still says which AIs' files it wrote, on one line after the version line.
 test("an update names the AIs whose files it changed on one line, in each language (#2317)", async () => {
   const lines = {
