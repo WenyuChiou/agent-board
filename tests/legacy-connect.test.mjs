@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -2231,6 +2231,36 @@ test("on Windows a connect names setup's hook worker in a data folder whose name
   assert.equal(read.status, 0, read.stderr)
   assert.equal(read.stdout.trim(), folder, 'PowerShell reads the folder back whole')
 }, { data: home => join(home, 'Sam’s board') }))
+
+// Setup run with --home as a link to the home: its worker names that path, which the connect does not take for its own.
+// Setup run without --home then finds its records' paths under the link and refuses to update, so the line names the
+// worker's own home; and the worker setup writes then, this build's for the paths it names, is left unnamed (#2488).
+test("a connect names setup's hook worker written for its home under another path with a command for that path, and after that command the next connect names nothing", () => {
+  let link
+  return withOldSetup(['cursor'], ({ f, env, run, worker, records: [record], hashOf }) => {
+    assert.ok(worker.startsWith(link), "setup's worker is under the linked home")
+    const first = run('connect')
+    assert.deepEqual(naming(first, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
+    assert.equal(linesNaming(first, worker), 1, 'one line names it')
+    // Quoted as setup quotes the commands it prints (scripts/setup-agent.mjs `quote`).
+    const quote = value => /^[\w./:@=,-]+$/.test(value) ? value : process.platform === 'win32'
+      ? `'${value.replace(/['‘’‚‛]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
+    assert.ok(first.result.text.includes(`npx @wenyuchiou/agent-board setup --update --home ${quote(link)}.`), "the command names the worker's home and setup's own folder for it")
+    // What the line says, done: with the kept copy renamed, that command writes this build's worker for that home.
+    renameSync(worker, `${worker}.mine`)
+    const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--home', link], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+    assert.equal(done.status, 0, done.stderr + done.stdout)
+    const written = readFileSync(worker, 'utf8')
+    assert.ok(isCurrentWorker(written), "setup's update writes the current worker")
+    assert.equal(hashOf(record), digest(written), "setup's record names its bytes")
+    const second = run('connect')
+    assert.deepEqual(naming(second, worker), [], 'the next connect names nothing')
+    assert.equal(readFileSync(worker, 'utf8'), written, 'and leaves the worker as setup wrote it')
+  }, { homeAs: home => { link = `${home}-link`; symlinkSync(home, link, 'junction'); return link } }).finally(() => {
+    // The link only: never a removal that follows it into the home.
+    if (link !== undefined) try { rmdirSync(link) } catch { try { unlinkSync(link) } catch {} }
+  })
+})
 
 test("a connect changes only the worker's hash in setup's record, and leaves the worker when the record names it under another spelling", () => withOldSetup(['codex'], ({ run, folder, script, worker, records: [record], oldWorker }) => {
   const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
