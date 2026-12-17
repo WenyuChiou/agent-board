@@ -226,7 +226,9 @@ const LINK = /https?:\/\/[^\s<>"'`“”‘’「」『』，。！？、；：�
 // A dot followed by a space (`Updated progress.md. Want me to read it?`), a closing mark or the end
 // still ends a sentence, so the sentence before the question is dropped as before.
 const ABBREVIATION = /\b(?:[Ee]\.g|[Ii]\.e|[Vv]s|[Cc]f|Mr|Mrs|Ms|Dr)\./g
-const INNER_DOT = /\.(?=[A-Za-z0-9_*/\\\u0003\u0004]|\.[/\\])/g
+// A dot before a letter that follows another dot ends a sentence after an ellipsis (`Done...Should I …?`). Chinese,
+// Japanese and Korean after a plain dot start a sentence too (`我改好了.要推嗎？`), as `WORD` reads them.
+const INNER_DOT = /\.(?=[*/\\\u0003\u0004]|\.[/\\])|(?<!\.)\.(?=_|(?![\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}])[\p{L}\p{N}])/gu
 const withoutInnerDots = (line: string): string => line.replace(ABBREVIATION, one => one.replace(/\./g, '\u0002')).replace(INNER_DOT, '\u0002')
 
 // A question whose choices follow as a list (#1243) counts only under every guard below, since
@@ -271,6 +273,9 @@ const IS_HEADING = /^\s*(?:#|>|(?:Q|問|问)\s*[:：.])|^\s*([*_]{1,3})\S.*\1\s*
 // A question introduced by a label (`Survey results:`, `The CI timeline:`) or a caption with no
 // end mark (`Completed intake form with the customer's answers`) heads a section of a report,
 // so it is null too. A sentence the agent ends before it (`Done.`) leaves the question its own.
+// An item is judged by its words: italics around all of it (`*Automatic mode is on.*`) are no part of them, even where
+// one `*` after a dot stays in the text (`logs.*`).
+const unwrapped = (item: string): string => item.replace(/^([*_])(?=\S)(.*\S)\1$/, '$2')
 const lineOverChoices = (prose: string): string | null => {
   const lines = prose.split(/\r?\n/)
   let at = lines.length
@@ -280,7 +285,7 @@ const lineOverChoices = (prose: string): string | null => {
   while (at > 0) {
     const line = lines[at - 1] ?? ''
     const item = LIST_ITEM.exec(line)
-    if (line.trim() !== '' && (item === null || item[1] !== (indent ??= item[1]) || !isChoice(withoutEmphasis(item[2] ?? '').trim()))) break
+    if (line.trim() !== '' && (item === null || item[1] !== (indent ??= item[1]) || !isChoice(unwrapped(withoutEmphasis(item[2] ?? '').trim())))) break
     if (item !== null) count += 1
     at -= 1
   }
