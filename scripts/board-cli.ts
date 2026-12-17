@@ -35,7 +35,7 @@ import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
-import { readSettings, settingsLockName, updateSettings } from './settings-file'
+import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
@@ -4400,11 +4400,11 @@ const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
       if (found.kind === 'unsafe') throw new Error()
       return found.kind === 'ok' ? found.text : null
     },
-    readLinked: file => optionalDoctorFile(() => {
-      // A link to a regular file is followed; anything else (a folder, a device) is refused.
-      if (!statSync(file).isFile()) throw new Error()
-      return readFileSync(file, 'utf8')
-    }),
+    readLinked: file => {
+      const found = readRegularFile(file)
+      if (found.kind === 'unsafe') throw new Error()
+      return found.kind === 'ok' ? found.text : null
+    },
     mtime: file => optionalDoctorFile(() => {
       const stat = lstatSync(file)
       if (!stat.isFile()) throw new Error()

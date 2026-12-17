@@ -1072,6 +1072,7 @@ export const ZH_CN: Strings = {
     saves: ['无法保存进度', '检查共享锁后再试一次'],
     claude: ['桌面 Code 标签页可能被归为后台运行而隐藏', '将 Agent Board 更新至 0.26.0 或更新版本并重新打开会话'],
     pluginGone: ['Claude Code 的会话不会出现在看板上', '移除 marketplace 会清掉插件已保存的选项，所以先记下它们（Claude Code 的 /plugin 页面能看到）；然后运行 claude plugin marketplace remove agent-board，再运行 claude plugin marketplace add WenyuChiou/agent-board，接着运行 claude plugin install agent-board@agent-board，最后重新设置这些选项并开一个新的 Claude Code 会话'],
+    pluginGoneOther: ['Claude Code 的会话不会出现在看板上', '移除 marketplace 会清掉插件已保存的选项，所以先记下它们（Claude Code 的 /plugin 页面能看到）；然后运行 claude plugin marketplace remove <market>，按你当初取得它的来源重新添加 <market> marketplace（看板无法得知来源），接着运行 claude plugin install agent-board@agent-board，最后重新设置这些选项并开一个新的 Claude Code 会话'],
     pluginMissing: ['Claude Code 的会话不会出现在看板上', '运行 claude plugin marketplace add WenyuChiou/agent-board，再运行 claude plugin install agent-board@agent-board，然后开一个新的 Claude Code 会话'],
     pluginMissingKnown: ['Claude Code 的会话不会出现在看板上', '运行 claude plugin install agent-board@agent-board，然后开一个新的 Claude Code 会话'],
     pluginReinstall: ['Claude Code 的会话不会出现在看板上', '运行 claude plugin install agent-board@agent-board，然后开一个新的 Claude Code 会话'],

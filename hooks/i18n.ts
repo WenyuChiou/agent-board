@@ -1119,6 +1119,7 @@ export const ZH_TW = {
     saves: ['無法儲存進度', '檢查共用鎖後再試一次'],
     claude: ['桌面 Code 分頁可能被歸為背景執行而隱藏', '將 Agent Board 更新至 0.26.0 或更新版本並重新開啟工作階段'],
     pluginGone: ['Claude Code 的工作階段不會出現在看板上', '移除 marketplace 會清掉外掛已儲存的選項，所以先記下它們（Claude Code 的 /plugin 頁面看得到）；然後執行 claude plugin marketplace remove agent-board，再執行 claude plugin marketplace add WenyuChiou/agent-board，接著執行 claude plugin install agent-board@agent-board，最後重新設定這些選項並開一個新的 Claude Code 工作階段'],
+    pluginGoneOther: ['Claude Code 的工作階段不會出現在看板上', '移除 marketplace 會清掉外掛已儲存的選項，所以先記下它們（Claude Code 的 /plugin 頁面看得到）；然後執行 claude plugin marketplace remove <market>，依你當初取得它的來源重新加入 <market> marketplace（看板無法得知來源），接著執行 claude plugin install agent-board@agent-board，最後重新設定這些選項並開一個新的 Claude Code 工作階段'],
     pluginMissing: ['Claude Code 的工作階段不會出現在看板上', '執行 claude plugin marketplace add WenyuChiou/agent-board，再執行 claude plugin install agent-board@agent-board，然後開一個新的 Claude Code 工作階段'],
     pluginMissingKnown: ['Claude Code 的工作階段不會出現在看板上', '執行 claude plugin install agent-board@agent-board，然後開一個新的 Claude Code 工作階段'],
     pluginReinstall: ['Claude Code 的工作階段不會出現在看板上', '執行 claude plugin install agent-board@agent-board，然後開一個新的 Claude Code 工作階段'],

@@ -191,13 +191,14 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     // A marketplace folder is there while its marketplace.json is; one with none cannot list the plugin.
     const manifest = place === undefined || !isAbsolute(place) ? undefined : /\.json$/i.test(place) ? place : join(place, '.claude-plugin', 'marketplace.json')
     const isMarketGone = manifest !== undefined && fs.mtime(manifest) === null
-    const fixFor = (words: readonly [string, string], name: string): readonly [string, string] => [words[0], words[1].replaceAll(pluginName, name)]
+    const fixFor = (words: readonly [string, string], name: string, market = pluginMarket): readonly [string, string] => [words[0], words[1].replaceAll(pluginName, name).replaceAll('<market>', market)]
     // The chosen install's own folder must be there too: Claude Code loads the plugin from it.
     const one = key === undefined ? undefined : records?.[key]
     const install = object(Array.isArray(one) ? one[0] : one)
     const where = typeof install?.installPath === 'string' && isAbsolute(install.installPath) ? install.installPath : undefined
     const isInstallGone = where !== undefined && fs.mtime(join(where, '.claude-plugin', 'plugin.json')) === null
-    if (isMarketGone) add({}, d.pluginGone, 'PLUGIN_NOT_LOADED', marketName)
+    // The default marketplace has a known address to add again; another one (a dev install) does not, so name it and its key.
+    if (isMarketGone) add({}, marketName === pluginMarket ? d.pluginGone : fixFor(d.pluginGoneOther, key ?? pluginName, marketName), 'PLUGIN_NOT_LOADED', marketName)
     else if (key !== undefined && isInstallGone) add({}, fixFor(d.pluginReinstall, key), 'PLUGIN_NOT_LOADED', key)
     else if (key === undefined) {
       // A settings file alone does not show the person wants Claude Code on the board: say nothing without a sign they did.
