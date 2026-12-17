@@ -4013,7 +4013,9 @@ test('a press on the page is worked out from the file as it is now: a line that 
   const working = keyOf(item => item.type === 'row' && item.row.title === 'Dark mode for the settings page')
   expect(resumeAction(items, { key: working, type: 'archive', text: '', session: '' }, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.archiveLive })
   expect(resumeAction(items, { key: grok, type: 'delete', text: '', session: '' }, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.pressNothing })
-  expect(replyText('x'.repeat(5000)).length).toBe(4000)
+  // Nothing is cut from a reply: one over 4,000 characters is refused whole (#2483).
+  expect(replyText('x'.repeat(5000)).length).toBe(5000)
+  expect(serveAction(items, { key: grok, type: 'send', text: 'x'.repeat(4001), session: 'b2c3d4e5' }, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.replyTooLong(4001, 4000) })
 })
 
 test('a press on the page goes through only on the block and step words the page drew, for the block of every agent and for a hand-kept task', () => {
