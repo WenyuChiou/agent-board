@@ -229,13 +229,11 @@ describe('life-cycle kit', { concurrency: true }, () => {
     try {
       block(world, { agent: 'codex', resume: '60300000-2222-4333-8444-555555555555', dir: world.root, title: 'Synthetic gateway', steps: ['- [~] Check the routes'] })
       const server = await serve.start(world)
-      const minute = async () => Math.floor((await server.get('/api/board')).json().now / 60_000)
-      const before = await minute()
       const page = await hidePage(server, { limitMs: 20_000 })
       try {
-        world.jump('1m')
-        // The board's process reads the moved clock a moment later.
-        await seenWithin(minute, value => value > before, 5000)
+        const jumped = world.jump('1m')
+        // The board's process reads the moved clock a moment later. A real minute that ends here is not the jump.
+        await seenWithin(async () => (await server.get('/api/board')).json().now, now => now >= jumped, 5000)
         assert.equal((await server.post('/api/open-link', {})).status, 200)
         await seenWithin(() => page.answers.length, count => count > 0, 5000)
         assert.equal(page.answers[0], '200 no mark', 'the waiting request was answered for the new minute')

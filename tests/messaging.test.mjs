@@ -5150,6 +5150,41 @@ test('a retry of a known message id after its receiver reconnected returns the f
   assert.deepEqual(stored.map(one => [one.id, one.to, one.status]), [['AB-RECONNECT-1', `codex:${thread}`, 'queued']])
 }))
 
+test('a reply over 4,000 characters is refused whole, with its length and the limit, and none of it is sent (#2483)', async () => fixture(async (board, dir) => {
+  const thread = '11111111-2222-4333-8444-555555555555'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Long reply fixture\n- [?] Blue or green?\n<!-- /auto session=abcdef01 -->\n`)
+  await board.call('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli, unclaimed: true })
+  const ask = (await board.call('/api/board')).body.model.asks.find(one => one.session === thread)
+  const press = (id, text) => board.call('/api/act', { key: ask.key, type: 'message', id, text, session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
+  const stored = async () => (await board.call('/api/board')).body.messaging.messages.map(one => [one.id, one.text.length])
+  const over = await press('AB-LONG-1', 'x'.repeat(4001))
+  assert.equal(over.status, 409)
+  assert.equal(over.body.note, EN.replyTooLong(4001, 4000))
+  assert.deepEqual(await stored(), [])
+  // The count is of the text as it would be sent: spaces at both ends and control characters do not count against it.
+  const full = await press('AB-LONG-2', `  ${'y'.repeat(3999)}\u0007z\r\n `)
+  assert.equal(full.status, 200)
+  assert.deepEqual(await stored(), [['AB-LONG-2', 4000]])
+  // The same id again with more words after the same first 4,000: the board does not answer it with the stored message.
+  const longer = await press('AB-LONG-2', `${'y'.repeat(3999)}ztail`)
+  assert.equal(longer.status, 409)
+  assert.equal(longer.body.note, EN.replyTooLong(4004, 4000))
+  assert.deepEqual(await stored(), [['AB-LONG-2', 4000]])
+}))
+
+test('the refusal of a reply over 4,000 characters names both numbers in en, zh-TW and zh-CN (#2483)', async () => {
+  const { boardItems } = await import('../hooks/board.ts')
+  const view = buildView(parseProgress(`## Synthetic\n<!-- auto session=abcdef01 agent=codex state=waiting updated=${new Date().toISOString()} -->\n### Long reply fixture\n- [?] Blue or green?\n<!-- /auto session=abcdef01 -->\n`), [], null, Date.now(), 0, {}, EN)
+  const items = boardItems(view, [], true)
+  const ask = items.find(one => one.type === 'ask')
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const action = serveAction(items, { key: ask.key, type: 'send', text: 'x'.repeat(4001), session: '' }, s)
+    assert.equal(action.type, 'refuse')
+    assert.ok(action.note.includes('4001') && action.note.includes('4000'), action.note)
+    assert.equal(action.note, s.replyTooLong(4001, 4000))
+  }
+})
+
 test("a known message id pressed on another agent's card with the same session id is refused", async () => fixture(async (board, dir) => {
   const thread = '11111111-2222-4333-8444-555555555555'
   const block = (id, agent, title) => `<!-- auto session=${id} agent=${agent} resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### ${title}\n- [?] Blue or green?\n<!-- /auto session=${id} -->\n`
@@ -12930,3 +12965,30 @@ test('an OpenCode unconfirmed wake frees its card and attempt id for the same wo
   assert.deepEqual(cxLocal.holdingIds, ['m-cx-unc'])
 })
 
+
+test('a session has a message waiting while one sent to it is queued, in doubt or accepted, never after its receipt, and no other session does (idle CPU)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'waiting-for-'))
+  let hub
+  try {
+    const now = Date.now()
+    hub = createMessaging(dir)
+    const live = hub.act('register', { agent: 'codex', session: 'waiting-session', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+    const waits = () => [hub.hasWaitingFor('codex', 'waiting-session'), hub.hasWaitingFor('codex', 'other-session'), hub.hasWaitingFor('openclaw', 'waiting-session')]
+    assert.deepEqual(waits(), [false, false, false], 'nothing sent yet')
+    hub.act('send', { id: 'AB-WAITING-1', target: live.id, turn: 'turn1', text: 'Teal.' }, now)
+    assert.deepEqual(waits(), [true, false, false], 'queued')
+    const [claimed] = hub.act('poll', { connection: live.id, secret: live.secret, turn: 'turn1' }, now + 1).messages
+    assert.equal(claimed.status, 'uncertain')
+    assert.deepEqual(waits(), [true, false, false], 'in doubt')
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-1', nonce: claimed.nonce, status: 'accepted' }, now + 2)
+    assert.equal(hub.snapshot(now + 2).messages[0].status, 'accepted')
+    assert.deepEqual(waits(), [true, false, false], 'accepted')
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-1', nonce: claimed.nonce, status: 'acknowledged', reply: `ACK ${claimed.nonce} Teal.` }, now + 3)
+    assert.deepEqual(waits(), [false, false, false], 'after its receipt')
+    // A refused message is finished too.
+    hub.act('send', { id: 'AB-WAITING-2', target: live.id, turn: 'turn1', text: 'Pink.' }, now + 4)
+    const [second] = hub.act('poll', { connection: live.id, secret: live.secret, turn: 'turn1' }, now + 5).messages
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-2', nonce: second.nonce, status: 'rejected', error: 'BUSY' }, now + 6)
+    assert.deepEqual(waits(), [false, false, false], 'after a refusal')
+  } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+})

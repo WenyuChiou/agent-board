@@ -32,6 +32,7 @@ const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { messagingReceiver: cliRecord } = await import('../hooks/receivers/codex-cli.ts')
 const { routeText } = await import('../hooks/serve.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { isDaemonsThread, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
 const { startCodexReceiver } = await import('../scripts/codex-receiver.mjs')
 
@@ -311,10 +312,10 @@ test('codex-cli-resume: never mid-turn, and a listing, a refused starting receip
 
 test('codex-cli-resume: a run that may have reached the model without an ACK is uncertain and never run again', async () => {
   for (const [result, code] of [
-    [{ ...answered, stdout: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
-    [{ ...answered, exitCode: null, timedOut: true, stdout: '' }, 'EXIT_TIMEOUT'],
+    [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n', stdoutHead: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
     [{ ...writerHeld, isOutputOpen: true }, 'EXIT_FAILED'],
     [{ ...writerHeld, isStderrCut: true }, 'EXIT_FAILED'],
   ]) {
@@ -323,6 +324,29 @@ test('codex-cli-resume: a run that may have reached the model without an ACK is 
     const cb = callbacks()
     await assert.rejects(deliverWith(one, cb), new RegExp(code))
     assert.deepEqual(cb.said, ['starting', 'begin'], code)
+    r.app.kill()
+  }
+})
+
+// A stand-in Codex: this Node, printing the ACK line first and then a reply longer than the 8,000 characters kept at the end of the output (#2486).
+const longReply = (ack, characters) => ({ command: process.execPath, isShell: false, args: ['-e', `process.stdout.write(${JSON.stringify(ack)} + '\\n'); for (let n = 0; n < ${characters} / 11; n += 1) process.stdout.write('Blue it is\\n')`] })
+
+test('codex-cli-resume: a reply of 9,000 characters with the right ACK on its first line is read, with the ACK in the part kept at the start (#2486)', async () => {
+  const r = receiver({ run: (program, options) => runBackgroundProcess(longReply(`ACK ${NONCE}`, 9000), { cwd: options.cwd, maxWaitMs: 20_000 }) })
+  const one = await attachedOne(r)
+  const cb = callbacks()
+  const reply = await deliverWith(one, cb)
+  assert.ok(reply.startsWith(`ACK ${NONCE} Blue it is`), reply)
+  assert.deepEqual(cb.said, ['starting', 'begin'])
+  r.app.kill()
+})
+
+test('codex-cli-resume: a reply of 9,000 characters with no ACK, the wrong one, or the right one only as an example further down, is still uncertain (#2486)', async () => {
+  for (const ack of ['Blue it is', 'ACK FFFFFF', `The line to send is:\n\`\`\`\nACK ${NONCE}\n\`\`\``]) {
+    const r = receiver({ run: (program, options) => runBackgroundProcess(longReply(ack, 9000), { cwd: options.cwd, maxWaitMs: 20_000 }) })
+    const one = await attachedOne(r)
+    const cb = callbacks()
+    await assert.rejects(deliverWith(one, cb), /ACK_REQUIRED/, ack)
     r.app.kill()
   }
 })
@@ -489,6 +513,8 @@ const withHub = async fn => {
     }
     const send = (conn, id) => messaging.act('send', { id, target: conn.id, turn: 'session', text: 'Synthetic answer for a closed window' }, Date.now())
     const messageOf = id => snapshot().messages.find(one => one.id === id)
+    // The connection the board has now. Its receiver may let go of it and register another while a test waits (a listing older
+    // than two ticks, #2297), so a send after any wait looks it up again and goes out before anything else can run.
     const connectionOn = surface => waitFor(() => snapshot().connections.find(one => one.session === THREAD && one.surface === surface), 10_000, `${surface} connection`)
     await fn({ dir, snapshot, daemon: (name, config) => mockDaemon(dir, name, config), startDaemon, startResume, send, messageOf, connectionOn, receivers: () => ({ daemon: daemonReceiver, resume: resumeReceiver }) })
   } finally {
@@ -508,11 +534,12 @@ const ackRun = (runs, before = async () => answered) => async (program, options)
   return { ...answered, stdout: `ACK ${nonce}\nok\n`, stdoutHead: `ACK ${nonce}\nok\n` }
 }
 
-test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume command once, and its ACK is the receipt', { timeout: 30_000 }, () => withHub(async f => {
+// A closed window's two answers, one after the other, each with one background run. `between` runs once the first has its receipt.
+const twoAnswers = async (f, { between = async () => undefined, ...daemon } = {}) => {
   // The window is closed: the stand-in daemon has the thread unloaded (no person, nobody subscribed), so it lists nothing.
   const d = f.daemon('closed', { loaded: [THREAD], person: join(f.dir, 'person-closed') })
   const runs = []
-  f.startDaemon(d)
+  f.startDaemon(d, daemon)
   const resume = f.startResume(ackRun(runs))
   const conn = await f.connectionOn(CLI)
   assert.equal(f.snapshot().connections.some(one => one.session === THREAD && one.surface === SURFACE_IDS.codexDaemon), false)
@@ -520,7 +547,8 @@ test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume comma
   // One open answer per session at a time: the board refuses a second until the first is settled.
   assert.throws(() => f.send(conn, 'AB-CLI-CLOSED-2'), /PAIR_BUSY/)
   await waitFor(() => f.messageOf('AB-CLI-CLOSED-1')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
-  f.send(conn, 'AB-CLI-CLOSED-2')
+  await between(resume, conn)
+  f.send(await f.connectionOn(CLI), 'AB-CLI-CLOSED-2')
   await waitFor(() => f.messageOf('AB-CLI-CLOSED-2')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
   // One run per answer, one at a time, and nothing again on later ticks; the daemon started no turn.
   await new Promise(done => setTimeout(done, 600))
@@ -530,6 +558,23 @@ test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume comma
   assert.equal(runs[0].options.cwd, DIR)
   assert.equal(d.starts(), 0)
   assert.equal(resume.sending(), 0)
+}
+
+test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume command once, and its ACK is the receipt', { timeout: 30_000 }, () => withHub(f => twoAnswers(f)))
+
+test('codex-cli-resume: a listing gone stale between two answers ends the connection, and the second answer runs once on the next one', { timeout: 30_000 }, () => withHub(async f => {
+  // The daemon receiver's clock is put ahead, so its last listing is older than two of its ticks and no longer says that the
+  // window is closed (#2297: a slow runner does the same). The resume receiver lets go at its next look, and registers again
+  // once the daemon has listed.
+  let ahead = 0
+  await twoAnswers(f, {
+    now: () => performance.now() + ahead,
+    between: (resume, conn) => waitFor(async () => {
+      ahead += 201
+      await resume.tick()
+      return !f.snapshot().connections.some(one => one.id === conn.id)
+    }, 10_000, 'the first connection let go'),
+  })
 }))
 
 test('codex-cli-resume: an open window keeps the daemon route and nothing is resumed', { timeout: 30_000 }, () => withHub(async f => {
