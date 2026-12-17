@@ -124,19 +124,27 @@ const runsOf = (line: string, mark: string): Run[] =>
     // One marker that touches a dot is part of a name or a glob, on either side of it (`*.md`, `logs.*`).
     const isOfName = (inner: string): boolean => /[\s/\\]/.test(inner) || size === 1 && inner === '.'
     const isBold = mark === '*' && size > 1
+    // Stars after a sentence's dot open bold before a word (`Done.**Should I …?**`) and italics before a capital
+    // (`Ran the job.*Which one?*`); a glob there goes on in lowercase (`a.*b`), and `_` there is a name (`self._cache`).
+    const opensSentence = mark === '*' && (isBold ? /\p{L}/u : /\p{Lu}/u).test(after)
     return {
       at,
       size,
       // Bold may sit inside a word (`**A**or**B**`); one `*` there multiplies (`2*3`) and `_` joins a name (`snake_case`).
-      opens: (isBold || !WORD.test(before)) && before !== '.' && !isOfName(after),
-      closes: !isOfName(before) && (isBold || !WORD.test(after)) && !NAME_GOES_ON.test(line.slice(at + size)),
+      // Bold before a slash opens only at a word's start (`**/opt/config**`); `src/**/*.log` is a glob.
+      opens: (isBold || !WORD.test(before)) && (before !== '.' || opensSentence)
+        && (!isOfName(after) || isBold && after === '/' && /\s/.test(before)),
+      // One marker after a dot closes only before a space or the line's end (`*Done.* Should I …?`): `logs.*?` is a glob.
+      closes: (!isOfName(before) || before === '.' && /\s/.test(after)) && (isBold || !WORD.test(after))
+        && !NAME_GOES_ON.test(line.slice(at + size)),
       isInner: WORD.test(before) && WORD.test(after),
     }
   })
 // The runs that are emphasis. A closing run pairs only with the nearest earlier run of its length, so a name's own
 // run in between (`__init__.py or pkg.__init__`) keeps a far opening run from reaching over it. Two runs that are
 // both inside words never pair: bold inside a word has a partner at a word's edge (`**A**or**B**`), while two
-// names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns.
+// names each with a run inside (`foo**bar.log or baz**qux.log`) are two patterns. A run inside a word that can
+// neither open nor close (`snake_case`, `2*3`) is part of that word, and an opening run reaches past it.
 const emphasisRuns = (line: string): Run[] => {
   const paired: Run[] = []
   for (const mark of ['*', '_']) {
@@ -146,19 +154,27 @@ const emphasisRuns = (line: string): Run[] => {
       if (run.closes && open?.opens === true && !(open.isInner && run.isInner)) {
         paired.push(open, run)
         last.delete(run.size)
-      } else last.set(run.size, run)
+      } else if (run.opens || run.closes || !run.isInner) last.set(run.size, run)
     }
   }
   return paired.sort((a, b) => b.at - a.at)
 }
 
 const withoutEmphasis = (line: string): string => {
-  // A dot that a bold marker follows (`Done.**Should I …?**`) ends a sentence: keep the break the marker hid. Only `**`:
-  // a dot before `_` or `__` is also how a name is written (`self._cache`, `pkg.__init__`), and before one `*` a glob (`a.*b`).
-  const spaced = line.replace(/([.…])(?=\*{2,}[A-Za-z])/g, '$1 ').replace(/#+/g, '').replace(/^\s*>+\s?/, '')
-  // Bold that opens the line before a word and never closes (`**Should I push this?`) lost its partner, not its meaning.
-  return emphasisRuns(spaced).reduce((text, run) => text.slice(0, run.at) + text.slice(run.at + run.size), spaced)
-    .replace(/^(\s*)\*{2,}(?=[\p{L}\p{N}])(?!.*\*)/u, '$1')
+  const plain = line.replace(/#+/g, '').replace(/^\s*>+\s?/, '')
+  // A marker between a sentence's dot and the next word (`**Done.**Should I …?`, `Done.**Should I …?**`) hid the
+  // space that ends the sentence: dropping it gives the space back.
+  const kept = emphasisRuns(plain).reduce((text, run) => text.slice(0, run.at)
+    + (/[.…]/.test(text[run.at - 1] ?? '') && /\p{L}/u.test(text[run.at + run.size] ?? '') ? ' ' : '')
+    + text.slice(run.at + run.size), plain)
+  // A run that starts a sentence before a word and never closes (`**Should I push this?`, `Done. *Should I push?`)
+  // lost its partner, not its meaning. One `*` or `_` before a lowercase word is a name (`*args`, `_private`), and
+  // only bold may sit right after the dot (`.*Test` is a pattern).
+  return kept.replace(/(^\s*|[.!?…]\s*)(\*+|_+)(?=[\p{L}\p{N}])/gu, (all: string, lead: string, run: string, at: number) => {
+    const isBold = run[0] === '*' && run.length > 1
+    const startsSentence = isBold || /^\p{Lu}/u.test(kept.slice(at + all.length)) && !/[.!?…]$/.test(lead)
+    return startsSentence && !kept.includes(run[0], at + all.length) ? lead + (/[.!?…]$/.test(lead) ? ' ' : '') : all
+  })
 }
 
 // JSON objects and arrays are data, not prose. Only a top-level, nonempty string can
