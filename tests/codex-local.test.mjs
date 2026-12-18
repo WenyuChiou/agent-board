@@ -3009,9 +3009,12 @@ test('a setup record that is a folder stops setup in every language, names the r
     if (isOther) assert.equal(f.install('--apply').status, 0)
     mkdirSync(join(f.root, record), { recursive: true })
     const before = homeSnapshot(f.home)
-    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    // The folder step is written out here, apart from the string tables, so a table that dropped it fails this test.
+    for (const [lang, s, step] of [['en', EN, 'Move that folder out of the folder where setup keeps its data'], ['zh-TW', ZH_TW, '請把那個資料夾從 setup 存放資料的資料夾移到別處'], ['zh-CN', ZH_CN, '请把那个文件夹从 setup 存放数据的文件夹移到别处']]) {
       const result = f.install('--agent', 'codex', '--lang', lang, '--apply')
       assert.equal(result.status, 1, `${record} ${lang}: ${result.stderr}`)
+      assert.ok(result.stderr.includes(record), `${record} ${lang}: the line does not name the record: ${result.stderr}`)
+      assert.ok(result.stderr.includes(step), `${record} ${lang}: the line does not give the folder step: ${result.stderr}`)
       assert.equal(result.stderr.trimEnd(), s.setupErrorRecordFolder(record), `${record} ${lang}`)
       assert.deepEqual(homeSnapshot(f.home), before, `${record} ${lang}: setup changed a file`)
     }
