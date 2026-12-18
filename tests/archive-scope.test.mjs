@@ -1017,6 +1017,27 @@ test('#2537: with no page open, a finished task whose save failed still reaches 
   } finally { await board.close() }
 })
 
+// #2537, the journal cannot be read: a read that finds a finished task keeps its line before it gives up, so the task is saved once
+// the journal can be read, even when a newer report has replaced its block. A folder where the journal should be makes the read fail.
+test('#2537: a finished task found while the journal cannot be read is saved once the journal can be read, after its block is replaced', { timeout: 60_000 }, async () => {
+  const wait = async (isDone, what) => { for (let n = 0; n < 400; n += 1) { if (isDone()) return; await new Promise(done => setTimeout(done, 50)) } assert.fail(`timed out waiting for ${what}`) }
+  const finished = '<!-- auto session=b6660002 agent=codex state=done updated=2026-12-10T11:59:30Z -->\n### Keep this unread task\n- [x] Finish synthetic report\n<!-- /auto session=b6660002 -->\n'
+  const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n')
+  try {
+    const journal = join(board.dir, 'progress-journal-2026-12.md')
+    mkdirSync(journal)
+    writeFileSync(board.path, `# Progress\n\n## demo\n${finished}`)
+    // This read finds the finished task and cannot read the journal; its answer may be an error.
+    await board.call('GET', '/api/board?shelves=all').catch(() => {})
+    // A newer report replaces the finished block, then the journal can be read again.
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working\n')
+    rmSync(journal, { recursive: true, force: true })
+    await board.call('GET', '/api/board?shelves=all').catch(() => {})
+    await wait(() => existsSync(journal) && readFileSync(journal, 'utf8').includes('Keep this unread task'), 'the journal to hold the finished task')
+    assert.equal((readFileSync(journal, 'utf8').match(/Keep this unread task/g) ?? []).length, 1, 'the task was saved twice')
+  } finally { await board.close() }
+})
+
 // #2537, the save keeps failing: several reads in a row cannot save, and the task still reaches the journal once, when the disk is free.
 test('#2537: a finished task whose journal save fails across several reads is saved once when the disk is free again', { timeout: 90_000 }, async () => {
   const wait = async (isDone, what) => { for (let n = 0; n < 400; n += 1) { if (isDone()) return; await new Promise(done => setTimeout(done, 50)) } assert.fail(`timed out waiting for ${what}`) }

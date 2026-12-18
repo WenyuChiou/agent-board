@@ -131,3 +131,33 @@ test('a Done shelf Archive now whose request never answers frees the icon, tells
     assert.ok(!readFileSync(progress, 'utf8').includes(finishedTitle))
   })
 })
+
+test('a Done shelf Archive now whose answer comes after the page stopped waiting still offers Undo, and Undo brings the task back (#2552)', { timeout: 120_000 }, async () => {
+  await browserFixture('archive-shelf-late-answer', async ({ page, progress, startServer }) => {
+    writeProgress(progress, fixture())
+    await page.setViewportSize({ width: 1280, height: 800 })
+    // The page waits 30 s for the archive; the test shortens that one wait so it does not sit through it.
+    await page.addInitScript(() => {
+      const real = window.setTimeout.bind(window)
+      window.setTimeout = (fn, ms, ...rest) => real(fn, ms === 30000 ? 400 : ms, ...rest)
+    })
+    // The request reaches the board only after the page has stopped waiting for it.
+    let release
+    const held = new Promise(done => { release = done })
+    await page.route('**/api/archive-shown', async route => { await held; await route.continue().catch(() => {}) })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    await board.openView('all', 'done')
+    const finished = board.task(finishedTitle)
+    await finished.waitFor({ state: 'visible' })
+    await board.main.getByRole('button', { name: 'Archive now', exact: true }).click()
+    await page.getByText('did not answer the archive in time', { exact: false }).first().waitFor({ state: 'visible', timeout: 10_000 })
+    release()
+    const undo = board.main.getByRole('button', { name: 'Undo', exact: true })
+    await undo.waitFor({ state: 'visible', timeout: 15_000 })
+    assert.ok(!readFileSync(progress, 'utf8').includes(finishedTitle), 'the late answer did not archive the task')
+    await undo.click()
+    await finished.waitFor({ state: 'visible' })
+    assert.ok(readFileSync(progress, 'utf8').includes(finishedTitle), 'Undo did not put the task back')
+  })
+})
