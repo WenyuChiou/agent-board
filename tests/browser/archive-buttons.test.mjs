@@ -203,3 +203,39 @@ test('a late Done shelf Archive now answer does not bring back its Undo after a 
     assert.ok(!now.includes(finishedTitle), 'Undo put back the first archive instead')
   })
 })
+
+test('a Done shelf Archive now answer that comes in time, after the person archived another task from its row, does not offer its Undo (#2552)', { timeout: 120_000 }, async () => {
+  await browserFixture('archive-shelf-intime-stale', async ({ page, progress, startServer }) => {
+    writeProgress(progress, fixture())
+    await page.setViewportSize({ width: 1280, height: 800 })
+    // The board archives at once; only its answer reaches the page late.
+    let release
+    const held = new Promise(done => { release = done })
+    await page.route('**/api/archive-shown', async route => { const response = await route.fetch(); await held; await route.fulfill({ response }).catch(() => {}) })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    await board.openView('all', 'done')
+    const finished = board.task(finishedTitle)
+    await finished.waitFor({ state: 'visible' })
+    // The answer is held within the page's 30 s wait; the next reading of the board already shows the task archived.
+    await board.main.getByRole('button', { name: 'Archive now', exact: true }).click()
+    // A second task finishes and the person archives it from its row: the board's Undo is now for that task.
+    const secondTitle = 'Second synthetic inspection'
+    writeProgress(progress, `${readFileSync(progress, 'utf8').replace(/\s*$/, '\n')}\n<!-- auto session=a2315003 agent=codex state=done updated=${new Date(Date.now() - 30_000).toISOString()} -->\n### ${secondTitle}\n- [x] Check the second result\n<!-- /auto session=a2315003 -->\n`)
+    const second = board.task(secondTitle)
+    await second.waitFor({ state: 'visible', timeout: 15_000 })
+    const row = await board.openTask(secondTitle)
+    await row.getByRole('button', { name: 'Archive', exact: true }).click()
+    await second.waitFor({ state: 'detached' })
+    // The first archive's answer arrives now, still in time; it must not offer the Undo the board no longer holds.
+    release()
+    await new Promise(done => setTimeout(done, 1500))
+    const undo = page.getByRole('button', { name: 'Undo', exact: true })
+    assert.equal(await undo.count(), 1, 'the page offers a second Undo, or none')
+    await undo.click()
+    await second.waitFor({ state: 'visible' })
+    const now = readFileSync(progress, 'utf8')
+    assert.ok(now.includes(secondTitle), 'Undo did not put the second task back')
+    assert.ok(!now.includes(finishedTitle), 'Undo put back the first archive instead')
+  })
+})
