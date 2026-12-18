@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { findProgram, startedIn, startOwn } from '../scripts/child-start.mjs'
 import { planUpdate, renderCommand, showPath, updateEnv } from '../scripts/install-place.mjs'
-import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
+import { isNewer, retiredAgents, setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
@@ -326,11 +326,13 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 // This is the only function that turns a path into message text.
 const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
-// Setup's records of the agents it installs that are folders (#2540): setup cannot read one, so every setup command stops on it,
-// `--update` included, and the step that helps is to move it away. Another record that cannot be read is named by setup itself.
+// Setup's records that are folders (#2540): setup cannot read one, so every setup command stops on it, `--update` included,
+// and the step that helps is to move it away. These are all the records setup reads: its agents', a retired agent's (it
+// still reads install-gemini.json) and the Antigravity sidecar's. Another record that cannot be read is named by setup itself.
+const recordNames = new Set([...setupAgents, ...retiredAgents, 'antigravity-sidecar'].map(agent => `install-${agent}.json`))
 const folderRecords = root => {
   try {
-    return readdirSync(root).sort().filter(name => /^install-.+\.json$/.test(name) && setupAgents.includes(name.slice(8, -5)) && isFolder(join(root, name))).map(name => join(root, name))
+    return readdirSync(root).sort().filter(name => recordNames.has(name) && isFolder(join(root, name))).map(name => join(root, name))
   } catch { return [] }
 }
 // What names them: a sentence for the notice (`isFix` false), or the start of the doctor's fix, which goes before its command.

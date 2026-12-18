@@ -553,6 +553,13 @@ test('an older plugin copy is told to update the plugin, and an older independen
     assert.equal(blocked.status, 2, blocked.stderr)
     assert.equal(JSON.parse(blocked.stdout).checks[0].fix, fix, lang)
   }
+  // Setup also reads a retired agent's record and the Antigravity sidecar's: a folder with either name stops it the same way,
+  // so the doctor names those too, in the order the folder lists them.
+  for (const name of ['install-gemini.json', 'install-antigravity-sidecar.json']) mkdirSync(join(root, name))
+  const all = ['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json'].map(name => join(root, name))
+  const every = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', 'en'])
+  assert.equal(every.status, 2, every.stderr)
+  assert.equal(JSON.parse(every.stdout).checks[0].fix, `Move ${all.join(', ')} out of the data folder, then run agent-board setup --update`)
   const gone = join(f.home, 'moved')
   const other = join(f.home, 'other')
   save(join(other, 'agent-board.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: gone, lang: 'en' })}\n${text.slice(text.indexOf('\n') + 1)}`)
