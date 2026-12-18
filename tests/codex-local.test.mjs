@@ -2989,12 +2989,37 @@ const setupErrorCases = async check => {
   })
   await fixture(f => {
     mkdirSync(join(f.root, 'install-codex.json'), { recursive: true })
-    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'EISDIR', message: 'agent-board: setup expected a file but found a folder; move the folder out of the setup data path and run the command again.' })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: 'agent-board: setup cannot read install-codex.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data, then run setup again.' })
+  })
+  // Another agent's record that is a folder stops this agent's setup the same way, and is the one named (#2540).
+  await fixture(f => {
+    assert.equal(f.install('--apply').status, 0)
+    mkdirSync(join(f.root, 'install-deepseek.json'), { recursive: true })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: 'agent-board: setup cannot read install-deepseek.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data, then run setup again.' })
   })
   await fixture(f => {
     check(f, (...extra) => setupAgent(f, '--lang', 'en', '--agent', 'codex', '--data-dir', join(f.home, 'a%b'), ...extra), { code: 'SETUP_FAILED', cause: 'UNSAFE_COMMAND_PATH', agent: 'codex', message: 'agent-board: setup cannot write its hook commands because a path it needs contains a quote, backtick, $ or % character. Put the setup data folder somewhere else with --data-dir, then run setup again.' })
   })
 }
+
+// A setup record that is a folder, this agent's or another's, stops setup before it writes anything, and the line names that
+// record and the step that helps, in every language (#2540).
+test('a setup record that is a folder stops setup in every language, names the record and changes nothing (#2540)', async () => {
+  for (const [record, isOther] of [['install-codex.json', false], ['install-deepseek.json', true]]) await fixture(f => {
+    if (isOther) assert.equal(f.install('--apply').status, 0)
+    mkdirSync(join(f.root, record), { recursive: true })
+    const before = homeSnapshot(f.home)
+    // The folder step is written out here, apart from the string tables, so a table that dropped it fails this test.
+    for (const [lang, s, step] of [['en', EN, 'Move that folder out of the folder where setup keeps its data'], ['zh-TW', ZH_TW, '請把那個資料夾從 setup 存放資料的資料夾移到別處'], ['zh-CN', ZH_CN, '请把那个文件夹从 setup 存放数据的文件夹移到别处']]) {
+      const result = f.install('--agent', 'codex', '--lang', lang, '--apply')
+      assert.equal(result.status, 1, `${record} ${lang}: ${result.stderr}`)
+      assert.ok(result.stderr.includes(record), `${record} ${lang}: the line does not name the record: ${result.stderr}`)
+      assert.ok(result.stderr.includes(step), `${record} ${lang}: the line does not give the folder step: ${result.stderr}`)
+      assert.equal(result.stderr.trimEnd(), s.setupErrorRecordFolder(record), `${record} ${lang}`)
+      assert.deepEqual(homeSnapshot(f.home), before, `${record} ${lang}: setup changed a file`)
+    }
+  })
+})
 
 test('every setup error is one sentence with one next step', async () => {
   await setupErrorCases((f, run, expected) => {
@@ -3066,7 +3091,7 @@ test('setup and doctor explain each known failure in all three languages', async
   try {
     const { setupFailure } = await import('../scripts/codex-local.ts')
     const { STRINGS } = await import('../hooks/strings.ts')
-    const common = ['MISSING_ARGUMENT', 'INVALID_INSTALL_RECORD', 'INSTALL_CONFLICT', 'UNSAFE_COMMAND_PATH', 'INVALID_JSON_OBJECT', 'INVALID_HOOK_GROUP', 'INVALID_PLUGIN_CONFIG', 'SHARED_BOARD_PATH_CONFLICT', 'INSTALL_CHANGED', 'LOCK_BUSY', 'LOCK_OWNERSHIP_LOST', 'CODEX_BINARY_REQUIRED', 'ABSOLUTE_CODEX_BINARY_REQUIRED', 'OWNED_CODEX_INSTALL_REQUIRED']
+    const common = ['MISSING_ARGUMENT', 'INVALID_INSTALL_RECORD', 'INSTALL_RECORD_IS_FOLDER', 'INSTALL_CONFLICT', 'UNSAFE_COMMAND_PATH', 'INVALID_JSON_OBJECT', 'INVALID_HOOK_GROUP', 'INVALID_PLUGIN_CONFIG', 'SHARED_BOARD_PATH_CONFLICT', 'INSTALL_CHANGED', 'LOCK_BUSY', 'LOCK_OWNERSHIP_LOST', 'CODEX_BINARY_REQUIRED', 'ABSOLUTE_CODEX_BINARY_REQUIRED', 'OWNED_CODEX_INSTALL_REQUIRED']
     for (const lang of ['en', 'zh-TW', 'zh-CN']) {
       const strings = STRINGS[lang]
       for (const code of [...common, ...Object.keys(strings.setupErrorDetails)]) {

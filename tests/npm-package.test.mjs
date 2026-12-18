@@ -531,15 +531,66 @@ test('an older plugin copy is told to update the plugin, and an older independen
   save(join(root, 'install-unknown.json'), '{}')
   mkdirSync(join(root, 'install-grok.json'))
   save(join(root, 'agent-board.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: root, lang: 'en' })}\n${text.slice(text.indexOf('\n') + 1)}`)
-  for (const [lang, lead] of [['en', 'To update it, run: '], ['zh-TW', '更新請執行：'], ['zh-CN', '更新请运行：']]) {
+  // The folder named install-grok.json is no record setup can read: the notice names it and the step that helps (#2540),
+  // and its agent stays out of the command, since the folder is moved away before the command runs.
+  const folder = join(root, 'install-grok.json')
+  for (const [lang, lead, note] of [
+    ['en', 'To update it, run: ', `Setup cannot read its record ${folder}, because a folder has that name. Move it out of the data folder first. `],
+    ['zh-TW', '更新請執行：', `setup 讀不了安裝紀錄 ${folder}，因為同名的是資料夾。請先把它移到別處。`],
+    ['zh-CN', '更新请运行：', `setup 读不了安装记录 ${folder}，因为同名的是文件夹。请先把它移到别处。`],
+  ]) {
     const result = f.run(pkg, ['--data-dir', root, '--lang', lang])
     success(result)
     // PowerShell's npx script splits a bare list at its commas (#1790).
     const agents = process.platform === 'win32' ? '"codex,cursor"' : 'codex,cursor'
-    assert.ok(result.stderr.trim().endsWith(`${lead}npx ${manifest.name}@${manifest.version} setup --update --agent ${agents} --data-dir "${root}"`), result.stderr)
+    assert.ok(result.stderr.trim().endsWith(`${note}${lead}npx ${manifest.name}@${manifest.version} setup --update --agent ${agents} --data-dir "${root}"`), result.stderr)
     assert.equal(result.stderr.includes('setup --apply'), false)
     assert.equal(result.stderr.trim().split('\n').length, 1)
   }
+  // The doctor cannot run on the older script either, and its one next step is the same: move the folder, then update.
+  for (const [lang, fix] of [['en', `Move ${folder} out of the data folder, then run agent-board setup --update`], ['zh-TW', `先把 ${folder} 移到別處，再執行 agent-board setup --update`], ['zh-CN', `先把 ${folder} 移到别处，再运行 agent-board setup --update`]]) {
+    const blocked = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', lang])
+    assert.equal(blocked.status, 2, blocked.stderr)
+    assert.equal(JSON.parse(blocked.stdout).checks[0].fix, fix, lang)
+  }
+  // Each agent's setup also reads the retired agent's record, so a folder named install-gemini.json is named too. Only
+  // Antigravity's setup reads the sidecar's record, so that folder is named only when the paired command runs Antigravity.
+  for (const name of ['install-gemini.json', 'install-antigravity-sidecar.json']) mkdirSync(join(root, name))
+  const paths = names => names.map(name => join(root, name)).join(', ')
+  const fixOf = () => {
+    const blocked = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', 'en'])
+    assert.equal(blocked.status, 2, blocked.stderr)
+    return JSON.parse(blocked.stdout).checks[0].fix
+  }
+  const noticeOf = () => {
+    const result = f.run(pkg, ['--data-dir', root, '--lang', 'en'])
+    success(result)
+    return result.stderr
+  }
+  const fix = names => `Move ${paths(names)} out of the data folder, then run agent-board setup --update`
+  const update = agents => `Setup cannot read its records ${paths(agents.names)}, because folders have those names. Move them out of the data folder first. To update it, run: npx ${manifest.name}@${manifest.version} setup --update --agent ${process.platform === 'win32' ? `"${agents.run}"` : agents.run} `
+  // Codex and Cursor only: the notice's update runs those two, which never read the sidecar's record. The doctor's
+  // `setup --update` runs every agent with a record there, and the sidecar's record runs Antigravity's setup, which reads it.
+  let notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-gemini.json', 'install-grok.json'], run: 'codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json']))
+  // Antigravity's own record there: both updates run Antigravity's setup, and both name the sidecar's folder.
+  save(join(root, 'install-antigravity.json'), '{}')
+  notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json'], run: 'antigravity,codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json']))
+  // Antigravity's record a folder too: the notice's update leaves Antigravity out, so it names that folder but not the
+  // sidecar's; the doctor's update still runs Antigravity for the sidecar's record, so it names all four.
+  rmSync(join(root, 'install-antigravity.json'))
+  mkdirSync(join(root, 'install-antigravity.json'))
+  notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-antigravity.json', 'install-gemini.json', 'install-grok.json'], run: 'codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity-sidecar.json', 'install-antigravity.json', 'install-gemini.json', 'install-grok.json']))
+  // The sidecar's folder moved away: neither names it.
+  renameSync(join(root, 'install-antigravity-sidecar.json'), join(f.home, 'sidecar moved'))
+  notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-antigravity.json', 'install-gemini.json', 'install-grok.json'], run: 'codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity.json', 'install-gemini.json', 'install-grok.json']))
   const gone = join(f.home, 'moved')
   const other = join(f.home, 'other')
   save(join(other, 'agent-board.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: gone, lang: 'en' })}\n${text.slice(text.indexOf('\n') + 1)}`)
@@ -551,6 +602,21 @@ test('an older plugin copy is told to update the plugin, and an older independen
   assert.equal(moved.stderr.includes('--agent'), false)
   assert.equal(moved.stderr.includes('could not compare'), false)
   assert.equal(moved.stderr.trim().split('\n').length, 1)
+  // No agent listed there, so the command is a preview. It runs Grok's setup, found by its record's name, which never reads
+  // the sidecar's record: the notice names Grok's folder only. Antigravity's record there too: the preview runs Antigravity's
+  // setup as well, which reads the sidecar's record, so all three are named.
+  for (const name of ['install-grok.json', 'install-antigravity-sidecar.json']) mkdirSync(join(other, name))
+  const previewOf = () => {
+    const result = f.run(pkg, ['--data-dir', other, '--lang', 'en'])
+    success(result)
+    return result.stderr
+  }
+  let preview = previewOf()
+  assert.ok(preview.includes(`Setup cannot read its record ${join(other, 'install-grok.json')}, because a folder has that name. Move it out of the data folder first. To update it, preview: `), preview)
+  assert.equal(preview.includes('sidecar'), false, preview)
+  mkdirSync(join(other, 'install-antigravity.json'))
+  preview = previewOf()
+  assert.ok(preview.includes(`Setup cannot read its records ${['install-antigravity-sidecar.json', 'install-antigravity.json', 'install-grok.json'].map(name => join(other, name)).join(', ')}, because folders have those names.`), preview)
 }))
 
 // #1314: an install that setup wrote in a data folder, whose board script an earlier release wrote and recorded as
