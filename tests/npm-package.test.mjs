@@ -535,9 +535,9 @@ test('an older plugin copy is told to update the plugin, and an older independen
   // and its agent stays out of the command, since the folder is moved away before the command runs.
   const folder = join(root, 'install-grok.json')
   for (const [lang, lead, note] of [
-    ['en', 'To update it, run: ', `Setup cannot read its record ${folder}, because a folder has that name. Move it out of the data folder first. `],
-    ['zh-TW', '更新請執行：', `setup 讀不了安裝紀錄 ${folder}，因為同名的是資料夾。請先把它移到別處。`],
-    ['zh-CN', '更新请运行：', `setup 读不了安装记录 ${folder}，因为同名的是文件夹。请先把它移到别处。`],
+    ['en', 'To update it, run this in a terminal and answer y if it asks: ', `Setup cannot read its record ${folder}, because a folder has that name. Move it out of the data folder first. `],
+    ['zh-TW', '更新請在終端機執行這個命令，如果它詢問，請回答 y：', `setup 讀不了安裝紀錄 ${folder}，因為同名的是資料夾。請先把它移到別處。`],
+    ['zh-CN', '更新请在终端运行这个命令，如果它询问，请回答 y：', `setup 读不了安装记录 ${folder}，因为同名的是文件夹。请先把它移到别处。`],
   ]) {
     const result = f.run(pkg, ['--data-dir', root, '--lang', lang])
     success(result)
@@ -568,7 +568,7 @@ test('an older plugin copy is told to update the plugin, and an older independen
     return result.stderr
   }
   const fix = names => `Move ${paths(names)} out of the data folder, then run agent-board setup --update`
-  const update = agents => `Setup cannot read its records ${paths(agents.names)}, because folders have those names. Move them out of the data folder first. To update it, run: npx ${manifest.name}@${manifest.version} setup --update --agent ${process.platform === 'win32' ? `"${agents.run}"` : agents.run} `
+  const update = agents => `Setup cannot read its records ${paths(agents.names)}, because folders have those names. Move them out of the data folder first. To update it, run this in a terminal and answer y if it asks: npx ${manifest.name}@${manifest.version} setup --update --agent ${process.platform === 'win32' ? `"${agents.run}"` : agents.run} `
   // Codex and Cursor only: the notice's update runs those two, which never read the sidecar's record. The doctor's
   // `setup --update` runs every agent with a record there, and the sidecar's record runs Antigravity's setup, which reads it.
   let notice = noticeOf()
@@ -981,7 +981,7 @@ const assertFolders = (install, agent, folder, tail, hook = 'agent-board') => {
 }
 // The setup commands a notice gives: one on its own line, or one per home on the lines after it.
 const noticeCommands = stderr => {
-  const one = /To update it, (?:run|preview): (.+?)(?:, then add --apply\.)?\r?$/m.exec(stderr)
+  const one = /To update it, (?:run(?: this in a terminal and answer y if it asks)?|preview): (.+?)(?:, then add --apply\.)?\r?$/m.exec(stderr)
   if (one) return [one[1]]
   return [...stderr.matchAll(/^ {2}(npx .+?)\r?$/gm)].map(match => match[1])
 }
@@ -1006,6 +1006,28 @@ const argvOf = (f, command) => {
   return JSON.parse(result.stdout)
 }
 const valueOf = (argv, flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined
+
+// #2542: an update that needs the person's yes can only be answered in a terminal. With none, the notice says so, and the command
+// it prints, run without one, answers the same update as the command setup then asks for: the same flags with the same values.
+test('with no terminal, the update notice names a terminal, and its command is the one setup asks for again (#2542)', () => fixture(f => {
+  const { pkg, root, script, text } = olderInstall(f)
+  for (const [lang, lead] of [['en', 'To update it, run this in a terminal and answer y if it asks: npx '], ['zh-TW', '更新請在終端機執行這個命令，如果它詢問，請回答 y：npx '], ['zh-CN', '更新请在终端运行这个命令，如果它询问，请回答 y：npx ']]) {
+    const bare = f.run(pkg, ['--data-dir', root, '--print', '--lang', lang])
+    success(bare)
+    assert.ok(bare.stderr.includes(lead), `${lang}\n${bare.stderr}`)
+  }
+  const bare = f.run(pkg, ['--data-dir', root, '--print', '--lang', 'en'])
+  const [command] = noticeCommands(bare.stderr)
+  const ran = paste(f, command, join(pkg, 'bin/agent-board.mjs'))
+  assert.equal(ran.status, 3, `${ran.stdout}\n${ran.stderr}`)
+  const again = /terminal and answer y: npx \S+ (.+)$/m.exec(ran.stdout)?.[1]
+  assert.ok(again, ran.stdout)
+  const flags = line => [...line.matchAll(/'([^']*)'|"([^"]*)"|(\S+)/g)].map(one => one[1] ?? one[2] ?? one[3])
+  const [shown, asked] = [command.replace(/^npx \S+ /, ''), again].map(flags)
+  const valuesOf = argv => Object.fromEntries(argv.flatMap((word, at) => word.startsWith('--') ? [[word, argv[at + 1]?.startsWith('--') ? '' : argv[at + 1] ?? '']] : []))
+  assert.deepEqual(valuesOf(asked), valuesOf(shown), 'the same flags with the same values')
+  assert.equal(readFileSync(script, 'utf8'), text, 'nothing was written without the yes')
+}))
 
 test('the launcher\'s update reaches a Codex install in the folder its record names, whatever CODEX_HOME names, and keeps it there', () => {
   // A folder inside the home whose name starts with `..`, one outside it, and the usual one while CODEX_HOME names another.

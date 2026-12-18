@@ -95,7 +95,7 @@ test('the older-board update notice keeps the tag the person ran, and with no np
     writeFileSync(join(pkg, 'hooks', 'released.ts'), `export const RELEASED = [{ version: '0.0.1', board: ['${digest}'] }]\n`)
     const result = spawnSync(process.execPath, [entry, '--json', '--data-dir', data, '--lang', lang], { env: { ...f.env, AGENT_BOARD_TEST_PID: String(process.pid) }, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
     assert.ifError(result.error)
-    assert.match(result.stderr, /is from 0\.0\.1\. To update it, run: /, result.stderr)
+    assert.match(result.stderr, /is from 0\.0\.1\. To update it, run this in a terminal and answer y if it asks: /, result.stderr)
     return result.stderr
   }
   assert.deepEqual([...new Set(npxWords(notice([`${name}@next`])))], [`${name}@next`])
