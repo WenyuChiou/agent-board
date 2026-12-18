@@ -326,6 +326,21 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 // This is the only function that turns a path into message text.
 const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
+// Setup's records of the agents it installs that are folders (#2540): setup cannot read one, so every setup command stops on it,
+// `--update` included, and the step that helps is to move it away. Another record that cannot be read is named by setup itself.
+const folderRecords = root => {
+  try {
+    return readdirSync(root).sort().filter(name => /^install-.+\.json$/.test(name) && setupAgents.includes(name.slice(8, -5)) && isFolder(join(root, name))).map(name => join(root, name))
+  } catch { return [] }
+}
+// What names them: a sentence for the notice (`isFix` false), or the start of the doctor's fix, which goes before its command.
+const folderStep = (folders, isFix) => {
+  const list = folders.map(place).join(', ')
+  const one = folders.length === 1
+  return isFix
+    ? message(`Move ${list} out of the data folder, then run`, `先把 ${list} 移到別處，再執行`, `先把 ${list} 移到别处，再运行`)
+    : message(one ? `Setup cannot read its record ${list}, because a folder has that name. Move it out of the data folder first.` : `Setup cannot read its records ${list}, because folders have those names. Move them out of the data folder first.`, `setup 讀不了安裝紀錄 ${list}，因為同名的是資料夾。請先把${one ? '它' : '它們'}移到別處。`, `setup 读不了安装记录 ${list}，因为同名的是文件夹。请先把${one ? '它' : '它们'}移到别处。`)
+}
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
   const setupCmd = isRemove ? `npx ${spec} remove` : `npx ${spec} setup`
@@ -419,7 +434,12 @@ const releasedVersion = digest => {
 if (doctorScript?.path === installed) {
   let version
   try { version = releasedVersion(hash(doctorScript.text)) } catch {}
-  if (version && isNewer(DOCTOR_SINCE, version)) unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), 'agent-board setup --update')
+  if (version && isNewer(DOCTOR_SINCE, version)) {
+    // The update stops on a record that is a folder, so the one step is to move it (#2540). The records sit where the notice below looks.
+    const named = typeof prelude.codexRoot === 'string' ? resolve(prelude.codexRoot) : undefined
+    const folders = named === undefined ? [] : folderRecords(isFolder(named) ? named : dirname(installed))
+    unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), `${folders.length ? `${folderStep(folders, true)} ` : ''}agent-board setup --update`)
+  }
 }
 // --chat and --status read the board through the installed script, so on their own they skip
 // this comparison. With --json they read it as data, and the older-script guard covers them
@@ -445,6 +465,9 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         let agents = listed(root)
         // A moved data folder: the board script's own folder is where the board is now.
         if (!agents) { root = dirname(installed); agents = listed(root) ?? [] }
+        // A record that is a folder is no agent here: the update would stop on it, so the notice names the step that helps and
+        // the update is not started (#2540).
+        const folders = folderRecords(root)
         // One plan for what the update starts and what the notice prints: scripts/install-place.mjs (#1790).
         const record = agent => { try { return JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return undefined } }
         const plan = planUpdate(agents.map(agent => ({ agent, record: record(agent) })), root, { home, platform: process.platform, exists: isFolder })
@@ -458,13 +481,13 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
           : !agents.length ? message(` To update it, preview: ${shownLines}, then add --apply.`, `更新前先預覽：${shownLines}，再加上 --apply。`, `更新前先预览：${shownLines}，再加上 --apply。`)
             : lines.length === 1 ? message(` To update it, run: ${shownLines}`, `更新請執行：${shownLines}`, `更新请运行：${shownLines}`)
               : message(` Its records name more than one home. To update it, run each of these:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請逐一執行：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请逐个运行：\n  ${shownLines}`)
-        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。`) + tail
+        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。`) + (folders.length ? `${language === 'en' ? ' ' : ''}${folderStep(folders, false)}` : '') + tail
           + (gone ? `\n${message(`A recorded folder is gone: ${gone}.`, `安裝紀錄裡的資料夾不在了：${gone}。`, `安装记录里的文件夹不在了：${gone}。`)}` : '')
         // A person opening the board in a terminal gets the update itself, with setup's one question, in the install root
         // the script names (#1314). Declined or failed, the board still opens on the script that is there. Only opening
         // the board does this: stop, reports, hook events and management commands run as they are, with the notice (#1783).
         // The whole list must read as a board view (boardViews) (#1783), and the plan must have no reason against it (#1790).
-        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update') {
+        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update' && !folders.length) {
           // Setup plans before it prints, which can take seconds on a busy computer: the person hears at once (#2146).
           console.log(message('Checking update...', '正在檢查更新...', '正在检查更新...'))
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps

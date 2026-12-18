@@ -300,6 +300,7 @@ export const ZH_TW = {
   setupErrorMissingValue: 'agent-board：setup 有個選項後面沒有接值。--agent、--home、--data-dir 這類選項都要接一個值；請在選項後面補上，再執行一次 setup。',
   setupErrorConfig: (host: string): string => `agent-board：setup 讀不懂或無法安全更新 ${host} 的設定，所以保持原樣。請修正或移開該 agent 的設定檔，再執行一次 setup。`,
   setupErrorRecord: (file: string): string => `agent-board：setup 讀不懂自己先前留下的安裝紀錄 ${file}，所以保持原樣。請把這個檔案從 setup 存放資料的資料夾移到別處，再執行一次 setup。`,
+  setupErrorRecordFolder: (file: string): string => `agent-board：setup 讀不了自己先前留下的安裝紀錄 ${file}，因為同名的是一個資料夾，所以保持原樣。請把那個資料夾從 setup 存放資料的資料夾移到別處，再執行一次 setup。`,
   setupErrorConnectRecord: 'agent-board：setup 讀不懂 ~/.agent-board/legacy-connect.json，沒有改動任何東西。請把這個檔案和 ~/.agent-board/legacy-connect-authority（若有）移出 ~/.agent-board，再到 Claude Code 執行 /progress connect。',
   setupErrorConflict: (host: string): string => `agent-board：setup 無法安全更新 ${host} 的部分檔案，所以沒有改動任何東西。請不加 --apply 再執行一次 setup，看「conflicts」列出的檔案，再修正或移開它們。`,
   setupErrorUnsafePath: 'agent-board：setup 需要的某個路徑含有引號、反引號、$ 或 % 字元，無法寫入它的 hook 命令。請用 --data-dir 把 setup 存放資料的資料夾改到別處，再執行一次 setup。',

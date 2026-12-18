@@ -218,11 +218,16 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // write fails, the records already moved get their own bytes back, so setup's removal still takes the old script.
   // A setup record that cannot be read may be the only one naming setup's script, which then stays on its older build.
   if (!remove) for (const file of setupUnreadable) warn(`unreadable:${file}`, { message: 'connectBoardReadFailed', args: [file] })
+  // The plugin's own board can be setup's script: with the progress file in setup's data folder both are one file (#2538).
+  // It takes the same update; the plugin never records it as its own, since a write here is not a generated one.
   if (!remove) for (const file of setupBoards) {
-    if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
+    if (!existsSync(file)) continue
     let isReading = true
     let current = file
     const moved: [string, string][] = []
+    // The record being written: one whose rename landed before the error (the connect state failed to save right after)
+    // already names the new bytes, so it is moved too and gets its own bytes back with the others (#2538).
+    let writing: readonly [string, string, string] | null = null
     let landing: string | null = null
     try {
       const before = readLocal(file)
@@ -230,13 +235,20 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       const after = setupBoardUpdate(before, folder, bundle, isWin)
       const records = after === null || after === before ? [] : localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
         current = record
-        const text = readLocal(record)
+        // Read as bytes that must be valid UTF-8: a byte that is not would come back as U+FFFD and be written into the record (#2554).
+        const text = transaction.readStrict(record)
         return [record, text, setupRecordUpdate(text, file, sha256(before), sha256(after), isWin)] as const
       })
       isReading = false
       if (after === null || records.some(([, , update]) => update === null)) warn(`setupBoardKept:${file}`, { message: 'connectSetupBoardKept', args: [file] })
       else if (after !== before) {
-        for (const [record, text, update] of records) if (update !== undefined) { current = record; writeFile(record, update); moved.push([record, text]) }
+        for (const [record, text, update] of records) if (update !== undefined) {
+          current = record
+          writing = [record, text, update]
+          writeFile(record, update)
+          writing = null
+          moved.push([record, text])
+        }
         current = file
         landing = after
         writeFile(file, after)
@@ -245,6 +257,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
       if (isReading) warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
       else warn(`writeFailed:${current}`, { message: 'connectBoardFailed', args: [current] })
+      if (writing !== null && readMaybe(writing[0]) === writing[2]) moved.push([writing[0], writing[1]])
       // A script write that landed before the error (saving the connect state after it failed) keeps the records on its
       // bytes; a script that cannot be read is taken as not landed (#2442).
       if (landing === null || readMaybe(file) !== landing) for (const [record, text] of moved.reverse()) try { writeFile(record, text) } catch (undo) {

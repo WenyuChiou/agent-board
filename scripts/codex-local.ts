@@ -672,6 +672,7 @@ export const setupFailure = (error: unknown, agent: string, s: Strings): { code:
   const record = typeof detail?.record === 'string' && /^install-[a-z]+(?:-sidecar)?\.json$/.test(detail.record) ? detail.record : 'install-*.json'
   const message = code === 'MISSING_ARGUMENT' ? s.setupErrorMissingValue
     : code === 'INVALID_INSTALL_RECORD' ? s.setupErrorRecord(record)
+    : code === 'INSTALL_RECORD_IS_FOLDER' ? s.setupErrorRecordFolder(record)
     : code === 'INVALID_CONNECT_RECORD' ? s.setupErrorConnectRecord
     : code === 'INSTALL_CONFLICT' ? s.setupErrorConflict(host)
     : code === 'UNSAFE_COMMAND_PATH' ? s.setupErrorUnsafePath
@@ -860,6 +861,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       return record
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof Error && error.message === 'INVALID_JSON_OBJECT') throw Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: basename(file) })
+      // A folder with a record's name stops setup the same way, another agent's record too, and is named (#2540).
+      if (isInstallRun && (error as { code?: unknown } | null)?.code === 'EISDIR') throw Object.assign(new Error('INSTALL_RECORD_IS_FOLDER'), { record: basename(file) })
       throw error
     }
   }
