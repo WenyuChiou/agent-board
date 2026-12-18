@@ -40,6 +40,7 @@ import {
   cutEntries,
 } from './blocks'
 import type { ConfirmedTask, ConfirmRef } from './blocks'
+import { blockBody, holdsArchivedBody } from './archived-block'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
 import { isSharedLockStuck, lockOwnerOf } from './lock-state'
 import type { LockOwnerState } from './lock-state'
@@ -1894,15 +1895,29 @@ const rewrite = async (
   return wrote
 }
 
+// Whether an archive file already holds this block (#2548): this month's and last month's, every part, since a press made
+// just before midnight is read after it. A file that cannot be read says nothing, and the block is written.
+const isArchivedBlock = async ($: EngineInterface, path: string, mirror: ProgressMirror, s: Strings): Promise<boolean> => {
+  const at = await $.clock.now()
+  const body = blockBody(mirror, s)
+  for (const month of [at, previousMonth(at)]) {
+    for (const part of await partsOf($, archivePath(path, month))) {
+      if (holdsArchivedBody(await readText($, part).catch(() => ''), body)) return true
+    }
+  }
+  return false
+}
+
 // This session's block, written over whatever is there now, and kept when another session
 // writes its own block in between.
 const writeMine = async ($: EngineInterface): Promise<void> => {
   const mirror = await read($, mine)
   if (mirror === null || mirror.isRun === true) return
   const s = await wordsOf($)
+  const path = await progressPath($)
   await rewrite(
     $,
-    await progressPath($),
+    path,
     async before => {
       // Zero bytes from a file the last poll saw with content is most likely another write
       // caught half-way: look again rather than write a file holding only this block.
@@ -1910,7 +1925,11 @@ const writeMine = async ($: EngineInterface): Promise<void> => {
         await poll($)
         return AGAIN
       }
-      return mirror.tasks.length === 0 ? removeAutoBlock(before, mirror) : upsertAutoBlock(before, mirror, s)
+      if (mirror.tasks.length === 0) return removeAutoBlock(before, mirror)
+      // The board archived this finished block while the session was open (#2548): what is written now is that very block
+      // with a newer updated time, so it stays archived. Any changed line is a new block and is written as before.
+      if (extractAutoBlock(before, mirror) === null && await isArchivedBlock($, path, mirror, s)) return null
+      return upsertAutoBlock(before, mirror, s)
     },
     (check, after) => extractAutoBlock(check, mirror) === extractAutoBlock(after, mirror),
   )
