@@ -94,7 +94,7 @@ import type { ListedTask } from './mirror'
 import { baseName, doneKey, isTaskComplete, parseProgress, progressTail, STALE_MS } from './parse'
 import { othersNote, sessionPushNote } from './others'
 import type { AgentClaim } from './session-liveness'
-import { claimOfSessionRecords, goneBlocks, hostHashOf, withoutProcessIdentity } from './session-liveness'
+import { claimOfSessionRecords, goneBlocks, hostHashOf, turnClaim, withoutProcessIdentity } from './session-liveness'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardRun } from './board-commands'
 import { guardViewStep, peekInbox, redact, turnsFor } from './board'
@@ -2265,9 +2265,11 @@ const sessionRecordClaim = async ($: EngineInterface): Promise<AgentClaim | null
 // (above), else, where a worker does have a `process`, its pid and `performance.timeOrigin`. A
 // missing global, record or name leaves the session without an identity, so it keeps the 12 h
 // backstop; nothing here throws.
-const agentIdentity = async ($: EngineInterface): Promise<AgentClaim | null> => {
-  const recorded = await sessionRecordClaim($).catch(() => null)
-  if (recorded !== null) return recorded
+const agentIdentity = async ($: EngineInterface): Promise<AgentClaim | null> =>
+  (await sessionRecordClaim($).catch(() => null)) ?? workerClaim($)
+
+// The worker's own process, where the worker has a `process` (Claude Code's has none).
+const workerClaim = async ($: EngineInterface): Promise<AgentClaim | null> => {
   const pid = typeof process !== 'undefined' && typeof process.pid === 'number' && Number.isSafeInteger(process.pid) && process.pid > 0 ? process.pid : null
   if (pid === null) return null
   const host = await readingHostHash($)
@@ -4845,7 +4847,8 @@ export const register: Register = (on, options) => {
     // names a process, only a record changes it: no readable record keeps what the block names, rather
     // than the worker's own process standing in for it until a record reads again.
     if (mirror !== null && (mirror.agent || 'claude') === 'claude') {
-      const identity = await (mirror.agentPid === undefined ? agentIdentity($) : sessionRecordClaim($)).catch(() => null)
+      const recorded = await sessionRecordClaim($).catch(() => null)
+      const identity = turnClaim(mirror.agentPid, recorded, recorded === null && mirror.agentPid === undefined ? await workerClaim($).catch(() => null) : null)
       if (identity !== null && (identity.pid !== mirror.agentPid || identity.started !== mirror.agentStarted || identity.host !== mirror.host)) {
         await saveMine($, one => withAgentIdentity(one, identity), true).catch(() => undefined)
         mirror = await read($, mine)

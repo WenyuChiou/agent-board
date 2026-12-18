@@ -106,8 +106,8 @@ test('a session whose own process record is gone at the next turn takes the reco
   expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
 })
 
-// A record that cannot be read at a later turn is no reason to put anything else in its place (#2550). A regression guard:
-// the kit's worker has no `process` (like Claude Code's), so the fallback to the worker's own process cannot run here.
+// A record that cannot be read at a later turn is no reason to put anything else in its place (#2550). The kit's worker has no
+// `process`, like Claude Code's, so this guards the wiring; the rule for a worker that has one is turnClaim's Node test.
 test('a session whose record cannot be read at a later turn keeps the process its block names (#2550)', async ($, on) => {
   const world = worldOf()
   world.files.set(RECORD, recordOf())

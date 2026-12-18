@@ -170,6 +170,12 @@ export const claimOfSessionRecords = (texts: readonly string[], sessionId: strin
   return { pid: best.pid, ...(best.started === undefined ? {} : { started: best.started }), host: sha256(best.domain.toLowerCase()) }
 }
 
+// Which process a Claude Code block names once a turn starts (#2550): the session's own record when one reads. With none, a
+// block that already names a process keeps it (null: leave the block as it is), and only a block that names none takes the
+// worker's own process, where a worker has one. Claude Code's worker has none, so there a record is the only source.
+export const turnClaim = (named: number | undefined, recorded: AgentClaim | null, own: AgentClaim | null): AgentClaim | null =>
+  recorded ?? (named === undefined ? own : null)
+
 // Process identity (pid, start time, host hash) belongs only in the person's
 // own progress file (#1092, PM Q3): every stored or transmitted copy drops
 // it — the question ledger, the plugin's stored mirror, the completion

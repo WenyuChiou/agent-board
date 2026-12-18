@@ -987,6 +987,18 @@ test('a Claude Code session record names the session\'s process with its start t
   assert.equal(linux?.pid, 4242)
 })
 
+test('a block that names a process keeps it at a turn whose record cannot be read, and only a block that names none takes the worker\'s own process (#2550)', async () => {
+  const { turnClaim } = await import('../hooks/session-liveness.ts')
+  const host = createHash('sha256').update('win32:synthetic-pc').digest('hex')
+  const recorded = { pid: 5252, started: 1797492698803, host }
+  const own = { pid: 31337, started: 1797492699000, host }
+  assert.deepEqual(turnClaim(4242, recorded, own), recorded)
+  assert.equal(turnClaim(4242, null, own), null)
+  assert.deepEqual(turnClaim(undefined, recorded, own), recorded)
+  assert.deepEqual(turnClaim(undefined, null, own), own)
+  assert.equal(turnClaim(undefined, null, null), null)
+})
+
 test('a Claude Code session record is no claim for another session, the desktop app, or a bad pid (#2550)', async () => {
   const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
   for (const text of [
