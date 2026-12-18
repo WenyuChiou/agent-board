@@ -238,14 +238,15 @@ export const withAgentPrompts = (mirror: ProgressMirror | undefined, values: rea
   return result
 }
 
-// Whether the log says a user-role message holds the person's own words. A newer Codex marks where each part of a
-// message came from (`content_item_metadata[].provenance.type`: `user`, `skills`, `agents_md`, `harness`); a message with
-// no part of the person's own is the agent's. A log with no marks says nothing, and INJECTED_MESSAGE reads the words.
-const isPersonsMessage = (message: Record<string, unknown>): boolean => {
+// Who the log says wrote a user-role message. A newer Codex marks where each part of a message came from
+// (`content_item_metadata[].provenance.type`: `user`, `skills`, `agents_md`, `harness`): a message with a part of the person's
+// own is the person's, one with none is the agent's. A log with no marks says nothing, and only then do the words decide
+// (INJECTED_MESSAGE): a person's own message may start like one of those wrappers.
+const markedWriter = (message: Record<string, unknown>): 'person' | 'agent' | undefined => {
   const marks = (message.internal_chat_message_metadata_passthrough as Record<string, unknown> | undefined)?.content_item_metadata
-  if (!Array.isArray(marks) || marks.length === 0) return true
+  if (!Array.isArray(marks) || marks.length === 0) return undefined
 
-  return marks.some(mark => (mark as { provenance?: { type?: unknown } } | null)?.provenance?.type === 'user')
+  return marks.some(mark => (mark as { provenance?: { type?: unknown } } | null)?.provenance?.type === 'user') ? 'person' : 'agent'
 }
 
 // What the agents that write no marks put in a user-role message on their own: the skill selected with `$name`, the
@@ -277,7 +278,10 @@ const logEntry = (line: string): LogEntry | null => {
   const words = text(inner.content ?? inner.text ?? record.content ?? record.text)
   // A user-role message the agent put there itself is no request: Codex writes the selected skill's whole text, its
   // AGENTS.md and the folder it runs in into the log as user messages, and the last of them would read as the request.
-  if (/^user$/i.test(role) && (!isPersonsMessage(inner) || INJECTED_MESSAGE.test(words))) return null
+  if (/^user$/i.test(role)) {
+    const writer = markedWriter(inner)
+    if (writer === 'agent' || (writer === undefined && INJECTED_MESSAGE.test(words))) return null
+  }
 
   return { role, words, isChunk: false }
 }

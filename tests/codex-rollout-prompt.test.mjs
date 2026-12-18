@@ -73,3 +73,9 @@ test('Codex: a request typed alongside the selected skill is still the request',
   const log = rollout({ marks: true, request: '$agent-board and tell me what needs me', extra: [message('user', SKILL_TEXT, 'skills')], reply: 'Nothing needs you.' })
   assert.equal(transcriptTail(log).prompt, '$agent-board and tell me what needs me')
 })
+
+test('Codex: a request the person typed that starts like a skill wrapper is still the request, in a log that marks each message', () => {
+  const request = '<skill> in my notes.md: what does that tag do?'
+  const log = rollout({ marks: true, request, reply: 'It marks a skill block.' })
+  assert.equal(transcriptTail(log).prompt, request)
+})
