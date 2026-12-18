@@ -1499,3 +1499,63 @@ test('#2539 (round 3): a block with a step before any heading names all its open
     assert.equal(pressed.json().note, 'Archived 2 tasks. “Open piece” was still open and went with its session.')
   } finally { await board.close() }
 })
+
+// #2548: each archive the board makes notes the session and a hash of the block it took out, in one small file beside progress.md,
+// so the plugin does not write that session's same finished block again; Undo takes the note out.
+const notesFile = board => join(board.dir, 'progress-archived-sessions.json')
+const notesOf = board => (existsSync(notesFile(board)) ? JSON.parse(readFileSync(notesFile(board), 'utf8')).notes : [])
+const finished = (session, title) => `<!-- auto session=${session} agent=claude state=done updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n<!-- /auto session=${session} -->\n`
+
+test('#2548: a bulk archive notes each session block it took out, and its Undo takes the notes out', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n${finished('a1110002', 'Alpha two')}\n`)
+  try {
+    const shown = await finishedRows(board, 'Alpha one', 'Alpha two')
+    assert.equal(shown.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: shown })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.deepEqual(notesOf(board).map(note => note.session).sort(), ['a1110001', 'a1110002'])
+    assert.ok(notesOf(board).every(note => /^[0-9a-f]{64}$/.test(note.hash) && note.at === NOW))
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.deepEqual(notesOf(board), [])
+  } finally { await board.close() }
+})
+
+test('#2548: a row’s Archive notes the session block it took out, and its Undo takes the note out', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n${finished('a1110002', 'Alpha two')}\n`)
+  try {
+    const [row] = await finishedRows(board, 'Alpha one')
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.deepEqual(notesOf(board).map(note => note.session), ['a1110001'])
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.deepEqual(notesOf(board), [])
+  } finally { await board.close() }
+})
+
+test('#2548: Archive now notes the session blocks it took out', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n## beta\n${finished('b2220001', 'Beta one')}\n`)
+  try {
+    const pressed = await board.call('POST', '/api/tidy', {})
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Alpha one'))
+    assert.deepEqual(notesOf(board).map(note => note.session).sort(), ['a1110001', 'b2220001'])
+  } finally { await board.close() }
+})
+
+test('#2548: a note beyond ninety days or past the newest 200 drops out when another is added', { timeout: 40_000 }, async () => {
+  const old = { session: 'dead0001', hash: 'x', at: NOW - 91 * 86_400_000 }
+  const recent = Array.from({ length: 200 }, (_, at) => ({ session: `keep${String(at).padStart(4, '0')}`, hash: 'y', at: NOW - 1000 }))
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n`)
+  try {
+    writeFileSync(notesFile(board), JSON.stringify({ version: 1, notes: [old, ...recent] }))
+    const pressed = await board.call('POST', '/api/tidy', {})
+    assert.equal(pressed.status, 200, pressed.body)
+    const notes = notesOf(board)
+    assert.equal(notes.length, 200)
+    assert.ok(!notes.some(note => note.session === 'dead0001'))
+    assert.equal(notes.at(-1).session, 'a1110001')
+    assert.ok(!notes.some(note => note.session === 'keep0000'), 'the oldest of the 200 stayed')
+  } finally { await board.close() }
+})

@@ -29,6 +29,7 @@ import type { BarStyle } from '../hooks/progress-bar'
 import { archivableAsking, blockHeading, countManualDone, isBlockArchivable, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
+import { addNotes, archivedBlocksOf, archivedNotesPath, dropNotes, parseNotes, renderNotes, undoneBlocksOf } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer } from './board-serve'
@@ -1773,7 +1774,12 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
     // Undo puts back the pass that is written: its rows, and the entries of exactly those rows.
     if (taken.entries.length > 0) lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...taken.entries] }
     return taken.text
-  }, () => { isReplaced = true; onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
+  }, () => {
+    isReplaced = true
+    onReplaced?.()
+    // Noted at once after the replace, so the session's own write meanwhile (#2548) finds the note with the block gone.
+    if (lastCapture !== null) { noteArchivedBlocks(lastCapture.before, lastCapture.after, now); onArchived?.(lastCapture) }
+  })
 
   if (wrote !== null && didRemove && isRegularFile(pendingFile)) {
     try {
@@ -1786,6 +1792,15 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
   }
 
   return wrote === null ? null : [...archived.values()].reduce((sum, one) => sum + one, 0)
+}
+
+// The note of each session block an archive write took out, so that session's next write of the same block is not made
+// (#2548). The archive is written already: a note that cannot be saved only lets the block come back.
+const noteArchivedBlocks = (before: string, after: string, now: number): void => {
+  try {
+    const added = archivedBlocksOf(before, after)
+    if (added.length > 0) rewrite(archivedNotesPath(path), past => renderNotes(addNotes(parseNotes(past), added, now)))
+  } catch {}
 }
 
 // How long ago the hidden list was written; 0 when that cannot be told, so a list that is not
@@ -1853,6 +1868,13 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
     } catch { return failStage(isReplaced ? 'done' : 'archive') }
   } else if (record.kind === 'done' && record.journalFile !== undefined && record.journalLines.length > 0) {
     try { undoJournal(new Map(record.journalLines), record.journalFile, writes) } catch { return failStage('journal') }
+  }
+  // The undone block is on the board again: the session's write of it is a write like any other.
+  if (record.kind === 'archive') {
+    try {
+      const gone = undoneBlocksOf(record)
+      if (gone.length > 0) rewrite(archivedNotesPath(path), past => renderNotes(dropNotes(parseNotes(past), gone)))
+    } catch {}
   }
   try { view() } catch {}
   return { ok: true, note: s.undoneOne(entry.label ?? record.title) }

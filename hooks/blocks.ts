@@ -57,7 +57,7 @@ const cleanProject = (project: string): string => project.replace(/<!--|-->/g, '
 // A `##` heading the mod writes, for a folder name (Linux allows `<!--` in one) or a project
 // typed into a quick add. A leading `#` stays (`## #work` reads back as `#work`), and a name
 // left with nothing goes under the uncategorized heading rather than a `## ` the reader skips.
-const headingOf = (project: string, s: Strings): string => cleanProject(project) || s.uncategorized
+export const headingOf = (project: string, s: Strings): string => cleanProject(project) || s.uncategorized
 
 // The section a project's heading starts, by the cleaned name, else by the name as an earlier
 // version wrote it (`## a-->b`), so a second heading is not added beside it.
