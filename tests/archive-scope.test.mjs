@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
 } })
 
-const { scanBlocks, takeManualDone, linesOf } = await import('../hooks/blocks.ts')
+const { scanBlocks, takeManualDone, takeTasks, linesOf } = await import('../hooks/blocks.ts')
 
 const NOW = Date.parse('2026-12-10T12:00:00Z')
 const REGION = [
@@ -1051,4 +1051,156 @@ test('#2539: the notice about tasks that went with their session reads in all th
   }
   assert.match(STRINGS['zh-TW'].archiveAlongOpen(['甲']), /「甲」還沒做完/)
   assert.match(STRINGS['zh-CN'].archiveAlongOpen(['甲']), /「甲」还没做完/)
+})
+
+// #2539 (round 3): which task a row of the press names is the one takeTask resolved for it, so a twin that shares a session id,
+// a hand-kept task inside a block, and a block with a step before its heading are each told as the file went.
+const stamp = (session, resume, updated, body, state = 'ended') => `<!-- auto session=${session} agent=codex${resume === null ? '' : ` resume=${resume}`} state=${state} updated=${updated} -->\n${body}\n<!-- /auto session=${session} -->`
+const rowsByKey = async board => {
+  const model = (await board.call('GET', '/api/board?shelves=all')).json().model
+  const all = [...model.groups.flatMap(group => group.rows), ...model.finished, ...model.recent, ...model.stopped]
+  return key => { const row = all.find(one => one.key === key); assert.ok(row && row.canArchive, `${key}: ${JSON.stringify(all.map(one => one.key))}`); return { key: row.key, fp: row.fp } }
+}
+const pressKeys = async (board, ...keys) => {
+  const row = await rowsByKey(board)
+  return board.call('POST', '/api/archive-shown', { rows: keys.map(row) })
+}
+const TWIN_OLDER = stamp('aa112233', 'tok-twin-9', '2026-12-10T11:45:00Z', '### Twin task\n- [x] First twin step\n- [ ] Open twin')
+const TWIN_NEWER = stamp('aa112233', 'tok-twin-9', '2026-12-10T11:50:00Z', '### Twin task\n- [x] First twin step\n- [x] Second twin step')
+const SAME_ID = `# Progress\n\n## beta\n${TWIN_OLDER}\n\n${TWIN_NEWER}\n`
+
+test('#2539 (round 3): two blocks with one session id, the newer pressed and the older swept: the older block\'s open first task is named', { timeout: 40_000 }, async () => {
+  const board = await startBoard(SAME_ID)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Twin task')
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().note, 'Archived 2 tasks. “Twin task” was still open and went with its session.')
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Twin'), readFileSync(board.path, 'utf8'))
+  } finally { await board.close() }
+})
+
+// The page folds blocks that share an agent and a resume id into one row, so a press names the newer one; takeTasks is asked
+// directly for the cases a page cannot send, where each block of the pair is a row of the same press.
+const headingsOf = text => linesOf(text).flatMap((line, at) => (line === '### Twin task' ? [at] : []))
+const twinRef = line => ({ project: 'beta', title: 'Twin task', line, session: 'aa112233' })
+const pressedBy = order => {
+  const [older, newer] = headingsOf(SAME_ID)
+  const got = takeTasks(SAME_ID, order.map(which => twinRef(which === 'older' ? older : newer)), NOW)
+  return { got, older, newer }
+}
+
+test('#2539 (round 3): the same pair with both rows pressed has both first tasks as pressed, whichever row comes first', () => {
+  for (const order of [['older', 'newer'], ['newer', 'older']]) {
+    const { got, older, newer } = pressedBy(order)
+    assert.deepEqual([...got.pressed].sort((a, b) => a - b), [older, newer], order.join())
+    assert.equal(got.spans.length, 2, order.join())
+    assert.equal(got.taken.length, 2, order.join())
+    assert.ok(!got.text.includes('Twin'), got.text)
+  }
+})
+
+test('#2539 (round 3): a newer block pressed alone has only its own heading as pressed, the older twin it swept is not', () => {
+  const { got, newer } = pressedBy(['newer'])
+  assert.deepEqual(got.pressed, [newer])
+  assert.equal(got.spans.length, 2)
+})
+
+test('#2539 (round 3): two blocks with one session id and no resume id are two rows, and pressing both counts both and names nothing', { timeout: 40_000 }, async () => {
+  const older = stamp('aa112233', null, '2026-12-10T11:45:00Z', '### Twin older\n- [x] a\n- [ ] Open twin')
+  const newer = stamp('aa112233', null, '2026-12-10T11:50:00Z', '### Twin newer\n- [x] a')
+  for (const order of [['Twin older', 'Twin newer'], ['Twin newer', 'Twin older']]) {
+    const board = await startBoard(`# Progress\n\n## beta\n${older}\n\n${newer}\n`)
+    try {
+      const pressed = await pressKeys(board, ...order.map(title => `row:beta::${title}`))
+      assert.equal(pressed.status, 200, pressed.body)
+      assert.equal(pressed.json().note, 'Archived 2 tasks.', order.join())
+    } finally { await board.close() }
+  }
+})
+
+test('#2539 (round 3): a twin with another session id but the same agent and resume id, swept by the pressed row, has its first task named', { timeout: 40_000 }, async () => {
+  const older = stamp('cc778899', 'tok-twin-8', '2026-12-10T11:45:00Z', '### Twin older\n- [x] a\n- [ ] still open')
+  const newer = stamp('dd001122', 'tok-twin-8', '2026-12-10T11:50:00Z', '### Twin newer\n- [x] a\n- [x] b')
+  const board = await startBoard(`# Progress\n\n## beta\n${older}\n\n${newer}\n`)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Twin newer')
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().note, 'Archived 2 tasks. “Twin older” was still open and went with its session.')
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a pressed block that holds a later hand-kept open task names that task, and not the block\'s own', { timeout: 40_000 }, async () => {
+  const block = stamp('ee334455', null, '2026-12-10T11:50:00Z', '### Own piece\n- [x] a\n- [ ] own open step\n### Later open\n- [ ] later step')
+  const board = await startBoard(`# Progress\n\n## beta\n${block}\n`)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Own piece')
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().note, 'Archived 2 tasks. “Later open” was still open and went with its session.')
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a hand-kept row pressed together with its block, which leaves, is never told it was not archived', { timeout: 40_000 }, async () => {
+  const block = stamp('ee334455', null, '2026-12-10T11:50:00Z', '### Own piece\n- [x] a\n### Kept inside\n- [x] b')
+  const board = await startBoard(`# Progress\n\n## beta\n${block}\n`)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Own piece', 'row:beta::Kept inside')
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().note, 'Archived 2 tasks.')
+    assert.doesNotMatch(pressed.json().note, /not archived/)
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a hand-kept row alone in an ended block that stays is told to archive the session', { timeout: 40_000 }, async () => {
+  const { STRINGS } = await import('../hooks/strings.ts')
+  const block = stamp('ee334455', null, '2026-12-10T11:50:00Z', '### Own piece\n- [x] a\n### Kept inside\n- [x] b')
+  const board = await startBoard(`# Progress\n\n## beta\n${block}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const pressed = await pressKeys(board, 'row:beta::Kept inside')
+    assert.equal(pressed.status, 409, pressed.body)
+    assert.equal(pressed.json().note, `“Kept inside” was not archived: ${STRINGS.en.archiveInBlock}`)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a hand-kept row alone in a block whose session is working now is told to wait', { timeout: 40_000 }, async () => {
+  const { STRINGS } = await import('../hooks/strings.ts')
+  const block = stamp('ee334455', null, '2026-12-10T11:59:30Z', '### Own piece\n- [~] a\n### Kept inside\n- [x] b', 'working')
+  const board = await startBoard(`# Progress\n\n## beta\n${block}\n`)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Kept inside')
+    assert.equal(pressed.status, 409, pressed.body)
+    assert.equal(pressed.json().note, `“Kept inside” was not archived: ${STRINGS.en.archiveInLiveBlock}`)
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a hand-kept row alone in an older twin that still looks live is told to archive the session, as that session\'s own row would', { timeout: 40_000 }, async () => {
+  const { STRINGS } = await import('../hooks/strings.ts')
+  const older = stamp('ff556677', 'tok-twin-7', '2026-12-10T11:59:00Z', '### Old runner\n- [~] a\n### Kept inside\n- [x] b', 'working')
+  const newer = stamp('ff889900', 'tok-twin-7', '2026-12-10T11:59:50Z', '### New runner\n- [~] a', 'working')
+  const board = await startBoard(`# Progress\n\n## beta\n${older}\n\n${newer}\n`)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Kept inside')
+    assert.equal(pressed.status, 409, pressed.body)
+    assert.equal(pressed.json().note, `“Kept inside” was not archived: ${STRINGS.en.archiveInBlock}`)
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a plain hand-kept task outside any block moves alone, with nothing named as gone along', { timeout: 40_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## beta\n### Plain done\n- [x] a\n')
+  try {
+    const pressed = await pressKeys(board, 'row:beta::Plain done')
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().note, 'Archived 1 task.')
+  } finally { await board.close() }
+})
+
+test('#2539 (round 3): a block with a step before any heading names all its open tasks as gone along', { timeout: 40_000 }, async () => {
+  const block = stamp('ee334455', null, '2026-12-10T11:50:00Z', '- [x] loose step first\n### Open piece\n- [ ] b\n### Headed piece\n- [x] a')
+  const board = await startBoard(`# Progress\n\n## beta\n${block}\n`)
+  try {
+    const pressed = await pressKeys(board, 'row:beta::(unnamed)')
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.equal(pressed.json().note, 'Archived 2 tasks. “Open piece” was still open and went with its session.')
+  } finally { await board.close() }
 })

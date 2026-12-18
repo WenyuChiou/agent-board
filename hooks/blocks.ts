@@ -937,6 +937,9 @@ export type TakenMany = {
   taken: TaskRef[]
   refused: TaskRef[]
   missed: TaskRef[]
+  // The heading line of each taken row's own span (#2539): a session's block heading, a hand-kept task's first line. A twin
+  // swept along with a row is not here, unless another row of the press names it.
+  pressed: number[]
 }
 
 export const takeTasks = (
@@ -958,6 +961,8 @@ export const takeTasks = (
   const taken: TaskRef[] = []
   const refused: TaskRef[] = []
   const missed: TaskRef[] = []
+  const pressed: number[] = []
+  const seen = seenOf(lines)
   const known = new Set<string>()
   for (const ref of refs) {
     if (skip(ref)) { refused.push(ref); continue }
@@ -979,6 +984,11 @@ export const takeTasks = (
     const leaving = [...spans, ...named]
     if (!readsAsBefore(lines, index => leaving.some(span => index >= span.start && index <= span.end))) { missed.push(ref); continue }
     taken.push(ref)
+    // The row's own span is the one takeTask resolved for it, whether or not a twin pressed before it swept it already.
+    if (span !== undefined) {
+      const own = ref.session === null ? span.start : blockHeading(seen, span)
+      if (own >= 0) pressed.push(own)
+    }
     named.forEach((span, at) => {
       const id = `${span.start}:${span.end}`
       if (known.has(id)) return
@@ -993,7 +1003,7 @@ export const takeTasks = (
     })
   }
 
-  return { text: spans.length === 0 ? text : removeSpans(text, spans), entries, spans, owners, taken, refused, missed }
+  return { text: spans.length === 0 ? text : removeSpans(text, spans), entries, spans, owners, taken, refused, missed, pressed }
 }
 
 // A quick add from the pane: a hand-kept task at the end of its project's section (made
