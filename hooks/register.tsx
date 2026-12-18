@@ -40,6 +40,8 @@ import {
   cutEntries,
 } from './blocks'
 import type { ConfirmedTask, ConfirmRef } from './blocks'
+import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, dropOwnNotes, hasNote } from './archived-block'
+import type { NoteKey } from './archived-block'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
 import { isSharedLockStuck, lockOwnerOf } from './lock-state'
 import type { LockOwnerState } from './lock-state'
@@ -1894,15 +1896,58 @@ const rewrite = async (
   return wrote
 }
 
+// Whether the board archived this very block for this session (#2548), by the note it keeps beside progress.md. A note that
+// cannot be read says nothing, and the block is written.
+const isArchivedBlock = async ($: EngineInterface, path: string, mirror: ProgressMirror, s: Strings): Promise<boolean> => {
+  try {
+    return hasNote(await readText($, archivedNotesPath(path)), mirror, s)
+  } catch {
+    return false
+  }
+}
+
+// A change to the note file, read again just before it is written and made again over the new text when the board's own script
+// (or another session) wrote it meanwhile, so neither one's note is lost. The file has no lock the pane can take (the board's
+// lock covers progress.md and its journals only): what is left is a write landing between the last read and the write itself.
+// A file that cannot be read, or that `change` leaves as it is (null), is not written, and a failure here is never an error:
+// the block only comes back, as it did before this fix.
+const changeNotes = async ($: EngineInterface, path: string, change: (text: string) => string | null): Promise<void> => {
+  try {
+    await rewrite($, archivedNotesPath(path), before => change(before))
+  } catch {}
+}
+
+// The note of each session block an archive write is about to take out, saved where the archive entry is appended and before
+// progress.md is replaced: the session's write in between finds the block still there and its note already made (#2548).
+const noteArchivedBlocks = (added: readonly NoteKey[], $: EngineInterface, path: string, at: number): Promise<void> =>
+  added.length === 0 ? Promise.resolve() : changeNotes($, path, text => addNotes(text, added, at))
+
+// The replace did not happen: the blocks are still on the board, so their notes go again.
+const dropArchivedNotes = (added: readonly NoteKey[], $: EngineInterface, path: string): Promise<void> =>
+  added.length === 0 ? Promise.resolve() : changeNotes($, path, text => dropNotes(text, added))
+
+// The archive entry is made, the note is made, then progress.md is replaced (what `write` does); a write that fails takes the note back.
+const replaceNoted = async ($: EngineInterface, path: string, before: string, after: string, at: number, write: () => Promise<void>): Promise<void> => {
+  const added = archivedNotesOf(before, after)
+  await noteArchivedBlocks(added, $, path, at)
+  try {
+    await write()
+  } catch (error) {
+    await dropArchivedNotes(added, $, path)
+    throw error
+  }
+}
+
 // This session's block, written over whatever is there now, and kept when another session
 // writes its own block in between.
 const writeMine = async ($: EngineInterface): Promise<void> => {
   const mirror = await read($, mine)
   if (mirror === null || mirror.isRun === true) return
   const s = await wordsOf($)
-  await rewrite(
+  const path = await progressPath($)
+  const wrote = await rewrite(
     $,
-    await progressPath($),
+    path,
     async before => {
       // Zero bytes from a file the last poll saw with content is most likely another write
       // caught half-way: look again rather than write a file holding only this block.
@@ -1910,10 +1955,16 @@ const writeMine = async ($: EngineInterface): Promise<void> => {
         await poll($)
         return AGAIN
       }
-      return mirror.tasks.length === 0 ? removeAutoBlock(before, mirror) : upsertAutoBlock(before, mirror, s)
+      if (mirror.tasks.length === 0) return removeAutoBlock(before, mirror)
+      // The board archived this finished block while the session was open (#2548): what is written now is that very block
+      // with a newer updated time, so it stays archived. Any changed line is a new block and is written as before.
+      if (extractAutoBlock(before, mirror) === null && await isArchivedBlock($, path, mirror, s)) return null
+      return upsertAutoBlock(before, mirror, s)
     },
     (check, after) => extractAutoBlock(check, mirror) === extractAutoBlock(after, mirror),
   )
+  // The session wrote a block that differs from the one the board archived: that note has done its work (#2548).
+  if (wrote !== null && await $.fs.exists(archivedNotesPath(path)).catch(() => false)) await changeNotes($, path, text => dropOwnNotes(text, mirror, s))
   await poll($)
 }
 
@@ -3511,6 +3562,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
   const removed = new Map<string, number>()
   const keys = new Set<string>()
   let pendingEntries: string[] = []
+  let pendingBefore = ''
   let pendingKeys: string[] = []
   let pendingMoved: Array<{ session: string, text: string }> = []
   let currentBoardHash = ''
@@ -3550,6 +3602,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
     const entries = [...blocks.entries, ...manual.entries, ...(history?.entries ?? [])]
     if (entries.length === 0 && (history === null || history.text === manual.text)) return null
     pendingEntries = entries
+    pendingBefore = text
     pendingKeys = manual.keys
     pendingMoved = asking.filter(({ span }) => kept.has(span.start)).map(({ span, text }) => ({ session: span.session, text }))
     return history?.text ?? manual.text
@@ -3559,7 +3612,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
     await appendArchive($, path, archivePath(path, at), fresh, s, archived, currentBoardHash)
     for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     for (const entry of pendingMoved) moved.set(entry.session, entry.text)
-    await $.fs.write(path, text)
+    await replaceNoted($, path, pendingBefore, text, at, () => $.fs.write(path, text))
     // Another session's stale write can put the blocks back and the next try remove them again:
     // an entry counts the most copies one write removed, not the sum over the tries.
     const going = new Map<string, number>()
@@ -3711,6 +3764,7 @@ const archiveOne = async ($: EngineInterface, ref: TaskRef, asked?: { text: stri
   const archived = new Map<string, number>()
   const observed = await read($, firstSeen)
   let pendingEntries: string[] = []
+  let pendingBefore = ''
   let currentBoardHash = ''
   const wrote = await rewrite($, path, async text => {
     currentBoardHash = sha256(text)
@@ -3728,12 +3782,13 @@ const archiveOne = async ($: EngineInterface, ref: TaskRef, asked?: { text: stri
     const taken = takeTask(text, ref, at, s, observed, undefined, gone)
     if (taken === null) return null
     pendingEntries = taken.entries
+    pendingBefore = text
     return taken.text
   }, undefined, async (path, text) => {
     const fresh = unwrittenEntries(pendingEntries, archived)
     await appendArchive($, path, archivePath(path, at), fresh, s, archived, currentBoardHash)
     for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
-    await $.fs.write(path, text)
+    await replaceNoted($, path, pendingBefore, text, at, () => $.fs.write(path, text))
   })
   if (wrote === null) return false
   await removePendingArchiveNote($, path, s)

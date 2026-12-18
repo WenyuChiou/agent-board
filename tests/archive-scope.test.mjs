@@ -1504,3 +1504,93 @@ test('#2539 (round 3): a block with a step before any heading names all its open
     assert.equal(pressed.json().note, 'Archived 2 tasks. “Open piece” was still open and went with its session.')
   } finally { await board.close() }
 })
+
+// #2548: each archive the board makes notes the session and a hash of the block it took out, in one small file beside progress.md,
+// so the plugin does not write that session's same finished block again; Undo takes the note out.
+const notesFile = board => join(board.dir, 'progress-archived-sessions.json')
+const notesOf = board => (existsSync(notesFile(board)) ? JSON.parse(readFileSync(notesFile(board), 'utf8')).notes : [])
+const finished = (session, title) => `<!-- auto session=${session} agent=claude state=done updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n<!-- /auto session=${session} -->\n`
+
+test('#2548: a bulk archive notes each session block it took out, and its Undo takes the notes out', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n${finished('a1110002', 'Alpha two')}\n`)
+  try {
+    const shown = await finishedRows(board, 'Alpha one', 'Alpha two')
+    assert.equal(shown.length, 2)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: shown })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.deepEqual(notesOf(board).map(note => note.session).sort(), ['a1110001', 'a1110002'])
+    assert.ok(notesOf(board).every(note => /^[0-9a-f]{64}$/.test(note.hash) && note.at === NOW && note.agent === 'claude' && note.resume === null))
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.deepEqual(notesOf(board), [])
+  } finally { await board.close() }
+})
+
+test('#2548: a row’s Archive notes the session block it took out, and its Undo takes the note out', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n${finished('a1110002', 'Alpha two')}\n`)
+  try {
+    const [row] = await finishedRows(board, 'Alpha one')
+    const pressed = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.deepEqual(notesOf(board).map(note => note.session), ['a1110001'])
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.deepEqual(notesOf(board), [])
+  } finally { await board.close() }
+})
+
+test('#2548: Archive now notes the session blocks it took out', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n## beta\n${finished('b2220001', 'Beta one')}\n`)
+  try {
+    const pressed = await board.call('POST', '/api/tidy', {})
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Alpha one'))
+    assert.deepEqual(notesOf(board).map(note => note.session).sort(), ['a1110001', 'b2220001'])
+  } finally { await board.close() }
+})
+
+test('#2548: a note has no time limit, and a count over 2000 drops the oldest when another is added', { timeout: 40_000 }, async () => {
+  const old = { agent: 'claude', session: 'dead0001', resume: null, hash: 'x', at: NOW - 400 * 86_400_000 }
+  const recent = Array.from({ length: 1998 }, (_, at) => ({ agent: 'claude', session: `keep${String(at).padStart(4, '0')}`, resume: null, hash: 'y', at: NOW - 1000 }))
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n`)
+  try {
+    writeFileSync(notesFile(board), JSON.stringify({ version: 1, notes: [old, ...recent] }))
+    const pressed = await board.call('POST', '/api/tidy', {})
+    assert.equal(pressed.status, 200, pressed.body)
+    const notes = notesOf(board)
+    assert.equal(notes.length, 2000)
+    assert.ok(notes.some(note => note.session === 'dead0001'), 'a year old note stayed')
+    assert.equal(notes.at(-1).session, 'a1110001')
+    writeFileSync(notesFile(board), JSON.stringify({ version: 1, notes: [{ ...old, session: 'dead0002' }, old, ...recent] }))
+    writeFileSync(board.path, `# Progress\n\n## alpha\n${finished('a1110002', 'Alpha two')}\n`)
+    assert.equal((await board.call('POST', '/api/tidy', {})).status, 200)
+    const trimmed = notesOf(board)
+    assert.equal(trimmed.length, 2000)
+    assert.ok(!trimmed.some(note => note.session === 'dead0002'), 'the oldest was dropped')
+  } finally { await board.close() }
+})
+
+test('#2548: a note file that cannot be read is left as it is by an archive, which still archives the block', { timeout: 40_000 }, async () => {
+  for (const bad of ['{ not json', '{"version":2,"notes":[]}']) {
+    const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n`)
+    try {
+      writeFileSync(notesFile(board), bad)
+      const pressed = await board.call('POST', '/api/tidy', {})
+      assert.equal(pressed.status, 200, pressed.body)
+      assert.ok(!readFileSync(board.path, 'utf8').includes('Alpha one'))
+      assert.equal(readFileSync(notesFile(board), 'utf8'), bad)
+    } finally { await board.close() }
+  }
+})
+
+test('#2548: an archive notes Claude Code’s own finished blocks only, not another agent’s or a run’s', { timeout: 40_000 }, async () => {
+  const other = finished('c3330001', 'Codex one').replace('agent=claude', 'agent=codex')
+  const run = finished('d4440001', 'Run one').replace('agent=claude', 'agent=claude origin=run')
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n${other}\n${run}\n`)
+  try {
+    const pressed = await board.call('POST', '/api/tidy', {})
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Codex one'))
+    assert.deepEqual(notesOf(board).map(note => note.session), ['a1110001'])
+  } finally { await board.close() }
+})

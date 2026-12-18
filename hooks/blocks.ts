@@ -81,7 +81,7 @@ const markOf = (task: ProgressMirrorTask): string => {
   return task.status === 'in_progress' ? '~' : ' '
 }
 
-const writtenResume = (mirror: { sessionId: string; resume?: string | null }): string | null => {
+export const writtenResume = (mirror: { sessionId: string; resume?: string | null }): string | null => {
   if (mirror.resume !== undefined && mirror.resume !== null && RESUME.test(mirror.resume)) return mirror.resume
   if (mirror.sessionId.length > 8 && RESUME.test(mirror.sessionId)) return mirror.sessionId
   return null

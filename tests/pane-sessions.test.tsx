@@ -90,6 +90,11 @@ import {
   type World,
 } from './pane-helpers'
 import { parsePendingArchive } from '../hooks/journal'
+import { linesOf, scanBlocks, takeArchivable } from '../hooks/blocks'
+import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
+import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, parseNotes, undoneNotesOf } from '../hooks/archived-block'
+import type { On } from 'claude-code'
+import type { Engine, MockClock } from 'claude-code/testing'
 
 
 test('the task gets a line of background with its name, and a step that needs you says why', async ($, on) => {
@@ -5030,4 +5035,284 @@ test('a write another session makes between this one’s read and write is not l
   const ticked = world.files.get(FILE) ?? ''
   expect(ticked).toContain('- [x] 推薦信 — 等教授回覆')
   expect(ticked).toContain('### C 的工作')
+})
+
+// #2548: the board's Archive takes a finished block out while its session is still open; the session then writes the same
+// block again (same lines, a newer updated time). `archiveRow` presses the pane's own Archive on the row, the route that
+// writes the archive, the note of what was archived and progress.md.
+const NOTES = archivedNotesPath(FILE)
+const notesOf = (world: World) => parseNotes(world.files.get(NOTES) ?? '') ?? []
+const finishedTask = async ($: Engine, on: On, at?: number, store: Record<string, unknown> = {}, initial = '# Progress\n'): Promise<{ world: World; clock: MockClock; title: string }> => {
+  const world: World = { files: new Map([[FILE, initial]]), mtime: 1, hasTasks: true, clockOffset: 0, store: { lang: 'en', autoConnectOff: true, ...store }, ...(at === undefined ? {} : { at }) }
+  const clock = engineBeneath(on, world)
+  await start($, 'Synthetic request')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Write the report', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await clock.advance(1000)
+  return { world, clock, title: /^### (.+)$/m.exec(world.files.get(FILE) ?? '')?.[1] ?? '' }
+}
+// What the board's page does when its Archive takes a finished block out of the file: the block into the archive, the note of
+// the session and the block, then the file without it (scripts/board-cli.ts does the same in that order; tests/archive-scope.test.mjs
+// presses the page's routes). The pane keeps its own session's block off its Archive, so this stands in for the page.
+const archiveRow = async (_$: Engine, world: World, title: string, at: number = Date.parse('2026-10-16T12:00:01.000Z'), file: string = ARCHIVE): Promise<void> => {
+  const before = world.files.get(FILE) ?? ''
+  const taken = takeArchivable(before, at, undefined, STRINGS.en, true)
+  world.files.set(file, `${world.files.get(file) ?? `${STRINGS.en.archiveTitle}\n\n`}${taken.entries.join('\n\n')}\n`)
+  world.files.set(NOTES, addNotes(world.files.get(NOTES) ?? '', archivedNotesOf(before, taken.text), at) ?? world.files.get(NOTES) ?? '')
+  world.files.set(FILE, taken.text)
+  world.mtime += 1
+  expect(world.files.get(FILE) ?? '').not.toContain(`### ${title}`)
+}
+const writeAgain = async ($: Engine, clock: MockClock): Promise<void> => {
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await clock.advance(60_000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+}
+const count = (text: string | undefined, title: string): number => (text ?? '').match(new RegExp(`### ${title}`, 'g'))?.length ?? 0
+// The pane's own Archive on the row of another session's finished block (JOBS), with `before` run just before the press.
+const paneArchive = async ($: Engine, world: World, before: () => void = () => undefined, press: (run: () => Promise<void>) => Promise<void> = run => run()): Promise<void> => {
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  await ui.press({ key: 'section::others' })
+  await ui.press({ key: 'section::stopped' })
+  await ui.press({ key: 'persona_framework::修 CI' })
+  before()
+  await press(() => ui.press({ key: 'persona_framework::修 CI::archive' }))
+  await ui.unmount()
+}
+
+test('#2548: a finished task archived while its session is open stays archived when the session writes the same finished block again', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  expect(world.files.get(FILE)).toContain('state=done')
+  await archiveRow($, world, title)
+  expect(notesOf(world)).toHaveLength(1)
+
+  await writeAgain($, clock)
+
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+  expect(world.files.get(FILE) ?? '').not.toContain('session=')
+  expect(count(world.files.get(ARCHIVE), title)).toBe(1)
+})
+
+test('#2548: a finished task archived at the end of a month stays archived when its session writes the same block after midnight', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on, Date.parse('2026-09-30T23:59:58.000Z'))
+  await archiveRow($, world, title, Date.parse('2026-09-30T23:59:59.000Z'), '/home/me/.claude/progress-archive-2026-09.md')
+  await clock.advance(5000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+  expect(count(world.files.get('/home/me/.claude/progress-archive-2026-09.md'), title)).toBe(1)
+  expect(world.files.get(ARCHIVE)).toBeUndefined()
+})
+
+test('#2548: a finished task archived a year ago stays archived when its still open session writes the same block', async ($, on) => {
+  const { world, title } = await finishedTask($, on)
+  await archiveRow($, world, title)
+  // The archive file is a year back by now, and the session is open still: time is not a sign that the session is gone.
+  world.clockOffset = 400 * 86_400_000
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+  expect(count(world.files.get(ARCHIVE), title)).toBe(1)
+  expect(notesOf(world)).toHaveLength(1)
+})
+
+test('#2548: a task whose project sits under an existing heading of another case stays archived when its session writes the same block', async ($, on) => {
+  // The session writes `persona_framework` under the `## Persona_Framework` that is in the file already; the note does not read the heading.
+  const { world, clock, title } = await finishedTask($, on, undefined, {}, '# Progress\n\n## Persona_Framework\n')
+  expect((world.files.get(FILE) ?? '').match(/^## /gm)).toHaveLength(1)
+  expect(scanBlocks(linesOf(world.files.get(FILE) ?? '')).map(span => span.project)).toEqual(['Persona_Framework'])
+  await archiveRow($, world, title)
+  await writeAgain($, clock)
+
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+  expect(count(world.files.get(ARCHIVE), title)).toBe(1)
+})
+
+test('#2548: a finished block another session archived does not keep this session’s identical block off the board', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  const [mine] = archivedNotesOf(world.files.get(FILE) ?? '', '# Progress\n')
+  expect(mine).toBeDefined()
+  // The notes name another session that archived the same lines under the same project, and this session's id with other lines.
+  world.files.set(NOTES, JSON.stringify({ version: 1, notes: [{ ...mine!, session: 'ffffffff', resume: 'ffffffff-0000-4000-8000-000000000000', at: 1 }, { ...mine!, hash: 'another-lines', at: 1 }] }))
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+
+  expect(world.files.get(FILE) ?? '').toContain(`### ${title}`)
+  expect((world.files.get(FILE) ?? '').match(/<!-- auto session=/g)).toHaveLength(1)
+})
+
+test('#2548: a finished task archived before its session was closed and resumed stays archived when the resumed session writes the same block', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  await archiveRow($, world, title)
+  // The same conversation comes back under the same session id (the mirror is stored under it, loadMine): a second start.
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+  expect(count(world.files.get(ARCHIVE), title)).toBe(1)
+})
+
+test('#2548: a note that cannot be read leaves the block written, with no error', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  await archiveRow($, world, title)
+  world.files.set(NOTES, '{ not json')
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+
+  // The result is stated in the PR: with no readable note the task comes back, as it did before the fix, and the file is not written over.
+  expect(count(world.files.get(FILE), title)).toBe(1)
+  expect(world.files.get(NOTES)).toBe('{ not json')
+})
+
+test('#2548: an archived task shows on the board again when its session writes it with a new step', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  await archiveRow($, world, title)
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Check the figures', description: '' })
+
+  expect(world.files.get(FILE)).toContain('- [ ] Check the figures')
+  expect(world.files.get(FILE)).toContain('- [x] Write the report')
+  expect((world.files.get(FILE) ?? '').match(/<!-- auto session=/g)).toHaveLength(1)
+  expect(count(world.files.get(ARCHIVE), title)).toBe(1)
+  // The session's changed block ends the note it was archived under.
+  expect(notesOf(world)).toEqual([])
+})
+
+test('#2548: an archived task shows on the board again when its session writes it with a step no longer done', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  await archiveRow($, world, title)
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' })
+
+  expect(world.files.get(FILE)).toContain('- [~] Write the report')
+  expect(world.files.get(FILE)).toContain('state=working')
+  expect(count(world.files.get(ARCHIVE), title)).toBe(1)
+})
+
+test('#2548: Undo after the session’s second write of a finished block brings the task back once and takes its archive entry and note out', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  const before = world.files.get(FILE) ?? ''
+  await archiveRow($, world, title)
+  const after = world.files.get(FILE) ?? ''
+  const span = scanBlocks(linesOf(before)).find(one => one.isClosed)!
+  const archive = world.files.get(ARCHIVE) ?? ''
+  const entries = [archive.slice(archive.indexOf('## persona_framework')).replace(/\n+$/, '')]
+  const record = recordUndo(before, after, { kind: 'archive', title, project: 'persona_framework', session: span.session, start: span.start, end: span.end, archiveFile: ARCHIVE, archiveAfter: archive, archiveEntries: entries })
+  await writeAgain($, clock)
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+
+  const reverted = applyUndo(world.files.get(FILE) ?? '', record)
+  expect(reverted.ok).toBe(true)
+  const text = reverted.ok ? reverted.text : ''
+  expect(count(text, title)).toBe(1)
+  expect(text.match(/<!-- auto session=/g)).toHaveLength(1)
+  const emptied = applyArchiveUndo(archive, record, STRINGS.en.archiveTitle)
+  expect(emptied.ok).toBe(true)
+  expect(emptied.ok ? emptied.text : 'x').not.toContain(title)
+  // Undo's note: the block its record puts back is the one the note names, by the key the archive made, and the note goes.
+  expect(undoneNotesOf(record)).toEqual(notesOf(world).map(({ at: _at, ...key }) => key))
+  expect(parseNotes(dropNotes(world.files.get(NOTES) ?? '', undoneNotesOf(record)) ?? '')).toEqual([])
+  // With the note gone, the session's next write of the block is made.
+  world.files.set(FILE, after)
+  world.files.set(NOTES, '{"version":1,"notes":[]}\n')
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  expect(count(world.files.get(FILE), title)).toBe(1)
+})
+
+test('#2548: a block an Undo that failed part-way put back is written by its session, and its stale note ends with the next changed write', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  const before = world.files.get(FILE) ?? ''
+  await archiveRow($, world, title)
+  // The Undo restored the block but not the note.
+  world.files.set(FILE, before)
+  expect(notesOf(world)).toHaveLength(1)
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+
+  expect(count(world.files.get(FILE), title)).toBe(1)
+  expect((world.files.get(FILE) ?? '').match(/<!-- auto session=/g)).toHaveLength(1)
+  expect(notesOf(world)).toHaveLength(1)
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Check the figures', description: '' })
+  expect(notesOf(world)).toEqual([])
+})
+
+test('#2548: a task whose archive entry was deleted by hand stays off the board until its block changes', async ($, on) => {
+  const { world, clock, title } = await finishedTask($, on)
+  await archiveRow($, world, title)
+  world.files.delete(ARCHIVE)
+  await writeAgain($, clock)
+  // Documented: the note does not read the archive; Undo, or a changed block, is the way back.
+  expect(world.files.get(FILE) ?? '').not.toContain(title)
+  await clock.advance(2000)
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Check the figures', description: '' })
+  expect(world.files.get(FILE)).toContain(`### ${title}`)
+})
+
+test('#2548: the pane’s /progress tidy notes the session of each finished block it archives', async ($, on) => {
+  const block = (session: string): string => `<!-- auto session=${session} agent=claude state=done updated=2026-10-16T08:00:00Z -->\n### Synthetic ${session}\n- [x] Finished\n<!-- /auto session=${session} -->\n`
+  const world: World = { files: new Map([[FILE, `# Progress\n\n## Synthetic\n${block('a1b2c391')}\n${block('a1b2c392')}`]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/synthetic', surface: 'desktop', isInteractive: true })
+  expect((await $.command.run(TIDY)).text).toBe(STRINGS.en.tidyMoved(2))
+  expect(notesOf(world).map(note => note.session).sort()).toEqual(['a1b2c391', 'a1b2c392'])
+})
+
+test('#2548: the pane’s Archive on a row notes the session of the block it archives, before progress.md is replaced', async ($, on) => {
+  const world: World = { files: new Map([[FILE, JOBS]]), mtime: 1, hasTasks: true }
+  engineBeneath(on, world)
+  let reached!: () => void
+  const atWrite = new Promise<void>(resolve => { reached = resolve })
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let during: string[] = []
+  await paneArchive($, world, () => { world.hold = { reached, release: held } }, async run => {
+    const pressed = run()
+    await atWrite
+    // progress.md still holds the block, and its note is saved already: a write of the session now finds it.
+    during = notesOf(world).map(note => note.session)
+    expect(world.files.get(FILE)).toContain('修 CI')
+    release()
+    await pressed
+  })
+  expect(during).toEqual(['a81d0c42'])
+  expect(world.files.get(FILE)).not.toContain('修 CI')
+  expect(notesOf(world).map(note => note.session)).toEqual(['a81d0c42'])
+})
+
+test('#2548: a note saved for a replace that failed is taken out again', async ($, on) => {
+  const world: World = { files: new Map([[FILE, JOBS]]), mtime: 1, hasTasks: true, unwritable: new Set([FILE]) }
+  engineBeneath(on, world)
+  await paneArchive($, world).catch(() => undefined)
+  expect(world.files.get(FILE)).toContain('修 CI')
+  expect(notesOf(world)).toEqual([])
+})
+
+test('#2548: the pane’s Archive on a row leaves a torn note file as it is and still archives the block', async ($, on) => {
+  const world: World = { files: new Map([[FILE, JOBS], [NOTES, '{"version":1,"notes":[{"sess']]), mtime: 1, hasTasks: true }
+  engineBeneath(on, world)
+  await paneArchive($, world)
+  expect(world.files.get(FILE)).not.toContain('修 CI')
+  expect(world.files.get(NOTES)).toBe('{"version":1,"notes":[{"sess')
+})
+
+test('#2548: a note the board’s script saves while the pane saves its own is not lost', async ($, on) => {
+  const other = { agent: 'claude', session: 'b0b0b0b0', resume: null, hash: 'other-block' }
+  const first = addNotes('', [{ agent: 'claude', session: 'c1c1c1c1', resume: null, hash: 'first' }], 1)!
+  const world: World = { files: new Map([[FILE, JOBS], [NOTES, first]]), mtime: 1, hasTasks: true }
+  engineBeneath(on, world)
+  let isDone = false
+  // The script's write lands right after the pane has read the file, before the pane writes it.
+  world.afterRead = path => {
+    if (path !== NOTES || isDone) return
+    isDone = true
+    world.files.set(NOTES, addNotes(world.files.get(NOTES) ?? '', [other], 2)!)
+  }
+  await paneArchive($, world)
+  expect(isDone).toBe(true)
+  expect(notesOf(world).map(note => note.session).sort()).toEqual(['a81d0c42', 'b0b0b0b0', 'c1c1c1c1'])
 })
