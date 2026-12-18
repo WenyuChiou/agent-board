@@ -70,7 +70,7 @@ import { oldMonthFiles, OLD_MONTHS_FOLDER } from '../hooks/old-months'
 import { appendJournal, archivePath, countDay, dropArchiveEntries, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
 import type { PendingArchiveRecord } from '../hooks/journal'
 import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, storageDetails } from '../hooks/retention'
-import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
+import { isTaskComplete, parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
 import { foldRuns } from '../hooks/runs'
 import { qrModules, qrText } from '../hooks/qr'
 import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../hooks/strings'
@@ -381,20 +381,37 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
   return appendJournal(text, doneBlockLines(doneProjects, text, now, staleTimeoutMs(), gone), s)
 }
 
-// An interactive board also saves those lines to the month's journal, which the weekly report reads.
+// An interactive board also saves those lines to the month's journal, which the weekly report reads. A line a read found stays
+// queued until it is saved: the next read saves it even when a newer report has replaced the finished block it came from
+// (#2537), and a line another writer saved meanwhile is not added twice.
 let doneSaveError: BoardFileError | null = null
+const unsavedDone = new Map<string, { now: number; lines: string[] }>()
+const journalKey = (entry: { at: string; project: string; task: string }): string => `${entry.at}\n${entry.project}\n${entry.task}`
+const unwrittenDoneLines = (lines: readonly string[], journal: string): string[] => {
+  const written = new Set(parseJournal(journal).map(journalKey))
+  return lines.filter(line => {
+    const [entry] = parseJournal(line)
+    if (entry === undefined || written.has(journalKey(entry))) return false
+    written.add(journalKey(entry))
+    return true
+  })
+}
 const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
   const staleMs = staleTimeoutMs()
   const file = journalPath(path, now)
   try {
     doneSaveError = null
-    if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
-    rewrite(partOf(file), past => {
-      const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
-      return missing.length === 0 ? null : appendJournal(past, missing, s)
-    })
+    const found = doneBlockLines(projects, journalRaw(now), now, staleMs, gone)
+    if (found.length > 0) unsavedDone.set(file, { now, lines: [...new Set([...(unsavedDone.get(file)?.lines ?? []), ...found])] })
+    for (const [target, held] of [...unsavedDone]) {
+      rewrite(partOf(target), past => {
+        const missing = unwrittenDoneLines(held.lines, `${journalRaw(held.now)}\n${past}`)
+        return missing.length === 0 ? null : appendJournal(past, missing, s)
+      })
+      unsavedDone.delete(target)
+    }
   } catch (error) {
-    // The board still counts the task through journalToday and tries again on the next read; the warning says the history is not saved.
+    // The board still counts the task through journalToday and tries again on the next read, with the lines it found kept; the warning says the history is not saved.
     doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
   }
 }
@@ -1803,9 +1820,43 @@ const rowTasks = (projects: readonly ProgressProject[], ref: TaskRef): ProgressT
   if (ref.session !== null || tasks.length < 2) return tasks
   return tasks.filter(task => task.line === ref.line)
 }
-type ManyPass = { taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }> }
+// What the press found in the file it took from (#2539): `moved` the tasks that left (a block takes every task written in it,
+// not only the row pressed), `along` those of them that no row of the press named, `why` a row that stays because it is
+// written inside a session's block, and `swept` a row that left with such a block.
+type ManyPass = {
+  taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }>
+  moved: number; along: Array<{ title: string; isOpen: boolean }>; why: Map<ArchiveAsk, string>; swept: ArchiveAsk[]
+}
+// The tasks a press took out of `text`, and why a row it could not take stays (#2539). A session's block takes every task
+// written in it with the row that names it, so those leave too: they are counted, and one that is still open is named. A
+// row for a task written inside a block (a hand-kept task between its markers) cannot leave alone: it moved if its block did,
+// else it stays with its block, whose state tells why.
+const whereTasksWent = (text: string, current: readonly ProgressProject[], got: { spans: readonly BlockSpan[]; missed: readonly TaskRef[] }, eligible: readonly ArchiveAsk[]): Pick<ManyPass, 'moved' | 'along' | 'why' | 'swept'> => {
+  const tasks = current.flatMap(project => project.tasks)
+  const inside = (spans: readonly BlockSpan[], line: number): boolean => spans.some(span => line >= span.start && line <= span.end)
+  const leaving = tasks.filter(task => inside(got.spans, task.line))
+  // The first task of a span is the one its row names; the others were written in the same block.
+  const first = new Set(got.spans.flatMap(span => {
+    const own = leaving.filter(task => task.line >= span.start && task.line <= span.end).sort((a, b) => a.line - b.line)[0]
+    return own === undefined ? [] : [own.line]
+  }))
+  const along = leaving.filter(task => !first.has(task.line)).map(task => ({ title: task.title, isOpen: !isTaskComplete(task) }))
+  const blocks = scanBlocks(linesOf(text))
+  const why = new Map<ArchiveAsk, string>()
+  const swept: ArchiveAsk[] = []
+  for (const action of eligible.filter(one => got.missed.includes(one.ref))) {
+    if (action.ref.session !== null) continue
+    const task = rowTasks(current, action.ref)[0]
+    if (task === undefined) continue
+    if (inside(got.spans, task.line)) { swept.push(action); continue }
+    const block = blocks.find(one => task.line >= one.start && task.line <= one.end)
+    if (block !== undefined) why.set(action, block.state === 'working' || block.state === 'waiting' ? s.archiveInLiveBlock : s.archiveInBlock)
+  }
+  return { moved: leaving.length, along, why, swept }
+}
 const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
-  lastUndo = null
+  // The last Undo is replaced only when this press writes: a press that finds its rows gone (a second press of the same
+  // icon) leaves the first press's Undo as it was (#2552).
   const now = Date.now()
   const stayed = refusals.map(one => s.archiveRowStayed(one.title, one.note))
   if (actions.length === 0) return { ok: false, note: stayed.length > 0 ? stayed.join(' ') : s.archiveGone }
@@ -1830,7 +1881,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const byRef = new Map(eligible.map(action => [action.ref, action] as const))
   const rowsOf = (refs: readonly TaskRef[]): ArchiveAsk[] => refs.flatMap(ref => byRef.get(ref) ?? [])
   // What the latest look at the file found, and the look of the one write the press made (#2499: one press, one write).
-  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [] }
+  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [], moved: 0, along: [], why: new Map(), swept: [] }
   let committed: { details: ArchiveCapture; pass: ManyPass } | null = null
   let count: number | null = null
   let failure: unknown = null
@@ -1844,16 +1895,16 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
         return asking && !keepAskedQuestions(current, ref, now, frozen)
       }
       const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
-      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners }
+      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible) }
       return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
-    }, now, undefined, details => { committed = { details, pass } })
+    }, now, undefined, details => { lastUndo = null; committed = { details, pass } })
   } catch (error) {
     failure = error
   }
   const wrote = committed as { details: ArchiveCapture; pass: ManyPass } | null
   const named = (one: ManyPass): string[] => [
     ...one.retention.map(action => s.archiveRowStayed(action.title, s.questionRetentionFailed)),
-    ...one.missed.map(action => s.archiveRowStayed(action.title, s.archiveGone)),
+    ...one.missed.filter(action => !one.swept.includes(action)).map(action => s.archiveRowStayed(action.title, one.why.get(action) ?? s.archiveGone)),
   ]
   if (wrote === null) {
     if (failure !== null) throw failure
@@ -1862,7 +1913,8 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   }
   // Undo puts back the pass that was written: its rows, their spans and owners, and their entries.
   const { details, pass: took } = wrote
-  const note = [s.tidyMoved(took.taken.length), ...stayed, ...named(took)].join(' ')
+  const opened = took.along.filter(one => one.isOpen).map(one => one.title)
+  const note = [s.tidyMoved(Math.max(took.moved, took.taken.length)), ...(opened.length > 0 ? [s.archiveAlongOpen(opened)] : []), ...stayed, ...named(took)].join(' ')
   try { trimQuestionFiles(now) } catch {}
   const { before, after, spans, archiveFile, archiveAfter, entries } = details
   const first = took.owners[0]

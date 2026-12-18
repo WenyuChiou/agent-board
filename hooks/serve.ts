@@ -5415,7 +5415,11 @@ const PAGE_SCRIPT = String.raw`
     return box;
   }
   // The Done icon archives the rows the section shows under the project, agent and search now on (#2499), and offers Undo.
+  var isArchivingShown = false;
   function archiveShown() {
+    // One request per press while one is in flight: a second press would find the rows gone, and its answer would replace the
+    // first answer's Undo (#2552).
+    if (isArchivingShown) return;
     var rows = [];
     pg.lis.forEach(function (one) {
       var row = one.list === 'done' && one.show ? source(one.ref) : null;
@@ -5423,11 +5427,14 @@ const PAGE_SCRIPT = String.raw`
     });
     if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
     say(w('pressPending'), '', 'recent');
+    isArchivingShown = true;
     call('/api/archive-shown', { rows: rows }).then(function (data) {
+      isArchivingShown = false;
       var offer = data.ok && data.canUndo && data.undoToken;
       say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'recent', undefined, undefined, undefined, offer ? 'recent' : undefined, offer ? data.undoToken : undefined);
       refresh();
     }, function () {
+      isArchivingShown = false;
       say(w('serveOffline'), 'alert', 'recent');
       unreachable();
     });
