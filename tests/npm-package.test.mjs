@@ -602,6 +602,21 @@ test('an older plugin copy is told to update the plugin, and an older independen
   assert.equal(moved.stderr.includes('--agent'), false)
   assert.equal(moved.stderr.includes('could not compare'), false)
   assert.equal(moved.stderr.trim().split('\n').length, 1)
+  // No agent listed there, so the command is a preview. It runs Grok's setup, found by its record's name, which never reads
+  // the sidecar's record: the notice names Grok's folder only. Antigravity's record there too: the preview runs Antigravity's
+  // setup as well, which reads the sidecar's record, so all three are named.
+  for (const name of ['install-grok.json', 'install-antigravity-sidecar.json']) mkdirSync(join(other, name))
+  const previewOf = () => {
+    const result = f.run(pkg, ['--data-dir', other, '--lang', 'en'])
+    success(result)
+    return result.stderr
+  }
+  let preview = previewOf()
+  assert.ok(preview.includes(`Setup cannot read its record ${join(other, 'install-grok.json')}, because a folder has that name. Move it out of the data folder first. To update it, preview: `), preview)
+  assert.equal(preview.includes('sidecar'), false, preview)
+  mkdirSync(join(other, 'install-antigravity.json'))
+  preview = previewOf()
+  assert.ok(preview.includes(`Setup cannot read its records ${['install-antigravity-sidecar.json', 'install-antigravity.json', 'install-grok.json'].map(name => join(other, name)).join(', ')}, because folders have those names.`), preview)
 }))
 
 // #1314: an install that setup wrote in a data folder, whose board script an earlier release wrote and recorded as

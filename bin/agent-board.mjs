@@ -334,9 +334,10 @@ const recordNames = [...setupAgents, ...retiredAgents].map(agent => `install-${a
 const sidecarRecord = 'install-antigravity-sidecar.json'
 const folderRecords = (root, agents) => agents.length === 0 ? []
   : [...recordNames, ...(agents.includes('antigravity') ? [sidecarRecord] : [])].sort().map(name => join(root, name)).filter(isFolder)
-// The agents `setup --update` runs: every agent whose record is there, a folder too, and Antigravity when the sidecar's record
-// is there (scripts/setup-agent.mjs).
-const updateAgents = root => setupAgents.filter(agent => existsSync(join(root, `install-${agent}.json`)) || agent === 'antigravity' && existsSync(join(root, sidecarRecord)))
+// The agents whose record is there, a folder too: setup's preview finds each of these (scripts/setup-discovery.mjs).
+const recordAgents = root => setupAgents.filter(agent => existsSync(join(root, `install-${agent}.json`)))
+// The agents `setup --update` runs: those, and Antigravity when the sidecar's record is there (scripts/setup-agent.mjs).
+const updateAgents = root => setupAgents.filter(agent => recordAgents(root).includes(agent) || agent === 'antigravity' && existsSync(join(root, sidecarRecord)))
 // What names them: a sentence for the notice (`isFix` false), or the start of the doctor's fix, which goes before its command.
 const folderStep = (folders, isFix) => {
   const list = folders.map(place).join(', ')
@@ -471,9 +472,9 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         // A moved data folder: the board script's own folder is where the board is now.
         if (!agents) { root = dirname(installed); agents = listed(root) ?? [] }
         // A record that is a folder is no agent here: the update would stop on it, so the notice names the step that helps and
-        // the update is not started (#2540). With no agent listed the command is a preview whose agents setup finds on this
-        // computer, so every record counts.
-        const folders = folderRecords(root, agents.length ? agents : setupAgents)
+        // the update is not started (#2540). With no agent listed the command is a preview: it runs at least the agents whose
+        // record is there, and one it finds on this computer otherwise names a record it cannot read itself.
+        const folders = folderRecords(root, agents.length ? agents : recordAgents(root))
         // One plan for what the update starts and what the notice prints: scripts/install-place.mjs (#1790).
         const record = agent => { try { return JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return undefined } }
         const plan = planUpdate(agents.map(agent => ({ agent, record: record(agent) })), root, { home, platform: process.platform, exists: isFolder })
