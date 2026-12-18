@@ -5,8 +5,12 @@ import { request } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import nodeTest from 'node:test'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
+import { partTest } from '../scripts/ci-impact.mjs'
+
+// Each Windows board part runs its share of these tests (#2537 made the file 145 s, see selfPartedTests in scripts/ci-impact.mjs).
+const test = partTest(nodeTest)
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context) } catch (error) {
