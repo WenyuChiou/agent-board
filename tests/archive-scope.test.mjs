@@ -1514,7 +1514,7 @@ test('#2548: a bulk archive notes each session block it took out, and its Undo t
     const pressed = await board.call('POST', '/api/archive-shown', { rows: shown })
     assert.equal(pressed.status, 200, pressed.body)
     assert.deepEqual(notesOf(board).map(note => note.session).sort(), ['a1110001', 'a1110002'])
-    assert.ok(notesOf(board).every(note => /^[0-9a-f]{64}$/.test(note.hash) && note.at === NOW))
+    assert.ok(notesOf(board).every(note => /^[0-9a-f]{64}$/.test(note.hash) && note.at === NOW && note.agent === 'claude' && note.resume === null))
     const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
     assert.equal(undone.status, 200, undone.body)
     assert.deepEqual(notesOf(board), [])
@@ -1544,18 +1544,48 @@ test('#2548: Archive now notes the session blocks it took out', { timeout: 40_00
   } finally { await board.close() }
 })
 
-test('#2548: a note beyond ninety days or past the newest 200 drops out when another is added', { timeout: 40_000 }, async () => {
-  const old = { session: 'dead0001', hash: 'x', at: NOW - 91 * 86_400_000 }
-  const recent = Array.from({ length: 200 }, (_, at) => ({ session: `keep${String(at).padStart(4, '0')}`, hash: 'y', at: NOW - 1000 }))
+test('#2548: a note has no time limit, and a count over 2000 drops the oldest when another is added', { timeout: 40_000 }, async () => {
+  const old = { agent: 'claude', session: 'dead0001', resume: null, hash: 'x', at: NOW - 400 * 86_400_000 }
+  const recent = Array.from({ length: 1998 }, (_, at) => ({ agent: 'claude', session: `keep${String(at).padStart(4, '0')}`, resume: null, hash: 'y', at: NOW - 1000 }))
   const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n`)
   try {
     writeFileSync(notesFile(board), JSON.stringify({ version: 1, notes: [old, ...recent] }))
     const pressed = await board.call('POST', '/api/tidy', {})
     assert.equal(pressed.status, 200, pressed.body)
     const notes = notesOf(board)
-    assert.equal(notes.length, 200)
-    assert.ok(!notes.some(note => note.session === 'dead0001'))
+    assert.equal(notes.length, 2000)
+    assert.ok(notes.some(note => note.session === 'dead0001'), 'a year old note stayed')
     assert.equal(notes.at(-1).session, 'a1110001')
-    assert.ok(!notes.some(note => note.session === 'keep0000'), 'the oldest of the 200 stayed')
+    writeFileSync(notesFile(board), JSON.stringify({ version: 1, notes: [{ ...old, session: 'dead0002' }, old, ...recent] }))
+    writeFileSync(board.path, `# Progress\n\n## alpha\n${finished('a1110002', 'Alpha two')}\n`)
+    assert.equal((await board.call('POST', '/api/tidy', {})).status, 200)
+    const trimmed = notesOf(board)
+    assert.equal(trimmed.length, 2000)
+    assert.ok(!trimmed.some(note => note.session === 'dead0002'), 'the oldest was dropped')
+  } finally { await board.close() }
+})
+
+test('#2548: a note file that cannot be read is left as it is by an archive, which still archives the block', { timeout: 40_000 }, async () => {
+  for (const bad of ['{ not json', '{"version":2,"notes":[]}']) {
+    const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n`)
+    try {
+      writeFileSync(notesFile(board), bad)
+      const pressed = await board.call('POST', '/api/tidy', {})
+      assert.equal(pressed.status, 200, pressed.body)
+      assert.ok(!readFileSync(board.path, 'utf8').includes('Alpha one'))
+      assert.equal(readFileSync(notesFile(board), 'utf8'), bad)
+    } finally { await board.close() }
+  }
+})
+
+test('#2548: an archive notes Claude Code’s own finished blocks only, not another agent’s or a run’s', { timeout: 40_000 }, async () => {
+  const other = finished('c3330001', 'Codex one').replace('agent=claude', 'agent=codex')
+  const run = finished('d4440001', 'Run one').replace('agent=claude', 'agent=claude origin=run')
+  const board = await startBoard(`# Progress\n\n## alpha\n${finished('a1110001', 'Alpha one')}\n${other}\n${run}\n`)
+  try {
+    const pressed = await board.call('POST', '/api/tidy', {})
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Codex one'))
+    assert.deepEqual(notesOf(board).map(note => note.session), ['a1110001'])
   } finally { await board.close() }
 })
