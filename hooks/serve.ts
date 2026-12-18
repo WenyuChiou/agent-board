@@ -5417,7 +5417,6 @@ const PAGE_SCRIPT = String.raw`
   // The Done icon archives the rows the section shows under the project, agent and search now on (#2499), and offers Undo.
   var ARCHIVE_WAIT_MS = 30000;
   var isArchivingShown = false;
-  var archivePress = 0;
   function archiveShown() {
     // One request per press while one is in flight: a second press would find the rows gone, and its answer would replace the
     // first answer's Undo (#2552).
@@ -5430,7 +5429,8 @@ const PAGE_SCRIPT = String.raw`
     if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
     say(w('pressPending'), '', 'recent');
     isArchivingShown = true;
-    var press = ++archivePress;
+    // The icon's press has already advanced pressSeq; any later press (another archive, Undo, a row's button) advances it again.
+    var press = pressSeq;
     // A request that never answers must not lock the icon for the life of the page: after ARCHIVE_WAIT_MS the page stops waiting,
     // frees the icon and says so; the rows may still have been archived, so it also reads the board again (#2552).
     var isTimedOut = false;
@@ -5441,10 +5441,11 @@ const PAGE_SCRIPT = String.raw`
       refresh();
     }, ARCHIVE_WAIT_MS);
     // The request is not cancelled: an answer that comes after the page stopped waiting still archived the rows, so when it
-    // succeeded and no newer press was made since, its note and Undo are shown (#2552).
+    // succeeded and no press of any kind was made since, its note and Undo are shown (#2552). A press made since may have
+    // replaced the board's Undo, so a late answer after one is not shown at all.
     call('/api/archive-shown', { rows: rows }).then(function (data) {
       clearTimeout(timer);
-      if (isTimedOut && (press !== archivePress || !data.ok)) return;
+      if (isTimedOut && (press !== pressSeq || !data.ok)) return;
       isArchivingShown = false;
       var offer = data.ok && data.canUndo && data.undoToken;
       say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'recent', undefined, undefined, undefined, offer ? 'recent' : undefined, offer ? data.undoToken : undefined);
