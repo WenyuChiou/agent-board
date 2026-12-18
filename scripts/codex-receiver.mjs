@@ -418,7 +418,9 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
   child.stdout.on('data', () => { hasSpoken = true })
   const websocket = openWebSocketStdio({
     input: child.stdout, output: child.stdin,
-    onClose: () => { lost(); child.kill() },
+    // A proxy that ended before one byte is not ended here: the handshake's failure below lets it finish first, so its exit code
+    // is its own (#2541).
+    onClose: () => { lost(); if (hasSpoken) child.kill() },
     onMessage: text => {
       let value; try { value = JSON.parse(text) } catch { return }
       if (!value || typeof value !== 'object') return
@@ -453,10 +455,10 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
     info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) {
-    // A proxy that ended on its own before one byte is let finish (within the same bound), so its exit code and last words are
-    // its own, not those of the end given to it here.
+    // A proxy that ended on its own before one byte is let finish, for up to 3 seconds from here, so its exit code and last words
+    // are its own, not those of the end given to it here.
     const isOwnEnd = error?.message === 'OWNER_HANDSHAKE_FAILED' && !hasSpoken
-    if (isOwnEnd) await exited
+    if (isOwnEnd) await Promise.race([closed, new Promise(done => setTimeout(done, 3000).unref())])
     kill(); await exited
     const hasEnded = isOwnEnd && isNoService(exitCode, said, env)
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), { hasEnded })
