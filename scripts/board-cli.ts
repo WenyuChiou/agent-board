@@ -26,7 +26,7 @@ import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings 
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
 import type { BarStyle } from '../hooks/progress-bar'
-import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
+import { archivableAsking, blockHeading, countManualDone, isBlockArchivable, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
 import type { UndoRecord } from '../hooks/undo'
@@ -1814,17 +1814,19 @@ type ManyPass = {
 // written in it with the row that names it, so those leave too: they are counted, and one that is still open is named. A
 // row for a task written inside a block (a hand-kept task between its markers) cannot leave alone: it moved if its block did,
 // else it stays with its block, whose state tells why.
-const whereTasksWent = (text: string, current: readonly ProgressProject[], got: { spans: readonly BlockSpan[]; missed: readonly TaskRef[] }, eligible: readonly ArchiveAsk[]): Pick<ManyPass, 'moved' | 'along' | 'why' | 'swept'> => {
+const whereTasksWent = (text: string, current: readonly ProgressProject[], got: { spans: readonly BlockSpan[]; missed: readonly TaskRef[] }, eligible: readonly ArchiveAsk[], now: number, gone: ReadonlySet<string>): Pick<ManyPass, 'moved' | 'along' | 'why' | 'swept'> => {
   const tasks = current.flatMap(project => project.tasks)
   const inside = (spans: readonly BlockSpan[], line: number): boolean => spans.some(span => line >= span.start && line <= span.end)
   const leaving = tasks.filter(task => inside(got.spans, task.line))
-  // The first task of a span is the one its row names; the others were written in the same block.
-  const first = new Set(got.spans.flatMap(span => {
+  // The first task of a span is the one a row of the press names, when a row does; the others were written in the same block.
+  // A span no row named (an older twin block that left with the pressed one) names nothing: all its tasks went along.
+  const first = new Set(got.spans.filter(span => eligible.some(action => action.ref.session !== null && action.ref.session === span.session)).flatMap(span => {
     const own = leaving.filter(task => task.line >= span.start && task.line <= span.end).sort((a, b) => a.line - b.line)[0]
     return own === undefined ? [] : [own.line]
   }))
   const along = leaving.filter(task => !first.has(task.line)).map(task => ({ title: task.title, isOpen: !isTaskComplete(task) }))
   const blocks = scanBlocks(linesOf(text))
+  const seen = seenOf(linesOf(text))
   const why = new Map<ArchiveAsk, string>()
   const swept: ArchiveAsk[] = []
   for (const action of eligible.filter(one => got.missed.includes(one.ref))) {
@@ -1833,7 +1835,8 @@ const whereTasksWent = (text: string, current: readonly ProgressProject[], got: 
     if (task === undefined) continue
     if (inside(got.spans, task.line)) { swept.push(action); continue }
     const block = blocks.find(one => task.line >= one.start && task.line <= one.end)
-    if (block !== undefined) why.set(action, block.state === 'working' || block.state === 'waiting' ? s.archiveInLiveBlock : s.archiveInBlock)
+    // The block is live only when archiving its own row would be refused too: the check takeTask makes.
+    if (block !== undefined) why.set(action, isBlockArchivable(text, block, blockHeading(seen, block), false, now, lastSeen, staleTimeoutMs(), gone) ? s.archiveInBlock : s.archiveInLiveBlock)
   }
   return { moved: leaving.length, along, why, swept }
 }
@@ -1877,7 +1880,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
         return asking && !keepAskedQuestions(current, ref, now, frozen)
       }
       const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
-      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible) }
+      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible, now, goneBlocksOf(current)) }
       return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
     }, now, undefined, details => { committed = { details, pass } })
   } catch (error) {

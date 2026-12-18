@@ -798,6 +798,47 @@ export const takeManualDone = (
   return { text: removeSpans(text, spans), entries, keys }
 }
 
+// The line of a block's own heading: the first ### inside it, or -1 when a step comes before any.
+export const blockHeading = (seen: readonly (string | undefined)[], one: BlockSpan): number => {
+  for (let at = one.start + 1; at <= one.end; at += 1) {
+    if (TASK.test(seen[at] ?? '')) return at
+    if (STEP.test(seen[at] ?? '')) return -1
+  }
+  return -1
+}
+
+// Whether a session's block may be archived now (#2539): an ended block always; a working or waiting one only when its session has stopped.
+// takeTask and the Archive now notice both ask this, so the notice never says to wait for a block an archive would take.
+export const isBlockArchivable = (text: string, span: BlockSpan, heading: number, isDuplicate: boolean, now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>): boolean => {
+  if (span.state !== 'working' && span.state !== 'waiting') return true
+  // Recheck ownership at the write boundary: a stopped row may have resumed since it
+  // was drawn. Unknown clocks cannot prove that a working/waiting session stopped.
+  // A working row quiet past the Working now limit is no longer at work (#1000), so
+  // its archive goes through, as the row offers; a waiting row keeps today's refusal.
+  const tasks = parseProgress(text).flatMap(project => project.tasks)
+  const task = tasks.find(one => one.line === heading)
+  const auto = task?.auto ?? null
+  // The older block of a twin pair is offered for archive while it still looks live (#399):
+  // a newer block with the same agent and full id is the one that runs.
+  const isTwin = isDuplicate && task !== undefined && isOutranked(tasks, task, { now, staleMs, gone })
+  const updated = auto === null ? 0 : observedTime(auto, now, observations).updated
+  // A silence-classified row is kept for review: the write guard refuses its archive
+  // as the row does (#1051, #1000).
+  const isSilence = span.state === 'working' && task !== undefined && isSilenceTask(task.steps, updated, now)
+  // The quiet-time path needs a readable time: unknown age never archives (#1000).
+  // A session whose agent process is gone has certainly stopped, so its archive
+  // goes through even when the silence check would keep the row for review (#1092).
+  // A Codex card that says the window may be closed offers Archive (#1092): the person's press
+  // is the decision, and the question is kept as for any archive.
+  const isMaybe = task !== undefined && isMaybeClosed(auto, task.steps, now, updated, auto === null ? false : observedTime(auto, now, observations).isFuture)
+  // A session whose real work is finished (`state=waiting` with all non-lifecycle steps `[x]` or `[-]`)
+  // leaves `waiting` for Done (#1839) and accepts a manual Archive press without waiting 12 h;
+  // unattended sweeps (`isArchivable`/`takeArchivable`) still leave it untouched.
+  const isFinishedWaiting = span.state === 'waiting' && task !== undefined && (isTaskComplete(task) || isWorkDone(task.steps))
+  const stopped = isTwin || isStopped(auto, now, updated, staleMs, gone) || isMaybe || isFinishedWaiting || span.state === 'working' && task !== undefined && !isSilence && updated > 0 && !isWorkingTask(task.steps, updated, now)
+  return auto !== null && stopped
+}
+
 // One task out now, at the person's word (a row's 封存): an ended session's block, or a
 // hand-kept task from its heading to its last line, in the entry form takeArchivable uses.
 // null when it cannot be found for sure: a block without its end marker, a heading that is
@@ -809,13 +850,7 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   const spans = scanBlocks(lines)
   const heading = `## ${ref.project || s.uncategorized} · ${localDay(now)}`
   if (ref.session !== null) {
-    const ownHeading = (one: BlockSpan): number => {
-      for (let at = one.start + 1; at <= one.end; at += 1) {
-        if (TASK.test(seen[at] ?? '')) return at
-        if (STEP.test(seen[at] ?? '')) return -1
-      }
-      return -1
-    }
+    const ownHeading = (one: BlockSpan): number => blockHeading(seen, one)
     // Two blocks can carry one id (a resumed session, two machines). Only a block's first heading is its own row;
     // a later ### is a hand-kept task (docs/FORMAT.md), so match that heading alone.
     const same = spans.filter(one => one.session === ref.session).map(one => {
@@ -829,34 +864,7 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     const span = matches.find(one => one.heading === ref.line)
       ?? (matches.length === 1 ? matches[0] : undefined)
     if (span === undefined || !span.isClosed) return null
-    // Recheck ownership at the write boundary: a stopped row may have resumed since it
-    // was drawn. Unknown clocks cannot prove that a working/waiting session stopped.
-    // A working row quiet past the Working now limit is no longer at work (#1000), so
-    // its archive goes through, as the row offers; a waiting row keeps today's refusal.
-    if (span.state === 'working' || span.state === 'waiting') {
-      const tasks = parseProgress(text).flatMap(project => project.tasks)
-      const task = tasks.find(one => one.line === span.heading)
-      const auto = task?.auto ?? null
-      // The older block of a twin pair is offered for archive while it still looks live (#399):
-      // a newer block with the same agent and full id is the one that runs.
-      const isTwin = ref.isDuplicate === true && task !== undefined && isOutranked(tasks, task, { now, staleMs, gone })
-      const updated = auto === null ? 0 : observedTime(auto, now, observations).updated
-      // A silence-classified row is kept for review: the write guard refuses its archive
-      // as the row does (#1051, #1000).
-      const isSilence = span.state === 'working' && task !== undefined && isSilenceTask(task.steps, updated, now)
-      // The quiet-time path needs a readable time: unknown age never archives (#1000).
-      // A session whose agent process is gone has certainly stopped, so its archive
-      // goes through even when the silence check would keep the row for review (#1092).
-      // A Codex card that says the window may be closed offers Archive (#1092): the person's press
-      // is the decision, and the question is kept as for any archive.
-      const isMaybe = task !== undefined && isMaybeClosed(auto, task.steps, now, updated, auto === null ? false : observedTime(auto, now, observations).isFuture)
-      // A session whose real work is finished (`state=waiting` with all non-lifecycle steps `[x]` or `[-]`)
-      // leaves `waiting` for Done (#1839) and accepts a manual Archive press without waiting 12 h;
-      // unattended sweeps (`isArchivable`/`takeArchivable`) still leave it untouched.
-      const isFinishedWaiting = span.state === 'waiting' && task !== undefined && (isTaskComplete(task) || isWorkDone(task.steps))
-      const stopped = isTwin || isStopped(auto, now, updated, staleMs, gone) || isMaybe || isFinishedWaiting || span.state === 'working' && task !== undefined && !isSilence && updated > 0 && !isWorkingTask(task.steps, updated, now)
-      if (auto === null || !stopped) return null
-    }
+    if (!isBlockArchivable(text, span, span.heading, ref.isDuplicate === true, now, observations, staleMs, gone)) return null
 
     const day = localDay(now)
     const visible = sweepTwins && span.resume != null ? readable(lines) : null

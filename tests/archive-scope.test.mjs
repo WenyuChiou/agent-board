@@ -983,9 +983,9 @@ test('#2539: Archive now counts the tasks that moved, never says a task that mov
   } finally { await board.close() }
 })
 
-test('#2539: a finished task that shares a block with an open task of a session that has not ended stays, and the notice says why', { timeout: 40_000 }, async () => {
+test('#2539: a finished task that shares a block with an open task of a session that is working now stays, and the notice says why', { timeout: 40_000 }, async () => {
   const initial = ['# Progress', '', '## demo',
-    '<!-- auto session=f4440001 agent=claude state=working updated=2026-12-09T22:00:00Z -->', '### Epsilon running', '- [~] step', '### Epsilon finished', '- [x] step', '<!-- /auto session=f4440001 -->', ''].join('\n')
+    '<!-- auto session=f4440001 agent=claude state=working updated=2026-12-10T11:59:30Z -->', '### Epsilon running', '- [~] step', '### Epsilon finished', '- [x] step', '<!-- /auto session=f4440001 -->', ''].join('\n')
   const board = await startBoard(initial)
   try {
     const rows = await finishedRows(board, 'Epsilon finished')
@@ -994,6 +994,34 @@ test('#2539: a finished task that shares a block with an open task of a session 
     assert.equal(pressed.status, 409, pressed.body)
     assert.match(pressed.json().note, /^“Epsilon finished” was not archived: It is part of a session that has not ended yet/, pressed.json().note)
     assert.equal(readFileSync(board.path, 'utf8'), initial)
+  } finally { await board.close() }
+})
+
+test('#2539 (review): a task in a working block quiet for 14 h is told to archive its session, not to wait, because that session row archives now', { timeout: 40_000 }, async () => {
+  const initial = ['# Progress', '', '## demo',
+    '<!-- auto session=f4440001 agent=claude state=working updated=2026-12-09T22:00:00Z -->', '### Epsilon running', '- [~] step', '### Epsilon finished', '- [x] step', '<!-- /auto session=f4440001 -->', ''].join('\n')
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'Epsilon finished')
+    assert.equal(rows.length, 1)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 409, pressed.body)
+    assert.match(pressed.json().note, /^“Epsilon finished” was not archived: It is kept with the other tasks of its session; archive that session to move it\./, pressed.json().note)
+    assert.doesNotMatch(pressed.json().note, /has not ended yet/, pressed.json().note)
+  } finally { await board.close() }
+})
+
+test('#2539 (review): an older twin block that leaves with the pressed one has its first open task named, because no row of the press named it', { timeout: 40_000 }, async () => {
+  const older = '<!-- auto session=aa112233 agent=codex resume=tok-twin-1 state=ended updated=2026-12-10T11:45:00Z -->\n### Twin task\n- [x] First twin step\n- [ ] Open twin\n<!-- /auto session=aa112233 -->'
+  const newer = '<!-- auto session=bb445566 agent=codex resume=tok-twin-1 state=ended updated=2026-12-10T11:50:00Z -->\n### Twin task\n- [x] First twin step\n- [x] Second twin step\n- [ ] Finish twin\n<!-- /auto session=bb445566 -->'
+  const board = await startBoard(`# Progress\n\n## beta\n${older}\n\n## gamma\n${newer}\n`)
+  try {
+    const row = await board.rowOf('Twin task')
+    assert.ok(row && row.canArchive)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows: [{ key: row.key, fp: row.fp }] })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Twin'), readFileSync(board.path, 'utf8'))
+    assert.match(pressed.json().note, /^Archived 2 tasks\. “Twin task” was still open and went with its session\.$/, pressed.json().note)
   } finally { await board.close() }
 })
 
