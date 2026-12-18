@@ -67,3 +67,35 @@ for (const { name, label, openRow } of [
     })
   }
 }
+
+test('a second press of the Done shelf\'s Archive now while the first is still answering sends no second request, and Undo brings the task back (#2552)', { timeout: 120_000 }, async () => {
+  await browserFixture('archive-shelf-double-press', async ({ page, progress, startServer }) => {
+    writeProgress(progress, fixture())
+    await page.setViewportSize({ width: 1280, height: 800 })
+    // The first answer is held, so the second press comes while the first request is in flight.
+    let sent = 0
+    let release
+    const held = new Promise(done => { release = done })
+    await page.route('**/api/archive-shown', async route => {
+      sent += 1
+      await held
+      await route.continue()
+    })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    await board.openView('all', 'done')
+    const finished = board.task(finishedTitle)
+    await finished.waitFor({ state: 'visible' })
+    const archive = board.main.getByRole('button', { name: 'Archive now', exact: true })
+    await archive.click()
+    await archive.click()
+    release()
+    await finished.waitFor({ state: 'detached' })
+    assert.equal(sent, 1, 'a press while one was in flight sent another request')
+    const undo = board.main.getByRole('button', { name: 'Undo', exact: true })
+    await undo.waitFor({ state: 'visible' })
+    await undo.click()
+    await finished.waitFor({ state: 'visible' })
+    assert.ok(readFileSync(progress, 'utf8').includes(finishedTitle), 'Undo did not put the task back')
+  })
+})

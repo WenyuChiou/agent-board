@@ -56,6 +56,12 @@ const fs = require('node:fs'), { syncBuiltinESMExports } = require('node:module'
 const realRename = fs.renameSync, realRead = fs.readFileSync, realExists = fs.existsSync, realAppend = fs.appendFileSync, realUnlink = fs.unlinkSync, realWrite = fs.writeFileSync
 let broken = null
 fs.renameSync = function (from, to, ...rest) {
+  // While the journal's lock file exists, the journal cannot be replaced: a disk that is busy, as a lock another process holds.
+  const lock = process.env.JOURNAL_FAIL
+  if (lock && realExists(lock) && /-journal-/.test(basename(String(to)))) {
+    realAppend(lock + '.log', 'x\\n')
+    throw Object.assign(new Error('EBUSY: injected journal lock'), { code: 'EBUSY' })
+  }
   const out = realRename.call(this, from, to, ...rest)
   if (process.env.RENAME_LOG) realAppend(process.env.RENAME_LOG, basename(String(to)) + '\\n')
   const fault = process.env.FAULT_FILE
@@ -96,11 +102,11 @@ const startBoard = async (initial, options = {}) => {
   writeFileSync(path, initial)
   const script = join(dir, 'agent-board.mjs')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nDate.now = () => ${NOW}\n${BOARD_SCRIPT}`)
-  const faultFile = join(dir, 'fault.json'), renameLog = join(dir, 'renames.log')
+  const faultFile = join(dir, 'fault.json'), renameLog = join(dir, 'renames.log'), journalLock = join(dir, 'journal-lock')
   const preloads = [...(options.faults ? ['faults.cjs'] : []), ...(options.lan ? ['lan.cjs'] : [])]
   const nodeOptions = {
     ...(preloads.length > 0 ? { NODE_OPTIONS: preloads.map(name => `--require=${join(dir, name).replace(/\\/g, '/')}`).join(' ') } : {}),
-    ...(options.faults ? { FAULT_FILE: faultFile, RENAME_LOG: renameLog } : {}),
+    ...(options.faults ? { FAULT_FILE: faultFile, RENAME_LOG: renameLog, JOURNAL_FAIL: journalLock } : {}),
   }
   if (options.faults) writeFileSync(join(dir, 'faults.cjs'), FAULT_PRELOAD)
   if (options.lan) writeFileSync(join(dir, 'lan.cjs'), LAN_PRELOAD)
@@ -152,12 +158,15 @@ const startBoard = async (initial, options = {}) => {
   // The next replace of `name` is followed at once by another writer's `text`, before the board reads it back. With `into`,
   // the other writer writes that file instead: after the archive is written, the progress file changes before it is replaced.
   const writeAfter = (name, text, into) => writeFileSync(faultFile, JSON.stringify({ name, replaceWith: text, ...(into === undefined ? {} : { into }) }))
+  // While on, every replace of the month's journal fails; `journalFailures` counts the replaces it refused.
+  const lockJournal = isOn => (isOn ? writeFileSync(journalLock, '') : rmSync(journalLock, { force: true }))
+  const journalFailures = () => (existsSync(`${journalLock}.log`) ? readFileSync(`${journalLock}.log`, 'utf8').split('\n').filter(Boolean).length : 0)
   const renamesOf = name => (existsSync(renameLog) ? readFileSync(renameLog, 'utf8').split('\n') : []).filter(one => one === name).length
   const rowsOf = async title => {
     const model = (await call('GET', '/api/board?shelves=all')).json().model
     return [...model.groups.flatMap(group => group.rows), ...model.finished, ...model.recent, ...model.stopped].filter((row, at, all) => row.title === title && all.findIndex(one => one.key === row.key) === at)
   }
-  return { dir, path, call, lanCall, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, close }
+  return { dir, path, call, lanCall, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, lockJournal, journalFailures, close }
 }
 const ended = (session, title) => `<!-- auto session=${session} agent=codex state=ended updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n- [ ] Finish synthetic report\n<!-- /auto session=${session} -->\n`
 
@@ -948,4 +957,134 @@ test('a single Undo after another write puts a task back under a heading written
     assert.ok(at('## alpha') >= 0 && at('## alpha') < at('### B\n- [x] b\n') && at('### B\n') < at('## beta') && text.includes('- [ ] Beta edited'), text)
     assert.equal(entriesLeft(board, /- \[x\] b/g), 0)
   } finally { await board.close() }
+})
+
+// Archive now (#2539, #2552): what the notice says about a task that moved with its block, one that stays with a block that has not ended, and an open task that went with a finished one.
+const BLOCKS = [
+  '# Progress', '', '## demo',
+  '<!-- auto session=e1110001 agent=claude state=ended updated=2026-12-05T10:00:00Z -->', '### Finished piece A', '- [x] step', '### Open piece B', '- [ ] step', '<!-- /auto session=e1110001 -->', '',
+  '<!-- auto session=d2220001 agent=claude state=done updated=2026-12-10T11:00:00Z -->', '### Finished piece C', '- [x] step', '### Finished piece D', '- [x] step', '<!-- /auto session=d2220001 -->', '',
+  '<!-- auto session=w3330001 agent=codex state=working updated=2026-12-10T11:58:00Z -->', '### Working piece', '- [~] step', '### Shipped the report', '- [x] step', '<!-- /auto session=w3330001 -->', '',
+].join('\n')
+
+const archiveAll = async board => {
+  const model = (await board.call('GET', '/api/board?shelves=all')).json().model
+  return board.call('POST', '/api/archive-shown', { rows: keyed(model.finished.filter(row => row.canArchive)) })
+}
+
+test('#2539: Archive now counts the tasks that moved, never says a task that moved with its block was not archived, and says why a task in a live block stayed', { timeout: 40_000 }, async () => {
+  const board = await startBoard(BLOCKS)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const pressed = await archiveAll(board)
+    assert.equal(pressed.status, 200, pressed.body)
+    const note = pressed.json().note
+    // Piece A, B, C and D left the board; the working session's task stays and the notice says why.
+    assert.match(note, /^Archived 4 tasks\./, note)
+    assert.doesNotMatch(note, /“Finished piece [AD]”/, note)
+    assert.match(note, /“Open piece B” was still open and went with its session\./, note)
+    assert.match(note, /“Shipped the report” was not archived: It is part of a session that has not ended yet/, note)
+    assert.doesNotMatch(note, /Could not find that task/, note)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!/Finished piece|Open piece B/.test(after) && after.includes('Shipped the report'), after)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+  } finally { await board.close() }
+})
+
+test('#2539: a finished task that shares a block with an open task of a session that has not ended stays, and the notice says why', { timeout: 40_000 }, async () => {
+  const initial = ['# Progress', '', '## demo',
+    '<!-- auto session=f4440001 agent=claude state=working updated=2026-12-09T22:00:00Z -->', '### Epsilon running', '- [~] step', '### Epsilon finished', '- [x] step', '<!-- /auto session=f4440001 -->', ''].join('\n')
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'Epsilon finished')
+    assert.equal(rows.length, 1)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 409, pressed.body)
+    assert.match(pressed.json().note, /^“Epsilon finished” was not archived: It is part of a session that has not ended yet/, pressed.json().note)
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+  } finally { await board.close() }
+})
+
+test('#2539: a finished task of a stopped session takes its open task along, and the notice names that task', { timeout: 40_000 }, async () => {
+  const initial = ['# Progress', '', '## demo',
+    '<!-- auto session=a5550001 agent=claude state=waiting updated=2026-12-09T21:00:00Z -->', '### Zeta finished', '- [x] step', '### Zeta open', '- [ ] step', '<!-- /auto session=a5550001 -->', ''].join('\n')
+  const board = await startBoard(initial)
+  try {
+    const rows = await finishedRows(board, 'Zeta finished')
+    assert.equal(rows.length, 1)
+    const pressed = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.match(pressed.json().note, /^Archived 2 tasks\. “Zeta open” was still open and went with its session\.$/, pressed.json().note)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Zeta'), 'a task of the block stayed')
+  } finally { await board.close() }
+})
+
+test('#2552: a second press whose rows are already gone archives nothing and leaves the first press\'s Undo working', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Alpha one')}\n${ended('a1110002', 'Alpha two')}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = await twoRows(board, ['Alpha one', 'Alpha two'])
+    const first = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(first.status, 200, first.body)
+    // The same press again, before the page has the first answer: its rows are gone.
+    const second = await board.call('POST', '/api/archive-shown', { rows })
+    assert.equal(second.status, 409, second.body)
+    assert.equal(second.json().undoToken, undefined, second.body)
+    const undone = await board.call('POST', '/api/undo', { token: first.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+  } finally { await board.close() }
+})
+
+test('#2552: a second single Archive of a task that is already gone leaves the first press\'s Undo working', { timeout: 40_000 }, async () => {
+  const initial = '# Progress\n\n## alpha\n### Solo\n- [x] row solo\n\n### C\n- [ ] still open\n'
+  const board = await startBoard(initial)
+  try {
+    const [row] = await finishedRows(board, 'Solo')
+    const press = () => board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    const first = await press()
+    assert.equal(first.status, 200, first.body)
+    const second = await press()
+    assert.equal(second.status, 409, second.body)
+    const undone = await board.call('POST', '/api/undo', { token: first.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), initial)
+  } finally { await board.close() }
+})
+
+// #2537: with no page open, a finished task a read found but could not save is saved by the next read, even when a newer report
+// has replaced the block it came from. The disk's busy lock is switched by the test, not waited for.
+test('#2537: with no page open, a finished task whose save failed still reaches the journal when a newer report replaces its block before the next read', { timeout: 60_000 }, async () => {
+  const wait = async (isDone, what) => { for (let n = 0; n < 400; n += 1) { if (isDone()) return; await new Promise(done => setTimeout(done, 50)) } assert.fail(`timed out waiting for ${what}`) }
+  const finished = '<!-- auto session=b6660001 agent=codex state=done updated=2026-12-10T11:59:30Z -->\n### Keep this finished task\n- [x] Finish synthetic report\n<!-- /auto session=b6660001 -->\n'
+  const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true })
+  try {
+    board.lockJournal(true)
+    writeFileSync(board.path, `# Progress\n\n## demo\n${finished}`)
+    await wait(() => board.journalFailures() > 0, 'the read that could not save')
+    // The read has given up once its refused replaces stop coming; the next one starts only after the report below.
+    for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
+    // A newer report replaces the finished block before the next read; the disk is free again.
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working\n')
+    board.lockJournal(false)
+    const journal = join(board.dir, 'progress-journal-2026-12.md')
+    await wait(() => existsSync(journal) && readFileSync(journal, 'utf8').includes('Keep this finished task'), 'the journal to hold the finished task')
+    assert.equal((readFileSync(journal, 'utf8').match(/Keep this finished task/g) ?? []).length, 1, 'the task was saved twice')
+  } finally { await board.close() }
+})
+
+test('#2539: the notice about tasks that went with their session reads in all three languages and names the tasks', async () => {
+  const { STRINGS } = await import('../hooks/strings.ts')
+  for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+    const words = STRINGS[lang]
+    const one = words.archiveAlongOpen(['One task'])
+    const many = words.archiveAlongOpen(['A', 'B', 'C', 'D', 'E'])
+    assert.ok(one.includes('One task'), `${lang}: ${one}`)
+    assert.ok(many.includes('A') && many.includes('C') && !many.includes('D') && /[25]/.test(many), `${lang}: ${many}`)
+    assert.ok(words.archiveInLiveBlock.length > 0 && words.archiveInBlock.length > 0 && words.archiveInLiveBlock !== words.archiveInBlock)
+  }
+  assert.match(STRINGS['zh-TW'].archiveAlongOpen(['甲']), /「甲」還沒做完/)
+  assert.match(STRINGS['zh-CN'].archiveAlongOpen(['甲']), /「甲」还没做完/)
 })
