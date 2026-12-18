@@ -748,6 +748,7 @@ export const EN: Strings = {
     ? `Archived “${title}”. Its unanswered question stays under Older unanswered questions; hide it there once it is answered.`
     : `Archived “${title}”. Its ${count} unanswered questions stay under Older unanswered questions; hide them there once they are answered.`,
   archiveGone: 'Could not find that task; it may have changed or been archived already.',
+  archiveNoAnswer: 'The board did not answer the archive in time. Check the Done list: the tasks may already be archived; press Archive now again if they are still there.',
   serveUndo: 'Undo',
   undoneOne: (title: string): string => `Restored “${title}”.`,
   undoChanged: 'Could not undo: that task changed since your press.',
@@ -755,6 +756,7 @@ export const EN: Strings = {
   undoNothing: 'Nothing to undo.',
   journalNoticeTitle: 'Step history not saved',
   journalFailed: 'The steps are done, but their history was not saved.',
+  journalDropped: (count: number, isMore = false): string => `The step history is missing ${isMore ? (count === 0 ? 'some' : `more than ${count}`) : count} finished ${count === 1 && !isMore ? 'task' : 'tasks'}: it could not be saved for so long that the board let ${count === 1 && !isMore ? 'it' : 'them'} go. You do not need to do anything.`,
   askPlaceholder: 'Ask something; start with + to add a task',
   send: 'Send',
   question: (text: string): string => `Q: ${text}`,

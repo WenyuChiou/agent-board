@@ -381,21 +381,88 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
   return appendJournal(text, doneBlockLines(doneProjects, text, now, staleTimeoutMs(), gone), s)
 }
 
-// An interactive board also saves those lines to the month's journal, which the weekly report reads.
+// An interactive board also saves those lines to the month's journal, which the weekly report reads. A line a read found stays
+// queued until it is saved: the next read saves it even when a newer report has replaced the finished block it came from
+// (#2537), and a line another writer saved meanwhile is not added twice.
 let doneSaveError: BoardFileError | null = null
+const unsavedDone = new Map<string, { now: number; lines: string[] }>()
+// A save that keeps failing queues a new line for every distinct task the reads find, and a long run of failures must not grow
+// memory without end. Only after a failed save, and only queued lines whose block is no longer in the progress file, are capped:
+// past this many lines per file the oldest are let go. A line whose finished block is still in the file, of any day, is never let
+// go, because the file bounds those; the queue keeps one line per task and day, so a block reported again adds none.
+// The lines let go are kept, bounded, in droppedDone until the journal holds them, so the warning counts only tasks still missing.
+const MAX_UNSAVED_DONE_LINES = 200
+const droppedDone = new Map<string, { now: number; lines: string[]; isMore: boolean }>()
+const journalKey = (entry: { at: string; project: string; task: string }): string => `${entry.at}\n${entry.project}\n${entry.task}`
+const firstPerKey = (lines: readonly string[]): string[] => {
+  const seen = new Set<string>()
+  return lines.filter(line => {
+    const [entry] = parseJournal(line)
+    if (entry === undefined || seen.has(journalKey(entry))) return false
+    seen.add(journalKey(entry))
+    return true
+  })
+}
+const unwrittenDoneLines = (lines: readonly string[], journal: string): string[] => {
+  const written = new Set(parseJournal(journal).map(journalKey))
+  return lines.filter(line => {
+    const [entry] = parseJournal(line)
+    if (entry === undefined || written.has(journalKey(entry))) return false
+    written.add(journalKey(entry))
+    return true
+  })
+}
 const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
-  const staleMs = staleTimeoutMs()
   const file = journalPath(path, now)
+  let found: string[] = []
   try {
     doneSaveError = null
-    if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
-    rewrite(partOf(file), past => {
-      const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
-      return missing.length === 0 ? null : appendJournal(past, missing, s)
-    })
+    let journal = ''
+    let unread: unknown = null
+    try { journal = journalRaw(now) } catch (error) { unread = error }
+    found = doneBlockLines(projects, journal, now, staleTimeoutMs(), gone)
+    if (found.length > 0) unsavedDone.set(file, { now, lines: firstPerKey([...(unsavedDone.get(file)?.lines ?? []), ...found]) })
+    if (unread !== null) throw unread
+    for (const [target, held] of [...unsavedDone]) {
+      rewrite(partOf(target), past => {
+        const missing = unwrittenDoneLines(held.lines, `${journalRaw(held.now)}\n${past}`)
+        return missing.length === 0 ? null : appendJournal(past, missing, s)
+      })
+      unsavedDone.delete(target)
+    }
+    for (const [target, lost] of [...droppedDone]) {
+      const lines = unwrittenDoneLines(lost.lines, journalRaw(lost.now))
+      if (lines.length === 0 && !lost.isMore) droppedDone.delete(target)
+      else droppedDone.set(target, { ...lost, lines })
+    }
   } catch (error) {
-    // The board still counts the task through journalToday and tries again on the next read; the warning says the history is not saved.
+    // The board still counts the task through journalToday and tries again on the next read, with the lines it found kept; the warning says the history is not saved.
     doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
+    // Every month's queue is capped, not only this month's: the save that failed can be the retry of an earlier month's journal.
+    // A line is held while its finished block is still in the file, whatever day it finished: a read finds only today's (#2537).
+    // Its key is built the way the line is, so a name the journal rewrites still matches.
+    const present = new Set<string>()
+    for (const project of projects) {
+      for (const task of project.tasks) {
+        const updated = task.auto?.state === 'done' ? task.auto.updated : undefined
+        if (updated === undefined || !Number.isFinite(updated) || updated <= 0 || updated > now) continue
+        const [entry] = parseJournal(journalLine({ project: project.name || s.uncategorized, task: task.title || s.unnamed, step: '-' }, updated, s))
+        if (entry !== undefined) present.add(journalKey(entry))
+      }
+    }
+    const isHeld = (line: string): boolean => {
+      const [entry] = parseJournal(line)
+      return entry !== undefined && present.has(journalKey(entry))
+    }
+    for (const [target, held] of [...unsavedDone]) {
+      const old = held.lines.filter(line => !isHeld(line))
+      if (old.length <= MAX_UNSAVED_DONE_LINES) continue
+      const out = new Set(old.slice(0, old.length - MAX_UNSAVED_DONE_LINES))
+      unsavedDone.set(target, { now: held.now, lines: held.lines.filter(line => !out.has(line)) })
+      const past = droppedDone.get(target)
+      const all = [...new Set([...(past?.lines ?? []), ...out])]
+      droppedDone.set(target, { now: held.now, lines: all.slice(-MAX_UNSAVED_DONE_LINES), isMore: (past?.isMore ?? false) || all.length > MAX_UNSAVED_DONE_LINES })
+    }
   }
 }
 
@@ -1026,7 +1093,7 @@ const readBoardView = (source: string, now: number) => {
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
   if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some(one => one.isMore))] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
@@ -1836,7 +1903,8 @@ const whereTasksWent = (text: string, current: readonly ProgressProject[], got: 
   return { moved: leaving.length, along, why, swept }
 }
 const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
-  lastUndo = null
+  // The last Undo is replaced only when this press writes: a press that finds its rows gone (a second press of the same
+  // icon) leaves the first press's Undo as it was (#2552).
   const now = Date.now()
   const stayed = refusals.map(one => s.archiveRowStayed(one.title, one.note))
   if (actions.length === 0) return { ok: false, note: stayed.length > 0 ? stayed.join(' ') : s.archiveGone }
@@ -1877,7 +1945,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
       const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
       pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible, now, goneBlocksOf(current)) }
       return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
-    }, now, undefined, details => { committed = { details, pass } })
+    }, now, undefined, details => { lastUndo = null; committed = { details, pass } })
   } catch (error) {
     failure = error
   }

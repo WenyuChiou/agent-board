@@ -1398,7 +1398,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
-  'archiveNow', 'archiveGone', 'cleanUp', 'stoppedCount',
+  'archiveNow', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
@@ -5365,7 +5365,8 @@ const PAGE_SCRIPT = String.raw`
   }
   function doneExtra() {
     var wrap = el('div', 'done-acts');
-    var archiveBtn = button('', archiveShown, 'icon-btn done-archive-btn');
+    // Made as a view button: archiveShown begins the press itself, so a press it refuses while one is in flight changes nothing.
+    var archiveBtn = button('', archiveShown, 'icon-btn done-archive-btn', false, true);
     archiveBtn.setAttribute('aria-label', w('archiveNow'));
     archiveBtn.setAttribute('title', w('archiveNow'));
     var archiveSvg = cloneIcon('archive-icon');
@@ -5415,7 +5416,13 @@ const PAGE_SCRIPT = String.raw`
     return box;
   }
   // The Done icon archives the rows the section shows under the project, agent and search now on (#2499), and offers Undo.
+  var ARCHIVE_WAIT_MS = 30000;
+  var isArchivingShown = false;
   function archiveShown() {
+    // One request per press while one is in flight: a second press would find the rows gone, and its answer would replace the
+    // first answer's Undo (#2552).
+    if (isArchivingShown) return;
+    beginPress();
     var rows = [];
     pg.lis.forEach(function (one) {
       var row = one.list === 'done' && one.show ? source(one.ref) : null;
@@ -5423,11 +5430,33 @@ const PAGE_SCRIPT = String.raw`
     });
     if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
     say(w('pressPending'), '', 'recent');
+    isArchivingShown = true;
+    // Any later press (another archive, Undo, a row's button) advances pressSeq and may replace the board's one Undo.
+    var press = pressSeq;
+    // A request that never answers must not lock the icon for the life of the page: after ARCHIVE_WAIT_MS the page stops waiting,
+    // frees the icon and says so; the rows may still have been archived, so it also reads the board again (#2552).
+    var isTimedOut = false;
+    var timer = setTimeout(function archiveTimedOut() {
+      isTimedOut = true;
+      isArchivingShown = false;
+      say(w('archiveNoAnswer'), 'alert', 'recent');
+      refresh();
+    }, ARCHIVE_WAIT_MS);
+    // The request is not cancelled: an answer that comes after the page stopped waiting still archived the rows, so when it
+    // succeeded and no press of any kind was made since, its note and Undo are shown (#2552). A press made since may have
+    // replaced the board's Undo, so a late answer after one is not shown at all, and an answer in time after one shows its
+    // note without the Undo, as a row's archive does.
     call('/api/archive-shown', { rows: rows }).then(function (data) {
-      var offer = data.ok && data.canUndo && data.undoToken;
+      clearTimeout(timer);
+      if (isTimedOut && (press !== pressSeq || !data.ok)) return;
+      isArchivingShown = false;
+      var offer = press === pressSeq && data.ok && data.canUndo && data.undoToken;
       say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'recent', undefined, undefined, undefined, offer ? 'recent' : undefined, offer ? data.undoToken : undefined);
       refresh();
     }, function () {
+      clearTimeout(timer);
+      if (isTimedOut) return;
+      isArchivingShown = false;
       say(w('serveOffline'), 'alert', 'recent');
       unreachable();
     });
