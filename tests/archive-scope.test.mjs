@@ -1039,36 +1039,112 @@ test('#2537: a finished task whose journal save fails across several reads is sa
 // #2537, another writer: a line another process saved to the journal while the board's save was failing is not added a second time.
 test('#2537: a finished task another writer saved to the journal before the retry is not saved twice', { timeout: 90_000 }, async () => {
   const wait = async (isDone, what) => { for (let n = 0; n < 400; n += 1) { if (isDone()) return; await new Promise(done => setTimeout(done, 50)) } assert.fail(`timed out waiting for ${what}`) }
-  const finished = '<!-- auto session=b6660003 agent=codex state=done updated=2026-12-10T11:59:30Z -->\n### Saved by someone else\n- [x] Finish synthetic report\n<!-- /auto session=b6660003 -->\n'
+  const one = (id, title) => `<!-- auto session=${id} agent=codex state=done updated=2026-12-10T11:59:30Z -->\n### ${title}\n- [x] Finish synthetic report\n<!-- /auto session=${id} -->\n`
   const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true })
   try {
     board.lockJournal(true)
-    writeFileSync(board.path, `# Progress\n\n## demo\n${finished}`)
+    // Two finished tasks are queued while the save fails.
+    writeFileSync(board.path, `# Progress\n\n## demo\n${one('b6660003', 'Saved by someone else')}${one('b6660004', 'Only the queue has this')}`)
     await wait(() => board.journalFailures() > 0, 'the read that could not save')
     for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
-    // Another writer saves the same task (its own file write is not refused), then a newer report replaces the block and the disk is free.
+    // Another writer saves the first task only (its own file write is not refused); then both blocks are replaced and the disk is free.
     const journal = join(board.dir, 'progress-journal-2026-12.md')
     writeFileSync(journal, '# Journal\n- 2026-12-10 11:59 · demo · Saved by someone else · Finish synthetic report\n')
     writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working\n')
     board.lockJournal(false)
-    await new Promise(done => setTimeout(done, 3000))
-    assert.equal((readFileSync(journal, 'utf8').match(/Saved by someone else/g) ?? []).length, 1, 'the task was saved twice')
+    // The second task can only come from the queue, so once it is in the journal the retry has run.
+    await wait(() => readFileSync(journal, 'utf8').includes('Only the queue has this'), 'the retry to save the queued task')
+    const text = readFileSync(journal, 'utf8')
+    assert.equal((text.match(/Saved by someone else/g) ?? []).length, 1, 'the first task was saved twice')
+    assert.equal((text.match(/Only the queue has this/g) ?? []).length, 1, 'the second task was saved more than once')
   } finally { await board.close() }
 })
 
-// #2537, memory bound: a save that keeps failing holds at most 200 lines per file; past that the oldest go and the board says so.
-test('#2537: a journal save that keeps failing holds a bounded queue and the board says finished tasks are missing', { timeout: 120_000 }, async () => {
-  const wait = async (isDone, what) => { for (let n = 0; n < 600; n += 1) { if (isDone()) return; await new Promise(done => setTimeout(done, 50)) } assert.fail(`timed out waiting for ${what}`) }
-  const block = n => `<!-- auto session=c${String(n).padStart(7, '0')} agent=codex state=done updated=2026-12-10T11:59:30Z -->\n### Bulk task ${n}\n- [x] Finish ${n}\n<!-- /auto session=c${String(n).padStart(7, '0')} -->\n`
+const bulkBlock = n => `<!-- auto session=c${String(n).padStart(7, '0')} agent=codex state=done updated=2026-12-10T11:59:30Z -->\n### Bulk task ${n}\n- [x] Finish ${n}\n<!-- /auto session=c${String(n).padStart(7, '0')} -->\n`
+const bulkWait = async (isDone, what, board = null) => { for (let n = 0; n < 600; n += 1) { if (isDone()) return; if (board !== null) await boardWarning(board); await new Promise(done => setTimeout(done, 100)) } assert.fail(`timed out waiting for ${what}`) }
+// A refused save holds the board for a moment while it retries, so a request may be cut off; ask again.
+const boardWarning = async board => { try { return ((await board.call('GET', '/api/board?shelves=all')).json().model.warning ?? '') } catch { return '' } }
+const bulkTasks = journal => [...journal.matchAll(/Bulk task (\d+)/g)].map(one => Number(one[1]))
+
+// #2537, a large read: more finished tasks than the queue holds, and the save works. None is let go.
+test('#2537: a read that finds more finished tasks than the queue holds saves every one when the journal save works', { timeout: 120_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true })
+  try {
+    writeFileSync(board.path, `# Progress\n\n## demo\n${Array.from({ length: 230 }, (_, n) => bulkBlock(n)).join('')}`)
+    const journal = join(board.dir, 'progress-journal-2026-12.md')
+    await bulkWait(() => existsSync(journal) && bulkTasks(readFileSync(journal, 'utf8')).length >= 230, 'the journal to hold 230 tasks', board)
+    await new Promise(done => setTimeout(done, 1500))
+    const tasks = bulkTasks(readFileSync(journal, 'utf8'))
+    assert.equal(tasks.length, 230, 'a task was saved twice or missed')
+    assert.equal(new Set(tasks).size, 230)
+    assert.doesNotMatch(await boardWarning(board), /missing from the journal/)
+  } finally { await board.close() }
+})
+
+// #2537, the lines stay in the progress file: nothing is let go and the board does not say the history is incomplete.
+test('#2537: finished tasks that stay in the progress file are not reported missing while the save fails', { timeout: 280_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true })
+  const all = Array.from({ length: 230 }, (_, n) => bulkBlock(n)).join('')
+  try {
+    board.lockJournal(true)
+    writeFileSync(board.path, `# Progress\n\n## demo\n${all}`)
+    await bulkWait(() => board.journalFailures() > 0, 'the first read that could not save', board)
+    for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
+    for (const round of [1, 2]) {
+      const before = board.journalFailures()
+      writeFileSync(board.path, `# Progress\n\n## demo\n${all}### Hand kept ${round}\n- [ ] open\n`)
+      await bulkWait(() => board.journalFailures() > before, `read ${round + 1} to fail to save`, board)
+      for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
+      assert.doesNotMatch(await boardWarning(board), /missing from the journal/)
+    }
+    board.lockJournal(false)
+    writeFileSync(board.path, `# Progress\n\n## demo\n${all}### Hand kept 4\n- [ ] open\n`)
+    const journal = join(board.dir, 'progress-journal-2026-12.md')
+    await bulkWait(() => existsSync(journal) && bulkTasks(readFileSync(journal, 'utf8')).length >= 230, 'the journal to hold 230 tasks', board)
+    await new Promise(done => setTimeout(done, 1500))
+    const tasks = bulkTasks(readFileSync(journal, 'utf8'))
+    assert.equal(tasks.length, 230, 'a task was saved twice or missed')
+    assert.equal(new Set(tasks).size, 230)
+    assert.doesNotMatch(await boardWarning(board), /missing from the journal/)
+  } finally { await board.close() }
+})
+
+// #2537, memory bound: queued lines whose block is gone are capped at 200 per file after a failed save, oldest first; the lines let go
+// are counted until the journal holds them.
+test('#2537: a journal save that keeps failing holds a bounded queue and the board says finished tasks are missing', { timeout: 280_000 }, async () => {
   const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true })
   try {
     board.lockJournal(true)
-    writeFileSync(board.path, `# Progress\n\n## demo\n${Array.from({ length: 230 }, (_, n) => block(n)).join('')}`)
-    await wait(() => board.journalFailures() > 0, 'the read that could not save')
-    // A refused save holds the board for a moment while it retries, so a request may be cut off; ask again.
-    const warnings = async () => { try { return ((await board.call('GET', '/api/board?shelves=all')).json().model.warning ?? '') } catch { return '' } }
+    writeFileSync(board.path, `# Progress\n\n## demo\n${Array.from({ length: 230 }, (_, n) => bulkBlock(n)).join('')}`)
+    await bulkWait(() => board.journalFailures() > 0, 'the read that could not save', board)
+    for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
+    // A newer report replaces every finished block, so the 230 lines now live only in the queue.
+    const before = board.journalFailures()
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working\n')
+    await bulkWait(() => board.journalFailures() > before, 'another read that could not save', board)
+    for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
     let text = ''
-    for (let n = 0; n < 150 && !/missing from the journal/.test(text); n += 1) { text = await warnings(); await new Promise(done => setTimeout(done, 300)) }
+    for (let n = 0; n < 150 && !/30 finished tasks are missing from the journal/.test(text); n += 1) { text = await boardWarning(board); await new Promise(done => setTimeout(done, 300)) }
     assert.match(text, /30 finished tasks are missing from the journal/)
+    // The disk is free: the queue saves the newest 200, and the 30 let go are still reported.
+    board.lockJournal(false)
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working again\n')
+    const journal = join(board.dir, 'progress-journal-2026-12.md')
+    await bulkWait(() => existsSync(journal) && bulkTasks(readFileSync(journal, 'utf8')).length >= 200, 'the journal to hold the queue', board)
+    await new Promise(done => setTimeout(done, 1500))
+    const saved = readFileSync(journal, 'utf8')
+    const tasks = bulkTasks(saved)
+    assert.equal(tasks.length, 200, 'the journal does not hold exactly the queue')
+    assert.deepEqual([...new Set(tasks)].sort((a, b) => a - b), Array.from({ length: 200 }, (_, n) => n + 30), 'the queue did not keep the newest 200 and let go the oldest 30')
+    assert.match(await boardWarning(board), /30 finished tasks are missing from the journal/)
+    // Another writer saves the 30 that were let go; the next read sees them in the journal and the warning goes.
+    const template = saved.split('\n').find(line => /Bulk task 30\b/.test(line))
+    assert.ok(template, 'no saved line to copy the format from')
+    const others = Array.from({ length: 30 }, (_, n) => template.replace(/Bulk task 30\b/, `Bulk task ${n}`).replace(/Finish 30\b/, `Finish ${n}`))
+    writeFileSync(journal, `${saved.replace(/\n*$/, '\n')}${others.join('\n')}\n`)
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working once more\n')
+    let after = 'missing from the journal'
+    for (let n = 0; n < 150 && /missing from the journal/.test(after); n += 1) { await new Promise(done => setTimeout(done, 300)); after = await boardWarning(board) }
+    assert.doesNotMatch(after, /missing from the journal/)
   } finally { await board.close() }
 })

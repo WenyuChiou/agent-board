@@ -748,7 +748,7 @@ export const EN: Strings = {
   undoNothing: 'Nothing to undo.',
   journalNoticeTitle: 'Step history not saved',
   journalFailed: 'The steps are done, but their history was not saved.',
-  journalDropped: (count: number): string => `The history save kept failing, so ${count} finished ${count === 1 ? 'task is' : 'tasks are'} missing from the journal.`,
+  journalDropped: (count: number, isMore = false): string => `The history is incomplete: ${isMore ? (count === 0 ? 'some' : `more than ${count}`) : count} finished ${count === 1 && !isMore ? 'task is' : 'tasks are'} missing from the journal.`,
   askPlaceholder: 'Ask something; start with + to add a task',
   send: 'Send',
   question: (text: string): string => `Q: ${text}`,

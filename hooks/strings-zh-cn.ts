@@ -745,7 +745,7 @@ export const ZH_CN: Strings = {
   undoNothing: '没有可撤销的操作。',
   journalNoticeTitle: '完成记录没有保存成功',
   journalFailed: '步骤已完成，但工作日志没有保存成功。',
-  journalDropped: (count: number): string => `工作日志一直存不成功，有 ${count} 件完成的工作没有记进日志。`,
+  journalDropped: (count: number, isMore = false): string => `历程不完整：${isMore ? (count === 0 ? '有些' : `超过 ${count} 个`) : `${count} 个`}已完成的任务没有记进日志。`,
   askPlaceholder: '问一句；+ 开头就新增一件事',
   send: '发送',
   question: (text: string): string => `问：${text}`,
