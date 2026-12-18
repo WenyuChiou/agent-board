@@ -484,10 +484,15 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         const prefix = `npx ${typedSpec ?? `${name}@${v}`} `
         const shownLines = lines.map(line => `${prefix}${line}`).join('\n  ')
         const gone = plan.missing.map(one => showPath(one, chat)).filter(Boolean).join(', ')
+        // The update asks for the person's yes before it changes a host's approval, and only a terminal can take it (#1314): with
+        // none here, the command is named as one for a terminal, which is what setup says again if it is run without one (#2542).
+        const isTerminal = process.stdin.isTTY && process.stdout.isTTY
         const tail = lines.includes(null) ? message(' To update it, open the board in a terminal on that computer.', '更新請在那台電腦的終端機裡打開看板。', '更新请在那台电脑的终端里打开看板。')
           : !agents.length ? message(` To update it, preview: ${shownLines}, then add --apply.`, `更新前先預覽：${shownLines}，再加上 --apply。`, `更新前先预览：${shownLines}，再加上 --apply。`)
-            : lines.length === 1 ? message(` To update it, run: ${shownLines}`, `更新請執行：${shownLines}`, `更新请运行：${shownLines}`)
-              : message(` Its records name more than one home. To update it, run each of these:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請逐一執行：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请逐个运行：\n  ${shownLines}`)
+            : lines.length === 1 ? isTerminal ? message(` To update it, run: ${shownLines}`, `更新請執行：${shownLines}`, `更新请运行：${shownLines}`)
+              : message(` To update it, run this in a terminal and answer y if it asks: ${shownLines}`, `更新請在終端機執行這個命令，如果它詢問，請回答 y：${shownLines}`, `更新请在终端运行这个命令，如果它询问，请回答 y：${shownLines}`)
+              : isTerminal ? message(` Its records name more than one home. To update it, run each of these:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請逐一執行：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请逐个运行：\n  ${shownLines}`)
+                : message(` Its records name more than one home. To update it, run each of these in a terminal and answer y if it asks:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請在終端機逐一執行，如果它詢問，請回答 y：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请在终端逐个运行，如果它询问，请回答 y：\n  ${shownLines}`)
         const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。`) + (folders.length ? `${language === 'en' ? ' ' : ''}${folderStep(folders, false)}` : '') + tail
           + (gone ? `\n${message(`A recorded folder is gone: ${gone}.`, `安裝紀錄裡的資料夾不在了：${gone}。`, `安装记录里的文件夹不在了：${gone}。`)}` : '')
         // A person opening the board in a terminal gets the update itself, with setup's one question, in the install root
