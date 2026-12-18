@@ -590,6 +590,13 @@ export const ZH_TW = {
   archiveShownTooMany: (limit: number): string => `一次最多封存 ${limit} 個任務；請先縮小範圍（例如選一個專案），尚未封存任何任務。`,
   archiveShownTooLarge: '這次選的內容太多，無法一次封存；請先縮小範圍（例如選一個專案），尚未封存任何任務。',
   archiveRowStayed: (title: string, why: string): string => `「${title}」沒有封存：${why}`,
+  archiveAlongOpen: (titles: readonly string[]): string => {
+    const shown = titles.slice(0, 3).map(title => `「${title}」`).join('、')
+    const rest = titles.length - 3
+    return `${rest > 0 ? `${shown}等 ${titles.length} 個任務` : shown}還沒做完，已隨所屬的對話一起封存。`
+  },
+  archiveInLiveBlock: '它屬於一個還沒結束的對話；等那個對話結束後才能封存。',
+  archiveInBlock: '它和所屬對話的其他任務放在一起；封存那個對話，它就會一起移走。',
   tidyBulk: '批次封存',
   tidyStopped: '已停掉的對話',
   tidyAgent: '某個 agent',
