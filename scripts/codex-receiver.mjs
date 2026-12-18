@@ -407,7 +407,9 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
     onClose()
   }
   child.on('error', lost); child.on('exit', lost)
-  child.stderr.on('data', () => undefined)
+  // The last of what the proxy says, read only to tell "no service to connect to" from a proxy that failed (#2541).
+  let said = ''
+  child.stderr.on('data', chunk => { said = (said + chunk).slice(-4096) })
   child.stdin.on('error', lost)
   let hasSpoken = false
   child.stdout.on('data', () => { hasSpoken = true })
@@ -448,10 +450,11 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
     info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) {
-    // The proxy ended without one byte, as the real one does when there is no daemon to connect to ("failed to connect to sock"):
-    // as against one that stayed up and never answered (a timeout), or answered with something else (#2541).
-    const hasEnded = error?.message === 'OWNER_HANDSHAKE_FAILED' && !hasSpoken
     kill(); await exited
+    // The proxy ended without one byte and said it found no service, as the real one does when there is no daemon to connect to
+    // ("failed to connect to socket at <path>", codex-rs/cli/src/app_server_proxy.rs): as against one that stayed up and never
+    // answered (a timeout), answered with something else, or crashed or lost its pipe while a service may still run (#2541).
+    const hasEnded = error?.message === 'OWNER_HANDSHAKE_FAILED' && !hasSpoken && /failed to connect to socket/i.test(said)
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), { hasEnded })
   }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }
@@ -459,9 +462,9 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
 
 // The version the running daemon names, the one the receiver delivers through, read the way the receiver reads it: through
 // `codex app-server proxy`, then `initialize`, then closed (#2038). `version` is null when it names none; undefined when it cannot be
-// reached within readyMs. `isAbsent` is true when the proxy ended before the daemon said anything, as the real one does at once
-// when no daemon runs ("failed to connect to sock"): no service runs, so there is none to restart, and a proxy that stays up
-// without an answer is a service that runs and cannot be read (#2541). The doctor and setup report it, since an updated Codex
+// reached within readyMs. `isAbsent` is true when the proxy ended before the daemon said anything and said it could not connect,
+// as the real one does at once when no daemon runs ("failed to connect to socket at <path>"): no service runs, so there is none to
+// restart. A proxy that stays up without an answer, or ends some other way, may front a service that runs and cannot be read (#2541). The doctor and setup report it, since an updated Codex
 // program leaves an older daemon running until it restarts.
 export const probeDaemon = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
   let daemon
