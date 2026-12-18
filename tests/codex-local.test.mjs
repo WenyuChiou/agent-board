@@ -6443,6 +6443,13 @@ test('the installed Codex host grants only seven reviewed hashes and preserves u
   assert.equal(JSON.parse(doctor.stdout).connected, 'unverified')
 }))
 
+// The stand-in proxy with no service to connect to: it fails with the line and the system error the real one gives where nothing
+// listens on the socket (codex-rs/cli/src/app_server_proxy.rs; codex-cli 0.177.3 on Windows gives os error 10061) (#2541).
+// The stand-in exits only once its words are written: a pipe write can still be pending at process.exit on Windows.
+const proxyFails = (cause, code = 1) => `else { process.stderr.write(${JSON.stringify(`Error: failed to connect to socket at codex.sock\n\nCaused by:\n    ${cause}`)}, () => process.exit(${code})); }`
+const noListener = process.platform === 'win32' ? 'No connection could be made because the target machine actively refused it. (os error 10061)'
+  : process.platform === 'darwin' ? 'Connection refused (os error 61)' : 'No such file or directory (os error 2)'
+const noServiceProxy = proxyFails(noListener)
 const mockCodexServer = (f, userAgent) => {
   const hooksJson = join(f.home, '.codex', 'hooks.json')
   const hooksManifest = JSON.parse(readFileSync(hooksJson, 'utf8'))
@@ -6458,7 +6465,7 @@ const mockCodexServer = (f, userAgent) => {
   const mockServerScript = `#!/usr/bin/env node
 if (process.argv.includes('proxy')) {
   if (process.env.CODEX_MOCK_CONFIG) import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)});
-  else process.exit(1);
+  ${noServiceProxy}
 } else {
 const fs = require('fs');
 const readline = require('readline');
@@ -6560,9 +6567,10 @@ test('a doctor that reached Codex prints a trust step that runs', () => fixture(
 
 // Codex 0.167.0 never gets a message from the board (#2038): the doctor and setup's Codex line name the version Codex gives
 // against the 0.169.0 the receiver needs, and say to update it when it is older or names none. This mock answers no daemon
-// probe, so a current Codex is not vouched for outright: the line says the running service was not read (codex_915).
+// probe because no Codex service runs (its proxy ends at once, as the real one does with "failed to connect to socket at <path>"), so a
+// current Codex gets the plain line for the installed version and no word about restarting a service (#2541).
 const codexVersions = [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0'], [undefined, null]]
-const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrentUnread(version, '0.169.0')
+const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrent(version, '0.169.0')
 
 test('the Codex doctor reports the version Codex names against 0.169.0, and says to update an older one or one that names none, in every language (#2038)', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -6589,21 +6597,28 @@ test('the Codex doctor reports the version Codex names against 0.169.0, and says
 test('setup\'s Codex line names the version Codex gives against 0.169.0, and says to update an older one or one that names none (#2038)', () => fixture(f => {
   assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
   const executable = join(f.home, 'bin', 'codex-mock.js')
-  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrentUnread', null: 'codexUnnamed' }
+  // A current Codex with no service running adds no line after the yes: the one that says what was set up is enough (#2541).
+  const keys = { '0.167.0': 'codexOld', '0.169.0': null, null: 'codexUnnamed' }
   for (const [userAgent, version] of codexVersions) {
     const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
     f.save(executable, mockServerScript)
     writeFileSync(stateFile, JSON.stringify({ trusted: true }))
     for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-      const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
-      assert.ok(said.includes('0.169.0'), said)
+      const said = keys[version] === null ? null : s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
       // A preview starts no Codex (#2195), and this stand-in is no npm install whose package.json names the version: the
       // line comes after the yes.
       const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
       assert.equal(preview.status, 0, preview.stderr)
-      assert.ok(!preview.stdout.includes(said), `${lang} ${userAgent}: ${preview.stdout}`)
       const answered = setupAnswered(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
       assert.equal(answered.status, 0, answered.stderr)
+      if (said === null) {
+        // No Codex service runs, so nothing is said about restarting one (#2541).
+        const unread = s.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.169.0').replaceAll('{least}', '0.169.0')
+        assert.ok(!answered.stdout.includes(unread) && !answered.stdout.includes(s.localSummary.codexVersionCurrentUnread('0.169.0', '0.169.0')), `${lang} ${userAgent}: ${answered.stdout}`)
+        continue
+      }
+      assert.ok(said.includes('0.169.0'), said)
+      assert.ok(!preview.stdout.includes(said), `${lang} ${userAgent}: ${preview.stdout}`)
       assert.ok(saysAfterYes(answered, said), `${lang} ${userAgent}: ${answered.stdout}`)
     }
   }
@@ -6678,17 +6693,58 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
       else assert.ok(!answered.stdout.includes(said) && /^Set up: Codex\.$/m.test(answered.stdout), answered.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
-  // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
-  const unreached = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
-  assert.deepEqual([JSON.parse(unreached.stdout).codexVersion, JSON.parse(unreached.stdout).daemonVersion], ['0.172.0', undefined])
+  // No Codex service runs (the proxy ends at once, with nothing to connect to): nothing is said about restarting one, in the
+  // doctor or in setup, and the doctor says only that the installed Codex is new enough (#2541).
+  const absent = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(absent.stdout).codexVersion, JSON.parse(absent.stdout).daemonVersion, JSON.parse(absent.stdout).daemonAbsent], ['0.172.0', undefined, true])
   for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
     const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
-    assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
-    assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
+    assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+    assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), plain.stdout)
   }
+  const quiet = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  assert.ok(!quiet.stdout.includes(EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')), quiet.stdout)
+}))
+
+// A Codex service that runs but cannot be read (its proxy stays up and never answers) may still be an old one, so an updated
+// program is not called current outright, and the restart advice stays (codex_915). This is the case #2541 left as it was.
+test('a running Codex service whose version cannot be read keeps the restart advice (#2541)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
+  assert.ok(mockServerScript.includes(noServiceProxy))
+  f.save(executable, mockServerScript.replace(noServiceProxy, 'else setInterval(() => {}, 1000);'))
+  writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+  const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion, JSON.parse(json.stdout).daemonAbsent], ['0.172.0', undefined, undefined])
+  const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
+  assert.ok(plain.stdout.split('\n').includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), plain.stdout)
+  assert.ok(!plain.stdout.includes(EN.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
   const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
   const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
   assert.ok(saysAfterYes(answered, unread), answered.stdout)
+}))
+
+// A proxy that ends without a byte but does not show that no service runs (it crashed, the socket refused it, or a daemon is
+// starting) may front an older service that still runs, so it is not taken as no service: the restart advice stays (#2541).
+test('a Codex proxy that fails without showing that no service runs keeps the restart advice (#2541)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
+  assert.ok(mockServerScript.includes(noServiceProxy))
+  writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+  // A crash; a socket refused by permission (Unix 13, Windows 10013), which an older service may still own; an error the probe does
+  // not know; and no service on the socket while a daemon's pid file says one is starting.
+  const refused = process.platform === 'win32' ? 'An attempt was made to access a socket in a way forbidden by its access permissions. (os error 10013)' : 'Permission denied (os error 13)'
+  const pid = join(f.home, '.codex', 'app-server-daemon', 'daemon.pid')
+  for (const [name, proxy, isPid] of [['crash', "else { process.stderr.write('thread main panicked'); process.exit(101); }"], ['permission', proxyFails(refused)], ['unknown', proxyFails('Some other failure (os error 999)')], ['pid file', noServiceProxy, true]]) {
+    f.save(executable, mockServerScript.replace(noServiceProxy, proxy))
+    if (isPid) { mkdirSync(dirname(pid), { recursive: true }); writeFileSync(pid, '4242') }
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+    assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion, JSON.parse(json.stdout).daemonAbsent], ['0.172.0', undefined, undefined], name)
+    const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
+    assert.ok(plain.stdout.split('\n').includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${name}: ${plain.stdout}`)
+  }
 }))
 
 // A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).

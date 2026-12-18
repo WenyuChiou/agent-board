@@ -33,3 +33,9 @@ export const isSharedLockStuck = (owner: LockOwnerState, ageMs: number): boolean
 // this state instead of calling the lock OK, and its fix is to wait.
 export const isSharedLockAging = (owner: LockOwnerState, ageMs: number): boolean =>
   owner === 'dead' && ageMs < LOCAL_LOCK_STALE_MS
+
+// A lock whose owner line cannot be read, because its writer stopped between creating the file and filling it in, is refused by
+// every write until it is stale, as a just-ended program's lock is (#2543). Younger than that it may also be a writer that is
+// only now filling it in, so doctor leaves it like the writers do and says to wait; --fix clears it from the stale time on.
+export const isSharedLockHalfWritten = (owner: LockOwnerState, ageMs: number): boolean =>
+  owner === 'unreadable' && ageMs < LOCAL_LOCK_STALE_MS

@@ -551,6 +551,13 @@ export const EN: Strings = {
   archiveShownTooMany: (limit: number): string => `At most ${limit} tasks can be archived at once. Narrow the list first (for example, pick one project); nothing was archived.`,
   archiveShownTooLarge: 'This selection is too large to archive at once. Narrow the list first (for example, pick one project); nothing was archived.',
   archiveRowStayed: (title: string, why: string): string => `“${title}” was not archived: ${why}`,
+  archiveAlongOpen: (titles: readonly string[]): string => {
+    const shown = titles.slice(0, 3).map(title => `“${title}”`).join(', ')
+    const rest = titles.length - 3
+    return `${rest > 0 ? `${shown} and ${rest} more` : shown} ${titles.length === 1 ? 'was' : 'were'} still open and went with ${titles.length === 1 ? 'its session' : 'their sessions'}.`
+  },
+  archiveInLiveBlock: 'It is part of a session that has not ended yet; archive it after that session has.',
+  archiveInBlock: 'It is kept with the other tasks of its session; archive that session to move it.',
   tidyBulk: 'Bulk archive',
   tidyStopped: 'Stopped sessions',
   tidyAgent: 'One agent',
@@ -1027,6 +1034,7 @@ export const EN: Strings = {
       times: (n: number): string => n === 1 ? 'once' : `${n} times`,
       lockStuck: (ago: string): string => `a crash left it behind (${ago})`,
       lockAging: 'a program that just ended left it behind',
+      lockUnreadable: 'a lock whose owner cannot be read was left behind a moment ago',
       unavailable: 'this check could not finish',
       hooks: (agent: string, times: string, ago: string): string => `${agent} could not report to the board ${times}, last ${ago}`,
       saves: (agent: string, times: string, ago: string): string => `${agent} could not save progress ${times}, last ${ago}`,
@@ -1060,6 +1068,7 @@ export const EN: Strings = {
         updatePlugin: 'update the plugin: claude plugin update agent-board@agent-board',
         reopen: 'run agent-board to open the board again',
         wait: 'run agent-board doctor again in 30 seconds',
+        waitFix: 'wait 30 seconds, then run agent-board doctor --fix',
         recheck: 'run agent-board doctor again',
         restart: 'restart the board: agent-board --stop, then agent-board',
         resend: 'send again any message the board shows as not delivered: agent-board',
@@ -1077,6 +1086,7 @@ export const EN: Strings = {
     unavailable: ['A problem here would not be shown', 'Check access to the board files or the running server'],
     lock: ['Board writes can be blocked', 'After confirming no writer holds the lock, move it aside'],
     lockAging: ['Saves are refused until this lock is 30 seconds old', 'Try again in 30 seconds; the next save then clears it'],
+    lockUnreadable: ['Saves are refused until this lock is 30 seconds old', 'Wait 30 seconds, then run agent-board doctor --fix; the next save also clears it'],
     hooks: ['Agent reports may be missing', 'Check the named agent and error code'],
     saves: ['Progress could not be saved', 'Check the shared lock and retry the save'],
     claude: ['A desktop Code tab can be hidden as a run', 'Update Agent Board to 0.26.0 or later and reopen the session'],

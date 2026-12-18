@@ -28,7 +28,7 @@ import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
-import { readDaemonVersion } from './codex-receiver.mjs'
+import { probeDaemon } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
@@ -562,6 +562,9 @@ export type LocalPlan = {
   // The version the running Codex daemon names, which the receiver delivers through, or null when it names none; absent when it
   // could not be reached. It can be older than the program until the daemon restarts (#2038).
   daemonVersion?: string | null
+  // True when no Codex service runs: the proxy ended at once, with nothing to connect to. A service that runs and cannot be read
+  // sets neither field (#2541).
+  daemonAbsent?: true
 }
 
 const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] => [
@@ -576,25 +579,30 @@ const isCodexCurrent = (version: string | null | undefined): version is string =
 const codexVersionLine = (version: string | null, words: Strings['localSummary']): string => version === null ? words.codexVersionUnnamed(CODEX_LEAST_VERSION)
   : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
 // The running daemon's version counts when it was reached, since the receiver delivers through it; an older daemon in front of a
-// current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on;
-// a current one says the running service was not read.
-const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion'>, words: Strings['localSummary']): string[] => {
+// current program is told to restart, not to update. With no service running, the program's version is what a daemon would start on,
+// so the line is the plain one for the program. A service that runs and could not be read is not called current outright: an older
+// one may still run, and a current program says the running service was not read (#2541).
+const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion' | 'daemonAbsent'>, words: Strings['localSummary']): string[] => {
   const { daemonVersion, codexVersion } = result
   if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
-  // A current program in front of a daemon the probe could not reach is not called current outright: an older daemon may still run.
-  return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
+  if (codexVersion === undefined) return []
+  return [isCodexCurrent(codexVersion) && result.daemonAbsent !== true ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
 }
 // The Codex the person named, else the one found on PATH or, on Windows, in %LOCALAPPDATA% (never one in the folder setup was started in).
 export const codexProgram = (named?: string): string | undefined => findProgram('codex', { named, searches: [[discoverCodexBinary, process.env, process.platform, process.arch]] })
 // Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
-// codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.
-const daemonVersionThrough = async (executable: string | undefined, codexHome: string): Promise<string | null | undefined> => {
+// codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used. The
+// answer is the fields a plan carries: daemonVersion when read, daemonAbsent when no service runs, neither when one runs and cannot
+// be read (#2541).
+type DaemonFields = Pick<LocalPlan, 'daemonVersion' | 'daemonAbsent'>
+const daemonThrough = async (executable: string | undefined, codexHome: string): Promise<DaemonFields> => {
   let target: string
   try {
-    if (executable === undefined || !isAbsolute(executable)) return undefined
+    if (executable === undefined || !isAbsolute(executable)) return {}
     target = codexLaunchTarget(executable)
-  } catch { return undefined }
-  return readDaemonVersion({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
+  } catch { return {} }
+  const { version, isAbsent } = await probeDaemon({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
+  return version !== undefined ? { daemonVersion: version } : isAbsent ? { daemonAbsent: true } : {}
 }
 
 export const codexDoctorOutput = (result: LocalPlan & {
@@ -2492,7 +2500,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const isTrustKept = (): boolean => recordedTrust() === true && !changes.some(change => change.file === nativeConfig)
   let trustNow: boolean | 'unknown' | undefined
   // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
-  let codexVersion: string | null | undefined, daemonVersion: string | null | undefined
+  let codexVersion: string | null | undefined, daemon: DaemonFields = {}
   // An update's preview starts no program before the person's yes (#2195): Codex's trust is read only when setup says the yes
   // came (--read-trust), through the one Codex it named (--codex-bin), and is otherwise not known. Hermes's is a file.
   if (isUpdate && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
@@ -2510,7 +2518,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       codexVersion = codexVersionOfError(error)
     }
     // The running daemon, through the same Codex this read reached (#2038).
-    if (codexVersion !== undefined) daemonVersion = await daemonVersionThrough(executable, dirname(configs.codex!))
+    if (codexVersion !== undefined) daemon = await daemonThrough(executable, dirname(configs.codex!))
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2581,7 +2589,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
     ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
     // setup's Codex line names it against the version messages from the board need (#2038).
-    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }),
+    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon,
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }
@@ -2625,8 +2633,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     else if (args.includes('--json')) process.stdout.write(codexTrustOutput(result, s, true, home))
     else {
       // The trust step is where a first setup, which reaches no Codex before it (#1806), first hears the version (#2038).
-      const daemonVersion = result.codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(config))
-      const versions = codexVersionLines({ codexVersion: result.codexVersion, daemonVersion }, s.localSummary)
+      const daemon = result.codexVersion === undefined ? {} : await daemonThrough(executable, dirname(config))
+      const versions = codexVersionLines({ codexVersion: result.codexVersion, ...daemon }, s.localSummary)
       process.stdout.write(codexTrustOutput(result, s, false, home) + versions.map(line => `${line}\n`).join(''))
     }
     return true
@@ -2659,8 +2667,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const executable = agent === 'codex' ? codexProgram(flag('--codex-bin')) : undefined
     const codexHome = dirname(configs.codex!)
     const codexVersion = executable === undefined || !isAbsolute(executable) ? undefined : await readCodexVersion(executable, codexHome)
-    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, codexHome)
-    output({ agent, ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }) })
+    const daemon = codexVersion === undefined ? {} : await daemonThrough(executable, codexHome)
+    output({ agent, ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon })
     return true
   }
   const connectorContext = (connectorProgress: string, codexCommands?: readonly string[]) => {
@@ -2727,7 +2735,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     if (host) codexVersion = host.codexVersion
     // The daemon the receiver delivers through, asked only once this check has reached the Codex program (#2038).
-    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(configs.codex!))
+    const daemon = codexVersion === undefined ? {} : await daemonThrough(executable, dirname(configs.codex!))
     let hooksTrusted: boolean | 'unknown' = 'unknown'
     if (agent === 'hermes' && installed) hooksTrusted = hermesTrust()
     if (host) {
@@ -2754,7 +2762,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const isSkillOnly = reportHook === 'none' && skills.some(file => readLocal(file) !== null)
     const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook,
       // What the Codex this check reached names itself, against the version messages from the board need (#2038).
-      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
+      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon, ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
     if (args.includes('--json')) output(result)
     // Name the Codex this check just reached: on Windows, command -v and where.exe's first line can be an npm shim that cannot start.
     else {
