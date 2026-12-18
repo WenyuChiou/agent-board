@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -326,19 +326,17 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 // This is the only function that turns a path into message text.
 const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
-// Setup's records that are folders (#2540): setup cannot read one, so every setup command stops on it, `--update` included,
-// and the step that helps is to move it away. Every setup reads its agents' records and a retired agent's (install-gemini.json);
-// only Antigravity's setup reads the sidecar's record, so that one counts only when the update runs Antigravity, which it does
-// when Antigravity's own record is there. Another record that cannot be read is named by setup itself.
-const recordNames = new Set([...setupAgents, ...retiredAgents].map(agent => `install-${agent}.json`))
+// Setup's records that are folders (#2540): setup cannot read one, so the setup command that reads it stops on it, and the
+// step that helps is to move it away. Each agent's setup reads every agent's record and a retired agent's (install-gemini.json);
+// only Antigravity's setup reads the sidecar's record. So what is named follows the agents the paired command runs: none, and
+// nothing is read. Another record that cannot be read is named by setup itself.
+const recordNames = [...setupAgents, ...retiredAgents].map(agent => `install-${agent}.json`)
 const sidecarRecord = 'install-antigravity-sidecar.json'
-const folderRecords = root => {
-  try {
-    const names = readdirSync(root).sort()
-    const isAntigravity = names.includes('install-antigravity.json') && !isFolder(join(root, 'install-antigravity.json'))
-    return names.filter(name => (recordNames.has(name) || isAntigravity && name === sidecarRecord) && isFolder(join(root, name))).map(name => join(root, name))
-  } catch { return [] }
-}
+const folderRecords = (root, agents) => agents.length === 0 ? []
+  : [...recordNames, ...(agents.includes('antigravity') ? [sidecarRecord] : [])].sort().map(name => join(root, name)).filter(isFolder)
+// The agents `setup --update` runs: every agent whose record is there, a folder too, and Antigravity when the sidecar's record
+// is there (scripts/setup-agent.mjs).
+const updateAgents = root => setupAgents.filter(agent => existsSync(join(root, `install-${agent}.json`)) || agent === 'antigravity' && existsSync(join(root, sidecarRecord)))
 // What names them: a sentence for the notice (`isFix` false), or the start of the doctor's fix, which goes before its command.
 const folderStep = (folders, isFix) => {
   const list = folders.map(place).join(', ')
@@ -443,7 +441,8 @@ if (doctorScript?.path === installed) {
   if (version && isNewer(DOCTOR_SINCE, version)) {
     // The update stops on a record that is a folder, so the one step is to move it (#2540). The records sit where the notice below looks.
     const named = typeof prelude.codexRoot === 'string' ? resolve(prelude.codexRoot) : undefined
-    const folders = named === undefined ? [] : folderRecords(isFolder(named) ? named : dirname(installed))
+    const root = named === undefined ? undefined : isFolder(named) ? named : dirname(installed)
+    const folders = root === undefined ? [] : folderRecords(root, updateAgents(root))
     unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), `${folders.length ? `${folderStep(folders, true)} ` : ''}agent-board setup --update`)
   }
 }
@@ -472,8 +471,9 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         // A moved data folder: the board script's own folder is where the board is now.
         if (!agents) { root = dirname(installed); agents = listed(root) ?? [] }
         // A record that is a folder is no agent here: the update would stop on it, so the notice names the step that helps and
-        // the update is not started (#2540).
-        const folders = folderRecords(root)
+        // the update is not started (#2540). With no agent listed the command is a preview whose agents setup finds on this
+        // computer, so every record counts.
+        const folders = folderRecords(root, agents.length ? agents : setupAgents)
         // One plan for what the update starts and what the notice prints: scripts/install-place.mjs (#1790).
         const record = agent => { try { return JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return undefined } }
         const plan = planUpdate(agents.map(agent => ({ agent, record: record(agent) })), root, { home, platform: process.platform, exists: isFolder })

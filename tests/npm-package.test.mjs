@@ -553,19 +553,44 @@ test('an older plugin copy is told to update the plugin, and an older independen
     assert.equal(blocked.status, 2, blocked.stderr)
     assert.equal(JSON.parse(blocked.stdout).checks[0].fix, fix, lang)
   }
-  // Every setup also reads a retired agent's record, so a folder named install-gemini.json is named too. Only Antigravity's
-  // setup reads the sidecar's record: with no Antigravity record the update does not run it, and that folder is not named.
+  // Each agent's setup also reads the retired agent's record, so a folder named install-gemini.json is named too. Only
+  // Antigravity's setup reads the sidecar's record, so that folder is named only when the paired command runs Antigravity.
   for (const name of ['install-gemini.json', 'install-antigravity-sidecar.json']) mkdirSync(join(root, name))
+  const paths = names => names.map(name => join(root, name)).join(', ')
   const fixOf = () => {
-    const every = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', 'en'])
-    assert.equal(every.status, 2, every.stderr)
-    return JSON.parse(every.stdout).checks[0].fix
+    const blocked = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', 'en'])
+    assert.equal(blocked.status, 2, blocked.stderr)
+    return JSON.parse(blocked.stdout).checks[0].fix
   }
-  const named = names => `Move ${names.map(name => join(root, name)).join(', ')} out of the data folder, then run agent-board setup --update`
-  assert.equal(fixOf(), named(['install-gemini.json', 'install-grok.json']))
-  // With Antigravity's record there, the update runs Antigravity's setup, which reads the sidecar's record: now it is named.
+  const noticeOf = () => {
+    const result = f.run(pkg, ['--data-dir', root, '--lang', 'en'])
+    success(result)
+    return result.stderr
+  }
+  const fix = names => `Move ${paths(names)} out of the data folder, then run agent-board setup --update`
+  const update = agents => `Setup cannot read its records ${paths(agents.names)}, because folders have those names. Move them out of the data folder first. To update it, run: npx ${manifest.name}@${manifest.version} setup --update --agent ${process.platform === 'win32' ? `"${agents.run}"` : agents.run} `
+  // Codex and Cursor only: the notice's update runs those two, which never read the sidecar's record. The doctor's
+  // `setup --update` runs every agent with a record there, and the sidecar's record runs Antigravity's setup, which reads it.
+  let notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-gemini.json', 'install-grok.json'], run: 'codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json']))
+  // Antigravity's own record there: both updates run Antigravity's setup, and both name the sidecar's folder.
   save(join(root, 'install-antigravity.json'), '{}')
-  assert.equal(fixOf(), named(['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json']))
+  notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json'], run: 'antigravity,codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json']))
+  // Antigravity's record a folder too: the notice's update leaves Antigravity out, so it names that folder but not the
+  // sidecar's; the doctor's update still runs Antigravity for the sidecar's record, so it names all four.
+  rmSync(join(root, 'install-antigravity.json'))
+  mkdirSync(join(root, 'install-antigravity.json'))
+  notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-antigravity.json', 'install-gemini.json', 'install-grok.json'], run: 'codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity-sidecar.json', 'install-antigravity.json', 'install-gemini.json', 'install-grok.json']))
+  // The sidecar's folder moved away: neither names it.
+  renameSync(join(root, 'install-antigravity-sidecar.json'), join(f.home, 'sidecar moved'))
+  notice = noticeOf()
+  assert.ok(notice.includes(update({ names: ['install-antigravity.json', 'install-gemini.json', 'install-grok.json'], run: 'codex,cursor' })), notice)
+  assert.equal(fixOf(), fix(['install-antigravity.json', 'install-gemini.json', 'install-grok.json']))
   const gone = join(f.home, 'moved')
   const other = join(f.home, 'other')
   save(join(other, 'agent-board.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: gone, lang: 'en' })}\n${text.slice(text.indexOf('\n') + 1)}`)
