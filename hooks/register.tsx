@@ -94,7 +94,7 @@ import type { ListedTask } from './mirror'
 import { baseName, doneKey, isTaskComplete, parseProgress, progressTail, STALE_MS } from './parse'
 import { othersNote, sessionPushNote } from './others'
 import type { AgentClaim } from './session-liveness'
-import { goneBlocks, hostHashOf, withoutProcessIdentity } from './session-liveness'
+import { claimOfSessionRecords, goneBlocks, hostHashOf, withoutProcessIdentity } from './session-liveness'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardRun } from './board-commands'
 import { guardViewStep, peekInbox, redact, turnsFor } from './board'
@@ -2242,11 +2242,32 @@ const readingHostHash = async ($: EngineInterface): Promise<string | null> => {
   return hostHashOf(platform, platform === 'win32' ? computer : hostnameEnv)
 }
 
-// The agent process identity for liveness (#1092): the plugin runs in-process, so
-// `process.pid` is Claude Code's own pid and `performance.timeOrigin` is when it
-// started. A missing global or name leaves the session without an identity, so it
-// keeps the 12 h backstop; nothing here throws.
+// The worker Claude Code runs a mod in has no `process` object (a plugin test shows it), so the
+// pid comes from Claude Code's own record of the session, `sessions/<pid>.json` in its config
+// folder, when one names this session (#2550).
+const sessionRecordClaim = async ($: EngineInterface): Promise<AgentClaim | null> => {
+  const config = (await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined))?.replace(/[\\/]+$/, '')
+  const home = ((await $.env.get('USERPROFILE').catch(() => undefined)) ?? (await $.env.get('HOME').catch(() => undefined)) ?? '').replace(/[\\/]+$/, '')
+  const root = config !== undefined && config !== '' ? config : home === '' ? '' : [home, '.claude'].join(sepOf(home))
+  if (root === '') return null
+  const dir = [root, 'sessions'].join(sepOf(root))
+  const entries = await $.fs.list(dir).catch(() => [])
+  const texts: string[] = []
+  for (const entry of entries) {
+    if (entry.kind !== 'file' || entry.isLink || !/^\d+\.json$/.test(entry.name) || entry.size > 16384) continue
+    const text = await $.fs.read([dir, entry.name].join(sepOf(dir))).catch(() => null)
+    if (text !== null) texts.push(text)
+  }
+  return claimOfSessionRecords(texts, await $.session.id())
+}
+
+// The agent process identity for liveness (#1092): Claude Code's own record of the session first
+// (above), else, where a worker does have a `process`, its pid and `performance.timeOrigin`. A
+// missing global, record or name leaves the session without an identity, so it keeps the 12 h
+// backstop; nothing here throws.
 const agentIdentity = async ($: EngineInterface): Promise<AgentClaim | null> => {
+  const recorded = await sessionRecordClaim($).catch(() => null)
+  if (recorded !== null) return recorded
   const pid = typeof process !== 'undefined' && typeof process.pid === 'number' && Number.isSafeInteger(process.pid) && process.pid > 0 ? process.pid : null
   if (pid === null) return null
   const host = await readingHostHash($)
@@ -4818,6 +4839,14 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     if (!isInteractiveSession) await checkDesktopSurface($)
     let mirror = await read($, mine)
+    // A session whose record was not there when it loaded finds its process by the next turn (#2550).
+    if (mirror !== null && mirror.agentPid === undefined && (mirror.agent || 'claude') === 'claude') {
+      const identity = await agentIdentity($).catch(() => null)
+      if (identity !== null) {
+        await saveMine($, one => withAgentIdentity(one, identity), true).catch(() => undefined)
+        mirror = await read($, mine)
+      }
+    }
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
       mirror = await read($, mine)
