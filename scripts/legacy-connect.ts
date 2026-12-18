@@ -141,7 +141,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // This bundle in another language is ours too, as is any released one. Ownership still
   // compares the whole file: an edited bundle, old or new, is preserved.
   const knownBoards = (text: string): boolean => Object.values(STRINGS).some(words => text === boardScript(path, words.lang)) || isReleasedBoard(text, path)
-  const hasBoard = remove || (sharedFile(board, boardCode, knownBoards))
+  let hasBoard = remove || (sharedFile(board, boardCode, knownBoards))
   // Antigravity's, Hermes' and Codex's commands run the board through this worker, which queues a late event under
   // the data folder the board's Codex reports already use (#285). Written once, when needed.
   const worker = folder + sep + HOOK_WORKER
@@ -264,6 +264,17 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
         if (undo instanceof Error && undo.message === 'RECOVERY_CONFLICT') throw undo
         warn(`writeFailed:${record}`, { message: 'connectBoardFailed', args: [record] })
       }
+    }
+  }
+  // The plugin's board file can be setup's script, written in setup's own form (its first line names setup's data folder), which
+  // the check above takes for a file that is not ours. When a setup record names it and it holds this build, it is in place:
+  // no warning, and the board commands that run it are written, as for a file of ours (#2538). It is still never recorded as ours.
+  if (!remove && !hasBoard && [...setupBoards].some(file => connectPath(file, isWin) === connectPath(board, isWin))) {
+    const text = readMaybe(board)
+    if (text !== null && setupBoardUpdate(text, folder, bundle, isWin) === text) {
+      const at = problems.findIndex(one => one.key === `preserved:${board}`)
+      if (at >= 0) problems.splice(at, 1)
+      hasBoard = true
     }
   }
   // A file with none of ours is left as it is: taking nothing out could still reformat it.
