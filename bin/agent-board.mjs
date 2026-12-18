@@ -327,12 +327,16 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
 // Setup's records that are folders (#2540): setup cannot read one, so every setup command stops on it, `--update` included,
-// and the step that helps is to move it away. These are all the records setup reads: its agents', a retired agent's (it
-// still reads install-gemini.json) and the Antigravity sidecar's. Another record that cannot be read is named by setup itself.
-const recordNames = new Set([...setupAgents, ...retiredAgents, 'antigravity-sidecar'].map(agent => `install-${agent}.json`))
+// and the step that helps is to move it away. Every setup reads its agents' records and a retired agent's (install-gemini.json);
+// only Antigravity's setup reads the sidecar's record, so that one counts only when the update runs Antigravity, which it does
+// when Antigravity's own record is there. Another record that cannot be read is named by setup itself.
+const recordNames = new Set([...setupAgents, ...retiredAgents].map(agent => `install-${agent}.json`))
+const sidecarRecord = 'install-antigravity-sidecar.json'
 const folderRecords = root => {
   try {
-    return readdirSync(root).sort().filter(name => recordNames.has(name) && isFolder(join(root, name))).map(name => join(root, name))
+    const names = readdirSync(root).sort()
+    const isAntigravity = names.includes('install-antigravity.json') && !isFolder(join(root, 'install-antigravity.json'))
+    return names.filter(name => (recordNames.has(name) || isAntigravity && name === sidecarRecord) && isFolder(join(root, name))).map(name => join(root, name))
   } catch { return [] }
 }
 // What names them: a sentence for the notice (`isFix` false), or the start of the doctor's fix, which goes before its command.

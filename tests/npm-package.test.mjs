@@ -553,13 +553,19 @@ test('an older plugin copy is told to update the plugin, and an older independen
     assert.equal(blocked.status, 2, blocked.stderr)
     assert.equal(JSON.parse(blocked.stdout).checks[0].fix, fix, lang)
   }
-  // Setup also reads a retired agent's record and the Antigravity sidecar's: a folder with either name stops it the same way,
-  // so the doctor names those too, in the order the folder lists them.
+  // Every setup also reads a retired agent's record, so a folder named install-gemini.json is named too. Only Antigravity's
+  // setup reads the sidecar's record: with no Antigravity record the update does not run it, and that folder is not named.
   for (const name of ['install-gemini.json', 'install-antigravity-sidecar.json']) mkdirSync(join(root, name))
-  const all = ['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json'].map(name => join(root, name))
-  const every = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', 'en'])
-  assert.equal(every.status, 2, every.stderr)
-  assert.equal(JSON.parse(every.stdout).checks[0].fix, `Move ${all.join(', ')} out of the data folder, then run agent-board setup --update`)
+  const fixOf = () => {
+    const every = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', 'en'])
+    assert.equal(every.status, 2, every.stderr)
+    return JSON.parse(every.stdout).checks[0].fix
+  }
+  const named = names => `Move ${names.map(name => join(root, name)).join(', ')} out of the data folder, then run agent-board setup --update`
+  assert.equal(fixOf(), named(['install-gemini.json', 'install-grok.json']))
+  // With Antigravity's record there, the update runs Antigravity's setup, which reads the sidecar's record: now it is named.
+  save(join(root, 'install-antigravity.json'), '{}')
+  assert.equal(fixOf(), named(['install-antigravity-sidecar.json', 'install-gemini.json', 'install-grok.json']))
   const gone = join(f.home, 'moved')
   const other = join(f.home, 'other')
   save(join(other, 'agent-board.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: gone, lang: 'en' })}\n${text.slice(text.indexOf('\n') + 1)}`)
