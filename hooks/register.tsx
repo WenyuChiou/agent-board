@@ -4841,10 +4841,11 @@ export const register: Register = (on, options) => {
     let mirror = await read($, mine)
     // A session finds its process at each turn: a record that was not there at load, or a newer one for
     // this session (a resume leaves the old process's record beside the new one's), replaces what the
-    // block names, and a record that is gone leaves the newest one that is left (#2550). No record at
-    // all keeps what the block already names.
+    // block names, and a record that is gone leaves the newest one that is left (#2550). Once the block
+    // names a process, only a record changes it: no readable record keeps what the block names, rather
+    // than the worker's own process standing in for it until a record reads again.
     if (mirror !== null && (mirror.agent || 'claude') === 'claude') {
-      const identity = await agentIdentity($).catch(() => null)
+      const identity = await (mirror.agentPid === undefined ? agentIdentity($) : sessionRecordClaim($)).catch(() => null)
       if (identity !== null && (identity.pid !== mirror.agentPid || identity.started !== mirror.agentStarted || identity.host !== mirror.host)) {
         await saveMine($, one => withAgentIdentity(one, identity), true).catch(() => undefined)
         mirror = await read($, mine)

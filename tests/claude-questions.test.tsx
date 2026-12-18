@@ -106,6 +106,23 @@ test('a session whose own process record is gone at the next turn takes the reco
   expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
 })
 
+// A record that cannot be read at a later turn is no reason to put anything else in its place (#2550). A regression guard:
+// the kit's worker has no `process` (like Claude Code's), so the fallback to the worker's own process cannot run here.
+test('a session whose record cannot be read at a later turn keeps the process its block names (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf())
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await askTurn($, 't1', false)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+  world.files.delete(RECORD)
+  await askTurn($, 't2', true)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+})
+
 // Claude Code keeps one process after /clear and names the new session id in the same record.
 test('the same process after /clear under a new session id keeps its process, and another session\'s record is not taken (#2550)', async ($, on) => {
   const world = worldOf()
