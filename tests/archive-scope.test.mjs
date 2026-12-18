@@ -101,7 +101,10 @@ const startBoard = async (initial, options = {}) => {
   const path = join(dir, 'progress.md')
   writeFileSync(path, initial)
   const script = join(dir, 'agent-board.mjs')
-  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nDate.now = () => ${NOW}\n${BOARD_SCRIPT}`)
+  // With `clock`, the board's time is read from a file the test sets (`setClock`), so a test can move it across a month.
+  const clockFile = join(dir, 'clock.txt')
+  const now = options.clock ? `() => { try { return Number(readTestClock(${JSON.stringify(clockFile)}, 'utf8')) || ${NOW} } catch { return ${NOW} } }` : `() => ${NOW}`
+  writeFileSync(script, `${options.clock ? "import { readFileSync as readTestClock } from 'node:fs'\n" : ''}globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nDate.now = ${now}\n${BOARD_SCRIPT}`)
   const faultFile = join(dir, 'fault.json'), renameLog = join(dir, 'renames.log'), journalLock = join(dir, 'journal-lock')
   const preloads = [...(options.faults ? ['faults.cjs'] : []), ...(options.lan ? ['lan.cjs'] : [])]
   const nodeOptions = {
@@ -166,7 +169,8 @@ const startBoard = async (initial, options = {}) => {
     const model = (await call('GET', '/api/board?shelves=all')).json().model
     return [...model.groups.flatMap(group => group.rows), ...model.finished, ...model.recent, ...model.stopped].filter((row, at, all) => row.title === title && all.findIndex(one => one.key === row.key) === at)
   }
-  return { dir, path, call, lanCall, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, lockJournal, journalFailures, close }
+  const setClock = ms => writeFileSync(clockFile, String(ms))
+  return { dir, path, call, lanCall, rowOf, rowsOf, failReadBack, writeAfter, renamesOf, lockJournal, journalFailures, setClock, close }
 }
 const ended = (session, title) => `<!-- auto session=${session} agent=codex state=ended updated=2026-12-10T11:50:00Z -->\n### ${title}\n- [x] First step\n- [ ] Finish synthetic report\n<!-- /auto session=${session} -->\n`
 
@@ -1077,7 +1081,7 @@ test('#2537: a read that finds more finished tasks than the queue holds saves ev
     const tasks = bulkTasks(readFileSync(journal, 'utf8'))
     assert.equal(tasks.length, 230, 'a task was saved twice or missed')
     assert.equal(new Set(tasks).size, 230)
-    assert.doesNotMatch(await boardWarning(board), /missing from the journal/)
+    assert.doesNotMatch(await boardWarning(board), /The step history is missing/)
   } finally { await board.close() }
 })
 
@@ -1095,7 +1099,7 @@ test('#2537: finished tasks that stay in the progress file are not reported miss
       writeFileSync(board.path, `# Progress\n\n## demo\n${all}### Hand kept ${round}\n- [ ] open\n`)
       await bulkWait(() => board.journalFailures() > before, `read ${round + 1} to fail to save`, board)
       for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
-      assert.doesNotMatch(await boardWarning(board), /missing from the journal/)
+      assert.doesNotMatch(await boardWarning(board), /The step history is missing/)
     }
     board.lockJournal(false)
     writeFileSync(board.path, `# Progress\n\n## demo\n${all}### Hand kept 4\n- [ ] open\n`)
@@ -1105,7 +1109,39 @@ test('#2537: finished tasks that stay in the progress file are not reported miss
     const tasks = bulkTasks(readFileSync(journal, 'utf8'))
     assert.equal(tasks.length, 230, 'a task was saved twice or missed')
     assert.equal(new Set(tasks).size, 230)
-    assert.doesNotMatch(await boardWarning(board), /missing from the journal/)
+    assert.doesNotMatch(await boardWarning(board), /The step history is missing/)
+  } finally { await board.close() }
+})
+
+// #2537, the month changes while the save keeps failing: the retry of last month's journal fails too, and last month's queue is
+// capped as this month's would be, once its blocks are gone.
+test('#2537: a journal save that keeps failing across a change of month still holds last month\'s queue bounded', { timeout: 280_000 }, async () => {
+  const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true, clock: true })
+  try {
+    board.setClock(Date.parse('2026-12-31T12:00:00Z'))
+    board.lockJournal(true)
+    const settle = async () => { for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) } }
+    // On the last day of the month a read finds 230 finished tasks and cannot save them: they are all still in the file, so none is let go.
+    writeFileSync(board.path, `# Progress\n\n## demo\n${Array.from({ length: 230 }, (_, n) => bulkBlock(n).replace('2026-12-10T11:59:30Z', '2026-12-31T11:59:30Z')).join('')}`)
+    await bulkWait(() => board.journalFailures() > 0, 'the read that could not save', board)
+    await settle()
+    // The next month: a newer report replaces every finished block, and the retry of December's journal fails again.
+    board.setClock(Date.parse('2027-01-10T12:00:00Z'))
+    const before = board.journalFailures()
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working\n')
+    await bulkWait(() => board.journalFailures() > before, 'the January read that could not save', board)
+    await settle()
+    // Each read retries the failing save, so a request can take a while: the wait is bounded by time, not by count.
+    let text = ''
+    for (const until = Date.now() + 60_000; Date.now() < until && !/The step history is missing 30 finished tasks/.test(text);) { text = await boardWarning(board); await new Promise(done => setTimeout(done, 300)) }
+    assert.match(text, /The step history is missing 30 finished tasks/)
+    // The disk is free: December's journal gets the newest 200.
+    board.lockJournal(false)
+    writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working again\n')
+    const journal = join(board.dir, 'progress-journal-2026-12.md')
+    await bulkWait(() => existsSync(journal) && bulkTasks(readFileSync(journal, 'utf8')).length >= 200, 'December\'s journal to hold the queue', board)
+    await new Promise(done => setTimeout(done, 1500))
+    assert.deepEqual([...new Set(bulkTasks(readFileSync(journal, 'utf8')))].sort((a, b) => a - b), Array.from({ length: 200 }, (_, n) => n + 30))
   } finally { await board.close() }
 })
 
@@ -1124,8 +1160,8 @@ test('#2537: a journal save that keeps failing holds a bounded queue and the boa
     await bulkWait(() => board.journalFailures() > before, 'another read that could not save', board)
     for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) }
     let text = ''
-    for (let n = 0; n < 150 && !/30 finished tasks are missing from the journal/.test(text); n += 1) { text = await boardWarning(board); await new Promise(done => setTimeout(done, 300)) }
-    assert.match(text, /30 finished tasks are missing from the journal/)
+    for (let n = 0; n < 150 && !/The step history is missing 30 finished tasks/.test(text); n += 1) { text = await boardWarning(board); await new Promise(done => setTimeout(done, 300)) }
+    assert.match(text, /The step history is missing 30 finished tasks/)
     // The disk is free: the queue saves the newest 200, and the 30 let go are still reported.
     board.lockJournal(false)
     writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working again\n')
@@ -1136,16 +1172,16 @@ test('#2537: a journal save that keeps failing holds a bounded queue and the boa
     const tasks = bulkTasks(saved)
     assert.equal(tasks.length, 200, 'the journal does not hold exactly the queue')
     assert.deepEqual([...new Set(tasks)].sort((a, b) => a - b), Array.from({ length: 200 }, (_, n) => n + 30), 'the queue did not keep the newest 200 and let go the oldest 30')
-    assert.match(await boardWarning(board), /30 finished tasks are missing from the journal/)
+    assert.match(await boardWarning(board), /The step history is missing 30 finished tasks/)
     // Another writer saves the 30 that were let go; the next read sees them in the journal and the warning goes.
     const template = saved.split('\n').find(line => /Bulk task 30\b/.test(line))
     assert.ok(template, 'no saved line to copy the format from')
     const others = Array.from({ length: 30 }, (_, n) => template.replace(/Bulk task 30\b/, `Bulk task ${n}`).replace(/Finish 30\b/, `Finish ${n}`))
     writeFileSync(journal, `${saved.replace(/\n*$/, '\n')}${others.join('\n')}\n`)
     writeFileSync(board.path, '# Progress\n\n## demo\n### Newer report\n- [~] working once more\n')
-    let after = 'missing from the journal'
-    for (let n = 0; n < 150 && /missing from the journal/.test(after); n += 1) { await new Promise(done => setTimeout(done, 300)); after = await boardWarning(board) }
-    assert.doesNotMatch(after, /missing from the journal/)
+    let after = 'The step history is missing'
+    for (let n = 0; n < 150 && /The step history is missing/.test(after); n += 1) { await new Promise(done => setTimeout(done, 300)); after = await boardWarning(board) }
+    assert.doesNotMatch(after, /The step history is missing/)
   } finally { await board.close() }
 })
 // Archive now (#2539): what the notice says about a task that moved with its block, one that stays with a block that has not ended, and an open task that went with a finished one.

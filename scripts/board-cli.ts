@@ -428,15 +428,16 @@ const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone:
   } catch (error) {
     // The board still counts the task through journalToday and tries again on the next read, with the lines it found kept; the warning says the history is not saved.
     doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
-    const held = unsavedDone.get(file)
+    // Every month's queue is capped, not only this month's: the save that failed can be the retry of an earlier month's journal.
     const still = new Set(found)
-    const old = held?.lines.filter(line => !still.has(line)) ?? []
-    if (held !== undefined && old.length > MAX_UNSAVED_DONE_LINES) {
+    for (const [target, held] of [...unsavedDone]) {
+      const old = held.lines.filter(line => !still.has(line))
+      if (old.length <= MAX_UNSAVED_DONE_LINES) continue
       const out = new Set(old.slice(0, old.length - MAX_UNSAVED_DONE_LINES))
-      unsavedDone.set(file, { now: held.now, lines: held.lines.filter(line => !out.has(line)) })
-      const past = droppedDone.get(file)
+      unsavedDone.set(target, { now: held.now, lines: held.lines.filter(line => !out.has(line)) })
+      const past = droppedDone.get(target)
       const all = [...new Set([...(past?.lines ?? []), ...out])]
-      droppedDone.set(file, { now: held.now, lines: all.slice(-MAX_UNSAVED_DONE_LINES), isMore: (past?.isMore ?? false) || all.length > MAX_UNSAVED_DONE_LINES })
+      droppedDone.set(target, { now: held.now, lines: all.slice(-MAX_UNSAVED_DONE_LINES), isMore: (past?.isMore ?? false) || all.length > MAX_UNSAVED_DONE_LINES })
     }
   }
 }

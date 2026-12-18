@@ -755,7 +755,7 @@ export const EN: Strings = {
   undoNothing: 'Nothing to undo.',
   journalNoticeTitle: 'Step history not saved',
   journalFailed: 'The steps are done, but their history was not saved.',
-  journalDropped: (count: number, isMore = false): string => `The history is incomplete: ${isMore ? (count === 0 ? 'some' : `more than ${count}`) : count} finished ${count === 1 && !isMore ? 'task is' : 'tasks are'} missing from the journal.`,
+  journalDropped: (count: number, isMore = false): string => `The step history is missing ${isMore ? (count === 0 ? 'some' : `more than ${count}`) : count} finished ${count === 1 && !isMore ? 'task' : 'tasks'}: it could not be saved for so long that the board let ${count === 1 && !isMore ? 'it' : 'them'} go. You do not need to do anything.`,
   askPlaceholder: 'Ask something; start with + to add a task',
   send: 'Send',
   question: (text: string): string => `Q: ${text}`,

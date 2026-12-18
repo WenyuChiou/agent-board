@@ -798,7 +798,7 @@ export const ZH_TW = {
   undoNothing: '沒有可復原的操作。',
   journalNoticeTitle: '完成紀錄沒有存成功',
   journalFailed: '步驟已完成，但工作日誌沒有存成功。',
-  journalDropped: (count: number, isMore = false): string => `歷程不完整：${isMore ? (count === 0 ? '有些' : `超過 ${count} 個`) : `${count} 個`}已完成的任務沒有記進日誌。`,
+  journalDropped: (count: number, isMore = false): string => `工作日誌少了${isMore ? (count === 0 ? '一些' : ` 超過 ${count} 個`) : ` ${count} 個`}已完成的任務：日誌太久都存不成功，看板只好不再保留。這不需要你處理。`,
   askPlaceholder: '問一句；+ 開頭就新增一件事',
   send: '送出',
   question: (text: string): string => `問：${text}`,
