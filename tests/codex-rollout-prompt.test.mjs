@@ -35,27 +35,33 @@ const rollout = ({ marks, request, extra = [], reply }) => [
   message('assistant', reply),
 ].join('\n')
 
-for (const [name, marks] of [['a log that marks each message', true], ['an older log with no marks', false]]) {
-  test(`Codex: the skill text a \`$agent-board\` turn read is no request, in ${name}`, () => {
-    const log = rollout({ marks, request: '$agent-board', extra: [message('user', SKILL_TEXT, marks ? 'skills' : undefined)], reply: 'Opened the board.' })
-    const tail = transcriptTail(log)
-    assert.deepEqual(tail, { prompt: '$agent-board', answer: 'Opened the board.' })
-    // A request that is only the board command is a look at the board, so the turn never becomes a task of its own.
-    assert.equal(isBoardTurn({ agent: 'codex', event: 'turn', session: 's1', id: 'x', cwd: '', project: '', transcript: '', ...tail }), true)
-  })
-
-  test(`Codex: a file the turn only read does not become its request, in ${name}`, () => {
-    const request = 'Tell me what notes.txt says'
-    const log = rollout({
-      marks, request,
-      extra: [toolOutput('TODO: connect Cursor to the board and check that its progress shows up'), message('user', SKILL_TEXT, marks ? 'skills' : undefined)],
-      reply: 'It lists one item about Cursor.',
-    })
-    assert.deepEqual(transcriptTail(log), { prompt: request, answer: 'It lists one item about Cursor.' })
-  })
+const skillTurn = marks => {
+  const log = rollout({ marks, request: '$agent-board', extra: [message('user', SKILL_TEXT, marks ? 'skills' : undefined)], reply: 'Opened the board.' })
+  const tail = transcriptTail(log)
+  assert.deepEqual(tail, { prompt: '$agent-board', answer: 'Opened the board.' })
+  // A request that is only the board command is a look at the board, so the turn never becomes a task of its own.
+  assert.equal(isBoardTurn({ agent: 'codex', event: 'turn', session: 's1', id: 'x', cwd: '', project: '', transcript: '', ...tail }), true)
 }
 
-test('Codex: a `$agent-board` turn that read the skill is not a pending task on the board', () => {
+const readFileTurn = marks => {
+  const request = 'Tell me what notes.txt says'
+  const log = rollout({
+    marks, request,
+    extra: [toolOutput('TODO: connect Cursor to the board and check that its progress shows up'), message('user', SKILL_TEXT, marks ? 'skills' : undefined)],
+    reply: 'It lists one item about Cursor.',
+  })
+  assert.deepEqual(transcriptTail(log), { prompt: request, answer: 'It lists one item about Cursor.' })
+}
+
+test('Codex: the skill text an $agent-board turn read is no request, in a log that marks each message', () => skillTurn(true))
+
+test('Codex: the skill text an $agent-board turn read is no request, in an older log with no marks', () => skillTurn(false))
+
+test('Codex: a file the turn only read does not become its request, in a log that marks each message', () => readFileTurn(true))
+
+test('Codex: a file the turn only read does not become its request, in an older log with no marks', () => readFileTurn(false))
+
+test('Codex: a $agent-board turn that read the skill is not a pending task on the board', () => {
   const log = rollout({ marks: true, request: '$agent-board', extra: [message('user', SKILL_TEXT, 'skills')], reply: 'Opened the board.' })
   const body = JSON.stringify({ hook_event_name: 'Stop', session_id: 's1', turn_id: 't1', cwd: '/work', transcript_path: '/logs/rollout-s1.jsonl', last_assistant_message: 'Opened the board.' })
   assert.equal(readTurn('codex-turn-1797433990-1.json', body)?.prompt, '', 'the Stop hook leaves the request out')
