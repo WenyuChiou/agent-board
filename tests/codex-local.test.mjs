@@ -2989,7 +2989,13 @@ const setupErrorCases = async check => {
   })
   await fixture(f => {
     mkdirSync(join(f.root, 'install-codex.json'), { recursive: true })
-    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'EISDIR', message: 'agent-board: setup expected a file but found a folder; move the folder out of the setup data path and run the command again.' })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: 'agent-board: setup cannot read install-codex.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data, then run setup again.' })
+  })
+  // Another agent's record that is a folder stops this agent's setup the same way, and is the one named (#2540).
+  await fixture(f => {
+    assert.equal(f.install('--apply').status, 0)
+    mkdirSync(join(f.root, 'install-deepseek.json'), { recursive: true })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: 'agent-board: setup cannot read install-deepseek.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data, then run setup again.' })
   })
   await fixture(f => {
     check(f, (...extra) => setupAgent(f, '--lang', 'en', '--agent', 'codex', '--data-dir', join(f.home, 'a%b'), ...extra), { code: 'SETUP_FAILED', cause: 'UNSAFE_COMMAND_PATH', agent: 'codex', message: 'agent-board: setup cannot write its hook commands because a path it needs contains a quote, backtick, $ or % character. Put the setup data folder somewhere else with --data-dir, then run setup again.' })
@@ -3066,7 +3072,7 @@ test('setup and doctor explain each known failure in all three languages', async
   try {
     const { setupFailure } = await import('../scripts/codex-local.ts')
     const { STRINGS } = await import('../hooks/strings.ts')
-    const common = ['MISSING_ARGUMENT', 'INVALID_INSTALL_RECORD', 'INSTALL_CONFLICT', 'UNSAFE_COMMAND_PATH', 'INVALID_JSON_OBJECT', 'INVALID_HOOK_GROUP', 'INVALID_PLUGIN_CONFIG', 'SHARED_BOARD_PATH_CONFLICT', 'INSTALL_CHANGED', 'LOCK_BUSY', 'LOCK_OWNERSHIP_LOST', 'CODEX_BINARY_REQUIRED', 'ABSOLUTE_CODEX_BINARY_REQUIRED', 'OWNED_CODEX_INSTALL_REQUIRED']
+    const common = ['MISSING_ARGUMENT', 'INVALID_INSTALL_RECORD', 'INSTALL_RECORD_IS_FOLDER', 'INSTALL_CONFLICT', 'UNSAFE_COMMAND_PATH', 'INVALID_JSON_OBJECT', 'INVALID_HOOK_GROUP', 'INVALID_PLUGIN_CONFIG', 'SHARED_BOARD_PATH_CONFLICT', 'INSTALL_CHANGED', 'LOCK_BUSY', 'LOCK_OWNERSHIP_LOST', 'CODEX_BINARY_REQUIRED', 'ABSOLUTE_CODEX_BINARY_REQUIRED', 'OWNED_CODEX_INSTALL_REQUIRED']
     for (const lang of ['en', 'zh-TW', 'zh-CN']) {
       const strings = STRINGS[lang]
       for (const code of [...common, ...Object.keys(strings.setupErrorDetails)]) {

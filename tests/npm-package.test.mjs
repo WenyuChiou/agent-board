@@ -531,14 +531,27 @@ test('an older plugin copy is told to update the plugin, and an older independen
   save(join(root, 'install-unknown.json'), '{}')
   mkdirSync(join(root, 'install-grok.json'))
   save(join(root, 'agent-board.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ codexRoot: root, lang: 'en' })}\n${text.slice(text.indexOf('\n') + 1)}`)
-  for (const [lang, lead] of [['en', 'To update it, run: '], ['zh-TW', '更新請執行：'], ['zh-CN', '更新请运行：']]) {
+  // The folder named install-grok.json is no record setup can read: the notice names it and the step that helps (#2540),
+  // and its agent stays out of the command, since the folder is moved away before the command runs.
+  const folder = join(root, 'install-grok.json')
+  for (const [lang, lead, note] of [
+    ['en', 'To update it, run: ', `Setup cannot read its record ${folder}, because a folder has that name. Move it out of the data folder first. `],
+    ['zh-TW', '更新請執行：', `setup 讀不了安裝紀錄 ${folder}，因為同名的是資料夾。請先把它移到別處。`],
+    ['zh-CN', '更新请运行：', `setup 读不了安装记录 ${folder}，因为同名的是文件夹。请先把它移到别处。`],
+  ]) {
     const result = f.run(pkg, ['--data-dir', root, '--lang', lang])
     success(result)
     // PowerShell's npx script splits a bare list at its commas (#1790).
     const agents = process.platform === 'win32' ? '"codex,cursor"' : 'codex,cursor'
-    assert.ok(result.stderr.trim().endsWith(`${lead}npx ${manifest.name}@${manifest.version} setup --update --agent ${agents} --data-dir "${root}"`), result.stderr)
+    assert.ok(result.stderr.trim().endsWith(`${note}${lead}npx ${manifest.name}@${manifest.version} setup --update --agent ${agents} --data-dir "${root}"`), result.stderr)
     assert.equal(result.stderr.includes('setup --apply'), false)
     assert.equal(result.stderr.trim().split('\n').length, 1)
+  }
+  // The doctor cannot run on the older script either, and its one next step is the same: move the folder, then update.
+  for (const [lang, fix] of [['en', `Move ${folder} out of the data folder, then run agent-board setup --update`], ['zh-TW', `先把 ${folder} 移到別處，再執行 agent-board setup --update`], ['zh-CN', `先把 ${folder} 移到别处，再运行 agent-board setup --update`]]) {
+    const blocked = f.run(pkg, ['doctor', '--json', '--data-dir', root, '--lang', lang])
+    assert.equal(blocked.status, 2, blocked.stderr)
+    assert.equal(JSON.parse(blocked.stdout).checks[0].fix, fix, lang)
   }
   const gone = join(f.home, 'moved')
   const other = join(f.home, 'other')

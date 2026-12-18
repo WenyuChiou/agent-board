@@ -1814,6 +1814,89 @@ test("a connect keeps the progress.md the person set by hand in setup's board sc
   assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false)
 }))
 
+// With the progress file in setup's own data folder the plugin's board script is setup's script, so the plugin's writer
+// refuses it (its first line is setup's) and setup's own update has to take it (#2538).
+test("a connect whose progress file is in setup's data folder brings setup's script, which is also the plugin's board file, to the current build", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
+  writeFileSync(script, old)
+  writeFileSync(recordFile, recorded(old))
+  const result = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1', progress: join(f.home, '.agent-board', 'progress.md') }), { cwd: f.home, env })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const output = JSON.parse(result.stdout)
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's script runs the current build")
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(current), "setup's record names the new bytes")
+  assert.equal(output.state.owned[script], undefined, "the plugin does not take setup's script as its own")
+  assert.equal(output.state.pending, undefined)
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+}))
+
+// The connect state is saved right after each write. A save that fails after setup's record landed leaves the record on
+// the new bytes while the script, never written, stays on the old: the record is counted as moved and gets its bytes back,
+// so setup's removal still takes the script (#2538).
+test("a connect whose save of its state fails right after setup's record landed puts the record's own bytes back, so setup's removal takes the old script", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
+  const { script, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
+  writeFileSync(script, old)
+  writeFileSync(recordFile, recorded(old))
+  // The rename over the record lands; the connect's next save of its own state (legacy-connect.json) is refused once.
+  const intercept = join(f.home, 'intercept-save-after-record.mjs')
+  writeFileSync(intercept, `
+import fs from 'node:fs'
+import { basename, resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ recordFile })}
+const rename = fs.renameSync
+let isLanded = false, isRefused = false
+fs.renameSync = function (from, to) {
+  if (isLanded && !isRefused && typeof to === 'string' && basename(to) === 'legacy-connect.json') {
+    isRefused = true
+    throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+  }
+  const result = rename.call(this, from, to)
+  if (typeof to === 'string' && resolve(to).toLowerCase() === resolve(options.recordFile).toLowerCase()) isLanded = true
+  return result
+}
+syncBuiltinESMExports()
+`)
+  const result = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const output = JSON.parse(result.stdout)
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(old), 'the script was never written')
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(old), "setup's record names the old script again")
+  const named = output.result.problems.filter(problem => problem.args?.some(arg => arg === script || arg === recordFile))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${recordFile}`, 'connectBoardFailed']], 'one line names the failed save')
+  assert.equal(output.state.pending, undefined, 'no step is left for a later run to recover')
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the old script")
+}))
+
+// The connect reads a record as text, and an invalid byte reads as U+FFFD: written back with the script's new hash, it would
+// put that character into a field that is not the connect's. Such a record is left as its bytes are and named (#2554).
+test("after setup 0.25.1 whose only record naming its board is DeepSeek's and holds an invalid UTF-8 byte, a connect leaves that record's bytes and the script as they are and names the record", () => withSetup('deepseek', ({ f, run, recordFile }) => {
+  mkdirSync(join(f.home, '.codex'), { recursive: true })
+  const { script, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const text = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) }, note: 'before after' }, null, 2)}\n`
+  const at = text.indexOf('before after') + 'before'.length
+  // One byte that no UTF-8 text holds, inside the note's string: the text is still JSON once it is read as U+FFFD.
+  const bytes = Buffer.concat([Buffer.from(text.slice(0, at)), Buffer.from([0xff]), Buffer.from(text.slice(at))])
+  writeFileSync(recordFile, bytes)
+  const output = run('connect')
+  assert.ok(readFileSync(recordFile).equals(bytes), "the record's bytes are as they were")
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(old), 'the script stays as it was')
+  const named = output.result.problems.filter(problem => problem.args?.includes(recordFile))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`unreadable:${recordFile}`, 'connectBoardReadFailed']])
+  assert.equal(output.result.text.split('\n').filter(line => line.includes(recordFile)).length, 1, 'one line names it')
+}))
+
 const waitFor = async file => {
   const until = Date.now() + 8000
   while (!existsSync(file)) {
