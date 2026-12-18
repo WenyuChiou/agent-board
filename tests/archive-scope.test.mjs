@@ -142,6 +142,11 @@ const startBoard = async (initial, options = {}) => {
     req.end(body === undefined ? undefined : JSON.stringify(body))
   })
   const call = callAt(port, '127.0.0.1', token)
+  // The board takes its first look at progress.md just after it prints its address. A write the test makes before that look
+  // is in the look, and with the test's frozen clock the board never reads the file again, so a test waiting for that read
+  // times out (#2537's test on busy Linux runners). The server answers only once its start has returned: an answer means the
+  // look was taken. A ping is not a page asking, so it does not hold up the keep loop.
+  assert.equal((await call('GET', '/api/ping')).status, 200)
   // The page a phone opens on the local network: the board script opens it, and its requests go to its own address and token.
   const lanCall = async (method, target, body) => {
     const opened = await call('POST', '/api/lan', { address: LAN_ADDRESS })
