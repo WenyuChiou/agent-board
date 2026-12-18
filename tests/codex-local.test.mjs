@@ -6420,7 +6420,8 @@ test('the installed Codex host grants only seven reviewed hashes and preserves u
 
 // The stand-in proxy with no service to connect to: it fails with the line and the system error the real one gives where nothing
 // listens on the socket (codex-rs/cli/src/app_server_proxy.rs; codex-cli 0.177.3 on Windows gives os error 10061) (#2541).
-const proxyFails = (cause, code = 1) => `else { process.stderr.write(${JSON.stringify(`Error: failed to connect to socket at codex.sock\n\nCaused by:\n    ${cause}`)}); process.exit(${code}); }`
+// The stand-in exits only once its words are written: a pipe write can still be pending at process.exit on Windows.
+const proxyFails = (cause, code = 1) => `else { process.stderr.write(${JSON.stringify(`Error: failed to connect to socket at codex.sock\n\nCaused by:\n    ${cause}`)}, () => process.exit(${code})); }`
 const noListener = process.platform === 'win32' ? 'No connection could be made because the target machine actively refused it. (os error 10061)'
   : process.platform === 'darwin' ? 'Connection refused (os error 61)' : 'No such file or directory (os error 2)'
 const noServiceProxy = proxyFails(noListener)
