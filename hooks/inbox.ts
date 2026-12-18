@@ -250,8 +250,10 @@ const markedWriter = (message: Record<string, unknown>): 'person' | 'agent' | un
 }
 
 // What the agents that write no marks put in a user-role message on their own: the skill selected with `$name`, the
-// instructions file, the environment, a turn cut short.
-const INJECTED_MESSAGE = /^\s*(?:<(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt)[\s>]|# AGENTS\.md instructions\b)/i
+// instructions file, the environment, a turn cut short. The whole message is such a wrapper (one or several, such as the
+// instructions file followed by the environment): it opens with one and ends with a wrapper's closing tag, so a person's
+// own sentence that only starts like one (`<skill> in my notes: what is it?`) stays the request.
+const INJECTED_MESSAGE = /^\s*(?:<(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt)[\s>]|# AGENTS\.md instructions\b)[\s\S]*<\/(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt|INSTRUCTIONS)>\s*$/i
 
 // One line of a session log as a speaker and their words. Grok Build's log is ACP updates,
 // which stream a message in chunks.

@@ -5573,7 +5573,7 @@ export const LINES = [
 "    return;",
 "  return marks.some((mark) => mark?.provenance?.type === \"user\") ? \"person\" : \"agent\";",
 "};",
-"var INJECTED_MESSAGE = /^\\s*(?:<(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt)[\\s>]|# AGENTS\\.md instructions\\b)/i;",
+"var INJECTED_MESSAGE = /^\\s*(?:<(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt)[\\s>]|# AGENTS\\.md instructions\\b)[\\s\\S]*<\\/(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt|INSTRUCTIONS)>\\s*$/i;",
 "var logEntry = (line) => {",
 "  let entry;",
 "  try {",

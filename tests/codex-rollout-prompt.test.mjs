@@ -74,8 +74,12 @@ test('Codex: a request typed alongside the selected skill is still the request',
   assert.equal(transcriptTail(log).prompt, '$agent-board and tell me what needs me')
 })
 
-test('Codex: a request the person typed that starts like a skill wrapper is still the request, in a log that marks each message', () => {
+const wrapperLikeRequest = marks => {
   const request = '<skill> in my notes.md: what does that tag do?'
-  const log = rollout({ marks: true, request, reply: 'It marks a skill block.' })
+  const log = rollout({ marks, request, reply: 'It marks a skill block.' })
   assert.equal(transcriptTail(log).prompt, request)
-})
+}
+
+test('Codex: a request the person typed that starts like a skill wrapper is still the request, in a log that marks each message', () => wrapperLikeRequest(true))
+
+test('Codex: a request the person typed that starts like a skill wrapper is still the request, in an older log with no marks', () => wrapperLikeRequest(false))
