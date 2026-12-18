@@ -80,6 +80,8 @@ type World = {
   files: Map<string, string>
   dirs?: Set<string>
   unlistable?: Set<string>
+  // Files a folder listing reports as a link.
+  linkFiles?: Set<string>
   mtime: number
   hasTasks: boolean
   surfaces?: readonly string[]
@@ -530,7 +532,7 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
     const dir = `${posix(e.path ?? '').replace(/\/$/, '')}/`
     const names = [...world.files.keys()].filter(path => path.startsWith(dir) && !path.slice(dir.length).includes('/'))
     return {
-      value: names.map(path => ({ name: path.slice(dir.length), kind: 'file' as const, size: (world.files.get(path) ?? '').length, mtimeMs: world.mtimes?.[path] ?? world.mtime, isLink: false })),
+      value: names.map(path => ({ name: path.slice(dir.length), kind: 'file' as const, size: (world.files.get(path) ?? '').length, mtimeMs: world.mtimes?.[path] ?? world.mtime, isLink: world.linkFiles?.has(path) === true })),
     }
   })
   on('fs.read', async ($, e) => {
