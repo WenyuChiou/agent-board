@@ -29,7 +29,8 @@ import type { BarStyle } from '../hooks/progress-bar'
 import { archivableAsking, blockHeading, countManualDone, isBlockArchivable, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
-import { addNotes, archivedBlocksOf, archivedNotesPath, dropNotes, parseNotes, renderNotes, undoneBlocksOf } from '../hooks/archived-block'
+import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, undoneNotesOf } from '../hooks/archived-block'
+import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer } from './board-serve'
@@ -1704,13 +1705,18 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
   let archiveAfter: string | undefined
   const writtenAll: string[] = []
   let lastCapture: ArchiveCapture | null = null
+  // The notes (#2548) this call has made for the blocks it takes out, and those of the try that stands: the ones that do not
+  // stand are taken out again, and all of them when the replace never happens.
+  const noted: NoteKey[] = []
+  let standing: NoteKey[] = []
   // A press (an Archive or a bulk archive, which asks what it archived) is one transaction (#2499): the archive is written in
   // one part for the whole press, a try that no longer takes a row gives back the entry an earlier try appended for it, and
   // once the progress file is replaced the press takes nothing more. Tidy sweeps keep their retries as they were.
   const isPress = onArchived !== undefined
   let isReplaced = false
   let pressPart: string | undefined
-  const wrote = rewrite(path, (text, isLast) => {
+  let wrote: string | null = null
+  try { wrote = rewrite(path, (text, isLast) => {
     // Read back after the replace, another writer's file is that writer's: the press's write and its Undo stand as made.
     if (isPress && isReplaced) return text
     didRemove = false
@@ -1771,15 +1777,19 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
       writtenAll.push(...batchMissing)
       for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     }
+    // Noted where the archive entry is appended, before progress.md is replaced: the session's own write in between finds the
+    // block still there, and one after the replace finds its note (#2548). Made again on a retry, the note is the same.
+    standing = taken.entries.length > 0 ? archivedNotesOf(text, taken.text) : []
+    if (standing.length > 0) { editNotes(past => addNotes(past, standing, now)); noted.push(...standing) }
     // Undo puts back the pass that is written: its rows, and the entries of exactly those rows.
     if (taken.entries.length > 0) lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...taken.entries] }
     return taken.text
   }, () => {
     isReplaced = true
     onReplaced?.()
-    // Noted at once after the replace, so the session's own write meanwhile (#2548) finds the note with the block gone.
-    if (lastCapture !== null) { noteArchivedBlocks(lastCapture.before, lastCapture.after, now); onArchived?.(lastCapture) }
-  })
+    if (lastCapture !== null) onArchived?.(lastCapture)
+  }) } catch (error) { dropNoted(noted); throw error }
+  dropNoted(wrote === null ? noted : noted.filter(note => !standing.some(one => sameBlock(one, note))))
 
   if (wrote !== null && didRemove && isRegularFile(pendingFile)) {
     try {
@@ -1794,14 +1804,13 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
   return wrote === null ? null : [...archived.values()].reduce((sum, one) => sum + one, 0)
 }
 
-// The note of each session block an archive write took out, so that session's next write of the same block is not made
-// (#2548). The archive is written already: a note that cannot be saved only lets the block come back.
-const noteArchivedBlocks = (before: string, after: string, now: number): void => {
-  try {
-    const added = archivedBlocksOf(before, after)
-    if (added.length > 0) rewrite(archivedNotesPath(path), past => renderNotes(addNotes(parseNotes(past), added, now)))
-  } catch {}
+// A change to the note file (#2548): read again and made over the newest text by `rewrite`, written whole by a rename, so a note the
+// pane saved meanwhile is kept. A file that cannot be read or is not a whole version-1 file is left as it is (`change` answers
+// null), and a failure here is never an error: the block only comes back, as it did before this fix.
+const editNotes = (change: (past: string) => string | null): void => {
+  try { rewrite(archivedNotesPath(path), past => change(past)) } catch {}
 }
+const dropNoted = (gone: readonly NoteKey[]): void => { if (gone.length > 0) editNotes(past => dropNotes(past, gone)) }
 
 // How long ago the hidden list was written; 0 when that cannot be told, so a list that is not
 // JSON counts as a write caught half-way and a press never writes over the marks in it.
@@ -1870,12 +1879,7 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
     try { undoJournal(new Map(record.journalLines), record.journalFile, writes) } catch { return failStage('journal') }
   }
   // The undone block is on the board again: the session's write of it is a write like any other.
-  if (record.kind === 'archive') {
-    try {
-      const gone = undoneBlocksOf(record)
-      if (gone.length > 0) rewrite(archivedNotesPath(path), past => renderNotes(dropNotes(parseNotes(past), gone)))
-    } catch {}
-  }
+  if (record.kind === 'archive') dropNoted(undoneNotesOf(record))
   try { view() } catch {}
   return { ok: true, note: s.undoneOne(entry.label ?? record.title) }
 }

@@ -1,7 +1,9 @@
 import type { ProgressMirror } from '../types'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { headingOf, linesOf, renderAutoBlock, scanBlocks } from './blocks'
+import { linesOf, matchesSpan, renderAutoBlock, scanBlocks, shortId, writtenResume } from './blocks'
+import type { BlockSpan } from './blocks'
+import { parseAttrs } from './parse'
 import type { UndoRecord } from './undo'
 import { withoutStamp } from './done-stamp'
 import { sha256 } from './sha256'
@@ -9,76 +11,111 @@ import { sha256 } from './sha256'
 // A finished task that the board archived while its session was still open stays archived (#2548). The session goes on
 // writing its block: after a turn, after a model call that names the task, after a check on the pull request. When what
 // it would write is the very block the board archived for that session, only its updated time is new, so the write is not
-// made. A block that differs in any line (a new step, a step no longer done, another state) is written as before.
+// made. A block that differs in any line (a new step, a step no longer done, another state or branch or pull request line)
+// is another block and is written as before.
 //
-// The board notes what it archived in one small file beside progress.md: the session, and a hash of the block's project and
-// lines. The session's write is skipped only when the file holds that session with that hash, so another session's or
-// project's identical block is never taken for it, and the month the archive sits in does not matter. A file that cannot be
-// read says nothing, and the block is written. Undo takes the note out.
+// The board notes what it archived in one small file beside progress.md: the session as the block's marker names it (agent,
+// short id, and the full `resume` id when there is one, matched the way `matchesSpan` matches), and a hash of the lines
+// between the markers (the heading is not in it, so the heading a block sits under never matters). Both the archive side (the
+// block on disk) and the session side (the mirror it would write) get their key from `noteFor`, so the two cannot drift.
+//
+// A note ends by an event, never by time (a session can stay open for months): Undo, a newer note for the same session, or
+// the session writing a changed block. A count cap is only a size guard. Only Claude Code's own blocks (not runs) get notes.
+// A file that is torn, unreadable or of another version is never written over by an add; it says nothing, and the block is
+// written, which is how it was before this fix.
 
 // The lines of the block between its markers. The board may put a hidden date on a finished step when it archives (#922);
 // the lines are compared without it.
 const plain = (line: string): string => withoutStamp(line.trimEnd())
 
-export const blockBody = (mirror: ProgressMirror, s: Strings = ZH_TW): string[] => renderAutoBlock(mirror, s).slice(1, -1).map(plain)
+export const blockBody = (mirror: ProgressMirror, s: Strings = ZH_TW): string[] => renderAutoBlock(mirror, s).slice(1, -1)
 
-// What names one archived block: the heading of its project and its lines between the markers.
-export const blockHash = (heading: string, body: readonly string[]): string => sha256(JSON.stringify([heading, body]))
+export type NoteKey = { agent: string; session: string; resume: string | null; hash: string }
+export type ArchivedNote = NoteKey & { at: number }
 
-export const mirrorHash = (mirror: ProgressMirror, s: Strings = ZH_TW): string => blockHash(headingOf(mirror.project, s), blockBody(mirror, s))
+// The one place a key is made: who wrote the block (as its marker names it) and what its lines are.
+export const noteFor = (who: { agent?: string | undefined; session: string; resume?: string | null | undefined }, body: readonly string[]): NoteKey =>
+  ({ agent: (who.agent || 'claude').toLowerCase(), session: who.session, resume: who.resume ?? null, hash: sha256(JSON.stringify(body.map(plain))) })
 
-export type ArchivedNote = { session: string; hash: string; at: number }
+// What the session would write now, and what the board read off the disk: the same function with the same fields.
+export const mirrorNote = (mirror: ProgressMirror, s: Strings = ZH_TW): NoteKey =>
+  noteFor({ agent: mirror.agent, session: shortId(mirror.sessionId), resume: writtenResume(mirror) }, blockBody(mirror, s))
+export const spanNote = (lines: readonly string[], span: Pick<BlockSpan, 'session' | 'agent' | 'resume' | 'start' | 'end'>): NoteKey =>
+  noteFor(span, lines.slice(span.start + 1, span.end))
 
 export const archivedNotesPath = (progressPath: string): string => `${progressPath.replace(/\.md$/i, '')}-archived-sessions.json`
 
-// Notes older than this, or beyond the newest KEEP_MAX, drop out when one is added.
-export const KEEP_DAYS = 90
-export const KEEP_MAX = 200
+// Only a size guard: far more than the finished blocks of the Claude sessions one board holds at once.
+export const NOTES_MAX = 2000
 
-export const parseNotes = (text: string): ArchivedNote[] => {
+// The notes of a file text; [] for no file or an empty one, null for text that is not a whole version-1 file (torn, unreadable,
+// another version), which no write may replace.
+export const parseNotes = (text: string): ArchivedNote[] | null => {
+  if (text.trim() === '') return []
   try {
     const data: unknown = JSON.parse(text)
-    const list = data !== null && typeof data === 'object' && Array.isArray((data as { notes?: unknown }).notes) ? (data as { notes: unknown[] }).notes : []
-    return list.flatMap(item => {
-      if (item === null || typeof item !== 'object') return []
+    if (data === null || typeof data !== 'object' || (data as { version?: unknown }).version !== 1 || !Array.isArray((data as { notes?: unknown }).notes)) return null
+    const notes: ArchivedNote[] = []
+    for (const item of (data as { notes: unknown[] }).notes) {
+      if (item === null || typeof item !== 'object') return null
       const one = item as Record<string, unknown>
-      return typeof one.session === 'string' && typeof one.hash === 'string' && typeof one.at === 'number' && Number.isFinite(one.at) ? [{ session: one.session, hash: one.hash, at: one.at }] : []
-    })
+      if (typeof one.agent !== 'string' || typeof one.session !== 'string' || typeof one.hash !== 'string' || typeof one.at !== 'number' || !Number.isFinite(one.at)) return null
+      if (one.resume !== null && typeof one.resume !== 'string') return null
+      notes.push({ agent: one.agent, session: one.session, resume: one.resume, hash: one.hash, at: one.at })
+    }
+    return notes
   } catch {
-    return []
+    return null
   }
 }
 
-export const renderNotes = (notes: readonly ArchivedNote[]): string => JSON.stringify({ version: 1, notes }) + '\n'
+const render = (notes: readonly ArchivedNote[]): string => JSON.stringify({ version: 1, notes }) + '\n'
+const sameSession = (a: NoteKey, b: NoteKey): boolean => a.agent === b.agent && a.session === b.session && a.resume === b.resume
+export const sameBlock = (a: NoteKey, b: NoteKey): boolean => sameSession(a, b) && a.hash === b.hash
 
-const same = (a: { session: string; hash: string }, b: { session: string; hash: string }): boolean => a.session === b.session && a.hash === b.hash
-
-export const addNotes = (notes: readonly ArchivedNote[], added: ReadonlyArray<{ session: string; hash: string }>, now: number): ArchivedNote[] => {
-  const kept = notes.filter(note => now - note.at <= KEEP_DAYS * 86_400_000 && !added.some(one => same(one, note)))
-  return [...kept, ...added.map(one => ({ ...one, at: now }))].slice(-KEEP_MAX)
+// The file text after adding notes, or null when nothing is to be written (nothing to add, or a file that is not readable).
+// Adding again is the same result but the time; a newer note for a session replaces that session's older ones.
+export const addNotes = (text: string, added: readonly NoteKey[], now: number): string | null => {
+  const notes = parseNotes(text)
+  if (notes === null || added.length === 0) return null
+  return render([...notes.filter(note => !added.some(one => sameSession(one, note))), ...added.map(one => ({ ...one, at: now }))].slice(-NOTES_MAX))
 }
 
-export const dropNotes = (notes: readonly ArchivedNote[], gone: ReadonlyArray<{ session: string; hash: string }>): ArchivedNote[] =>
-  notes.filter(note => !gone.some(one => same(one, note)))
+export const dropNotes = (text: string, gone: readonly NoteKey[]): string | null => {
+  const notes = parseNotes(text)
+  const kept = notes?.filter(note => !gone.some(one => sameBlock(one, note)))
+  return notes === null || kept === undefined || kept.length === notes.length ? null : render(kept)
+}
 
-export const hasNote = (notes: readonly ArchivedNote[], session: string, hash: string, now: number): boolean =>
-  notes.some(note => same(note, { session, hash }) && now - note.at <= KEEP_DAYS * 86_400_000)
+// The session writes a block that differs from what it was noted for: its notes end.
+export const dropOwnNotes = (text: string, mirror: ProgressMirror, s: Strings = ZH_TW): string | null => {
+  const notes = parseNotes(text)
+  const hash = mirrorNote(mirror, s).hash
+  const kept = notes?.filter(note => !(matchesSpan(note, mirror) && note.hash !== hash))
+  return notes === null || kept === undefined || kept.length === notes.length ? null : render(kept)
+}
 
-// The finished blocks `before` holds that `after` no longer does, by the session that wrote each. Called with the two texts
-// of one archive write; a block another write leaves in place is not named.
-export const archivedBlocksOf = (before: string, after: string): Array<{ session: string; hash: string }> => {
-  const lines = linesOf(before)
-  const left = new Set(scanBlocks(linesOf(after)).map(span => `${span.session}\0${span.project}`))
-  return scanBlocks(lines).flatMap(span =>
-    span.isClosed && span.session !== '' && !left.has(`${span.session}\0${span.project}`)
-      ? [{ session: span.session, hash: blockHash(span.project, lines.slice(span.start + 1, span.end).map(plain)) }]
-      : [])
+// Whether the board archived this very block for this session.
+export const hasNote = (text: string, mirror: ProgressMirror, s: Strings = ZH_TW): boolean => {
+  const hash = mirrorNote(mirror, s).hash
+  return parseNotes(text)?.some(note => matchesSpan(note, mirror) && note.hash === hash) ?? false
+}
+
+// A Claude Code session's own block: other agents' blocks and runs get no note.
+const isOwn = (lines: readonly string[], span: BlockSpan): boolean =>
+  span.isClosed && span.session !== '' && (span.agent || 'claude').toLowerCase() === 'claude' && parseAttrs(lines[span.start] ?? '').origin !== 'run'
+
+const notesIn = (lines: readonly string[]): NoteKey[] => scanBlocks(lines).filter(span => isOwn(lines, span)).map(span => spanNote(lines, span))
+
+// The blocks `before` holds that `after` no longer does, as notes. Called with the two texts of one archive write; a block
+// another write leaves in place is not named.
+export const archivedNotesOf = (before: string, after: string): NoteKey[] => {
+  const left = notesIn(linesOf(after))
+  return notesIn(linesOf(before)).filter(note => !left.some(one => sameBlock(one, note)))
 }
 
 // The blocks an Undo record puts back, in the same form, so their notes can go.
-export const undoneBlocksOf = (record: UndoRecord): Array<{ session: string; hash: string }> => {
-  const own = record.kind === 'archive' && record.session !== null && record.session !== '' && record.blockLines.length >= 2
-    ? [{ session: record.session, hash: blockHash(record.project, record.blockLines.slice(1, -1).map(plain)) }]
-    : []
-  return [...own, ...(record.twinNext === undefined ? [] : undoneBlocksOf(record.twinNext))]
-}
+export const undoneNotesOf = (record: UndoRecord): NoteKey[] => [
+  ...(record.kind === 'archive' ? notesIn(record.blockLines) : []),
+  ...(record.twinNext === undefined ? [] : undoneNotesOf(record.twinNext)),
+]
