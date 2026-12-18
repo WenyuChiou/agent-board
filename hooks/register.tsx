@@ -4839,10 +4839,13 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     if (!isInteractiveSession) await checkDesktopSurface($)
     let mirror = await read($, mine)
-    // A session whose record was not there when it loaded finds its process by the next turn (#2550).
-    if (mirror !== null && mirror.agentPid === undefined && (mirror.agent || 'claude') === 'claude') {
+    // A session finds its process at each turn: a record that was not there at load, or a newer one for
+    // this session (a resume leaves the old process's record beside the new one's), replaces what the
+    // block names, and a record that is gone leaves the newest one that is left (#2550). No record at
+    // all keeps what the block already names.
+    if (mirror !== null && (mirror.agent || 'claude') === 'claude') {
       const identity = await agentIdentity($).catch(() => null)
-      if (identity !== null) {
+      if (identity !== null && (identity.pid !== mirror.agentPid || identity.started !== mirror.agentStarted || identity.host !== mirror.host)) {
         await saveMine($, one => withAgentIdentity(one, identity), true).catch(() => undefined)
         mirror = await read($, mine)
       }
