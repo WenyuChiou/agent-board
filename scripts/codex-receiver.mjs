@@ -409,6 +409,8 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
   child.on('error', lost); child.on('exit', lost)
   child.stderr.on('data', () => undefined)
   child.stdin.on('error', lost)
+  let hasSpoken = false
+  child.stdout.on('data', () => { hasSpoken = true })
   const websocket = openWebSocketStdio({
     input: child.stdout, output: child.stdin,
     onClose: () => { lost(); child.kill() },
@@ -445,20 +447,30 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
     await (until === undefined ? websocket.ready : Promise.race([websocket.ready, new Promise((_, refuse) => setTimeout(() => refuse(new Error('OWNER_TIMEOUT')), readyMs).unref())]))
     info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
-  } catch (error) { kill(); await exited; throw error }
+  } catch (error) {
+    // The proxy ended without one byte, as the real one does when there is no daemon to connect to ("failed to connect to sock"):
+    // as against one that stayed up and never answered (a timeout), or answered with something else (#2541).
+    const hasEnded = error?.message === 'OWNER_HANDSHAKE_FAILED' && !hasSpoken
+    kill(); await exited
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { hasEnded })
+  }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }
 }
 
 // The version the running daemon names, the one the receiver delivers through, read the way the receiver reads it: through
-// `codex app-server proxy`, then `initialize`, then closed (#2038). Null when it names none; undefined when it cannot be reached
-// within readyMs. The doctor and setup report it, since an updated Codex program leaves an older daemon running until it restarts.
-export const readDaemonVersion = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
+// `codex app-server proxy`, then `initialize`, then closed (#2038). `version` is null when it names none; undefined when it cannot be
+// reached within readyMs. `isAbsent` is true when the proxy ended before the daemon said anything, as the real one does at once
+// when no daemon runs ("failed to connect to sock"): no service runs, so there is none to restart, and a proxy that stays up
+// without an answer is a service that runs and cannot be read (#2541). The doctor and setup report it, since an updated Codex
+// program leaves an older daemon running until it restarts.
+export const probeDaemon = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
   let daemon
   try {
     daemon = await connectDaemon({ executable, socket, env, readyMs, onMessage: () => undefined, onClose: () => undefined })
-    return daemonVersionOf(daemon.info)
-  } catch { return undefined } finally { await daemon?.close() }
+    return { version: daemonVersionOf(daemon.info), isAbsent: false }
+  } catch (error) { return { version: undefined, isAbsent: error?.hasEnded === true } } finally { await daemon?.close() }
 }
+export const readDaemonVersion = async options => (await probeDaemon(options)).version
 
 // Every thread the running daemon has loaded. A thread that is not in this list is never resumed, so a
 // saved thread is never opened from disk.

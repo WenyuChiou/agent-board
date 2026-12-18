@@ -73,7 +73,7 @@ already updated as already current. The next steps name each host's actual actio
 start a new session for hooks already configured, or restart the named host to load its
 generated plugin. Installing the files does not verify a live host connection.
 
-Without `--lang`, setup uses `LANG`, then the system language, else English, and writes that language into the files it installs. Once a language is chosen, by `--lang` on setup or on the board's page, a later `setup`, `remove` and `agent-board --help` keep it until another is chosen; the page's Automatic follows the system again.
+Without `--lang`, setup uses `LANG`, then the system language, else English, and writes that language into the files it installs. Once a language is chosen, by `--lang` on setup or on the board's page, a later `setup`, `remove` and `agent-board --help` keep it until another is chosen; the page's Automatic follows the system again. The board command and `doctor` choose the same way, first match wins: `--lang`; the language chosen on the board page (saved beside `progress.md`); the language setup wrote into the installed board script; `LANG`; the system language; else English. `LANG=en_US.UTF-8` therefore does not change a board that was set up or opened in Traditional Chinese: add `--lang en` for one run, or choose English or Automatic in the page's Settings.
 
 Whenever Claude Code's config folder exists (`CLAUDE_CONFIG_DIR`, else `~/.claude`), or
 `claude` is on the PATH and `--home` was not given,
@@ -260,7 +260,7 @@ terminal board; CI prints text. `--html` and the old spelling `--serve` start or
 open the page (`--serve` prints only the address, with no text board); `--lan` opens it and shows the phone address; `--watch` selects the terminal board, `--print` prints text, and `--json`
 returns the board for agents.
 
-Without `--lang` or a language it saved, the board follows the system language when it is Traditional or Simplified Chinese, and English otherwise; `--lang en`, `--lang zh-TW` or `--lang zh-CN` on the board command (as on `setup`) chooses. `--html --no-open` starts the page without opening a browser window (`--no-open` alone does not: in an interactive terminal over SSH or without a display it still gives the terminal board).
+Without `--lang`, a language chosen on the page or the language setup installed it in, the board follows `LANG`, then the system language when it is Traditional or Simplified Chinese, and English otherwise; `--lang en`, `--lang zh-TW` or `--lang zh-CN` on the board command (as on `setup`) chooses. `--html --no-open` starts the page without opening a browser window (`--no-open` alone does not: in an interactive terminal over SSH or without a display it still gives the terminal board).
 
 These board calls run the board script setup installed: the one beside `$CLAUDE_PROGRESS_FILE`, else
 the board the Claude Code plugin's connector last connected, else
