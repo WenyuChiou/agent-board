@@ -197,7 +197,9 @@ const fixture = async (folder, fn) => {
                 res.writeHead(override.status, { 'content-type': 'application/json' })
                 return res.end(JSON.stringify(override.body))
               }
-              const out = tsMod.mailboxAction(store, action, body, Date.now())
+              // `readAtArrival`: the board reads a take as it arrived, never later than the hook's own deadline, so how late a loaded
+              // runner runs this process does not decide whether the take claims (#2551).
+              const out = tsMod.mailboxAction(store, action, body, opts.readAtArrival && typeof body.before === 'number' ? Math.min(Date.now(), body.before) : Date.now())
               store = out.state
               if (action === 'mailbox-turn') mailboxTurnCalls.push({ at: Date.now(), hasMessage: out.result.message !== null })
               // A board that did what was asked but whose answer does not reach the hook: an error answer, the connection cut
@@ -2309,6 +2311,7 @@ test('agy hold gives an answer back again when its first give-back fails', () =>
   let isStopped = false
   let releases = 0
   srv = await f.startStandInServer(100, {
+    readAtArrival: true,
     onAction: action => {
       if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
       // The board's answer to the first give-back is lost.
@@ -2316,9 +2319,7 @@ test('agy hold gives an answer back again when its first give-back fails', () =>
       return null
     },
   })
-  // The hold's take waits the longest a take may (1.5 s, not 150 ms), so a board in this process that runs late on a loaded runner still
-  // answers the take in time and the claim is made (#2551).
-  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000, env: { AGENT_BOARD_STOP_WAIT_TAKE_MS: '1500' } })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
   await waitFor(() => srv.pingHolds.some(one => one !== undefined))
   srv.queueReply('msg-release-again', 'Blue given back twice')
   const res = await pending
@@ -2670,14 +2671,13 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
 })
 
 test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
-  // The hook's first look waits for the board, and here the board runs in the test process. A look that stops waiting asks the
-  // board to put the claim back itself (#990) and the hold's own give-back is never reached, so this test gives the look the
-  // longest wait a take may have (1.5 s, not the 150 ms of a turn-start hook) and the board's answer is read on a slow runner too
-  // (#2551). The look that stops waiting is the next test's.
+  // The board runs in the test process and reads the look as it arrived (`readAtArrival`), so a loaded runner cannot make it read the
+  // look after the hook's deadline and answer with no claim (#2551). The look that stops waiting is the next test's.
   f.say('Blue or green?')
   f.writeWaitingBlock()
   let isBusy = false
   const srv = await f.startStandInServer(100, {
+    readAtArrival: true,
     // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
     // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers at once: a
     // write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
@@ -2690,7 +2690,7 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
     },
   })
   srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
-  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000, env: { AGENT_BOARD_STOP_WAIT_TAKE_MS: '1500' } })
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
   const status = () => srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
@@ -2703,15 +2703,18 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
 }))
 
 test("agy hold gives back an answer queued before the turn ended when its first look stops waiting for the board, so the answer is queued and nothing is handed over", () => fixture('antigravity-cli', async f => {
-  // The board takes the first look as the person takes the turn, and answers after 400 ms, longer than the look's 150 ms wait, which
-  // no runner speed shortens: the look stops waiting and asks the board to put the claim back (#990), and the hold does not start (#2551).
+  // The board claims the first look as it arrives and never answers it (`silent`), so the look stops waiting however fast the runner is
+  // and asks the board to put the claim back (#990); the hold does not start (#2551). No clock decides which of these happens.
   f.say('Blue or green?')
   f.writeWaitingBlock()
+  const releases = []
   const srv = await f.startStandInServer(100, {
+    readAtArrival: true,
+    onAction: (action, count) => { if (action === 'mailbox-release') releases.push(count); return null },
     onApplied: (action, count) => {
       if (action !== 'mailbox-turn' || count !== 1) return null
       f.cancelInLog()
-      return { after: 400 }
+      return 'silent'
     },
   })
   srv.queueReply('msg-late-look', 'Blue after a late look')
@@ -2719,7 +2722,11 @@ test("agy hold gives back an answer queued before the turn ended when its first 
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   assert.match(res.stderr, /mailbox deferred/)
-  await waitFor(() => srv.mailboxTurnCalls.length > 0 && srv.storeState().messages.find(one => one.id === 'msg-late-look').status === 'queued')
+  // The first take really claimed the answer, and the give-back that followed returned it to the queue.
+  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.ok(releases.length >= 1, 'the look asked the board to put the claim back')
+  await waitFor(() => srv.storeState().messages.find(one => one.id === 'msg-late-look').status === 'queued')
+  assert.equal(srv.pingCount, 0)
 }))
 
 test("agy hold gives back an answer queued before the turn ended when agy's log can no longer be read as the hook claims it", () => fixture('antigravity-cli', async f => {

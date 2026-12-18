@@ -416,12 +416,6 @@ const STOP_WAIT_CAP_MS = 28_000
 // Only a test process may shorten the 30 s hold's cap, so a test shows the long hold waits past it in seconds (#2045).
 const stopWaitCap = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_STOP_WAIT_CAP_MS) > 0
   ? Math.min(Number(process.env.AGENT_BOARD_STOP_WAIT_CAP_MS), STOP_WAIT_CAP_MS) : STOP_WAIT_CAP_MS
-// How long each take of the 30 s and long holds waits for the board: a turn-start hook's 150 ms. Only a test process may lengthen it
-// (up to the 1.5 s a take may wait), so a test whose board runs in its own, perhaps loaded, process is not read late by the
-// board's own clock (#2551).
-const STOP_WAIT_TAKE_MS = 150
-const stopWaitTake = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_STOP_WAIT_TAKE_MS) > 0
-  ? Math.min(Number(process.env.AGENT_BOARD_STOP_WAIT_TAKE_MS), 1500) : STOP_WAIT_TAKE_MS
 const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
 // The long hold's look at the board (#2045): how long it waits for the board's answer, and how many looks in a row may go
@@ -701,7 +695,7 @@ export const deliverAntigravityStopWait = async (
   let immediateError: string | null = null
   const immediateAt = Date.now()
   try {
-    immediateBox = hookMailbox(messages, Math.min(1500, hookDeadline - Date.now()), stopWaitTake())
+    immediateBox = hookMailbox(messages, Math.min(1500, hookDeadline - Date.now()))
     immediate = await immediateBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
   } catch (error) {
     immediateError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
@@ -802,7 +796,7 @@ export const deliverAntigravityStopWait = async (
     let pollError: string | null = null
     const pollAt = Date.now()
     try {
-      pollBox = hookMailbox(messages, Math.min(1500, left), stopWaitTake())
+      pollBox = hookMailbox(messages, Math.min(1500, left))
       polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
     } catch (error) {
       pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
