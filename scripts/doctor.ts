@@ -1,6 +1,6 @@
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
-import { isSharedLockAging, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
+import { isSharedLockAging, isSharedLockHalfWritten, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
 import { isTornLedger, questionsPath } from '../hooks/questions'
@@ -93,6 +93,8 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     }
     // Writes are refused until this lock ages out, so it is not OK; --fix leaves it, as the writers do (#2309).
     else if (isSharedLockAging(state.owner, state.ageMs)) add(state, d.lockAging, 'LOCK_OWNER_GONE', detail)
+    // A half-written lock refuses writes the same way, and nothing here proves no writer is filling it in (#2543).
+    else if (isSharedLockHalfWritten(state.owner, state.ageMs)) add(state, d.lockUnreadable, 'LOCK_UNREADABLE', detail)
     else add(state, undefined, undefined, detail)
   })
 
@@ -353,6 +355,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (check.status === 'unavailable' || code === 'CHECK_UNAVAILABLE') add(p.unavailable, p.steps.recheck)
     else if (code === 'LOCK_STUCK') add(p.lockStuck(plainAge(s, Number(check.ageMs))), fixStep)
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
+    else if (code === 'LOCK_UNREADABLE') add(p.lockUnreadable, p.steps.waitFix)
     else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent))
     else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
     // The fix is the problem's own, so plain output, --json and the exit code name the same step.

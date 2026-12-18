@@ -59,6 +59,8 @@ The terminal board uses the page's colours: 24-bit when `COLORTERM` is `truecolo
 
 Add `--lang en`, `zh-TW` or `zh-CN` to select the board language. Windows/custom installations use the printed absolute paths. `$agent-board` is the Codex skill entry; OpenCode installs `/agent-board`. Other hosts must load their installed skill/command first.
 
+**Which language the board command speaks.** The board command (`agent-board`, `agent-board doctor`, `--help` and the rest) takes the first of these that is set: `--lang` on that command (`--lang auto` follows the system); the language chosen on the board page (**Settings**, Language), which is saved beside `progress.md`; the language setup installed the command in; then `LANG`, then the system language, else English. Setup follows the same order. So a board set up on a Traditional Chinese system, or switched to Traditional Chinese in the page's Settings, keeps `doctor` in Traditional Chinese even with `LANG=en_US.UTF-8`, by design. To see English once, add `--lang en`; to change it for good, choose English (or Automatic, which follows `LANG` and the system again) in the page's Settings. `/progress lang` sets the Claude Code pane; the board command picks it up the next time `/progress connect` writes its files.
+
 Chat shows questions first, then unprocessed progress reports with their source age. These reports do not prove completion or a live connection. Claimed or processed inbox files do not appear twice; a fresh hook timestamp alone never hides a pending report. Long replies retain an omission count; chat writes nothing.
 
 ### The board's page
