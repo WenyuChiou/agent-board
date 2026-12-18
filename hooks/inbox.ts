@@ -238,6 +238,20 @@ export const withAgentPrompts = (mirror: ProgressMirror | undefined, values: rea
   return result
 }
 
+// Whether the log says a user-role message holds the person's own words. A newer Codex marks where each part of a
+// message came from (`content_item_metadata[].provenance.type`: `user`, `skills`, `agents_md`, `harness`); a message with
+// no part of the person's own is the agent's. A log with no marks says nothing, and INJECTED_MESSAGE reads the words.
+const isPersonsMessage = (message: Record<string, unknown>): boolean => {
+  const marks = (message.internal_chat_message_metadata_passthrough as Record<string, unknown> | undefined)?.content_item_metadata
+  if (!Array.isArray(marks) || marks.length === 0) return true
+
+  return marks.some(mark => (mark as { provenance?: { type?: unknown } } | null)?.provenance?.type === 'user')
+}
+
+// What the agents that write no marks put in a user-role message on their own: the skill selected with `$name`, the
+// instructions file, the environment, a turn cut short.
+const INJECTED_MESSAGE = /^\s*(?:<(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt)[\s>]|# AGENTS\.md instructions\b)/i
+
 // One line of a session log as a speaker and their words. Grok Build's log is ACP updates,
 // which stream a message in chunks.
 type LogEntry = { role: string; words: string; isChunk: boolean }
@@ -260,8 +274,12 @@ const logEntry = (line: string): LogEntry | null => {
   }
   const inner = (record.message ?? record.payload ?? record) as Record<string, unknown>
   const role = String(inner.role ?? record.role ?? record.type ?? '')
+  const words = text(inner.content ?? inner.text ?? record.content ?? record.text)
+  // A user-role message the agent put there itself is no request: Codex writes the selected skill's whole text, its
+  // AGENTS.md and the folder it runs in into the log as user messages, and the last of them would read as the request.
+  if (/^user$/i.test(role) && (!isPersonsMessage(inner) || INJECTED_MESSAGE.test(words))) return null
 
-  return { role, words: text(inner.content ?? inner.text ?? record.content ?? record.text), isChunk: false }
+  return { role, words, isChunk: false }
 }
 
 // The end of a session log, as text the model can read: the last assistant and user words
