@@ -208,10 +208,10 @@ test('a Done shelf Archive now answer that comes in time, after the person archi
   await browserFixture('archive-shelf-intime-stale', async ({ page, progress, startServer }) => {
     writeProgress(progress, fixture())
     await page.setViewportSize({ width: 1280, height: 800 })
-    // The board archives at once; only its answer reaches the page late.
+    // The board archives half a second after the click (as on a slow runner), and only its answer reaches the page late.
     let release
     const held = new Promise(done => { release = done })
-    await page.route('**/api/archive-shown', async route => { const response = await route.fetch(); await held; await route.fulfill({ response }).catch(() => {}) })
+    await page.route('**/api/archive-shown', async route => { await new Promise(done => setTimeout(done, 500)); const response = await route.fetch(); await held; await route.fulfill({ response }).catch(() => {}) })
     const board = new BoardPage(page)
     await board.open(await startServer())
     await board.openView('all', 'done')
@@ -219,6 +219,12 @@ test('a Done shelf Archive now answer that comes in time, after the person archi
     await finished.waitFor({ state: 'visible' })
     // The answer is held within the page's 30 s wait; the next reading of the board already shows the task archived.
     await board.main.getByRole('button', { name: 'Archive now', exact: true }).click()
+    // The file is read and written again below: wait until the board has written the archive, or that write puts the first
+    // task back (the click returns before the board answers).
+    for (const end = Date.now() + 15_000; readFileSync(progress, 'utf8').includes(finishedTitle);) {
+      assert.ok(Date.now() < end, 'the board did not archive the first task')
+      await new Promise(done => setTimeout(done, 50))
+    }
     // A second task finishes and the person archives it from its row: the board's Undo is now for that task.
     const secondTitle = 'Second synthetic inspection'
     writeProgress(progress, `${readFileSync(progress, 'utf8').replace(/\s*$/, '\n')}\n<!-- auto session=a2315003 agent=codex state=done updated=${new Date(Date.now() - 30_000).toISOString()} -->\n### ${secondTitle}\n- [x] Check the second result\n<!-- /auto session=a2315003 -->\n`)
