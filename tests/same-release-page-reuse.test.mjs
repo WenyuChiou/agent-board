@@ -394,6 +394,25 @@ const READ_OPTIONS = { wordings: [EN.serveAt, ZH_TW.serveAt, ZH_CN.serveAt], sec
 const READ_SHAPE = { link: READ_LINK, port: READ_PORT, code: READ_CODE }
 const readOf = (stdout, stderr = '', options = READ_OPTIONS) => () => readPrintedLink({ stdout, stderr }, options)
 
+// #2545: this run's own --lang counts as one more way to match. A page that shows English from a copy whose line says `en` is kept
+// when a copy of the same build whose line says `zh-TW` is opened with `--lang en`: both show English. Before, it was replaced.
+test('a copy of the same build opened with --lang naming the language the running page shows keeps that page (#2545)', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const copyEn = board.writeCopy('line-en.mjs', { hookVersion: 1, path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, new Date('2026-12-17T03:00:00Z'))
+    const copyZhTw = board.writeCopy('line-zh-tw.mjs', { hookVersion: 1, path: board.boardPath, lang: 'zh-TW' }, BOARD_SCRIPT, new Date('2026-12-17T03:05:00Z'))
+    const url1 = await board.pageOf(await board.serve(copyEn, ['--quiet-board']))
+    urls.push(url1)
+    const first = board.recordOf()
+    assert.equal(await board.pageOf(await board.serve(copyZhTw, ['--quiet-board', '--lang', 'en'])), url1, 'both show English')
+    const second = board.recordOf()
+    assert.deepEqual([second.pid, second.port], [first.pid, first.port], 'the same server process and port')
+  } finally {
+    await board.end(urls)
+  }
+})
+
 test('the printed-link reader refuses a longer address that starts like a one-use link', () => {
   assert.deepEqual(readPrintedLink({ stdout: `\n${EN.serveAt(READ_LINK)}\n`, stderr: '' }, READ_OPTIONS), READ_SHAPE)
   for (const longer of [`${READ_LINK}/extra`, `${READ_LINK}?x=1`, `${READ_LINK}#frag`, `${READ_LINK}.`]) {

@@ -1029,6 +1029,18 @@ test('with no terminal, the update notice names a terminal, and its command is t
   assert.equal(readFileSync(script, 'utf8'), text, 'nothing was written without the yes')
 }))
 
+// #2542: input from a terminal is not enough. With output piped, the launcher starts no update, so the notice names a terminal.
+test('with input from a terminal but output piped, the update notice still names a terminal (#2542)', () => fixture(f => {
+  const { pkg, root, script, text } = olderInstall(f)
+  const preload = join(f.box, 'stdin-terminal.cjs')
+  save(preload, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) process.stdin.isTTY = true\n`)
+  const result = f.run(pkg, ['--data-dir', root, '--print', '--lang', 'en'], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+  success(result)
+  assert.ok(result.stderr.includes('To update it, run this in a terminal and answer y if it asks: npx '), result.stderr)
+  assert.equal(result.stdout.includes('Checking update...'), false, `no update was started\n${result.stdout}`)
+  assert.equal(readFileSync(script, 'utf8'), text, 'nothing was written')
+}))
+
 test('the launcher\'s update reaches a Codex install in the folder its record names, whatever CODEX_HOME names, and keeps it there', () => {
   // A folder inside the home whose name starts with `..`, one outside it, and the usual one while CODEX_HOME names another.
   for (const [placed, isEmptyHome] of [[f => join(f.home, '..codex folder'), false], [f => join(f.box, 'codex outside'), true], [f => join(f.home, '.codex'), false]]) {
@@ -1185,6 +1197,23 @@ test('an OpenCode folder in this home updates without asking, whatever data fold
   const root = join(f.box, 'outside data')
   const install = agedInstall(f, [{ agents: 'opencode' }], { root })
   assertUpdated(install, openOlder(f, install))
+}))
+
+// #2542: with no terminal, the notice for records that name several homes says each command needs one, in every language.
+test('with no terminal, the notice for records made for two homes says to run each command in a terminal (#2542)', () => fixture(f => {
+  const other = emptyFolder(join(f.box, 'another home'))
+  const install = agedInstall(f, [{ agents: 'codex', args: ['--home', other, '--codex-dir', join(f.box, 'codex folder')] }, { agents: 'opencode', args: ['--opencode-dir', join(f.home, 'opencode folder')] }])
+  for (const [lang, lead] of [
+    ['en', 'Its records name more than one home. To update it, run each of these in a terminal and answer y if it asks:\n  npx '],
+    ['zh-TW', '安裝紀錄指向不只一個家目錄。更新請在終端機逐一執行，如果它詢問，請回答 y：\n  npx '],
+    ['zh-CN', '安装记录指向不止一个家目录。更新请在终端逐个运行，如果它询问，请回答 y：\n  npx '],
+  ]) {
+    const result = f.run(install.pkg, ['--data-dir', install.root, '--print', '--lang', lang])
+    success(result)
+    assert.ok(result.stderr.includes(lead), `${lang}\n${result.stderr}`)
+    assert.equal(noticeCommands(result.stderr).length, 2, result.stderr)
+  }
+  assert.equal(readFileSync(install.script, 'utf8'), install.text, 'nothing was written')
 }))
 
 test('records made for two homes in one data folder keep the notice, and the launcher starts no setup', () => fixture(f => {
