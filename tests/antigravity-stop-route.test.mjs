@@ -833,7 +833,8 @@ test('agy hold near the hook deadline stops waiting while it still has time to s
       return now + 240
     },
   })
-  const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
+  // This test is about the deadline itself, so the take keeps its real timer and the board's real `before` (no gate).
+  const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt, env: { AGENT_BOARD_TEST_TAKE_GATE: '' } })
   assert.equal(res.status, 0, res.stderr)
   // The hold started, and its wait ended without a look at the board: the board heard the page check, the hold's first word
   // and its last.
