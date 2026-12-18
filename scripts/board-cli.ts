@@ -386,6 +386,11 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
 // (#2537), and a line another writer saved meanwhile is not added twice.
 let doneSaveError: BoardFileError | null = null
 const unsavedDone = new Map<string, { now: number; lines: string[] }>()
+// A save that keeps failing queues a new line for every distinct task the reads find, and a long run of failures must not grow
+// memory without end. Past this many lines per file the oldest are let go, and the board says the history is incomplete (the
+// lines still in the progress file are found again by the next read, so only a line whose block is already gone is lost).
+const MAX_UNSAVED_DONE_LINES = 200
+let doneDroppedCount = 0
 const journalKey = (entry: { at: string; project: string; task: string }): string => `${entry.at}\n${entry.project}\n${entry.task}`
 const unwrittenDoneLines = (lines: readonly string[], journal: string): string[] => {
   const written = new Set(parseJournal(journal).map(journalKey))
@@ -402,7 +407,12 @@ const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone:
   try {
     doneSaveError = null
     const found = doneBlockLines(projects, journalRaw(now), now, staleMs, gone)
-    if (found.length > 0) unsavedDone.set(file, { now, lines: [...new Set([...(unsavedDone.get(file)?.lines ?? []), ...found])] })
+    if (found.length > 0) {
+      const queued = [...new Set([...(unsavedDone.get(file)?.lines ?? []), ...found])]
+      // A dropped line still in the progress file is found again and queued again by the next read, so the count is the most one read let go, not a sum.
+      doneDroppedCount = Math.max(doneDroppedCount, queued.length - MAX_UNSAVED_DONE_LINES)
+      unsavedDone.set(file, { now, lines: queued.slice(-MAX_UNSAVED_DONE_LINES) })
+    }
     for (const [target, held] of [...unsavedDone]) {
       rewrite(partOf(target), past => {
         const missing = unwrittenDoneLines(held.lines, `${journalRaw(held.now)}\n${past}`)
@@ -1043,7 +1053,7 @@ const readBoardView = (source: string, now: number) => {
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
   if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(doneDroppedCount > 0 ? [s.journalDropped(doneDroppedCount)] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines

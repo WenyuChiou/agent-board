@@ -99,3 +99,35 @@ test('a second press of the Done shelf\'s Archive now while the first is still a
     assert.ok(readFileSync(progress, 'utf8').includes(finishedTitle), 'Undo did not put the task back')
   })
 })
+
+test('a Done shelf Archive now whose request never answers frees the icon, tells the person, and a second press archives (#2552)', { timeout: 120_000 }, async () => {
+  await browserFixture('archive-shelf-no-answer', async ({ page, progress, startServer }) => {
+    writeProgress(progress, fixture())
+    await page.setViewportSize({ width: 1280, height: 800 })
+    // The page waits 30 s for the archive; the test shortens that one wait so it does not sit through it.
+    await page.addInitScript(() => {
+      const real = window.setTimeout.bind(window)
+      window.setTimeout = (fn, ms, ...rest) => real(fn, ms === 30000 ? 400 : ms, ...rest)
+    })
+    let sent = 0
+    await page.route('**/api/archive-shown', async route => {
+      sent += 1
+      // The first request is never answered; the second goes through.
+      if (sent === 1) return
+      await route.continue()
+    })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    await board.openView('all', 'done')
+    const finished = board.task(finishedTitle)
+    await finished.waitFor({ state: 'visible' })
+    const archive = board.main.getByRole('button', { name: 'Archive now', exact: true })
+    await archive.click()
+    await page.getByText('did not answer the archive in time', { exact: false }).first().waitFor({ state: 'visible', timeout: 10_000 })
+    assert.ok(readFileSync(progress, 'utf8').includes(finishedTitle), 'the unanswered press archived the task')
+    await archive.click()
+    await finished.waitFor({ state: 'detached' })
+    assert.equal(sent, 2, 'the second press after the timeout did not send a request')
+    assert.ok(!readFileSync(progress, 'utf8').includes(finishedTitle))
+  })
+})
