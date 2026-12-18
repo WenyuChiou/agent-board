@@ -29,6 +29,42 @@ test('a Claude Code turn that ends on a question shows it in Needs you without T
   expect(world.messageReads ?? 0).toBe(0)
 })
 
+// Claude Code's mod worker has no `process` object, so a session names its process from Claude Code's own
+// record of it, `sessions/<pid>.json` in the config folder (#2550): without it the board never sees a closed window.
+const RECORD = '/home/me/.claude/sessions/4242.json'
+const recordOf = (over: Record<string, unknown> = {}): string => JSON.stringify({ pid: 4242, sessionId: SESSION, startedAt: 1797492698803, procStart: '134419662973748432', kind: 'interactive', entrypoint: 'cli', pidDomain: 'win32:synthetic-pc', ...over })
+
+test('a Claude Code session whose own record names its process writes that process into its block (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf())
+  world.files.set('/home/me/.claude/sessions/9999.json', recordOf({ pid: 9999, sessionId: 'ffffffff-6193-5040-aacc-e0546d6784f1' }))
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+  await $.turn.complete({ answer: 'Checked the palette. Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  const written = world.files.get(FILE) ?? ''
+  expect(written).toContain('agentpid=4242')
+  expect(written).toContain('agentstarted=')
+  expect(written).toMatch(/host=[0-9a-f]{64}/)
+  expect(written).not.toContain('agentpid=9999')
+})
+
+test('a session whose record appears after it loaded gets its process at the next turn (#2550)', async ($, on) => {
+  const world = worldOf()
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  world.files.set(RECORD, recordOf())
+  await $.turn.complete({ answer: 'Checked the palette.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await $.turn.start({ text: 'Now ask me something', turnId: 't2' })
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+  await $.turn.complete({ answer: 'Done. Blue or green?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+})
+
 // The Claude desktop app's Code tab starts its sessions with isInteractive: false, as a `claude -p` run does,
 // and its plan tool is the app's own task list, not TaskCreate (#1833, found in the 0.25.1 sitting).
 const CODE_TAB_PLAN = 'mcp__ccd_turn__update_plan'
