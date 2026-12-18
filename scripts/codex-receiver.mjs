@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { isAbsolute, posix, win32 } from 'node:path'
 import { ackLine, boardClient, deliveryPrompt } from './message-client.mjs'
 import { openWebSocketStdio } from './ws-stdio.mjs'
@@ -406,6 +407,8 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
     requests.clear()
     onClose()
   }
+  let exitCode = null
+  child.once('exit', code => { exitCode = code })
   child.on('error', lost); child.on('exit', lost)
   // The last of what the proxy says, read only to tell "no service to connect to" from a proxy that failed (#2541).
   let said = ''
@@ -450,21 +453,37 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
     info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) {
+    // A proxy that ended on its own before one byte is let finish (within the same bound), so its exit code and last words are
+    // its own, not those of the end given to it here.
+    const isOwnEnd = error?.message === 'OWNER_HANDSHAKE_FAILED' && !hasSpoken
+    if (isOwnEnd) await exited
     kill(); await exited
-    // The proxy ended without one byte and said it found no service, as the real one does when there is no daemon to connect to
-    // ("failed to connect to socket at <path>", codex-rs/cli/src/app_server_proxy.rs): as against one that stayed up and never
-    // answered (a timeout), answered with something else, or crashed or lost its pipe while a service may still run (#2541).
-    const hasEnded = error?.message === 'OWNER_HANDSHAKE_FAILED' && !hasSpoken && /failed to connect to socket/i.test(said)
+    const hasEnded = isOwnEnd && isNoService(exitCode, said, env)
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), { hasEnded })
   }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }
 }
 
+// No Codex service runs, on positive evidence only (#2541): the proxy failed with an error code of its own, it said it could not
+// connect to the socket (codex-rs/cli/src/app_server_proxy.rs; the words after it are the system's and may be in another
+// language, so only the code is read), the last system error is one that means nothing listens there, and no daemon of
+// `codex app-server daemon` keeps a pid file (one may be starting). Anything else, a refused permission (13, 10013) included, may be
+// a service that runs and cannot be reached, so the restart advice stays.
+const NO_LISTENER = { win32: [10061, 10050], linux: [2, 111], darwin: [2, 61] }
+const isNoService = (exitCode, said, env = process.env) => {
+  if (typeof exitCode !== 'number' || exitCode === 0 || !/failed to connect to socket at /.test(said)) return false
+  const codes = [...said.matchAll(/\(os error (\d+)\)/g)]
+  const code = codes.length ? Number(codes[codes.length - 1][1]) : NaN
+  if (!(NO_LISTENER[process.platform] ?? []).includes(code)) return false
+  const path = process.platform === 'win32' ? win32 : posix
+  const folder = path.join(env.CODEX_HOME || path.join(homedir(), '.codex'), 'app-server-daemon')
+  return !['daemon.pid', 'app-server.pid'].some(name => existsSync(path.join(folder, name)))
+}
+
 // The version the running daemon names, the one the receiver delivers through, read the way the receiver reads it: through
 // `codex app-server proxy`, then `initialize`, then closed (#2038). `version` is null when it names none; undefined when it cannot be
-// reached within readyMs. `isAbsent` is true when the proxy ended before the daemon said anything and said it could not connect,
-// as the real one does at once when no daemon runs ("failed to connect to socket at <path>"): no service runs, so there is none to
-// restart. A proxy that stays up without an answer, or ends some other way, may front a service that runs and cannot be read (#2541). The doctor and setup report it, since an updated Codex
+// reached within readyMs. `isAbsent` is true only when the proxy shows no service runs (`isNoService`): there is none to restart.
+// A proxy that stays up without an answer, or ends any other way, may front a service that runs and cannot be read (#2541). The doctor and setup report it, since an updated Codex
 // program leaves an older daemon running until it restarts.
 export const probeDaemon = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
   let daemon
