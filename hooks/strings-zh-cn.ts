@@ -549,13 +549,6 @@ export const ZH_CN: Strings = {
   archiveShownTooMany: (limit: number): string => `一次最多归档 ${limit} 个任务；请先缩小范围（例如选一个项目），尚未归档任何任务。`,
   archiveShownTooLarge: '这次选的内容太多，无法一次归档；请先缩小范围（例如选一个项目），尚未归档任何任务。',
   archiveRowStayed: (title: string, why: string): string => `「${title}」没有归档：${why}`,
-  archiveAlongOpen: (titles: readonly string[]): string => {
-    const shown = titles.slice(0, 3).map(title => `「${title}」`).join('、')
-    const rest = titles.length - 3
-    return `${rest > 0 ? `${shown}等 ${titles.length} 个任务` : shown}还没做完，已随所属的对话一起归档。`
-  },
-  archiveInLiveBlock: '它属于一个还没结束的对话；等那个对话结束后才能归档。',
-  archiveInBlock: '它和所属对话的其他任务放在一起；归档那个对话，它就会一起移走。',
   tidyBulk: '批量归档',
   tidyStopped: '已停止的对话',
   tidyAgent: '某个 agent',

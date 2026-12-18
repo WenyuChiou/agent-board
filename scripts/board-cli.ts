@@ -70,7 +70,7 @@ import { oldMonthFiles, OLD_MONTHS_FOLDER } from '../hooks/old-months'
 import { appendJournal, archivePath, countDay, dropArchiveEntries, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
 import type { PendingArchiveRecord } from '../hooks/journal'
 import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, storageDetails } from '../hooks/retention'
-import { isTaskComplete, parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
+import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
 import { foldRuns } from '../hooks/runs'
 import { qrModules, qrText } from '../hooks/qr'
 import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../hooks/strings'
@@ -1820,40 +1820,7 @@ const rowTasks = (projects: readonly ProgressProject[], ref: TaskRef): ProgressT
   if (ref.session !== null || tasks.length < 2) return tasks
   return tasks.filter(task => task.line === ref.line)
 }
-// What the press found in the file it took from (#2539): `moved` the tasks that left (a block takes every task written in it,
-// not only the row pressed), `along` those of them that no row of the press named, `why` a row that stays because it is
-// written inside a session's block, and `swept` a row that left with such a block.
-type ManyPass = {
-  taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }>
-  moved: number; along: Array<{ title: string; isOpen: boolean }>; why: Map<ArchiveAsk, string>; swept: ArchiveAsk[]
-}
-// The tasks a press took out of `text`, and why a row it could not take stays (#2539). A session's block takes every task
-// written in it with the row that names it, so those leave too: they are counted, and one that is still open is named. A
-// row for a task written inside a block (a hand-kept task between its markers) cannot leave alone: it moved if its block did,
-// else it stays with its block, whose state tells why.
-const whereTasksWent = (text: string, current: readonly ProgressProject[], got: { spans: readonly BlockSpan[]; missed: readonly TaskRef[] }, eligible: readonly ArchiveAsk[]): Pick<ManyPass, 'moved' | 'along' | 'why' | 'swept'> => {
-  const tasks = current.flatMap(project => project.tasks)
-  const inside = (spans: readonly BlockSpan[], line: number): boolean => spans.some(span => line >= span.start && line <= span.end)
-  const leaving = tasks.filter(task => inside(got.spans, task.line))
-  // The first task of a span is the one its row names; the others were written in the same block.
-  const first = new Set(got.spans.flatMap(span => {
-    const own = leaving.filter(task => task.line >= span.start && task.line <= span.end).sort((a, b) => a.line - b.line)[0]
-    return own === undefined ? [] : [own.line]
-  }))
-  const along = leaving.filter(task => !first.has(task.line)).map(task => ({ title: task.title, isOpen: !isTaskComplete(task) }))
-  const blocks = scanBlocks(linesOf(text))
-  const why = new Map<ArchiveAsk, string>()
-  const swept: ArchiveAsk[] = []
-  for (const action of eligible.filter(one => got.missed.includes(one.ref))) {
-    if (action.ref.session !== null) continue
-    const task = rowTasks(current, action.ref)[0]
-    if (task === undefined) continue
-    if (inside(got.spans, task.line)) { swept.push(action); continue }
-    const block = blocks.find(one => task.line >= one.start && task.line <= one.end)
-    if (block !== undefined) why.set(action, block.state === 'working' || block.state === 'waiting' ? s.archiveInLiveBlock : s.archiveInBlock)
-  }
-  return { moved: leaving.length, along, why, swept }
-}
+type ManyPass = { taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }> }
 const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
   // The last Undo is replaced only when this press writes: a press that finds its rows gone (a second press of the same
   // icon) leaves the first press's Undo as it was (#2552).
@@ -1881,7 +1848,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const byRef = new Map(eligible.map(action => [action.ref, action] as const))
   const rowsOf = (refs: readonly TaskRef[]): ArchiveAsk[] => refs.flatMap(ref => byRef.get(ref) ?? [])
   // What the latest look at the file found, and the look of the one write the press made (#2499: one press, one write).
-  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [], moved: 0, along: [], why: new Map(), swept: [] }
+  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [] }
   let committed: { details: ArchiveCapture; pass: ManyPass } | null = null
   let count: number | null = null
   let failure: unknown = null
@@ -1895,7 +1862,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
         return asking && !keepAskedQuestions(current, ref, now, frozen)
       }
       const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
-      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible) }
+      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners }
       return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
     }, now, undefined, details => { lastUndo = null; committed = { details, pass } })
   } catch (error) {
@@ -1904,7 +1871,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const wrote = committed as { details: ArchiveCapture; pass: ManyPass } | null
   const named = (one: ManyPass): string[] => [
     ...one.retention.map(action => s.archiveRowStayed(action.title, s.questionRetentionFailed)),
-    ...one.missed.filter(action => !one.swept.includes(action)).map(action => s.archiveRowStayed(action.title, one.why.get(action) ?? s.archiveGone)),
+    ...one.missed.map(action => s.archiveRowStayed(action.title, s.archiveGone)),
   ]
   if (wrote === null) {
     if (failure !== null) throw failure
@@ -1913,8 +1880,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   }
   // Undo puts back the pass that was written: its rows, their spans and owners, and their entries.
   const { details, pass: took } = wrote
-  const opened = took.along.filter(one => one.isOpen).map(one => one.title)
-  const note = [s.tidyMoved(Math.max(took.moved, took.taken.length)), ...(opened.length > 0 ? [s.archiveAlongOpen(opened)] : []), ...stayed, ...named(took)].join(' ')
+  const note = [s.tidyMoved(took.taken.length), ...stayed, ...named(took)].join(' ')
   try { trimQuestionFiles(now) } catch {}
   const { before, after, spans, archiveFile, archiveAfter, entries } = details
   const first = took.owners[0]
