@@ -549,6 +549,13 @@ export const ZH_CN: Strings = {
   archiveShownTooMany: (limit: number): string => `一次最多归档 ${limit} 个任务；请先缩小范围（例如选一个项目），尚未归档任何任务。`,
   archiveShownTooLarge: '这次选的内容太多，无法一次归档；请先缩小范围（例如选一个项目），尚未归档任何任务。',
   archiveRowStayed: (title: string, why: string): string => `「${title}」没有归档：${why}`,
+  archiveAlongOpen: (titles: readonly string[]): string => {
+    const shown = titles.slice(0, 3).map(title => `「${title}」`).join('、')
+    const rest = titles.length - 3
+    return `${rest > 0 ? `${shown}等 ${titles.length} 个任务` : shown}还没做完，已随所属的对话一起归档。`
+  },
+  archiveInLiveBlock: '它属于一个还没结束的对话；等那个对话结束后才能归档。',
+  archiveInBlock: '它和所属对话的其他任务放在一起；归档那个对话，它就会一起移走。',
   tidyBulk: '批量归档',
   tidyStopped: '已停止的对话',
   tidyAgent: '某个 agent',
@@ -1020,6 +1027,7 @@ export const ZH_CN: Strings = {
       times: (n: number): string => `${n} 次`,
       lockStuck: (ago: string): string => `被崩溃留下的锁卡住了（${ago}）`,
       lockAging: '刚退出的程序留下了锁',
+      lockUnreadable: '有个锁读不出是谁持有的，才刚留下不久',
       unavailable: '这项检查没能完成',
       hooks: (agent: string, times: string, ago: string): string => `${agent} 报告失败 ${times}，最近一次是 ${ago}`,
       saves: (agent: string, times: string, ago: string): string => `${agent} 保存进度失败 ${times}，最近一次是 ${ago}`,
@@ -1053,6 +1061,7 @@ export const ZH_CN: Strings = {
         updatePlugin: '更新插件：claude plugin update agent-board@agent-board',
         reopen: '运行 agent-board 重新打开看板',
         wait: '30 秒后再运行一次 agent-board doctor',
+        waitFix: '等 30 秒，再运行 agent-board doctor --fix',
         recheck: '再运行一次 agent-board doctor',
         restart: '重启看板：先运行 agent-board --stop，再运行 agent-board',
         resend: '看板上显示没送到的消息，就再发一次：agent-board',
@@ -1070,6 +1079,7 @@ export const ZH_CN: Strings = {
     unavailable: ['这里若有问题不会显示出来', '确认可以读取看板文件或连接运行中的服务器'],
     lock: ['看板可能无法写入', '确认没有进程持有锁后再移开锁文件'],
     lockAging: ['这个锁未满 30 秒，保存都会被挡下', '30 秒后再试一次，下一次保存就会清掉它'],
+    lockUnreadable: ['这个锁未满 30 秒，保存都会被挡下', '等 30 秒，再运行 agent-board doctor --fix；下一次保存也会清掉它'],
     hooks: ['代理程序可能漏报进度', '检查列出的代理程序和错误码'],
     saves: ['无法保存进度', '检查共享锁后再试一次'],
     claude: ['桌面 Code 标签页可能被归为后台运行而隐藏', '将 Agent Board 更新至 0.26.0 或更新版本并重新打开会话'],

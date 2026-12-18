@@ -789,12 +789,15 @@ const main = () => {
     const isCurrent = version => typeof version === 'string' && !isNewer(least, version)
     // After a yes, a running Codex service as new as the board needs is part of the one line that says what was set up (#2146).
     if (isQuietWhenCurrent && plan.daemonVersion !== undefined && isCurrent(plan.daemonVersion)) return ''
+    // With no Codex service running, an updated Codex starts on its own version: nothing is said about restarting one (#2541).
+    if (isQuietWhenCurrent && plan.daemonAbsent === true && isCurrent(plan.codexVersion)) return ''
     const one = version => version === null ? words('codexUnnamed', { least }) : isCurrent(version) ? words('codexCurrent', { version, least }) : words('codexOld', { version, least })
     const { daemonVersion: daemon, codexVersion: version } = plan
     if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
     if (version === undefined || (version !== null && typeof version !== 'string')) return ''
-    // No daemon reached: a current program does not vouch for a service that may have started before the update.
-    return isCurrent(version) ? words('codexCurrentUnread', { version, least }) : one(version)
+    // No service running: the program's own version is the plain answer. A service that runs and could not be read is not vouched
+    // for by a current program: it may have started before the update (#2541).
+    return isCurrent(version) && plan.daemonAbsent !== true ? words('codexCurrentUnread', { version, least }) : one(version)
   }
   // After an apply that read Codex back, or the asking flow's yes, the version line is read again, read-only (--codex-version
   // lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on PATH (#2038).

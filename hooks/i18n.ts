@@ -590,6 +590,13 @@ export const ZH_TW = {
   archiveShownTooMany: (limit: number): string => `一次最多封存 ${limit} 個任務；請先縮小範圍（例如選一個專案），尚未封存任何任務。`,
   archiveShownTooLarge: '這次選的內容太多，無法一次封存；請先縮小範圍（例如選一個專案），尚未封存任何任務。',
   archiveRowStayed: (title: string, why: string): string => `「${title}」沒有封存：${why}`,
+  archiveAlongOpen: (titles: readonly string[]): string => {
+    const shown = titles.slice(0, 3).map(title => `「${title}」`).join('、')
+    const rest = titles.length - 3
+    return `${rest > 0 ? `${shown}等 ${titles.length} 個任務` : shown}還沒做完，已隨所屬的對話一起封存。`
+  },
+  archiveInLiveBlock: '它屬於一個還沒結束的對話；等那個對話結束後才能封存。',
+  archiveInBlock: '它和所屬對話的其他任務放在一起；封存那個對話，它就會一起移走。',
   tidyBulk: '批次封存',
   tidyStopped: '已停掉的對話',
   tidyAgent: '某個 agent',
@@ -1067,6 +1074,7 @@ export const ZH_TW = {
       times: (n: number): string => `${n} 次`,
       lockStuck: (ago: string): string => `被當機留下的鎖卡住了（${ago}）`,
       lockAging: '剛結束的程式留下了鎖',
+      lockUnreadable: '有個鎖讀不出是誰持有的，才剛留下不久',
       unavailable: '這項檢查沒能完成',
       hooks: (agent: string, times: string, ago: string): string => `${agent} 回報失敗 ${times}，最近一次是 ${ago}`,
       saves: (agent: string, times: string, ago: string): string => `${agent} 存進度失敗 ${times}，最近一次是 ${ago}`,
@@ -1100,6 +1108,7 @@ export const ZH_TW = {
         updatePlugin: '更新外掛：claude plugin update agent-board@agent-board',
         reopen: '執行 agent-board 重新開啟看板',
         wait: '30 秒後再執行一次 agent-board doctor',
+        waitFix: '等 30 秒，再執行 agent-board doctor --fix',
         recheck: '再執行一次 agent-board doctor',
         restart: '重開看板：先執行 agent-board --stop，再執行 agent-board',
         resend: '看板上顯示沒送到的訊息，就再送一次：agent-board',
@@ -1117,6 +1126,7 @@ export const ZH_TW = {
     unavailable: ['這裡若有問題不會顯示出來', '確認能讀取看板檔案或連線至執行中的伺服器'],
     lock: ['看板可能無法寫入', '確認沒有程序持有鎖後再移開鎖檔'],
     lockAging: ['這個鎖未滿 30 秒，存檔都會被擋下', '30 秒後再試一次，下一次存檔就會清掉它'],
+    lockUnreadable: ['這個鎖未滿 30 秒，存檔都會被擋下', '等 30 秒，再執行 agent-board doctor --fix；下一次存檔也會清掉它'],
     hooks: ['代理程式可能漏報進度', '檢查列出的代理程式和錯誤碼'],
     saves: ['無法儲存進度', '檢查共用鎖後再試一次'],
     claude: ['桌面 Code 分頁可能被歸為背景執行而隱藏', '將 Agent Board 更新至 0.26.0 或更新版本並重新開啟工作階段'],

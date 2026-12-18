@@ -743,13 +743,18 @@ test('--fix never moves a lock whose owner is alive', t => {
   assert.deepEqual(snapshot(f.home), before)
 })
 
+// A lock younger than the stale time is left whoever may hold it, as the writers leave it, and doctor now says so as a problem
+// that fixes itself in 30 seconds, not as OK (#2543).
 test('--fix leaves a lock younger than the stale time', t => {
   const f = fixture(t)
   writeFileSync(f.lock, Buffer.alloc(92))
   const before = snapshot(f.home)
-  const result = fixJson(f.doctor('--fix', '--json'), 0)
-  assert.ok(result.checks.some(check => check.check === 'lock' && check.owner === 'unreadable' && check.ageMs < 30_000))
+  const result = fixJson(f.doctor('--fix', '--json'), 1)
+  assert.ok(result.checks.some(check => check.check === 'lock' && check.owner === 'unreadable' && check.ageMs < 30_000 && check.code === 'LOCK_UNREADABLE'))
   assert.deepEqual(result.repairs.planned, [])
+  assert.deepEqual(result.repairs.results, [])
+  assert.deepEqual(result.repairs.notRepaired.map(item => item.code), ['LOCK_UNREADABLE'])
+  assert.equal(result.probe.status, 'notRun')
   assert.deepEqual(snapshot(f.home), before)
 })
 
@@ -777,6 +782,48 @@ test('a report that meets a just-ended program\'s lock says to wait, and doctor 
   assert.match(plain.stdout, /^Shared lock: a program that just ended left it behind — .* — Next: run agent-board doctor again in 30 seconds$/m)
   // Doctor waits like the writers do: a lock this young is never moved, whoever made it.
   assert.equal(readFileSync(f.lock, 'utf8'), record)
+})
+
+// #2543: a lock whose owner line was only half written (its writer stopped between creating the file and filling it in) is refused
+// by every save for 30 seconds, as a just-ended program's lock is. Doctor said OK Shared lock (owner unreadable) meanwhile.
+test('doctor does not call a half-written lock OK while saves are refused, and the step it names clears it (#2543)', async t => {
+  const f = fixture(t)
+  const half = owner(process.pid).slice(0, 24)
+  writeFileSync(f.lock, half)
+  const report = spawnSync(process.execPath, [f.script, '--report', '--agent', 'codex', '--lang', 'en'], {
+    cwd: f.home, env: { ...f.env, CODEX_THREAD_ID: 'a1b2c3d4-0000-4000-8000-000000002543' }, encoding: 'utf8', timeout: 15_000, windowsHide: true,
+    input: JSON.stringify({ title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }),
+  })
+  assert.equal(report.status, 1, report.stderr)
+  assert.match(report.stderr, /\(LOCK_BUSY\)/)
+  assert.equal(readFileSync(f.progress, 'utf8'), '## synthetic\n')
+  const lock = readChecks(f.doctor('--json'), 1).find(check => check.check === 'lock')
+  assert.equal(lock.owner, 'unreadable')
+  assert.ok(lock.ageMs < 30_000, `lock age ${lock.ageMs} ms`)
+  assert.equal(lock.status, 'finding')
+  assert.equal(lock.code, 'LOCK_UNREADABLE')
+  assert.match(lock.fix, /--fix/)
+  const [{ EN }, { ZH_TW }, { ZH_CN }] = await loadSources('../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const plain = f.doctor('--lang', lang)
+    assert.equal(plain.status, 1, plain.stderr)
+    assert.doesNotMatch(plain.stdout, /^OK (?:Shared lock|共用鎖|共享锁)/m)
+    const p = s.doctor.plain
+    const line = p.line(s.doctor.checks.lock, p.lockUnreadable, s.doctor.lockUnreadable[0], p.next(p.steps.waitFix))
+    assert.ok(plain.stdout.split('\n').includes(line), `${lang}: ${plain.stdout}`)
+  }
+  // Younger than the stale time, it is left whoever holds it: a writer between creating the lock and filling it in looks the same.
+  const young = fixJson(f.doctor('--fix', '--json'), 1)
+  assert.deepEqual(young.repairs.notRepaired.map(item => item.code), ['LOCK_UNREADABLE'])
+  assert.deepEqual(young.repairs.planned, [])
+  assert.equal(readFileSync(f.lock, 'utf8'), half)
+  assert.deepEqual(asides(f.lock), [])
+  // Thirty seconds later the step doctor named clears it, and the next save works.
+  utimesSync(f.lock, old, old)
+  const fixed = f.doctor('--fix')
+  assert.equal(fixed.status, 0, fixed.stderr)
+  assert.equal(existsSync(f.lock), false)
+  assert.equal(readChecks(f.doctor('--json'), 0).find(check => check.check === 'lock').status, 'ok')
 })
 
 test('--fix does not move a lock whose owner cannot be checked', t => {
