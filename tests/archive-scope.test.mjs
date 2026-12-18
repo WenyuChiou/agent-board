@@ -1145,6 +1145,41 @@ test('#2537: a journal save that keeps failing across a change of month still ho
   } finally { await board.close() }
 })
 
+// #2537, the day or month changes while the save keeps failing and the finished blocks stay in the file: a read finds only the
+// tasks finished today, yet none of the queued lines is let go, and every one is saved once the disk is free.
+const keptAcrossDays = async ({ finished, later, project = 'demo', title = n => `Bulk task ${n}`, journalName }) => {
+  const board = await startBoard('# Progress\n\n## demo\n### Hand kept\n- [ ] open\n', { faults: true, clock: true })
+  try {
+    board.setClock(Date.parse(finished))
+    board.lockJournal(true)
+    const settle = async () => { for (let seen = -1; seen !== board.journalFailures();) { seen = board.journalFailures(); await new Promise(done => setTimeout(done, 700)) } }
+    const blocks = `# Progress\n\n## ${project}\n${Array.from({ length: 230 }, (_, n) => bulkBlock(n).replace('2026-12-10T11:59:30Z', new Date(Date.parse(finished) - 30_000).toISOString().replace('.000Z', 'Z')).replace(`### Bulk task ${n}\n`, `### ${title(n)}\n`)).join('')}`
+    writeFileSync(board.path, blocks)
+    await bulkWait(() => board.journalFailures() > 0, 'the read that could not save', board)
+    await settle()
+    board.setClock(Date.parse(later))
+    const before = board.journalFailures()
+    writeFileSync(board.path, `${blocks}\n## other\n### Hand kept\n- [ ] open\n`)
+    await bulkWait(() => board.journalFailures() > before, 'the later read that could not save', board)
+    await settle()
+    assert.doesNotMatch(await boardWarning(board), /The step history is missing/)
+    board.lockJournal(false)
+    writeFileSync(board.path, `${blocks}\n## other\n### Hand kept\n- [ ] open again\n`)
+    const journal = join(board.dir, journalName)
+    await bulkWait(() => existsSync(journal) && bulkTasks(readFileSync(journal, 'utf8')).length >= 230, 'the journal to hold every task', board)
+    await new Promise(done => setTimeout(done, 1500))
+    const tasks = bulkTasks(readFileSync(journal, 'utf8'))
+    assert.equal(tasks.length, 230, 'a task is missing or saved twice')
+    assert.deepEqual([...new Set(tasks)].sort((a, b) => a - b), Array.from({ length: 230 }, (_, n) => n))
+    assert.doesNotMatch(await boardWarning(board), /The step history is missing/)
+  } finally { await board.close() }
+}
+test('#2537: finished tasks still in the file when the month changes during a failing save are all saved, none let go', { timeout: 280_000 }, () =>
+  keptAcrossDays({ finished: '2026-12-31T12:00:00Z', later: '2027-01-01T12:00:00Z', journalName: 'progress-journal-2026-12.md' }))
+// Names the journal rewrites (runs of spaces, a " · " inside, a project ending in " ·") still match their queued lines.
+test('#2537: finished tasks still in the file when the day changes during a failing save are all saved, names the journal rewrites included', { timeout: 280_000 }, () =>
+  keptAcrossDays({ finished: '2026-12-10T12:00:00Z', later: '2026-12-11T12:00:00Z', project: 'demo ·', title: n => `Bulk task ${n}  extra · part`, journalName: 'progress-journal-2026-12.md' }))
+
 // #2537, memory bound: queued lines whose block is gone are capped at 200 per file after a failed save, oldest first; the lines let go
 // are counted until the journal holds them.
 test('#2537: a journal save that keeps failing holds a bounded queue and the board says finished tasks are missing', { timeout: 280_000 }, async () => {

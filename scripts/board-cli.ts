@@ -387,12 +387,22 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
 let doneSaveError: BoardFileError | null = null
 const unsavedDone = new Map<string, { now: number; lines: string[] }>()
 // A save that keeps failing queues a new line for every distinct task the reads find, and a long run of failures must not grow
-// memory without end. Only after a failed save, and only queued lines whose block is gone (not found by that read), are capped:
-// past this many lines per file the oldest are let go. A line a read found is never let go, because the progress file bounds those.
+// memory without end. Only after a failed save, and only queued lines whose block is no longer in the progress file, are capped:
+// past this many lines per file the oldest are let go. A line whose finished block is still in the file, of any day, is never let
+// go, because the file bounds those; the queue keeps one line per task and day, so a block reported again adds none.
 // The lines let go are kept, bounded, in droppedDone until the journal holds them, so the warning counts only tasks still missing.
 const MAX_UNSAVED_DONE_LINES = 200
 const droppedDone = new Map<string, { now: number; lines: string[]; isMore: boolean }>()
 const journalKey = (entry: { at: string; project: string; task: string }): string => `${entry.at}\n${entry.project}\n${entry.task}`
+const firstPerKey = (lines: readonly string[]): string[] => {
+  const seen = new Set<string>()
+  return lines.filter(line => {
+    const [entry] = parseJournal(line)
+    if (entry === undefined || seen.has(journalKey(entry))) return false
+    seen.add(journalKey(entry))
+    return true
+  })
+}
 const unwrittenDoneLines = (lines: readonly string[], journal: string): string[] => {
   const written = new Set(parseJournal(journal).map(journalKey))
   return lines.filter(line => {
@@ -411,7 +421,7 @@ const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone:
     let unread: unknown = null
     try { journal = journalRaw(now) } catch (error) { unread = error }
     found = doneBlockLines(projects, journal, now, staleTimeoutMs(), gone)
-    if (found.length > 0) unsavedDone.set(file, { now, lines: [...new Set([...(unsavedDone.get(file)?.lines ?? []), ...found])] })
+    if (found.length > 0) unsavedDone.set(file, { now, lines: firstPerKey([...(unsavedDone.get(file)?.lines ?? []), ...found]) })
     if (unread !== null) throw unread
     for (const [target, held] of [...unsavedDone]) {
       rewrite(partOf(target), past => {
@@ -429,9 +439,23 @@ const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone:
     // The board still counts the task through journalToday and tries again on the next read, with the lines it found kept; the warning says the history is not saved.
     doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
     // Every month's queue is capped, not only this month's: the save that failed can be the retry of an earlier month's journal.
-    const still = new Set(found)
+    // A line is held while its finished block is still in the file, whatever day it finished: a read finds only today's (#2537).
+    // Its key is built the way the line is, so a name the journal rewrites still matches.
+    const present = new Set<string>()
+    for (const project of projects) {
+      for (const task of project.tasks) {
+        const updated = task.auto?.state === 'done' ? task.auto.updated : undefined
+        if (updated === undefined || !Number.isFinite(updated) || updated <= 0 || updated > now) continue
+        const [entry] = parseJournal(journalLine({ project: project.name || s.uncategorized, task: task.title || s.unnamed, step: '-' }, updated, s))
+        if (entry !== undefined) present.add(journalKey(entry))
+      }
+    }
+    const isHeld = (line: string): boolean => {
+      const [entry] = parseJournal(line)
+      return entry !== undefined && present.has(journalKey(entry))
+    }
     for (const [target, held] of [...unsavedDone]) {
-      const old = held.lines.filter(line => !still.has(line))
+      const old = held.lines.filter(line => !isHeld(line))
       if (old.length <= MAX_UNSAVED_DONE_LINES) continue
       const out = new Set(old.slice(0, old.length - MAX_UNSAVED_DONE_LINES))
       unsavedDone.set(target, { now: held.now, lines: held.lines.filter(line => !out.has(line)) })
