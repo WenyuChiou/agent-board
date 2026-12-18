@@ -3002,6 +3002,22 @@ const setupErrorCases = async check => {
   })
 }
 
+// A setup record that is a folder, this agent's or another's, stops setup before it writes anything, and the line names that
+// record and the step that helps, in every language (#2540).
+test('a setup record that is a folder stops setup in every language, names the record and changes nothing (#2540)', async () => {
+  for (const [record, isOther] of [['install-codex.json', false], ['install-deepseek.json', true]]) await fixture(f => {
+    if (isOther) assert.equal(f.install('--apply').status, 0)
+    mkdirSync(join(f.root, record), { recursive: true })
+    const before = homeSnapshot(f.home)
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const result = f.install('--agent', 'codex', '--lang', lang, '--apply')
+      assert.equal(result.status, 1, `${record} ${lang}: ${result.stderr}`)
+      assert.equal(result.stderr.trimEnd(), s.setupErrorRecordFolder(record), `${record} ${lang}`)
+      assert.deepEqual(homeSnapshot(f.home), before, `${record} ${lang}: setup changed a file`)
+    }
+  })
+})
+
 test('every setup error is one sentence with one next step', async () => {
   await setupErrorCases((f, run, expected) => {
     const result = run()
