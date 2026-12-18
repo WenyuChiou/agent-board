@@ -1909,14 +1909,19 @@ test('a served model failure reports its HTTP status and note before questions a
   }
 })
 
+// `now`: a number freezes the board's clock there; `{ from }` starts it there and lets it run on, so a test that waits on the
+// server's own timers does not depend on the hour it runs (#2553). The fixture's times come from the same clock.
 const page = async (more = '', env = {}, serveArgs = [], now, source = BOARD_SCRIPT, setup, cwd) => {
+  const clockFrom = typeof now === 'object' && now !== null ? now.from : undefined
+  const startedAt = Date.now()
+  const clock = () => clockFrom === undefined ? Date.now() : clockFrom + (Date.now() - startedAt)
   const dir = mkdtempSync(join(tmpdir(), 'board-serve-'))
   const work = join(dir, 'api-gateway')
   mkdirSync(work)
   const run = join(dir, 'run')
   mkdirSync(run, { mode: 0o700 })
   const path = join(dir, 'progress.md')
-  const recent = new Date((now ?? Date.now()) - 10 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const recent = new Date((clockFrom ?? now ?? Date.now()) - 10 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
   writeFileSync(path, `# Progress
 
 ## api-gateway
@@ -1944,7 +1949,7 @@ writeFileSync(${JSON.stringify(join(dir, 'grok-ran.json'))}, JSON.stringify({ ar
 setTimeout(() => process.stdout.write('Redis it is; wiring it up now.\\n'), 1000)
 `)
   const script = join(dir, 'agent-board.mjs')
-  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\n${now === undefined ? '' : `Date.now = () => ${now}\n`}${source}`)
+  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\n${now === undefined ? '' : clockFrom === undefined ? `Date.now = () => ${now}\n` : `{ const real = Date.now, t0 = real(); Date.now = () => ${clockFrom} + (real() - t0) }\n`}${source}`)
   setup?.(dir, path)
   const child = spawn(process.execPath, [script, '--serve-child', ...serveArgs], {
     cwd,
@@ -2000,7 +2005,7 @@ setTimeout(() => process.stdout.write('Redis it is; wiring it up now.\\n'), 1000
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     return code
   }
-  return { dir, path, url, port, token, call, rows, rowOf, keyOf, close, exited, stderr: () => stderr, served: servedAt(run, path) }
+  return { dir, path, url, port, token, call, rows, rowOf, keyOf, close, exited, clock, stderr: () => stderr, served: servedAt(run, path) }
 }
 
 test('the page archives an ended same-prefix peer and leaves the other session on the board', { timeout: 30_000 }, async () => {
@@ -11252,7 +11257,9 @@ test('question companion polls reuse filename validation until a listed name lea
 })
 
 test('serve: with no page open, a finished task on disk when the server starts, and one written later, reach the journal before a newer report replaces them (#2529)', async () => {
-  const board = await page()
+  // The board's clock starts at local midday and runs on, and stamps the fixture too, so a run in the first ten minutes after
+  // midnight does not put the finished task on yesterday, which the journal does not take (#2553).
+  const board = await page('', {}, [], { from: new Date().setHours(12, 0, 0, 0) })
   try {
     // No page request is made: only the server's own keep timer reads the board.
     // Only a saved journal counts: the server writes a temporary file first and renames it (Codex round 12 note).
@@ -11267,7 +11274,7 @@ test('serve: with no page open, a finished task on disk when the server starts, 
     // Read once the server's 12 s settling wait has passed, not at once.
     await until('Fix the broken links', 'the finished task on disk at start reached the journal', 300)
     const before = readFileSync(board.path, 'utf8')
-    const recent = new Date(Date.now() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const recent = new Date(board.clock() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
     writeFileSync(board.path, `${before}\n## release-notes\n<!-- auto session=d4e5f6a7 agent=codex state=done updated=${recent} -->\n### Write the notes\n- [x] Draft them\n<!-- /auto session=d4e5f6a7 -->\n`)
     await until('Write the notes', 'a finished task written later reached the journal')
     // The newer report that replaces it leaves the journal as it was.
