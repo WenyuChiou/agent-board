@@ -1901,7 +1901,7 @@ syncBuiltinESMExports()
   return { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }
 }
 
-test("a second connect after the one that updated setup's script, which is also the plugin's board file, writes nothing and warns of nothing", () => withSetup('codex', ({ f, env, recordFile }) => {
+test("a second connect after the one that updated setup's script, which is also the plugin's board file, writes nothing to the script or the records and names the script as preserved", () => withSetup('codex', ({ f, env, recordFile }) => {
   const { script, current, head } = setupBoard(f)
   const old = head + taggedBoard(...SETUP_0_25_1)
   const record = JSON.parse(readFileSync(recordFile, 'utf8'))
@@ -1917,8 +1917,9 @@ test("a second connect after the one that updated setup's script, which is also 
   const second = connectInSetup(f, env, 'connect', renameCount(f, 'second', script, log))
   assert.equal(existsSync(log), false, 'no write over the script')
   assert.deepEqual(settled(), before, "setup's folder is as it was, the script and the record included")
-  assert.deepEqual(second.result.problems.filter(problem => problem.args?.some(arg => arg === script || arg === recordFile)), [], 'no line names the script or the record')
-  assert.deepEqual(second.result.problems, [], 'no line at all')
+  assert.deepEqual(second.result.problems.filter(problem => problem.args?.some(arg => arg === recordFile)), [], 'no line names the record')
+  // As on main: the plugin takes setup's script for a board file that is not ours and names it as preserved (#2538 follows up).
+  assert.deepEqual(second.result.problems.filter(problem => problem.args?.some(arg => arg === script)).map(problem => problem.key), [`preserved:${script}`])
 }))
 
 test("after a connect that updated setup's script, which is also the plugin's board file, the plugin's removal leaves it and its record, and setup's removal takes it", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
