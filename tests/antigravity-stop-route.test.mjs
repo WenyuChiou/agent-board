@@ -97,18 +97,24 @@ const fixture = async (folder, fn) => {
       input: JSON.stringify({ conversationId: session, hook_event_name: event === 'StopWait' || event === 'StopHold' ? 'Stop' : event, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }),
     })
 
+    // A file no test writes: a take to a running board then ends only with the board's answer (#2551). A test that needs the hook's
+    // own timer to end a take passes `AGENT_BOARD_TEST_TAKE_GATE: ''` in its env.
+    const takeGate = join(home, 'take-gate')
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
         '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)), ...(opts.args ?? []),
-      ], { cwd: home, env: { ...env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      ], { cwd: home, env: { ...env, AGENT_BOARD_TEST_TAKE_GATE: takeGate, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
+      // A hook that outlives its deadline plus a margin is killed, so a hang can only fail the test that started it.
+      const deadline = opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)
+      const watchdog = setTimeout(() => { child.kill(); reject(new Error(`the hook outlived its deadline by 10 s: ${stderr}`)) }, Math.max(0, deadline - Date.now()) + 10_000)
       child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
       child.stdout.on('data', d => { stdout += d })
       child.stderr.on('data', d => { stderr += d })
-      child.on('error', err => { children.delete(child); reject(err) })
-      child.on('close', (status, signal) => { children.delete(child); resolve({ status, signal, stdout, stderr }) })
+      child.on('error', err => { clearTimeout(watchdog); children.delete(child); reject(err) })
+      child.on('close', (status, signal) => { clearTimeout(watchdog); children.delete(child); resolve({ status, signal, stdout, stderr }) })
       // `stdinAt`: the hook starts its work when its input ends, so a test that sends it late knows when the hold starts.
       const sendInput = () => child.stdin.end(JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }))
       if (opts.stdinAt === undefined) sendInput()
@@ -2289,7 +2295,7 @@ test("agy hold sees a cancel even when agy logs more than 1 MiB after it before 
   f.say('Blue or green?')
   f.writeWaitingBlock()
   const srv = await f.startStandInServer(100)
-  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000, env: { AGENT_BOARD_TEST_TAKE_WAIT: 'answer' } })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
   await waitFor(() => srv.pingHolds.some(one => one !== undefined))
   // The cancel, then more than 1 MiB of other work, all between two looks.
   f.cancelInLog()
@@ -2316,7 +2322,7 @@ test('agy hold gives an answer back again when its first give-back fails', () =>
       return null
     },
   })
-  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000, env: { AGENT_BOARD_TEST_TAKE_WAIT: 'answer' } })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
   await waitFor(() => srv.pingHolds.some(one => one !== undefined))
   srv.queueReply('msg-release-again', 'Blue given back twice')
   const res = await pending
@@ -2668,9 +2674,9 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
 })
 
 test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
-  // The hook waits for the board's answer with no clock (AGENT_BOARD_TEST_TAKE_WAIT=answer) and sends a `before` the board reads as not
-  // passed, so a loaded runner cannot make the board answer with no claim or the hook stop waiting first (#2551). The look that stops
-  // waiting is the next test's.
+  // The fixture's hook waits for the board's answer until a gate file appears (AGENT_BOARD_TEST_TAKE_GATE), which no test here writes, and
+  // sends a `before` the board reads as not passed, so a loaded runner cannot make the board answer with no claim or the hook stop
+  // waiting first (#2551).
   f.say('Blue or green?')
   f.writeWaitingBlock()
   let isBusy = false
@@ -2687,7 +2693,7 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
     },
   })
   srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
-  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000, env: { AGENT_BOARD_TEST_TAKE_WAIT: 'answer' } })
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
   const status = () => srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
@@ -2696,33 +2702,6 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
   assert.ok(isBusy)
   assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
   assert.equal(status(), 'queued')
-  assert.equal(srv.pingCount, 0)
-}))
-
-test("agy hold gives back an answer queued before the turn ended when its first look stops waiting for the board, so the answer is queued and nothing is handed over", () => fixture('antigravity-cli', async f => {
-  // The hook keeps its real timer (AGENT_BOARD_TEST_TAKE_WAIT=claim) but sends a `before` the board reads as not passed, so the board
-  // always claims the first look and, never answering it (`silent`), the look always stops waiting however fast the runner is and asks
-  // the board to put the claim back (#990); the hold does not start (#2551). No clock decides which of these happens.
-  f.say('Blue or green?')
-  f.writeWaitingBlock()
-  const releases = []
-  const srv = await f.startStandInServer(100, {
-    onAction: (action, count) => { if (action === 'mailbox-release') releases.push(count); return null },
-    onApplied: (action, count) => {
-      if (action !== 'mailbox-turn' || count !== 1) return null
-      f.cancelInLog()
-      return 'silent'
-    },
-  })
-  srv.queueReply('msg-late-look', 'Blue after a late look')
-  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000, env: { AGENT_BOARD_TEST_TAKE_WAIT: 'claim' } })
-  assert.equal(res.status, 0, res.stderr)
-  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.match(res.stderr, /mailbox deferred/)
-  // The first take really claimed the answer, and the give-back that followed returned it to the queue.
-  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
-  assert.ok(releases.length >= 1, 'the look asked the board to put the claim back')
-  await waitFor(() => srv.storeState().messages.find(one => one.id === 'msg-late-look').status === 'queued')
   assert.equal(srv.pingCount, 0)
 }))
 

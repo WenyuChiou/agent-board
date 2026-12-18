@@ -742,13 +742,10 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
       throw error
     }
   }
-  // Only a test process (it sets AGENT_BOARD_TEST_PID) may take the clock out of a take's wait for a running board, so a test
-  // shows what the hook does with the board's answer however slow the runner is (#2551): `answer` ends the wait only when the
-  // board answers, `claim` keeps the real timer; both send a `before` the board never sees as passed.
-  const takeWaitMode = ((): 'answer' | 'claim' | undefined => {
-    const mode = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_TAKE_WAIT : undefined
-    return mode === 'answer' || mode === 'claim' ? mode : undefined
-  })()
+  // Only a test process (it sets AGENT_BOARD_TEST_PID) may name a file that ends a take's wait for a running board: the take
+  // stops waiting when the file appears, not after the wait, and sends a `before` the board never reads as passed, so a test
+  // that never writes it shows what the hook does with the board's answer however slow the runner is (#2551).
+  const takeGate = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_TAKE_GATE || undefined : undefined
   const call = async (action: string, body: Record<string, unknown>, now: number): Promise<Record<string, unknown>> => {
     hasDeferred = false
     lastError = null
@@ -819,11 +816,12 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
             })
             res.on('error', error => { if (isEndedHere) return; clearTimeout(timer); isCutOff = true; hasTransportError = true; fail(error) })
           })
-          const timer = takeWaitMode === 'answer' && action === 'mailbox-turn' ? undefined : setTimeout(endHere, wait)
+          const isGated = takeGate !== undefined && action === 'mailbox-turn'
+          const timer = isGated ? setInterval(() => { if (existsSync(takeGate)) endHere() }, 10) : setTimeout(endHere, wait)
           // Only the timer above is a timeout; any other transport failure keeps its own code (ECONNREFUSED, ECONNRESET).
           // A refused connection never reached the board, so it claimed nothing to hand back.
           req.on('error', error => { if (isEndedHere) return; clearTimeout(timer); isCutOff = (error as NodeJS.ErrnoException).code !== 'ECONNREFUSED'; hasTransportError = true; fail(error) })
-          req.end(JSON.stringify(action === 'mailbox-turn' ? { ...body, before: takeWaitMode === undefined ? started + wait : Number.MAX_SAFE_INTEGER } : body))
+          req.end(JSON.stringify(action === 'mailbox-turn' ? { ...body, before: isGated ? Number.MAX_SAFE_INTEGER : started + wait } : body))
         })
       }
       // Only a running board claims after the hook stopped waiting; the store is written by the hook itself.
