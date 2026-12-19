@@ -12,6 +12,7 @@ import {
   FILE,
   GROK_STOP,
   INBOX,
+  LIVE_SCRIPT,
   NODE_MIN,
   PANE,
   PROPS,
@@ -32,6 +33,7 @@ import {
   grokHook,
   hasOwnConnectData,
   here,
+  installedBoard,
   isSetupState,
   nativeState,
   openclawPlugin,
@@ -47,6 +49,10 @@ import {
   type ConnectState,
   type World,
 } from './pane-helpers'
+import type { On } from 'claude-code'
+import type { MockClock } from 'claude-code/testing'
+import { boardRun } from '../hooks/board-commands'
+import { addressFileName, addressKey } from '../hooks/receiver'
 
 
 
@@ -1641,3 +1647,334 @@ for (const failure of ['read', 'write'] as const) {
     expect(pendingQuestionEntries(world)).toEqual([])
   })
 }
+
+// /agent-board against a board that is already running (#2154): a window whose copy of the plugin
+// file is not the one on disk opens it when it proves it is this progress file's board.
+const BOARD = 'http://127.0.0.1:4100'
+const BOARD_ADDRESS = `/home/me/.cache/agent-board/${addressFileName(addressKey(FILE) ?? '')}`
+const LINK = `${BOARD}/open/code-1`
+const OLD_BOARD = `${installedBoard()}\n// the plugin file, updated outside this window`
+const INSTALL = `${EN.livePageFallback}\n${EN.livePageNeedsInstall}\n${EN.livePageCommand(boardRun(LIVE_SCRIPT, ['--serve']))}`
+const PROVEN: BoardAnswer = { status: 200, json: { path: FILE, version: '0.26.0', pageAgo: null, pageHeardAgo: null, wantsKeyedPage: false } }
+const OPENED: BoardAnswer = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: true } }
+const UNDER_WAY: BoardAnswer = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: false } }
+const PAGE_OPEN: BoardAnswer = { status: 200, json: { path: FILE, pageAgo: null, pageHeardAgo: 2000, wantsKeyedPage: false } }
+const NO_WINDOW: BoardAnswer = { status: 200, json: { isOpen: false, hasTried: false, isRedeemed: false } }
+type BoardAnswer = { status: number; json?: unknown; text?: string } | 'silent' | 'refused'
+type Asked = { route: string; method: unknown; headers: Record<string, string>; body: Record<string, unknown> | null }
+
+// The running board's answers, in order; the last one repeats. Every request to it is kept.
+// `watch` goes between the test and the engine, as the host lets each event be handled once: it sees
+// every process run and shows the address file as a link when a test says so.
+const runningBoard = () => {
+  const left: Record<string, BoardAnswer[]> = { ping: [PROVEN], 'open-link': [{ status: 200, json: { url: LINK } }], open: [OPENED] }
+  const asked: Asked[] = []
+  const processes: string[][] = []
+  const state = { isLinked: false }
+  const watch = (on: On): On => ((...args: Parameters<On>) => {
+    const callback = args.at(-1)
+    if (typeof callback !== 'function') return Reflect.apply(on, undefined, args)
+    if (args[0] === 'fs.stat') {
+      return on('fs.stat', ($, e, next) => state.isLinked && e.path.replace(/^[A-Za-z]:\\/, '/').replace(/\\/g, '/') === BOARD_ADDRESS
+        ? { value: { kind: 'file' as const, size: 1, mtimeMs: 1, isLink: true } }
+        : Reflect.apply(callback, undefined, [$, e, next]))
+    }
+    if (args[0] === 'process.run') {
+      return on('process.run', ($, e, next) => {
+        processes.push([...e.argv])
+        return Reflect.apply(callback, undefined, [$, e, next])
+      })
+    }
+    return Reflect.apply(on, undefined, args)
+  }) as On
+  const serve = (on: On, world: World): void => {
+    world.isAddressOwn ??= true
+    world.files.set(BOARD_ADDRESS, JSON.stringify({ pid: 77, port: 4100, url: `${BOARD}/?t=tok`, path: FILE, built: '' }))
+    on('http.fetch', ($, e) => {
+      const route = new URL(e.url).pathname.replace(/^\/api\//, '')
+      const list = left[route]
+      if (!e.url.startsWith(BOARD) || list === undefined) return { value: { status: 200, ok: true, headers: {}, text: '{}' } }
+      asked.push({ route, method: e.init?.method, headers: (e.init?.headers ?? {}) as Record<string, string>, body: e.init?.body === undefined ? null : JSON.parse(String(e.init.body)) as Record<string, unknown> })
+      const answer = list.length > 1 ? list.shift()! : list[0]!
+      if (answer === 'silent') return new Promise<never>(() => undefined)
+      if (answer === 'refused') return { deny: 'ECONNREFUSED' }
+      return { value: { status: answer.status, ok: answer.status < 300, headers: {}, text: answer.text ?? JSON.stringify(answer.json ?? {}) } }
+    })
+  }
+  return { left, asked, processes, state, watch, serve, routes: () => asked.map(one => one.route) }
+}
+
+// A session in a window whose plugin file on disk is not its own, with a board running.
+const openedWith = async ($: Parameters<Parameters<typeof test>[1]>[0], on: On, extra: Partial<World> = {}) => {
+  const world: World = {
+    files: new Map([[FILE, '## demo\n### Synthetic task\n- [ ] Continue\n'], [LIVE_SCRIPT, OLD_BOARD]]),
+    mtime: 1, hasTasks: true, ran: [], liveCalls: [],
+    store: { autoConnectOff: true, lang: 'en', inboxDone: {} },
+    ...extra,
+  }
+  const board = runningBoard()
+  const clock = engineBeneath(board.watch(on), world)
+  board.serve(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  return { world, clock, board }
+}
+
+// Runs the clock on until the work settles, for a board that does not answer in time.
+const settleWith = async <T,>(clock: MockClock, work: Promise<T>): Promise<T> => {
+  let isDone = false
+  work.then(() => { isDone = true }, () => { isDone = true })
+  for (let tick = 0; tick < 60 && !isDone; tick += 1) await clock.advance(1000)
+  return work
+}
+
+const BOARD_COMMAND = { ...TIDY, command: 'agent-board', args: '' }
+
+// The script on disk is never run on the new path.
+const scriptNeverRun = (world: World, board: { processes: string[][] }): void => {
+  expect(world.liveCalls).toEqual([])
+  expect(board.processes.some(argv => argv.includes(LIVE_SCRIPT))).toBe(false)
+}
+
+test('a window with an older copy of the script opens the board that is running', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(EN.boardPageWindowOpened)
+  expect(result.text).not.toContain(EN.livePageNeedsInstall)
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open'])
+  expect(board.asked[0]?.method).toBe('GET')
+  expect(board.asked[1]?.body).toEqual({})
+  expect(board.asked[2]?.body).toEqual({ asApp: true, waitRedeem: true, skipIfLaunching: true })
+  expect(board.asked.every(one => one.headers['x-board-token'] === 'tok' && one.headers.origin === undefined && one.headers.Origin === undefined)).toBe(true)
+  scriptNeverRun(world, board)
+})
+
+test('an install is asked for only when no verified board is running', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  // A board that proves itself runs: no install line.
+  expect((await $.command.run(BOARD_COMMAND)).text).toBe(EN.boardPageWindowOpened)
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open'])
+  // None: the install, and not one request goes to a loopback address.
+  board.asked.length = 0
+  world.files.delete(BOARD_ADDRESS)
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(INSTALL)
+  expect(board.asked).toEqual([])
+  scriptNeverRun(world, board)
+})
+
+test('a window whose script is its own still starts a board when none is running', async ($, on) => {
+  const url = 'http://127.0.0.1:34567/open/synthetic-own-board'
+  const { world, board } = await openedWith($, on, { liveOutput: `${EN.serveAt(url)}\n` })
+  world.files.set(LIVE_SCRIPT, installedBoard())
+  world.files.delete(BOARD_ADDRESS)
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(`${EN.boardPageOpened}\n<${url}>`)
+  expect(world.liveCalls).toHaveLength(1)
+  expect(board.processes.some(argv => argv.includes(LIVE_SCRIPT))).toBe(true)
+  expect(board.asked).toEqual([])
+})
+
+test('an upgrade under way is waited for only when no running board is proven', { options: { autoConnect: true } }, async ($, on) => {
+  const old = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: FILE, lang: 'en' })}\n${RELEASE_0_20_5.board}`
+  let reached!: () => void
+  let release!: () => void
+  let armed!: () => void
+  const waiting = new Promise<void>(done => { reached = done })
+  const held = new Promise<void>(done => { release = done })
+  const timer = new Promise<void>(done => { armed = done })
+  const world: World = { files: new Map([[FILE, '## demo\n### Synthetic task\n- [ ] Continue\n'], [LIVE_SCRIPT, old]]), mtime: 1, hasTasks: true, ran: [], liveCalls: [], workerGate: { reached, release: held }, paneReason: 'no attached surface places panes (desktop)', store: { inboxDone: {}, lang: 'en' } }
+  let isObserving = false
+  const clockOn = ((...args: Parameters<On>) => {
+    const callback = args.at(-1)
+    if (args[0] !== 'clock.after' || typeof callback !== 'function') return Reflect.apply(on, undefined, args)
+    return on('clock.after', ($, event, next) => {
+      const result = Reflect.apply(callback, undefined, [$, event, next])
+      if (isObserving && event.ms === 5000) armed()
+      return result
+    })
+  }) as On
+  const board = runningBoard()
+  const clock = engineBeneath(board.watch(clockOn), world)
+  outside(on, world)
+  board.serve(on, world)
+  try {
+    await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+    await waiting
+    // A board that proves itself opens at once, with the upgrade still held.
+    isObserving = true
+    const proven = await $.command.run(BOARD_COMMAND)
+    expect(proven.text).toBe(EN.boardPageWindowOpened)
+    expect(world.files.get(LIVE_SCRIPT)).toBe(old)
+    scriptNeverRun(world, board)
+    // With none proven, the window waits its 5 s and looks again, and the script on disk is not run.
+    world.files.delete(BOARD_ADDRESS)
+    const opening = $.command.run(BOARD_COMMAND)
+    expect(await Promise.race([timer.then(() => true), opening.then(() => false)])).toBe(true)
+    await clock.advance(5000)
+    expect((await opening).text).toBe(INSTALL)
+    expect(world.files.get(LIVE_SCRIPT)).toBe(old)
+    scriptNeverRun(world, board)
+  } finally {
+    release()
+    await settledSetup($, world)
+  }
+})
+
+test('a running board that cannot prove it is this progress file\'s board is not opened', async ($, on) => {
+  const { world, clock, board } = await openedWith($, on)
+  const own = world.files.get(BOARD_ADDRESS)!
+  const other = '/home/me/other/progress.md'
+  // What each leaves of the three steps: the address file, the ping, the ping's path.
+  const cases: Array<[string, () => void, string[]]> = [
+    ['an address file that is a link', () => { board.state.isLinked = true }, []],
+    ['an address file naming another progress file', () => { world.files.set(BOARD_ADDRESS, JSON.stringify({ ...JSON.parse(own), path: other })) }, []],
+    ['a ping that is silent for 1.5 s', () => { board.left.ping = ['silent'] }, ['ping']],
+    ['a ping refused with 403', () => { board.left.ping = [{ status: 403, json: {} }] }, ['ping']],
+    ['a ping that is not JSON', () => { board.left.ping = [{ status: 200, text: '<html>' }] }, ['ping']],
+    ['a ping naming another path', () => { board.left.ping = [{ status: 200, json: { path: other } }] }, ['ping']],
+    ['a ping with no path', () => { board.left.ping = [{ status: 200, json: {} }] }, ['ping']],
+    ['a ping with an empty path', () => { board.left.ping = [{ status: 200, json: { path: '' } }] }, ['ping']],
+    ['a ping with a relative path', () => { board.left.ping = [{ status: 200, json: { path: 'progress.md' } }] }, ['ping']],
+  ]
+  for (const [why, change, routes] of cases) {
+    board.asked.length = 0
+    change()
+    const result = await settleWith(clock, $.command.run(BOARD_COMMAND))
+    expect(result.text, why).toBe(INSTALL)
+    expect(board.routes(), why).toEqual(routes)
+    scriptNeverRun(world, board)
+    board.state.isLinked = false
+    world.files.set(BOARD_ADDRESS, own)
+    board.left.ping = [PROVEN]
+  }
+})
+
+test('a board that stops after its proof asks for the install and shows no link', async ($, on) => {
+  const { world, clock, board } = await openedWith($, on)
+  // It stops, or comes back on another port: the same origin no longer answers.
+  for (const link of ['refused', 'silent'] as const) {
+    board.asked.length = 0
+    board.left.ping = [PROVEN, 'refused']
+    board.left['open-link'] = [link]
+    const result = await settleWith(clock, $.command.run(BOARD_COMMAND))
+    expect(result.text, link).toBe(INSTALL)
+    expect(result.text).not.toContain('/open/')
+    expect(board.routes(), link).toEqual(['ping', 'open-link', 'ping'])
+    scriptNeverRun(world, board)
+  }
+})
+
+test('a one-use link on another port is refused', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  board.left['open-link'] = [{ status: 200, json: { url: 'http://127.0.0.1:4999/open/code-9' } }]
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(EN.serveBusy)
+  expect(result.text).not.toContain('4999')
+  expect(board.routes()).toEqual(['ping', 'open-link'])
+  scriptNeverRun(world, board)
+})
+
+test('a board from before one-use links is kept and says it has no link', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  board.left['open-link'] = [{ status: 404, json: {} }]
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(EN.serveKeptNoLink)
+  expect(result.text).not.toContain(EN.livePageNeedsInstall)
+  expect(board.routes()).toEqual(['ping', 'open-link'])
+  scriptNeverRun(world, board)
+})
+
+test('a page already open gets the already-open link and no open request', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  board.left.ping = [PAGE_OPEN]
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(`${EN.boardPageOpened}\n${EN.boardPageAlreadyOpenLink(`<${LINK}>`)}`)
+  expect(board.routes()).toEqual(['ping', 'open-link'])
+  scriptNeverRun(world, board)
+})
+
+test('an open page that cannot answer approvals asks the board for one that can', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  board.left.ping = [{ status: 200, json: { path: FILE, pageAgo: null, pageHeardAgo: 2000, wantsKeyedPage: true } }]
+  board.left.open = [NO_WINDOW]
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(`${EN.boardPageOpened}\n${EN.boardPageAlreadyOpenLink(`<${LINK}>`)}`)
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open'])
+  scriptNeverRun(world, board)
+})
+
+test('a launch already under way gets the link and no second window', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  board.left.open = [UNDER_WAY]
+  const result = await $.command.run(BOARD_COMMAND)
+  expect(result.text).toBe(`${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${LINK}>`)}`)
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open'])
+  scriptNeverRun(world, board)
+})
+
+test('two windows asking at once each send one open request that a launch under way may skip', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  board.left['open-link'] = [{ status: 200, json: { url: `${BOARD}/open/code-1` } }, { status: 200, json: { url: `${BOARD}/open/code-2` } }]
+  board.left.open = [OPENED, UNDER_WAY]
+  const texts = (await Promise.all([$.command.run(BOARD_COMMAND), $.command.run(BOARD_COMMAND)])).map(one => one.text)
+  const opens = board.asked.filter(one => one.route === 'open')
+  expect(opens).toHaveLength(2)
+  expect(opens.every(one => one.body?.skipIfLaunching === true)).toBe(true)
+  expect(texts.filter(text => text === EN.boardPageWindowOpened)).toHaveLength(1)
+  const other = texts.find(text => text !== EN.boardPageWindowOpened)
+  expect([1, 2].map(code => `${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${BOARD}/open/code-${code}>`)}`)).toContain(other)
+  scriptNeverRun(world, board)
+})
+
+test('an open request with no answer is proved again before a link is shown', async ($, on) => {
+  const { world, clock, board } = await openedWith($, on)
+  // Still proven: the link, and no second open request.
+  board.left.open = ['silent']
+  board.left.ping = [PROVEN, PROVEN]
+  const still = await settleWith(clock, $.command.run(BOARD_COMMAND))
+  expect(still.text).toBe(`${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${LINK}>`)}`)
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open', 'ping'])
+  // Stopped: the install, and the link is not shown.
+  board.asked.length = 0
+  board.left.ping = [PROVEN, 'refused']
+  const stopped = await settleWith(clock, $.command.run(BOARD_COMMAND))
+  expect(stopped.text).toBe(INSTALL)
+  expect(stopped.text).not.toContain('/open/')
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open', 'ping'])
+  scriptNeverRun(world, board)
+})
+
+test('a window that was not asked to open shows the link and asks the board for no window', async ($, on) => {
+  const { world, board } = await openedWith($, on, { paneReason: 'no attached surface places panes (desktop)' })
+  // Not an explicit open: /progress with no word.
+  const quiet = await $.command.run({ ...TIDY, args: '' })
+  expect(quiet.text).toBe(`${EN.livePageOpened}\n<${LINK}>`)
+  expect(board.routes()).toEqual(['ping', 'open-link'])
+  scriptNeverRun(world, board)
+})
+
+test('a window over SSH shows the link and asks the board for no window', async ($, on) => {
+  const { world, board } = await openedWith($, on, { env: { HOME: '/home/me', LANG: 'en_US.UTF-8', SSH_CONNECTION: '203.0.113.9 50000 198.51.100.1 22' } })
+  const remote = await $.command.run(BOARD_COMMAND)
+  expect(remote.text).toBe(`${EN.boardPageOpened}\n<${LINK}>`)
+  expect(board.routes()).toEqual(['ping', 'open-link'])
+  scriptNeverRun(world, board)
+})
+
+test('the board\'s answer to a link or an open request decides what the window says, never an install', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  const cases: Array<[string, () => void, string]> = [
+    ['a link refused with 503', () => { board.left['open-link'] = [{ status: 503, json: { error: 'busy' } }] }, EN.serveBusy],
+    ['a link of another shape', () => { board.left['open-link'] = [{ status: 200, json: { url: 'http://example.com/open/x' } }] }, EN.serveBusy],
+    ['an open request refused as busy', () => { board.left.open = [{ status: 503, json: { error: 'busy' } }] }, EN.serveBusy],
+    ['a browser tried and none opened', () => { board.left.open = [{ status: 200, json: { isOpen: false, hasTried: true, isRedeemed: false } }] }, `${EN.boardPageOpened}\n${EN.serveBrowserNone(`<${LINK}>`)}`],
+    ['an open request refused with 403', () => { board.left.open = [{ status: 403, json: {} }] }, `${EN.boardPageOpened}\n<${LINK}>`],
+  ]
+  for (const [why, change, text] of cases) {
+    board.left['open-link'] = [{ status: 200, json: { url: LINK } }]
+    board.left.open = [OPENED]
+    change()
+    expect((await $.command.run(BOARD_COMMAND)).text, why).toBe(text)
+  }
+  scriptNeverRun(world, board)
+})
