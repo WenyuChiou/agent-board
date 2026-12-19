@@ -122,6 +122,8 @@
     "tests/store-0.25.1.test.mjs": 479,
     "tests/tidy.test.mjs": 21725,
     "tests/undo.test.mjs": 23075,
+    "tests/version-check-claim.test.mjs": 900,
+    "tests/version-check.test.mjs": 30000,
     "tests/view-index-mutation.test.mjs": 370,
     "tests/watched-reads.test.mjs": 205,
     "tests/ws-stdio.test.mjs": 294
@@ -2491,6 +2493,8 @@
     "tests/store-0.25.1.test.mjs": 437,
     "tests/tidy.test.mjs": 278,
     "tests/undo.test.mjs": 25292,
+    "tests/version-check-claim.test.mjs": 1500,
+    "tests/version-check.test.mjs": 36000,
     "tests/view-index-mutation.test.mjs": 403,
     "tests/watched-reads.test.mjs": 181,
     "tests/ws-stdio.test.mjs": 357
