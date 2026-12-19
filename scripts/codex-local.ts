@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import * as nodeFs from 'node:fs'
+import * as nodePath from 'node:path'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -26,6 +28,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
+import { PENDING_LIMIT, fullMarkName, queuedCount, settleQueued } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
@@ -1405,6 +1408,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (Object.entries(env).some(([name, value]) => !(HOOK_SESSION_ENV[entryAgent] ?? []).includes(name) || typeof value !== 'string')) throw new Error('INVALID_RAW_ENV')
       const payload = object(raw.payload)
       const entry = buildEntry(entryMode, entryAgent, payload, name => flags.get(name), env as NodeJS.ProcessEnv, resolve(flags.get('--progress-file')!), Number(raw.at))
+      // The hook worker keeps the end of a reply only when it holds a question; that a Stop or response carried one is kept apart (#2622).
+      if (payload.has_response === true && (entryAgent === 'codex' && payload.hook_event_name === 'Stop' || entryAgent === 'cursor' && payload.hook_event_name === 'afterAgentResponse')) entry.payload.has_response = true
       const agyId = antigravityDecision(entry, payload, false)
       if (agyId !== undefined) entry.antigravityIdentity = agyId
       return entry
@@ -1727,12 +1732,22 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // a process killed while holding the board lock blocks every hook until the lock goes stale.
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
+    // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
+    // counted after the save as well as before it. A refusal fails the hook with its own code, so the log says why, and leaves a
+    // mark for the board's own words about it.
+    const fullMark = join(dirname(pending), fullMarkName(nodePath, progress, process.platform === 'win32'))
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      if (pendingFiles().length >= 64) throw error
+      const count = (): number => queuedCount(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT)
+      const refuse = (): never => {
+        try { writeFileSync(fullMark, '') } catch {}
+        throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
+      }
+      if (count() >= PENDING_LIMIT) refuse()
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
+      if (settleQueued(nodeFs, file, count(), PENDING_LIMIT) === 'full') refuse()
       queuedFile = file
     }
     // Antigravity's turn log (#1396, D2): appended to before the lock below and before any board call, so a lock that stays
@@ -1865,7 +1880,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           // A hook with a backlog to replay saves its own event first: if the replay runs out
           // of time, the queue write itself would be past the deadline and the event lost.
           const backlog = pendingFiles().length
-          if (value !== undefined && mode !== '--codex-report' && backlog > 0 && backlog < 64) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
+          if (value !== undefined && mode !== '--codex-report' && backlog > 0 && backlog < PENDING_LIMIT) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
           // Queued events go first, oldest first, so every session's events land in the order
           // they happened. Invalid or missing entries are dropped; system errors keep them for retry.
           for (const name of pendingFiles()) {
@@ -1904,6 +1919,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             if (isRemoved && dropped !== undefined) logPendingDrop(home, stored, dropped)
             processed += 1
           }
+          // A queue that has room again no longer shows why it refused an event.
+          if (queuedCount(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT) < PENDING_LIMIT) try { unlinkSync(fullMark) } catch {}
           if (current === undefined) return
           if (isInferredReport && reportSession() !== current.session) throw new Error('UNBOUND_REPORT')
           const applied = apply(current)

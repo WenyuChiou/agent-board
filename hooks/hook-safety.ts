@@ -1,4 +1,6 @@
 import { hookRecoverySource } from './hook-recovery.ts'
+import { CLOSING_MAX, PENDING_LIMIT, closingWords, fullMarkName, queuedCount, settleQueued } from './pending-queue.ts'
+import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
 // Keep the existing per-event host floors until the host descriptors own this table.
@@ -258,6 +260,11 @@ const isPlan = args.includes('--plan-event')
 const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.includes('--deliver-only')
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
+// The queue's count and closing-words helpers, shared with the board script (hooks/pending-queue.ts, #2622).
+const queuedCount = ${queuedCount}
+const settleQueued = ${settleQueued}
+const fullMarkName = ${fullMarkName}
+const closingWords = ${closingWords}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
@@ -396,8 +403,15 @@ const run = async () => {
         if (failure) hookError(failure)
         return fail('REPORTER_QUEUED')
       }
-      // Concurrent workers can pass 64 by a few because the count and write are separate.
-      if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')
+      // One policy for this worker and the board script (hooks/pending-queue.ts): a board has room for ${PENDING_LIMIT}; the entry is
+      // saved first and counted after, so concurrent workers cannot pass the limit together.
+      const board = String(value('--progress-file') ?? ''), isWindows = process.platform === 'win32'
+      // A refused event is told apart from a timeout in the log, and leaves the mark the board reads the reason from.
+      const refuse = () => {
+        try { fs.writeFileSync(path.join(path.dirname(pending), fullMarkName(path, board, isWindows)), '') } catch {}
+        return fail('REPORTER_QUEUE_FULL')
+      }
+      if (queuedCount(fs, path, pending, board, isWindows, ${PENDING_LIMIT}) >= ${PENDING_LIMIT}) return refuse()
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
@@ -413,6 +427,35 @@ const run = async () => {
       if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
+      // What marks a question or an approval, bounded and masked here, as the board script reads it from a direct event (#2622):
+      // the words a reply's closing question is read from, and an approval's command and description with secrets masked. Nothing
+      // else of a reply, a prompt or a tool's input is kept.
+      // Reading them fails open: a reply or an input this cannot read leaves them out, and the event is still saved with its
+      // status, as it was before they were read.
+      const hookName = payload.hook_event_name ?? payload.hookEventName
+      try {
+        const words = {}
+        const isCodexEvent = args.includes('--codex-event')
+        const isAsked = isCodexEvent ? hookName === 'Stop' || agent === 'cursor' && hookName === 'afterAgentResponse' : args.includes('--agent-status') && value('--state') === 'waiting'
+        if (isAsked) {
+          const extra = payload.extra !== null && typeof payload.extra === 'object' && !Array.isArray(payload.extra) ? payload.extra : {}
+          const replies = [['last_assistant_message', payload.last_assistant_message], ['lastAssistantMessage', payload.lastAssistantMessage], ...(agent === 'cursor' ? [['text', payload.text]] : []),
+            ...(agent === 'hermes' && hookName === 'post_llm_call' ? [['assistant_response', extra.assistant_response]] : [])]
+          for (const [name, reply] of replies) {
+            if (typeof reply !== 'string') continue
+            const closing = closingWords(reply, ${CLOSING_MAX})
+            if (name === 'assistant_response') words.extra = { assistant_response: closing ?? '' }
+            else if (closing !== undefined) words[name] = closing
+            if (isCodexEvent && reply.trim() !== '') words.has_response = true
+          }
+        }
+        const tool = payload.tool_input
+        if (agent === 'codex' && hookName === 'PermissionRequest' && tool !== null && typeof tool === 'object' && !Array.isArray(tool) && typeof tool.command === 'string') {
+          const mask = (text, max) => (${redactionKit})().approvalWords(text, ${JSON.stringify(home)}, isWindows, max)
+          words.tool_input = { command: mask(tool.command, 2000), ...(typeof tool.description === 'string' ? { description: mask(tool.description, 500) } : {}) }
+        }
+        Object.assign(kept, words)
+      } catch {}
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
       temporary = file + '.tmp'
       // Match normalized entries' UTC text; replay still orders by the precise source milliseconds.
@@ -420,6 +463,7 @@ const run = async () => {
       fs.writeFileSync(temporary, JSON.stringify({ version: 1, kind: 'raw', at: started, now, argv: reporterArgs, env, payload: kept }), { flag: 'wx', mode: 0o600 })
       fs.renameSync(temporary, file)
       temporary = undefined
+      if (settleQueued(fs, file, queuedCount(fs, path, pending, board, isWindows, ${PENDING_LIMIT}), ${PENDING_LIMIT}) === 'full') return refuse()
       requestRecovery()
       if (failure) hookError(failure)
       return fail('REPORTER_QUEUED')
@@ -514,12 +558,12 @@ const run = async () => {
       const detail = reason === 'INVALID_STEP' ? /^AGENT_BOARD_DETAIL (".*")$/m.exec(result.stderr ?? '')?.[1] : undefined
       if (detail && detail.length <= 1024) process.stderr.write('AGENT_BOARD_DETAIL ' + detail + '\\n')
     }
-    const failure = reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
+    const failure = reason === 'QUEUE_FULL' ? 'REPORTER_QUEUE_FULL' : reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
     // A report is answered to its agent, never queued. Any other event that failed is saved, so a failure nobody
     // foresaw (#241) costs a retry, not the event. A refusal of the event itself (INVALID_SESSION, say) would refuse
     // its replay too, and replay drops such an entry, so it is only logged. A refusal missing here is saved and dropped
     // at replay, which wastes a replay; a retryable code listed here would lose its event.
-    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
+    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|QUEUE_FULL$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
     return queue(failure)
   }
   if (!isReport && !isWait && result.stderr?.split(/\\r?\\n/).includes('AGENT_BOARD_HOOK_PENDING')) requestRecovery()

@@ -10711,11 +10711,13 @@ test('queued Grok status retains only the closing question and replays it', () =
   assert.equal(pending.length, 1)
   assert.ok(pending[0].endsWith('.raw.json'))
   const rawText = readFileSync(join(f.root, 'pending', pending[0]), 'utf8')
-  assert.doesNotMatch(rawText, /SYNTHETIC-PRIVATE-RAW|Can we continue\?|lastAssistantMessage/)
+  assert.doesNotMatch(rawText, /SYNTHETIC-PRIVATE-RAW/)
+  // The closing question is kept (#2622), so the replay asks it as a direct event does.
+  assert.match(rawText, /Can we continue\?/)
   assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: 'synthetic-grok-replay-session' }).status, 0)
   const record = JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`grok:${rawId}`).digest('hex') + '.json'), 'utf8'))
   assert.equal(record.state, 'waiting')
-  assert.equal(record.asked, undefined)
+  assert.equal(record.asked, 1)
 }))
 
 // These synthetic full ids have distinct SHA-256 owners with the same eight-character prefix.

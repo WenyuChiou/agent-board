@@ -63,6 +63,9 @@ import { doneSettle, idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
+import { PENDING_LIMIT, PENDING_WARN, fullMarkName, queuedCount } from '../hooks/pending-queue'
+import * as nodeFs from 'node:fs'
+import * as nodePath from 'node:path'
 import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
@@ -2756,6 +2759,17 @@ const serveFile = (): string => {
   const name = addressFileName(board(path))
   return (served = join(runFolder(name), name))
 }
+// The terminal board's own words when this board's queue of waiting hook events is filling or full, and, when a hook refused an
+// event, why (hooks/pending-queue.ts, #2622). Empty while the queue is short. The page does not show it yet.
+const queueLine = (): string => {
+  try {
+    const folder = nodePath.join(settingsDataDir(), 'pending'), isWindows = process.platform === 'win32'
+    const waiting = queuedCount(nodeFs, nodePath, folder, path, isWindows, PENDING_WARN)
+    if (waiting < PENDING_WARN) return ''
+    const refused = waiting >= PENDING_LIMIT && existsSync(nodePath.join(settingsDataDir(), fullMarkName(nodePath, path, isWindows)))
+    return `\n${s.doctor.plain.queueFilling(waiting, PENDING_LIMIT)}${refused ? `: ${s.doctor.plain.queueRefused}` : ''}\n`
+  } catch { return '' }
+}
 const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (hasAnyFlag(['--mcp', '--send']) ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))
 const settingsDataDir = (): string => {
   const home = resolve(flag('--home') ?? homedir())
@@ -4795,7 +4809,7 @@ const run = async (): Promise<void> => {
     // may settle an answer a turn ended without taking (#2431); it writes nothing else.
     await settleOnRead()
     const at = Date.now()
-    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)) + updateLine())
+    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)) + queueLine() + updateLine())
   } else if (flag('--keys') !== undefined) {
     await settleOnRead()
     let state = emptyBoardState

@@ -151,6 +151,13 @@ permission error, it stays in `pending/` and every hook on that board fails with
 until it is fixed; to drop that event instead, remove the oldest file in `pending/` that
 names this board's file (as `progress`, or after `--progress-file` in a `.raw.json` entry).
 
+A board keeps up to 300 saved events, counted for that board alone when other boards share the data folder. A hook that
+finds 300 waiting drops its event and writes `REPORTER_QUEUE_FULL` to `hook-errors.log`; `agent-board --print` and
+`agent-board doctor` name the queue from 240 on and say, once events were dropped, that they were. A saved event keeps,
+besides its metadata, only the words its closing question is read from (the last line of the reply, or the choices it ends
+on) and an approval's command and description with secrets masked: no other words of the reply, and no prompt or tool input.
+The page does not show the queue yet.
+
 This feature does not send replies to an active desktop thread. A file, mock or accepted
 RPC is not proof of delivery. Test that separately with a disposable session and actual
 ACK after the user confirms the binding.
