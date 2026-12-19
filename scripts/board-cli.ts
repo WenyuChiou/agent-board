@@ -3083,7 +3083,6 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
-      stopOnSignals: true,
       versionCheck: hasFlag('--version-check') && process.env.AGENT_BOARD_TEST_PID === undefined,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),

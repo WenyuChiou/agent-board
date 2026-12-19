@@ -86,7 +86,9 @@ export type Message = {
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
   holdUntil?: number
 }
-export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean }
+// receivers: the connection ids of the automatic receivers live now, written with their register and dropped with their disconnect,
+// so a start after any end of the board knows whose queued messages to keep (#2634).
+export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean; receivers?: string[] }
 // When a message from the board reaches an agent, as the receiver's own record states it (#1351). `line`:
 // now (goes in at once), afterWait (goes in after a wait, such as the Codex daemon's, within seconds with a Codex window open and up to 10 minutes without, #1814, #1652),
 // stepEnd (when its current step ends), nextTurn (at its next turn; it does not wake it), chatOpen (when this
@@ -634,12 +636,9 @@ const isMarkedWake = (one: Message): boolean => isAtMostOnce(one) && one.attempt
 // keepQueued: the connection that went is an automatic receiver whose leaving is no sign that its session ended (a
 // restarted daemon, a contest). A message it was never handed stays queued, text and all, for its next connection, and
 // carries the time it was left, which is the clock for refusing it (#318).
-// keepQueued 'stop': the board is closing its store while this automatic receiver is still connected (#2634). It stamps only what
-// `true` keeps (a queued message, an unstarted claim) and leaves every other message as it is, so an accepted message's ACK time
-// still starts at the next start's disconnect, as it did before the close stamped anything.
 // keepQueued 'lapsed': the hook mailbox lapsed (#1432). A message still queued in it stays queued, text and all, stamped with
 // the first lapse; what was handed out goes as on any disconnection.
-export const disconnectMessages = (state: MessageState, target: string, now: number, keepQueued: boolean | 'lapsed' | 'stop' = false): MessageState => ({
+export const disconnectMessages = (state: MessageState, target: string, now: number, keepQueued: boolean | 'lapsed' = false): MessageState => ({
   ...state,
   messages: state.messages.map(one => {
     if (one.target !== target || isFinished(one) || isMarkedWake(one) || one.status === 'uncertain' && one.error !== '') return one
@@ -648,10 +647,8 @@ export const disconnectMessages = (state: MessageState, target: string, now: num
     // One past the open limit is left to expire as before: its claim's time is up, whatever ended the connection.
     const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
     const isUnstarted = awaitsStart === true && one.status === 'uncertain' && now - one.updated <= OPEN_LIMIT_MS
-    const isKeeping = keepQueued === true || keepQueued === 'stop'
-    if (isKeeping && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
-    if (isKeeping && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
-    if (keepQueued === 'stop') return one
+    if (keepQueued === true && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
+    if (keepQueued === true && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
     return settled({
       ...rest, status: one.status === 'queued' || isUnstarted ? 'rejected' : one.status === 'accepted' ? 'accepted' : 'uncertain', error: 'DISCONNECTED', updated: one.error === 'DISCONNECTED' || one.status === 'uncertain' && !isUnstarted ? one.updated : now,
     })
