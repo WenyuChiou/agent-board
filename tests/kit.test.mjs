@@ -279,3 +279,40 @@ describe('life-cycle kit', { concurrency: true }, () => {
     assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
   })
 })
+
+// A browser that is still starting can leave its first /json/list request hanging; that request counts as no answer yet, so
+// the read asks again until its limit instead of failing on the first slow answer (#2416).
+test('the probe for the browser page treats a /json/list request that hangs as no answer yet, and the next one finds the page (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.pageTarget, 'function', 'the probe for the page is its own step')
+  let asked = 0
+  const held = []
+  const browser = createServer((request, answer) => {
+    if (request.url !== '/json/list') return answer.end('[]')
+    asked += 1
+    if (asked === 1) return held.push(answer)
+    answer.setHeader('content-type', 'application/json')
+    answer.end(JSON.stringify([{ type: 'background_page' }, { type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/one' }]))
+  })
+  await new Promise(done => browser.listen(0, '127.0.0.1', done))
+  try {
+    const { port } = browser.address()
+    assert.equal(await kit.pageTarget(port, 200), undefined, 'a request that hangs past its time is no answer yet, not a failure')
+    const target = await kit.pageTarget(port, 2_000)
+    assert.equal(target?.webSocketDebuggerUrl, 'ws://127.0.0.1:1/devtools/page/one', 'the next request finds the page')
+    assert.equal(asked, 2)
+  } finally {
+    for (const answer of held) answer.destroy()
+    await new Promise(done => browser.close(done))
+  }
+})
+
+test('the probe for the browser page treats a refused /json/list request as no answer yet (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.pageTarget, 'function', 'the probe for the page is its own step')
+  const closed = createServer()
+  await new Promise(done => closed.listen(0, '127.0.0.1', done))
+  const { port } = closed.address()
+  await new Promise(done => closed.close(done))
+  assert.equal(await kit.pageTarget(port, 500), undefined, 'a refused request is no answer yet')
+})
