@@ -119,7 +119,7 @@ const VALUE_FLAGS = new Set([
   '--id', '--idle-minutes', '--keys', '--lang', '--legacy-connect-request', '--mailbox',
   '--messages-dir', '--nonce', '--older', '--openclaw-dir', '--opencode-dir', '--port',
   '--progress-file', '--project', '--ready-file', '--recovery-owner-created',
-  '--recovery-owner-pid', '--recovery-owner-started', '--recovery-owner-token', '--recovery-previous-token', '--ref', '--removing',
+  '--recovery-owner-pid', '--recovery-owner-token', '--recovery-previous-token', '--ref', '--removing',
   '--send', '--session', '--setup-version', '--stale-ms', '--state', '--summary-b64', '--surface', '--theme',
 ])
 type CliPair = { first: string | undefined; second: string | undefined }

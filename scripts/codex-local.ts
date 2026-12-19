@@ -1210,7 +1210,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       previous: flag('--recovery-previous-token') ?? '',
       pid: Number(flag('--recovery-owner-pid')),
       created: Number(flag('--recovery-owner-created')),
-      ...(flag('--recovery-owner-started') === undefined ? {} : { started: Number(flag('--recovery-owner-started')) }),
     }
     let ownership: 'busy' | 'owned' | 'coalesced' = 'busy'
     const now = Date.now(), supplied = Number(flag('--hook-started'))
@@ -1854,7 +1853,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             if (ownership === 'coalesced') return
           }
           // Interrupted queue writes are disposable only after active writers have had time to finish.
-          if (existsSync(pending)) for (const name of readdirSync(pending).filter(name => name.endsWith('.tmp'))) {
+          // A replayed entry's tombstone (.done) is the reporter that queued it learning the event was applied; one older than a minute has no reporter left (#2623).
+          if (existsSync(pending)) for (const name of readdirSync(pending).filter(name => name.endsWith('.tmp') || name.endsWith('.done'))) {
             checkDeadline()
             const file = join(pending, name)
             // Best effort: a temporary file a scanner holds open must not fail the hook and lose its event.
@@ -1897,7 +1897,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             // Two boards sharing one data folder can both drop the same entry.
             let isRemoved = false
             try {
-              unlinkSync(file)
+              if (name.endsWith('.raw.json')) unlinkSync(file)
+              else renameSync(file, file.replace(/\.json$/, '.done'))
               isRemoved = true
             } catch (error) {
               if ((error as { code?: string }).code !== 'ENOENT') throw error

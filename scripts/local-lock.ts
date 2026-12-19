@@ -17,7 +17,7 @@ type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 export type ProcessStart = number | 'inaccessible' | null
 
 // Reused process IDs after a crash or reboot start at a different epoch time than the lock owner (#1089).
-export const START_DRIFT_MS = 3000
+const START_DRIFT_MS = 3000
 const FRESH_OWNER_MS = 5000
 
 const isBusy = (error: unknown): boolean => {
