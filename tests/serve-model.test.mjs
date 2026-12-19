@@ -795,3 +795,34 @@ test('a search over a shelf whose load timed out shows the shelf again, with the
     assert.ok(retry && !retry.hidden && String(retry.textContent).includes(EN.pressFailed), 'and the retry press shows under the search')
   } finally { await world.close() }
 })
+
+test('an open shelf seen under a filter comes back when that filter is pressed again while its row loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    agentChip(page, 'codex').click()
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'Stopped shows under the Codex filter')
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(shelfBoard(toggle('stopped')), 'it stays while its row loads')
+    // Another filter, then back, before the load answers.
+    agentChip(page, 'codex').click()
+    agentChip(page, 'claude').click()
+    assert.ok(isHidden(toggle('stopped')), 'under the Claude filter, never seen there, Stopped hides')
+    agentChip(page, 'claude').click()
+    agentChip(page, 'codex').click()
+    assert.ok(shelfBoard(toggle('stopped')), 'back under the Codex filter, where it was seen, Stopped comes back')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'with its new row once it loads')
+  } finally { await world.close() }
+})
