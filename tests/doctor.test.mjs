@@ -1326,6 +1326,41 @@ const plainDoctor = async (files, setup, extra = {}, lang = 'en') => {
 }
 const minutesAgo = minutes => new Date(Date.now() - minutes * 60_000).toISOString()
 
+// Setup's own record that setup cannot read stops setup until it is moved aside. Doctor names it and gives setup's own step,
+// as setup does, instead of saying its check could not finish and to run it again, which changes nothing (#2594).
+test("doctor names setup's unreadable record, its folder from the home and setup's step to move it, not a recheck (#2594)", async t => {
+  const f = fixture(t)
+  writeFileSync(join(f.data, 'install-codex.json'), '{')
+  const [{ EN }] = await loadSources('../hooks/strings-en.ts')
+  const folder = `~${sep}.agent-board`
+  const found = readChecks(f.doctor('--json'), 1).filter(check => check.code === 'SETUP_RECORD_UNREADABLE')
+  assert.deepEqual(found.map(check => [check.agent, check.file, check.folder, check.status]), [['codex', 'install-codex.json', folder, 'finding']])
+  const plain = f.doctor()
+  assert.equal(plain.status, 1, plain.stderr)
+  assert.ok(plain.stdout.includes(EN.doctor.plain.setupRecord('install-codex.json')), plain.stdout)
+  assert.ok(plain.stdout.includes(EN.doctor.plain.steps.moveRecord('install-codex.json', folder)), plain.stdout)
+  assert.ok(!plain.stdout.includes(EN.doctor.plain.unavailable) && !plain.stdout.includes(EN.doctor.plain.steps.recheck), plain.stdout)
+})
+
+test("doctor's line for setup's unreadable record follows setup's own rule, in every language (#2594)", async () => {
+  const [{ EN }, { ZH_TW }, { ZH_CN }] = await loadSources('../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  const installed = async () => ({ installed: true })
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const { text } = await plainDoctor({ 'install-codex.json': '{' }, installed, { dataShown: '~/.agent-board' }, lang)
+    assert.ok(text.includes(s.doctor.plain.setupRecord('install-codex.json')), `${lang}: ${text}`)
+    assert.ok(text.includes(s.doctor.plain.steps.moveRecord('install-codex.json', '~/.agent-board')), `${lang}: ${text}`)
+  }
+  // Not JSON, not an object, or files, groups or foreignGroups that are not objects: setup refuses each.
+  for (const record of ['{', '[]', '"text"', '{"files":[]}', '{"groups":1}', '{"files":{},"foreignGroups":"x"}']) {
+    const { text } = await plainDoctor({ 'install-codex.json': record }, installed)
+    assert.ok(text.includes(EN.doctor.plain.setupRecord('install-codex.json')), `${record}: ${text}`)
+    assert.ok(text.includes(EN.doctor.plain.steps.moveRecord('install-codex.json')), `${record}: ${text}`)
+  }
+  // A record setup reads, with no files listed, is not called unreadable: doctor keeps its old line for it.
+  const { text } = await plainDoctor({ 'install-codex.json': '{}' }, installed)
+  assert.ok(!text.includes(EN.doctor.plain.setupRecord('install-codex.json')), text)
+})
+
 test('plain doctor keeps an agent whose hook approval it could not tell on the setup line beside an OK one (#2133)', async () => {
   const record = '{"files":{}}'
   const { text } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }))

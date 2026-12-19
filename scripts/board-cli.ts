@@ -8,7 +8,7 @@
 // progress file and language the Claude Code session uses set on its first line. `--keys
 // "down x"` plays keys without a terminal and prints the board after them, for tests and checks.
 import type { ChildProcess } from 'node:child_process'
-import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
+import { homeShown, localProgressPath, runCodexLocal, setupFailure } from './codex-local'
 import { codexTrustFromToml } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
@@ -4575,7 +4575,7 @@ const doctor = async (): Promise<void> => {
     const value = flag(name)
     if (value !== undefined) setupArgs.push(name, value)
   }
-  const context: DoctorContext = { ...lockContext, home, data,
+  const context: DoctorContext = { ...lockContext, home, data, dataShown: homeShown(data),
     claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
     connected: () => {
       if (!existsSync(home)) return []

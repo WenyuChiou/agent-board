@@ -13,6 +13,8 @@ type ReadTrust = (deadline: number) => Promise<boolean | 'unknown'>
 type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown' }
 export type Context = {
   home: string; data: string; progress: string; claude: string; now: number; words: Strings
+  // Setup's data folder as setup's own lines name it, from `~` under the account's home (#2579); absent anywhere else.
+  dataShown?: string
   // readLinked: like read, but a link to a regular file is followed (a dotfiles-managed Claude Code file).
   fs: { read: (file: string) => string | null; readLinked?: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
   owner: (pid: number) => 'alive' | 'dead' | 'unknown'
@@ -31,6 +33,13 @@ const agents = [...setupAgents, ...retiredAgents, 'claude']
 const versionOf = (value: unknown): string | undefined => typeof value === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value) ? value : undefined
 const versionNumber = (version: string): number => version.split('.').reduce((sum, part) => sum * 10_000 + Number(part), 0)
 const json = (text: string): unknown => JSON.parse(text.replace(/^\uFEFF/, ''))
+// Setup's own rule for a record it can read (jsonInitial in codex-local.ts): JSON, an object, with files, groups and
+// foreignGroups objects where present. A record that breaks it stops setup until it is moved aside (#2594).
+const isSetupRecord = (text: string): boolean => {
+  let record: Record<string, unknown> | undefined
+  try { record = object(json(text)) } catch { return false }
+  return record !== undefined && ['files', 'groups', 'foreignGroups'].every(name => record[name] === undefined || object(record[name]) !== undefined)
+}
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
 const hookLine = /^(\S+) ([a-z][a-z-]*) (?:([A-Za-z][\w-]*) )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|MAILBOX_UNREACHABLE|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
@@ -147,8 +156,15 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     try { connected = c.connected() } catch { add({}, d.unavailable, 'CHECK_UNAVAILABLE') }
     for (const agent of [...setupAgents, ...retiredAgents]) {
       try {
-        const text = fs.read(join(c.data, `install-${agent}.json`))
+        const file = `install-${agent}.json`
+        const text = fs.read(join(c.data, file))
         if (text === null && !connected.includes(agent)) continue
+        // A record setup cannot read stops setup until it is moved aside: the line names it and setup's own step, as setup
+        // does, not a check to run again (#2594).
+        if (text !== null && !isSetupRecord(text)) {
+          add({ agent, lastHookRun, file, ...(c.dataShown === undefined ? {} : { folder: c.dataShown }) }, d.setupRecord, 'SETUP_RECORD_UNREADABLE', `${agent} (${file})`)
+          continue
+        }
         if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
         const { installed, hermesTrust } = await c.setup(agent, text === null)
         const trust = agent === 'codex' && installed ? await readTrust(c.trust, c.trustMs) : hermesTrust
@@ -359,6 +375,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'LOCK_STUCK') add(p.lockStuck(plainAge(s, Number(check.ageMs))), fixStep)
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
     else if (code === 'LOCK_UNREADABLE') add(p.lockUnreadable, p.steps.waitFix)
+    else if (code === 'SETUP_RECORD_UNREADABLE') add(p.setupRecord(String(check.file)), p.steps.moveRecord(String(check.file), typeof check.folder === 'string' ? check.folder : undefined))
     else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent))
     else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
     // The fix is the problem's own, so plain output, --json and the exit code name the same step.
