@@ -15915,6 +15915,35 @@ test('automatic hook recovery replaces a stale claim only after its owner has ex
   }
 }))
 
+// A claim the first worker never finished writing, or whose holder's pid another process has taken, must not block the
+// recovery of every later event (#2623). The seeded claim is 60 s old, as a stale one is.
+const replacedClaim = (title, seed) => test(title, { timeout: 20000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  seed(recovery.lease)
+  const args = [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)]
+  let pid
+  try {
+    const result = spawnSync(process.execPath, args, { env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(recovery.preload)}` }, input: recovery.payload, encoding: 'utf8', windowsHide: true, timeout: 5000 })
+    assert.equal(result.status, 0, hookFailure(result))
+    await waitForAutomaticRecovery(() => existsSync(recovery.pidFile), () => 'the stale claim must allow one new helper: ' + recoverySeen(f, recovery)())
+    pid = Number(readFileSync(recovery.pidFile, 'utf8'))
+    await waitForAutomaticRecovery(() => !isReporterAlive(pid), 'the replacement helper must exit')
+    assert.equal(existsSync(recovery.lease), false)
+    assert.deepEqual(pendingFiles(f), [])
+    assert.equal(JSON.parse(readFileSync(recovery.record, 'utf8')).state, 'waiting')
+  } finally {
+    if (Number.isInteger(pid) && isReporterAlive(pid)) await stopReporter(pid)
+  }
+}))
+replacedClaim('automatic hook recovery replaces a torn claim that is older than the takeover limit', lease => {
+  writeFileSync(lease, '{"version":1,"pid":')
+  utimesSync(lease, new Date(Date.now() - 60000), new Date(Date.now() - 60000))
+})
+replacedClaim('automatic hook recovery replaces the claim of a live pid that another process has taken', lease => {
+  writeFileSync(lease, JSON.stringify({ version: 1, pid: process.pid, started: 1, token: 'd'.repeat(32), created: Date.now() - 60000 }))
+})
+
 test('automatic hook recovery serializes competing stale replacement candidates', { timeout: 15000 }, () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   const selected = process.platform === 'win32' ? resolve(f.progress).toLowerCase() : resolve(f.progress)
@@ -15942,7 +15971,10 @@ process.stdout.write(JSON.stringify({ owned, pid: process.pid, token: request.to
   })
   const winners = outcomes.filter(outcome => outcome.owned)
   assert.equal(winners.length, 1)
-  assert.deepEqual(JSON.parse(readFileSync(claim, 'utf8')), { version: 1, pid: winners[0].pid, token: winners[0].token, created })
+  // The takeover records the start of the process that holds the claim, so a later takeover can tell it from another process under that pid (#2623).
+  const { started, ...saved } = JSON.parse(readFileSync(claim, 'utf8'))
+  assert.deepEqual(saved, { version: 1, pid: winners[0].pid, token: winners[0].token, created })
+  assert.ok(started === undefined || Number.isSafeInteger(started) && started > 0)
   assert.equal(readFileSync(`${claim}.recover`, 'utf8'), guard)
   assert.equal(existsSync(`${f.progress}.agent-board-lock`), false)
   assert.equal(existsSync(`${f.progress}.agent-board-lock.recover`), false)
