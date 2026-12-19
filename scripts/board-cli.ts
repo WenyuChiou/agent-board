@@ -35,7 +35,7 @@ import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer, updateLineFor } from './board-serve'
 import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
-import { moveLockAside, readQueuedMessaging } from './board-messaging'
+import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
@@ -1355,6 +1355,10 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       isOwned = true
       closeSync(fd)
       writeFileSync(temp, after)
+      // The ledger is flushed before it is placed, so a power loss cannot leave an empty or partial file under its name;
+      // a flush that fails leaves the old ledger as it is (#2628). progress.md is not flushed. It comes before the
+      // chmod, since a read-only mode would refuse the flush's own open.
+      if (isLedger) flushFile(temp)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
@@ -4271,6 +4275,7 @@ const writeMessageState = (root: string, changed: MessageState, now: number, cla
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
     writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(next) }), { mode: 0o600, flag: 'wx' })
+    flushFile(temp)
     replaceMessageFile(temp, file)
   } finally {
     try { unlinkSync(temp) } catch {}

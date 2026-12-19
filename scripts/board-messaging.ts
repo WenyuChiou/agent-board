@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { type BigIntStats, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
@@ -118,6 +118,12 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // On Windows a virus scanner or indexer can hold a file just written, and a rename onto it then
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
+// A temp file is flushed to disk before it replaces a store, so a power loss cannot leave an empty or partial file under the
+// store's name (#2628). A flush that fails throws, and the caller's rename never runs: the old file stays.
+export const flushFile = (file: string): void => {
+  const fd = openSync(file, 'r+')
+  try { fsyncSync(fd) } finally { closeSync(fd) }
+}
 const replaceFile = (from: string, to: string): void => {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -343,6 +349,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // A temp file an earlier save could not remove would block every save after it.
       try { unlinkSync(temp) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
       writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(next) }), { mode: 0o600, flag: 'wx' })
+      flushFile(temp)
       replaceFile(temp, file)
       state = next
     } finally {
@@ -862,6 +869,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         }
         try {
           writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(pruneMessages(state, now)) }), { flag: 'wx', mode: 0o600 })
+          flushFile(temp)
           replaceFile(temp, file)
         } catch (error) {
           if (WRITE_CONTENTION_ERRNO.has(String((error as NodeJS.ErrnoException | null)?.code ?? ''))) hasDeferred = true

@@ -5,7 +5,7 @@ import type { BoardAddress, Receiver } from './receiver'
 import { sha256 } from './sha256'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE, workerRequest, workerStage } from './connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from './settings-script'
-import { LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
+import { FLUSH_FAILED, LEDGER_FLUSH, LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
 import type { PendingStage } from './ledger-move'
 import type { LegacyConnectRequest, ConnectState } from '../scripts/connect-transaction'
 import { atom, read, update } from 'claude-code'
@@ -456,6 +456,15 @@ const placeFile = async ($: EngineInterface, from: string, to: string, isWin: bo
   return ran !== null && ran.exitCode === 0 && !(await $.fs.exists(from))
 }
 
+// The completed temp file goes to disk before it replaces the ledger (#2628): the engine has no flush call, so a Node child
+// makes it. False only for a flush that failed, and the old ledger then stays. A computer without Node, or a child that
+// does not answer, says nothing about the file, so the move that follows runs as it did before.
+const flushFile = async ($: EngineInterface, file: string): Promise<boolean> => {
+  const ran = await $.process.run(['node', '-e', LEDGER_FLUSH, '--', file], { timeoutMs: 10000 }).catch(() => null)
+
+  return ran?.exitCode !== FLUSH_FAILED
+}
+
 // The temp file is complete before it replaces the ledger, so readers never see half a write. On
 // Windows a reader can still find no ledger for a moment while the replace runs.
 const replaceFile = async ($: EngineInterface, from: string, to: string, isWin: boolean): Promise<boolean> => {
@@ -850,6 +859,11 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
     }, undefined, async (target, text) => {
       const temporary = `${target}.tmp-${session}-${questionWrite++}`
       await $.fs.write(temporary, text)
+      if (!(await flushFile($, temporary))) {
+        // The old ledger stays; the temp file only holds bytes that never reached the disk.
+        await removeFiles($, [temporary], isWin)
+        throw new Error('QUESTION_LEDGER_FLUSH_FAILED')
+      }
       // A ledger rebuilt because none was there never replaces one another session put in place
       // meanwhile (on Windows the ledger is also missing for a moment while a replace runs): the
       // read back then sees theirs, and the change is made again on top of it.

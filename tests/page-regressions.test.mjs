@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, renameSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { spawnSync } from 'node:child_process'
@@ -18,7 +19,7 @@ registerHooks({ resolve(specifier, context, next) {
 const livePage = await import('../hooks/live-page.ts')
 const { liveBoardArgv, liveBoardPage, pageStatePath } = livePage
 const { keepInboxDone, isInboxFile } = await import('../hooks/inbox.ts')
-const { LEDGER_RENAMES } = await import('../hooks/ledger-move.ts')
+const { FLUSH_FAILED, LEDGER_FLUSH, LEDGER_RENAMES } = await import('../hooks/ledger-move.ts')
 const { addPruned, storageDetails, prunedNote } = await import('../hooks/retention.ts')
 const { turnsFor, redact } = await import('../hooks/board.ts')
 const { countManualDone, cutBlockLines } = await import('../hooks/blocks.ts')
@@ -607,4 +608,17 @@ test('a hand-kept task with a due date shows it on its row in place of the unkno
     assert.ok(text.includes(row.due), text)
     assert.ok(!text.includes(EN.pgUnknownAge), text)
   } finally { await f.close() }
+})
+
+test('the ledger flush child exits 0 for a file it flushed and FLUSH_FAILED for one it cannot open (#2628)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-flush-'))
+  try {
+    const file = join(dir, 'ledger.tmp')
+    writeFileSync(file, '{"version":1}\n')
+    const flush = target => spawnSync(process.execPath, ['-e', LEDGER_FLUSH, '--', target], { encoding: 'utf8', timeout: 10000 })
+    const flushed = flush(file)
+    assert.deepEqual([flushed.status, flushed.stderr], [0, ''])
+    assert.equal(readFileSync(file, 'utf8'), '{"version":1}\n')
+    assert.equal(flush(join(dir, 'missing.tmp')).status, FLUSH_FAILED)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

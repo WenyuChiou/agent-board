@@ -1697,10 +1697,13 @@ test('the live page model shows pending questions without reading transcripts or
   await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
   expect(await pageModelText($, world)).toContain('Use 100 or 300 a minute?')
   expect(world.reads).not.toContain(transcript)
-  expect(world.ran?.length).toBe(1)
-  expect(world.ran?.[0]?.slice(0, 4)).toEqual(['node', '-e', LEDGER_LINK, '--'])
+  // The ledger's temp file is flushed, then put in place (#2628); nothing else starts.
+  expect(world.ran?.length).toBe(2)
+  expect(world.ran?.[0]?.slice(0, 4)).toEqual(['node', '-e', (ledgerMove as Record<string, unknown>).LEDGER_FLUSH, '--'])
   expect(world.ran?.[0]?.[4]?.startsWith(`${QUESTIONS}.tmp-${SESSION}-`)).toBe(true)
-  expect(world.ran?.[0]?.[5]).toBe(QUESTIONS)
+  expect(world.ran?.[1]?.slice(0, 4)).toEqual(['node', '-e', LEDGER_LINK, '--'])
+  expect(world.ran?.[1]?.[4]).toBe(world.ran?.[0]?.[4])
+  expect(world.ran?.[1]?.[5]).toBe(QUESTIONS)
 })
 
 test('the live page model starts no process for a pending turn whose transcript path is a Node option', async ($, on) => {

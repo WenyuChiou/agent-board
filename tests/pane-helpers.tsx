@@ -370,13 +370,14 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     // `node -e LEDGER_FLUSH -- <file>`: opens the file for writing, flushes it to disk, exits 0 (#2628).
-    // A file that is not there, or one the test refuses, ends with 1.
+    // A file that is not there, or one the test refuses, ends with FLUSH_FAILED.
     const flushScript = (ledgerMove as Record<string, unknown>).LEDGER_FLUSH
     if (e.argv[0] === 'node' && typeof flushScript === 'string' && e.argv[2] === flushScript && e.argv[3] === '--') {
       world.ran?.push([...e.argv])
       const target = posix(e.argv[4] ?? '')
       world.flushed?.push({ path: target, text: world.files.get(target) })
-      const exitCode = world.node === null ? 127 : world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : 1
+      const failed = (ledgerMove as Record<string, unknown>).FLUSH_FAILED
+      const exitCode = world.node === null ? 127 : world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1
       return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv[2] === LEDGER_LINK && e.argv[3] === '--') {
