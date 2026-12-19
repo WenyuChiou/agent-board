@@ -472,13 +472,16 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
 // `codex app-server daemon` keeps a pid file (one may be starting). Anything else, a refused permission (13, 10013) included, may be
 // a service that runs and cannot be reached, so the restart advice stays. A socket path longer than the system allows, which
 // Codex reports with no system error as "path must be shorter than SUN_LEN" (the Rust standard library's words, not the
-// system's), can hold no socket, so no service can listen there either: a long CODEX_HOME, as a test home has (#2577).
+// system's), is read as no service only when nothing is at that path: a service that listens on it through a shorter link to
+// the same folder leaves its socket there, and that file can be seen however long the path is. A long CODEX_HOME, as a test
+// home has, gives this (#2577).
 const NO_LISTENER = { win32: [10061, 10050], linux: [2, 111], darwin: [2, 61] }
 const isNoService = (exitCode, said, env = process.env) => {
   if (typeof exitCode !== 'number' || exitCode === 0 || !/failed to connect to socket at /.test(said)) return false
   const codes = [...said.matchAll(/\(os error (\d+)\)/g)]
   const code = codes.length ? Number(codes[codes.length - 1][1]) : NaN
-  const isTooLong = codes.length === 0 && /\bpath must be shorter than SUN_LEN\b/.test(said)
+  const socket = /failed to connect to socket at ([^\r\n]+)/.exec(said)?.[1]?.trim()
+  const isTooLong = codes.length === 0 && /\bpath must be shorter than SUN_LEN\b/.test(said) && !!socket && !existsSync(socket)
   if (!isTooLong && !(NO_LISTENER[process.platform] ?? []).includes(code)) return false
   const path = process.platform === 'win32' ? win32 : posix
   const folder = path.join(env.CODEX_HOME || path.join(homedir(), '.codex'), 'app-server-daemon')

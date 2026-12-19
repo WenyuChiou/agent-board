@@ -6715,15 +6715,25 @@ test('a Codex proxy whose socket path is too long reads as no Codex service runn
   const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
   assert.ok(mockServerScript.includes(noServiceProxy))
   writeFileSync(stateFile, JSON.stringify({ trusted: true }))
-  f.save(executable, mockServerScript.replace(noServiceProxy, proxyFails('path must be shorter than SUN_LEN')))
+  // The real proxy names the full socket path; the stand-in names one in the test home, with nothing there.
+  const socket = join(f.home, '.codex', 'app-server-control', 'app-server-control.sock')
+  const tooLong = (cause = 'path must be shorter than SUN_LEN') => `else { process.stderr.write(${JSON.stringify(`Error: failed to connect to socket at ${socket}\n\nCaused by:\n    ${cause}`)}, () => process.exit(1)); }`
+  f.save(executable, mockServerScript.replace(noServiceProxy, tooLong()))
   const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
   assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion, JSON.parse(json.stdout).daemonAbsent], ['0.172.0', undefined, true], json.stdout)
   const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
   assert.ok(plain.stdout.split('\n').includes(EN.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
   assert.ok(!plain.stdout.includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), plain.stdout)
   // The same words after a system error are not taken as too long a path: that error decides, as before.
-  f.save(executable, mockServerScript.replace(noServiceProxy, proxyFails('path must be shorter than SUN_LEN (os error 999)')))
+  f.save(executable, mockServerScript.replace(noServiceProxy, tooLong('path must be shorter than SUN_LEN (os error 999)')))
   assert.equal(JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout).daemonAbsent, undefined)
+  // Something at the socket path may be a service that listens through a shorter link to the same folder: the restart advice stays.
+  f.save(executable, mockServerScript.replace(noServiceProxy, tooLong()))
+  mkdirSync(dirname(socket), { recursive: true })
+  writeFileSync(socket, '')
+  assert.equal(JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout).daemonAbsent, undefined)
+  const kept = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
+  assert.ok(kept.stdout.split('\n').includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), kept.stdout)
 }))
 
 // A Codex service that runs but cannot be read (its proxy stays up and never answers) may still be an old one, so an updated
