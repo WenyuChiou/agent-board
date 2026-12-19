@@ -45,6 +45,7 @@ import type { BarStyle } from '../hooks/progress-bar'
 import { isSettingsLang } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
+import { checkVersion, pendingUpdate, versionCheckOffFile } from '../hooks/version-check'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress, reasonTooLongNote } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
@@ -135,6 +136,8 @@ export type ServeOptions = {
   boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number; keepPollMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
+  // The daily look at npm for a newer release (#1819). Only the shipped page turns it on, so no test reaches the registry unasked.
+  versionCheck?: boolean
   // Wall clock override and one-use open-link lifetime override for tests.
   now?: () => number
   openLinkMs?: number
@@ -224,9 +227,11 @@ const isRealDir = (dir: string): boolean => {
   }
 }
 
-const isOffMarkerAt = (addressFile: string): boolean => {
+// The same marker serves each switch beside the address file: approvals by default, the daily version check with its own name (#1819).
+type OffOf = (file: string) => string
+const isOffMarkerAt = (addressFile: string, offOf: OffOf = approvalsOffFile): boolean => {
   try {
-    lstatSync(approvalsOffFile(addressFile))
+    lstatSync(offOf(addressFile))
     return true
   } catch (error) {
     // Fail closed on unreadable/ambiguous paths, matching scripts/claude-approval.mjs.
@@ -234,8 +239,8 @@ const isOffMarkerAt = (addressFile: string): boolean => {
   }
 }
 
-const writeOffMarker = (addressFile: string, atIso: string): boolean => {
-  const offPath = approvalsOffFile(addressFile)
+const writeOffMarker = (addressFile: string, atIso: string, offOf: OffOf = approvalsOffFile): boolean => {
+  const offPath = offOf(addressFile)
   if (!isRealDir(dirname(offPath))) return false
   let fd: number
   try {
@@ -264,8 +269,8 @@ const writeOffMarker = (addressFile: string, atIso: string): boolean => {
   }
 }
 
-const removeOffMarker = (addressFile: string): boolean => {
-  const offPath = approvalsOffFile(addressFile)
+const removeOffMarker = (addressFile: string, offOf: OffOf = approvalsOffFile): boolean => {
+  const offPath = offOf(addressFile)
   if (!isRealDir(dirname(offPath))) return false
   try {
     const stat = lstatSync(offPath)
@@ -771,6 +776,12 @@ export const startServer = (o: ServeOptions): void => {
   let isSwitchWanted = false
   let lastPassedAskAt = 0
   let isUserOff = o.addressFile !== undefined && isOffMarkerAt(o.addressFile)
+  // The newer release the daily check found, for the computer's page only (#1819), against the newer of the board script and the
+  // package a launcher reports now, so the line goes without a restart once the person has updated.
+  const updateOf = (isLan: boolean): { update?: { latest: string } } => {
+    const latest = isLan || o.addressFile === undefined ? undefined : pendingUpdate(o.addressFile, packageVersion !== null && isNewerVersion(packageVersion, boardVersion) ? packageVersion : boardVersion)
+    return latest === undefined ? {} : { update: { latest } }
+  }
   let rawRefusal: RawRefusal = null
   let isApprovalFilesDirty = true
   let lastApprovalFilesReadAt = 0
@@ -873,6 +884,7 @@ export const startServer = (o: ServeOptions): void => {
     o.onStop()
   }
 
+  let versionTimer: ReturnType<typeof setInterval> | undefined
   const stop = (moved = false): void => {
     if (isStopping) {
       if (!moved && isMoved) {
@@ -882,6 +894,7 @@ export const startServer = (o: ServeOptions): void => {
       return
     }
     isStopping = true
+    if (versionTimer !== undefined) clearInterval(versionTimer)
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
     // A closed Codex terminal window's receiver says goodbye before the store closes (#2037): a queued answer of a connection
@@ -1225,12 +1238,12 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(isLan || o.addressFile === undefined ? {} : { versionCheck: { isOff: isOffMarkerAt(o.addressFile, versionCheckOffFile) } }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1283,7 +1296,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
@@ -1360,7 +1373,7 @@ export const startServer = (o: ServeOptions): void => {
       loadedAt = 0
       return json(res, 200, {})
     }
-    if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
+    if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/version-check/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
       // Never from the page on the network.
       if (isLan) return json(res, 403, {})
       const now = Date.now()
@@ -1502,11 +1515,20 @@ export const startServer = (o: ServeOptions): void => {
       const secret = secretOf(req.headers, now)
       if (secret === '') {
         // The switch is drawn on every local page, so one that holds no secret asks for a keyed page.
-        if (url.pathname === '/api/approvals/switch' && !isApprovalOff) {
+        if ((url.pathname === '/api/approvals/switch' || url.pathname === '/api/version-check/switch') && !isApprovalOff) {
           isSwitchWanted = true
-          return json(res, 403, { note: o.s.approvalSwitchNoSecret })
+          return json(res, 403, { note: url.pathname === '/api/approvals/switch' ? o.s.approvalSwitchNoSecret : o.s.versionSwitchNoSecret })
         }
         return json(res, 403, { note: isApprovalOff ? o.s.approvalOff : o.s.approvalNoSecret })
+      }
+      if (url.pathname === '/api/version-check/switch') {
+        if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
+        if (typeof body.enabled !== 'boolean') return json(res, 400, {})
+        const isDone = o.addressFile !== undefined && (body.enabled ? removeOffMarker(o.addressFile, versionCheckOffFile) : writeOffMarker(o.addressFile, new Date(clockNow()).toISOString(), versionCheckOffFile))
+        if (!isDone) return json(res, 409, { note: o.s.versionSwitchFailed })
+        // Turned on again, the day's check runs now rather than at the next hour.
+        if (body.enabled && o.versionCheck === true && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow)
+        return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) })
       }
       if (url.pathname === '/api/approvals/switch') {
         // A switch that failed leaves the marker as the hook reads it: if it is there, the hook is off, so the board is too.
@@ -1822,6 +1844,14 @@ export const startServer = (o: ServeOptions): void => {
       return
     }
     messaging.markPublished()
+    // Once now and then each hour: cheap while the record is fresh, and a page left open for days still asks once a day (#1819).
+    // The check runs beside the requests and gives up after 2 s, so it never holds a page up.
+    if (o.versionCheck === true && o.addressFile !== undefined) {
+      const addressFile = o.addressFile
+      void checkVersion(addressFile, clockNow)
+      versionTimer = setInterval(() => void checkVersion(addressFile, clockNow), 3_600_000)
+      versionTimer.unref()
+    }
     if (o.watch !== undefined) {
       const { progress, inbox, fs, isOwn } = o.watch
       // With no page waiting, the keep timer stats progress.md and the inbox folder (no file is read) and reads the board

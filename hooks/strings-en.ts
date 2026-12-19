@@ -252,7 +252,9 @@ export const EN: Strings = {
     "updateTrustUnread": "{host}: the update could not read whether the board's hooks are approved, so it changed no approval. To check, preview {command}; to approve them, run it again with --apply.",
     "updateLater": "Nothing changed. To update, run this in a terminal and answer y: {command}",
     "updatePlugin": "This board comes from the Claude Code plugin, so setup leaves it alone. Update the plugin with claude plugin update agent-board@agent-board, then start a new Claude Code session.",
-    "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}"
+    "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}",
+    "useVersionCheck": "Once a day, the board asks npm for the newest version number.",
+    "useVersionCheckOff": "\"Check for new versions\" in the board's Settings."
   },
   setupNoAgent: {
     "anywhere": "Setup found no agent on this computer. It looked for their folders in {home}, their commands on the PATH and their apps. Install an agent and run setup again, or name one: {next} (or cursor, opencode, grok, muse, hermes, openclaw, antigravity, deepseek, all).",
@@ -1017,6 +1019,9 @@ export const EN: Strings = {
   settingsLanguageOverridden: 'The board uses English now (--lang). Choices apply to a later launch.',
   settingsNotifications: 'Notifications',
   settingsApprovals: 'Approvals on the board',
+  settingsVersionCheck: 'Check for new versions',
+  versionSwitchNoSecret: "This page can't change this setting: open the board with its command (agent-board), then switch here.",
+  versionSwitchFailed: 'Could not switch the version check: check the board folder and marker file, then try again.',
   settingsOn: 'On',
   settingsOff: 'Off',
   settingsDenied: 'Notifications are blocked by this browser.',
@@ -1293,6 +1298,7 @@ export const EN: Strings = {
   pgMoreStepsOne: (n: number): string => `${n} more step`,
   pgVersion: (board: string): string => `v${board}`,
   pgVersions: (board: string, pkg: string): string => `board script ${board}, package ${pkg}`,
+  serveUpdateAvailable: (latest: string, command: string): string => `Version ${latest} is out. To update, run: ${command}`,
   serveOlderScriptSetup: (board: string, pkg: string, command: string): string => `The board script is from ${board}; the package is ${pkg}. To update it, preview: ${command}, then add --apply.`,
   serveOlderScriptPlugin: (board: string, pkg: string): string => `The board script is from ${board}; the package is ${pkg}. The Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`,
   pgUnreadable: (agent: string): string => `${agent}'s progress file could not be read, so some of its tasks may be missing.`,

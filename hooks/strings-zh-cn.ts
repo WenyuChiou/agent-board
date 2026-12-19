@@ -252,7 +252,9 @@ export const ZH_CN: Strings = {
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
     "updateLater": "没有任何更改。要更新，请在终端运行这个命令并回答 y：{command}",
     "updatePlugin": "这个看板来自 Claude Code 插件，setup 不会动它。请用 claude plugin update agent-board@agent-board 更新插件，再开一个新的 Claude Code 会话。",
-    "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}"
+    "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}",
+    "useVersionCheck": "看板每天向 npm 查询一次最新的版本号。",
+    "useVersionCheckOff": "看板设置里的「检查新版本」。"
   },
   setupNoAgent: {
     "anywhere": "setup 在这台电脑没有找到 agent。它找过 {home} 里的文件夹、PATH 上的命令和已安装的应用程序。请安装一个 agent 再运行一次 setup，或指定一个：{next}（或 cursor、opencode、grok、muse、hermes、openclaw、antigravity、deepseek、all）。",
@@ -1009,6 +1011,9 @@ export const ZH_CN: Strings = {
   settingsLanguageOverridden: '看板目前使用简体中文（--lang）。此处的选择会在稍后启动时生效。',
   settingsNotifications: '通知',
   settingsApprovals: '看板批准',
+  settingsVersionCheck: '检查新版本',
+  versionSwitchNoSecret: '这个网页不能更改这项设置：请用看板命令（agent-board）打开看板，再在这里切换。',
+  versionSwitchFailed: '无法切换版本检查：检查看板文件夹权限或标记文件，再试一次。',
   settingsOn: '开启',
   settingsOff: '关闭',
   settingsDenied: '浏览器已阻止通知。',
@@ -1285,6 +1290,7 @@ export const ZH_CN: Strings = {
   pgMoreStepsOne: (n: number): string => `还有 ${n} 个步骤`,
   pgVersion: (board: string): string => `v${board}`,
   pgVersions: (board: string, pkg: string): string => `看板程序 ${board}，软件包 ${pkg}`,
+  serveUpdateAvailable: (latest: string, command: string): string => `新版本 ${latest} 已发布。要更新，请运行：${command}`,
   serveOlderScriptSetup: (board: string, pkg: string, command: string): string => `看板程序是 ${board} 版，软件包是 ${pkg}。更新前先预览：${command}，再加上 --apply。`,
   serveOlderScriptPlugin: (board: string, pkg: string): string => `看板程序是 ${board} 版，软件包是 ${pkg}，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`,
   pgUnreadable: (agent: string): string => `无法读取 ${agent} 的进度文件，部分任务可能未显示。`,

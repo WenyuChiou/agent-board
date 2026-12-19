@@ -34,6 +34,7 @@ import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer } from './board-serve'
+import { isNewerVersion, pendingUpdate } from '../hooks/version-check'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
@@ -2603,6 +2604,14 @@ const runtimeAddressFolder = (): string => {
   return runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
 }
 
+// The one line the daily check leaves for the terminal board (#1819): it only reads what the page server kept and never asks npm.
+const updateLine = (): string => {
+  try {
+    const latest = pendingUpdate(join(runtimeAddressFolder(), addressFileName(board(path))), [boardVersion, process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''].reduce((newest, one) => /^\d+\.\d+\.\d+$/.test(one) && isNewerVersion(one, newest) ? one : newest))
+    return latest === undefined ? '' : `\n${s.serveUpdateAvailable(latest, 'npx @wenyuchiou/agent-board@latest setup --update')}\n`
+  } catch { return '' }
+}
+
 // The running page, found without making its folder: the terminal board only looks for one.
 const runningAddress = async (): Promise<Running | null> => {
   const folder = runtimeAddressFolder()
@@ -3074,6 +3083,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
+      versionCheck: process.env.AGENT_BOARD_TEST_PID === undefined,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
@@ -4782,7 +4792,7 @@ const run = async (): Promise<void> => {
     // may settle an answer a turn ended without taking (#2431); it writes nothing else.
     await settleOnRead()
     const at = Date.now()
-    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)))
+    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)) + updateLine())
   } else if (flag('--keys') !== undefined) {
     await settleOnRead()
     let state = emptyBoardState
@@ -4809,7 +4819,7 @@ const run = async (): Promise<void> => {
     // still paints it, for `| less -R`).
     await settleOnRead()
     try {
-      process.stdout.write(boardText(view(), pending(), s, options()))
+      process.stdout.write(boardText(view(), pending(), s, options()) + updateLine())
     } catch (error) {
       process.stdout.write(`${failureNote(error)}\n`)
     }
@@ -4847,7 +4857,7 @@ const run = async (): Promise<void> => {
       await runWatchTerminal()
     } else {
       await settleOnRead()
-      process.stdout.write(boardText(view(), pending(), s, options()))
+      process.stdout.write(boardText(view(), pending(), s, options()) + updateLine())
     }
   }
 }
