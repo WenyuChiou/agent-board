@@ -10458,7 +10458,7 @@ const m5aRegister = (hub, now, session = 'm5a-session') => hub.act('register', {
 const m5aPoll = (hub, one, now) => hub.act('poll', { connection: one.id, secret: one.secret, turn: 'session' }, now).messages
 const m5aOf = (hub, now, id = 'AB-M5A-1') => hub.snapshot(now).messages.find(one => one.id === id)
 
-test('a board start changes no message of a live receiver: a claim nobody said starting for is refused, a left one keeps its stamp, a claimed one still takes its receipt (#1507, #318)', () => startHub((hub, reopen, saved, store) => {
+test('a board start changes no message of a live receiver: a claim nobody said starting for stays queued with its stamp, a left one keeps its stamp, a claimed one still takes its receipt (#1507, #318, #2634)', () => startHub((hub, reopen, saved, store) => {
   const now = Date.now()
   // A Codex claim nobody said starting for.
   const starting = m5aRegister(hub(), now)
@@ -13581,7 +13581,7 @@ test('a store that closes stamps what its live automatic receivers leave, so the
   // One receiver holds a claim it never said starting for; another's message is still queued.
   const claiming = m5aRegister(hub(), now, 'closing-claim')
   hub().act('send', { id: 'AB-2634-CLAIM', target: claiming.id, turn: 'session', text: 'Check the build.' }, now)
-  m5aPoll(hub(), claiming, now + 1)
+  assert.deepEqual(m5aPoll(hub(), claiming, now + 1).map(one => one.id), ['AB-2634-CLAIM'])
   const queued = m5aRegister(hub(), now, 'closing-queued')
   hub().act('send', { id: 'AB-2634-QUEUED', target: queued.id, turn: 'session', text: 'Run the tests.' }, now)
   reopen()
@@ -13619,6 +13619,47 @@ globalThis.fetch = async (url, init) => {
     assert.equal((await board.call('/api/close', {})).status, 200)
     await pause(300)
     const refused = await board.call('/api/messages/send', { id: codexId('AB-2634-STOP'), target: connection.id, turn: 'session', text: 'Check the build and tell me what failed.' })
+    assert.deepEqual([refused.status, refused.body.error], [503, 'BOARD_STOPPING'])
+    await board.exited
+    board = await start(dir, '', ['--messages-dir', messagesDir])
+    const stored = JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).messages
+    assert.deepEqual(stored.filter(one => one.id === codexId('AB-2634-STOP')), [])
+  } finally {
+    delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
+    await board?.close().catch(() => undefined)
+    await removeKilledPageFolder(dir)
+  }
+})
+
+test('a page send through /api/act that arrives after the board began to stop is refused and stores nothing (#2634)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-stop-act-'))
+  const messagesDir = join(dir, 'messages')
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
+  const daemon = codexDaemon(dir, {})
+  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
+  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
+  codexShortWait()
+  // The Codex receiver's goodbye to the board is held for 2.5 s, longer than the stop waits for it (1.5 s): the stop is
+  // committed, and the board still answers requests, for that long.
+  const slowGoodbye = `
+const realFetch = globalThis.fetch
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes('/api/messages/disconnect')) await new Promise(next => setTimeout(next, 2500))
+  return realFetch(url, init)
+}
+`
+  let board
+  try {
+    board = await start(dir, slowGoodbye, ['--messages-dir', messagesDir, '--codex-send'], codexRoutes)
+    delete process.env.AGENT_BOARD_CODEX_BIN
+    const connection = await codexConnection(board)
+    // The card the page would press, taken before the stop begins.
+    const model = (await board.call('/api/board')).body.model
+    const visible = [...model.asks, ...model.idle, ...model.stopped, ...model.groups.flatMap(group => group.rows)].find(one => (one.agent || 'claude') === 'codex')
+    assert.ok(visible, 'the session has a card')
+    assert.equal((await board.call('/api/close', {})).status, 200)
+    await pause(300)
+    const refused = await board.call('/api/act', { type: 'message', id: codexId('AB-2634-STOP'), key: visible.key, fp: visible.fp, session: connection.session, connection: connection.id, turn: connection.turn, asked: visible.text ?? visible.question ?? '', text: 'Check the build and tell me what failed.' })
     assert.deepEqual([refused.status, refused.body.error], [503, 'BOARD_STOPPING'])
     await board.exited
     board = await start(dir, '', ['--messages-dir', messagesDir])

@@ -1828,7 +1828,7 @@
       "a board restart with a Codex claim nobody said starting for refuses it as not delivered, not no reply confirmed (#1507)": 8,
       "a board send to a working agy TUI mailbox with no hold active is accepted and offers Send on the page (#365)": 118,
       "a board start changes no mailbox message but a named hook claim and a handed-back one": 11,
-      "a board start changes no message of a live receiver: a claim nobody said starting for is refused, a left one keeps its stamp, a claimed one still takes its receipt (#1507, #318)": 17,
+      "a board start changes no message of a live receiver: a claim nobody said starting for stays queued with its stamp, a left one keeps its stamp, a claimed one still takes its receipt (#1507, #318, #2634)": 17,
       "a board start leaves an OpenCode claim, a wake handed back as unsent and a started wake as they were (#724, #1366)": 1,
       "a busy Codex thread gets the message only after its running turn ends": 4566,
       "a call to a board child ended by a signal names the signal (#1958)": 775,
