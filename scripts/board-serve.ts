@@ -356,10 +356,12 @@ let packageVersion: string | null = /^\d+\.\d+\.\d+$/.test(packageVersionValue) 
 // the same rule written here, not an import.
 export const quoteArg = (value: string): string => /^[\w./:@=,-]+$/.test(value) ? value : process.platform === 'win32'
   ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`
-const olderScriptUpdate = (): { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } | undefined => {
-  if (packageVersion === null) return undefined
+// How this board was installed, for the notices that name an update: the plugin wrote it, or setup did, with the agents it
+// installed and the data folder when that is not the default. Both the older-script notice and the daily check's line (#1819)
+// read it, in the page and in the terminal board.
+const installOf = (): 'plugin' | { agentOpts: string; dataOpts: string } => {
   const prelude = (globalThis as { AGENT_BOARD?: { codexRoot?: unknown } }).AGENT_BOARD ?? {}
-  if (typeof prelude.codexRoot !== 'string') return { update: 'plugin' }
+  if (typeof prelude.codexRoot !== 'string') return 'plugin'
   let root = resolve(prelude.codexRoot)
   // Only what setup sets up: setup refuses a retired agent in any selection that is
   // not a removal (#1327), so a retained install-gemini.json from an earlier Gemini
@@ -371,6 +373,18 @@ const olderScriptUpdate = (): { update: 'setup' | 'plugin'; command?: string; la
   if (!agents) { root = dirname(process.argv[1] ?? ''); agents = listed(root) ?? [] }
   const agentOpts = agents.length ? ` --agent ${agents.join(',')}` : ''
   const dataOpts = root !== join(homedir(), '.agent-board') ? ` --data-dir ${quoteArg(root)}` : ''
+  return { agentOpts, dataOpts }
+}
+// The line for a newer release the daily check found: the plugin's update, or setup's own command for this install.
+export const updateLineFor = (latest: string, s: Strings): string => {
+  const install = installOf()
+  return install === 'plugin' ? s.serveUpdateAvailablePlugin(latest) : s.serveUpdateAvailable(latest, `npx @wenyuchiou/agent-board@latest setup --update${install.agentOpts}${install.dataOpts}`)
+}
+const olderScriptUpdate = (): { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } | undefined => {
+  if (packageVersion === null) return undefined
+  const install = installOf()
+  if (install === 'plugin') return { update: 'plugin' }
+  const { agentOpts, dataOpts } = install
   const base = `npx @wenyuchiou/agent-board@${packageVersion} setup`
   // The page on the local network is plain HTTP: its advice is the same command without the
   // data folder, built here beside the full one, so no path can survive redaction (#1304).
@@ -780,7 +794,7 @@ export const startServer = (o: ServeOptions): void => {
   // package a launcher reports now, so the line goes without a restart once the person has updated.
   const updateOf = (isLan: boolean): { update?: { latest: string } } => {
     const latest = isLan || o.addressFile === undefined ? undefined : pendingUpdate(o.addressFile, packageVersion !== null && isNewerVersion(packageVersion, boardVersion) ? packageVersion : boardVersion)
-    return latest === undefined ? {} : { update: { latest } }
+    return latest === undefined ? {} : { update: { latest }, updateLine: updateLineFor(latest, o.s) }
   }
   let rawRefusal: RawRefusal = null
   let isApprovalFilesDirty = true

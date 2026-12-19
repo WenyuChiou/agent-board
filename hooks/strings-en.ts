@@ -1299,6 +1299,7 @@ export const EN: Strings = {
   pgVersion: (board: string): string => `v${board}`,
   pgVersions: (board: string, pkg: string): string => `board script ${board}, package ${pkg}`,
   serveUpdateAvailable: (latest: string, command: string): string => `Version ${latest} is out. To update, run: ${command}`,
+  serveUpdateAvailablePlugin: (latest: string): string => `Version ${latest} is out. To update, update the agent-board plugin in Claude Code, then run /progress connect.`,
   serveOlderScriptSetup: (board: string, pkg: string, command: string): string => `The board script is from ${board}; the package is ${pkg}. To update it, preview: ${command}, then add --apply.`,
   serveOlderScriptPlugin: (board: string, pkg: string): string => `The board script is from ${board}; the package is ${pkg}. The Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`,
   pgUnreadable: (agent: string): string => `${agent}'s progress file could not be read, so some of its tasks may be missing.`,

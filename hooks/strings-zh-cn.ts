@@ -1291,6 +1291,7 @@ export const ZH_CN: Strings = {
   pgVersion: (board: string): string => `v${board}`,
   pgVersions: (board: string, pkg: string): string => `看板程序 ${board}，软件包 ${pkg}`,
   serveUpdateAvailable: (latest: string, command: string): string => `新版本 ${latest} 已发布。要更新，请运行：${command}`,
+  serveUpdateAvailablePlugin: (latest: string): string => `新版本 ${latest} 已发布。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`,
   serveOlderScriptSetup: (board: string, pkg: string, command: string): string => `看板程序是 ${board} 版，软件包是 ${pkg}。更新前先预览：${command}，再加上 --apply。`,
   serveOlderScriptPlugin: (board: string, pkg: string): string => `看板程序是 ${board} 版，软件包是 ${pkg}，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`,
   pgUnreadable: (agent: string): string => `无法读取 ${agent} 的进度文件，部分任务可能未显示。`,

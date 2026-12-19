@@ -33,7 +33,7 @@ import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, und
 import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
-import { boardVersion, startServer } from './board-serve'
+import { boardVersion, startServer, updateLineFor } from './board-serve'
 import { isNewerVersion, pendingUpdate } from '../hooks/version-check'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
@@ -2608,7 +2608,7 @@ const runtimeAddressFolder = (): string => {
 const updateLine = (): string => {
   try {
     const latest = pendingUpdate(join(runtimeAddressFolder(), addressFileName(board(path))), [boardVersion, process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''].reduce((newest, one) => /^\d+\.\d+\.\d+$/.test(one) && isNewerVersion(one, newest) ? one : newest))
-    return latest === undefined ? '' : `\n${s.serveUpdateAvailable(latest, 'npx @wenyuchiou/agent-board@latest setup --update')}\n`
+    return latest === undefined ? '' : `\n${updateLineFor(latest, s)}\n`
   } catch { return '' }
 }
 

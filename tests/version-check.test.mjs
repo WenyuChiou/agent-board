@@ -31,6 +31,12 @@ const roots = []
 const boards = []
 const registries = []
 const savedRegistry = process.env.npm_config_registry
+// A board that setup installed, with its own data folder: the page and the terminal board name the update from it. The
+// plugin-written board has no such folder (#1819).
+const dataDir = mkdtempSync(join(tmpdir(), 'version-check-data-'))
+roots.push(dataDir)
+writeFileSync(join(dataDir, 'install-codex.json'), '{}\n')
+globalThis.AGENT_BOARD = { codexRoot: dataDir }
 after(async () => {
   if (savedRegistry === undefined) delete process.env.npm_config_registry
   else process.env.npm_config_registry = savedRegistry
@@ -170,6 +176,25 @@ test('a latest lower than the installed version is kept and offers no update', a
   assert.equal(answer.model.update, undefined)
   assert.equal((answer.model.health ?? []).some(line => line.includes(COMMAND)), false)
   assert.equal(stub.hits, 1)
+})
+
+test('a newer latest on a plugin-written board names the plugin update, and a setup install names its own data folder (#1819)', async () => {
+  await registry('ok')
+  const place = homeFor()
+  const board = await startBoard(place)
+  await waitFor('the record', () => existsSync(place.record))
+  const setup = (await board.model()).model.health.find(line => line.includes(newer))
+  assert.ok(setup.includes(`${COMMAND} --agent codex --data-dir `), setup)
+  assert.ok(terminalBoard(place).includes(`${COMMAND} --agent codex --data-dir `))
+  const saved = globalThis.AGENT_BOARD
+  globalThis.AGENT_BOARD = {}
+  try {
+    const plugin = (await board.model()).model.health.find(line => line.includes(newer))
+    assert.equal(plugin, EN.serveUpdateAvailablePlugin(newer))
+    assert.equal(plugin.includes(COMMAND), false)
+    const terminal = terminalBoard(place, {}, true)
+    assert.ok(terminal.includes(EN.serveUpdateAvailablePlugin(newer)) && !terminal.includes(COMMAND), terminal)
+  } finally { globalThis.AGENT_BOARD = saved }
 })
 
 test('a newer latest puts the version and the update command on the board', async () => {
@@ -451,7 +476,7 @@ test('the Settings page draws the switch for the computer only', async () => {
 
 // The terminal board from source, with a made-up home and the stub registry: it reads the record and never asks.
 const readdirOf = folder => readdirSync(folder).length
-const terminalBoard = (place, extra = {}) => {
+const terminalBoard = (place, extra = {}, isPlugin = false) => {
   const root = new URL('../', import.meta.url).href
   const source = `import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
@@ -462,7 +487,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   if (url.startsWith(${JSON.stringify(root)}) && url.endsWith('.ts')) return { format: 'module', source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'), { mode: 'transform' }), shortCircuit: true }
   return nextLoad(url, context)
 } })
-globalThis.AGENT_BOARD = { path: ${JSON.stringify(place.progress)}, lang: 'en' }
+globalThis.AGENT_BOARD = { path: ${JSON.stringify(place.progress)}, lang: 'en'${isPlugin ? '' : `, codexRoot: ${JSON.stringify(dataDir)}`} }
 await import(${JSON.stringify(new URL('../scripts/board-cli.ts', import.meta.url).href)})
 `
   const script = join(place.root, 'terminal.mjs')
