@@ -1,5 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
-import { CLOSING_MAX, PENDING_LIMIT, closingWords, fullMarkName, queuedCount, settleQueued } from './pending-queue.ts'
+import { CLOSING_MAX, PENDING_LIMIT, closingWords, fullMarkName, queuedNames, settleQueued } from './pending-queue.ts'
 import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
@@ -261,7 +261,7 @@ const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
 // The queue's count and closing-words helpers, shared with the board script (hooks/pending-queue.ts, #2622).
-const queuedCount = ${queuedCount}
+const queuedNames = ${queuedNames}
 const settleQueued = ${settleQueued}
 const fullMarkName = ${fullMarkName}
 const closingWords = ${closingWords}
@@ -411,7 +411,7 @@ const run = async () => {
         try { fs.writeFileSync(path.join(path.dirname(pending), fullMarkName(path, board, isWindows)), '') } catch {}
         return fail('REPORTER_QUEUE_FULL')
       }
-      if (queuedCount(fs, path, pending, board, isWindows, ${PENDING_LIMIT}) >= ${PENDING_LIMIT}) return refuse()
+      if (queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}).length >= ${PENDING_LIMIT}) return refuse()
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
@@ -463,7 +463,7 @@ const run = async () => {
       fs.writeFileSync(temporary, JSON.stringify({ version: 1, kind: 'raw', at: started, now, argv: reporterArgs, env, payload: kept }), { flag: 'wx', mode: 0o600 })
       fs.renameSync(temporary, file)
       temporary = undefined
-      if (settleQueued(fs, file, queuedCount(fs, path, pending, board, isWindows, ${PENDING_LIMIT}), ${PENDING_LIMIT}) === 'full') return refuse()
+      if (settleQueued(fs, file, queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}), ${PENDING_LIMIT}) === 'full') return refuse()
       requestRecovery()
       if (failure) hookError(failure)
       return fail('REPORTER_QUEUED')

@@ -14518,16 +14518,20 @@ test('invalid and expired inherited deadlines fail before any lifecycle write', 
   }
 }))
 
-test('queued hook events stop at 64 and the next one fails in one plain line', () => fixture(f => {
+test('queued hook events stop at 300 for the board and the next one fails in one plain line naming the full queue', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('UserPromptSubmit').status, 0)
   const before = readFileSync(f.progress)
   const queued = JSON.stringify({ version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session, now: new Date().toISOString(), isBoardPrompt: false, isPrompt: false, payload: { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1' } })
-  for (let index = 0; index < 64; index++) f.save(join(f.root, 'pending', `${String(index).padStart(3, '0')}.json`), queued)
+  for (let index = 0; index < 300; index++) f.save(join(f.root, 'pending', `${String(index).padStart(3, '0')}.json`), queued)
   const locked = lockedProgress(f)
   const result = f.event('Stop', 'turn-1', {}, locked.env)
-  assertBusyFailure(result, f)
-  assert.equal(pendingFiles(f).length, 64)
+  assert.equal(result.status, 1, result.stderr)
+  assert.equal(result.stderr.trim().split(/\r?\n/).length, 1, result.stderr)
+  assert.match(result.stderr, /QUEUE_FULL/)
+  assert.ok(!result.stderr.includes(f.home), result.stderr)
+  assert.doesNotMatch(result.stderr, /\bat /)
+  assert.equal(pendingFiles(f).length, 300)
   assert.deepEqual(readFileSync(f.progress), before)
 }))
 
@@ -14656,6 +14660,9 @@ test('a Stop whose queued copy was cut off mid-write is saved once by the worker
   assert.equal(f.install('--apply').status, 0)
   holdAutomaticRecovery(f)
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // 299 events of this board are already queued: the cut-off write must take no slot, so the worker's copy is the 300th.
+  const others = ['r2622-cut-0', 'r2622-cut-1', 'r2622-cut-2']
+  r2622Seed(f, 299, { event: 'UserPromptSubmit', id: index => others[index % 3], turn: index => `c-${Math.floor(index / 3)}`, step: 0, from: Date.now() - 120000 })
   const locked = lockedProgress(f)
   const stall = join(f.home, 'stall-before-queue-rename.cjs')
   f.save(stall, `const fs = require('node:fs')
@@ -14663,7 +14670,7 @@ const path = require('node:path')
 const rename = fs.renameSync
 fs.renameSync = (from, to) => {
   const name = String(to)
-  if (process.argv.includes('--hook-recovery-parent') && path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json') && !name.endsWith('.raw.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)
+  if (process.argv.includes('--hook-recovery-parent') && path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json') && !name.endsWith('.raw.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
   return rename(from, to)
 }
 require('node:module').syncBuiltinESMExports()
@@ -14677,14 +14684,21 @@ require('node:module').syncBuiltinESMExports()
   const names = readdirSync(join(f.root, 'pending'))
   const cut = names.filter(name => name.endsWith('.tmp'))
   assert.equal(cut.length, 1, `the board script's cut-off write is left behind: ${JSON.stringify(names)}`)
-  assert.deepEqual(pendingFiles(f).filter(name => !name.endsWith('.raw.json')), [], 'no queued copy of the board script was completed')
+  assert.equal(pendingFiles(f).filter(name => !name.endsWith('.raw.json')).length, 299, 'no queued copy of the board script was completed')
   assert.equal(r2622RawFiles(f).length, 1, 'the worker saves one raw copy')
+  assert.equal(pendingFiles(f).length, 300, 'the cut-off write took no slot')
   assert.ok(!readFileSync(join(f.root, 'pending', r2622RawFiles(f)[0]), 'utf8').includes('SYNTHETIC-PRIVATE-REPLY'))
   // The .tmp is not counted, and is swept once it is old.
   const old = new Date(Date.now() - 120000)
   utimesSync(join(f.root, 'pending', cut[0]), old, old)
+  // The seeded events are older than the session's last event, so replay drops them; the worker's copy is the one applied.
+  // The board script that was stopped left its lock; it goes stale on its own, and is aged here instead of waited for.
+  const lock = `${f.progress}.agent-board-lock`
+  if (existsSync(lock)) utimesSync(lock, old, old)
   unlinkSync(locked.marker)
-  r2622Drain(f)
+  const clock = replayClock(f, 0)
+  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
+  assert.deepEqual(pendingFiles(f), [])
   assert.deepEqual(readdirSync(join(f.root, 'pending')).filter(name => name.endsWith('.tmp')), [])
   const record = r2622Record(f, 'codex', session)
   assert.equal(record.state, 'waiting')
@@ -14692,10 +14706,10 @@ require('node:module').syncBuiltinESMExports()
 }))
 
 // Queued copies in the form this version writes: <started>-<id>.json, with no mark of their board in the name.
-const r2622Seed = (f, count, { progress = f.progress, id = session, turn = () => 'turn-1', event = 'Stop', from = Date.now() } = {}) => {
+const r2622Seed = (f, count, { progress = f.progress, id = session, turn = () => 'turn-1', event = 'Stop', from = Date.now(), step = 1 } = {}) => {
   for (let index = 0; index < count; index++) {
     // Not older than the session's last applied event, or replay drops it as overdue before it meets the busy board.
-    const at = from + index
+    const at = from + index * step
     const sessionId = typeof id === 'function' ? id(index) : id
     f.save(join(f.root, 'pending', `${String(at).padStart(15, '0')}-${createHash('sha256').update(`${progress}:${index}`).digest('hex').slice(0, 32)}.json`), JSON.stringify({
       version: 1, progress, mode: '--codex-event', agent: 'codex', session: sessionId, now: new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z'), at,
@@ -14809,46 +14823,37 @@ test('a second board on the same data root still queues and applies while the fi
   assert.match(readFileSync(other, 'utf8'), /^## Other board$/m)
 }))
 
-test('two writers at the last free slot leave one saved event and one refused with its reason (#2622)', { timeout: 40000 }, () => fixture(async f => {
+test('two writers that both publish before either counts leave the older name in the queue and refuse the newer with its reason (#2622)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('UserPromptSubmit').status, 0)
   holdAutomaticRecovery(f)
-  r2622Seed(f, 299)
+  r2622Seed(f, 299, { step: 0 })
   const locked = lockedProgress(f)
-  const reached = join(f.home, 'r2622-first-write-reached'), go = join(f.home, 'r2622-first-write-go')
-  const stall = join(f.home, 'r2622-stall-first-write.cjs')
-  // The first board script to reach its write waits there until the second has run, so both have counted 299 before either writes.
+  const published = join(f.home, 'r2622-published')
+  const stall = join(f.home, 'r2622-stall-after-publish.cjs')
+  // Each board script waits right after its queued copy is published until both have published, so both then count 301.
   f.save(stall, `const fs = require('node:fs')
 const path = require('node:path')
 const rename = fs.renameSync
 fs.renameSync = (from, to) => {
   const name = String(to)
+  const result = rename(from, to)
   if (process.argv.includes('--hook-recovery-parent') && path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json') && !name.endsWith('.raw.json')) {
-    let isFirst = false
-    try { fs.writeFileSync(${JSON.stringify(reached)}, '', { flag: 'wx' }); isFirst = true } catch {}
-    const until = Date.now() + 5000
-    if (isFirst) while (!fs.existsSync(${JSON.stringify(go)}) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+    fs.mkdirSync(${JSON.stringify(published)}, { recursive: true })
+    fs.writeFileSync(path.join(${JSON.stringify(published)}, String(process.pid)), '')
+    const until = Date.now() + 4000
+    while (fs.readdirSync(${JSON.stringify(published)}).length < 2 && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
   }
-  return rename(from, to)
+  return result
 }
 require('node:module').syncBuiltinESMExports()
 `)
   const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(stall)}` }
-  const fire = () => fireCommand({ ...f, env }, r2622StopCommand(f), r2622StopInput)
-  const first = fire()
-  // A writer that refuses its event never reaches a write: the second then runs on its own.
-  let isFirstDone = false
-  first.then(() => { isFirstDone = true }, () => { isFirstDone = true })
-  for (const until = Date.now() + 8000; !existsSync(reached) && !isFirstDone && Date.now() < until;) await new Promise(done => setTimeout(done, 25))
-  const second = fire()
-  await new Promise(done => setTimeout(done, 600))
-  writeFileSync(go, '')
-  const results = await Promise.all([first, second])
+  const results = await Promise.all([0, 1].map(() => fireCommand({ ...f, env }, r2622StopCommand(f), r2622StopInput)))
   for (const result of results) assert.equal(result.status, 0, hookFailure(result))
-  const files = pendingFiles(f)
-  const refused = hookLog(f).split(/\r?\n/).filter(line => r2622Full.test(line)).length
-  assert.equal(files.length, 300, `files ${files.length}, refused ${refused}: ${hookLog(f)}`)
-  assert.equal(refused, 1, hookLog(f))
+  assert.equal(readdirSync(published).length, 2, 'both writers published before either counted')
+  assert.equal(pendingFiles(f).length, 300, hookLog(f))
+  assert.equal(hookLog(f).split(/\r?\n/).filter(line => /REPORTER_QUEUE_FULL/.test(line)).length, 1, hookLog(f))
 }))
 
 test('a full queue drains each event exactly once and clears its warning (#2622)', { timeout: 40000 }, () => fixture(async f => {

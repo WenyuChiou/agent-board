@@ -63,7 +63,7 @@ import { doneSettle, idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
-import { PENDING_LIMIT, PENDING_WARN, fullMarkName, queuedCount } from '../hooks/pending-queue'
+import { PENDING_LIMIT, PENDING_WARN, fullMarkName, queuedNames } from '../hooks/pending-queue'
 import * as nodeFs from 'node:fs'
 import * as nodePath from 'node:path'
 import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
@@ -2764,7 +2764,7 @@ const serveFile = (): string => {
 const queueLine = (): string => {
   try {
     const folder = nodePath.join(settingsDataDir(), 'pending'), isWindows = process.platform === 'win32'
-    const waiting = queuedCount(nodeFs, nodePath, folder, path, isWindows, PENDING_WARN)
+    const waiting = queuedNames(nodeFs, nodePath, folder, path, isWindows, PENDING_WARN).length
     if (waiting < PENDING_WARN) return ''
     const refused = waiting >= PENDING_LIMIT && existsSync(nodePath.join(settingsDataDir(), fullMarkName(nodePath, path, isWindows)))
     return `\n${s.doctor.plain.queueFilling(waiting, PENDING_LIMIT)}${refused ? `: ${s.doctor.plain.queueRefused}` : ''}\n`

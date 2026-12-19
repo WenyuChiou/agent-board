@@ -6,7 +6,7 @@ import { progressTail, readable } from '../hooks/parse'
 import { isTornLedger, questionsPath } from '../hooks/questions'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
-import { PENDING_LIMIT, PENDING_WARN, queuedCount } from '../hooks/pending-queue'
+import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
@@ -133,7 +133,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       add({ agent, count, lastAt, ...(event ? { event } : {}) }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent}${event ? ` ${event}` : ''} ×${count} (${lastAt})`)
     }
     // This board's events waiting to be applied (hooks/pending-queue.ts, #2622): from the filling mark up, the queue is named.
-    const waiting = queuedCount({ readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN)
+    const waiting = queuedNames({ readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN).length
     if (waiting >= PENDING_WARN) add({ count: waiting }, d.hooks, 'QUEUE_FILLING', `${waiting} / ${PENDING_LIMIT}`)
   })
   await group('saves', add => {

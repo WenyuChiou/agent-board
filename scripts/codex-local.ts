@@ -28,7 +28,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { PENDING_LIMIT, fullMarkName, queuedCount, settleQueued } from '../hooks/pending-queue'
+import { PENDING_LIMIT, fullMarkName, queuedNames, settleQueued } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
@@ -1739,15 +1739,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      const count = (): number => queuedCount(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT)
+      const names = (): string[] => queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT)
       const refuse = (): never => {
         try { writeFileSync(fullMark, '') } catch {}
         throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
       }
-      if (count() >= PENDING_LIMIT) refuse()
+      if (names().length >= PENDING_LIMIT) refuse()
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
-      if (settleQueued(nodeFs, file, count(), PENDING_LIMIT) === 'full') refuse()
+      if (settleQueued(nodeFs, file, names(), PENDING_LIMIT) === 'full') refuse()
       queuedFile = file
     }
     // Antigravity's turn log (#1396, D2): appended to before the lock below and before any board call, so a lock that stays
@@ -1920,7 +1920,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             processed += 1
           }
           // A queue that has room again no longer shows why it refused an event.
-          if (queuedCount(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT) < PENDING_LIMIT) try { unlinkSync(fullMark) } catch {}
+          if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length < PENDING_LIMIT) try { unlinkSync(fullMark) } catch {}
           if (current === undefined) return
           if (isInferredReport && reportSession() !== current.session) throw new Error('UNBOUND_REPORT')
           const applied = apply(current)

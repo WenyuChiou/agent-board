@@ -14,31 +14,34 @@ export const CLOSING_MAX = 1500
 // The functions below name nothing outside themselves: the hook worker is generated source that embeds
 // their text (`${fn}`), so each must stay a plain function with no import, constant or helper of this file.
 
-// How many events this board has queued. A folder with fewer than the limit holds fewer than that for any board, so only a
-// fuller one is read, to count the entries that name this board's progress file (an entry that cannot be read counts, as
-// the safe side). `isWindows` makes the board's path compare without its letter case.
-export const queuedCount = (fs: any, path: any, directory: string, progress: string, isWindows: boolean, limit: number): number => {
+// The names of the events this board has queued, in name order (the start time, zero-padded, then the id: a total order). A folder
+// with fewer than the limit holds fewer than that for any board, so only a fuller one is read, to keep the entries that name
+// this board's progress file (an entry that cannot be read counts, as the safe side). `isWindows` makes the board's path
+// compare without its letter case.
+export const queuedNames = (fs: any, path: any, directory: string, progress: string, isWindows: boolean, limit: number): string[] => {
   let names: string[]
-  try { names = fs.readdirSync(directory).filter((name: string) => name.endsWith('.json')) } catch { return 0 }
-  if (names.length < limit) return names.length
+  try { names = fs.readdirSync(directory).filter((name: string) => name.endsWith('.json')) } catch { return [] }
+  names.sort()
+  if (names.length < limit) return names
   const key = (text: string): string => isWindows ? path.resolve(text).toLowerCase() : path.resolve(text)
   const board = key(progress)
-  let count = 0
+  const kept: string[] = []
   for (const name of names) {
     try {
       const entry = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
       const at = Array.isArray(entry.argv) ? entry.argv.indexOf('--progress-file') : -1
       const named = entry.kind === 'raw' && at >= 0 ? entry.argv[at + 1] : entry.progress
-      if (typeof named !== 'string' || key(named) === board) count += 1
-    } catch { count += 1 }
+      if (typeof named !== 'string' || key(named) === board) kept.push(name)
+    } catch { kept.push(name) }
   }
-  return count
+  return kept
 }
 
-// After a writer has saved `file`, with `count` the board's queue counted then: 'full' when that is more than the limit (the
-// file is removed again), else 'ok'.
-export const settleQueued = (fs: any, file: string, count: number, limit: number): 'ok' | 'full' => {
-  if (count <= limit) return 'ok'
+// After a writer has saved `file`, with `names` the board's queue read then: more than the limit means the writers that saved
+// together went over it together. They all see the same names, so the one whose file is not among the oldest `limit` leaves
+// (its file is removed again, 'full') and the others stay; a writer that reads after that sees the limit and stays.
+export const settleQueued = (fs: any, file: string, names: string[], limit: number): 'ok' | 'full' => {
+  if (names.length <= limit || names.slice(0, limit).includes(file.split(/[\\/]/).pop() as string)) return 'ok'
   try { fs.unlinkSync(file) } catch {}
   return 'full'
 }
