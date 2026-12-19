@@ -1040,7 +1040,8 @@ const main = () => {
       unread: own.filter(agent => !waiting.includes(agent) && facts(agent).trust === 'unknown' && facts(agent).approved !== false),
     })
     let { approvals, revoked, unread } = decide()
-    const uses = newUses.filter(one => own.some(agent => typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version)))
+    // A sidecar the connector manages has no install version to compare, so it is never a reason to ask about a new use (#1819).
+    const uses = newUses.filter(one => own.some(agent => !isSidecarOnly(agent) && (typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version))))
     const hooks = own.flatMap(agent => facts(agent).hooks.map(hook => ({ agent, ...hook })))
     const files = [...new Set(own.flatMap(agent => facts(agent).loaded))]
     // The release's own files, a hook's command among them, are the release's to change: only a host's approval and a new use
