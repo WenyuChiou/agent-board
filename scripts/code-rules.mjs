@@ -287,12 +287,13 @@ export const rules = [
   {
     id: 'codex-sqlite-home',
     applies: path => path.startsWith('tests/'),
-    // An object key or an assignment (`env.CODEX_HOME = …`) that sets the Codex home without the database folder on the
-    // same line or the next one; a destructuring that takes CODEX_HOME out sets nothing (#2559).
+    // An object key or an assignment (`env.CODEX_HOME = …`) that sets the Codex home without setting the database folder
+    // on the same line or the next one; a destructuring that takes CODEX_HOME out sets nothing (#2559).
     test: (text, item, context = {}) => {
+      const setsDatabase = line => /\bCODEX_SQLITE_HOME\s*:|\.CODEX_SQLITE_HOME\s*=(?!=)/.test(line)
       if (!/\bCODEX_HOME\s*:/.test(text) && !/\.CODEX_HOME\s*=(?!=)/.test(text)) return false
-      if (/\bCODEX_SQLITE_HOME\b/.test(text) || /\b(?:const|let|var)\s*\{[^}]*\bCODEX_HOME\s*:/.test(text)) return false
-      return !/\bCODEX_SQLITE_HOME\b/.test(context.nextCode?.()?.code ?? '')
+      if (setsDatabase(text) || /\b(?:const|let|var)\s*\{[^}]*\bCODEX_HOME\s*:/.test(text)) return false
+      return !setsDatabase(context.nextCode?.()?.code ?? '')
     },
     cause: 'a test child can inherit the account’s Codex database directory.',
     fix: 'spread codexHomes(home) from tests/helpers/codex-env.mjs or set CODEX_SQLITE_HOME on the same line.',

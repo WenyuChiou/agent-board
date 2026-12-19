@@ -24,6 +24,7 @@ test('test children isolate the Codex database with the Codex home', () => {
   assert.deepEqual(failures("env.CODEX_HOME = join(home, '.codex')").map(item => item.rule), ['codex-sqlite-home'])
   assert.deepEqual(failures("f.env.CODEX_HOME = home; f.env.CODEX_SQLITE_HOME = home"), [])
   assert.deepEqual(failures("if (env.CODEX_HOME === home) return"), [])
+  assert.deepEqual(failures("const env = { ...process.env, CODEX_HOME: home }; console.log(env.CODEX_SQLITE_HOME)").map(item => item.rule), ['codex-sqlite-home'])
 })
 
 test('a new setTimeout in a hooks file outside the allow-list fails with its cause and fix', () => {
