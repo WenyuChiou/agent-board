@@ -2,13 +2,14 @@
 // source with a made-up home, and the registry is a stub on this computer (npm_config_registry): nothing here reaches npm.
 // The module under test is imported inside each test that needs it (tests/helpers/version-check-kit.mjs), so on a checkout
 // without it this file still loads and each test fails on its own assertion.
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { pause } from './helpers/wait.mjs'
 import {
-  COMMAND, DAY_MS, EN, boardVersion, claimsOf, control, homeFor, lower, makeUnreadable, newer, openPage, recordOf, registry,
+  COMMAND, DAY_MS, EN, PAGE, boardVersion, claimsOf, control, homeFor, lower, makeUnreadable, newer, openPage, pageChild, recordOf, registry,
   startBoard, terminalBoard, terminalBoardAsync, versionCheck, waitFor, writeOff, writeRecord,
 } from './helpers/version-check-kit.mjs'
 
@@ -408,7 +409,7 @@ test('a failed request after a newer latest keeps the line and spends the day (#
   writeRecord(waiting, Date.now() - DAY_MS - 3_600_000, newer)
   const begun = Date.now()
   const waitingBoard = await startBoard(waiting, { page: false })
-  assert.equal((await waitingBoard.call('/api/board')).status, 200)
+  assert.equal((await waitingBoard.call('/api/board', undefined, PAGE)).status, 200)
   await waitFor('the held request', () => held.hits === 1)
   assert.ok(Date.now() - begun < 1_500, `the first board answer came ${Date.now() - begun} ms after the start`)
   assert.equal(held.held.length, 1, 'the request is still held when the page has its answer')
@@ -421,7 +422,7 @@ test('a failed request after a newer latest keeps the line and spends the day (#
     const started = Date.now()
     const board = await startBoard(place, { page: false })
     const before = Date.now()
-    assert.equal((await board.call('/api/board')).status, 200)
+    assert.equal((await board.call('/api/board', undefined, PAGE)).status, 200)
     assert.ok(Date.now() - before < 1_500, `${mode}: the first board answer took ${Date.now() - before} ms`)
     await waitFor('the new check time', () => recordOf(place).checkedAt !== new Date(earlier).toISOString(), 2_500)
     await waitFor('the claim to go', () => claimsOf(place).length === 0, 3_000)
@@ -456,16 +457,104 @@ test('a registry that redirects is not followed, and a refused answer is closed 
   assert.equal(recordOf(other).latest, undefined)
 })
 
-test('a server started with no page asks nothing until a page reads the board (#1819)', async () => {
+test('the terminal\'s route refresh starts no check; a page\'s read does (#1819)', async () => {
   const stub = await registry('ok')
   const place = homeFor()
   const board = await startBoard(place, { page: false })
+  // The terminal board's forwarding hint reads the board with the token only; a page names itself in `x-board-page`.
+  assert.equal((await board.call('/api/board')).status, 200)
   await control()
   assert.equal(stub.hits, 1, 'only the control home asked')
   assert.equal(existsSync(place.record), false)
-  assert.equal((await board.call('/api/board')).status, 200)
+  assert.equal((await board.call('/api/version-check/switch', { enabled: true }, await openPage(board))).status, 200)
+  await pause(300)
+  assert.equal(stub.hits, 1, 'pressing the switch on before any page has read the board starts nothing')
+  assert.equal(existsSync(place.record), false)
+  assert.equal((await board.call('/api/board', undefined, PAGE)).status, 200)
   await waitFor('the request', () => stub.hits === 2)
   await waitFor('the record', () => existsSync(place.record) && recordOf(place).latest === newer)
+})
+
+test('an unreadable record over 4,096 bytes is left alone (#1819)', async t => {
+  const stub = await registry('ok')
+  const place = homeFor()
+  writeFileSync(place.record, `${JSON.stringify({ checkedAt: new Date(Date.now() - 25 * 3_600_000).toISOString(), latest: newer })}${' '.repeat(5_000)}\n`)
+  const bytes = readFileSync(place.record)
+  const undo = makeUnreadable(place.record)
+  if (undo === null) { t.skip('this account cannot make a file unreadable'); return }
+  try {
+    const board = await startBoard(place)
+    await twoPasses(place)
+    assert.deepEqual(((await board.model()).model.health ?? []).filter(line => line.includes(COMMAND)), [], 'no line on the page')
+    assert.deepEqual(terminalBoard(place).split('\n').filter(line => line.includes(COMMAND)), [], 'no line in the terminal')
+  } finally { undo() }
+  assert.equal(statSync(place.record).size, bytes.length, 'the record keeps its size')
+  assert.ok(readFileSync(place.record).equals(bytes), 'the record keeps its bytes')
+  await control()
+  assert.equal(stub.hits, 1, 'only the control home asked')
+})
+
+test('a blank settings file counts as off, and the switch refuses to write over it (#1819)', async () => {
+  const stub = await registry('ok')
+  const place = homeFor()
+  writeFileSync(place.settings, ' \n')
+  const board = await startBoard(place)
+  await twoPasses(place)
+  assert.equal(existsSync(place.record), false)
+  assert.equal((await board.model()).model.update, undefined)
+  const pressed = await board.call('/api/version-check/switch', { enabled: true }, await openPage(board))
+  assert.equal(pressed.status, 409)
+  assert.equal(pressed.body.note, EN.versionSwitchFailed)
+  assert.equal(readFileSync(place.settings, 'utf8'), ' \n', 'the blank file keeps its bytes')
+  await control()
+  assert.equal(stub.hits, 1, 'only the control home asked')
+})
+
+test('an off choice saved while the claim is taken sends nothing (#1819)', async () => {
+  const stub = await registry('ok')
+  const place = homeFor()
+  const { checkVersion } = await versionCheck()
+  // The first look finds the switch on; the next, just before the day is spent, finds the choice another server saved.
+  let looks = 0
+  await checkVersion(place.file, Date.now, () => ++looks > 1)
+  assert.ok(looks > 1, 'the choice was read again')
+  assert.equal(stub.hits, 0)
+  assert.equal(existsSync(place.record), false, 'the day is not spent')
+  assert.deepEqual(claimsOf(place), [], 'no claim is left')
+  await control()
+  assert.equal(stub.hits, 1, 'only the control home asked')
+})
+
+test('the switch says a lock was left (#1819)', async () => {
+  await registry('ok')
+  const place = homeFor()
+  writeOff(place)
+  const board = await startBoard(place)
+  const headers = await openPage(board)
+  const lock = `${place.settings}.agent-board.lock`
+  const unlink = fs.unlinkSync
+  const denied = mock.method(fs, 'unlinkSync', (name, ...rest) => {
+    if (String(name).endsWith('.agent-board.lock')) throw Object.assign(new Error('synthetic denied unlink'), { code: 'EACCES' })
+    return unlink(name, ...rest)
+  })
+  let pressed
+  try { syncBuiltinESMExports(); pressed = await board.call('/api/version-check/switch', { enabled: true }, headers) } finally { denied.mock.restore(); syncBuiltinESMExports() }
+  try {
+    assert.equal(pressed.status, 200, JSON.stringify(pressed.body))
+    assert.equal(pressed.body.isOff, false, 'the choice was saved')
+    assert.ok(pressed.body.note.includes(basename(lock)), pressed.body.note)
+    assert.equal(pressed.body.lockLeft, true)
+    assert.equal(existsSync(lock), true)
+  } finally { rmSync(lock, { force: true }) }
+})
+
+test('a page server child started without --version-check asks nothing, and with it asks once (#1819)', async () => {
+  const stub = await registry('ok')
+  assert.equal((await (await pageChild(homeFor())).read()).status, 200)
+  await pause(1_000)
+  assert.equal(stub.hits, 0, 'a child without the flag sends nothing')
+  assert.equal((await (await pageChild(homeFor(), ['--version-check'])).read()).status, 200)
+  await waitFor('the request', () => stub.hits === 1)
 })
 
 test('the line goes when the installed version reaches or passes latest (#1819)', async () => {

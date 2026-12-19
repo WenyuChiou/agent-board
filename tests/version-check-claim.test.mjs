@@ -2,7 +2,8 @@
 // minute it made it in, so nobody ever removes another server's claim and a claim left by a server that died stops the
 // others for two minutes at most. The tests place a second server between the steps of the first (the `between` step of
 // `takeClaim`), which a pause and a count cannot do.
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { claimsOf, control, homeFor, newer, recordOf, registry, startBoard, versionCheck, waitFor } from './helpers/version-check-kit.mjs'
@@ -25,6 +26,17 @@ test('two servers that claim at the same moment never both ask, and the loser\'s
     assert.equal(existsSync(winners[0]), true, `${label}: the winner's claim is there`)
     assert.deepEqual(claimsOf(place).length, 1, `${label}: the loser's claim is gone`)
   }
+})
+
+// On Windows a file made through a dangling link makes the link's target, so a claim name that is one is another server's.
+test('a dangling link at this minute\'s claim name is not followed (#1819)', { skip: process.platform !== 'win32' && 'Windows only' }, async t => {
+  const { takeClaim } = await versionCheck()
+  const place = homeFor()
+  const at = 1_700_000_000_000 - (1_700_000_000_000 % MINUTE) + 5_000
+  const target = join(place.root, 'claim-target')
+  try { symlinkSync(target, claimName(place, Math.floor(at / MINUTE)), 'file') } catch { t.skip('this account cannot make links'); return }
+  assert.equal(takeClaim(place.file, at), null)
+  assert.equal(existsSync(target), false, 'the link\'s target was not made')
 })
 
 test('a claim two minutes old is ignored and one a minute old is not (#1819)', async () => {

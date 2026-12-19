@@ -32,6 +32,8 @@ export const COMMAND = 'npx @wenyuchiou/agent-board@latest setup --update'
 export const newer = `${Number(boardVersion.split('.')[0]) + 1}.0.0`
 export const lower = '0.0.1'
 export const DAY_MS = 86_400_000
+// What the page sends with each read of the board; the terminal's route refresh sends the token only.
+export const PAGE = { 'x-board-page': 'p-synthetic' }
 
 const roots = []
 const boards = []
@@ -108,7 +110,7 @@ export const startBoard = async (place = homeFor(), { check = true, page = true,
     startServer({
       port: 0, messagesDirectory: messages, routes: [], s: EN, ping: {}, addressFile: place.file, ...(check ? { versionCheck: true } : {}),
       ...(gate === undefined ? {} : { isVersionCheckOff: () => gate(place.settings) }),
-      setVersionCheck: isOn => updateSettings(place.settings, text => withBoardSettings(text, { versionCheck: isOn })),
+      setVersionCheck: isOn => updateSettings(place.settings, text => withBoardSettings(text, { versionCheck: isOn }, true)),
       ...(ms === undefined ? {} : { versionCheckMs: ms }), ...(now === undefined ? {} : { now }),
       view: () => buildView(parseProgress(readFileSync(place.progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
@@ -129,8 +131,8 @@ export const startBoard = async (place = homeFor(), { check = true, page = true,
   }
   const board = { ...place, origin, token, opened, call, model: async () => (await call('/api/board')).body, close: async () => { await call('/api/close', {}).catch(() => undefined); await isStopped } }
   boards.push(board)
-  // A page's first read of the board is what starts the check.
-  if (check && page) await call('/api/board')
+  // A page's first read of the board, which names the page, is what starts the check.
+  if (check && page) await call('/api/board', undefined, PAGE)
   return board
 }
 
@@ -211,3 +213,23 @@ export const terminalBoardAsync = (place, extra = {}, isPlugin = false, dataRoot
   child.on('error', error => { clearTimeout(timer); reject(error) })
   child.on('close', status => { clearTimeout(timer); status === 0 ? resolve(out) : reject(new Error(`terminal board exited ${status}\n${err}\n${out}`)) })
 })
+
+// The page server as a child (`--serve-child`), the way setup starts it but without AGENT_BOARD_TEST_PID; `flags` go after
+// `--serve-child`. `read` is a page's read of the board; the child is ended after the test.
+export const pageChild = async (place, flags = []) => {
+  const { script, env } = terminalSetup(place, {}, false, dataDir)
+  delete env.AGENT_BOARD_TEST_PID
+  const run = join(place.root, 'run')
+  mkdirSync(run, { recursive: true, mode: 0o700 })
+  const child = spawn(process.execPath, [script, '--serve-child', ...flags], { cwd: place.home, env: { ...env, XDG_RUNTIME_DIR: run, TEMP: place.home, TMP: place.home, APPDATA: place.home, LOCALAPPDATA: place.home }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  let err = ''
+  child.stderr.on('data', chunk => { err += chunk })
+  boards.push({ close: async () => { child.kill() } })
+  const url = await new Promise((done, fail) => {
+    let out = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => { out += chunk; if (out.includes('\n')) done(new URL(out.split('\n')[0].trim())) })
+    child.once('exit', code => fail(new Error(`the page server child exited ${code}: ${err}`)))
+  })
+  return { read: () => fetch(new URL('/api/board', url.origin), { headers: { 'x-board-token': url.searchParams.get('t'), ...PAGE } }) }
+}
