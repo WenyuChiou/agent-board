@@ -1,8 +1,9 @@
 // The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -281,30 +282,52 @@ describe('life-cycle kit', { concurrency: true }, () => {
 })
 
 // A browser that is still starting can leave its first /json/list request hanging; that request counts as no answer yet, so
-// the read asks again until its limit instead of failing on the first slow answer (#2416).
-test('the probe for the browser page treats a /json/list request that hangs as no answer yet, and the next one finds the page (#2416)', async () => {
-  const kit = await import('./kit/page-measure.mjs')
-  assert.equal(typeof kit.pageTarget, 'function', 'the probe for the page is its own step')
+// the read asks again until its limit instead of failing on the first slow answer (#2416). `readInBrowser` waits through
+// `browserTarget`; a stand-in browser here is a profile folder naming a local server's port.
+const standInBrowser = async (answers) => {
+  const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-probe-'))
   let asked = 0
   const held = []
-  const browser = createServer((request, answer) => {
+  const server = createServer((request, answer) => {
     if (request.url !== '/json/list') return answer.end('[]')
     asked += 1
-    if (asked === 1) return held.push(answer)
+    if (!answers(asked)) return held.push(answer)
     answer.setHeader('content-type', 'application/json')
     answer.end(JSON.stringify([{ type: 'background_page' }, { type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/one' }]))
   })
-  await new Promise(done => browser.listen(0, '127.0.0.1', done))
-  try {
-    const { port } = browser.address()
-    assert.equal(await kit.pageTarget(port, 200), undefined, 'a request that hangs past its time is no answer yet, not a failure')
-    const target = await kit.pageTarget(port, 2_000)
-    assert.equal(target?.webSocketDebuggerUrl, 'ws://127.0.0.1:1/devtools/page/one', 'the next request finds the page')
-    assert.equal(asked, 2)
-  } finally {
-    for (const answer of held) answer.destroy()
-    await new Promise(done => browser.close(done))
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  writeFileSync(join(profile, 'DevToolsActivePort'), `${server.address().port}\n/devtools/browser/one\n`)
+  return {
+    profile, asked: () => asked,
+    close: async () => {
+      for (const answer of held) answer.destroy()
+      await new Promise(done => server.close(done))
+      rmSync(profile, { recursive: true, force: true })
+    },
   }
+}
+
+test('the browser read asks /json/list again after a request that hangs, and finds the page (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.browserTarget, 'function', 'the wait for the browser page is its own step')
+  const browser = await standInBrowser(asked => asked > 1)
+  try {
+    const target = await kit.browserTarget({ profile: browser.profile, until: Date.now() + 10_000, probeMs: 200 })
+    assert.equal(target?.webSocketDebuggerUrl, 'ws://127.0.0.1:1/devtools/page/one', 'the next request finds the page')
+    assert.equal(browser.asked(), 2, 'a request that hung past its time was asked again, once')
+  } finally { await browser.close() }
+})
+
+test('a browser whose /json/list never answers ends as no page within the read\'s limit (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.browserTarget, 'function', 'the wait for the browser page is its own step')
+  const browser = await standInBrowser(() => false)
+  try {
+    const started = Date.now()
+    await assert.rejects(kit.browserTarget({ profile: browser.profile, until: started + 1_000, probeMs: 300 }), /gave no page/)
+    assert.ok(Date.now() - started < 2_500, `it gave up near its limit, not after a 10 s probe (${Date.now() - started} ms)`)
+    assert.ok(browser.asked() >= 2, `it asked more than once (${browser.asked()})`)
+  } finally { await browser.close() }
 })
 
 test('the probe for the browser page treats a refused /json/list request as no answer yet (#2416)', async () => {
