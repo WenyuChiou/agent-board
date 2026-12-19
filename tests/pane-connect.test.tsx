@@ -1657,12 +1657,15 @@ const LINK = `${BOARD}/open/code-1`
 const NEXT = 'http://127.0.0.1:4200'
 const OLD_BOARD = `${installedBoard()}\n// the plugin file, updated outside this window`
 const INSTALL = `${EN.livePageFallback}\n${EN.livePageNeedsInstall}\n${EN.livePageCommand(boardRun(LIVE_SCRIPT, ['--serve']))}`
-const PROVEN: BoardAnswer = { status: 200, json: { path: FILE, version: '0.26.0', pageAgo: null, pageHeardAgo: null, wantsKeyedPage: false } }
-const OPENED: BoardAnswer = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: true } }
-const UNDER_WAY: BoardAnswer = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: false } }
-const PAGE_OPEN: BoardAnswer = { status: 200, json: { path: FILE, pageAgo: null, pageHeardAgo: 2000, wantsKeyedPage: false } }
-const NO_WINDOW: BoardAnswer = { status: 200, json: { isOpen: false, hasTried: false, isRedeemed: false } }
-type BoardAnswer = { status: number; json?: unknown; text?: string } | 'silent' | 'refused' | (() => BoardAnswer)
+const PROVEN: Reply = { status: 200, json: { path: FILE, version: '0.26.0', pageAgo: null, pageHeardAgo: null, wantsKeyedPage: false } }
+const OPENED: Reply = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: true } }
+const UNDER_WAY: Reply = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: false } }
+const PAGE_OPEN: Reply = { status: 200, json: { path: FILE, pageAgo: null, pageHeardAgo: 2000, wantsKeyedPage: false } }
+const NO_WINDOW: Reply = { status: 200, json: { isOpen: false, hasTried: false, isRedeemed: false } }
+type Reply = { status: number; json?: unknown; text?: string }
+// One answer, or a step that gives one when the request comes (never another step), so a called step is always resolved.
+type Resolved = Reply | 'silent' | 'refused'
+type BoardAnswer = Resolved | (() => Resolved)
 type Asked = { route: string; method: unknown; headers: Record<string, string>; body: Record<string, unknown> | null }
 
 // The running board's answers, in order; the last one repeats. Every request to it is kept.
