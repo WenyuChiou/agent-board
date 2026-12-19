@@ -2657,7 +2657,7 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
     }
     finally { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited }
   }
-  return { address, call, close, exited, kill: signal => child.kill(signal), stderr: () => err, report: async () => `${await childReport()}; child: ${startTrace(trace)}` }
+  return { address, call, close, exited, pid: child.pid, kill: signal => child.kill(signal), stderr: () => err, report: async () => `${await childReport()}; child: ${startTrace(trace)}` }
 }
 const readFileSyncSafe = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
 // Transport sends need an exact progress row so the board can establish the receiver's state.
@@ -10478,15 +10478,16 @@ test('a board start changes no message of a live receiver: a claim nobody said s
   // The start's own step hands back nothing of theirs; the load's other rules do the rest.
   assert.equal(restartMessages(before, now + 2), before)
   reopen()
-  // A store that closes stamps a live automatic receiver's claim too (#2634); only a hard kill leaves it unstamped, and the next start refuses it.
+  // The start stamps what the automatic receivers left, a claim nobody said starting for included (#2634).
   assert.deepEqual([saved('AB-LIVE-1').status, saved('AB-LIVE-1').error, typeof saved('AB-LIVE-1').leftAt], ['queued', '', 'number'])
-  assert.deepEqual([saved('AB-LIVE-2').status, saved('AB-LIVE-2').error, saved('AB-LIVE-2').leftAt], ['queued', '', stamp])
+  assert.deepEqual([saved('AB-LIVE-2').status, saved('AB-LIVE-2').error, typeof saved('AB-LIVE-2').leftAt], ['queued', '', 'number'])
+  const restamped = saved('AB-LIVE-2').leftAt
   assert.equal(saved('AB-LIVE-3').status, 'uncertain')
   const resumed = hub().act('register', { agent: 'codex', session: 'plain-session', surface: SURFACE_IDS.cli, turn: 'turn2' }, now + 3)
   hub().act('receipt', { connection: resumed.id, secret: resumed.secret, id: 'AB-LIVE-3', nonce: claim.nonce, status: 'acknowledged', reply: `ACK ${claim.nonce}` }, now + 4)
   assert.equal(saved('AB-LIVE-3').status, 'acknowledged')
   // The left one is refused once its stamp is LEFT_MS old.
-  const refused = hub().snapshot(stamp + 10 * 60_000 + 1).messages.find(one => one.id === 'AB-LIVE-2')
+  const refused = hub().snapshot(restamped + 10 * 60_000 + 1).messages.find(one => one.id === 'AB-LIVE-2')
   assert.deepEqual([refused.status, refused.error], ['rejected', 'DISCONNECTED'])
 }))
 
@@ -10600,7 +10601,7 @@ test('a late give-back from a connection whose claim the board already sent back
   assert.deepEqual(m5aOf(hub(), now + 20_002), back)
 }))
 
-test('a board restart with a Codex claim nobody said starting for puts it back in the queue with its text, stamped by the store that closed, not no reply confirmed (#1507, #2634)', () => m5aHub((hub, reopen) => {
+test('a board restart with a Codex claim nobody said starting for puts it back in the queue with its text, stamped at the start, not no reply confirmed (#1507, #2634)', () => m5aHub((hub, reopen) => {
   const now = Date.now()
   const one = m5aRegister(hub(), now)
   hub().act('send', { id: 'AB-M5A-1', target: one.id, turn: 'session', text: 'Check the build.' }, now)
@@ -13548,8 +13549,8 @@ test('a session has a message waiting while one sent to it is queued, in doubt o
   } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-// #2634: a stop settles every message owed to a session. The store, not each receiver, stamps what its live automatic
-// receivers leave, and a board that has begun to stop takes no new send.
+// #2634: the store records its live automatic receivers while they are connected, so the next start keeps what they left, however the board ended.
+// A queued message of a recorded receiver is kept with its text and stamped at the start; any other connection's is refused as before.
 test('a message an automatic receiver gave back stays queued with its text across an idle exit and the next start (#2634)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-idle-giveback-'))
   const args = ['--messages-dir', join(dir, 'messages'), '--idle-minutes', '0.01']
@@ -13576,154 +13577,180 @@ test('a message an automatic receiver gave back stays queued with its text acros
   }
 })
 
-test('a store that closes stamps what its live automatic receivers leave, so the next start keeps it (#2634)', () => startHub((hub, reopen, saved) => {
+// A store the way a hard end leaves it: the file as it stood before the hub went, since a killed board writes nothing more. The
+// hub is closed only to give its lock back, and whatever its close wrote is put back as it was (#2634).
+const withHardEnds = async fn => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-hard-end-'))
+  const file = join(dir, 'messages.json')
+  let hub = createMessaging(dir)
+  // A register alone writes no file on a board without the list, so a missing file reads as an empty store.
+  const store = () => existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { messages: [] }
+  const saved = id => store().messages.find(one => one.id === id)
+  const hardEnd = () => { const bytes = readFileSync(file); hub.close(); writeFileSync(file, bytes) }
+  const startAgain = () => { hub = createMessaging(dir); return hub }
+  try { return await fn({ hub: () => hub, hardEnd, startAgain, store, saved, dir, file }) } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+}
+// An automatic receiver of one session, as the page's own receivers register (unclaimed, session scope).
+const automaticReceiver = (hub, now, session, extra = {}) => hub.act('register', { agent: 'codex', session, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true, ...extra }, now)
+const sendTo = (hub, now, id, receiver, text = 'Check the build.') => hub.act('send', { id, target: receiver.id, turn: 'session', text }, now)
+// What a kept message must read like at the start that kept it: queued, no error, its text, stamped with the start.
+const assertKept = (one, text, from, to) => {
+  assert.deepEqual([one?.status, one?.error, one?.text], ['queued', '', text])
+  assert.ok(one.leftAt >= from && one.leftAt <= to, `leftAt ${one.leftAt} is not the start time (${from} to ${to})`)
+}
+
+// #2634: the store records its live automatic receivers, so the next start keeps what they left however the board ended.
+test('a hard end keeps an automatic receiver\'s queued message with its text, stamped at the next start, and the start empties the receivers list (#2634)', () => withHardEnds(({ hub, hardEnd, startAgain, store, saved }) => {
   const now = Date.now()
-  // One receiver holds a claim it never said starting for; another's message is still queued.
-  const claiming = m5aRegister(hub(), now, 'closing-claim')
-  hub().act('send', { id: 'AB-2634-CLAIM', target: claiming.id, turn: 'session', text: 'Check the build.' }, now)
-  assert.deepEqual(m5aPoll(hub(), claiming, now + 1).map(one => one.id), ['AB-2634-CLAIM'])
-  const queued = m5aRegister(hub(), now, 'closing-queued')
-  hub().act('send', { id: 'AB-2634-QUEUED', target: queued.id, turn: 'session', text: 'Run the tests.' }, now)
-  reopen()
-  const read = id => [saved(id)?.status, saved(id)?.error, saved(id)?.text, typeof saved(id)?.leftAt]
-  assert.deepEqual(read('AB-2634-CLAIM'), ['queued', '', 'Check the build.', 'number'])
-  assert.deepEqual(read('AB-2634-QUEUED'), ['queued', '', 'Run the tests.', 'number'])
-  // A new automatic receiver of each session takes its message over.
-  const first = m5aRegister(hub(), now + 2, 'closing-claim'), second = m5aRegister(hub(), now + 2, 'closing-queued')
-  assert.deepEqual(m5aPoll(hub(), first, now + 3).map(one => one.id), ['AB-2634-CLAIM'])
-  assert.deepEqual(m5aPoll(hub(), second, now + 3).map(one => one.id), ['AB-2634-QUEUED'])
+  const receiver = automaticReceiver(hub(), now, 'row1-session')
+  sendTo(hub(), now, 'AB-2634-R1', receiver)
+  hardEnd()
+  const before = Date.now()
+  startAgain()
+  const after = Date.now()
+  assertKept(saved('AB-2634-R1'), 'Check the build.', before, after)
+  assert.deepEqual(store().receivers ?? [], [])
 }))
 
-test('a send that arrives after the board began to stop is refused and stores nothing (#2634)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-stop-send-'))
-  const messagesDir = join(dir, 'messages')
-  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
-  const daemon = codexDaemon(dir, {})
-  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
-  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
-  codexShortWait()
-  // The Codex receiver's goodbye to the board is held for 2.5 s, longer than the stop waits for it (1.5 s): the stop is
-  // committed, and the board still answers requests, for that long.
-  const slowGoodbye = `
-const realFetch = globalThis.fetch
-globalThis.fetch = async (url, init) => {
-  if (String(url).includes('/api/messages/disconnect')) await new Promise(next => setTimeout(next, 2500))
-  return realFetch(url, init)
-}
-`
-  let board
+test('a hard end puts back an unstarted claim of an automatic receiver with its text beside a queued message of another, and new receivers of their sessions take both (#2634)', () => withHardEnds(({ hub, hardEnd, startAgain, saved }) => {
+  const now = Date.now()
+  // One receiver holds a claim it never said starting for; another's message is still queued.
+  const claiming = m5aRegister(hub(), now, 'row2-claim')
+  sendTo(hub(), now, 'AB-2634-R2A', claiming, 'Check the build.')
+  assert.deepEqual(m5aPoll(hub(), claiming, now + 1).map(one => one.id), ['AB-2634-R2A'])
+  const queued = automaticReceiver(hub(), now, 'row2-queued')
+  sendTo(hub(), now, 'AB-2634-R2B', queued, 'Run the tests.')
+  hardEnd()
+  const before = Date.now()
+  startAgain()
+  const after = Date.now()
+  assertKept(saved('AB-2634-R2A'), 'Check the build.', before, after)
+  assertKept(saved('AB-2634-R2B'), 'Run the tests.', before, after)
+  // A new automatic receiver of each session takes its message over.
+  const first = m5aRegister(hub(), after + 1, 'row2-claim'), second = automaticReceiver(hub(), after + 1, 'row2-queued')
+  assert.deepEqual(m5aPoll(hub(), first, after + 2).map(one => one.id), ['AB-2634-R2A'])
+  assert.deepEqual(m5aPoll(hub(), second, after + 2).map(one => one.id), ['AB-2634-R2B'])
+}))
+
+test('an automatic receiver is on the store file\'s receivers list as soon as its register returns, and a register whose save fails leaves no connection and the file as it was (#2634)', t => withHardEnds(({ hub, store, file }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row3-session')
+  assert.deepEqual(store().receivers, [receiver.id])
+  // A second register whose save fails: the rename onto the store file throws.
+  const before = readFileSync(file, 'utf8')
+  const realRename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to, ...rest) => {
+    if (String(to).endsWith('messages.json')) throw Object.assign(new Error('synthetic save failure'), { code: 'EIO' })
+    return realRename(from, to, ...rest)
+  })
+  syncBuiltinESMExports()
   try {
-    board = await start(dir, slowGoodbye, ['--messages-dir', messagesDir, '--codex-send'], codexRoutes)
-    delete process.env.AGENT_BOARD_CODEX_BIN
-    const connection = await codexConnection(board)
-    assert.equal((await board.call('/api/close', {})).status, 200)
-    await pause(300)
-    const refused = await board.call('/api/messages/send', { id: codexId('AB-2634-STOP'), target: connection.id, turn: 'session', text: 'Check the build and tell me what failed.' })
-    assert.deepEqual([refused.status, refused.body.error], [503, 'BOARD_STOPPING'])
-    await board.exited
-    board = await start(dir, '', ['--messages-dir', messagesDir])
-    // A store with nothing to change writes no file at its close, so a missing file holds no message.
-    assert.deepEqual(storedMessages(messagesDir).filter(one => one.id === codexId('AB-2634-STOP')), [])
-  } finally {
-    delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
-    await board?.close().catch(() => undefined)
-    await removeKilledPageFolder(dir)
+    assert.throws(() => automaticReceiver(hub(), now + 1, 'row3-other-session'), /synthetic save failure/)
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
+  assert.deepEqual(hub().snapshot(now + 2).connections.map(one => one.session), ['row3-session'])
+  assert.equal(readFileSync(file, 'utf8'), before)
+}))
+
+test('a disconnect that says the session ended refuses the receiver\'s queued message and takes its id off the receivers list in the same file write (#2634)', t => withHardEnds(({ hub, store, saved }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row4-session')
+  sendTo(hub(), now, 'AB-2634-R4', receiver)
+  assert.deepEqual(store().receivers, [receiver.id])
+  // Every file write the disconnect makes, read as it is renamed into place.
+  const writes = []
+  const realRename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to, ...rest) => {
+    if (String(to).endsWith('messages.json')) writes.push(JSON.parse(readFileSync(from, 'utf8')))
+    return realRename(from, to, ...rest)
+  })
+  syncBuiltinESMExports()
+  try {
+    hub().act('disconnect', { connection: receiver.id, secret: receiver.secret, turn: 'session', ended: true }, now + 1)
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
+  assert.ok(writes.length > 0, 'the disconnect wrote the store')
+  for (const written of writes) {
+    const isRefused = written.messages.find(one => one.id === 'AB-2634-R4')?.status === 'rejected'
+    assert.equal((written.receivers ?? []).includes(receiver.id), !isRefused, 'the message and the list change in one write')
   }
+  assert.deepEqual([saved('AB-2634-R4').status, saved('AB-2634-R4').error], ['rejected', 'DISCONNECTED'])
+  assert.deepEqual(store().receivers ?? [], [])
+}))
+
+test('an offline write of the store between a hard end and the next start keeps the receivers list, so the start still keeps the message (#2634)', () => withHardEnds(async ({ hub, hardEnd, startAgain, store, saved, dir }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row5-session')
+  sendTo(hub(), now, 'AB-2634-R5', receiver)
+  hardEnd()
+  // A hook of another session enrolls its mailbox while no board runs: it reads the store and writes it back.
+  await hookMailbox(dir, 500).turn('codex', 'row5-hook-session', 'CLI', Date.now())
+  assert.equal(store().mailboxes?.length, 1, 'the offline writer wrote the store')
+  assert.deepEqual(store().receivers, [receiver.id])
+  const before = Date.now()
+  startAgain()
+  const after = Date.now()
+  assertKept(saved('AB-2634-R5'), 'Check the build.', before, after)
+  assert.deepEqual(store().receivers ?? [], [])
+}))
+
+test('a board that exits idle keeps the receiver\'s message for 10 minutes of uptime: still queued at a start 11 minutes later, refused only 10 minutes after the start (#2634)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-idle-uptime-'))
+  let hub = createMessaging(dir)
+  const store = () => JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8'))
+  try {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const now = Date.now()
+    const receiver = automaticReceiver(hub, now, 'row6-session')
+    sendTo(hub, now, 'AB-2634-R6', receiver)
+    // The idle exit: the receiver says goodbye, then the board closes.
+    hub.act('disconnect', { connection: receiver.id, secret: receiver.secret, turn: 'session' }, now + 1)
+    hub.close()
+    t.mock.timers.tick(11 * 60_000)
+    hub = createMessaging(dir)
+    const started = Date.now()
+    const kept = store().messages.find(one => one.id === 'AB-2634-R6')
+    assert.deepEqual([kept.status, kept.error, kept.text, kept.leftAt], ['queued', '', 'Check the build.', started])
+    assert.equal(hub.snapshot(started + 1).messages.find(one => one.id === 'AB-2634-R6').status, 'queued')
+    assert.equal(hub.snapshot(started + 10 * 60_000 - 1).messages.find(one => one.id === 'AB-2634-R6').status, 'queued')
+    const refused = hub.snapshot(started + 10 * 60_000 + 1).messages.find(one => one.id === 'AB-2634-R6')
+    assert.deepEqual([refused.status, refused.error], ['rejected', 'DISCONNECTED'])
+  } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('a page send through /api/act that arrives after the board began to stop is refused and stores nothing (#2634)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-stop-act-'))
-  const messagesDir = join(dir, 'messages')
-  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
-  const daemon = codexDaemon(dir, {})
-  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
-  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
-  codexShortWait()
-  // The Codex receiver's goodbye to the board is held for 2.5 s, longer than the stop waits for it (1.5 s): the stop is
-  // committed, and the board still answers requests, for that long.
-  const slowGoodbye = `
-const realFetch = globalThis.fetch
-globalThis.fetch = async (url, init) => {
-  if (String(url).includes('/api/messages/disconnect')) await new Promise(next => setTimeout(next, 2500))
-  return realFetch(url, init)
+// A board killed the hard way: SIGKILL, and on Windows `taskkill /F`, which gives the process no chance to write anything.
+const killHard = board => {
+  if (process.platform === 'win32') execFileSync('taskkill', ['/F', '/PID', String(board.pid)], { stdio: 'ignore' })
+  else board.kill('SIGKILL')
 }
-`
-  let board
-  try {
-    board = await start(dir, slowGoodbye, ['--messages-dir', messagesDir, '--codex-send'], codexRoutes)
-    delete process.env.AGENT_BOARD_CODEX_BIN
-    const connection = await codexConnection(board)
-    // The card the page would press, taken before the stop begins.
-    const model = (await board.call('/api/board')).body.model
-    const visible = [...model.asks, ...model.idle, ...model.stopped, ...model.groups.flatMap(group => group.rows)].find(one => (one.agent || 'claude') === 'codex')
-    assert.ok(visible, 'the session has a card')
-    assert.equal((await board.call('/api/close', {})).status, 200)
-    await pause(300)
-    const refused = await board.call('/api/act', { type: 'message', id: codexId('AB-2634-STOP'), key: visible.key, fp: visible.fp, session: connection.session, connection: connection.id, turn: connection.turn, asked: visible.text ?? visible.question ?? '', text: 'Check the build and tell me what failed.' })
-    assert.deepEqual([refused.status, refused.body.error], [503, 'BOARD_STOPPING'])
-    await board.exited
-    board = await start(dir, '', ['--messages-dir', messagesDir])
-    // A store with nothing to change writes no file at its close, so a missing file holds no message.
-    assert.deepEqual(storedMessages(messagesDir).filter(one => one.id === codexId('AB-2634-STOP')), [])
-  } finally {
-    delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
-    await board?.close().catch(() => undefined)
-    await removeKilledPageFolder(dir)
-  }
-})
 
-// A board whose Codex receiver's goodbye is held for 2.5 s, longer than the stop waits for it (1.5 s): the stop is committed, and
-// the board still answers requests, for that long. `run` gets the board, its folders and the Codex connection (#2634).
-const withSlowStop = async run => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-stop-window-'))
+test('a served board killed hard keeps an automatic receiver\'s queued message with its text, stamped at the next start (#2634)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-kill-hard-'))
   const messagesDir = join(dir, 'messages')
-  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
-  const daemon = codexDaemon(dir, {})
-  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
-  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
-  codexShortWait()
-  const slowGoodbye = `
-const realFetch = globalThis.fetch
-globalThis.fetch = async (url, init) => {
-  if (String(url).includes('/api/messages/disconnect')) await new Promise(next => setTimeout(next, 2500))
-  return realFetch(url, init)
-}
-`
-  let board
-  try {
-    board = await start(dir, slowGoodbye, ['--messages-dir', messagesDir, '--codex-send'], codexRoutes)
-    delete process.env.AGENT_BOARD_CODEX_BIN
-    const holder = { board, dir, messagesDir, connection: await codexConnection(board), restart: async () => { await board.exited; board = await start(dir, '', ['--messages-dir', messagesDir]); return board } }
-    await run(holder)
-  } finally {
-    delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
-    await board?.close().catch(() => undefined)
-    await removeKilledPageFolder(dir)
-  }
-}
-const storedMessages = messagesDir => { const text = readFileSyncSafe(join(messagesDir, 'messages.json')); return text === null ? [] : JSON.parse(text).messages }
-
-test('a board ended by SIGTERM keeps an automatic receiver\'s queued message with its text for the next start (#2634)', { skip: process.platform === 'win32' && 'Windows sends no SIGTERM' }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-sigterm-'))
-  const args = ['--messages-dir', join(dir, 'messages')]
-  const id = 'AB-2634-SIGNAL'
+  const args = ['--messages-dir', messagesDir]
+  const id = 'AB-2634-KILL'
   let board
   try {
     board = await start(dir, '', args)
-    transportRow(dir, 'fixture', 'signal-session')
-    const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'signal-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
+    transportRow(dir, 'fixture', 'kill-session')
+    const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'kill-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
     assert.equal((await board.call('/api/messages/send', { id, target: receiver.id, turn: 'session', text: 'Check the build.' })).status, 200)
-    // The receiver says no goodbye: only the signal ends the board.
-    board.kill('SIGTERM')
-    assert.equal(await board.exited, 0)
+    // The receiver says no goodbye and nothing signals the board: the process is simply gone.
+    killHard(board)
+    await board.exited
+    // The launcher that restarts a page in real use clears the dead page's address file first; this test starts the page itself.
+    for (const name of readdirSync(join(dir, 'runtime', 'agent-board'))) if (/^agent-board-.*\.json$/.test(name)) rmSync(join(dir, 'runtime', 'agent-board', name), { force: true })
+    const before = Date.now()
     board = await start(dir, '', args)
-    const stored = storedMessages(join(dir, 'messages')).find(one => one.id === id)
-    assert.deepEqual([stored?.status, stored?.error, stored?.text, typeof stored?.leftAt], ['queued', '', 'Check the build.', 'number'])
+    const after = Date.now()
+    assertKept(storedMessages(messagesDir).find(one => one.id === id), 'Check the build.', before, after)
+    assert.deepEqual(JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).receivers ?? [], [])
   } finally {
     await board?.close().catch(() => undefined)
     await removeKilledPageFolder(dir)
   }
 })
+
+
+const storedMessages = messagesDir => { const text = readFileSyncSafe(join(messagesDir, 'messages.json')); return text === null ? [] : JSON.parse(text).messages }
 
 test('a message accepted on a connection that is not an automatic receiver\'s keeps its ACK time from the next start, so an ACK 31 minutes after the close is taken (#2634)', t => {
   const dir = mkdtempSync(join(tmpdir(), 'board-ack-time-'))
@@ -13755,65 +13782,32 @@ test('a message queued on a connection that is not an automatic receiver\'s is r
   assert.deepEqual([saved('AB-2634-PLAIN').status, saved('AB-2634-PLAIN').error, saved('AB-2634-PLAIN').text, saved('AB-2634-PLAIN').leftAt], ['rejected', 'DISCONNECTED', '', undefined])
 }))
 
-test('the stop mode of a disconnect stamps a queued message and gives back an unstarted claim, and leaves an accepted message and a started claim as they are (#2634)', () => {
-  const connection = { ...target, expires: 1e10 }
-  const queued = queueMessage({ messages: [] }, input, 'board', connection, 1000).state
-  const claimed = claimMessages(queued, connection, 1001, 'abcdef').state
-  const stop = state => disconnectMessages(state, connection.id, 5000, 'stop')
-  assert.deepEqual([stop(queued).messages[0].status, stop(queued).messages[0].leftAt], ['queued', 5000])
-  const unstarted = { messages: [{ ...claimed.messages[0], awaitsStart: true }] }
-  assert.deepEqual([stop(unstarted).messages[0].status, stop(unstarted).messages[0].claimed, stop(unstarted).messages[0].updated, stop(unstarted).messages[0].leftAt], ['queued', 0, 5000, 5000])
-  const accepted = { messages: [{ ...claimed.messages[0], status: 'accepted' }] }
-  assert.equal(stop(accepted).messages[0], accepted.messages[0])
-  assert.equal(stop(claimed).messages[0], claimed.messages[0])
-})
-
-test('a hook\'s mailbox-end sent while the board waits for goodbyes is taken, and the mailbox and its queued message are gone after the restart (#2634)', () => withSlowStop(async holder => {
-  const { board, dir, messagesDir } = holder
-  transportRow(dir, 'fixture', 'end-session')
-  assert.equal((await board.call('/api/messages/mailbox-turn', { agent: 'fixture', session: 'end-session', surface: 'CLI' })).status, 200)
-  const id = 'AB-2634-END'
-  assert.equal((await board.call('/api/messages/send', { id, target: mailboxId('fixture', 'end-session'), turn: 'session', text: 'Check the build.' })).status, 200)
-  assert.equal((await board.call('/api/close', {})).status, 200)
-  await pause(300)
-  assert.equal((await board.call('/api/messages/mailbox-end', { agent: 'fixture', session: 'end-session' })).status, 200)
-  await holder.restart()
-  const stored = JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8'))
-  assert.deepEqual([stored.messages.find(one => one.id === id)?.status, stored.messages.find(one => one.id === id)?.error], ['rejected', 'DISCONNECTED'])
-  assert.deepEqual((stored.mailboxes ?? []).filter(one => one.id === mailboxId('fixture', 'end-session')), [])
+test('an old store with no receivers field and an unstamped queued message is refused as DISCONNECTED at the next start, as on main (#2634, guard)', () => withHardEnds(({ hub, hardEnd, startAgain, store, saved, file }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'old-session')
+  sendTo(hub(), now, 'AB-2634-OLD', receiver)
+  hardEnd()
+  // The store as a board without the list wrote it.
+  const { receivers: _receivers, ...old } = store()
+  writeFileSync(file, JSON.stringify(old))
+  startAgain()
+  assert.deepEqual([saved('AB-2634-OLD').status, saved('AB-2634-OLD').error, saved('AB-2634-OLD').text, saved('AB-2634-OLD').leftAt], ['rejected', 'DISCONNECTED', '', undefined])
 }))
 
-test('a send repeated under a stored id while the board stops gets the stored message back, and a new id is refused (#2634)', () => withSlowStop(async holder => {
-  const { board, messagesDir, connection } = holder
-  const model = (await board.call('/api/board')).body.model
-  const visible = [...model.asks, ...model.idle, ...model.stopped, ...model.groups.flatMap(group => group.rows)].find(one => (one.agent || 'claude') === 'codex')
-  assert.ok(visible, 'the session has a card')
-  const press = id => ({ type: 'message', id: codexId(id), key: visible.key, fp: visible.fp, session: connection.session, connection: connection.id, turn: connection.turn, asked: visible.text ?? visible.question ?? '', text: 'Check the build and tell me what failed.' })
-  assert.equal((await board.call('/api/act', press('AB-2634-RETRY'))).status, 200)
-  assert.equal((await board.call('/api/close', {})).status, 200)
-  await pause(300)
-  // The page sends the same press again after 2 s without an answer.
-  const again = await board.call('/api/act', press('AB-2634-RETRY'))
-  assert.deepEqual([again.status, again.body.receipt?.id], [200, codexId('AB-2634-RETRY')])
-  const direct = await board.call('/api/messages/send', { id: codexId('AB-2634-RETRY'), target: connection.id, turn: 'session', text: 'Check the build and tell me what failed.' })
-  assert.deepEqual([direct.status, direct.body.id], [200, codexId('AB-2634-RETRY')])
-  const fresh = await board.call('/api/act', press('AB-2634-NEW'))
-  assert.deepEqual([fresh.status, fresh.body.error], [503, 'BOARD_STOPPING'])
-  await holder.restart()
-  assert.deepEqual(storedMessages(messagesDir).filter(one => one.id === codexId('AB-2634-NEW')), [])
+test('a second start right after a first changes nothing in the store (#2634, guard)', () => withHardEnds(({ hub, hardEnd, startAgain, file }) => {
+  const now = Date.now()
+  // A message accepted on an automatic receiver, one queued on a connection that is not one, and a claim of the receiver's in doubt.
+  const receiver = automaticReceiver(hub(), now, 'twice-session', { marksStart: true })
+  sendTo(hub(), now, 'AB-2634-TWICE-1', receiver)
+  const [claim] = m5aPoll(hub(), receiver, now + 1)
+  hub().act('receipt', { connection: receiver.id, secret: receiver.secret, id: claim.id, nonce: claim.nonce, status: 'starting' }, now + 2)
+  hub().act('receipt', { connection: receiver.id, secret: receiver.secret, id: claim.id, nonce: claim.nonce, status: 'accepted' }, now + 3)
+  const plain = hub().act('register', { agent: 'codex', session: 'twice-plain', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+  hub().act('send', { id: 'AB-2634-TWICE-2', target: plain.id, turn: 'turn1', text: 'Run the tests.' }, now)
+  hardEnd()
+  startAgain()
+  const first = readFileSync(file, 'utf8')
+  hub().close()
+  startAgain()
+  assert.equal(readFileSync(file, 'utf8'), first)
 }))
-
-test('a store whose final save fails still closes, and the board names the failure on stderr without the message text (#2634)', () => fixture(async (board, dir) => {
-  transportRow(dir, 'fixture', 'fail-session')
-  const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'fail-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
-  assert.equal((await board.call('/api/messages/send', { id: 'AB-2634-FAIL', target: receiver.id, turn: 'session', text: 'Private words.' })).status, 200)
-  writeFileSync(join(dir, 'fail-save'), '')
-  assert.equal((await board.call('/api/close', {})).status, 200)
-  assert.equal(await board.exited, 0)
-  assert.match(board.stderr(), /MESSAGE_STORE_CLOSE_FAILED/)
-  assert.ok(!board.stderr().includes('Private words.'))
-}, `const original = fs.renameSync
-fs.renameSync = (from, to, ...args) => {
-  if (String(to) === path.join(directory, 'messages', 'messages.json') && fs.existsSync(path.join(directory, 'fail-save'))) throw Object.assign(new Error('synthetic save failure'), { code: 'EIO' })
-  return original(from, to, ...args)
-}`))
