@@ -1502,6 +1502,32 @@ test('plain doctor reads a timed-out wait, hold or hand-over hook as a message t
   assert.match(text, /agent-board setup --agent cursor/)
 })
 
+// A board's events saved for replay are held to 300. Doctor counts them from the pending folder through its own reader, names the
+// board's queue when it is filling, and, when events were refused, says so and why, instead of reading the log's line as quiet (#2622).
+// The proposed code for that line is REPORTER_QUEUE_FULL (beside REPORTER_QUEUED, which stays quiet).
+test('doctor reports a filling queue and a full queue with its reason (#2622)', async () => {
+  const entry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
+  const queue = count => Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, entry(index)]))
+  const doctor = async (count, log) => {
+    const queued = queue(count)
+    const files = { ...queued, ...(log === undefined ? {} : { 'hook-errors.log': log }) }
+    const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
+    noInternals(text)
+    return text
+  }
+  // A few queued events are an ordinary busy moment: nothing to say.
+  assert.doesNotMatch(await doctor(3), /queue/i)
+  // The 300th is admitted: the queue is filling, and doctor names it and its depth.
+  const filling = await doctor(300)
+  assert.match(filling, /queue/i)
+  assert.match(filling, /300/)
+  // An event was refused: doctor says the queue is full and that events were not saved, not that nothing was lost.
+  const full = await doctor(300, `${minutesAgo(5)} codex REPORTER_QUEUE_FULL\n`)
+  assert.match(full, /queue/i)
+  assert.match(full, /full/i)
+  assert.notEqual(full, filling)
+})
+
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
 // unseen. The scan sees a code written as a literal directly after a log call's opening, every code prefix a writer
 // builds at run time, and a quoted name the reader would take. A code the reader does not take is not seen when it

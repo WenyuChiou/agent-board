@@ -14529,6 +14529,467 @@ test('queued hook events stop at 64 and the next one fails in one plain line', (
   assert.deepEqual(readFileSync(f.progress), before)
 }))
 
+// #2622: an event the hook worker saves in its raw fallback keeps its closing question or approval, as the board script's own
+// queued copy does, and the queue holds 300 events for each board and says when it fills. The tests below put the same event
+// through the direct path in one session and through the saved copy in another, and compare what the board holds for each.
+const r2622Full = /QUEUE_FULL/
+// The hook worker, started past its deadline: it saves the raw copy of the event at once.
+const r2622Late = (f, args, input, { progress = f.progress, env = {} } = {}) => spawnSync(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-deadline', String(Date.now() - 1), ...args, '--progress-file', progress], {
+  env: { ...f.env, ...env }, input: JSON.stringify(input), encoding: 'utf8', windowsHide: true, timeout: 15000,
+})
+const r2622Record = (f, agent, id) => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`${agent}:${id}`).digest('hex') + '.json'), 'utf8'))
+// What the board holds for a session, without its clock or its name.
+const r2622Shape = record => ({ state: record.state, steps: record.steps, asked: record.asked, askedRevision: record.askedRevision, events: record.events })
+const r2622RawFiles = f => pendingFiles(f).filter(name => name.endsWith('.raw.json'))
+const r2622Drain = f => {
+  const result = f.command(['--recover-hooks'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(pendingFiles(f), [])
+}
+const r2622Hold = (f, progress) => {
+  const normalized = process.platform === 'win32' ? resolve(progress).toLowerCase() : resolve(progress)
+  f.save(join(f.root, `hook-recovery-${createHash('sha256').update(normalized).digest('hex')}.json`), JSON.stringify({ version: 1, pid: process.pid, token: createHash('sha256').update(f.root).digest('hex').slice(0, 32), created: Date.now() }))
+}
+// Compares one event through the direct path (session `direct`) with the same event saved by a late worker (session `late`).
+const r2622SameQuestion = (f, { agent, prepare, send, late, expected }) => {
+  holdAutomaticRecovery(f)
+  const reply = 'SYNTHETIC-PRIVATE-REPLY that is not part of the question.\n\nKeep this choice?'
+  const direct = `r2622-direct-${agent}`, saved = `r2622-late-${agent}`
+  prepare(direct)
+  prepare(saved)
+  assert.equal(send(direct, reply).status, 0)
+  const worker = late(saved, reply)
+  assert.equal(worker.status, 0, hookFailure(worker))
+  const files = r2622RawFiles(f)
+  assert.equal(files.length, 1, JSON.stringify(pendingFiles(f)))
+  assert.ok(!readFileSync(join(f.root, 'pending', files[0]), 'utf8').includes('SYNTHETIC-PRIVATE-REPLY'), 'only the closing question is kept')
+  r2622Drain(f)
+  const want = r2622Shape(r2622Record(f, agent, direct))
+  assert.equal(want.steps[want.asked], expected, 'the direct path asks the question')
+  assert.deepEqual(r2622Shape(r2622Record(f, agent, saved)), want)
+}
+
+test('a Codex Stop saved by the raw fallback replays the same state and question as the direct path (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  r2622SameQuestion(f, {
+    agent: 'codex', expected: '- [?] Keep this choice?',
+    prepare: id => assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id }).status, 0),
+    send: (id, reply) => f.event('Stop', 'turn-1', { session_id: id, last_assistant_message: reply }),
+    late: (id, reply) => r2622Late(f, ['--hook-event', 'Stop', '--codex-event', '--agent', 'codex'], { session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1', last_assistant_message: reply }),
+  })
+}))
+
+test('a Cursor response saved by the raw fallback replays the same question as the direct path (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'cursor', '--apply').status, 0)
+  const cursor = (id, event, extra = {}) => f.command(['--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id: 'generation-1', hook_event_name: event, ...extra })
+  r2622SameQuestion(f, {
+    agent: 'cursor', expected: '- [?] Keep this choice?',
+    prepare: id => assert.equal(cursor(id, 'beforeSubmitPrompt').status, 0),
+    send: (id, reply) => cursor(id, 'afterAgentResponse', { text: reply }),
+    late: (id, reply) => r2622Late(f, ['--hook-event', 'afterAgentResponse', '--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id: 'generation-1', hook_event_name: 'afterAgentResponse', text: reply }),
+  })
+}))
+
+test('a Codex approval saved by the raw fallback replays its masked command and keeps no private input (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  holdAutomaticRecovery(f)
+  const secret = 'synthetic-private-value'
+  const toolInput = { command: `deploy ${join(f.home, 'synthetic-build')} --token ${secret}`, description: `Deploy under ${f.home} with --password ${secret}`, other: 'SYNTHETIC-OTHER-FIELD' }
+  const direct = 'r2622-direct-approval', saved = 'r2622-late-approval'
+  for (const id of [direct, saved]) assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id }).status, 0)
+  assert.equal(f.event('PermissionRequest', 'turn-1', { session_id: direct, tool_name: 'Bash', tool_input: toolInput }).status, 0)
+  const worker = r2622Late(f, ['--hook-event', 'PermissionRequest', '--codex-event', '--agent', 'codex'], { session_id: saved, hook_event_name: 'PermissionRequest', turn_id: 'turn-1', tool_name: 'Bash', tool_input: toolInput })
+  assert.equal(worker.status, 0, hookFailure(worker))
+  const files = r2622RawFiles(f)
+  assert.equal(files.length, 1, JSON.stringify(pendingFiles(f)))
+  // The copy names the progress file in its arguments, which sits under the home folder; the event it holds must not.
+  const { argv, ...event } = JSON.parse(readFileSync(join(f.root, 'pending', files[0]), 'utf8'))
+  assert.ok(argv.includes('--progress-file'))
+  for (const private_ of [secret, basename(f.home), 'SYNTHETIC-OTHER-FIELD']) assert.ok(!JSON.stringify(event).includes(private_), `the saved copy holds ${private_}`)
+  r2622Drain(f)
+  const want = r2622Shape(r2622Record(f, 'codex', direct))
+  const step = want.steps.find(one => one.startsWith('- [?] '))
+  assert.ok(step?.includes('deploy') && step.includes('•••'), `the direct path masks the command: ${step}`)
+  assert.deepEqual(r2622Shape(r2622Record(f, 'codex', saved)), want)
+  const board = readFileSync(f.progress, 'utf8')
+  for (const private_ of [secret, basename(f.home), 'SYNTHETIC-OTHER-FIELD']) assert.ok(!board.includes(private_), `the board holds ${private_}`)
+}))
+
+// A status agent's waiting event, saved by a late worker, replays the closing question the direct path shows.
+const r2622WaitingQuestion = (f, agent, fields, statusEvent = ['--agent-status', '--agent', agent, '--state', 'waiting']) => r2622SameQuestion(f, {
+  agent, expected: '- [?] Keep this choice?', prepare: () => {},
+  send: (id, reply) => f.command(statusEvent, fields(id, reply)),
+  late: (id, reply) => r2622Late(f, statusEvent, fields(id, reply)),
+})
+
+test('a Grok waiting event saved by the raw fallback replays its closing question (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  r2622WaitingQuestion(f, 'grok', (id, reply) => ({ sessionId: id, lastAssistantMessage: reply }))
+}))
+
+test('an OpenCode waiting event saved by the raw fallback replays its closing question (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  r2622WaitingQuestion(f, 'opencode', (id, reply) => ({ session_id: id, last_assistant_message: reply }))
+}))
+
+test('a Hermes waiting event saved by the raw fallback replays its closing question (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  r2622WaitingQuestion(f, 'hermes', (id, reply) => ({ session_id: id, hook_event_name: 'post_llm_call', extra: { assistant_response: reply } }))
+}))
+
+test('an OpenClaw Stop saved by the raw fallback replays its closing question (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  const openclaw = (id, name, extra = {}) => f.command(['--codex-event', '--agent', 'openclaw'], { session_id: id, turn_id: 'queued-run', hook_event_name: name, prompt_submitted: false, ...extra })
+  r2622SameQuestion(f, {
+    agent: 'openclaw', expected: '- [?] Keep this choice?',
+    prepare: id => assert.equal(openclaw(id, 'UserPromptSubmit').status, 0),
+    send: (id, reply) => openclaw(id, 'Stop', { last_assistant_message: reply }),
+    late: (id, reply) => r2622Late(f, ['--hook-event', 'Stop', '--codex-event', '--agent', 'openclaw'], { session_id: id, turn_id: 'queued-run', hook_event_name: 'Stop', prompt_submitted: false, last_assistant_message: reply }),
+  })
+}))
+
+// The board script's own queued copy is stopped mid-write, so only its .tmp is left under the queue id: the worker, which
+// finds no copy under that id, saves one raw copy, and it keeps the question.
+test('a Stop whose queued copy was cut off mid-write is saved once by the worker with its question (#2622)', { timeout: 30000 }, () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  holdAutomaticRecovery(f)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const locked = lockedProgress(f)
+  const stall = join(f.home, 'stall-before-queue-rename.cjs')
+  f.save(stall, `const fs = require('node:fs')
+const path = require('node:path')
+const rename = fs.renameSync
+fs.renameSync = (from, to) => {
+  const name = String(to)
+  if (process.argv.includes('--hook-recovery-parent') && path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json') && !name.endsWith('.raw.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)
+  return rename(from, to)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(stall)}` }
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const stopped = spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', 'Stop', '--codex-event', '--agent', 'codex', '--progress-file', f.progress, '--hook-deadline', String(Date.now() + 3500)], {
+    env, input: JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1', last_assistant_message: 'SYNTHETIC-PRIVATE-REPLY\n\nKeep this choice?' }), encoding: 'utf8', windowsHide: true, timeout: 20000,
+  })
+  assert.equal(stopped.status, 0, hookFailure(stopped))
+  const names = readdirSync(join(f.root, 'pending'))
+  const cut = names.filter(name => name.endsWith('.tmp'))
+  assert.equal(cut.length, 1, `the board script's cut-off write is left behind: ${JSON.stringify(names)}`)
+  assert.deepEqual(pendingFiles(f).filter(name => !name.endsWith('.raw.json')), [], 'no queued copy of the board script was completed')
+  assert.equal(r2622RawFiles(f).length, 1, 'the worker saves one raw copy')
+  assert.ok(!readFileSync(join(f.root, 'pending', r2622RawFiles(f)[0]), 'utf8').includes('SYNTHETIC-PRIVATE-REPLY'))
+  // The .tmp is not counted, and is swept once it is old.
+  const old = new Date(Date.now() - 120000)
+  utimesSync(join(f.root, 'pending', cut[0]), old, old)
+  unlinkSync(locked.marker)
+  r2622Drain(f)
+  assert.deepEqual(readdirSync(join(f.root, 'pending')).filter(name => name.endsWith('.tmp')), [])
+  const record = r2622Record(f, 'codex', session)
+  assert.equal(record.state, 'waiting')
+  assert.deepEqual(record.steps.filter(step => step.startsWith('- [?] ')), ['- [?] Keep this choice?'])
+}))
+
+// Queued copies in the form this version writes: <started>-<id>.json, with no mark of their board in the name.
+const r2622Seed = (f, count, { progress = f.progress, id = session, turn = () => 'turn-1', event = 'Stop', from = Date.now() } = {}) => {
+  for (let index = 0; index < count; index++) {
+    // Not older than the session's last applied event, or replay drops it as overdue before it meets the busy board.
+    const at = from + index
+    const sessionId = typeof id === 'function' ? id(index) : id
+    f.save(join(f.root, 'pending', `${String(at).padStart(15, '0')}-${createHash('sha256').update(`${progress}:${index}`).digest('hex').slice(0, 32)}.json`), JSON.stringify({
+      version: 1, progress, mode: '--codex-event', agent: 'codex', session: sessionId, now: new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z'), at,
+      isBoardPrompt: false, isPrompt: false, payload: { session_id: sessionId, hook_event_name: event, turn_id: turn(index) },
+    }) + '\n')
+  }
+}
+// How many queued copies each board has, from what the files hold.
+const r2622Counts = f => {
+  const counts = {}
+  for (const name of pendingFiles(f)) {
+    const entry = JSON.parse(readFileSync(join(f.root, 'pending', name), 'utf8'))
+    const board = entry.progress ?? resolve(entry.argv[entry.argv.indexOf('--progress-file') + 1])
+    counts[board] = (counts[board] ?? 0) + 1
+  }
+  return counts
+}
+const r2622StopCommand = f => JSON.parse(readFileSync(f.hooks, 'utf8')).hooks.Stop[0].hooks[0].command
+const r2622StopInput = JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1' })
+// The board script of another progress file on the same data folder.
+const r2622Board = (f, progress, args, input, env = {}) => spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', progress, ...args], {
+  cwd: f.home, env: { ...f.env, ...env }, input: input === undefined ? undefined : JSON.stringify(input), encoding: 'utf8', windowsHide: true, timeout: 20000,
+})
+// The same busy progress file as lockedProgress, for any board.
+const r2622Locked = (f, progress, name) => {
+  const marker = join(f.home, `${name}-locked`), preload = join(f.home, `${name}.cjs`)
+  f.save(marker, '')
+  f.save(preload, `const fs = require('node:fs')
+const isLocked = path => path === ${JSON.stringify(progress)} && fs.existsSync(${JSON.stringify(marker)})
+const busy = () => { throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }) }
+for (const method of ['readFileSync', 'openSync']) {
+  const original = fs[method]
+  fs[method] = (path, ...args) => { if (isLocked(path)) busy(); return original(path, ...args) }
+}
+const rename = fs.renameSync
+fs.renameSync = (from, to) => { if (isLocked(to)) busy(); return rename(from, to) }
+require('node:module').syncBuiltinESMExports()
+`)
+  return { marker, env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }
+}
+
+test('the 300th queued event of a board is admitted and its pressure is reported (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  const before = readFileSync(f.progress)
+  r2622Seed(f, 299)
+  const locked = lockedProgress(f)
+  const result = f.event('Stop', 'turn-1', {}, locked.env)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(pendingFiles(f).length, 300)
+  assert.deepEqual(r2622Counts(f), { [f.progress]: 300 })
+  assert.deepEqual(readFileSync(f.progress), before)
+}))
+
+test('the 301st queued event of a board is refused with a queue-full reason (#2622)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  holdAutomaticRecovery(f)
+  const before = readFileSync(f.progress)
+  r2622Seed(f, 300)
+  const queued = pendingFiles(f)
+  const locked = lockedProgress(f)
+  const result = await fireCommand({ ...f, env: { ...f.env, ...locked.env } }, r2622StopCommand(f), r2622StopInput)
+  assert.equal(result.status, 0, hookFailure(result))
+  assert.deepEqual(pendingFiles(f), queued, 'the 300 stay and no other copy is saved')
+  assert.deepEqual(readFileSync(f.progress), before)
+  const lines = hookLog(f).split(/\r?\n/).filter(Boolean)
+  assert.equal(lines.length, 1, hookLog(f))
+  assert.match(lines[0], r2622Full)
+}))
+
+test('the worker\'s raw fallback refuses the 301st event with the same queue-full reason (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  holdAutomaticRecovery(f)
+  r2622Seed(f, 300)
+  const queued = pendingFiles(f)
+  const worker = r2622Late(f, ['--hook-event', 'Stop', '--codex-event', '--agent', 'codex'], { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1' })
+  assert.equal(worker.status, 0, hookFailure(worker))
+  assert.deepEqual(readdirSync(join(f.root, 'pending')).sort(), queued, 'no raw copy and no temporary file is left')
+  const lines = hookLog(f).split(/\r?\n/).filter(Boolean)
+  assert.equal(lines.length, 1, hookLog(f))
+  assert.match(lines[0], r2622Full)
+  assert.doesNotMatch(lines[0], /REPORTER_TIMEOUT/)
+}))
+
+test('a second board on the same data root still queues and applies while the first board\'s queue is full (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  holdAutomaticRecovery(f)
+  r2622Seed(f, 300)
+  const first = Object.fromEntries(pendingFiles(f).map(name => [name, readFileSync(join(f.root, 'pending', name), 'utf8')]))
+  const other = join(f.home, 'other-board', 'progress.md')
+  f.save(other, '## Other board\n')
+  r2622Hold(f, other)
+  const locked = r2622Locked(f, other, 'other-board-busy')
+  const event = (id, name) => ({ session_id: id, hook_event_name: name, turn_id: 'other-1' })
+  // The script's own copy, while the second board is busy.
+  const viaScript = r2622Board(f, other, ['--codex-event', '--agent', 'codex'], event('r2622-other-script', 'UserPromptSubmit'), locked.env)
+  assert.equal(viaScript.status, 0, viaScript.stderr)
+  // The worker's raw copy.
+  const viaWorker = r2622Late(f, ['--hook-event', 'UserPromptSubmit', '--codex-event', '--agent', 'codex'], event('r2622-other-worker', 'UserPromptSubmit'), { progress: other })
+  assert.equal(viaWorker.status, 0, hookFailure(viaWorker))
+  assert.deepEqual(r2622Counts(f), { [f.progress]: 300, [resolve(other)]: 2 })
+  unlinkSync(locked.marker)
+  const drained = r2622Board(f, other, ['--recover-hooks'])
+  assert.equal(drained.status, 0, drained.stderr)
+  assert.deepEqual(r2622Counts(f), { [f.progress]: 300 })
+  assert.deepEqual(Object.fromEntries(pendingFiles(f).map(name => [name, readFileSync(join(f.root, 'pending', name), 'utf8')])), first, 'the first board\'s copies are untouched')
+  for (const id of ['r2622-other-script', 'r2622-other-worker']) assert.equal(r2622Record(f, 'codex', id).state, 'working')
+  assert.match(readFileSync(other, 'utf8'), /^## Other board$/m)
+}))
+
+test('two writers at the last free slot leave one saved event and one refused with its reason (#2622)', { timeout: 40000 }, () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  holdAutomaticRecovery(f)
+  r2622Seed(f, 299)
+  const locked = lockedProgress(f)
+  const reached = join(f.home, 'r2622-first-write-reached'), go = join(f.home, 'r2622-first-write-go')
+  const stall = join(f.home, 'r2622-stall-first-write.cjs')
+  // The first board script to reach its write waits there until the second has run, so both have counted 299 before either writes.
+  f.save(stall, `const fs = require('node:fs')
+const path = require('node:path')
+const rename = fs.renameSync
+fs.renameSync = (from, to) => {
+  const name = String(to)
+  if (process.argv.includes('--hook-recovery-parent') && path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json') && !name.endsWith('.raw.json')) {
+    let isFirst = false
+    try { fs.writeFileSync(${JSON.stringify(reached)}, '', { flag: 'wx' }); isFirst = true } catch {}
+    const until = Date.now() + 5000
+    if (isFirst) while (!fs.existsSync(${JSON.stringify(go)}) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+  }
+  return rename(from, to)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(stall)}` }
+  const fire = () => fireCommand({ ...f, env }, r2622StopCommand(f), r2622StopInput)
+  const first = fire()
+  // A writer that refuses its event never reaches a write: the second then runs on its own.
+  let isFirstDone = false
+  first.then(() => { isFirstDone = true }, () => { isFirstDone = true })
+  for (const until = Date.now() + 8000; !existsSync(reached) && !isFirstDone && Date.now() < until;) await new Promise(done => setTimeout(done, 25))
+  const second = fire()
+  await new Promise(done => setTimeout(done, 600))
+  writeFileSync(go, '')
+  const results = await Promise.all([first, second])
+  for (const result of results) assert.equal(result.status, 0, hookFailure(result))
+  const files = pendingFiles(f)
+  const refused = hookLog(f).split(/\r?\n/).filter(line => r2622Full.test(line)).length
+  assert.equal(files.length, 300, `files ${files.length}, refused ${refused}: ${hookLog(f)}`)
+  assert.equal(refused, 1, hookLog(f))
+}))
+
+test('a full queue drains each event exactly once and clears its warning (#2622)', { timeout: 40000 }, () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  holdAutomaticRecovery(f)
+  const sessions = ['r2622-drain-0', 'r2622-drain-1', 'r2622-drain-2']
+  // Three sessions' prompts, interleaved, each numbered in the order it happened.
+  r2622Seed(f, 300, { event: 'UserPromptSubmit', id: index => sessions[index % 3], turn: index => `d-${Math.floor(index / 3)}`, from: Date.now() - 120000 })
+  assert.equal(pendingFiles(f).length, 300)
+  const locked = lockedProgress(f)
+  // A 301st, refused while the board is busy: nothing of it is queued, and the log says why.
+  const prompt = JSON.parse(readFileSync(f.hooks, 'utf8')).hooks.UserPromptSubmit[0].hooks[0].command
+  const refused = await fireCommand({ ...f, env: { ...f.env, ...locked.env } }, prompt, JSON.stringify({ session_id: 'r2622-own-session', hook_event_name: 'UserPromptSubmit', turn_id: 'own-1' }))
+  assert.equal(refused.status, 0, hookFailure(refused))
+  assert.equal(pendingFiles(f).length, 300)
+  assert.match(hookLog(f), r2622Full)
+  unlinkSync(locked.marker)
+  // The next hook of the board, then recovery, with the clock for the replay's limit standing still.
+  const clock = replayClock(f, 0)
+  const next = f.event('UserPromptSubmit', 'own-2', { session_id: 'r2622-own-session' }, clock)
+  assert.equal(next.status, 0, next.stderr)
+  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
+  assert.deepEqual(pendingFiles(f), [])
+  for (const id of sessions) assert.deepEqual(r2622Record(f, 'codex', id).events, Array.from({ length: 100 }, (_, index) => `UserPromptSubmit:d-${index}`), id)
+  const own = r2622Record(f, 'codex', 'r2622-own-session')
+  assert.equal(own.turn, 'own-2')
+  assert.deepEqual(own.events, ['UserPromptSubmit:own-2'])
+  assert.doesNotMatch(hookLog(f), /PENDING_DROPPED_/)
+  // The queue takes events again: a busy board saves one, and nothing more is refused.
+  const refusals = hookLog(f).split(/\r?\n/).filter(line => r2622Full.test(line)).length
+  const busy = lockedProgress(f)
+  assert.equal(f.event('UserPromptSubmit', 'own-3', { session_id: 'r2622-own-session' }, busy.env).status, 0)
+  assert.equal(pendingFiles(f).length, 1)
+  assert.equal(hookLog(f).split(/\r?\n/).filter(line => r2622Full.test(line)).length, refusals)
+}))
+
+// What the plain-text board says for each language, and the word for a queue in it.
+const r2622QueueWord = { en: /queue/i, 'zh-TW': /佇列|隊列/, 'zh-CN': /队列/ }
+test('the board shows the queue warning and the full-queue reason until the queue drains (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  holdAutomaticRecovery(f)
+  const print = lang => {
+    const result = f.command(['--print', '--lang', lang])
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  }
+  const languages = Object.keys(r2622QueueWord)
+  const quiet = Object.fromEntries(languages.map(lang => [lang, print(lang)]))
+  for (const lang of languages) assert.doesNotMatch(quiet[lang], r2622QueueWord[lang], `${lang} before anything is queued`)
+  r2622Seed(f, 299)
+  const locked = lockedProgress(f)
+  // The 300th event is admitted: the board warns that the queue is filling.
+  assert.equal(f.event('Stop', 'turn-1', {}, locked.env).status, 0)
+  const filling = Object.fromEntries(languages.map(lang => [lang, print(lang)]))
+  for (const lang of languages) assert.match(filling[lang], r2622QueueWord[lang], `${lang} warning at the 300th event`)
+  // The 301st is refused: the board gives the full-queue reason, in words of its own.
+  assert.notEqual(f.event('Stop', 'turn-1', {}, locked.env).status, 0)
+  const full = Object.fromEntries(languages.map(lang => [lang, print(lang)]))
+  for (const lang of languages) {
+    assert.match(full[lang], r2622QueueWord[lang], `${lang} reason after a refused event`)
+    assert.notEqual(full[lang], filling[lang], `${lang} tells a full queue from a filling one`)
+  }
+  assert.match(full.en, /full/i)
+  // Once the queue is drained neither is shown.
+  unlinkSync(locked.marker)
+  const clock = replayClock(f, 0)
+  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
+  assert.deepEqual(pendingFiles(f), [])
+  for (const lang of languages) assert.doesNotMatch(print(lang), r2622QueueWord[lang], `${lang} after the drain`)
+}))
+
+// Guards: what passes on main and must keep passing.
+test('a plan, a hold and a deliver-only run past their deadline are never queued (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  holdAutomaticRecovery(f)
+  const runs = [
+    [['--plan-event', '--agent', 'codex'], { session_id: session, hook_event_name: 'PostToolUse', turn_id: 'turn-1', tool_name: 'update_plan', tool_input: { plan: [] } }],
+    [['--hook-event', 'StopHold', '--agent-status', '--agent', 'grok', '--state', 'waiting'], { sessionId: 'r2622-hold-session' }],
+    [['--hook-event', 'Stop', '--codex-event', '--agent', 'codex', '--deliver-only'], { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1' }],
+    [['--codex-report', '--agent', 'codex'], { title: 'Task', state: 'working', steps: ['- [~] Real task'] }],
+  ]
+  for (const [args, input] of runs) {
+    const result = r2622Late(f, args, input)
+    assert.equal(result.status === 0 || args.includes('--codex-report'), true, hookFailure(result))
+    assert.deepEqual(pendingFiles(f), [], args.join(' '))
+  }
+}))
+
+test('a raw fallback whose reply is not a string still saves the event and replays its status (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  holdAutomaticRecovery(f)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const worker = r2622Late(f, ['--hook-event', 'Stop', '--codex-event', '--agent', 'codex'], { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1', last_assistant_message: { text: 'Keep this choice?' }, tool_input: ['not', 'an', 'object'] })
+  assert.equal(worker.status, 0, hookFailure(worker))
+  assert.equal(r2622RawFiles(f).length, 1)
+  r2622Drain(f)
+  const record = r2622Record(f, 'codex', session)
+  assert.equal(record.state, 'waiting')
+  assert.deepEqual(record.steps.filter(step => step.startsWith('- [?] ')), [])
+}))
+
+test('a Hermes reply cut at 1 MiB is still saved by the raw fallback and replays its status with no question (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  holdAutomaticRecovery(f)
+  const id = '20261107_151515_cc33dd'
+  const worker = r2622Late(f, ['--agent-status', '--agent', 'hermes', '--state', 'waiting'], { session_id: id, hook_event_name: 'post_llm_call', extra: { assistant_response: 'r'.repeat(2 * 1024 * 1024) + ' Which one?' } })
+  assert.equal(worker.status, 0, hookFailure(worker))
+  assert.equal(r2622RawFiles(f).length, 1)
+  r2622Drain(f)
+  const record = r2622Record(f, 'hermes', id)
+  assert.equal(record.state, 'waiting')
+  assert.deepEqual(record.steps.filter(step => step.startsWith('- [?] ')), [])
+}))
+
+test('a replayed closing-question Stop changes nothing, and a newer prompt queued after it still answers the question in order (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  holdAutomaticRecovery(f)
+  const repeated = 'r2622-repeated-session', queued = 'r2622-queued-session', control = 'r2622-control-session'
+  const reply = 'Done.\n\nKeep this choice?'
+  for (const id of [repeated, queued, control]) assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id }).status, 0)
+  for (const id of [repeated, control]) assert.equal(f.event('Stop', 'turn-1', { session_id: id, last_assistant_message: reply }).status, 0)
+  // The control session's person answers at once.
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', { session_id: control }).status, 0)
+  const before = r2622Shape(r2622Record(f, 'codex', repeated))
+  assert.equal(before.steps[before.asked], '- [?] Keep this choice?')
+  const locked = lockedProgress(f)
+  // Saved behind a busy board: the same Stop again, and for another session a Stop with a question and then a newer prompt.
+  assert.equal(f.event('Stop', 'turn-1', { session_id: repeated, last_assistant_message: reply }, locked.env).status, 0)
+  assert.equal(f.event('Stop', 'turn-1', { session_id: queued, last_assistant_message: reply }, locked.env).status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', { session_id: queued }, locked.env).status, 0)
+  assert.equal(pendingFiles(f).length, 3)
+  unlinkSync(locked.marker)
+  r2622Drain(f)
+  assert.deepEqual(r2622Shape(r2622Record(f, 'codex', repeated)), before)
+  const want = r2622Record(f, 'codex', control)
+  assert.ok(want.replied !== undefined, 'the direct path marks the question as answered')
+  assert.deepEqual(r2622Shape(r2622Record(f, 'codex', queued)), r2622Shape(want))
+  assert.ok(r2622Record(f, 'codex', queued).replied !== undefined)
+}))
+
 // Exercise the current TypeScript source without changing the checked-in board bundle.
 // The hook gives up its replay 2.4 s after its process started (the retry deadline in scripts/codex-local.ts) and keeps
 // its event queued, as it should. Loading the sources spends that time here and no bundle does, so on a slow runner
