@@ -6139,15 +6139,16 @@ test('the same words typed again while their send is on its way stay in the box 
       post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
     })
     const box = dom.boxes()[0]
+    // A typing person fires input on the box; a page with no listener for it has none to call.
     box.value = 'blue'
-    box.events.input()
+    box.events.input?.()
     dom.send().click()
     await dom.flush()
     // The person empties the box and types the same words again before the first send's answer arrives.
     box.value = ''
-    box.events.input()
+    box.events.input?.()
     box.value = 'blue'
-    box.events.input()
+    box.events.input?.()
     answer()
     await dom.settle()
     assert.equal(dom.boxes()[0].value, 'blue', 'words typed again after the press stay in the box')
