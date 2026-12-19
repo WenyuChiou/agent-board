@@ -211,7 +211,7 @@ test('a newer latest puts the version and the update command on the board', asyn
 test('a server that takes the claim after another finished does not ask again (#1819)', async () => {
   const stub = await registry('ok')
   const place = homeFor()
-  const { checkVersion } = await import('../hooks/version-check.ts')
+  const { checkVersion } = await import('../scripts/version-check.ts')
   await checkVersion(place.file)
   assert.equal(stub.hits, 1, 'the other server asked and wrote the record')
   // This server read "no record" before that write: its clock reads as before the record for its first three looks (a record
@@ -408,7 +408,7 @@ test('the line goes when the installed version reaches or passes latest (#1819)'
 
 test('the terminal board reads a whole record while a server writes it (#1819)', async () => {
   const stub = await registry('ok')
-  const { checkVersion, pendingUpdate } = await import('../hooks/version-check.ts')
+  const { checkVersion, pendingUpdate } = await import('../scripts/version-check.ts')
   const place = homeFor()
   await checkVersion(place.file)
   let clock = Date.now() - 100 * DAY_MS

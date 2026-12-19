@@ -2227,7 +2227,7 @@ export const LINES = [
 "  };",
 "};",
 "",
-"// hooks/version-check.ts",
+"// scripts/version-check.ts",
 "import { closeSync as closeSync13, lstatSync as lstatSync11, openSync as openSync13, readFileSync as readFileSync17, renameSync as renameSync7, statSync as statSync11, unlinkSync as unlinkSync11, writeFileSync as writeFileSync11 } from \"node:fs\";",
 "var versionCheckFile = (file) => file.replace(/\\.json$/, \"-version-check.json\");",
 "var versionCheckOffFile = (file) => file.replace(/\\.json$/, \"-version-check-off.json\");",

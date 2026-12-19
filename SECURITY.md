@@ -60,8 +60,6 @@ The default listener is `127.0.0.1`. Any local program with its bearer URL can u
 
 `--lan` explicitly adds a separate plain HTTP listener on a private network address with its own token. Anyone with that link on the network can read and edit board files, import blocks and stop the service. The token is not encryption; use a trusted network and do not share links or QR codes publicly. LAN messaging is unavailable and resume commands are omitted. Its listener expires after 10 unused minutes, independently of the local service. Restarting either listener changes its token.
 
-The page server asks the npm registry for the newest release once a day (from 0.27.0): one HTTPS GET of the package name, to the registry npm uses (`npm_config_registry`, else registry.npmjs.org), with nothing about the person or the computer, a 2 second limit and no cookies or credentials. It keeps the answer in `-version-check.json` beside the board's address file; the terminal board only reads that file and never asks. The Settings switch "Check for new versions" turns it off.
-
 Native models and optional Claude summaries contact their providers. GitHub checks use GitHub. Remote fragment transport and file sync follow their own settings; a local installation enables neither automatically.
 
 ## Reporting a problem
