@@ -15870,7 +15870,8 @@ require('node:module').syncBuiltinESMExports()
 test('automatic hook recovery preserves an old claim while its owner is still alive', () => fixture(f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
-  const claim = JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32), created: Date.now() - 60000 })
+  // The claim records when its holder started, as a claim written now does: this process started long before it was made, so a start-time check keeps it.
+  const claim = JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'a'.repeat(32), created: Date.now() - 60000 })
   f.save(recovery.lease, claim)
   const worker = join(f.root, 'agent-board-hook.mjs')
   const args = [worker, '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)]
@@ -16068,6 +16069,8 @@ test('automatic hook recovery replaces a torn claim past its age limit and repla
       ageFile(recovery.lease, 10 * 60000)
       rmSync(join(f.home, 'probe-helper-starts'), { force: true })
       await expectOneRecovery(f, recovery, probe, `torn-claim-${round}`)
+      // The next round starts once this recovery has ended: a hook that comes while one is still finishing starts nothing.
+      await waitForAutomaticRecovery(() => probe.starts().every(({ pid }) => !isReporterAlive(pid)), 'the recovery helper must end', 6000)
     }
   } finally { await stopRecoveryHelpers(probe) }
 }))
@@ -16097,8 +16100,9 @@ const owned = withLocalLock(progress + '.agent-board-lock', () => claimHookRecov
 process.stdout.write(JSON.stringify({ owned, pid: process.pid, token: request.token }))
 `)
   const created = Date.now()
-  // A torn claim names no token, so a candidate that has none to replace asks with its own as the previous one.
-  const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [worker, f.root, f.progress, JSON.stringify({ previous: token.repeat(32), token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
+  // A torn claim names no token: a candidate names the bytes it read, by their fingerprint (the first 32 hex digits of their SHA-256).
+  const fingerprint = createHash('sha256').update(readFileSync(claim)).digest('hex').slice(0, 32)
+  const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [worker, f.root, f.progress, JSON.stringify({ previous: fingerprint, token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
   const outcomes = results.map(result => {
     assert.equal(result.error, undefined, hookFailure(result))
     assert.equal(result.status, 0, hookFailure(result))
@@ -16314,6 +16318,18 @@ test('automatic hook recovery leaves a torn claim alone while the file is younge
   assert.equal(probe.starts().length, 0)
   assert.equal(readFileSync(recovery.lease, 'utf8'), '')
   assert.equal(pendingFiles(f).length, 1)
+}))
+
+// A crash between linking a claim and removing its writer's own name leaves two names for it: recovery must not stay blocked (round 1 of #2635).
+test('automatic hook recovery takes over an old claim that still has its writer\'s own second name (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const dead = exitedProcessPid(f)
+  const token = 'c'.repeat(32)
+  f.save(recovery.lease, claimBytes(dead, token, Date.now() - 60000))
+  linkSync(recovery.lease, `${recovery.lease}.${dead}.${token}.new`)
+  try { await expectOneRecovery(f, recovery, probe, 'two-names') } finally { await stopRecoveryHelpers(probe) }
 }))
 
 test('automatic hook recovery refuses an oversize or hard-linked claim at any age (#2623)', { timeout: 15000 }, () => fixture(async f => {

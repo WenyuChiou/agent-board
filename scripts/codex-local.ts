@@ -1210,6 +1210,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       previous: flag('--recovery-previous-token') ?? '',
       pid: Number(flag('--recovery-owner-pid')),
       created: Number(flag('--recovery-owner-created')),
+      ...(flag('--recovery-owner-started') === undefined ? {} : { started: Number(flag('--recovery-owner-started')) }),
     }
     let ownership: 'busy' | 'owned' | 'coalesced' = 'busy'
     const now = Date.now(), supplied = Number(flag('--hook-started'))

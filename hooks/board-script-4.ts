@@ -7383,6 +7383,7 @@ export const LINES = [
 "  \"--ready-file\",",
 "  \"--recovery-owner-created\",",
 "  \"--recovery-owner-pid\",",
+"  \"--recovery-owner-started\",",
 "  \"--recovery-owner-token\",",
 "  \"--recovery-previous-token\",",
 "  \"--ref\",",
