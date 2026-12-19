@@ -1714,10 +1714,17 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
   const current = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update of a 0.27.0 record')
   assert.equal(current.includes('Check for new versions') || current.includes('Once a day'), false, `a 0.27.0 home is not asked\n${current}`)
 
+  // The 0.26.0 home is this build's own files with the install record set back to 0.26.0: 0.26.0 is not a build this
+  // fixture can install. What the "n" must keep is the board script and the record, byte for byte.
   editRecord(f, 'codex', record => { record.version = '0.26.0' })
+  const script = join(f.home, '.agent-board', 'agent-board.mjs')
+  assert.ok(existsSync(script), 'the board script is where setup put it')
+  const scriptBefore = readFileSync(script), recordBefore = readFileSync(recordOf(f, 'codex'))
   const before = snapshot(f.home)
   const declined = await update(f, ['--codex-bin', mock.executable], { input: 'n\n' })
   assert.equal(declined.status, 1, declined.stderr)
+  assert.ok(readFileSync(script).equals(scriptBefore), 'a no leaves the board script byte for byte as it was')
+  assert.ok(readFileSync(recordOf(f, 'codex')).equals(recordBefore), 'a no leaves the install record byte for byte as it was')
   assert.deepEqual(withoutDetails(snapshot(f.home)), withoutDetails(before), 'a no changes nothing: the old board stays and no marker is written')
   assert.equal(readRecord(f, 'codex').version, '0.26.0')
 

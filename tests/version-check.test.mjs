@@ -1,8 +1,8 @@
 // The page server asks npm once a day and the page shows one line with the update command (#1819). The server runs from
 // source with a made-up home, and the registry is a stub on this computer (npm_config_registry): nothing here reaches npm.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -17,6 +17,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
 } })
 const { boardVersion, startServer } = await import('../scripts/board-serve.ts')
+const { checkVersion, pendingUpdate } = await import('../scripts/version-check.ts')
 const { addressFileName: receiverFileName, addressKey: receiverKey } = await import('../hooks/receiver.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
@@ -144,13 +145,20 @@ const writeRecord = (place, checkedAt, latest) => writeFileSync(place.record, `$
 test('two page servers started at once make one request (#1819)', async () => {
   const stub = await registry('ok')
   const place = homeFor()
-  await Promise.all([startBoard(place), startBoard(place)])
+  const servers = await Promise.all([startBoard(place), startBoard(place)])
   await waitFor('the record', () => existsSync(place.record))
   await pause(300)
   assert.equal(stub.hits, 1)
   assert.equal(stub.urls[0], '/@wenyuchiou%2fagent-board/latest')
   assert.equal(recordOf(place).latest, newer)
   assert.equal(existsSync(place.claim), false, 'the claim is given back')
+  // Both servers show the answer one of them fetched, not just the one that asked.
+  const answers = await Promise.all(servers.map(server => server.model()))
+  for (const answer of answers) {
+    assert.deepEqual(answer.model.update, { latest: newer })
+    assert.ok(answer.model.health.some(line => line.includes(newer) && line.includes(COMMAND)), JSON.stringify(answer.model.health))
+  }
+  assert.deepEqual(answers[0].model.health, answers[1].model.health, 'both servers show the same health line')
 })
 
 test('with the switch off the page server sends no request and writes no record', async () => {
@@ -209,33 +217,52 @@ test('a newer latest puts the version and the update command on the board', asyn
 })
 
 test('a server that takes the claim after another finished does not ask again (#1819)', async () => {
-  const stub = await registry('ok')
+  const stub = await registry('ok', lower)
   const place = homeFor()
-  const { checkVersion } = await import('../scripts/version-check.ts')
-  await checkVersion(place.file)
-  assert.equal(stub.hits, 1, 'the other server asked and wrote the record')
-  // This server read "no record" before that write: its clock reads as before the record for its first three looks (a record
-  // dated after now counts as none), then as now, so only the look after it took the claim finds the record.
-  const record = recordOf(place)
+  // checkVersion looks at the clock three times before the claim (read, freshness, last failed attempt) and the fourth look
+  // is the read after the claim. The record appears in that fourth look: this server saw "no record" first, took the claim,
+  // and only the read after the claim can find the record and stop the request.
   let looks = 0
-  await checkVersion(place.file, () => (++looks <= 3 ? Date.parse(record.checkedAt) - 1_000 : Date.now()))
-  assert.equal(stub.hits, 1, 'the record is read again after the claim and no request is made')
-  assert.ok(looks > 3, 'the look after the claim happened')
+  let isClaimedWhenWritten = false
+  const clock = () => {
+    looks += 1
+    if (looks === 4) {
+      isClaimedWhenWritten = existsSync(place.claim)
+      writeRecord(place, Date.now() - 1_000, newer)
+    }
+    return Date.now()
+  }
+  await checkVersion(place.file, clock)
+  assert.equal(isClaimedWhenWritten, true, 'the record appeared after this server took the claim')
+  assert.ok(looks >= 5, 'the freshness of the record read after the claim was judged')
+  assert.equal(stub.hits, 0, 'the record is read again after the claim and no request is made')
+  assert.equal(recordOf(place).latest, newer, 'the other server\'s record is the one that stays')
   assert.equal(existsSync(place.claim), false, 'the claim is given back')
 })
 
 test('an old claim from a dead server is replaced and still gives one request (#1819)', async () => {
-  const stub = await registry('ok')
+  const stub = await registry('hold')
   for (const age of [-120_000, 120_000]) {
     stub.hits = 0
     const place = homeFor()
     writeFileSync(place.claim, '')
     utimesSync(place.claim, new Date(Date.now() - age), new Date(Date.now() - age))
-    await Promise.all([startBoard(place), startBoard(place)])
+    // A takes the old claim over, and the stand-in holds its request.
+    await startBoard(place)
+    await waitFor('the request of the first server', () => stub.hits === 1)
+    assert.ok(Date.now() - statSync(place.claim).mtimeMs < 10_000, `the claim is A's own and fresh (aged ${age} ms)`)
+    const held = { mtime: statSync(place.claim).mtimeMs, text: readFileSync(place.claim, 'utf8') }
+    // B starts while A's claim is fresh: it asks nothing and leaves the claim as A made it.
+    await startBoard(place)
+    await pause(400)
+    assert.equal(stub.hits, 1, `B sent nothing while A holds the claim (aged ${age} ms)`)
+    assert.equal(existsSync(place.claim), true, 'B did not remove A\'s claim')
+    assert.deepEqual({ mtime: statSync(place.claim).mtimeMs, text: readFileSync(place.claim, 'utf8') }, held, 'A\'s claim is as it was')
+    stub.release()
     await waitFor('the record', () => existsSync(place.record))
+    await waitFor('the claim to go', () => !existsSync(place.claim))
     await pause(300)
-    assert.equal(stub.hits, 1, `a claim aged ${age} ms`)
-    assert.equal(existsSync(place.claim), false)
+    assert.equal(stub.hits, 1, `exactly one request for a claim aged ${age} ms`)
   }
 })
 
@@ -259,11 +286,19 @@ test('a record under 24 hours old makes no request and one at 24 hours does (#18
   await pause(500)
   assert.equal(stub.hits, 0)
   assert.deepEqual((await board.model()).model.update, { latest: newer }, 'the line comes from the kept latest')
-  const old = homeFor()
-  writeRecord(old, Date.now() - DAY_MS - 1_000, newer)
-  await startBoard(old)
-  await waitFor('the request', () => stub.hits === 1)
-  await waitFor('the new record', () => recordOf(old).latest === lower)
+  // A fixed clock: one millisecond short of a day makes no request, exactly a day makes one.
+  const at = Date.now()
+  const short = homeFor()
+  writeRecord(short, at - (DAY_MS - 1), newer)
+  await checkVersion(short.file, () => at)
+  assert.equal(stub.hits, 0, 'DAY_MS - 1 old is still today')
+  assert.equal(recordOf(short).latest, newer)
+  const exact = homeFor()
+  writeRecord(exact, at - DAY_MS, newer)
+  await checkVersion(exact.file, () => at)
+  assert.equal(stub.hits, 1, 'exactly DAY_MS old asks')
+  assert.equal(recordOf(exact).latest, lower)
+  assert.equal(recordOf(exact).checkedAt, new Date(at).toISOString())
 })
 
 test('a checkedAt in the future does not stop the daily check (#1819)', async () => {
@@ -308,20 +343,35 @@ test('switching on again shows the kept line and asks at most once (#1819)', asy
     assert.equal((await board.call('/api/version-check/switch', { enabled: false }, headers)).body.isOff, true)
   }
   assert.equal(stub.hits, 0, 'the record is not a day old')
-  rmSync(place.record)
-  for (let round = 0; round < 2; round += 1) {
-    await board.call('/api/version-check/switch', { enabled: true }, headers)
-    await pause(200)
-    await board.call('/api/version-check/switch', { enabled: false }, headers)
-  }
+  // A record from over a day ago with a newer latest: turning the switch on asks, once, however often it is pressed.
+  const [major] = boardVersion.split('.').map(Number)
+  const newest = `${major + 2}.0.0`
+  stub.mode = 'hold'
+  stub.version = newest
+  writeRecord(place, Date.now() - 30 * 3_600_000, newer)
+  assert.equal((await board.call('/api/version-check/switch', { enabled: true }, headers)).body.isOff, false)
+  assert.deepEqual((await board.model()).model.update, { latest: newer }, 'the kept line shows at once, before the request is answered')
+  await waitFor('the request', () => stub.hits === 1)
+  assert.equal((await board.call('/api/version-check/switch', { enabled: false }, headers)).body.isOff, true)
+  assert.equal((await board.call('/api/version-check/switch', { enabled: true }, headers)).body.isOff, false)
   await pause(300)
-  assert.ok(stub.hits <= 1, `${stub.hits} requests`)
+  assert.equal(stub.hits, 1, 'off and on again while the request is out sends no second one')
+  stub.release()
+  await waitFor('the answer to be kept', () => recordOf(place).latest === newest)
+  await pause(300)
+  assert.equal(stub.hits, 1, 'exactly one request in total')
+  assert.deepEqual((await board.model()).model.update, { latest: newest })
 })
+
+// Two passes of the check, standing in for the hourly timer (board-serve runs `checkVersion` every hour).
+const twoPasses = async place => { await checkVersion(place.file); await checkVersion(place.file) }
+const isNotRoot = () => process.platform !== 'win32' && process.getuid?.() !== 0
 
 test('an off marker that is a link or folder counts as off (#1819)', async () => {
   const stub = await registry('ok')
   const place = homeFor()
   mkdirSync(place.off)
+  writeFileSync(join(place.off, 'keep.txt'), 'kept\n')
   const board = await startBoard(place)
   await pause(500)
   assert.equal(stub.hits, 0)
@@ -332,11 +382,28 @@ test('an off marker that is a link or folder counts as off (#1819)', async () =>
   assert.equal(pressed.status, 409)
   assert.equal(pressed.body.note, EN.versionSwitchFailed)
   assert.ok(lstatSync(place.off).isDirectory(), 'nothing that is not a plain file is removed')
+  assert.deepEqual(readdirSync(place.off), ['keep.txt'], 'the folder keeps its content')
+  await twoPasses(place)
+  assert.equal(stub.hits, 0, 'a folder marker is off for every pass')
+  assert.equal(existsSync(place.record), false)
+  // A link: a folder it points to, with a file in it, stays whole when the switch is pressed on.
   const linked = homeFor()
-  try { symlinkSync(linked.root, linked.off, 'junction') } catch { return }
-  await startBoard(linked)
+  const target = join(linked.root, 'marker-target')
+  mkdirSync(target)
+  writeFileSync(join(target, 'keep.txt'), 'kept\n')
+  try { symlinkSync(target, linked.off, 'junction') } catch { return }
+  const linkedBoard = await startBoard(linked)
   await pause(500)
   assert.equal(stub.hits, 0)
+  assert.equal(existsSync(linked.record), false)
+  assert.equal((await linkedBoard.model()).model.update, undefined)
+  const linkedPress = await linkedBoard.call('/api/version-check/switch', { enabled: true }, await openPage(linkedBoard))
+  assert.equal(linkedPress.status, 409)
+  assert.equal(linkedPress.body.note, EN.versionSwitchFailed)
+  assert.ok(lstatSync(linked.off).isSymbolicLink(), 'the link is still a link')
+  assert.deepEqual(readdirSync(target), ['keep.txt'], 'its target is unchanged')
+  await twoPasses(linked)
+  assert.equal(stub.hits, 0, 'a linked marker is off for every pass')
   await control()
   assert.equal(stub.hits, 1, 'only the control home asked')
 })
@@ -349,9 +416,39 @@ test('a record or claim path that is a link or folder makes no request and no li
     const board = await startBoard(place)
     await pause(500)
     assert.equal(stub.hits, 0, `${kind} is a folder`)
+    await twoPasses(place)
+    assert.equal(stub.hits, 0, `${kind} is a folder: no request on the next passes`)
     const answer = await board.model()
     assert.equal(answer.model.update, undefined)
+    assert.equal((answer.model.health ?? []).some(line => line.includes(COMMAND)), false)
     assert.equal(readdirOf(place[kind]), 0, 'nothing is written into it')
+  }
+  // The claim path is a link (a junction to a folder works without symlink rights on Windows too).
+  const claimed = homeFor()
+  const claimTarget = join(claimed.root, 'claim-target')
+  mkdirSync(claimTarget)
+  let isClaimLinked = true
+  try { symlinkSync(claimTarget, claimed.claim, 'junction') } catch { isClaimLinked = false }
+  if (isClaimLinked) {
+    const board = await startBoard(claimed)
+    await pause(500)
+    await twoPasses(claimed)
+    assert.equal(stub.hits, 0, 'a claim that is a link')
+    assert.equal(existsSync(claimed.record), false)
+    assert.equal((await board.model()).model.update, undefined)
+    assert.ok(lstatSync(claimed.claim).isSymbolicLink() && readdirOf(claimTarget) === 0, 'nothing is removed or written through it')
+  }
+  // A record or a claim path the account cannot look at (where the OS lets a folder be closed).
+  if (isNotRoot()) {
+    const closed = homeFor()
+    const folder = join(closed.home, '.cache', 'agent-board')
+    chmodSync(folder, 0o000)
+    try {
+      await twoPasses(closed)
+      assert.equal(pendingUpdate(closed.file, '0.0.1'), undefined)
+    } finally { chmodSync(folder, 0o700) }
+    assert.equal(stub.hits, 0, 'paths that cannot be read make no request')
+    assert.equal(existsSync(closed.record), false)
   }
   const place = homeFor()
   const target = join(place.root, 'target.json')
@@ -359,14 +456,29 @@ test('a record or claim path that is a link or folder makes no request and no li
   try { symlinkSync(target, place.record) } catch { await control(); assert.equal(stub.hits, 1); return }
   const board = await startBoard(place)
   await pause(500)
+  await twoPasses(place)
   assert.equal(stub.hits, 0)
-  assert.equal((await board.model()).model.update, undefined, 'a record read through a link shows no line')
+  const answer = await board.model()
+  assert.equal(answer.model.update, undefined, 'a record read through a link shows no line')
+  assert.equal((answer.model.health ?? []).some(line => line.includes(COMMAND)), false)
   assert.equal(JSON.parse(readFileSync(target, 'utf8')).latest, newer, 'nothing is written through the link')
   await control()
   assert.equal(stub.hits, 1, 'only the control home asked')
 })
 
 test('a failed request after a newer latest keeps the line and spends the day (#1819)', async () => {
+  // The stand-in holds the request. The page's first board answer comes while it is still held, and the time is counted from
+  // before the server starts, so a start that waited on the registry would show.
+  const held = await registry('hold')
+  const waiting = homeFor()
+  writeRecord(waiting, Date.now() - DAY_MS - 3_600_000, newer)
+  const begun = Date.now()
+  const waitingBoard = await startBoard(waiting)
+  await waitFor('the held request', () => held.hits === 1)
+  assert.equal((await waitingBoard.call('/api/board')).status, 200)
+  assert.ok(Date.now() - begun < 1_500, `the first board answer came ${Date.now() - begun} ms after the start`)
+  assert.equal(held.held.length, 1, 'the request is still held when the page has its answer')
+  held.release()
   for (const mode of ['hang', 'fail', 'junk']) {
     const stub = await registry(mode)
     const place = homeFor()
@@ -377,6 +489,7 @@ test('a failed request after a newer latest keeps the line and spends the day (#
     const before = Date.now()
     assert.equal((await board.call('/api/board')).status, 200)
     assert.ok(Date.now() - before < 1_500, `${mode}: the first board answer took ${Date.now() - before} ms`)
+    assert.ok(Date.now() - started < 1_500, `${mode}: the answer came ${Date.now() - started} ms after the start`)
     await waitFor('the new check time', () => recordOf(place).checkedAt !== new Date(earlier).toISOString(), 2_500)
     assert.ok(Date.now() - started < 2_700, `${mode}: the check ended in ${Date.now() - started} ms`)
     assert.equal(stub.hits, 1)
@@ -393,41 +506,76 @@ test('the line goes when the installed version reaches or passes latest (#1819)'
   await registry('ok', lower)
   const [major, minor, patch] = boardVersion.split('.').map(Number)
   const next = `${major}.${minor}.${patch + 1}`
+  const higher = `${major}.${minor + 1}.0`
   const place = homeFor()
   writeRecord(place, Date.now(), next)
   const board = await startBoard(place)
-  assert.deepEqual((await board.model()).model.update, { latest: next })
-  assert.ok(terminalBoard(place).includes(COMMAND))
+  const shown = await board.model()
+  assert.deepEqual(shown.model.update, { latest: next })
+  const line = shown.model.health.find(one => one.includes(COMMAND))
+  assert.ok(line?.includes(next), JSON.stringify(shown.model.health))
+  assert.ok(terminalBoard(place).includes(line))
+  // The daily check's own line, not only `model.update`, is gone from the page and the terminal.
+  const isGone = answer => answer.model.update === undefined && !(answer.model.health ?? []).some(one => one === line || one.includes(COMMAND))
   // A launcher that runs the new package reports it to the running server: no restart.
   assert.equal((await board.call('/api/package', { version: next })).status, 200)
-  assert.equal((await board.model()).model.update, undefined)
-  assert.equal(terminalBoard(place, { AGENT_BOARD_PACKAGE_VERSION: next }).includes(COMMAND), false)
-  assert.equal((await board.call('/api/package', { version: `${major}.${minor + 1}.0` })).status, 200)
-  assert.equal((await board.model()).model.update, undefined, 'past latest shows nothing either')
+  const equal = await board.model()
+  assert.ok(isGone(equal), `equal: ${JSON.stringify(equal.model.health)}`)
+  const equalTerminal = terminalBoard(place, { AGENT_BOARD_PACKAGE_VERSION: next })
+  assert.equal(equalTerminal.includes(COMMAND) || equalTerminal.includes(line), false, 'equal: the terminal board prints no line')
+  assert.equal((await board.call('/api/package', { version: higher })).status, 200)
+  const past = await board.model()
+  assert.ok(isGone(past), `past: ${JSON.stringify(past.model.health)}`)
+  const pastTerminal = terminalBoard(place, { AGENT_BOARD_PACKAGE_VERSION: higher })
+  assert.equal(pastTerminal.includes(COMMAND) || pastTerminal.includes(line), false, 'past: the terminal board prints no line')
 })
 
 test('the terminal board reads a whole record while a server writes it (#1819)', async () => {
   const stub = await registry('ok')
-  const { checkVersion, pendingUpdate } = await import('../scripts/version-check.ts')
   const place = homeFor()
-  await checkVersion(place.file)
-  let clock = Date.now() - 100 * DAY_MS
+  const [major] = boardVersion.split('.').map(Number)
+  const versions = [`${major + 1}.0.0`, `${major + 2}.0.0`]
+  // The whole line the terminal prints for each version, from a record that is not being written.
+  const lineFor = version => {
+    writeRecord(place, Date.now(), version)
+    const line = terminalBoard(place).split('\n').find(one => one.includes(COMMAND))
+    assert.ok(line?.includes(version), `the line for ${version}`)
+    return line
+  }
+  const lines = versions.map(lineFor)
+  assert.notEqual(lines[0], lines[1])
+  rmSync(place.record)
+  // The server writes a record, a day and more at a time, each time with the other version; terminal boards, started with
+  // `spawn` so this process goes on serving the stand-in, read it all the while.
   let isWriting = true
+  let rounds = 0
+  const clock = Date.now() - 100 * DAY_MS
   const writer = (async () => {
-    for (let round = 0; round < 40; round += 1) {
-      clock += 2 * DAY_MS
-      await checkVersion(place.file, () => clock)
+    for (; rounds < 45 && isWriting; rounds += 1) {
+      stub.version = versions[rounds % 2]
+      await checkVersion(place.file, () => clock + (rounds + 1) * 2 * DAY_MS)
+      await pause(40)
     }
     isWriting = false
   })()
-  let reads = 0
-  while (isWriting) {
-    assert.equal(pendingUpdate(place.file, '0.0.1'), newer, 'every read sees a whole record')
-    reads += 1
-    await pause(0)
+  const seen = []
+  const reader = async () => {
+    for (let read = 0; read < 3 || isWriting; read += 1) {
+      const output = await terminalBoardAsync(place)
+      seen.push(output.split('\n').filter(one => one.includes(COMMAND)))
+      if (read >= 12) break
+    }
   }
+  await Promise.all([reader(), reader(), reader()])
+  isWriting = false
   await writer
-  assert.ok(reads > 0)
+  assert.ok(seen.length >= 9, `${seen.length} reads`)
+  for (const found of seen) {
+    assert.ok(found.length === 0 || (found.length === 1 && lines.includes(found[0])), `a read that is neither whole nor empty: ${JSON.stringify(found)}`)
+  }
+  assert.ok(seen.some(found => found.length === 1), 'the readers saw a record')
+  assert.ok(rounds >= 3, `${rounds} writes`)
+  assert.equal(stub.hits, rounds, 'every request came from a write: the terminal boards asked nothing')
   const hits = stub.hits
   assert.equal(terminalBoard(place).includes(COMMAND), true)
   assert.equal(stub.hits, hits, 'the terminal board asks nothing')
@@ -476,7 +624,8 @@ test('the Settings page draws the switch for the computer only', async () => {
 
 // The terminal board from source, with a made-up home and the stub registry: it reads the record and never asks.
 const readdirOf = folder => readdirSync(folder).length
-const terminalBoard = (place, extra = {}, isPlugin = false) => {
+let terminals = 0
+const terminalSetup = (place, extra, isPlugin) => {
   const root = new URL('../', import.meta.url).href
   const source = `import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { readFileSync } from 'node:fs'
@@ -490,13 +639,28 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 globalThis.AGENT_BOARD = { path: ${JSON.stringify(place.progress)}, lang: 'en'${isPlugin ? '' : `, codexRoot: ${JSON.stringify(dataDir)}`} }
 await import(${JSON.stringify(new URL('../scripts/board-cli.ts', import.meta.url).href)})
 `
-  const script = join(place.root, 'terminal.mjs')
+  terminals += 1
+  const script = join(place.root, `terminal-${terminals}.mjs`)
   writeFileSync(script, source)
   const env = { ...process.env, NO_COLOR: '1', HOME: place.home, USERPROFILE: place.home, XDG_RUNTIME_DIR: '', CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_PACKAGE_VERSION: '', ...extra }
+  return { script, env }
+}
+const terminalBoard = (place, extra = {}, isPlugin = false) => {
+  const { script, env } = terminalSetup(place, extra, isPlugin)
   const result = spawnSync(process.execPath, [script, '--print'], { env, encoding: 'utf8', timeout: 60_000 })
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
   return result.stdout
 }
+// The same, without blocking this process: the stand-in registry lives here and must keep answering.
+const terminalBoardAsync = (place, extra = {}, isPlugin = false) => new Promise((resolve, reject) => {
+  const { script, env } = terminalSetup(place, extra, isPlugin)
+  const child = spawn(process.execPath, [script, '--print'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = '', err = ''
+  child.stdout.on('data', chunk => { out += chunk })
+  child.stderr.on('data', chunk => { err += chunk })
+  child.on('error', reject)
+  child.on('close', status => status === 0 ? resolve(out) : reject(new Error(`terminal board exited ${status}\n${err}\n${out}`)))
+})
 
 test('a home that only ran the terminal board shows no line and makes no request', async () => {
   const stub = await registry('ok')
