@@ -1177,9 +1177,12 @@ export const startServer = (o: ServeOptions): void => {
       }
     }
     // A hidden tab waiting on the board (#359) is not someone using it: a tab left open behind others does not keep an idle
-    // server, or the address a phone was given, alive. A tab in sight still counts while it waits, so the server does not
-    // go while someone reads the board; so do loading the page, a request for the whole board and every press.
-    const isWaitingAsk = req.method === 'GET' && url.pathname === '/api/board' && req.headers['x-board-wait'] === '1' && req.headers['x-board-visible'] === '0'
+    // server, or the address a phone was given, alive. Nor is what a hidden tab loads on its own as the board changes: a
+    // folded shelf's rows, the notes a search or an open box needs (GET /api/item, #2468). A tab in sight still counts while
+    // it waits, so the server does not go while someone reads the board; so do loading the page, a request for the whole
+    // board and every press.
+    const isHiddenGet = req.method === 'GET' && req.headers['x-board-visible'] === '0'
+    const isWaitingAsk = isHiddenGet && ((url.pathname === '/api/board' && req.headers['x-board-wait'] === '1') || url.pathname === '/api/item')
     if (!url.pathname.startsWith('/api/messages/') && !isWaitingAsk) {
       lastSeen = Date.now()
       if (side !== null) side.lastSeen = lastSeen
