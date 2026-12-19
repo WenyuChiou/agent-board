@@ -109,9 +109,7 @@ describe('L3b messages between sessions and agents', { timeout: 90000, concurren
     assert.notEqual(sender.session, receiver.session)
     await nativeDelivery(hub, sender, receiver)
     const card = (await hub.card(sender)).textContent
-    await knownFailure('hold:sender-receipt', () => {
-      assert.ok(/Read(?: · |$)/m.test(card), 'Sender card has no outgoing receipt: ' + card)
-    })
+    assert.ok(/Read(?: · |$)/m.test(card), 'Sender card has no outgoing receipt: ' + card)
   }))
 
   test('messages: an Antigravity session reaches its own other Antigravity session and the receipt shows on the card', { timeout: 20000 }, async () => withHub([
