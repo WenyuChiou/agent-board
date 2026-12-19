@@ -1292,10 +1292,8 @@ test('the line after Undo of Archive now names every task that came back, a task
     const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
     assert.equal(undone.status, 200, undone.body)
     const line = undone.json().note
-    assert.match(line, /^Restored “.*”\.$/, line)
-    assert.match(line, /Open piece B/, line)
-    for (const title of ['Finished piece A', 'Finished piece D']) assert.match(line, new RegExp(title), line)
-    assert.doesNotMatch(line, /…/, line)
+    const named = line.match(/^Restored “(.*)”\.$/)?.[1]?.split(', ').sort()
+    assert.deepEqual(named, ['Finished piece A', 'Finished piece C', 'Finished piece D', 'Open piece B'], line)
   } finally { await board.close() }
 })
 

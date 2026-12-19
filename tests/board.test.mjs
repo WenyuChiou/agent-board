@@ -15303,7 +15303,7 @@ test('a filter or a view press keeps hidden-question and recent-action results b
   assert.equal(dom.node('note').textContent, '')
 })
 
-test('Undo after Archive now stays as long as its notice takes to read, 8 s for a short one and at most 30 s (#2578)', async () => {
+test('Undo after Archive now stays the time its notice takes to read and 8 s more, at most 30 s (#2578)', async () => {
   const long = 'Archived 3 tasks. “Open piece B” was still open and went with its session. “Shipped the report” was not archived: It is part of a session that has not ended yet, so it stays until that session ends.'
   const offered = async note => {
     const model = redesignModel()
@@ -15317,10 +15317,10 @@ test('Undo after Archive now stays as long as its notice takes to read, 8 s for 
     return dom.undoDelays.at(-1)
   }
   const longMs = await offered(long)
-  // About 60 ms a letter: the three sentences above take longer than 8 s to read.
-  assert.ok(longMs >= long.replace(/\s/g, '').length * 60, `Undo stays ${longMs} ms`)
-  assert.ok(longMs > 8000 && longMs <= 30000, `Undo stays ${longMs} ms`)
-  assert.equal(await offered('Archived 1 task.'), 8000)
+  // About 60 ms a letter to read, then the 8 s a short notice always had to decide.
+  assert.equal(longMs, 8000 + long.replace(/\s/g, '').length * 60)
+  assert.equal(await offered('Archived 1 task.'), 8000 + 14 * 60)
+  assert.equal(await offered('已封存 3 項工作。'), 8000 + 7 * 200 + 60)
   assert.equal(await offered('x'.repeat(5000)), 30000)
 })
 
