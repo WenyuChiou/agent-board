@@ -577,7 +577,11 @@ test('the line goes when the installed version reaches or passes latest (#1819)'
 })
 
 test('the terminal board reads a whole record while a server writes it (#1819)', async () => {
+  // The terminal boards ask a stub of their own and the writer asks another (registry() points the environment at the newest, which
+  // the in-process writer reads), so a request to the terminals' stub can only be a terminal board asking npm.
+  const terminalStub = await registry('ok')
   const stub = await registry('ok')
+  const asked = { npm_config_registry: terminalStub.url }
   const place = homeFor()
   const { checkVersion } = await versionCheck()
   const [major] = boardVersion.split('.').map(Number)
@@ -585,7 +589,7 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
   // The whole line the terminal prints for each version, from a record that is not being written.
   const lineFor = version => {
     writeRecord(place, Date.now(), version)
-    const line = terminalBoard(place).split('\n').find(one => one.includes(COMMAND))
+    const line = terminalBoard(place, asked).split('\n').find(one => one.includes(COMMAND))
     assert.ok(line?.includes(version), `the line for ${version}`)
     return line
   }
@@ -610,7 +614,7 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
   const reader = async () => {
     // At least 4 reads, then on until both lines were seen (at most 40): a write round that skips (below) must not hide one.
     for (let read = 0; read < 4 || (read < 40 && !lines.every(line => seen.some(found => found[0] === line))); read += 1) {
-      const output = await terminalBoardAsync(place)
+      const output = await terminalBoardAsync(place, asked)
       seen.push(output.split('\n').filter(one => one.includes(COMMAND)))
     }
   }
@@ -622,13 +626,13 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
   for (const line of lines) assert.ok(seen.some(found => found[0] === line), `a read of ${line} was seen`)
   assert.ok(rounds >= 3, `${rounds} writes`)
   // Intended skip: on Windows a write round whose rename meets a record a terminal board has open gets EPERM, writes nothing and sends no request.
-  assert.ok(stub.hits <= rounds, `${stub.hits} requests for ${rounds} writes: the terminal boards asked nothing`)
+  assert.equal(terminalStub.hits, 0, `${terminalStub.hits} requests from the terminal boards: they ask nothing`)
+  assert.ok(stub.hits <= rounds, `${stub.hits} requests for ${rounds} writes: the writer asks at most once a write`)
   assert.ok(stub.hits >= 1 && stub.hits * 2 >= rounds, `${stub.hits} requests for ${rounds} writes: the writer asks`)
-  const hits = stub.hits
-  assert.equal(terminalBoard(place).includes(COMMAND), true)
-  assert.equal(stub.hits, hits, 'the terminal board asks nothing')
+  assert.equal((await terminalBoardAsync(place, asked)).includes(COMMAND), true)
+  assert.equal(terminalStub.hits, 0, 'the terminal board asks nothing')
   writeFileSync(place.record, '{"checkedAt": "2026-')
-  assert.equal(terminalBoard(place).includes(COMMAND), false, 'a record that does not parse gives no line and no error')
+  assert.equal((await terminalBoardAsync(place, asked)).includes(COMMAND), false, 'a record that does not parse gives no line and no error')
 })
 
 test('the version-check switch needs the page secret, saves the choice in the settings file, and refuses a non-boolean', async () => {
