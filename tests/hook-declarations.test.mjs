@@ -238,6 +238,15 @@ const assertCodexDeclWithWorker = (label, expectedDecl, actualDecl) => {
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: stripped })
 }
 
+// #2473: the OpenCode plugin logs a failed open, take or end of its mailbox as MAILBOX_UNREACHABLE, where 0.25.1 logged
+// MAILBOX_FAILED; with those three codes put back, the plugin is 0.25.1's.
+const assertOpenCodeDeclWithMailboxCode = (label, expectedDecl, actualDecl) => {
+  const text = actualDecl.text
+  assert.equal(typeof text, 'string', `${label}: the OpenCode plugin was written`)
+  assert.equal(text.split("hookError('MAILBOX_UNREACHABLE')").length - 1, 3, `${label}: the open, take and end failures log MAILBOX_UNREACHABLE`)
+  assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, text: text.replaceAll("hookError('MAILBOX_UNREACHABLE')", "hookError('MAILBOX_FAILED')") })
+}
+
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
   const diffs = compareHookDeclarations(label, expectedDecl, actualDecl)
   assert.deepStrictEqual(diffs, [], `${label} changed vs ${BASE_VERSION}:\n${diffs.join('\n')}`)
@@ -488,7 +497,7 @@ test('#1825: 0.25.2 standalone setup generated hook declarations match 0.25.1 ac
   const headForeign = await runSuite(runCodexLocal, true)
 
   for (const agent of localAgents) {
-    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : assertDeclarationsEqual
+    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : agent === 'opencode' ? assertOpenCodeDeclWithMailboxCode : assertDeclarationsEqual
     checkDecl(`local/${agent} empty install`, baseEmpty.installed[agent], headEmpty.installed[agent])
     assertDeclarationsEqual(`local/${agent} empty remove`, baseEmpty.removed[agent], headEmpty.removed[agent])
     checkDecl(`local/${agent} foreign install`, baseForeign.installed[agent], headForeign.installed[agent])
