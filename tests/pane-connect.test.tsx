@@ -1653,6 +1653,8 @@ for (const failure of ['read', 'write'] as const) {
 const BOARD = 'http://127.0.0.1:4100'
 const BOARD_ADDRESS = `/home/me/.cache/agent-board/${addressFileName(addressKey(FILE) ?? '')}`
 const LINK = `${BOARD}/open/code-1`
+// Where the board comes back after a restart.
+const NEXT = 'http://127.0.0.1:4200'
 const OLD_BOARD = `${installedBoard()}\n// the plugin file, updated outside this window`
 const INSTALL = `${EN.livePageFallback}\n${EN.livePageNeedsInstall}\n${EN.livePageCommand(boardRun(LIVE_SCRIPT, ['--serve']))}`
 const PROVEN: BoardAnswer = { status: 200, json: { path: FILE, version: '0.26.0', pageAgo: null, pageHeardAgo: null, wantsKeyedPage: false } }
@@ -1660,7 +1662,7 @@ const OPENED: BoardAnswer = { status: 200, json: { isOpen: true, hasTried: true,
 const UNDER_WAY: BoardAnswer = { status: 200, json: { isOpen: true, hasTried: true, isRedeemed: false } }
 const PAGE_OPEN: BoardAnswer = { status: 200, json: { path: FILE, pageAgo: null, pageHeardAgo: 2000, wantsKeyedPage: false } }
 const NO_WINDOW: BoardAnswer = { status: 200, json: { isOpen: false, hasTried: false, isRedeemed: false } }
-type BoardAnswer = { status: number; json?: unknown; text?: string } | 'silent' | 'refused'
+type BoardAnswer = { status: number; json?: unknown; text?: string } | 'silent' | 'refused' | (() => BoardAnswer)
 type Asked = { route: string; method: unknown; headers: Record<string, string>; body: Record<string, unknown> | null }
 
 // The running board's answers, in order; the last one repeats. Every request to it is kept.
@@ -1669,6 +1671,8 @@ type Asked = { route: string; method: unknown; headers: Record<string, string>; 
 const runningBoard = () => {
   const left: Record<string, BoardAnswer[]> = { ping: [PROVEN], 'open-link': [{ status: 200, json: { url: LINK } }], open: [OPENED] }
   const asked: Asked[] = []
+  // What the board that came back on NEXT was asked.
+  const nextAsked: string[] = []
   const processes: string[][] = []
   const state = { isLinked: false }
   const watch = (on: On): On => ((...args: Parameters<On>) => {
@@ -1692,16 +1696,22 @@ const runningBoard = () => {
     world.files.set(BOARD_ADDRESS, JSON.stringify({ pid: 77, port: 4100, url: `${BOARD}/?t=tok`, path: FILE, built: '' }))
     on('http.fetch', ($, e) => {
       const route = new URL(e.url).pathname.replace(/^\/api\//, '')
+      if (e.url.startsWith(NEXT) && left[route] !== undefined) {
+        nextAsked.push(route)
+        const json = route === 'ping' ? PROVEN.json : route === 'open-link' ? { url: `${NEXT}/open/code-7` } : OPENED.json
+        return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(json) } }
+      }
       const list = left[route]
       if (!e.url.startsWith(BOARD) || list === undefined) return { value: { status: 200, ok: true, headers: {}, text: '{}' } }
       asked.push({ route, method: e.init?.method, headers: (e.init?.headers ?? {}) as Record<string, string>, body: e.init?.body === undefined ? null : JSON.parse(String(e.init.body)) as Record<string, unknown> })
-      const answer = list.length > 1 ? list.shift()! : list[0]!
+      const next = list.length > 1 ? list.shift()! : list[0]!
+      const answer = typeof next === 'function' ? next() : next
       if (answer === 'silent') return new Promise<never>(() => undefined)
       if (answer === 'refused') return { deny: 'ECONNREFUSED' }
       return { value: { status: answer.status, ok: answer.status < 300, headers: {}, text: answer.text ?? JSON.stringify(answer.json ?? {}) } }
     })
   }
-  return { left, asked, processes, state, watch, serve, routes: () => asked.map(one => one.route) }
+  return { left, asked, nextAsked, processes, state, watch, serve, routes: () => asked.map(one => one.route) }
 }
 
 // A session in a window whose plugin file on disk is not its own, with a board running.
@@ -1719,11 +1729,27 @@ const openedWith = async ($: Parameters<Parameters<typeof test>[1]>[0], on: On, 
   return { world, clock, board }
 }
 
-// Runs the clock on until the work settles, for a board that does not answer in time.
-const settleWith = async <T,>(clock: MockClock, work: Promise<T>): Promise<T> => {
-  let isDone = false
-  work.then(() => { isDone = true }, () => { isDone = true })
-  for (let tick = 0; tick < 60 && !isDone; tick += 1) await clock.advance(1000)
+const turn = (): Promise<void> => new Promise<void>(done => { setTimeout(done, 0) })
+// Whether `work` has settled, as of the last time the test let other work run.
+const watching = (work: Promise<unknown>): { isDone: boolean } => {
+  const state = { isDone: false }
+  work.then(() => { state.isDone = true }, () => { state.isDone = true })
+  return state
+}
+
+// Runs `work` to the limit of a request that gets no answer: it is sent, still waiting 1 ms before
+// `ms` on the clock, and done once `ms` have passed.
+const settleAt = async <T,>(clock: MockClock, work: Promise<T>, ms: number, isSent: () => boolean): Promise<T> => {
+  const state = watching(work)
+  for (let tick = 0; tick < 200 && !isSent(); tick += 1) await turn()
+  expect(isSent()).toBe(true)
+  await turn()
+  await clock.advance(ms - 1)
+  await turn()
+  expect(state.isDone).toBe(false)
+  await clock.advance(1)
+  await turn()
+  expect(state.isDone).toBe(true)
   return work
 }
 
@@ -1779,10 +1805,12 @@ test('an upgrade under way is waited for only when no running board is proven', 
   let reached!: () => void
   let release!: () => void
   let armed!: () => void
+  const url = 'http://127.0.0.1:34567/open/synthetic-own-board'
   const waiting = new Promise<void>(done => { reached = done })
   const held = new Promise<void>(done => { release = done })
-  const timer = new Promise<void>(done => { armed = done })
-  const world: World = { files: new Map([[FILE, '## demo\n### Synthetic task\n- [ ] Continue\n'], [LIVE_SCRIPT, old]]), mtime: 1, hasTasks: true, ran: [], liveCalls: [], workerGate: { reached, release: held }, paneReason: 'no attached surface places panes (desktop)', store: { inboxDone: {}, lang: 'en' } }
+  let timer = new Promise<void>(done => { armed = done })
+  const rearm = (): void => { timer = new Promise<void>(done => { armed = done }) }
+  const world: World = { files: new Map([[FILE, '## demo\n### Synthetic task\n- [ ] Continue\n'], [LIVE_SCRIPT, old]]), mtime: 1, hasTasks: true, ran: [], liveCalls: [], liveOutput: `${EN.serveAt(url)}\n`, workerGate: { reached, release: held }, paneReason: 'no attached surface places panes (desktop)', store: { inboxDone: {}, lang: 'en' } }
   let isObserving = false
   const clockOn = ((...args: Parameters<On>) => {
     const callback = args.at(-1)
@@ -1801,19 +1829,38 @@ test('an upgrade under way is waited for only when no running board is proven', 
     await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
     await waiting
     // A board that proves itself opens at once, with the upgrade still held.
-    isObserving = true
     const proven = await $.command.run(BOARD_COMMAND)
     expect(proven.text).toBe(EN.boardPageWindowOpened)
     expect(world.files.get(LIVE_SCRIPT)).toBe(old)
     scriptNeverRun(world, board)
-    // With none proven, the window waits its 5 s and looks again, and the script on disk is not run.
+    // With none proven, the window waits its 5 s and looks again; the script on disk, still not the
+    // window's own, is not run, and the install is asked for.
     world.files.delete(BOARD_ADDRESS)
+    isObserving = true
     const opening = $.command.run(BOARD_COMMAND)
+    const openingState = watching(opening)
     expect(await Promise.race([timer.then(() => true), opening.then(() => false)])).toBe(true)
-    await clock.advance(5000)
+    await clock.advance(4999)
+    await turn()
+    expect(openingState.isDone).toBe(false)
+    await clock.advance(1)
     expect((await opening).text).toBe(INSTALL)
     expect(world.files.get(LIVE_SCRIPT)).toBe(old)
     scriptNeverRun(world, board)
+    // The file becomes the window's own during the wait: the second look runs it, once.
+    rearm()
+    const looking = $.command.run(BOARD_COMMAND)
+    const lookingState = watching(looking)
+    expect(await Promise.race([timer.then(() => true), looking.then(() => false)])).toBe(true)
+    world.files.set(LIVE_SCRIPT, installedBoard())
+    await clock.advance(4999)
+    await turn()
+    expect(lookingState.isDone).toBe(false)
+    expect(world.liveCalls).toEqual([])
+    await clock.advance(1)
+    expect((await looking).text).toBe(`${EN.boardPageOpened}\n<${url}>`)
+    expect(world.liveCalls).toHaveLength(1)
+    expect(board.asked.filter(one => one.route === 'open')).toHaveLength(1)
   } finally {
     release()
     await settledSetup($, world)
@@ -1821,14 +1868,13 @@ test('an upgrade under way is waited for only when no running board is proven', 
 })
 
 test('a running board that cannot prove it is this progress file\'s board is not opened', async ($, on) => {
-  const { world, clock, board } = await openedWith($, on)
+  const { world, board } = await openedWith($, on)
   const own = world.files.get(BOARD_ADDRESS)!
   const other = '/home/me/other/progress.md'
   // What each leaves of the three steps: the address file, the ping, the ping's path.
   const cases: Array<[string, () => void, string[]]> = [
     ['an address file that is a link', () => { board.state.isLinked = true }, []],
     ['an address file naming another progress file', () => { world.files.set(BOARD_ADDRESS, JSON.stringify({ ...JSON.parse(own), path: other })) }, []],
-    ['a ping that is silent for 1.5 s', () => { board.left.ping = ['silent'] }, ['ping']],
     ['a ping refused with 403', () => { board.left.ping = [{ status: 403, json: {} }] }, ['ping']],
     ['a ping that is not JSON', () => { board.left.ping = [{ status: 200, text: '<html>' }] }, ['ping']],
     ['a ping naming another path', () => { board.left.ping = [{ status: 200, json: { path: other } }] }, ['ping']],
@@ -1839,7 +1885,7 @@ test('a running board that cannot prove it is this progress file\'s board is not
   for (const [why, change, routes] of cases) {
     board.asked.length = 0
     change()
-    const result = await settleWith(clock, $.command.run(BOARD_COMMAND))
+    const result = await $.command.run(BOARD_COMMAND)
     expect(result.text, why).toBe(INSTALL)
     expect(board.routes(), why).toEqual(routes)
     scriptNeverRun(world, board)
@@ -1851,15 +1897,27 @@ test('a running board that cannot prove it is this progress file\'s board is not
 
 test('a board that stops after its proof asks for the install and shows no link', async ($, on) => {
   const { world, clock, board } = await openedWith($, on)
-  // It stops, or comes back on another port: the same origin no longer answers.
+  const own = world.files.get(BOARD_ADDRESS)!
+  const moved = JSON.stringify({ pid: 78, port: 4200, url: `${NEXT}/?t=tok2`, path: FILE, built: '' })
+  // It restarts on another port while the link is asked for: the first origin refuses or says nothing.
   for (const link of ['refused', 'silent'] as const) {
     board.asked.length = 0
+    board.nextAsked.length = 0
+    world.files.set(BOARD_ADDRESS, own)
     board.left.ping = [PROVEN, 'refused']
-    board.left['open-link'] = [link]
-    const result = await settleWith(clock, $.command.run(BOARD_COMMAND))
+    board.left['open-link'] = [() => { world.files.set(BOARD_ADDRESS, moved); return link }]
+    const first = $.command.run(BOARD_COMMAND)
+    const result = link === 'silent' ? await settleAt(clock, first, 5000, () => board.routes().includes('open-link')) : await first
+    // This call asks for the install, shows no link and does not reach the new board.
     expect(result.text, link).toBe(INSTALL)
     expect(result.text).not.toContain('/open/')
     expect(board.routes(), link).toEqual(['ping', 'open-link', 'ping'])
+    expect(board.nextAsked, link).toEqual([])
+    // The next call reads the new address and opens that board.
+    board.asked.length = 0
+    expect((await $.command.run(BOARD_COMMAND)).text, link).toBe(EN.boardPageWindowOpened)
+    expect(board.nextAsked, link).toEqual(['ping', 'open-link', 'open'])
+    expect(board.asked, link).toEqual([])
     scriptNeverRun(world, board)
   }
 })
@@ -1914,32 +1972,93 @@ test('a launch already under way gets the link and no second window', async ($, 
 
 test('two windows asking at once each send one open request that a launch under way may skip', async ($, on) => {
   const { world, board } = await openedWith($, on)
-  board.left['open-link'] = [{ status: 200, json: { url: `${BOARD}/open/code-1` } }, { status: 200, json: { url: `${BOARD}/open/code-2` } }]
-  board.left.open = [OPENED, UNDER_WAY]
+  const links = [1, 2].map(code => `${BOARD}/open/code-${code}`)
+  const reset = (open: BoardAnswer[]): void => {
+    board.asked.length = 0
+    board.left['open-link'] = links.map(url => ({ status: 200, json: { url } }))
+    board.left.open = open
+  }
+  // One launch is under way: each window has asked for its own link and shows it, not the other's.
+  reset([UNDER_WAY, UNDER_WAY])
+  const both = (await Promise.all([$.command.run(BOARD_COMMAND), $.command.run(BOARD_COMMAND)])).map(one => one.text)
+  expect(board.asked.filter(one => one.route === 'open-link')).toHaveLength(2)
+  expect(both.slice().sort()).toEqual(links.map(link => `${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${link}>`)}`).sort())
+  // One window opens, the other hears a launch under way: two open requests, each allowed to be skipped.
+  reset([OPENED, UNDER_WAY])
   const texts = (await Promise.all([$.command.run(BOARD_COMMAND), $.command.run(BOARD_COMMAND)])).map(one => one.text)
+  expect(board.asked.filter(one => one.route === 'open-link')).toHaveLength(2)
   const opens = board.asked.filter(one => one.route === 'open')
   expect(opens).toHaveLength(2)
   expect(opens.every(one => one.body?.skipIfLaunching === true)).toBe(true)
   expect(texts.filter(text => text === EN.boardPageWindowOpened)).toHaveLength(1)
   const other = texts.find(text => text !== EN.boardPageWindowOpened)
-  expect([1, 2].map(code => `${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${BOARD}/open/code-${code}>`)}`)).toContain(other)
+  expect(links.map(link => `${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${link}>`)}`)).toContain(other)
   scriptNeverRun(world, board)
 })
 
 test('an open request with no answer is proved again before a link is shown', async ($, on) => {
   const { world, clock, board } = await openedWith($, on)
+  const isSent = (): boolean => board.routes().includes('open')
   // Still proven: the link, and no second open request.
   board.left.open = ['silent']
   board.left.ping = [PROVEN, PROVEN]
-  const still = await settleWith(clock, $.command.run(BOARD_COMMAND))
+  const still = await settleAt(clock, $.command.run(BOARD_COMMAND), 20_000, isSent)
   expect(still.text).toBe(`${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${LINK}>`)}`)
   expect(board.routes()).toEqual(['ping', 'open-link', 'open', 'ping'])
   // Stopped: the install, and the link is not shown.
   board.asked.length = 0
   board.left.ping = [PROVEN, 'refused']
-  const stopped = await settleWith(clock, $.command.run(BOARD_COMMAND))
+  const stopped = await settleAt(clock, $.command.run(BOARD_COMMAND), 20_000, isSent)
   expect(stopped.text).toBe(INSTALL)
   expect(stopped.text).not.toContain('/open/')
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open', 'ping'])
+  scriptNeverRun(world, board)
+})
+
+test('a ping or a link request with no answer ends at its own limit', async ($, on) => {
+  const { world, clock, board } = await openedWith($, on)
+  // A silent ping is no proof after 1.5 s: the install, and nothing more is sent.
+  board.left.ping = ['silent']
+  const ping = await settleAt(clock, $.command.run(BOARD_COMMAND), 1500, () => board.routes().includes('ping'))
+  expect(ping.text).toBe(INSTALL)
+  expect(board.routes()).toEqual(['ping'])
+  // A silent link request is over after 5 s and proves the board again: stopped is the install, still proven is busy.
+  for (const [again, text] of [['refused', INSTALL], [PROVEN, EN.serveBusy]] as const) {
+    board.asked.length = 0
+    board.left.ping = [PROVEN, again]
+    board.left['open-link'] = ['silent']
+    const link = await settleAt(clock, $.command.run(BOARD_COMMAND), 5000, () => board.routes().includes('open-link'))
+    expect(link.text).toBe(text)
+    expect(board.routes()).toEqual(['ping', 'open-link', 'ping'])
+  }
+  scriptNeverRun(world, board)
+})
+
+test('an open answer that is JSON with no fields the window knows is no failed request', async ($, on) => {
+  const { world, board } = await openedWith($, on)
+  const unkeyed: BoardAnswer = { status: 200, json: { path: FILE, pageAgo: null, pageHeardAgo: 2000, wantsKeyedPage: true } }
+  // `[]`, `null` and a string are answers: the ordinary fallback, and the board is not proved again.
+  for (const text of ['[]', 'null', '"opened"', '7']) {
+    for (const [ping, shown] of [
+      [PROVEN, `${EN.boardPageOpened}\n<${LINK}>`],
+      [unkeyed, `${EN.boardPageOpened}\n${EN.boardPageAlreadyOpenLink(`<${LINK}>`)}`],
+    ] as const) {
+      board.asked.length = 0
+      board.left.ping = [ping, 'refused']
+      board.left.open = [{ status: 200, text }]
+      expect((await $.command.run(BOARD_COMMAND)).text, text).toBe(shown)
+      expect(board.routes(), text).toEqual(['ping', 'open-link', 'open'])
+    }
+  }
+  // A body that does not parse is a failed request: the board is proved again.
+  board.left.open = [{ status: 200, text: '<html>' }]
+  board.left.ping = [PROVEN, 'refused']
+  board.asked.length = 0
+  expect((await $.command.run(BOARD_COMMAND)).text).toBe(INSTALL)
+  expect(board.routes()).toEqual(['ping', 'open-link', 'open', 'ping'])
+  board.left.ping = [PROVEN, PROVEN]
+  board.asked.length = 0
+  expect((await $.command.run(BOARD_COMMAND)).text).toBe(`${EN.boardPageOpened}\n${EN.boardPageLaunchedLink(`<${LINK}>`)}`)
   expect(board.routes()).toEqual(['ping', 'open-link', 'open', 'ping'])
   scriptNeverRun(world, board)
 })
