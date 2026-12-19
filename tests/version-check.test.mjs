@@ -691,19 +691,3 @@ test('a home that only ran the terminal board shows no line and makes no request
   assert.equal(terminalBoard(place).includes(COMMAND), false, 'with the switch off the line goes')
   assert.equal(stub.hits, 0)
 })
-
-// The page server a test starts as a child (`--serve-child`) asks npm unless AGENT_BOARD_TEST_PID is set, which also ends it
-// with the test (#959). A test file that launches one without it, or without pointing npm_config_registry at a closed local
-// port, can reach the real registry. A launch is a spawn, an execFile or an args list with the flag: a file that only names
-// the flag (a flag table, a stand-in, a command-line parser's input) launches nothing.
-const LAUNCH = /\b(?:spawn\w*|execFile\w*|startStandIn)\(|\bargs = \[/
-test('every test file that starts a page server child sets AGENT_BOARD_TEST_PID or a closed registry (#1819)', () => {
-  const folder = new URL('./', import.meta.url)
-  const launching = readdirSync(folder).filter(name => name.endsWith('.test.mjs') && name !== 'version-check.test.mjs')
-    .filter(name => readFileSync(new URL(name, folder), 'utf8').split('\n').some(line => line.includes("'--serve-child'") && LAUNCH.test(line)))
-  assert.ok(launching.includes('queued-count.test.mjs') && launching.includes('settings-symlink.test.mjs'), `the guard sees the launching files: ${launching.join(', ')}`)
-  const without = launching.filter(name => !/AGENT_BOARD_TEST_PID|npm_config_registry/.test(readFileSync(new URL(name, folder), 'utf8')))
-  assert.deepEqual(without, [], 'these files launch a page server child without AGENT_BOARD_TEST_PID or a closed registry')
-  // The end-to-end tests start theirs with their world's environment, and the helper kit builds its own.
-  for (const shared of ['e2e/lib/world.mjs', 'helpers/serve-opener-kit.mjs']) assert.match(readFileSync(new URL(shared, folder), 'utf8'), /AGENT_BOARD_TEST_PID/, shared)
-})

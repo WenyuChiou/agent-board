@@ -41,14 +41,13 @@ export const versionCheckOffAt = (settingsFile: string): boolean => {
 export type VersionRecord = { at: number; latest?: string }
 
 // What the record file is, in one place: `absent` (no file, or one that says nothing usable: it does not parse, is too big, or
-// its `checkedAt` is not a date or is later than now), `blocked` (there, but not a plain file, or it cannot be read: nothing
-// is read from, written to or replaced there), or the record.
+// its `checkedAt` is not a date or is later than now), `blocked` (there, but not a plain file, or it cannot be read, however
+// big: nothing is read from, written to or replaced there), or the record.
 export const recordState = (file: string, now: number): 'absent' | 'blocked' | VersionRecord => {
   const record = versionCheckFile(file)
   try {
     const stat = lstatSync(record)
     if (!stat.isFile()) return 'blocked'
-    // Readable first: a file too big to be ours is replaced only when it can be read.
     try { closeSync(openSync(record, 'r')) } catch { return 'blocked' }
     if (stat.size > RECORD_MAX) return 'absent'
   } catch (error) {
@@ -136,8 +135,7 @@ const removeOldClaims = (file: string, minute: number): void => {
 export const takeClaim = (file: string, now: number, between?: () => void): string | null => {
   const minute = Math.floor(now / CLAIM_MS)
   const own = claimFile(file, minute)
-  // Windows makes the file a dangling link points to, so anything already at the name is another server's.
-  if (process.platform === 'win32' && isThere(own)) return null
+  if (process.platform === 'win32' && isThere(own)) return null // Windows makes the file a dangling link points to
   try {
     closeSync(openSync(own, 'wx', 0o600))
   } catch {
@@ -169,7 +167,7 @@ const writeRecord = (file: string, at: number, latest: string | undefined): bool
 // Asks npm when the record is a day old or more (or there is none) and the switch is on, then keeps the answer. The day is
 // spent first: the time is written, with the earlier `latest`, before the request goes out, so an answer that is lost, late or
 // thrown away because the switch went off in the meantime still counts as the day's, and a write that fails means no request.
-// It never throws.
+// The switch is read again right before the day is spent, so a choice saved while the claim was taken sends nothing. It never throws.
 export const checkVersion = async (file: string, now: () => number = Date.now, isOff: () => boolean = () => false): Promise<void> => {
   let claim: string | null = null
   try {
@@ -183,7 +181,6 @@ export const checkVersion = async (file: string, now: () => number = Date.now, i
     if (before === 'blocked' || isFresh(before, now())) return
     const at = now()
     const earlier = before === 'absent' ? undefined : before.latest
-    // The choice is read last, right before the day is spent: one saved off while the claim was taken sends nothing.
     if (isOff() || !writeRecord(file, at, earlier)) return
     const answer = await askNpm()
     if (answer === null || isOff()) return

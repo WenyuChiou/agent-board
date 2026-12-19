@@ -111,7 +111,7 @@ const BOOL_FLAGS = new Set([
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '--version-check', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -1158,12 +1158,12 @@ const barStyleNow = (): BarStyle => barStyleOf(settingsNow())
 // file exists but does not read as a JSON object, 'unsafe' when it is a link or a non-regular file: it is
 // left as it is either way. A read or write error throws.
 type SaveResult = ReturnType<typeof updateSettings>
-const saveSettings = (patch: Record<string, unknown>): SaveResult => {
+const saveSettings = (patch: Record<string, unknown>, isBlankRefused = false): SaveResult => {
   const file = settingsPath(path)
   // The change is worked out from the file as it is when written, so a save made meanwhile is kept (#1276).
   // A failed read or write names the file on the page.
   let saved: ReturnType<typeof updateSettings>
-  try { saved = updateSettings(file, text => withBoardSettings(text, patch)) } catch (error) { throw fileError(file, error) }
+  try { saved = updateSettings(file, text => withBoardSettings(text, patch, isBlankRefused)) } catch (error) { throw fileError(file, error) }
   if (saved.result === 'ok') settingsKept = { text: saved.text ?? null, at: Date.now() }
   return saved
 }
@@ -3083,7 +3083,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
-      versionCheck: process.env.AGENT_BOARD_TEST_PID === undefined,
+      versionCheck: hasFlag('--version-check') && process.env.AGENT_BOARD_TEST_PID === undefined,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
@@ -3133,7 +3133,7 @@ const serveChild = (): void => {
       setLanguage: saveLanguage,
       // Read from the settings file each time it is asked, not from the copy the page's idle poll keeps (#1819).
       isVersionCheckOff: () => versionCheckOffAt(settingsPath(path)),
-      setVersionCheck: isOn => saveSettings({ versionCheck: isOn }),
+      setVersionCheck: isOn => saveSettings({ versionCheck: isOn }, true),
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
@@ -3524,7 +3524,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
       let url: string | null = null
       try {
         for (const name of [ready, err]) writeFileSync(name, '', { flag: 'wx', mode: 0o600 })
-        child = windowsStart(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', ...rest, ...codexSwitch(), '--ready-file', ready], { isHidden: true, env: childEnv, isPiped: true })
+        child = windowsStart(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', '--version-check', ...rest, ...codexSwitch(), '--ready-file', ready], { isHidden: true, env: childEnv, isPiped: true })
         child.stdout?.on('data', (chunk: Buffer) => {
           launcherOutput += chunk.toString('utf8')
           const found = /(?:^|\r?\n)([1-9][0-9]*)\r?\n/.exec(launcherOutput)
@@ -3563,7 +3563,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         for (const name of [ready, err]) { try { unlinkSync(name) } catch {} }
       }
     }
-    const child = startOwnAsync(script, ['--serve-child', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
+    const child = startOwnAsync(script, ['--serve-child', '--version-check', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-16_384) })
     // The child prints its address once it listens; it exits at once when it cannot.

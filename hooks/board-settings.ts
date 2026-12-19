@@ -37,8 +37,9 @@ export const isLanguageOverridden = (flag: Lang | 'auto' | null, saved: Settings
   return effectiveWithFlag !== effectiveWithoutFlag
 }
 
-// Both page settings preserve unknown keys and refuse to replace a damaged JSON object.
-export const withBoardSettings = (text: string | null, patch: Record<string, unknown>): string | null => {
+// Both page settings preserve unknown keys and refuse to replace a damaged JSON object; `isBlankRefused` refuses a blank file too.
+export const withBoardSettings = (text: string | null, patch: Record<string, unknown>, isBlankRefused = false): string | null => {
+  if (isBlankRefused && text !== null && text.trim() === '') return null
   try {
     const data: unknown = text === null || text.trim() === '' ? {} : JSON.parse(text)
     if (data === null || typeof data !== 'object' || Array.isArray(data)) return null

@@ -905,10 +905,10 @@ export const startServer = (o: ServeOptions): void => {
   }
 
   let versionTimer: ReturnType<typeof setInterval> | undefined
-  // The daily check starts at the first look a page takes at the board, not when the server is ready: a server started only for
-  // the terminal board's forwarding hint is looked at by no page and asks nothing (#1819). Then once and each hour after:
-  // cheap while the record is fresh, and a page left open for days still asks once a day. It runs beside the requests and gives
-  // up after 2 s, so it never holds a page up.
+  // The daily check starts at the first look a page takes at the board (a read that names its page: the header identifies, it does
+  // not authorize), not when the server is ready: the terminal board's route refresh sends the token only and starts nothing
+  // (#1819). Then once and each hour after: cheap while the record is fresh, and a page left open for days still asks once a day.
+  // It runs beside the requests and gives up after 2 s, so it never holds a page up.
   const startVersionCheck = (): void => {
     if (versionTimer !== undefined || isStopping || o.versionCheck !== true || o.addressFile === undefined) return
     const addressFile = o.addressFile
@@ -1256,7 +1256,7 @@ export const startServer = (o: ServeOptions): void => {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
         boardAskedAt = Date.now()
-        if (!isLan) startVersionCheck()
+        if (!isLan && pageIdOf(req.headers) !== '') startVersionCheck()
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1557,13 +1557,14 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/version-check/switch') {
         if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
         if (typeof body.enabled !== 'boolean') return json(res, 400, {})
-        let isSaved = false
+        let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
         // A settings file that cannot be read or written throws: the press says it could not save.
-        try { isSaved = o.setVersionCheck?.(body.enabled).result === 'ok' } catch {}
-        if (!isSaved) return json(res, 409, { note: o.s.versionSwitchFailed })
-        // Turned on again, the day's check runs now rather than at the next hour.
-        if (body.enabled && o.versionCheck === true && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff)
-        return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) })
+        try { saved = o.setVersionCheck?.(body.enabled) } catch {}
+        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
+        if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff)
+        const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`
+        return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) + lockNote, ...(saved.lockLeft === undefined ? {} : { lockLeft: true }) })
       }
       if (url.pathname === '/api/approvals/switch') {
         // A switch that failed leaves the marker as the hook reads it: if it is there, the hook is off, so the board is too.
