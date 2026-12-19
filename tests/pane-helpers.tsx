@@ -30,6 +30,8 @@ import { nameLimitProbe, traceHandlers } from './fixtures/limit-probe'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../hooks/connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from '../hooks/settings-script'
 import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../hooks/ledger-move'
+// The flush script (#2628) is read through the namespace, so a build without it leaves the stand-in below unused instead of failing every pane test.
+import * as ledgerMove from '../hooks/ledger-move'
 import { hasOwnConnectData, connectDataRoots } from '../hooks/connect-pure'
 import type { ConnectState, LegacyConnectRequest } from '../scripts/connect-transaction'
 
@@ -139,6 +141,10 @@ type World = {
   isMoveRefused?: (path: string) => boolean
   // A delete of this file fails, as with a file another program holds open.
   isRemoveRefused?: (path: string) => boolean
+  // The flush of this file fails (exit 1), as when the disk reports an error (#2628).
+  isFlushRefused?: (path: string) => boolean
+  // Every flush the ledger writer asked for: the file and what it held when it was asked for (#2628).
+  flushed?: Array<{ path: string; text: string | undefined }>
   // Paths that are a link or a folder, as the settings scripts see them (#1276).
   unsafeFiles?: Set<string>
   // Files whose guarded read fails (exit 1), as a killed or failed read script would (#1296).
@@ -362,6 +368,16 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       const left = world.leftLocks?.get(file)
       if (left !== undefined) return { value: { exitCode: SETTINGS_LOCK_LEFT, stdout: left.stdout, stderr: '', isStdoutTruncated: left.isTruncated === true, isStderrTruncated: false } }
       return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    // `node -e LEDGER_FLUSH -- <file>`: opens the file for writing, flushes it to disk, exits 0 (#2628).
+    // A file that is not there, or one the test refuses, ends with 1.
+    const flushScript = (ledgerMove as Record<string, unknown>).LEDGER_FLUSH
+    if (e.argv[0] === 'node' && typeof flushScript === 'string' && e.argv[2] === flushScript && e.argv[3] === '--') {
+      world.ran?.push([...e.argv])
+      const target = posix(e.argv[4] ?? '')
+      world.flushed?.push({ path: target, text: world.files.get(target) })
+      const exitCode = world.node === null ? 127 : world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : 1
+      return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv[2] === LEDGER_LINK && e.argv[3] === '--') {
       world.ran?.push([...e.argv])

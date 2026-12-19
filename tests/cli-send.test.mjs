@@ -2,7 +2,7 @@ import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { registerHooks } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -135,11 +135,14 @@ const baseChildEnv = (root, extra = {}, omit = []) => {
   return env
 }
 
-const runCli = async (root, cliArgs, { cwd = root, env = {}, omit = [], timeoutMs = 15_000 } = {}) => {
+const runCli = async (root, cliArgs, { cwd = root, env = {}, omit = [], timeoutMs = 15_000, preload = '' } = {}) => {
   const scriptPath = getSharedBoardScript()
+  // A script the child runs first (node -r), to make a call fail the way a bad disk does.
+  const preloadPath = join(root, 'cli-fault.cjs')
+  if (preload) writeFileSync(preloadPath, preload)
   const child = spawn(
     process.execPath,
-    [scriptPath, ...cliArgs],
+    [...(preload ? ['-r', preloadPath] : []), scriptPath, ...cliArgs],
     { cwd, env: baseChildEnv(root, env, omit), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
   )
   const exited = once(child, 'exit')
@@ -1017,6 +1020,49 @@ test('--send retried with the same --id delivers once', async () => {
     if (hub) await hub.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
+})
+
+// #2628: an offline send saves the store to a temp file, flushes it (fsync) and renames it. A flush the disk refuses
+// is a failed send, never a "Sent" line for a message that a power loss could take back.
+test('an offline send whose store flush fails does not say sent (#2628)', async () => {
+  const root = tempRoot()
+  try {
+    const ws = join(root, 'workspace')
+    mkdirSync(ws, { recursive: true })
+    const now = Date.now()
+    const progress = join(root, 'progress.md')
+    const messages = join(root, 'messages')
+    mkdirSync(messages, { recursive: true })
+    writeFileSync(progress, autoBlock({ agent: 'claude', session: 'sess-flush-001', project: 'FlushRepo', title: 'Flush target', dir: ws, updatedIso: isoAgo(now) }))
+    const file = join(messages, 'messages.json')
+    writeFileSync(file, JSON.stringify({ version: 2, ...enrollMailbox({ messages: [], mailboxes: [] }, 'claude', 'sess-flush-001', 'cli', now, 600_000) }))
+    const before = readFileSync(file, 'utf8')
+    const args = ['--lang', 'en', '--progress-file', progress, '--messages-dir', messages, '--send', 'claude', 'Flush me', '--id', 'flush-send-001']
+    // The disk refuses to flush the store's temp file, and nothing else.
+    const refused = await runCli(root, args, {
+      cwd: ws,
+      preload: `const fs = require('node:fs')
+const names = new Map()
+const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+fs.openSync = (name, ...rest) => { const fd = originalOpen(name, ...rest); if (String(name).endsWith('.tmp')) names.set(fd, String(name)); return fd }
+fs.closeSync = fd => { names.delete(fd); return originalClose(fd) }
+fs.fsyncSync = fd => {
+  if (names.has(fd)) throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })
+  return originalFsync(fd)
+}
+require('node:module').syncBuiltinESMExports()
+`,
+    })
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr)
+    assert.ok(refused.stderr.trim() !== '', 'a failure note is printed')
+    assert.ok(!refused.stdout.includes('Sent to'), refused.stdout)
+    assert.equal(readFileSync(file, 'utf8'), before, 'the store is as it was')
+    assert.deepEqual(readdirSync(messages).filter(name => name.endsWith('.tmp')), [], 'no temp file is left')
+    // The same send with a disk that works still goes through.
+    const sent = await runCli(root, args, { cwd: ws })
+    assert.equal(sent.status, 0, sent.stderr)
+    assert.ok(sent.stdout.startsWith('Sent to Claude Code · FlushRepo · '), sent.stdout)
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 // Case 10

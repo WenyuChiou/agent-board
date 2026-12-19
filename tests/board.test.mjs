@@ -948,6 +948,170 @@ fs.renameSync = (from, to, ...rest) => {
   assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
 })
 
+// #2628: a power loss between the rename and the disk's own write-back can leave the ledger empty or
+// cut off, so the temp file is flushed (fsync) and closed before it is renamed or linked into place.
+// Real power loss cannot be tested here: these tests prove the order of the calls and the failure path.
+// The fault stands in for the disk: it records, for the ledger's own temp file, whether the file was
+// flushed, what it held when it was, and whether it was closed before it was moved onto the ledger.
+// `onFlush` runs inside the flush with `temp` and `count` (the flush's number, from 1) in scope.
+const ledgerFlushFault = (onFlush = '') => questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const originalRename = fs.renameSync, originalLink = fs.linkSync, originalRead = fs.readFileSync
+const isTemp = name => String(name).startsWith(ledger + '.') && String(name).endsWith('.board-tmp')
+const names = new Map()
+let flushed = null, count = 0
+const trace = entry => process.stderr.write('TRACE ' + JSON.stringify(entry) + '\\n')
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  if (isTemp(name)) names.set(fd, String(name))
+  return fd
+}
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    const temp = names.get(fd)
+    count += 1
+    trace({ step: 'flush', count })
+    ${onFlush}
+    flushed = { fd, temp, text: originalRead(temp, 'utf8'), isClosed: false }
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => {
+  if (flushed !== null && flushed.fd === fd) flushed.isClosed = true
+  names.delete(fd)
+  return originalClose(fd)
+}
+const landing = step => (from, to, ...rest) => {
+  if (String(to) === ledger && isTemp(from)) {
+    const own = flushed !== null && flushed.temp === String(from) ? flushed : null
+    trace({ step, isFlushed: own !== null, isClosed: own !== null && own.isClosed, isWhole: own !== null && own.text === originalRead(from, 'utf8'), landed: originalRead(from, 'utf8') })
+    flushed = null
+  }
+  return (step === 'rename' ? originalRename : originalLink)(from, to, ...rest)
+}
+fs.renameSync = landing('rename')
+fs.linkSync = landing('link')`)
+const flushTrace = ran => ran.stderr.split('\n').filter(line => line.startsWith('TRACE ')).map(line => JSON.parse(line.slice(6)))
+const ledgerDir = dir => ({ ...questionFiles(dir), temps: readdirSync(dir).filter(name => name.endsWith('.board-tmp')) })
+
+test('the board flushes the ledger\'s temp file before it renames it (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir, preload: ledgerFlushFault() })
+  assert.equal(ran.status, 0, ran.stderr)
+  assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
+  const landings = flushTrace(ran).filter(entry => entry.step === 'rename')
+  assert.ok(landings.length > 0, 'the ledger was renamed into place')
+  for (const landing of landings) {
+    assert.equal(landing.isFlushed, true, 'the temp file was flushed before the rename')
+    assert.equal(landing.isWhole, true, 'the flush came after the whole text was written')
+    assert.equal(landing.isClosed, true, 'the temp file was closed before the rename')
+  }
+  assert.equal(ran.files['progress-questions.json'], landings.at(-1).landed)
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a first ledger is flushed before it is linked into place (#2628)', () => {
+  const ran = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: ledgerDir, preload: ledgerFlushFault() })
+  assert.equal(ran.status, 0, ran.stderr)
+  const landings = flushTrace(ran).filter(entry => entry.step === 'link')
+  assert.equal(landings.length, 1, 'the first ledger was linked into place once')
+  assert.equal(landings[0].isFlushed, true, 'the temp file was flushed before the link')
+  assert.equal(landings[0].isWhole, true, 'the flush came after the whole text was written')
+  assert.equal(landings[0].isClosed, true, 'the temp file was closed before the link')
+  assert.equal(ran.files['progress-questions.json'], landings[0].landed)
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a ledger flush that fails keeps the old ledger and fails the press (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    preload: ledgerFlushFault(`throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`),
+  })
+  assert.equal(ran.status, 1, ran.stdout + ran.stderr)
+  assert.match(ran.stderr.replace(/^TRACE .*$/gm, ''), /\S/, 'the press says it failed')
+  assert.ok(flushTrace(ran).some(entry => entry.step === 'flush'), 'the ledger was flushed')
+  assert.deepEqual(flushTrace(ran).filter(entry => entry.step !== 'flush'), [], 'no temp file was moved onto the ledger')
+  assert.equal(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the old ledger is kept byte for byte')
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a ledger flush that fails once is written on the next try (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    preload: ledgerFlushFault(`if (count === 1) throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`),
+  })
+  assert.equal(ran.status, 0, ran.stderr)
+  const trace = flushTrace(ran)
+  assert.ok(trace.filter(entry => entry.step === 'flush').length >= 2, 'the write was tried again after the failed flush')
+  const landings = trace.filter(entry => entry.step === 'rename')
+  assert.equal(landings.length, 1, 'the ledger was renamed into place once')
+  assert.equal(landings[0].isFlushed, true)
+  assert.equal(ran.files['progress-questions.json'], landings[0].landed)
+  assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
+  assert.deepEqual(ran.temps, [], 'the failed temp file was removed')
+})
+
+test('a ledger another writer replaced during the flush is not overwritten (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const peerFile = '# Progress\n\n## demo\n### Concurrent task\n- [?] Keep peer question, OK?\n'
+  const peerAnswered = chatRun(['--keys', 'x'], { file: () => peerFile, inspect: questionFiles })
+  assert.equal(peerAnswered.status, 0, peerAnswered.stderr)
+  const peerRecord = JSON.parse(peerAnswered.files['progress-questions.json']).records[0]
+  const concurrentLedger = JSON.stringify({
+    ...JSON.parse(seed.files['progress-questions.json']),
+    records: [...JSON.parse(seed.files['progress-questions.json']).records, peerRecord],
+  })
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    // The other writer's ledger lands while the first temp file is being flushed.
+    preload: ledgerFlushFault(`if (count === 1) fs.writeFileSync(ledger, ${JSON.stringify(concurrentLedger)})`),
+  })
+  assert.equal(ran.status, 0, ran.stderr)
+  const final = JSON.parse(ran.files['progress-questions.json'])
+  assert.ok(final.records.some(one => one.words.includes('Keep peer question')), 'the other writer\'s record survives: ' + ran.files['progress-questions.json'])
+  const ticked = final.records.find(one => one.words.includes('Ship it'))
+  assert.ok(ticked, 'the change is made again on top')
+  assert.equal(ticked.isWaiting, false)
+  for (const landing of flushTrace(ran).filter(entry => entry.step === 'rename')) {
+    assert.ok(landing.landed.includes('Keep peer question'), 'no temp file made from the old ledger was renamed over theirs')
+  }
+  assert.deepEqual(ran.temps, [])
+})
+
+// Guard (#2628): only the question ledger is flushed. Progress.md, its journal, and the answered and hidden files
+// keep their rewrite as it was: no flush, so a press does not wait for the disk more than once.
+test('a rewrite of progress.md or of the answered file calls no flush (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
+const names = new Map()
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  names.set(fd, path.basename(String(name)))
+  return fd
+}
+fs.fsyncSync = fd => {
+  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
+  return originalFsync(fd)
+}`)
+  const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
+  const inspect = dir => ({ progress: readFileSync(join(dir, 'progress.md'), 'utf8') })
+  const ticked = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect, preload: everyFlush })
+  assert.equal(ticked.status, 0, ticked.stderr)
+  assert.ok(ticked.progress.includes('- [x] Ship it, OK?'), 'progress.md was rewritten')
+  const hidden = chatRun(['--keys', 'down h'], { beside: seed.files, inspect, preload: everyFlush })
+  assert.equal(hidden.status, 0, hidden.stderr)
+  assert.ok(hidden.answered, 'the answered file was rewritten')
+  for (const ran of [ticked, hidden]) {
+    for (const name of flushedNames(ran)) assert.ok(name.startsWith('progress-questions.json.'), `${name} was flushed, and only the ledger's temp file is`)
+  }
+})
+
 test('a refused rename retry rechecks the destination and preserves another writer\'s progress or question update', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)

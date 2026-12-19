@@ -89,6 +89,7 @@ import {
   type ProgressMirror,
   type World,
 } from './pane-helpers'
+import * as ledgerMove from '../hooks/ledger-move'
 import { parsePendingArchive } from '../hooks/journal'
 import { linesOf, scanBlocks, takeArchivable } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
@@ -403,6 +404,82 @@ test('the question ledger is written to a temp file and moved into place, never 
   expect(world.ran?.some(argv => argv[0] === 'mv' && argv[1] === '-f' && argv[3] === QUESTIONS)).toBe(true)
   expect(world.written).not.toContain(QUESTIONS)
   expect(new Set(world.written?.filter(path => path.startsWith(`${QUESTIONS}.tmp-`))).size).toBe(world.written?.filter(path => path.startsWith(`${QUESTIONS}.tmp-`)).length)
+})
+
+// #2628: the ledger's temp file is flushed to disk before it is moved into place, so a power loss cannot leave a
+// moved but empty or cut-off ledger. The engine's file calls have no flush, so the pane runs a small Node script
+// for it, `node -e LEDGER_FLUSH -- <temp file>` (hooks/ledger-move.ts), which the stand-in in pane-helpers answers.
+// These tests prove the order of the calls and the failure path, not a real power loss.
+const flushArgv = (argv: string[], temp: string): boolean =>
+  argv[0] === 'node' && typeof (ledgerMove as Record<string, unknown>).LEDGER_FLUSH === 'string' && argv[2] === (ledgerMove as Record<string, unknown>).LEDGER_FLUSH && argv[3] === '--' && argv[4] === temp
+const moveArgv = (argv: string[], temp: string): boolean =>
+  (argv[0] === 'node' && argv[2] === LEDGER_LINK && argv[3] === '--' && argv[4] === temp && argv[5] === QUESTIONS) || (argv[0] === 'mv' && argv[2] === temp && argv[3] === QUESTIONS)
+const ledgerTemps = (world: World): string[] => [...new Set((world.written ?? []).filter(path => path.startsWith(`${QUESTIONS}.tmp-${SESSION}-`)))]
+
+test('the pane flushes the ledger\'s temp file before it moves it (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  // The ledger exists now; the next write replaces it.
+  expect(world.files.has(QUESTIONS)).toBe(true)
+  world.ran = []
+  world.written = []
+  world.flushed = []
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  expect(storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:')).toBe(true)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  for (const temp of temps) {
+    const flushedAt = world.ran.findIndex(argv => flushArgv(argv, temp))
+    const movedAt = world.ran.findIndex(argv => moveArgv(argv, temp))
+    expect({ temp: 'moved', movedAt: movedAt > -1 }).toEqual({ temp: 'moved', movedAt: true })
+    expect({ temp: 'flushed', flushedAt: flushedAt > -1 }).toEqual({ temp: 'flushed', flushedAt: true })
+    expect(flushedAt < movedAt).toBe(true)
+  }
+  // The flush came after the whole text was written, and the moved text is what was flushed.
+  const last = temps[temps.length - 1] ?? ''
+  expect(world.flushed.find(one => one.path === last)?.text).toBe(world.files.get(QUESTIONS))
+})
+
+test('the pane flushes a first ledger before it links it (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const first = world.written?.find(path => path.startsWith(`${QUESTIONS}.tmp-${SESSION}-`))
+  expect(first).toBeDefined()
+  const linkedAt = world.ran?.findIndex(argv => argv[0] === 'node' && argv[2] === LEDGER_LINK && argv[4] === first && argv[5] === QUESTIONS) ?? -1
+  const flushedAt = world.ran?.findIndex(argv => flushArgv(argv, first ?? '')) ?? -1
+  expect({ step: 'linked', isLinked: linkedAt > -1 }).toEqual({ step: 'linked', isLinked: true })
+  expect({ step: 'flushed', isFlushed: flushedAt > -1 }).toEqual({ step: 'flushed', isFlushed: true })
+  expect(flushedAt < linkedAt).toBe(true)
+  expect(world.flushed?.find(one => one.path === first)?.text).toBe(world.files.get(QUESTIONS))
+})
+
+test('a pane ledger flush that fails keeps the old ledger (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const before = world.files.get(QUESTIONS)
+  expect(before).toBeDefined()
+  world.ran = []
+  world.written = []
+  world.isFlushRefused = path => path.startsWith(`${QUESTIONS}.tmp-`)
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  expect(world.files.get(QUESTIONS)).toBe(before)
+  // The flush was asked for and refused, and nothing was moved or linked over the ledger afterwards.
+  expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  expect(temps.some(temp => world.ran?.some(argv => flushArgv(argv, temp)))).toBe(true)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
+  // Once the disk answers again the change is written.
+  world.isFlushRefused = undefined
+  await clock.advance(2100)
+  expect(storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:')).toBe(true)
 })
 
 test('the pane says when the question ledger cannot be read', async ($, on) => {

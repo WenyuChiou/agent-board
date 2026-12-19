@@ -1681,6 +1681,40 @@ test('hookMailbox defers only when the store is busy or times out, and exposes s
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('an offline take whose store flush fails hands out nothing, and the next turn gets it once (#2628)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mailbox-flush-'))
+  try {
+    const now = Date.now()
+    const file = join(dir, 'messages.json')
+    writeFileSync(file, JSON.stringify({ version: 2, ...mailboxQueue(mailboxSeed(now), 'flush-take', 'board', now) }))
+    const before = readFileSync(file, 'utf8')
+    // The disk reports an error when the temp file is flushed; every other call goes through.
+    const flush = fs.fsyncSync
+    let isFailing = true
+    t.mock.method(fs, 'fsyncSync', fd => {
+      if (isFailing) throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })
+      return flush(fd)
+    })
+    syncBuiltinESMExports()
+    const box = hookMailbox(dir, 2000)
+    assert.equal(await box.turn('codex', 'mailbox-session', 'CLI', now), null, 'no message is handed out for a claim the disk did not take')
+    // EIO is a store error the host is told of, not a busy store to wait out.
+    assert.equal(box.error, 'EIO')
+    assert.equal(box.hasDeferred, false)
+    assert.equal(readFileSync(file, 'utf8'), before, 'the store is as it was')
+    assert.deepEqual(readdirSync(dir).filter(name => name.endsWith('.tmp')), [], 'no temp file is left')
+    isFailing = false
+    const message = await box.turn('codex', 'mailbox-session', 'CLI', now)
+    assert.equal(message?.id, 'flush-take')
+    assert.equal(box.error, null)
+    assert.equal(await box.turn('codex', 'mailbox-session', 'CLI', now), null, 'delivered once')
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a refused or cut connection to the recorded board reports its own error, not deferred, and a cut take is handed back (#1631)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mailbox-transport-'))
   try {
@@ -4370,6 +4404,127 @@ test('a store rename refused for another reason is not retried, and the receiver
     assert.deepEqual(deliveries, [])
   } finally { await receiver.close() }
 }, failingRename))
+
+// #2628: the hub's message store is written to a temp file, flushed (fsync) and closed, then renamed, so a power loss
+// cannot leave a renamed but empty or cut-off store. Real power loss cannot be tested here: these tests prove the
+// order of the calls and the failure path. The fault stands in for the disk. It records, for the store's own temp
+// file, whether it was flushed, what it held then and whether it was closed before the rename; and it fails the flush
+// of one kind of save. The flag file holds `<code> <how many flushes fail> <text the saved file must hold>`, as
+// failingRename's holds an error code and a count: a claim's save holds "status":"uncertain", a receipt's
+// "status":"acknowledged", a send's "status":"queued".
+const messageFlushFault = `const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const originalRename = fs.renameSync, originalRead = fs.readFileSync
+const store = path.join(directory, 'messages', 'messages.json')
+const isTemp = name => String(name).startsWith(store + '.') && String(name).endsWith('.tmp')
+const names = new Map()
+let flushed = null
+const trace = entry => process.stderr.write('TRACE ' + JSON.stringify(entry) + '\\n')
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  if (isTemp(name)) names.set(fd, String(name))
+  return fd
+}
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    const temp = names.get(fd), flag = path.join(directory, 'fail-message-flush')
+    flushed = { fd, temp, text: originalRead(temp, 'utf8'), isClosed: false }
+    if (fs.existsSync(flag)) {
+      const [code, left, ...needle] = fs.readFileSync(flag, 'utf8').split(' ')
+      if (flushed.text.includes(needle.join(' '))) {
+        if (Number(left) > 1) fs.writeFileSync(flag, code + ' ' + (Number(left) - 1) + ' ' + needle.join(' '))
+        else fs.unlinkSync(flag)
+        trace({ step: 'flush-failed' })
+        throw Object.assign(new Error('synthetic message flush failure'), { code })
+      }
+    }
+    trace({ step: 'flush' })
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => {
+  if (flushed !== null && flushed.fd === fd) flushed.isClosed = true
+  names.delete(fd)
+  return originalClose(fd)
+}
+fs.renameSync = (from, to, ...rest) => {
+  if (String(to) === store && isTemp(from)) {
+    const own = flushed !== null && flushed.temp === String(from) ? flushed : null
+    trace({ step: 'rename', isFlushed: own !== null, isClosed: own !== null && own.isClosed, isWhole: own !== null && own.text === originalRead(from, 'utf8') })
+    flushed = null
+  }
+  return originalRename(from, to, ...rest)
+}`
+const flushTrace = board => board.stderr().split('\n').filter(line => line.startsWith('TRACE ')).map(line => JSON.parse(line.slice(6)))
+const storeTemps = dir => readdirSync(join(dir, 'messages')).filter(name => name.endsWith('.tmp'))
+
+test('the hub flushes the message store\'s temp file before it renames it (#2628)', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  assert.equal((await board.call('/api/messages/send', { ...input, target: registered.id })).status, 200)
+  assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: true })).body.messages.length, 1)
+  const landings = flushTrace(board).filter(entry => entry.step === 'rename')
+  assert.ok(landings.length >= 2, 'the send and the claim each renamed the store into place')
+  for (const landing of landings) {
+    assert.equal(landing.isFlushed, true, 'the temp file was flushed before the rename')
+    assert.equal(landing.isWhole, true, 'the flush came after the whole store was written')
+    assert.equal(landing.isClosed, true, 'the temp file was closed before the rename')
+  }
+  assert.deepEqual(storeTemps(dir), [])
+}, messageFlushFault))
+
+test('a claim whose store flush fails hands out nothing and is delivered once later (#2628)', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  assert.equal((await board.call('/api/messages/send', { ...input, target: registered.id })).status, 200)
+  const file = join(dir, 'messages', 'messages.json'), before = readFileSync(file, 'utf8')
+  // One failure only: the claim is made again by the next poll.
+  writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"uncertain"')
+  const failed = await board.call('/api/messages/poll', { ...credentials, receive: true })
+  assert.notEqual(failed.status, 200)
+  assert.equal(failed.body.error, 'synthetic message flush failure')
+  assert.equal(failed.body.messages, undefined)
+  assert.ok(!JSON.stringify(failed.body).includes(input.text), 'no text was handed out')
+  assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
+  assert.equal(readFileSync(file, 'utf8'), before, 'the store is as it was')
+  assert.deepEqual(storeTemps(dir), [], 'no temp file is left')
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued')
+  const claimed = await board.call('/api/messages/poll', { ...credentials, receive: true })
+  assert.deepEqual(claimed.body.messages.map(one => one.id), [input.id])
+  assert.deepEqual((await board.call('/api/messages/poll', { ...credentials, receive: true })).body.messages, [], 'delivered once')
+}, messageFlushFault))
+
+test('a receipt whose store flush fails is not acknowledged (#2628)', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  assert.equal((await board.call('/api/messages/send', { ...input, target: registered.id })).status, 200)
+  const claimed = (await board.call('/api/messages/poll', { ...credentials, receive: true })).body.messages[0]
+  const file = join(dir, 'messages', 'messages.json'), before = readFileSync(file, 'utf8')
+  const receipt = { connection: registered.id, secret: registered.secret, id: input.id, nonce: claimed.nonce, status: 'acknowledged', reply: `ACK ${claimed.nonce} on it` }
+  writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"acknowledged"')
+  const failed = await board.call('/api/messages/receipt', receipt)
+  assert.notEqual(failed.status, 200)
+  assert.equal(failed.body.error, 'synthetic message flush failure')
+  assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
+  assert.equal(readFileSync(file, 'utf8'), before, 'the store still holds the claim')
+  assert.equal(JSON.parse(before).messages[0].status, 'uncertain')
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'uncertain', 'the view still shows it claimed')
+  assert.deepEqual(storeTemps(dir), [])
+  // The same receipt, sent again, is accepted.
+  assert.equal((await board.call('/api/messages/receipt', receipt)).status, 200)
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'acknowledged')
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).messages[0].status, 'acknowledged')
+}, messageFlushFault))
+
+test('a send whose store flush fails is not reported as queued (#2628)', async () => fixture(async (board, dir) => {
+  const { registered } = await heldConnection(board, dir)
+  const file = join(dir, 'messages', 'messages.json')
+  writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"queued"')
+  const failed = await board.call('/api/messages/send', { ...input, target: registered.id })
+  assert.notEqual(failed.status, 200)
+  assert.equal(failed.body.error, 'synthetic message flush failure')
+  assert.notEqual(failed.body.status, 'queued')
+  assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
+  assert.ok(!existsSync(file) || !readFileSync(file, 'utf8').includes(input.id), 'the message is not in the file')
+  assert.deepEqual((await board.call('/api/board')).body.messaging.messages, [], 'the message is not in the view')
+  assert.deepEqual(storeTemps(dir), [])
+}, messageFlushFault))
 
 // A disposable loopback proxy faults only heartbeat responses. The real store still
 // decides whether a message was durably claimed before the response was lost.
