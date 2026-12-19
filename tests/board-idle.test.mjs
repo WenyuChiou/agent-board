@@ -3,9 +3,20 @@
 // messaging.test.mjs, beside the start helper they use; these are the decision's case table, with synthetic clocks.
 // A re-check is a chain of hops, one per loop turn (scripts/board-idle.ts); `chain` runs one hop after another.
 import { test } from 'node:test'
+import { registerHooks } from 'node:module'
 import assert from 'node:assert/strict'
 
 const { IDLE_HOPS, IDLE_HOP_STALL_MS, idleStep } = await import('../scripts/board-idle.ts')
+// hooks/serve.ts imports its neighbours without an extension, which only the bundle build resolves.
+const { idleTimeout } = await (async () => {
+  const loader = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.startsWith(new URL('../hooks/', import.meta.url).href) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) return nextResolve(`${specifier}.ts`, context)
+      return nextResolve(specifier, context)
+    },
+  })
+  try { return await import('../hooks/serve.ts') } finally { loader.deregister() }
+})()
 
 const idleMs = 1_800
 // The interval's reading at `now`, with the last request seen at `seen`.
@@ -75,4 +86,13 @@ test('idle case: a request between the reading and the re-check, even one still 
   const first = reading(3_500, 1_500)
   const hop = idleStep({ ...first.watch, hops: IDLE_HOPS - 1 }, 3_501, 1_600, false, idleMs)
   assert.deepEqual(hop, { kind: 'hop', watch: { seen: 1_600, at: 3_501, hops: 0 } })
+})
+
+// #2624: a page server started with no --idle-minutes closes after 60 minutes with no page asking; an explicit 0 never does.
+test('an omitted idle option is 60 minutes, an explicit 0 never closes, an explicit limit is kept', () => {
+  assert.equal(idleTimeout(undefined), 3_600_000)
+  assert.equal(idleTimeout('0'), 0)
+  assert.equal(idleTimeout('30'), 1_800_000)
+  assert.equal(idleTimeout('0.02'), 1200)
+  for (const bad of ['abc', '-1', '', '600000']) assert.throws(() => idleTimeout(bad), /INVALID_IDLE_MINUTES/, bad)
 })

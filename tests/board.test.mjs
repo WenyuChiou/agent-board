@@ -2866,20 +2866,26 @@ test('a restarted served board applies immutable retirement evidence after stale
   }
 })
 
-test('a local board stays available by default while an explicit idle timeout closes only that server', { timeout: 30_000 }, async () => {
-  const persistent = await page()
+test('a local board closes after 60 minutes unused by default, an explicit 0 never closes, and an explicit idle timeout closes only that server (#2624)', { timeout: 30_000 }, async () => {
+  const unlimited = await page('', {}, ['--idle-minutes', '0'])
+  const standard = await page()
   const timed = await page('', {}, ['--idle-minutes', '0.02'])
   try {
-    assert.equal((await persistent.call('GET', '/api/ping')).json().idleMs, 0)
+    assert.equal((await unlimited.call('GET', '/api/ping')).json().idleMs, 0)
+    assert.equal((await standard.call('GET', '/api/ping')).json().idleMs, 3_600_000)
     assert.equal((await timed.call('GET', '/api/ping')).json().idleMs, 1200)
-    // The footer carries no reopen line: a board that stays running says nothing about it.
-    assert.ok(!(await persistent.call('GET', '/?t=' + persistent.token)).body.includes('The local board stays running'))
+    // An explicit 0 carries no reopen line: a board that stays running says nothing about it.
+    const unlimitedPage = (await unlimited.call('GET', '/?t=' + unlimited.token)).body
+    assert.ok(!unlimitedPage.includes('The local board stays running'))
+    assert.ok(!unlimitedPage.includes('minutes unused'))
+    assert.ok((await standard.call('GET', '/?t=' + standard.token)).body.includes('after 60 minutes unused'))
     assert.ok((await timed.call('GET', '/?t=' + timed.token)).body.includes('after 0.02 minutes unused'))
     await new Promise(done => setTimeout(done, 2600))
-    assert.equal((await persistent.call('GET', '/api/board')).status, 200)
+    assert.equal((await unlimited.call('GET', '/api/board')).status, 200)
+    assert.equal((await standard.call('GET', '/api/board')).status, 200)
     assert.equal(await Promise.race([timed.exited, new Promise(done => setTimeout(() => done('still running'), 2500))]), 0)
     assert.equal(existsSync(timed.served), false)
-  } finally { await persistent.close(); await timed.close() }
+  } finally { await unlimited.close(); await standard.close(); await timed.close() }
 })
 
 test('the page answers only with its token and its own host, and closing it stops the server', { timeout: 30_000 }, async () => {
@@ -9224,9 +9230,12 @@ const freePort = () =>
 
 test('--serve with a different idle preference reuses the running page and reports its effective timeout', { timeout: 60_000 }, async () => {
   for (const [initial, next, expected, note] of [
-    // A running page with no idle limit says nothing about it (#2144).
-    [[], ['--idle-minutes', '30'], 0, undefined],
+    // A running page that has the default limit says so when another is asked for (#2624).
+    [[], ['--idle-minutes', '30'], 3_600_000, 'close after 60 minutes unused'],
     [['--idle-minutes', '30'], [], 1_800_000, 'close after 30 minutes unused'],
+    // An explicit 0 still never closes, and says nothing when asked for again (#2144).
+    [['--idle-minutes', '0'], ['--idle-minutes', '0'], 0, undefined],
+    [['--idle-minutes', '0'], [], 0, undefined],
   ]) {
     const board = serveIn()
     const urls = []

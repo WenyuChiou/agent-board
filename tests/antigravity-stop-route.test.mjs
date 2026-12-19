@@ -712,6 +712,24 @@ const holdWorld = async fn => {
   try { await fn({ hub, idOf, enroll, cardLine, sendLine, cardText }) } finally { hub.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
 }
 
+// #2624: the page server's idle exit does not count a board as unused while a live hold or an open message needs it.
+test('a live agy hold keeps the board in use until its looks stop', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  assert.equal(w.hub.isInUse(T + 100), false)
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 200)
+  assert.equal(w.hub.isInUse(T + 300), true)
+  assert.equal(w.hub.isInUse(T + 200 + tsMod.HOLD_ALIVE_MS + 1), false)
+}))
+
+test('an open message keeps the board in use for the open limit', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-open', T + 100), 'nextTurn')
+  assert.equal(w.hub.isInUse(T + 200), true)
+  assert.equal(w.hub.isInUse(T + 100 + tsMod.OPEN_LIMIT_MS), true)
+  // Past the open limit the message is no longer waited on, so a board nobody asks stops with its page.
+  assert.equal(w.hub.isInUse(T + 100 + tsMod.OPEN_LIMIT_MS + 1), false)
+}))
+
 test('agy hold that is live makes the card read now', () => holdWorld(w => {
   w.enroll('synthetic-hold-a', 'agy TUI', T)
   assert.equal(w.cardLine('synthetic-hold-a', T + 100), 'nextTurn')
