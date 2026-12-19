@@ -1060,7 +1060,7 @@ export const ZH_TW = {
   settingsApprovals: '看板核准',
   settingsVersionCheck: '檢查新版本',
   versionSwitchNoSecret: '這個網頁不能變更這項設定：請用看板指令（agent-board）開啟看板，再在這裡切換。',
-  versionSwitchFailed: '無法切換版本檢查：檢查看板資料夾權限或標記檔，再試一次。',
+  versionSwitchFailed: '無法切換版本檢查：檢查看板資料夾權限或設定檔，再試一次。',
   settingsOn: '開啟',
   settingsOff: '關閉',
   settingsDenied: '瀏覽器已封鎖通知。',
