@@ -435,9 +435,12 @@ issues. Messaging opens no listener beyond the existing loopback board; all LAN
 Setup installs no background receiver, with one exception: the Antigravity sidecar (below), which setup writes only on the person's yes and which Antigravity itself starts only after the person enables it. Reopen with the same command and directory. Closing the board
 disconnects its receivers; they must reconnect explicitly to the new board URL. Closing
 only the browser tab leaves the local service and receivers running. Local idle shutdown
-is disabled by default; `--idle-minutes 30` opts in. The LAN listener's separate timeout
+is 60 minutes with no page asking by default; `--idle-minutes 30` sets another time and
+`--idle-minutes 0` disables it. The board counts as in use, and does not close, while a
+delivery is under way, an Antigravity hold is live, or a message is still open (for at most
+30 minutes after its last change). The LAN listener's separate timeout
 is unchanged. Receiver traffic under `/api/messages/*` does not refresh either page's
-activity timer, so polling cannot prevent an opted-in idle shutdown.
+activity timer, so polling cannot prevent an idle shutdown.
 
 ## What the receipts mean
 

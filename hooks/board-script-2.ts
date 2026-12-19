@@ -10351,6 +10351,7 @@ export const LINES = [
 "      const to = address(agent, session);",
 "      return state.messages.some((one) => one.to === to && !isFinished(one));",
 "    },",
+"    isInUse: (now) => holdsOn(now).length > 0 || state.messages.some((one) => !isFinished(one) && now - one.updated <= OPEN_LIMIT_MS),",
 "    close: () => {",
 "      if (isClosed)",
 "        return;",

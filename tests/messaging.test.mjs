@@ -4144,6 +4144,23 @@ test('receiver polls do not keep an idle page open', async () => fixture(async b
   try { await waitFor(() => isExited) } finally { clearInterval(timer) }
 }, '', ['--idle-minutes', '0.01']))
 
+// #2624: a board with a message still open is in use, so its idle limit does not close it under that message; once the message
+// is finished the board is unused again and closes.
+test('a message still open keeps an idle page past its limit, and the page closes once it is acknowledged', async () => fixture(async (board, dir) => {
+  transportRow(dir, 'codex', 'waiting')
+  const one = (await board.call('/api/messages/register', { agent: 'codex', session: 'waiting', turn: 'turn1', surface: SURFACE_IDS.cli })).body
+  assert.equal((await board.call('/api/messages/send', { ...input, target: one.id })).status, 200)
+  let isExited = false
+  board.exited.then(() => { isExited = true })
+  // The limit is 0.6 s, checked every 0.6 s: it has passed several times.
+  await pause(3000)
+  assert.equal(isExited, false, board.stderr())
+  const claimed = (await board.call('/api/messages/poll', { connection: one.id, secret: one.secret, turn: one.turn })).body.messages[0]
+  const receipt = { id: input.id, nonce: claimed.nonce, status: 'acknowledged', reply: 'ACK ' + claimed.nonce, connection: one.id, secret: one.secret }
+  assert.equal((await board.call('/api/messages/receipt', receipt)).status, 200)
+  await waitFor(() => isExited)
+}, '', ['--idle-minutes', '0.01']))
+
 // #1958: a call to a board that went names how the child ended and what it last wrote to stderr.
 const endOnFlag = `const flag = path.join(directory, 'end-now')
 const check = setInterval(() => { if (!fs.existsSync(flag)) return; clearInterval(check); process.stderr.write('synthetic board end note\\n'); process.exit(7) }, 20)
