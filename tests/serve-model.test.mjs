@@ -750,3 +750,48 @@ test('a shelf load that gets no answer ends as failed, with its retry press (#24
     assert.ok(page.visible().includes('Synthetic renamed title'), 'and a press loads the new row')
   } finally { await world.close() }
 })
+
+test('a question on a folded shelf that has not loaded still matches a search while the shelf loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### Synthetic stopped title
+- [ ] Stop-marker
+- [?] Older-marker?
+<!-- /auto session=aa001111 -->
+`)
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    assert.ok(first.asks.length, 'the first answer keeps the question in its asks')
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    state.hold = true
+    await searchFor(page, 'Older-marker')
+    assert.ok(state.release, 'the search asks for the shelf rows')
+    assert.ok(shelfBoard(toggle('older')), 'the question the answer brought matches before its shelf loads')
+    await state.release()
+    await page.flush()
+    assert.ok(shelfBoard(toggle('older')), 'and after')
+  } finally { await world.close() }
+})
+
+test('a search over a shelf whose load timed out shows the shelf again, with the retry press under the search (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    state.hold = true
+    await searchFor(page, 'Zulu')
+    assert.ok(isHidden(toggle('stopped')), 'while the shelf loads, its rows are not matches')
+    assert.equal((await page.runTimers('shelfTimedOut')).length, 1, 'the load passes its time limit')
+    assert.ok(shelfBoard(toggle('stopped')), 'the shelf comes back, since the search cannot read its rows')
+    const retry = page.node('side-search-retry')
+    assert.ok(retry && !retry.hidden && String(retry.textContent).includes(EN.pressFailed), 'and the retry press shows under the search')
+  } finally { await world.close() }
+})
