@@ -431,7 +431,8 @@ const lineOf = (value: unknown): number | undefined => (typeof value === 'number
 
 export const startServer = (o: ServeOptions): void => {
   // Whether a closed Codex terminal window's session may still be resumed, read now (#2037); set once that receiver starts.
-  let isCliResumable: ((session: string) => boolean) | null = null
+  // The sessions it may still resume, listed once for each look at who is offered (#2626).
+  let resumableCli: (() => Set<string>) | null = null
   const messaging = (() => {
     try {
       return createMessaging(o.messagesDirectory, o.isDefaultMessagesDirectory, {
@@ -443,7 +444,11 @@ export const startServer = (o: ServeOptions): void => {
         // A resume connection is offered only while its session is still one the receiver may resume, looked up at this moment:
         // one archived or deleted since the receiver's last look is offered no box and takes no send (#2037). One with a turn
         // running stays, so that turn's receipt still reads as the page reads it; its row is working and takes no send then.
-        isOffered: one => one.agent !== 'codex' || one.surface !== SURFACE_IDS.codexCli || isCliResumable === null || codexCliReceiver?.isRunning(one.session) === true || isCliResumable(one.session),
+        // The listing reads the progress file and the session files, so one look makes it once, and only when a resume connection asks.
+        offering: () => {
+          let listed: Set<string> | undefined
+          return one => one.agent !== 'codex' || one.surface !== SURFACE_IDS.codexCli || resumableCli === null || codexCliReceiver?.isRunning(one.session) === true || (listed ??= resumableCli()).has(one.session)
+        },
       })
     }
     // The code (EACCES, EPERM) goes along, so the person gets advice that fits the cause.
@@ -1924,7 +1929,7 @@ export const startServer = (o: ServeOptions): void => {
         process.once('exit', () => codexAppReceiver?.kill())
       }
       if (cliList !== undefined) {
-        isCliResumable = session => { try { return cliList().some(one => one.id === session) } catch { return false } }
+        resumableCli = () => { try { return new Set(cliList().map(one => one.id)) } catch { return new Set() } }
         codexCliReceiver = startCodexAppReceiver({
           boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
