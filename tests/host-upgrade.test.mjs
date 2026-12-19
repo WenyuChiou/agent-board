@@ -2,7 +2,7 @@ import { codexHomes } from './helpers/codex-env.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { request } from 'node:http'
+import { createServer, request } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
@@ -1706,7 +1706,7 @@ test('updating a 0.25.0 home asks the daily check with the one Codex question, a
   }
 })
 
-test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not (#1819)', async () => {
+test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not (#1819)', async t => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
@@ -1714,31 +1714,46 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
   const current = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update of a 0.27.0 record')
   assert.equal(current.includes('Check for new versions') || current.includes('Once a day'), false, `a 0.27.0 home is not asked\n${current}`)
 
-  // The 0.26.0 home is this build's own files with the install record set back to 0.26.0: 0.26.0 is not a build this
-  // fixture can install. What the "n" must keep is the board script and the record, byte for byte.
-  editRecord(f, 'codex', record => { record.version = '0.26.0' })
-  const script = join(f.home, '.agent-board', 'agent-board.mjs')
+  // The 0.26.0 home is the published release's own setup, from its tag, with no daily check in it.
+  const old = sharedRelease(t, 'agent-board--v0.26.0', '0.26.0')
+  if (!old) return
+  const g = fixture(['.codex'])
+  const oldMock = mockCodex(g)
+  await apply(g, ['codex'], old)
+  const script = join(g.home, '.agent-board', 'agent-board.mjs')
   assert.ok(existsSync(script), 'the board script is where setup put it')
-  const scriptBefore = readFileSync(script), recordBefore = readFileSync(recordOf(f, 'codex'))
-  const before = snapshot(f.home)
-  const declined = await update(f, ['--codex-bin', mock.executable], { input: 'n\n' })
-  assert.equal(declined.status, 1, declined.stderr)
-  assert.ok(readFileSync(script).equals(scriptBefore), 'a no leaves the board script byte for byte as it was')
-  assert.ok(readFileSync(recordOf(f, 'codex')).equals(recordBefore), 'a no leaves the install record byte for byte as it was')
-  assert.deepEqual(withoutDetails(snapshot(f.home)), withoutDetails(before), 'a no changes nothing: the old board stays and no marker is written')
-  assert.equal(readRecord(f, 'codex').version, '0.26.0')
+  assert.equal(readFileSync(script, 'utf8').includes('version-check'), false, 'the 0.26.0 board script has no daily check')
+  assert.equal(readRecord(g, 'codex').version, '0.0.0', 'the 0.26.0 setup kept no use version')
+  // A registry on this computer: nothing the update does may reach it.
+  let hits = 0
+  const registry = createServer((req, res) => { hits += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"version":"99.0.0"}') })
+  await new Promise(done => registry.listen(0, '127.0.0.1', done))
+  const env = { npm_config_registry: `http://127.0.0.1:${registry.address().port}` }
+  try {
+    const scriptBefore = readFileSync(script), recordBefore = readFileSync(recordOf(g, 'codex'))
+    const before = snapshot(g.home)
+    const declined = await update(g, ['--codex-bin', oldMock.executable], { input: 'n\n', env })
+    assert.equal(declined.status, 1, declined.stderr)
+    assert.ok(readFileSync(script).equals(scriptBefore), 'a no leaves the 0.26.0 board script byte for byte as it was')
+    assert.ok(readFileSync(recordOf(g, 'codex')).equals(recordBefore), 'a no leaves the install record byte for byte as it was')
+    assert.deepEqual(withoutDetails(snapshot(g.home)), withoutDetails(before), 'a no changes nothing: the old board stays')
+    assert.equal(readFileSync(script, 'utf8').includes('version-check'), false, 'and it still has no daily check')
+    assert.equal(hits, 0, 'a no sent no request')
 
-  const first = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'first update from 0.26.0')
-  assert.equal(questions(first), 1, first)
-  assertShort(questionText(first))
-  assert.match(questionText(first), /Once a day, the board asks npm for the newest version number\./, first)
-  assert.match(readFileSync(detailsFile(f), 'utf8'), /"Check for new versions" in the board's Settings/)
-  assert.equal(readRecord(f, 'codex').version, '0.27.0')
+    const first = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'first update from 0.26.0')
+    assert.equal(questions(first), 1, first)
+    assertShort(questionText(first))
+    assert.match(questionText(first), /Once a day, the board asks npm for the newest version number\./, first)
+    assert.match(readFileSync(detailsFile(g), 'utf8'), /"Check for new versions" in the board's Settings/)
+    assert.equal(readRecord(g, 'codex').version, '0.27.0')
+    assert.equal(readFileSync(script, 'utf8').includes('version-check'), true, 'after the yes the board has the daily check')
 
-  const second = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'second update after the yes')
-  assert.equal(questions(second), 1, 'only the Codex question is left (#2195)')
-  assert.equal(second.includes('Check for new versions') || second.includes('Once a day'), false, second)
-  assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
+    const second = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'second update after the yes')
+    assert.equal(questions(second), 1, 'only the Codex question is left (#2195)')
+    assert.equal(second.includes('Check for new versions') || second.includes('Once a day'), false, second)
+    assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
+    assert.equal(hits, 0, 'setup never asks npm: only the page server does')
+  } finally { await new Promise(done => registry.close(done)) }
 })
 
 test('an update from a Node in another folder asks only the one Codex question (#2195)', async () => {
