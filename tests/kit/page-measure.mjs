@@ -258,6 +258,15 @@ export const tellBarePage = async options => {
   }
 }
 
+// The browser's page to connect to, or undefined while it has none to give. A browser that is still starting can leave a
+// /json/list request hanging or refuse it: that is no answer yet, so the read asks again until its limit (#2416).
+export const pageTarget = async (port, timeoutMs = 10_000) => {
+  try {
+    const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) })).json()
+    return Array.isArray(list) ? list.find(one => one?.type === 'page') : undefined
+  } catch { return undefined }
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
 // With `since` (a process.hrtime.bigint() from before the launch) the read also gives `beforeLaunchMs`; `startMs` is the
@@ -286,7 +295,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     const port = await waitFor('debugging port', () => {
       try { return Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]) || undefined } catch { return undefined }
     })
-    const target = await waitFor('page', async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(10_000) })).json()).find(one => one.type === 'page'))
+    const target = await waitFor('page', () => pageTarget(port))
     socket = new WebSocket(target.webSocketDebuggerUrl)
     await new Promise((done, failed) => { socket.onopen = done; socket.onerror = () => failed(new Error('The headless browser refused the connection')) })
     send = devtools(socket, exited)
