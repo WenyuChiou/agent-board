@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, watch, writeFileSync } from 'node:fs'
@@ -35,7 +36,7 @@ const makeBox = () => {
     ...withoutSsh(process.env),
     HOME: home, USERPROFILE: home, TEMP: tmp, TMP: tmp,
     CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: join(home, '.claude'),
-    CODEX_HOME: join(home, '.codex'), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
+    ...codexHomes(join(home, '.codex')), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
     OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
     XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
     XDG_DATA_HOME: join(home, '.local/share'), XDG_STATE_HOME: join(home, '.local/state'),
@@ -1047,9 +1048,9 @@ test('the launcher\'s update reaches a Codex install in the folder its record na
     fixture(f => {
       const codex = placed(f)
       const isUsual = codex === join(f.home, '.codex')
-      const install = agedInstall(f, [{ agents: 'codex', args: isUsual ? [] : ['--codex-dir', codex], env: isUsual ? { CODEX_HOME: '' } : {} }])
+      const install = agedInstall(f, [{ agents: 'codex', args: isUsual ? [] : ['--codex-dir', codex], env: isUsual ? { ...codexHomes('', join(f.home, '.codex')) } : {} }])
       const other = emptyFolder(join(f.box, 'empty codex'))
-      assertUpdated(install, openOlder(f, install, { CODEX_HOME: isEmptyHome ? '' : other }))
+      assertUpdated(install, openOlder(f, install, { ...codexHomes(isEmptyHome ? '' : other, join(f.home, '.codex')) }))
       assertFolders(install, 'codex', codex, ['hooks.json'])
       assert.equal(resolve(recordOf(install, 'codex').hostDir), resolve(codex))
       assert.deepEqual(filesUnder(other), [], 'nothing was written in the folder CODEX_HOME names')
@@ -1077,7 +1078,7 @@ test('a Codex or Grok record that names only a relative folder keeps the notice,
       save(install.records[agent], `${JSON.stringify({ ...owned, config: relative(f.box, join(installed, ...tail)) }, null, 2)}\n`)
       const other = emptyFolder(join(f.box, `empty ${agent}`))
       for (const folder of [other, installed]) {
-        const result = openOlder(f, install, { [variable]: folder })
+        const result = openOlder(f, install, agent === 'codex' ? codexHomes(folder) : { [variable]: folder })
         assertNotice(install, result)
         assert.equal(result.stderr.includes(`--${agent}-dir`), false, result.stderr)
         const [command] = noticeCommands(result.stderr)
@@ -1121,9 +1122,9 @@ test('the launcher\'s update reaches Muse and Antigravity installs made with --h
 
 test('the launcher\'s update reaches a Codex install made with --home B from another home, and keeps its shared skill in home B', () => fixture(f => {
   const other = emptyFolder(join(f.box, 'another home'))
-  const install = agedInstall(f, [{ agents: 'codex', args: ['--home', other], env: { CODEX_HOME: '' } }])
+  const install = agedInstall(f, [{ agents: 'codex', args: ['--home', other], env: { ...codexHomes('', join(f.home, '.codex')) } }])
   const elsewhere = emptyFolder(join(f.home, 'empty codex'))
-  assertUpdated(install, openOlder(f, install, { CODEX_HOME: elsewhere }))
+  assertUpdated(install, openOlder(f, install, { ...codexHomes(elsewhere) }))
   assertFolders(install, 'codex', join(other, '.codex'), ['hooks.json'])
   assert.ok(existsSync(join(other, '.agents', 'skills', 'agent-board', 'SKILL.md')))
   assert.deepEqual(filesUnder(elsewhere), [], 'nothing was written in the folder CODEX_HOME names')
@@ -1136,7 +1137,7 @@ test('the launcher\'s update reaches a Codex install whose record has no hostDir
   const { hostDir, ...owned } = recordOf(install, 'codex')
   save(install.records.codex, `${JSON.stringify(owned, null, 2)}\n`)
   const other = emptyFolder(join(f.box, 'empty codex'))
-  assertUpdated(install, openOlder(f, install, { CODEX_HOME: other }))
+  assertUpdated(install, openOlder(f, install, { ...codexHomes(other) }))
   assertFolders(install, 'codex', codex, ['hooks.json'])
   assert.deepEqual(filesUnder(other), [], 'nothing was written in the folder CODEX_HOME names')
 }))
@@ -1156,7 +1157,7 @@ test('the launcher\'s update reaches Codex and Grok installs in one data folder,
   const codex = join(f.box, 'codex folder'), grok = join(f.box, 'grok folder')
   const install = agedInstall(f, [{ agents: 'codex,grok', args: ['--codex-dir', codex, '--grok-dir', grok] }])
   const others = [emptyFolder(join(f.box, 'empty codex')), emptyFolder(join(f.box, 'empty grok'))]
-  assertUpdated(install, openOlder(f, install, { CODEX_HOME: others[0], GROK_HOME: others[1] }))
+  assertUpdated(install, openOlder(f, install, { ...codexHomes(others[0]), GROK_HOME: others[1] }))
   assertFolders(install, 'codex', codex, ['hooks.json'])
   assertFolders(install, 'grok', grok, ['hooks', 'agent-board-local.json'])
   for (const other of others) assert.deepEqual(filesUnder(other), [])
@@ -1319,7 +1320,7 @@ test('a Codex record whose config sits outside its recorded folder keeps the not
   const codex = join(f.home, 'codex folder'), stale = emptyFolder(join(f.home, 'stale codex'))
   const install = agedInstall(f, [{ agents: 'codex', args: ['--codex-dir', codex] }])
   save(install.records.codex, `${JSON.stringify({ ...recordOf(install, 'codex'), config: join(stale, 'hooks.json') }, null, 2)}\n`)
-  assertNotice(install, openOlder(f, install, { CODEX_HOME: stale }))
+  assertNotice(install, openOlder(f, install, { ...codexHomes(stale) }))
   assert.deepEqual(filesUnder(stale), [], 'nothing was written where the other config points')
 }))
 
@@ -1365,7 +1366,7 @@ test('the notice\'s command keeps the install\'s own progress file when CLAUDE_P
 test('with records for two homes, each command names the folder of every host in its home, one in its usual folder too', () => fixture(f => {
   const other = emptyFolder(join(f.box, 'another home'))
   const opencode = join(f.home, 'opencode folder')
-  const install = agedInstall(f, [{ agents: 'codex', args: ['--home', other], env: { CODEX_HOME: '' } }, { agents: 'opencode', args: ['--opencode-dir', opencode] }])
+  const install = agedInstall(f, [{ agents: 'codex', args: ['--home', other], env: { ...codexHomes('', join(f.home, '.codex')) } }, { agents: 'opencode', args: ['--opencode-dir', opencode] }])
   const result = openOlder(f, install)
   assertNotice(install, result)
   const byAgent = Object.fromEntries(noticeCommands(result.stderr).map(command => argvOf(f, command)).map(argv => [valueOf(argv, '--agent'), argv]))
@@ -1426,7 +1427,7 @@ test('a Codex install whose record names no home, in a data folder outside this 
       save(install.records.codex, `${JSON.stringify(isRelative ? { ...record, files, config: relative(f.box, record.config) } : { ...record, files, hostDir }, null, 2)}\n`)
       const seen = join(f.box, 'started.txt')
       save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, 'started')`, ''].join('\n'))
-      const result = openOlder(f, install, { CODEX_HOME: codex })
+      const result = openOlder(f, install, { ...codexHomes(codex) })
       assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
       assertNotice(install, result)
       assert.ok(result.stderr.includes('setup --update --agent codex'), `the notice keeps this home's update command\n${result.stderr}`)
