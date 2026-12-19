@@ -10865,7 +10865,7 @@ export const LINES = [
 "  };",
 "  return { call, isDeferred: () => hasDeferred, isCutOff: () => isCutOff, hasTransportError: () => hasTransportError, isAbsent: () => isAbsent, error: () => lastError };",
 "};",
-"var mcpMailbox = (directory, budget = 1000) => mailboxAccess(directory, budget).call;",
+"var mcpMailbox = (directory, budget = 1000) => mailboxAccess(directory, budget, budget, true).call;",
 "var turnLogFile = (directory, agent, session) => join15(resolve12(directory), `${mailboxId(agent, session)}.turns.log`);",
 "var TURN_LOG_CAP = 16 * 1024 * 1024;",
 "var TURN_LINE_MAX = 512;",
