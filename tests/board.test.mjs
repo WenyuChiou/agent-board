@@ -17630,7 +17630,7 @@ test('Settings has one labelled button and six accessible sections in every lang
     assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="settings-title"/)
     const panel = html.match(/<div id="settings"[\s\S]*?(?=<script type="application\/json")/)[0]
     for (const label of [words.settingsTitle, words.settingsLanguage, words.themeMenu, words.settingsNotifications, words.settingsApprovals, words.settingsClose, 'English', '繁體中文', '简体中文']) assert.ok(panel.includes(label), label)
-    // Language, theme, notifications, approvals, the daily version check (#1819, the computer's page only) and close.
+    // Language, theme, notifications, approvals, the daily version check (#1819, the computer's page only) and agents; Close is a button.
     assert.equal((panel.match(/<section\b/g) ?? []).length, 6)
     const dom = await pageDom(html, redesignModel(), { width: 375 })
     assert.equal(dom.node('settings').hidden, true)

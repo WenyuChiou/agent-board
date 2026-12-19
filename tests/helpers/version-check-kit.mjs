@@ -103,10 +103,13 @@ export const homeFor = () => {
 }
 export const claimsOf = place => readdirSync(place.folder).filter(name => /-version-check\.\d+\.claim$/.test(name))
 export const writeOff = place => writeFileSync(place.settings, '{"versionCheck":false}\n')
+// A save into the board's settings file, as the board script makes one: the file's other keys are kept.
+export const saveSettingsAt = (place, patch, isBlankRefused = false) => updateSettings(place.settings, text => withBoardSettings(text, patch, isBlankRefused))
 
 // Starts the page server the way the board script does, with the settings file as the gate and the switch's store.
-// `page: false` leaves out the first board read a page makes; `ms` is the hourly timer's wait.
-export const startBoard = async (place = homeFor(), { check = true, page = true, ms, now } = {}) => {
+// `page: false` leaves out the first board read a page makes; `ms` is the hourly timer's wait; `options` replaces any of the
+// server's options below (a switch store that fails, say).
+export const startBoard = async (place = homeFor(), { check = true, page = true, ms, now, options = {} } = {}) => {
   const gate = (await versionCheck()).versionCheckOffAt
   const messages = join(place.root, `messages-${Math.random().toString(16).slice(2)}`)
   mkdirSync(messages)
@@ -117,7 +120,8 @@ export const startBoard = async (place = homeFor(), { check = true, page = true,
     startServer({
       port: 0, messagesDirectory: messages, routes: [], s: EN, ping: {}, addressFile: place.file, ...(check ? { versionCheck: true } : {}),
       ...(gate === undefined ? {} : { isVersionCheckOff: () => gate(place.settings) }),
-      setVersionCheck: isOn => updateSettings(place.settings, text => withBoardSettings(text, { versionCheck: isOn }, true)),
+      setVersionCheck: isOn => saveSettingsAt(place, { versionCheck: isOn }, true),
+      setLanguage: lang => saveSettingsAt(place, { lang }),
       ...(ms === undefined ? {} : { versionCheckMs: ms }), ...(now === undefined ? {} : { now }),
       view: () => buildView(parseProgress(readFileSync(place.progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
@@ -126,6 +130,7 @@ export const startBoard = async (place = homeFor(), { check = true, page = true,
       onReady: url => { resolve(url); return true },
       onListenError: reject,
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
+      ...options,
     })
   })
   const url = new URL(address)

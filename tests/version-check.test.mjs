@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { pause } from './helpers/wait.mjs'
 import {
   COMMAND, DAY_MS, EN, PAGE, boardVersion, claimsOf, control, homeFor, lower, makeUnreadable, newer, openPage, recordOf, registry,
-  startBoard, terminalBoard, terminalBoardAsync, versionCheck, waitFor, writeOff, writeRecord,
+  saveSettingsAt, startBoard, terminalBoard, terminalBoardAsync, versionCheck, waitFor, writeOff, writeRecord,
 } from './helpers/version-check-kit.mjs'
 
 // One direct pass of the check, as the hourly timer makes it, with the settings file as the gate.
@@ -574,6 +574,54 @@ test('the line goes when the installed version reaches or passes latest (#1819)'
   assert.ok(isGone(past), `past: ${JSON.stringify(past.model.health)}`)
   const pastTerminal = terminalBoard(place, { AGENT_BOARD_PACKAGE_VERSION: higher })
   assert.equal(pastTerminal.includes(COMMAND) || pastTerminal.includes(line), false, 'past: the terminal board prints no line')
+})
+
+// The page server keeps the switch and the line in memory so an idle poll reads no file for them (L4 D24); these three
+// are the ways the files change under it, and each shows on the page without waiting for the next hourly pass.
+test('a record another server writes is read again, so its stop takes the line away (#1819)', async () => {
+  const stub = await registry('ok')
+  const place = homeFor()
+  writeRecord(place, Date.now(), newer)
+  const board = await startBoard(place)
+  assert.deepEqual((await board.model()).model.update, { latest: newer })
+  // Another server on this computer saves npm's new answer: a version lower than the one installed, a stop.
+  writeRecord(place, Date.now(), lower)
+  let update = { latest: newer }
+  for (const until = Date.now() + 12_000; Date.now() < until && update !== undefined;) {
+    await pause(100)
+    update = (await board.model()).model.update
+  }
+  assert.equal(update, undefined, 'the line goes without waiting for the next hourly pass')
+  assert.equal(stub.hits, 0, 'the record was fresh, so nothing asked npm')
+})
+
+test('a language saved over a blank settings file shows the version check on at once (#1819)', async () => {
+  const stub = await registry('ok')
+  const place = homeFor()
+  writeFileSync(place.settings, ' \n')
+  const board = await startBoard(place, { check: false })
+  assert.equal((await board.model()).versionCheck.isOff, true, 'a blank settings file counts as off')
+  const saved = await board.call('/api/language', { lang: 'en' }, await openPage(board))
+  assert.equal(saved.status, 200)
+  assert.deepEqual(settingsOf(place), { lang: 'en' }, 'the file is now an object with no versionCheck: on')
+  assert.equal((await board.model()).versionCheck.isOff, false, 'the page reads the file again after the save')
+  assert.equal(stub.hits, 0)
+})
+
+test('a press whose save fails after the file was written shows the switch as the file reads (#1819)', async () => {
+  const stub = await registry('ok')
+  const place = homeFor()
+  writeOff(place)
+  // The new file is in place, then the check read after it fails, as an outside fault can make it.
+  const setVersionCheck = isOn => { saveSettingsAt(place, { versionCheck: isOn }, true); throw new Error('the read after the write failed') }
+  const board = await startBoard(place, { check: false, options: { setVersionCheck } })
+  assert.equal((await board.model()).versionCheck.isOff, true)
+  const pressed = await board.call('/api/version-check/switch', { enabled: true }, await openPage(board))
+  assert.equal(pressed.status, 409)
+  assert.equal(pressed.body.note, EN.versionSwitchFailed)
+  assert.equal(settingsOf(place).versionCheck, true, 'the file was written')
+  assert.equal((await board.model()).versionCheck.isOff, false, 'the page reads the file again, not the switch it showed')
+  assert.equal(stub.hits, 0)
 })
 
 test('the terminal board reads a whole record while a server writes it (#1819)', async () => {
