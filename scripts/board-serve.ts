@@ -799,16 +799,19 @@ export const startServer = (o: ServeOptions): void => {
   // package a launcher reports now, so the line goes without a restart once the person has updated.
   const isVersionOff = (): boolean => o.isVersionCheckOff?.() ?? false
   // The switch and the line are kept in memory, so an idle poll touches no file for them (L4 D24 allows six file operations
-  // per poll). They are worked out again after each pass of the check and each press of the switch, and when the installed
-  // version changes; an edit of the settings file from outside shows at the next pass, while the check itself still reads the
-  // file every time it would ask npm.
-  let pending: { installed: string; isOff: boolean; latest: string | undefined } | undefined
+  // per poll). They are worked out again after each pass of the check, each save of the settings file from this page (whether
+  // it reports success or not), any change in the record's folder (another server's answer), a change of the installed
+  // version, and at least every PENDING_MS, as the settings copy the board script keeps (an edit from outside the board). The
+  // check itself still reads the settings file every time it would ask npm.
+  const PENDING_MS = 10_000
+  let pending: { installed: string; at: number; isOff: boolean; latest: string | undefined } | undefined
   const forgetPending = (): void => { pending = undefined }
   const pendingOf = (addressFile: string): { isOff: boolean; latest: string | undefined } => {
     const installed = packageVersion !== null && isNewerVersion(packageVersion, boardVersion) ? packageVersion : boardVersion
-    if (pending?.installed !== installed) {
+    const now = Date.now()
+    if (pending?.installed !== installed || !(now - pending.at >= 0 && now - pending.at < PENDING_MS)) {
       const isOff = isVersionOff()
-      pending = { installed, isOff, latest: isOff ? undefined : pendingUpdate(addressFile, installed) }
+      pending = { installed, at: now, isOff, latest: isOff ? undefined : pendingUpdate(addressFile, installed) }
     }
     return pending
   }
@@ -1575,8 +1578,9 @@ export const startServer = (o: ServeOptions): void => {
         let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
         // A settings file that cannot be read or written throws: the press says it could not save.
         try { saved = o.setVersionCheck?.(body.enabled) } catch {}
-        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        // Read again whatever the save said: a failure after the new file was in place still changed it.
         forgetPending()
+        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
         // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
         if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
         const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`
@@ -1783,7 +1787,9 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/style') {
         const style = body.style
         if (!isBarStyle(style) || o.setBarStyle === undefined) return json(res, 400, { note: o.s.pressFailed })
-        const saved = o.setBarStyle(style)
+        // A save of the settings file can turn a blank file, which reads as the version check off, into one that reads on.
+        let saved: ReturnType<NonNullable<typeof o.setBarStyle>>
+        try { saved = o.setBarStyle(style) } finally { forgetPending() }
         if (saved.result !== 'ok') return json(res, 409, { note: saved.result === 'unsafe' ? o.s.barStyleUnsafe : o.s.barStyleUnreadable })
         const note = saved.lockLeft === undefined ? undefined : o.s.settingsLockLeft(isLan ? basename(saved.lockLeft) : saved.lockLeft)
         return json(res, 200, { style, ...(note === undefined ? {} : { note }) })
@@ -1791,7 +1797,8 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/language') {
         const lang = body.lang
         if (!isSettingsLang(lang) || o.setLanguage === undefined) return json(res, 400, { note: o.s.pressFailed })
-        const saved = o.setLanguage(lang)
+        let saved: ReturnType<NonNullable<typeof o.setLanguage>>
+        try { saved = o.setLanguage(lang) } finally { forgetPending() }
         if (saved.result !== 'ok') return json(res, 409, { note: saved.result === 'unsafe' ? o.s.barStyleUnsafe : o.s.barStyleUnreadable })
         const isOverridden = o.isLangOverridden?.() ?? false
         const note = isOverridden ? o.s.settingsLanguageOverridden : o.s.settingsLanguageChanged
@@ -1948,6 +1955,8 @@ export const startServer = (o: ServeOptions): void => {
           const watchFn = fs ?? fsWatch
           const watcher = watchFn(dirname(o.addressFile), () => {
             isApprovalFilesDirty = true
+            // The version record lives here too: another server's answer shows at the next read.
+            forgetPending()
             wakeAll()
           })
           watcher.on('error', () => {
