@@ -10934,15 +10934,23 @@ const proofJson = (kind, hash) => `${JSON.stringify({ version: 1, kind, hash })}
 test('a page keeps a waiting question until its retirement proof is written', { timeout: 60_000 }, async () => {
   const fault = `
 import faultFs2067 from 'node:fs'
+import cpFault2067 from 'node:child_process'
 import { syncBuiltinESMExports as syncFault2067 } from 'node:module'
-const originalRename2067 = faultFs2067.renameSync
-// A proof is published by renaming a finished temporary file onto its name (#2625), so the refusal is the rename's.
-faultFs2067.renameSync = (from, to, ...args) => {
+const originalLink2067 = faultFs2067.linkSync
+// A proof is published by linking a finished temporary file onto its name (#2625), so the refusal is the link's; the move
+// program a refused link falls back to is refused for the same proof.
+faultFs2067.linkSync = (from, to, ...args) => {
   if (String(to).includes('-questions-retired-') && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(to)) {
     faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(to))
     throw Object.assign(new Error('synthetic proof refusal'), { code: 'EACCES' })
   }
-  return originalRename2067(from, to, ...args)
+  return originalLink2067(from, to, ...args)
+}
+const originalSpawn2067 = cpFault2067.spawnSync
+cpFault2067.spawnSync = (tool, argv, ...rest) => {
+  const proof2067 = faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') ? faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') : ''
+  if (proof2067 !== '' && Array.isArray(argv) && argv.some(arg => String(arg) === proof2067)) return { status: 1, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] }
+  return originalSpawn2067(tool, argv, ...rest)
 }
 syncFault2067()
 `
@@ -10986,33 +10994,75 @@ syncFault2067()
   await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
 })
 
-// #2625: a retirement proof is published by one rename of a finished temp file, never opened at its own name, and a torn
-// one at that name is replaced. The preload logs every write-mode open and every rename that names a retirement proof,
-// and refuses the rename while `<progress>.refuse` exists.
-const proofWriteLog = `
+// #2625: a retirement proof is published by one hard link of a finished temp file, which never replaces a file already at
+// the name, so it is never opened at its own name. The preload logs, for a retirement proof, every write-mode open, link and
+// rename (`<call>\t<proof>\t<source>`), and acts on flags kept beside the progress file:
+//   `.refuse`  refuses the link with EACCES, and the move program a refused link falls back to;
+//   `.torn`    names a proof; a cut-short copy appears at it at the first write-mode open of its name, or the first link onto it;
+//   `.valid`   names a proof; a whole copy appears at the first link onto it (only a link), its inode and time written to `.valid-hit`.
+const proofFaults = `
 import faultFs2625 from 'node:fs'
+import faultCp2625 from 'node:child_process'
 import { syncBuiltinESMExports as syncFault2625 } from 'node:module'
-const logFile2625 = globalThis.AGENT_BOARD.path + '.proof-log'
-const log2625 = line => faultFs2625.appendFileSync(logFile2625, line + '\\n')
+const base2625 = globalThis.AGENT_BOARD.path
+const flag2625 = name => faultFs2625.existsSync(base2625 + '.' + name) ? faultFs2625.readFileSync(base2625 + '.' + name, 'utf8') : ''
+const log2625 = (...parts) => faultFs2625.appendFileSync(base2625 + '.proof-log', parts.join('\\t') + '\\n')
 const open2625 = faultFs2625.openSync
+const link2625 = faultFs2625.linkSync
 const rename2625 = faultFs2625.renameSync
+const spawn2625 = faultCp2625.spawnSync
+const isProof2625 = file => /-questions-retired-[a-f0-9]{64}\\.json$/.test(String(file))
+const appear2625 = (file, isLink) => {
+  if (faultFs2625.existsSync(String(file))) return
+  if (flag2625('torn') === String(file)) {
+    faultFs2625.writeFileSync(String(file), '{"version":1,"kind":"retir')
+    faultFs2625.writeFileSync(base2625 + '.torn-hit', '')
+  } else if (isLink && flag2625('valid') === String(file)) {
+    const hash = /-questions-retired-([a-f0-9]{64})\\.json$/.exec(String(file))[1]
+    faultFs2625.writeFileSync(String(file), JSON.stringify({ version: 1, kind: 'retired', hash }) + '\\n')
+    const stat = faultFs2625.statSync(String(file))
+    faultFs2625.writeFileSync(base2625 + '.valid-hit', JSON.stringify({ ino: stat.ino, mtimeMs: stat.mtimeMs }))
+  }
+}
 faultFs2625.openSync = (file, ...args) => {
-  if (String(file).includes('-questions-retired-') && String(file).endsWith('.json') && typeof args[0] === 'string' && /[wa+]/.test(args[0])) log2625('open ' + args[0] + ' ' + String(file))
+  if (isProof2625(file) && typeof args[0] === 'string' && /[wa+]/.test(args[0])) {
+    log2625('open', String(file), args[0])
+    appear2625(file, false)
+  }
   return open2625(file, ...args)
 }
-faultFs2625.renameSync = (from, to, ...args) => {
-  if (String(to).includes('-questions-retired-')) {
-    log2625('rename ' + String(to))
-    if (faultFs2625.existsSync(globalThis.AGENT_BOARD.path + '.refuse')) throw Object.assign(new Error('synthetic rename refusal'), { code: 'EACCES' })
+faultFs2625.linkSync = (from, to, ...args) => {
+  if (isProof2625(to)) {
+    log2625('link', String(to), String(from))
+    appear2625(to, true)
+    if (faultFs2625.existsSync(base2625 + '.refuse')) throw Object.assign(new Error('synthetic link refusal'), { code: 'EACCES' })
   }
+  return link2625(from, to, ...args)
+}
+faultFs2625.renameSync = (from, to, ...args) => {
+  if (isProof2625(to)) log2625('rename', String(to), String(from))
   return rename2625(from, to, ...args)
+}
+faultCp2625.spawnSync = (tool, argv, ...rest) => {
+  if (faultFs2625.existsSync(base2625 + '.refuse') && Array.isArray(argv) && argv.some(arg => isProof2625(arg))) {
+    log2625('move-refused', String(argv.find(arg => isProof2625(arg))))
+    return { status: 1, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] }
+  }
+  return spawn2625(tool, argv, ...rest)
 }
 syncFault2625()
 `
-const withTickableQuestion = async (fault, run) => {
-  const board = await page(LIVE_QUESTION, {}, [], undefined, fault + BOARD_SCRIPT)
+// `stem` is the progress file's name without .md; the page serves the file the preload names, so a long one is tested.
+const withTickableQuestion = async (fault, run, { stem = 'progress' } = {}) => {
+  const long = stem === 'progress' ? '' : `
+import faultPath2625 from 'node:path'
+globalThis.AGENT_BOARD.path = faultPath2625.join(faultPath2625.dirname(globalThis.AGENT_BOARD.path), ${JSON.stringify(stem + '.md')})
+`
+  const setup = stem === 'progress' ? undefined : (dir, path) => renameSync(path, join(dir, `${stem}.md`))
+  const board = await page(LIVE_QUESTION, {}, [], undefined, long + fault + BOARD_SCRIPT, setup)
   try {
-    const ledgerPath = join(board.dir, 'progress-questions.json')
+    const base = join(board.dir, `${stem}.md`)
+    const ledgerPath = join(board.dir, `${stem}-questions.json`)
     let original
     for (let n = 0; n < 20 && original === undefined; n += 1) {
       await board.call('GET', '/api/board')
@@ -11021,25 +11071,28 @@ const withTickableQuestion = async (fault, run) => {
     }
     assert.ok(original?.isPresent && original.isWaiting && original.isUnresolved, 'the ledger recorded the waiting question')
     const hash = sha(original.id)
+    const logPath = base + '.proof-log'
     await run({
-      board, original, hash,
-      proof: join(board.dir, `progress-questions-retired-${hash}.json`),
+      board, base, original, hash,
+      proof: join(board.dir, `${stem}-questions-retired-${hash}.json`),
       ledger: () => JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.id === original.id),
-      tick: () => writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('- [?] PDF or HTML?', '- [x] PDF or HTML?')),
-      log: () => existsSync(board.path + '.proof-log') ? readFileSync(board.path + '.proof-log', 'utf8').split('\n').filter(Boolean) : [],
+      tick: () => writeFileSync(base, readFileSync(base, 'utf8').replace('- [?] PDF or HTML?', '- [x] PDF or HTML?')),
+      log: kind => (existsSync(logPath) ? readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => line.split('\t')) : []).filter(parts => kind === undefined || parts[0] === kind),
+      temps: () => readdirSync(board.dir).filter(name => name.endsWith('.tmp') && name.includes('-questions-')),
     })
   } finally { await board.close() }
 }
 const isRetiredFromLedger = record => !record || (!record.isPresent && !record.isWaiting)
 
-test('a question proof is published by a rename, never opened at its own name (#2625)', { timeout: 60_000 }, async () => {
-  await withTickableQuestion(proofWriteLog, async ({ board, hash, proof, ledger, tick, log }) => {
+test('a question proof is published by a link, never opened at its own name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, hash, proof, ledger, tick, log, temps }) => {
     tick()
     await board.call('GET', '/api/board')
-    assert.deepEqual(log().filter(line => line.startsWith('open ')), [], 'the proof name is never opened for writing')
-    assert.deepEqual(log().filter(line => line.startsWith('rename ')), [`rename ${proof}`], 'the proof appears by one rename')
+    assert.deepEqual(log('open'), [], 'the proof name is never opened for writing')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the proof appears by one link')
+    assert.deepEqual(log('rename'), [], 'nothing is renamed onto a name that was free')
     assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
-    assert.deepEqual(readdirSync(board.dir).filter(name => name.includes('-questions-retired-')), [basename(proof)], 'no temp file is left beside the proof')
+    assert.deepEqual(temps(), [], 'no temp file is left')
     assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger once its proof exists')
   })
 })
@@ -11047,40 +11100,43 @@ test('a question proof is published by a rename, never opened at its own name (#
 // A board that still writes a proof in place can leave a cut-short copy at the name just before this board's write.
 // (A torn proof already there when a view starts is another case: the read of the proofs refuses it and a hide is
 // refused, as `a restarted served board applies immutable retirement evidence…` pins.) The preload makes that copy
-// appear at the first write-mode open of the flagged proof, or of a file under its name.
-const tornProofAppears = `
-import tornFs2625 from 'node:fs'
-import { syncBuiltinESMExports as tornSync2625 } from 'node:module'
-const tornOpen2625 = tornFs2625.openSync
-tornFs2625.openSync = (file, ...args) => {
-  const flag2625 = globalThis.AGENT_BOARD.path + '.torn'
-  const target2625 = tornFs2625.existsSync(flag2625) ? tornFs2625.readFileSync(flag2625, 'utf8') : ''
-  if (target2625 !== '' && String(file).startsWith(target2625) && typeof args[0] === 'string' && args[0].startsWith('w') && !tornFs2625.existsSync(target2625)) { tornFs2625.writeFileSync(target2625, '{"version":1,"kind":"retir'); tornFs2625.writeFileSync(globalThis.AGENT_BOARD.path + '.torn-hit', '') }
-  return tornOpen2625(file, ...args)
-}
-tornSync2625()
-`
-
+// appear at the first write-mode open of the name, or the first link onto it, and writes a marker.
 test('a page replaces a torn retirement proof and retires its question (#2625)', { timeout: 60_000 }, async () => {
-  await withTickableQuestion(tornProofAppears, async ({ board, hash, proof, ledger, tick }) => {
-    writeFileSync(board.path + '.torn', proof)
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, temps }) => {
+    writeFileSync(base + '.torn', proof)
     tick()
     await board.call('GET', '/api/board')
-    assert.ok(existsSync(board.path + '.torn-hit'), 'the cut-short copy was at the proof name before the board wrote it')
+    assert.ok(existsSync(base + '.torn-hit'), 'the cut-short copy was at the proof name when the board wrote it')
     assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')
+    assert.deepEqual(temps(), [])
     assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger')
   })
 })
 
-test('a proof whose rename is refused stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
-  await withTickableQuestion(proofWriteLog, async ({ board, original, hash, proof, ledger, tick, log }) => {
-    writeFileSync(board.path + '.refuse', '')
+test('a valid proof that appears at the link is kept, not replaced (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, temps }) => {
+    writeFileSync(base + '.valid', proof)
     tick()
     await board.call('GET', '/api/board')
-    assert.deepEqual(log().filter(line => line.startsWith('rename ')), [`rename ${proof}`], 'the proof rename was attempted and refused')
-    assert.equal(existsSync(proof), false, 'a refused rename left no file at the proof name')
+    assert.ok(existsSync(base + '.valid-hit'), 'a whole proof was at the proof name when the board wrote it')
+    const placed = JSON.parse(readFileSync(base + '.valid-hit', 'utf8'))
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    const after = statSync(proof)
+    assert.deepEqual([after.ino, after.mtimeMs], [placed.ino, placed.mtimeMs], 'the whole proof was not rewritten')
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question is retired')
+  })
+})
+
+test('a proof whose link is refused stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, base, original, hash, proof, ledger, tick, log }) => {
+    writeFileSync(base + '.refuse', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the proof link was attempted and refused')
+    assert.equal(existsSync(proof), false, 'a refused link left no file at the proof name')
     assert.deepEqual(ledger(), original, 'the question remains waiting in the ledger until its proof lands')
-    rmSync(board.path + '.refuse')
+    rmSync(base + '.refuse')
     const recovered = await board.call('GET', '/api/board')
     assert.equal(recovered.status, 200, recovered.body)
     assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
@@ -11089,6 +11145,20 @@ test('a proof whose rename is refused stays pending and lands on the next view (
       assert.match(readFileSync(join(board.dir, name), 'utf8'), /^\{"version":1,"kind":"(?:retired|consumed)","hash":"[a-f0-9]{64}"\}\n$/, `${name} is a whole proof`)
     }
   })
+})
+
+// A name over the file system's limit fails to open at all, so a temp name longer than the proof's would stop the longest
+// stems that the proof itself fits.
+test('a proof lands for a long progress file name, and its temp name is no longer than the proof name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, hash, proof, ledger, tick, log }) => {
+    tick()
+    await board.call('GET', '/api/board')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the proof lands')
+    const sources = [...log('link'), ...log('rename')].map(parts => basename(parts[2]))
+    assert.ok(sources.length > 0, 'the proof was published from a temp file')
+    for (const source of sources) assert.ok(source.length <= basename(proof).length, `the temp name ${source.length} is no longer than the proof name ${basename(proof).length}`)
+    assert.ok(isRetiredFromLedger(ledger()))
+  }, { stem: 'p'.repeat(130) })
 })
 
 test('a valid retirement proof already at its name is not rewritten (#2625, guard)', { timeout: 60_000 }, async () => {
@@ -11245,6 +11315,26 @@ test('--tidy keeps a block that asks again in the words of an answered question 
   assert.equal(again.board, board)
   assert.equal(again.archive, '')
   assert.deepEqual(archivedCopies(again.files), [])
+})
+
+test('--tidy keeps a block that asks again while the retirement proof of the answered question is torn (#2625, guard)', () => {
+  const board = askingBoard()
+  const seed = chatRun(['--keys', ''], { file: () => board, inspect: sweepFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ledger = JSON.parse(seed.files['progress-questions.json'])
+  const old = ledger.records.find(record => record.words === 'Publish Old plan, OK?')
+  const answered = { ...old, isUnresolved: false, isWaiting: false, isPresent: false, resolvedAt: Date.now() - 200 * 3600000 }
+  const receipt = `${JSON.stringify({ version: 1, disposition: 'resolved', record: answered })}\n`
+  const files = {
+    ...seed.files,
+    'progress-questions.json': `${JSON.stringify({ ...ledger, records: ledger.records.map(record => record.id === old.id ? answered : record) }, null, 2)}\n`,
+    [`progress-questions-source-${sha(receipt)}.json`]: receipt,
+    [`progress-questions-retired-${sha(old.id)}.json`]: '{"version":1,"kind":"retir',
+  }
+  const kept = chatRun(['--tidy'], { file: () => board, beside: files, inspect: sweepFiles })
+  assert.equal(kept.status, 0, kept.stderr)
+  assert.equal(kept.board, board)
+  assert.equal(kept.archive, '')
 })
 
 test('the terminal board reads each question copy and proof once, however often it draws', () => {
