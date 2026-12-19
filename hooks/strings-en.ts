@@ -1058,6 +1058,7 @@ export const EN: Strings = {
       deliveryBreaks: 'Messages may not reach the agent',
       quiet: (agent: string, times: string, ago: string): string => `${agent}'s hooks hit a snag ${times}, last ${ago}`,
       noBoard: (agent: string, times: string, ago: string): string => `${agent} found no board running ${times}, last ${ago}`,
+      mailbox: (agent: string, times: string, ago: string): string => `${agent} could not open or read its mailbox through the board script ${times}, last ${ago}`,
       nothingLost: 'Nothing was lost',
       unknownHook: 'a hook ran for an agent the board does not know',
       retired: (agent: string): string => `${agent} is retired, but files an earlier setup wrote are still here`,

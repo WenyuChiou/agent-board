@@ -238,6 +238,21 @@ const assertCodexDeclWithWorker = (label, expectedDecl, actualDecl) => {
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: stripped })
 }
 
+// #2473: the OpenCode plugin logs a failed open, take or end of its mailbox as MAILBOX_UNREACHABLE, where 0.25.1 logged
+// MAILBOX_FAILED. 0.25.1's text with exactly those three lines changed is the expected plugin, so a code changed at any
+// other place, or one of the three left as it was, still fails.
+const openCodeMailboxSites = ['isOpenFailing = true; hookError(', 'isTakeFailing = true; hookError(', 'if (round === 0) hookError(']
+const assertOpenCodeDeclWithMailboxCode = (label, expectedDecl, actualDecl) => {
+  assert.equal(typeof expectedDecl.text, 'string', `${label}: 0.25.1 wrote the OpenCode plugin`)
+  let text = expectedDecl.text
+  for (const site of openCodeMailboxSites) {
+    const before = `${site}'MAILBOX_FAILED')`
+    assert.equal(text.split(before).length - 1, 1, `${label}: 0.25.1's plugin logs MAILBOX_FAILED once at ${site}`)
+    text = text.replace(before, `${site}'MAILBOX_UNREACHABLE')`)
+  }
+  assertDeclarationsEqual(label, { ...expectedDecl, text }, actualDecl)
+}
+
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
   const diffs = compareHookDeclarations(label, expectedDecl, actualDecl)
   assert.deepStrictEqual(diffs, [], `${label} changed vs ${BASE_VERSION}:\n${diffs.join('\n')}`)
@@ -488,7 +503,7 @@ test('#1825: 0.25.2 standalone setup generated hook declarations match 0.25.1 ac
   const headForeign = await runSuite(runCodexLocal, true)
 
   for (const agent of localAgents) {
-    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : assertDeclarationsEqual
+    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : agent === 'opencode' ? assertOpenCodeDeclWithMailboxCode : assertDeclarationsEqual
     checkDecl(`local/${agent} empty install`, baseEmpty.installed[agent], headEmpty.installed[agent])
     assertDeclarationsEqual(`local/${agent} empty remove`, baseEmpty.removed[agent], headEmpty.removed[agent])
     checkDecl(`local/${agent} foreign install`, baseForeign.installed[agent], headForeign.installed[agent])

@@ -1311,16 +1311,17 @@ test('--json keeps its codes and fields beside the plain wording (#2133)', t => 
 })
 
 // The plain line keeps every agent it found, says which kind of hook failure it was, and names a command that works (#2133).
-const plainDoctor = async (files, setup, extra = {}) => {
-  const [{ diagnose, doctorOutput }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
+const plainDoctor = async (files, setup, extra = {}, lang = 'en') => {
+  const [{ diagnose, doctorOutput }, { EN }, { ZH_TW }, { ZH_CN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  const words = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }[lang]
   const now = Date.now()
   const checks = await diagnose({
     home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now,
-    words: EN, owner: () => 'alive', connected: () => [], setup, trustMs: 10, trust: async () => 'unknown',
+    words, owner: () => 'alive', connected: () => [], setup, trustMs: 10, trust: async () => 'unknown',
     fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: () => [] },
     versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }), ...extra,
   })
-  return doctorOutput(checks, EN, false, now)
+  return doctorOutput(checks, words, false, now)
 }
 const minutesAgo = minutes => new Date(Date.now() - minutes * 60_000).toISOString()
 
@@ -1407,6 +1408,24 @@ test('plain doctor reads a failed receiver mailbox call as a message that may no
   assert.match(line, /send again any message the board shows as not delivered: agent-board/)
   assert.match(line, /OpenCode could not report to the board once, last 20 minutes ago/)
   assert.match(line, /agent-board doctor --json/)
+})
+
+test('plain doctor reads an OpenCode mailbox the board script could not open, read or end apart from a message that may not have arrived, with setup as its step (#2473)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} opencode MAILBOX_UNREACHABLE`, `${at} opencode MAILBOX_UNREACHABLE`, `${at} deepseek MAILBOX_FAILED`].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.ok(line, text)
+  assert.match(line, /OpenCode could not open or read its mailbox through the board script 2 times, last 20 minutes ago/)
+  assert.doesNotMatch(line, /OpenCode may not have received a message/)
+  assert.match(line, /agent-board setup --agent opencode/)
+  assert.match(line, /DeepSeek may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /send again any message the board shows as not delivered: agent-board/)
+  for (const lang of ['zh-TW', 'zh-CN']) {
+    const { text: local } = await plainDoctor({ 'hook-errors.log': `${at} opencode MAILBOX_UNREACHABLE\n` }, async () => ({ installed: true }), {}, lang)
+    assert.match(local, lang === 'zh-TW' ? /OpenCode 無法透過看板程式開啟或讀取自己的信箱/ : /OpenCode 无法通过看板程序打开或读取自己的信箱/, local)
+  }
 })
 
 test('plain doctor reads a timed-out wait, hold or hand-over hook as a message that may not have arrived, apart from a timed-out report of the same agent (#2392)', async () => {

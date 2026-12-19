@@ -1050,6 +1050,7 @@ export const ZH_CN: Strings = {
       deliveryBreaks: '消息可能没送到代理程序',
       quiet: (agent: string, times: string, ago: string): string => `${agent} 的 hook 卡了一下 ${times}，最近一次是 ${ago}`,
       noBoard: (agent: string, times: string, ago: string): string => `${agent} 找不到运行中的看板 ${times}，最近一次是 ${ago}`,
+      mailbox: (agent: string, times: string, ago: string): string => `${agent} 无法通过看板程序打开或读取自己的信箱 ${times}，最近一次是 ${ago}`,
       nothingLost: '没有丢失任何东西',
       unknownHook: '有 hook 替看板不认识的代理程序运行',
       retired: (agent: string): string => `${agent} 已退役，但之前 setup 写的文件还在`,
