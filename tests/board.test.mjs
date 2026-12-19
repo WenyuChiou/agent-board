@@ -6191,6 +6191,39 @@ test('the same words typed again in one box of a card while their send is on its
   } finally { await board.close() }
 })
 
+test('a box emptied while its send is on its way stays empty when the send ends, and the card\'s other box with the sent words is emptied too (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, connected, {
+      post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    const boardBox = dom.boxes()[0]
+    const key = boardBox.getAttribute('data-key')
+    // The same card drawn in the detail rail, its box holding the same words, not typed in.
+    const railBox = dom.element('textarea')
+    railBox.setAttribute('data-key', key)
+    dom.node('detail-rail').appendChild(railBox)
+    boardBox.value = 'blue'
+    boardBox.events.input?.()
+    railBox.value = 'blue'
+    dom.send().click()
+    await dom.flush()
+    boardBox.value = ''
+    boardBox.events.input?.()
+    answer()
+    await dom.settle()
+    assert.equal(boardBox.value, '', 'the box emptied after the press stays empty')
+    assert.equal(railBox.value, '', 'the sent words are not copied back from the other box')
+    await dom.redraw(connected)
+    assert.equal(dom.boxes()[0].value, '', 'the next draw keeps the box empty')
+  } finally { await board.close() }
+})
+
 test('a reachable file error replaces the offline line and restores the previous button states', async () => {
   const board = await page(LIVE_QUESTION)
   try {
