@@ -155,10 +155,11 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // turnsOfSession: an Antigravity conversation's turn log, read fresh at each wake call; none holds every wake.
 // clock: the monotonic milliseconds the wake's idle wait runs on (#1890), this process's own unless a test passes one.
 // reportedAt: when the session last reported, -1 for never (one answer per question, #1843).
-// isOffered: whether the receiver behind a connection can still take a message now, looked up at the moment of asking (#2037: a
-// closed Codex terminal window archived or deleted since its receiver last looked). A connection it says no to is not offered to
-// a card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; isOffered?: (connection: { agent: string; session: string; surface: string }) => boolean }
+// offering: starts one look at which receivers can still take a message, at the moment of asking (#2037: a closed Codex terminal
+// window archived or deleted since its receiver last looked), and returns the answer for each connection. One look serves one
+// snapshot, send view or send, and is not kept: the next asks again (#2626). A connection it says no to is not offered to a
+// card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; offering?: () => (connection: { agent: string; session: string; surface: string }) => boolean }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -277,7 +278,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
   let state: MessageState = { messages: [] }
   const connections = new Map<string, Live>()
-  const offered = (): Live[] => [...connections.values()].filter(one => gate?.isOffered === undefined || gate.isOffered(one))
+  const offered = (): Live[] => {
+    const isOffered = gate?.offering?.()
+    return [...connections.values()].filter(one => isOffered === undefined || isOffered(one))
+  }
   // Whether what this connection leaves queued stays queued: only an automatic receiver's, unless its session ended.
   const keepsLeft = (one: Live, isEnded = false): boolean => one.keepsQueued === true && !isEnded
   const expectations = new Map<string, SessionExpectation>()
