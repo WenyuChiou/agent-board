@@ -565,6 +565,8 @@ export type LocalPlan = {
   // True when no Codex service runs: the proxy ended at once, with nothing to connect to. A service that runs and cannot be read
   // sets neither field (#2541).
   daemonAbsent?: true
+  // True when the socket path under CODEX_HOME is longer than the system allows, so no service can be reached through it (#2577).
+  daemonPathTooLong?: true
 }
 
 const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] => [
@@ -582,10 +584,12 @@ const codexVersionLine = (version: string | null, words: Strings['localSummary']
 // current program is told to restart, not to update. With no service running, the program's version is what a daemon would start on,
 // so the line is the plain one for the program. A service that runs and could not be read is not called current outright: an older
 // one may still run, and a current program says the running service was not read (#2541).
-const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion' | 'daemonAbsent'>, words: Strings['localSummary']): string[] => {
+const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion' | 'daemonAbsent' | 'daemonPathTooLong'>, words: Strings['localSummary']): string[] => {
   const { daemonVersion, codexVersion } = result
   if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
   if (codexVersion === undefined) return []
+  // A socket path too long to reach any service: the cause and its fix, not a restart (#2577).
+  if (isCodexCurrent(codexVersion) && result.daemonPathTooLong === true) return [words.codexVersionPathTooLong(codexVersion, CODEX_LEAST_VERSION)]
   return [isCodexCurrent(codexVersion) && result.daemonAbsent !== true ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
 }
 // The Codex the person named, else the one found on PATH or, on Windows, in %LOCALAPPDATA% (never one in the folder setup was started in).
@@ -594,15 +598,15 @@ export const codexProgram = (named?: string): string | undefined => findProgram(
 // codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used. The
 // answer is the fields a plan carries: daemonVersion when read, daemonAbsent when no service runs, neither when one runs and cannot
 // be read (#2541).
-type DaemonFields = Pick<LocalPlan, 'daemonVersion' | 'daemonAbsent'>
+type DaemonFields = Pick<LocalPlan, 'daemonVersion' | 'daemonAbsent' | 'daemonPathTooLong'>
 const daemonThrough = async (executable: string | undefined, codexHome: string): Promise<DaemonFields> => {
   let target: string
   try {
     if (executable === undefined || !isAbsolute(executable)) return {}
     target = codexLaunchTarget(executable)
   } catch { return {} }
-  const { version, isAbsent } = await probeDaemon({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
-  return version !== undefined ? { daemonVersion: version } : isAbsent ? { daemonAbsent: true } : {}
+  const { version, isAbsent, isPathTooLong } = await probeDaemon({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
+  return version !== undefined ? { daemonVersion: version } : isAbsent ? { daemonAbsent: true } : isPathTooLong ? { daemonPathTooLong: true } : {}
 }
 
 export const codexDoctorOutput = (result: LocalPlan & {

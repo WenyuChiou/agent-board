@@ -121,6 +121,7 @@ const summaries = [
     "codexUnnamed": "names no version, so the board reads it as older than the {least} that messages from the board need: update Codex to {least} or newer",
     "codexCurrent": "version {version}, {least} or newer as messages from the board need",
     "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
+    "codexPathTooLong": "version {version}, {least} or newer as messages from the board need; the path of Codex's socket under CODEX_HOME is longer than the system allows, so the board cannot reach a Codex service through it: set CODEX_HOME to a shorter folder",
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
     "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
@@ -235,6 +236,7 @@ const summaries = [
     "codexUnnamed": "沒有寫出版本，看板當它比訊息需要的 {least} 舊：請把 Codex 更新到 {least} 以上",
     "codexCurrent": "版本 {version}，已是看板訊息需要的 {least} 以上",
     "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
+    "codexPathTooLong": "版本 {version}，已是看板訊息需要的 {least} 以上；CODEX_HOME 底下 Codex 的 socket 路徑比系統允許的長，看板沒辦法透過它連到 Codex 服務：請把 CODEX_HOME 改成較短的資料夾",
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
@@ -349,6 +351,7 @@ const summaries = [
     "codexUnnamed": "没有写出版本，看板当它比消息需要的 {least} 旧：请把 Codex 更新到 {least} 以上",
     "codexCurrent": "版本 {version}，已是看板消息需要的 {least} 以上",
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
+    "codexPathTooLong": "版本 {version}，已是看板消息需要的 {least} 以上；CODEX_HOME 底下 Codex 的 socket 路径比系统允许的长，看板没办法通过它连到 Codex 服务：请把 CODEX_HOME 改成较短的文件夹",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
@@ -795,6 +798,8 @@ const main = () => {
     const { daemonVersion: daemon, codexVersion: version } = plan
     if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
     if (version === undefined || (version !== null && typeof version !== 'string')) return ''
+    // A socket path too long to reach any service is said even after a yes: the board cannot send to Codex until it is shorter (#2577).
+    if (isCurrent(version) && plan.daemonPathTooLong === true) return words('codexPathTooLong', { version, least })
     // No service running: the program's own version is the plain answer. A service that runs and could not be read is not vouched
     // for by a current program: it may have started before the update (#2541).
     return isCurrent(version) && plan.daemonAbsent !== true ? words('codexCurrentUnread', { version, least }) : one(version)

@@ -6707,31 +6707,43 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
 }))
 
 // A CODEX_HOME so long that the socket path in it is longer than the system allows: the real proxy (codex-cli 0.177.3) ends at
-// once with "path must be shorter than SUN_LEN" and no system error. No service can listen on such a path, so the doctor says
-// only that the installed Codex is new enough, as with no service, and gives no restart advice (#2577).
-test('a Codex proxy whose socket path is too long reads as no Codex service running, with no restart advice (#2577)', () => fixture(f => {
+// once with "path must be shorter than SUN_LEN" and no system error, before it tries to connect. That says nothing about whether a
+// service runs, only that none can be reached through this CODEX_HOME, so the doctor and setup say that and how to fix it, not
+// "restart it", and not that all is well (#2577).
+test('a Codex proxy whose socket path is too long says the path is too long, with no restart advice (#2577)', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const executable = join(f.home, 'bin', 'codex-mock.js')
   const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
   assert.ok(mockServerScript.includes(noServiceProxy))
   writeFileSync(stateFile, JSON.stringify({ trusted: true }))
-  // The real proxy names the full socket path; the stand-in names one in the test home, with nothing there.
+  // The real proxy names the full socket path; the stand-in names one in the test home.
   const socket = join(f.home, '.codex', 'app-server-control', 'app-server-control.sock')
   const tooLong = (cause = 'path must be shorter than SUN_LEN') => `else { process.stderr.write(${JSON.stringify(`Error: failed to connect to socket at ${socket}\n\nCaused by:\n    ${cause}`)}, () => process.exit(1)); }`
   f.save(executable, mockServerScript.replace(noServiceProxy, tooLong()))
-  const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
-  assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion, JSON.parse(json.stdout).daemonAbsent], ['0.172.0', undefined, true], json.stdout)
-  const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
-  assert.ok(plain.stdout.split('\n').includes(EN.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
-  assert.ok(!plain.stdout.includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), plain.stdout)
-  // The same words after a system error are not taken as too long a path: that error decides, as before.
-  f.save(executable, mockServerScript.replace(noServiceProxy, tooLong('path must be shorter than SUN_LEN (os error 999)')))
-  assert.equal(JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout).daemonAbsent, undefined)
-  // Something at the socket path may be a service that listens through a shorter link to the same folder: the restart advice stays.
-  f.save(executable, mockServerScript.replace(noServiceProxy, tooLong()))
+  const doctorSays = () => {
+    const json = JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout)
+    assert.deepEqual([json.codexVersion, json.daemonVersion, json.daemonAbsent, json.daemonPathTooLong], ['0.172.0', undefined, undefined, true])
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+      const lines = plain.stdout.split('\n')
+      assert.ok(lines.includes(s.localSummary.codexVersionPathTooLong('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+      assert.ok(!lines.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+      assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+    }
+  }
+  doctorSays()
+  // Whether something is at the socket path does not change it: the board no longer judges a service from the file system.
   mkdirSync(dirname(socket), { recursive: true })
   writeFileSync(socket, '')
-  assert.equal(JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout).daemonAbsent, undefined)
+  doctorSays()
+  // Setup says it even after a yes, which is otherwise quiet about a current Codex: the board cannot send to Codex until it changes.
+  const said = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  assert.ok(said.stdout.includes(EN.setupSummary.codexPathTooLong.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')), said.stdout)
+  assert.ok(!said.stdout.includes(EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')), said.stdout)
+  // The same words after a system error are not taken as too long a path: that error decides, and the restart advice stays.
+  f.save(executable, mockServerScript.replace(noServiceProxy, tooLong('path must be shorter than SUN_LEN (os error 999)')))
+  const json = JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout)
+  assert.deepEqual([json.daemonAbsent, json.daemonPathTooLong], [undefined, undefined])
   const kept = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
   assert.ok(kept.stdout.split('\n').includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), kept.stdout)
 }))
