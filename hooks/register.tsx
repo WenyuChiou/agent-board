@@ -1617,6 +1617,10 @@ const askRunning = ($: EngineInterface, address: BoardAddress, route: string, ms
   return Promise.race([asked, $.clock.sleep(ms).then(() => null)])
 }
 
+const isJson = (text: string): boolean => {
+  try { JSON.parse(text); return true } catch { return false }
+}
+
 const objectOf = (text: string): Record<string, unknown> | null => {
   try {
     const value: unknown = JSON.parse(text)
@@ -1657,7 +1661,8 @@ const openRunningBoard = async ($: EngineInterface, path: string, s: Strings, is
   if (isOpen && !isUnkeyed) return shown(s.boardPageAlreadyOpenLink(url))
   const open = await askRunning($, address, '/api/open', 20_000, { asApp: true, waitRedeem: true, skipIfLaunching: true })
   const reply = open?.status === 200 ? objectOf(open.text) : null
-  if (open === null || (open.status === 200 && reply === null)) return (await stopped()) ? install : shown(s.boardPageLaunchedLink(url))
+  // Only no answer, or a body that does not parse, is a failed request; valid JSON with no known fields is an answer.
+  if (open === null || (open.status === 200 && reply === null && !isJson(open.text))) return (await stopped()) ? install : shown(s.boardPageLaunchedLink(url))
   if (reply?.isRedeemed === true) return { page: { url: '', isKept: false, opened: 'window' }, needsInstall: false }
   if (reply?.isOpen === true) return shown(s.boardPageLaunchedLink(url))
   if (open.status === 503 && objectOf(open.text)?.error === 'busy') return refuse(s.serveBusy)
