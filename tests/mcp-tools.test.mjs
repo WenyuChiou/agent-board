@@ -382,9 +382,18 @@ test('a hub-less store is served and missing folders stay absent', async t => {
     output.on('error', () => {})
     await runMcp(options(root), Readable.from([JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'board_inbox' } }) + '\n']), output)
     const saved = JSON.parse(readFileSync(file))
-    await t.test('a write failure leaves uncertain', () => assert.equal(saved.messages[0].status, 'uncertain'))
+    // The host never got the reply, so the claim goes back and a later take has the message again (#1636).
+    await t.test('a write failure hands the claim back: the message is queued again, with no claim', () => {
+      assert.equal(saved.messages[0].status, 'queued')
+      assert.equal(saved.messages[0].ref, undefined)
+      assert.equal(saved.messages[0].claimed, 0)
+    })
     assert.equal(saved.pausePeerMessages, true)
-    assert.deepEqual((await call(createMcpServer(options(root)), 'board_inbox', {}, Date.now())).data, { message: null })
+    await t.test('the next take after a failed write gets the same message', async () => {
+      const again = (await call(createMcpServer(options(root)), 'board_inbox', {}, Date.now())).data
+      assert.equal(again.message?.id, 'writefail')
+      assert.equal(JSON.parse(readFileSync(file)).messages[0].status, 'uncertain')
+    })
     assert.throws(() => parseMessageStore(JSON.stringify({ ...saved, messages: [{ ...saved.messages[0], framingNonce: 'bad' }] }), Date.now()))
     await t.test('stdout acceptance waits for the completed write callback', async () => {
       state = enrollMcp(saved, 'codex', 'gamma', 'mcp', '123:start', cwdDigest(root), Date.now() + MCP_LEASE_MS, Date.now(), 100000)
