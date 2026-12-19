@@ -4101,7 +4101,7 @@ export const LINES = [
 "        return;",
 "      const now = Date.now();",
 "      touchWaiting(now);",
-"      const step = idleStep(watch, now, lastSeen, isBusySending(), o.idleMs);",
+"      const step = idleStep(watch, now, lastSeen, isBusySending() || messaging.isInUse(now), o.idleMs);",
 "      if (step.kind === \"stop\")",
 "        stop();",
 "      else if (step.kind === \"hop\")",

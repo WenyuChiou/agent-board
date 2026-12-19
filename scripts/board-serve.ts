@@ -1959,7 +1959,7 @@ export const startServer = (o: ServeOptions): void => {
       if (isStopping) return
       const now = Date.now()
       touchWaiting(now)
-      const step = idleStep(watch, now, lastSeen, isBusySending(), o.idleMs)
+      const step = idleStep(watch, now, lastSeen, isBusySending() || messaging.isInUse(now), o.idleMs)
       if (step.kind === 'stop') stop()
       else if (step.kind === 'hop') idlePending = { timer: null, immediate: setImmediate(() => judgeIdle(step.watch)) }
       else if (step.kind === 'retry') idlePending = { timer: setTimeout(() => judgeIdle(null), IDLE_RETRY_MS), immediate: null }
