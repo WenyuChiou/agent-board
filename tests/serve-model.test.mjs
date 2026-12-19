@@ -636,3 +636,117 @@ test('an open shelf whose only row is loading shows its retry press when the loa
     assert.ok(retry && shelfBoard(retry), 'the failed load leaves a retry press on the board')
   } finally { await world.close() }
 })
+
+// While a folded shelf waits for its new rows, the board says nothing that is not true (#2467): an open shelf keeps
+// counting its rows with no filter, a search does not read "Nothing matches" before every shelf it covers has answered,
+// and a load that gets no answer ends as failed, with the retry press.
+const shelfCount = node => String(node?.childNodes[node.childNodes.length - 1]?.textContent ?? '')
+const searchFor = async (page, text) => {
+  const input = page.node('side-search')
+  input.value = text
+  input.events.input()
+  await page.flush()
+}
+
+test('an open shelf whose only row changed keeps its count while the new row loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.equal(shelfCount(toggle('stopped')), '1', 'the open shelf counts its row')
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    state.hold = true
+    await page.redraw(next)
+    assert.equal(shelfCount(toggle('stopped')), '1', 'with no filter its count stays while its row loads')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'the new row shows once it loads')
+    assert.equal(shelfCount(toggle('stopped')), '1', 'and the count is the same')
+  } finally { await world.close() }
+})
+
+test('a search does not say nothing matches while a shelf it covers loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic alpha title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    // Opened once and closed again: the shelf keeps its old rows, so it counts as loaded.
+    toggle('stopped').click()
+    await page.flush()
+    toggle('stopped').click()
+    await page.flush()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic Bravo title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    await page.redraw(next)
+    state.hold = true
+    await searchFor(page, 'Bravo')
+    assert.ok(state.release, 'the search asks for the new rows')
+    assert.ok(!page.visible().includes(EN.pgSearchEmpty('Bravo')), 'nothing says no row matches while the shelf loads')
+    await state.release()
+    await page.flush()
+    assert.ok(shelfBoard(toggle('stopped')), 'once loaded, the row that matches brings its shelf')
+    assert.equal(shelfCount(toggle('stopped')), '1', 'with its count')
+  } finally { await world.close() }
+})
+
+test('a search does not show a shelf that never loaded as matching before its rows come (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    assert.ok(shelfBoard(toggle('stopped')), 'the closed shelf is on the board')
+    state.hold = true
+    await searchFor(page, 'Zulu')
+    assert.ok(state.release, 'the search asks for the shelf rows')
+    assert.ok(isHidden(toggle('stopped')), 'a row with no words yet is not a match')
+    assert.ok(!page.visible().includes(EN.pgSearchEmpty('Zulu')), 'and nothing says no row matches before they come')
+    await state.release()
+    await page.flush()
+    assert.ok(isHidden(toggle('stopped')), 'its loaded row does not match')
+    assert.ok(page.visible().includes(EN.pgSearchEmpty('Zulu')), 'so the search says nothing matches')
+  } finally { await world.close() }
+})
+
+test('a shelf load that gets no answer ends as failed, with its retry press (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(state.release, 'the open shelf asks for its new rows, and no answer comes')
+    const waited = await page.runTimers('shelfTimedOut')
+    assert.equal(waited.length, 1, 'the load has a time limit')
+    const retry = page.buttons(page.node('board')).find(node => String(node.textContent).includes(EN.pressFailed))
+    assert.ok(retry && shelfBoard(retry), 'when it passes, the retry press shows')
+    state.hold = false
+    retry.click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'and a press loads the new row')
+  } finally { await world.close() }
+})
