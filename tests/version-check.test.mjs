@@ -603,10 +603,13 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
   writeRecord(place, clock, versions[0])
   let isWriting = true
   let rounds = 0
+  const counts = []
   const writer = (async () => {
     for (; rounds < 1000 && isWriting; rounds += 1) {
       stub.version = versions[(rounds + 1) % 2]
-      await checkVersion(place.file, () => clock + (rounds + 1) * 2 * DAY_MS)
+      const hits = stub.hits, at = clock + (rounds + 1) * 2 * DAY_MS
+      await checkVersion(place.file, () => at)
+      counts.push([stub.hits - hits, Date.parse(recordOf(place).checkedAt) === at ? 1 : 0])
       await pause(40)
     }
   })()
@@ -618,21 +621,22 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
       seen.push(output.split('\n').filter(one => one.includes(COMMAND)))
     }
   }
-  await Promise.all([reader(), reader(), reader()])
+  const results = await Promise.allSettled([reader(), reader(), reader()])
   isWriting = false
   await writer
+  for (const result of results) if (result.status === 'rejected') throw result.reason
   assert.ok(seen.length >= 9, `${seen.length} reads`)
   for (const found of seen) assert.ok(found.length === 1 && lines.includes(found[0]), `a read with no whole line or with two: ${JSON.stringify(found)}`)
   for (const line of lines) assert.ok(seen.some(found => found[0] === line), `a read of ${line} was seen`)
   assert.ok(rounds >= 3, `${rounds} writes`)
-  // Intended skip: on Windows a write round whose rename meets a record a terminal board has open gets EPERM, writes nothing and sends no request.
+  // Intended skip: on Windows a rename meeting an open record gets EPERM; the round records 0 requests and no new checkedAt.
   assert.equal(terminalStub.hits, 0, `${terminalStub.hits} requests from the terminal boards: they ask nothing`)
-  assert.ok(stub.hits <= rounds, `${stub.hits} requests for ${rounds} writes: the writer asks at most once a write`)
+  for (const [got, want] of counts) assert.equal(got, want)
   assert.ok(stub.hits >= 1 && stub.hits * 2 >= rounds, `${stub.hits} requests for ${rounds} writes: the writer asks`)
   assert.equal((await terminalBoardAsync(place, asked)).includes(COMMAND), true)
-  assert.equal(terminalStub.hits, 0, 'the terminal board asks nothing')
   writeFileSync(place.record, '{"checkedAt": "2026-')
   assert.equal((await terminalBoardAsync(place, asked)).includes(COMMAND), false, 'a record that does not parse gives no line and no error')
+  assert.equal(terminalStub.hits, 0, 'the terminal board asks nothing')
 })
 
 test('the version-check switch needs the page secret, saves the choice in the settings file, and refuses a non-boolean', async () => {

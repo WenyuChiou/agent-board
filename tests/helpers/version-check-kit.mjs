@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
-import { after } from 'node:test'
+import { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { pause } from './wait.mjs'
 
@@ -39,16 +39,23 @@ const roots = []
 const boards = []
 const registries = []
 const savedRegistry = process.env.npm_config_registry
+const savedNoProxy = process.env.no_proxy
+// Node fetch may use an environment proxy; these stubs are local.
+process.env.no_proxy = '*'
 // A board that setup installed, with its own data folder: the page and the terminal board name the update from it. The
 // plugin-written board has no such folder (#1819).
 export const dataDir = mkdtempSync(join(tmpdir(), 'version-check-data-'))
 roots.push(dataDir)
 writeFileSync(join(dataDir, 'install-codex.json'), '{}\n')
 globalThis.AGENT_BOARD = { codexRoot: dataDir }
+afterEach(async () => {
+  for (const board of boards.splice(0)) await board.close()
+})
 after(async () => {
   if (savedRegistry === undefined) delete process.env.npm_config_registry
   else process.env.npm_config_registry = savedRegistry
-  for (const board of boards) await board.close()
+  if (savedNoProxy === undefined) delete process.env.no_proxy
+  else process.env.no_proxy = savedNoProxy
   for (const registry of registries) await registry.close()
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
@@ -187,12 +194,17 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   return nextLoad(url, context)
 } })
 globalThis.AGENT_BOARD = { path: ${JSON.stringify(place.progress)}, lang: 'en'${isPlugin ? '' : `, codexRoot: ${JSON.stringify(dataRoot)}`} }
+globalThis.fetch = () => { console.error('Unexpected fetch from --print'); process.exit(1) }
 await import(${JSON.stringify(new URL('../../scripts/board-cli.ts', import.meta.url).href)})
 `
   terminals += 1
   const script = join(place.root, `terminal-${terminals}.mjs`)
   writeFileSync(script, source)
   const env = { ...process.env, NO_COLOR: '1', HOME: place.home, USERPROFILE: place.home, XDG_RUNTIME_DIR: '', CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_PACKAGE_VERSION: '', ...extra }
+  const wanted = extra.npm_config_registry ?? process.env.npm_config_registry
+  // Windows environment names ignore case; an inherited other-case copy could win in the child.
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'NPM_CONFIG_REGISTRY') delete env[key]
+  if (wanted !== undefined) env.npm_config_registry = wanted
   return { script, env }
 }
 export const terminalBoard = (place, extra = {}, isPlugin = false, dataRoot = dataDir) => {
