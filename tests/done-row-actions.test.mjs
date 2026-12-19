@@ -23,6 +23,8 @@ const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
 const { deriveRowState, livenessOf } = await import('../hooks/row-state.ts')
 const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
 const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
+const { enrollMailbox } = await import('../hooks/hook-messages.ts')
+const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { buildView } = await import('../hooks/view.ts')
 
@@ -626,4 +628,290 @@ test('a done recently line on the terminal board shows the same message status a
   const { view } = messagedModel(block(), doneMessage({ to: 'antigravity:a4009999' }))
   const quiet = boardText(view, [], EN, { width: 160, isColor: false, messaging: { connections: [], mailboxes: [], messages: [] } })
   assert.equal(quiet, boardText(view, [], EN, { width: 160, isColor: false }))
+})
+
+// #2504: a complete task of an idle Claude session that the board can reach stays a Done row, and it can be sent to.
+const idleClaudeDone = block({ agent: 'claude', session: 'c1000001', ageMin: 2, title: 'Pick a colour', steps: ['- [x] Read', '- [x] Blue or green?'] })
+const claudeConnection = { id: 'c-done', agent: 'claude', session: 'c1000001', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+const doneModelWith = (source, { isLan = false, connected = true } = {}) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN)
+  return serveModel(view, [], EN, new Set(), isLan, { connections: connected ? [claudeConnection] : [], messages: [] }, false, GROUP)
+}
+
+test('a Done row of an idle Claude session with a live connection carries a send route (#2504)', () => {
+  const [card, ...rest] = doneModelWith(idleClaudeDone).finished
+  assert.equal(rest.length, 0)
+  assert.equal(card.send, 'connected')
+  assert.equal(card.canSend, true)
+  assert.equal(card.session, 'c1000001')
+  assert.ok(card.lineText && card.line)
+  assert.ok(!/ended/i.test(card.status ?? ''), 'it does not say the session ended')
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+})
+
+test('a Done row of an idle Claude session with no connection has no send route (#2504)', () => {
+  const [card] = doneModelWith(idleClaudeDone, { connected: false }).finished
+  assert.equal(card.send, undefined)
+  assert.equal(card.canSend, undefined)
+})
+
+test('the network page never gets a send route on a Done row (#2504)', () => {
+  const [card] = doneModelWith(idleClaudeDone, { isLan: true }).finished
+  assert.equal(card.send, undefined)
+  assert.equal(card.canSend, undefined)
+})
+
+test('a Done row sends through the live connection even when the session also has a mailbox (#2504)', () => {
+  const view = buildView(parseProgress(idleClaudeDone), [], null, NOW, 0, {}, EN)
+  const state = enrollMailbox({ messages: [] }, 'claude', 'c1000001', 'cli', NOW - MIN, 43_200_000)
+  const [card] = serveModel(view, [], EN, new Set(), false, { connections: [claudeConnection], mailboxes: state.mailboxes, messages: [] }, false, GROUP).finished
+  assert.equal(card.send, 'connected')
+  assert.equal(card.delivery.id, 'c-done')
+})
+
+test('the board takes a message typed on a Done row and hands it to the live connection (#2504)', () => {
+  const view = buildView(parseProgress(idleClaudeDone), [], null, NOW, 0, {}, EN)
+  const [card] = serveModel(view, [], EN, new Set(), false, { connections: [claudeConnection], messages: [] }, false, GROUP).finished
+  const items = boardItems(view, [], true, false, true)
+  const action = serveAction(items, { key: card.key, type: 'message', text: 'Next: use green', session: card.session, asked: '', fp: card.fp, connection: card.delivery.id, turn: card.delivery.turn }, EN, false, [claudeConnection], true)
+  assert.equal(action.type, 'message')
+  assert.equal(action.connection.id, 'c-done')
+})
+
+// Review of #2515 (round 1): a Done row offers a send only while its session is alive and no other row of it says otherwise.
+const doneViewOf = (source, connections, { gone = new Set() } = {}) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN, [], {}, undefined, undefined, undefined, undefined, undefined, STALE_MS, undefined, gone)
+  return { view, model: serveModel(view, [], EN, new Set(), false, { connections, messages: [] }, false, GROUP) }
+}
+const typedOn = (view, card, connection, session) => serveAction(boardItems(view, [], true, false, true), { key: card.key, type: 'message', text: 'Next: use green', session, asked: '', fp: card.fp, connection: connection.id, turn: connection.turn }, EN, false, [connection], true)
+
+test('review of #2515: a Done row of a session the process check found gone, or one stale, reads no state and takes no message (#2504)', () => {
+  const extraAttrs = `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}`
+  const steps = ['- [x] Read', '- [x] Blue or green?']
+  const gone = block({ agent: 'claude', session: 'c1000002', ageMin: 2, title: 'Pick a colour', steps, extraAttrs })
+  const stale = block({ agent: 'claude', session: 'c1000003', ageMin: STALE_MS / MIN + 5, title: 'Pick a shade', steps })
+  for (const [source, session, options] of [[gone, 'c1000002', { gone: new Set([blockKey(parseProgress(gone)[0].tasks[0].auto)]) }], [stale, 'c1000003', {}]]) {
+    const connection = { ...claudeConnection, id: `c-${session}`, session }
+    const { view, model } = doneViewOf(source, [connection], options)
+    assert.equal(sessionState(view, 'claude', session), undefined, session)
+    const [card] = model.finished
+    assert.equal(card.send, undefined, session)
+    assert.notEqual(typedOn(view, card, connection, session).type, 'message', session)
+  }
+})
+
+test('review of #2515: a Done row is not read as idle while another Done row of the same session is working (#2504)', async () => {
+  const steps = ['- [x] Read', '- [x] Count the lines']
+  const source = block({ agent: 'claude', session: 'c1000004', state: 'waiting', ageMin: 2, title: 'First', steps })
+    + block({ project: 'other', agent: 'claude', session: 'c1000004', state: 'working', ageMin: 1, title: 'Second', steps })
+  const connection = { ...claudeConnection, id: 'c-twin', session: 'c1000004' }
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(model.finished.length, 2)
+  assert.equal(sessionState(view, 'claude', 'c1000004'), undefined)
+  for (const card of model.finished) assert.equal(card.send, undefined, card.title)
+  // The page's message goes through the board's send check, as an idle row's does: it refuses a session it cannot read.
+  const { sendDecision } = await import('../hooks/messaging.ts')
+  assert.equal(sendDecision(connection.id, [connection], [], (agent, session) => sessionState(view, agent, session), [], NOW).reason, 'STATE_UNKNOWN')
+})
+
+test('review of #2515: a Done row that can be sent to says how the message will arrive, as an idle row does (#2504)', async () => {
+  const model = doneModelWith(idleClaudeDone)
+  const [card] = model.finished
+  assert.ok(card.lineText)
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
+  assert.ok(dom.node('board').readText.includes(card.lineText), 'the route line is on the page')
+})
+
+// Review of #2515 (round 2): a Done row offers no send while another row names its session.
+const doneSteps = ['- [x] Read', '- [x] Count the lines']
+const liveConnection = session => ({ ...claudeConnection, id: `c-${session}`, session })
+
+test('review of #2515 round 2: a live working row and a Done row at work agree on working (#2504)', () => {
+  const session = 'c1000007'
+  const source = block({ agent: 'claude', session, state: 'working', ageMin: 1, title: 'Done at work', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session, state: 'working', ageMin: 1, title: 'Live at work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const { view } = doneViewOf(source, [liveConnection(session)])
+  assert.equal(sessionState(view, 'claude', session), 'working')
+})
+
+test('review of #2515 round 2: a Done row offers no send while a live row of its session is working (#2504)', async () => {
+  const session = 'c1000008'
+  const source = block({ agent: 'claude', session, state: 'waiting', ageMin: 3, title: 'Finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session, state: 'working', ageMin: 1, title: 'Live at work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const connection = liveConnection(session)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(sessionState(view, 'claude', session), 'working')
+  const [card] = model.finished
+  assert.equal(card.title, 'Finished')
+  assert.equal(card.send, undefined)
+  // A press from a page drawn earlier still goes through the board's send check: it waits for the step to end, no new turn.
+  const { sendDecision } = await import('../hooks/messaging.ts')
+  const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+  assert.equal(sendDecision(connection.id, [connection], [], (agent, one) => sessionState(view, agent, one), RECEIVER_ROUTES, NOW).line, 'stepEnd')
+})
+
+test('review of #2515 round 2: a Done row of an idle Codex session offers no send, since #2504 covers Claude (#2504)', () => {
+  const resumeId = '019a0000-0000-7000-8000-000000002515'
+  const source = block({ agent: 'codex', session: 'x2515001', state: 'waiting', ageMin: 2, resume: resumeId, dir: '/work/demo', title: 'Finished', steps: doneSteps })
+  const connection = { id: 'x-done', agent: 'codex', session: resumeId, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+  const { view, model } = doneViewOf(source, [connection])
+  const [card] = model.finished
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, resumeId).type, 'message')
+})
+
+// Review of #2515 (round 3) and its second R6 diagnosis: a Done row offers a send only when its block is the only block that names
+// its session, counted before twins fold and before a quiet block reads as ended. Live rows vote on a session's state as on main.
+const doneRowOf = (view, title) => (view.doneRows ?? []).find(row => row.title === title)
+const doneCardOf = (model, title) => model.finished.find(card => card.title === title)
+const aloneState = (source, agent, session) => sessionState(doneViewOf(source, []).view, agent, session)
+
+test('a Done row whose block is the only one of an idle, alive Claude session sends, and the session reads idle (review of #2515 round 3)', () => {
+  const session = 'c1000010'
+  const source = block({ agent: 'claude', session, ageMin: 2, title: 'Pick a colour', steps: ['- [x] Read', '- [x] Blue or green?'] })
+  const connection = liveConnection(session)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(doneRowOf(view, 'Pick a colour')?.doneState, 'idle')
+  assert.equal(sessionState(view, 'claude', session), 'idle')
+  const card = doneCardOf(model, 'Pick a colour')
+  assert.equal(card.send, 'connected')
+  assert.equal(card.canSend, true)
+  assert.equal(typedOn(view, card, connection, session).type, 'message')
+})
+
+test('a Done row of a stale block, or of one whose process is gone, says nothing of its session and offers no send (review of #2515 round 3)', () => {
+  const extraAttrs = `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}`
+  const gone = block({ agent: 'claude', session: 'c1000011', ageMin: 2, title: 'Gone', steps: doneSteps, extraAttrs })
+  const stale = block({ agent: 'claude', session: 'c1000012', ageMin: STALE_MS / MIN + 5, title: 'Stale', steps: doneSteps })
+  for (const [source, session, title, options] of [[gone, 'c1000011', 'Gone', { gone: new Set([blockKey(parseProgress(gone)[0].tasks[0].auto)]) }], [stale, 'c1000012', 'Stale', {}]]) {
+    const connection = liveConnection(session)
+    const { view, model } = doneViewOf(source, [connection], options)
+    assert.ok(doneRowOf(view, title), title)
+    assert.equal(doneRowOf(view, title).doneState, undefined, title)
+    assert.equal(sessionState(view, 'claude', session), undefined, title)
+    const card = doneCardOf(model, title)
+    assert.equal(card.send, undefined, title)
+    assert.notEqual(typedOn(view, card, connection, session).type, 'message', title)
+  }
+})
+
+test('a Claude Done block that wins the fold over a working twin of the same full resume id offers no send (review of #2515 round 3)', () => {
+  const resume = 'c1000013-0000-4000-8000-000000002515'
+  const source = block({ agent: 'claude', session: 'c1000013', state: 'waiting', ageMin: 1, resume, title: 'Finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c1000014', state: 'working', ageMin: 3, resume, title: 'At work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const connection = liveConnection(resume)
+  const { view, model } = doneViewOf(source, [connection])
+  // The fold keeps the finished block and drops its twin at work, so no row of the session says it is at work.
+  assert.deepEqual((view.doneRows ?? []).map(row => row.title), ['Finished'])
+  assert.ok(!JSON.stringify(view).includes('At work'), 'the twin at work has no row')
+  assert.equal(doneRowOf(view, 'Finished').doneState, undefined)
+  assert.equal(sessionState(view, 'claude', resume), undefined)
+  const card = doneCardOf(model, 'Finished')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, resume).type, 'message')
+})
+
+test('a Claude Done block offers no send while a block at work names its session by the short id of its full id alone (review of #2515 round 4)', () => {
+  const resume = 'c1000020-0000-4000-8000-000000002515'
+  const source = block({ agent: 'claude', session: 'deadbe20', state: 'waiting', ageMin: 1, resume, title: 'Finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c1000020', state: 'working', ageMin: 3, title: 'At work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const connection = liveConnection(resume)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(doneRowOf(view, 'Finished').doneState, undefined)
+  const card = doneCardOf(model, 'Finished')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, resume).type, 'message')
+})
+
+test('a Claude Done block whose block id is its full id offers no send while a block at work names its session by the short id alone (round cap of #2515)', () => {
+  const full = 'c1000021-0000-4000-8000-000000002515'
+  const source = block({ agent: 'claude', session: full, state: 'waiting', ageMin: 1, title: 'Finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c1000021', state: 'working', ageMin: 3, title: 'At work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const connection = liveConnection(full)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(doneRowOf(view, 'Finished').doneState, undefined)
+  const card = doneCardOf(model, 'Finished')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, full).type, 'message')
+})
+
+test('a quiet working Done block whose only checked step is a placeholder says nothing of its session, and its live waiting twin reads as it does alone (review of #2515 round 3)', () => {
+  const session = 'c1000015'
+  const live = block({ project: 'other', agent: 'claude', session, state: 'waiting', ageMin: 1, title: 'Waiting', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const source = block({ agent: 'claude', session, state: 'working', ageMin: 45, title: 'Quiet at work', steps: [`- [x] ${EN.codexLifecycleWorking}`] }) + live
+  const { view, model } = doneViewOf(source, [liveConnection(session)])
+  assert.ok(doneRowOf(view, 'Quiet at work'))
+  assert.equal(doneRowOf(view, 'Quiet at work').doneState, undefined)
+  assert.equal(doneCardOf(model, 'Quiet at work').send, undefined)
+  assert.equal(sessionState(view, 'claude', session), aloneState(live, 'claude', session))
+})
+
+test('a Done row of an idle Claude session offers no send while a live waiting row names the same session, and the live row reads as it does alone (review of #2515 round 3)', () => {
+  const session = 'c1000016'
+  const live = block({ project: 'other', agent: 'claude', session, state: 'waiting', ageMin: 1, title: 'Asking', steps: ['- [x] Read', '- [?] Red or blue?'] })
+  const source = block({ agent: 'claude', session, state: 'waiting', ageMin: 3, title: 'Finished', steps: doneSteps }) + live
+  const connection = liveConnection(session)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(doneRowOf(view, 'Finished').doneState, undefined)
+  const card = doneCardOf(model, 'Finished')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, session).type, 'message')
+  assert.equal(sessionState(view, 'claude', session), aloneState(live, 'claude', session))
+})
+
+test('a sole waiting Done row of a Codex or OpenClaw session offers no send and takes no message, since #2504 covers Claude (review of #2515 round 3)', () => {
+  const resumeId = '019a0000-0000-7000-8000-000000002516'
+  const cases = [
+    { agent: 'codex', session: resumeId, surface: SURFACE_IDS.codexCli, source: block({ agent: 'codex', session: 'x2515002', state: 'waiting', ageMin: 2, resume: resumeId, dir: '/work/demo', title: 'Codex finished', steps: doneSteps }) },
+    { agent: 'openclaw', session: 'o2515001', surface: SURFACE_IDS.cli, source: block({ agent: 'openclaw', session: 'o2515001', state: 'waiting', ageMin: 2, title: 'OpenClaw finished', steps: doneSteps }) },
+  ]
+  for (const { agent, session, surface, source } of cases) {
+    const connection = { id: `${agent}-done`, agent, session, surface, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+    const { view, model } = doneViewOf(source, [connection])
+    const [card, ...rest] = model.finished
+    assert.equal(rest.length, 0, agent)
+    assert.equal(card.send, undefined, agent)
+    assert.equal(typedOn(view, card, connection, session).type, 'refuse', agent)
+  }
+})
+
+test('a live waiting Codex or OpenClaw row reads the same state with or without Done rows of its session beside it (review of #2515 round 3)', () => {
+  for (const [agent, session] of [['codex', 'x2515003'], ['openclaw', 'o2515003']]) {
+    const live = block({ agent, session, state: 'waiting', ageMin: 1, title: 'Live', steps: ['- [x] Read', '- [ ] Count the lines'] })
+    const idleDone = block({ project: 'other', agent, session, state: 'waiting', ageMin: 2, title: 'Done idle', steps: doneSteps })
+    const workingDone = block({ project: 'third', agent, session, state: 'working', ageMin: 1, title: 'Done at work', steps: doneSteps })
+    const alone = aloneState(live, agent, session)
+    assert.equal(alone, 'idle', agent)
+    for (const source of [live + idleDone, live + workingDone, live + idleDone + workingDone]) {
+      assert.equal(sessionState(doneViewOf(source, []).view, agent, session), alone, agent)
+    }
+  }
+})
+
+test('an idle OpenClaw Done row reads idle, and takes a peer message, while a working block of another OpenClaw session starts with the same eight characters (owner call on #2515)', async () => {
+  const first = 'same0001-first-block', second = 'same0001-second-block'
+  const finished = block({ agent: 'openclaw', session: first, state: 'waiting', ageMin: 2, title: 'OpenClaw finished', steps: doneSteps })
+  const source = finished + block({ project: 'other', agent: 'openclaw', session: second, state: 'working', ageMin: 1, title: 'OpenClaw at work', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  const alone = aloneState(finished, 'openclaw', first)
+  assert.equal(alone, 'idle')
+  const { view, model } = doneViewOf(source, [])
+  assert.equal(sessionState(view, 'openclaw', first), alone)
+  assert.equal(doneCardOf(model, 'OpenClaw finished').send, undefined)
+  const connection = { id: 'openclaw-peer', agent: 'openclaw', session: first, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+  const { sendDecision } = await import('../hooks/messaging.ts')
+  const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+  assert.notEqual(sendDecision(connection.id, [connection], [], (agent, one) => sessionState(view, agent, one), RECEIVER_ROUTES, NOW).reason, 'STATE_UNKNOWN')
+})
+
+test('a sole idle Done row of a Claude session that no live route reaches offers no send (review of #2515 round 3)', () => {
+  const session = 'c1000017'
+  const source = block({ agent: 'claude', session, ageMin: 2, title: 'Unreached', steps: doneSteps })
+  const { view, model } = doneViewOf(source, [])
+  const card = doneCardOf(model, 'Unreached')
+  assert.equal(card.send, undefined)
+  assert.equal(card.canSend, undefined)
+  const action = serveAction(boardItems(view, [], true, false, true), { key: card.key, type: 'message', text: 'Next: use green', session, asked: '', fp: card.fp, connection: '', turn: '' }, EN, false, [], true)
+  assert.equal(action.type, 'refuse')
 })

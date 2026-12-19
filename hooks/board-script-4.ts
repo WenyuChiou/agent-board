@@ -3826,7 +3826,7 @@ export const LINES = [
 "        const targets = deliveryTargets(state?.connections ?? [], state?.mailboxes, (live) => isRecordedRoute(live, (agent, session) => sessionState(view, agent, session), o.routes ?? RECEIVER_ROUTES));",
 "        const isShelf = text3(body.type) === \"hide\" || text3(body.type) === \"archive\" && text3(body.key).startsWith(\"older:\");",
 "        const baseItems = boardItems(view, o.pending(), true, isShelf);",
-"        const isDoneRowAction = (text3(body.type) === \"archive\" || text3(body.type) === \"done\") && !baseItems.some((one) => one.key === text3(body.key));",
+"        const isDoneRowAction = (text3(body.type) === \"archive\" || text3(body.type) === \"done\" || text3(body.type) === \"message\") && !baseItems.some((one) => one.key === text3(body.key));",
 "        const actionItems = isDoneRowAction ? boardItems(view, o.pending(), true, isShelf, true) : baseItems;",
 "        const action = serveAction(actionItems, { key: text3(body.key), type: text3(body.type), text: text3(body.text), session: text3(body.session), asked: text3(body.asked), fp: text3(body.fp), line: lineOf(body.line), connection: text3(body.connection), turn: text3(body.turn) }, o.s, isLan, targets, true, o.allowResume, o.routes, view.hidden.map((item) => item.hideKey));",
 "        if (action.type === \"refuse\")",
