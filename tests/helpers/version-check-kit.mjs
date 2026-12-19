@@ -202,10 +202,12 @@ export const terminalBoard = (place, extra = {}, isPlugin = false, dataRoot = da
 // The same, without blocking this process: the stand-in registry lives here and must keep answering.
 export const terminalBoardAsync = (place, extra = {}, isPlugin = false, dataRoot = dataDir) => new Promise((resolve, reject) => {
   const { script, env } = terminalSetup(place, extra, isPlugin, dataRoot)
-  const child = spawn(process.execPath, [script, '--print'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [script, '--print'], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
   let out = '', err = ''
+  // A board that never ends is stopped after a minute, as terminalBoard's limit does; 'close' waits for it to exit.
+  const timer = setTimeout(() => child.kill(), 60_000)
   child.stdout.on('data', chunk => { out += chunk })
   child.stderr.on('data', chunk => { err += chunk })
-  child.on('error', reject)
-  child.on('close', status => status === 0 ? resolve(out) : reject(new Error(`terminal board exited ${status}\n${err}\n${out}`)))
+  child.on('error', error => { clearTimeout(timer); reject(error) })
+  child.on('close', status => { clearTimeout(timer); status === 0 ? resolve(out) : reject(new Error(`terminal board exited ${status}\n${err}\n${out}`)) })
 })
