@@ -16870,6 +16870,28 @@ test('a search whose notes failed says nothing matches once they have failed, an
   } finally { await board.close() }
 })
 
+test('a search whose notes failed does not say nothing matches while its retry loads them (#2467)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'the failed notes leave nothing that matches')
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    dom.node('side-search-retry').events.click()
+    // Not settle: it waits for the held notes request.
+    for (let n = 0; n < 5; n++) await dom.flush()
+    assert.equal(items().length, 2, 'the retry asks for the notes again')
+    assert.ok(!shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), shownWords(dom.node('board')))
+    answer()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes('Review the plan'), 'the notes come, and the row they hold matches')
+  } finally { await board.close() }
+})
+
 // A page whose GETs the board answers, each held until the test lets it go when it asks to.
 const heldNotesPage = async source => {
   const { board, model, html } = await groupedPage(source)

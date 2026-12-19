@@ -6240,7 +6240,8 @@ const PAGE_SCRIPT = String.raw`
   var sideSearchInput = document.getElementById('side-search');
   var sideSearchRetry = document.getElementById('side-search-retry');
   if (sideSearchRetry && typeof sideSearchRetry.addEventListener === 'function') {
-    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); });
+    // The board is laid out again once the new loads are out, so the search waits for them again (#2467).
+    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); layout(); });
   }
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {
