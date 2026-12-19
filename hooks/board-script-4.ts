@@ -6298,7 +6298,7 @@ export const LINES = [
 "      if (isSetUp && agent === \"codex\" && hooksTrusted === \"unknown\")",
 "        state.state = o.words().localSummary.trustUnknown;",
 "      const name = o.words().agentNames[agent] ?? agent;",
-"      const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error(\"INVALID_INSTALL_RECORD\"), { record: `install-${agent}.json` }), agent, o.words()).message : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? o.words().settingsAgentConnector(name) : isSetUp && (agent === \"claude\" || setUp.size === 1) ? refusal(agent) : undefined;",
+"      const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error(\"INVALID_INSTALL_RECORD\"), { record: `install-${agent}.json`, folder: homeShown(data, home) }), agent, o.words()).message : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? o.words().settingsAgentConnector(name) : isSetUp && (agent === \"claude\" || setUp.size === 1) ? refusal(agent) : undefined;",
 "      return { agent, name, ...state, ...note === undefined ? {} : { note } };",
 "    });",
 "  };",

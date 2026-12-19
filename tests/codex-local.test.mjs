@@ -389,6 +389,8 @@ const sweepFixtureDirectories = () => {
   }
 }
 
+// Setup's data folder in a fixture, as setup's failure lines name it from the home (#2579).
+const dataShown = join('~', '.agent-board')
 const fixture = async fn => {
   sweepFixtureDirectories()
   const home = mkdtempSync(join(tmpdir(), 'codex local-'))
@@ -2980,22 +2982,22 @@ const setupErrorCases = async check => {
   for (const record of ['{', '[]', '{"files":[]}', '{"groups":"x"}']) await fixture(f => {
     assert.equal(f.install('--apply').status, 0)
     f.save(join(f.root, 'install-codex.json'), record)
-    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INVALID_INSTALL_RECORD', message: 'agent-board: setup cannot read install-codex.json, its own record of an earlier setup, so it left everything as it was. Move that file out of the folder where setup keeps its data, then run setup again.' })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INVALID_INSTALL_RECORD', message: `agent-board: setup cannot read install-codex.json, its own record of an earlier setup, so it left everything as it was. Move that file out of the folder where setup keeps its data (${dataShown}), then run setup again.` })
   })
   await fixture(f => {
     assert.equal(f.install('--apply').status, 0)
     f.save(join(f.root, 'install-cursor.json'), '{')
-    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INVALID_INSTALL_RECORD', message: 'agent-board: setup cannot read install-cursor.json, its own record of an earlier setup, so it left everything as it was. Move that file out of the folder where setup keeps its data, then run setup again.' })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INVALID_INSTALL_RECORD', message: `agent-board: setup cannot read install-cursor.json, its own record of an earlier setup, so it left everything as it was. Move that file out of the folder where setup keeps its data (${dataShown}), then run setup again.` })
   })
   await fixture(f => {
     mkdirSync(join(f.root, 'install-codex.json'), { recursive: true })
-    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: 'agent-board: setup cannot read install-codex.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data, then run setup again.' })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: `agent-board: setup cannot read install-codex.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data (${dataShown}), then run setup again.` })
   })
   // Another agent's record that is a folder stops this agent's setup the same way, and is the one named (#2540).
   await fixture(f => {
     assert.equal(f.install('--apply').status, 0)
     mkdirSync(join(f.root, 'install-deepseek.json'), { recursive: true })
-    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: 'agent-board: setup cannot read install-deepseek.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data, then run setup again.' })
+    check(f, (...extra) => f.install('--agent', 'codex', '--lang', 'en', ...extra), { code: 'INSTALL_RECORD_IS_FOLDER', message: `agent-board: setup cannot read install-deepseek.json, its record of an earlier setup, because a folder has that name, so it left everything as it was. Move that folder out of the folder where setup keeps its data (${dataShown}), then run setup again.` })
   })
   await fixture(f => {
     check(f, (...extra) => setupAgent(f, '--lang', 'en', '--agent', 'codex', '--data-dir', join(f.home, 'a%b'), ...extra), { code: 'SETUP_FAILED', cause: 'UNSAFE_COMMAND_PATH', agent: 'codex', message: 'agent-board: setup cannot write its hook commands because a path it needs contains a quote, backtick, $ or % character. Put the setup data folder somewhere else with --data-dir, then run setup again.' })
@@ -3010,14 +3012,45 @@ test('a setup record that is a folder stops setup in every language, names the r
     mkdirSync(join(f.root, record), { recursive: true })
     const before = homeSnapshot(f.home)
     // The folder step is written out here, apart from the string tables, so a table that dropped it fails this test.
-    for (const [lang, s, step] of [['en', EN, 'Move that folder out of the folder where setup keeps its data'], ['zh-TW', ZH_TW, '請把那個資料夾從 setup 存放資料的資料夾移到別處'], ['zh-CN', ZH_CN, '请把那个文件夹从 setup 存放数据的文件夹移到别处']]) {
+    for (const [lang, s, step] of [['en', EN, `Move that folder out of the folder where setup keeps its data (${dataShown})`], ['zh-TW', ZH_TW, `請把那個資料夾從 setup 存放資料的資料夾（${dataShown}）移到別處`], ['zh-CN', ZH_CN, `请把那个文件夹从 setup 存放数据的文件夹（${dataShown}）移到别处`]]) {
       const result = f.install('--agent', 'codex', '--lang', lang, '--apply')
       assert.equal(result.status, 1, `${record} ${lang}: ${result.stderr}`)
       assert.ok(result.stderr.includes(record), `${record} ${lang}: the line does not name the record: ${result.stderr}`)
       assert.ok(result.stderr.includes(step), `${record} ${lang}: the line does not give the folder step: ${result.stderr}`)
-      assert.equal(result.stderr.trimEnd(), s.setupErrorRecordFolder(record), `${record} ${lang}`)
+      assert.equal(result.stderr.trimEnd(), s.setupErrorRecordFolder(record, dataShown), `${record} ${lang}`)
       assert.deepEqual(homeSnapshot(f.home), before, `${record} ${lang}: setup changed a file`)
     }
+  })
+})
+
+// A person whose setup stops on an unreadable record finds setup's data folder from the line alone: it is named from the home
+// in every language, and a data folder outside the home is left out, as failure lines leave out paths (#2579).
+test('a setup record setup cannot read names setup\'s data folder from the home in every language, and none outside the home (#2579)', async () => {
+  await fixture(f => {
+    mkdirSync(join(f.root, 'install-codex.json'), { recursive: true })
+    for (const [lang, shown] of [['en', ` (${dataShown}), then`], ['zh-TW', `的資料夾（${dataShown}）移到別處`], ['zh-CN', `的文件夹（${dataShown}）移到别处`]]) {
+      const result = f.install('--agent', 'codex', '--lang', lang, '--apply')
+      assert.equal(result.status, 1, `${lang}: ${result.stderr}`)
+      assert.ok(result.stderr.includes(shown), `${lang}: the line does not name setup's data folder: ${result.stderr}`)
+      assert.ok(!result.stderr.includes(f.home), `${lang}: the line shows the home: ${result.stderr}`)
+    }
+  })
+  await fixture(f => {
+    assert.equal(f.install('--apply').status, 0)
+    f.save(join(f.root, 'install-codex.json'), '{')
+    const result = f.install('--agent', 'codex', '--lang', 'en', '--apply')
+    assert.equal(result.status, 1, result.stderr)
+    assert.ok(result.stderr.includes(`Move that file out of the folder where setup keeps its data (${dataShown}), then run setup again.`), result.stderr)
+  })
+  await fixture(f => {
+    const outside = mkdtempSync(join(tmpdir(), 'codex data-'))
+    try {
+      mkdirSync(join(outside, 'install-codex.json'), { recursive: true })
+      const result = f.install('--agent', 'codex', '--lang', 'en', '--data-dir', outside, '--apply')
+      assert.equal(result.status, 1, result.stderr)
+      assert.ok(result.stderr.includes('Move that folder out of the folder where setup keeps its data, then run setup again.'), result.stderr)
+      assert.ok(!result.stderr.includes(outside), result.stderr)
+    } finally { rmSync(outside, { recursive: true, force: true }) }
   })
 })
 

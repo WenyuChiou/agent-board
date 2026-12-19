@@ -670,17 +670,23 @@ export const codexSetupOutput = (result: LocalPlan, s: Strings, command: string,
   return `${lines.join('\n')}\n`
 }
 
+// Setup's data folder as a person finds it from the screen alone (#2579): under the home it is named from `~`, the home
+// itself left out as the launcher does; any other place is left out, as failure lines leave out paths (#465).
+export const homeShown = (folder: string, home: string): string | undefined => folder === home || folder.startsWith(home + sep) ? `~${folder.slice(home.length)}` : undefined
+
 // What a person reads when a setup mode fails (#465): one sentence with its next step, never the code name, a stack or a path.
 export const setupFailure = (error: unknown, agent: string, s: Strings): { code: string; message: string; reason?: string } => {
-  const detail = error as { code?: unknown; message?: unknown; record?: unknown } | null | undefined
+  const detail = error as { code?: unknown; message?: unknown; record?: unknown; folder?: unknown } | null | undefined
   const isCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value)
   const code = isCode(detail?.code) ? detail.code : isCode(detail?.message) ? detail.message : 'UNKNOWN'
   const unknown = s.setupAgentUnknown.toLowerCase()
   const host = localAgents.includes(agent as LocalAgent) ? s.agentNames[agent] ?? unknown : unknown
   const record = typeof detail?.record === 'string' && /^install-[a-z]+(?:-sidecar)?\.json$/.test(detail.record) ? detail.record : 'install-*.json'
+  // Only a folder named from the home, of printable characters, is shown (#2579).
+  const folder = typeof detail?.folder === 'string' && /^~(?:[\\/][^\u0000-\u001f\u007f]{1,240})?$/.test(detail.folder) ? detail.folder : undefined
   const message = code === 'MISSING_ARGUMENT' ? s.setupErrorMissingValue
-    : code === 'INVALID_INSTALL_RECORD' ? s.setupErrorRecord(record)
-    : code === 'INSTALL_RECORD_IS_FOLDER' ? s.setupErrorRecordFolder(record)
+    : code === 'INVALID_INSTALL_RECORD' ? s.setupErrorRecord(record, folder)
+    : code === 'INSTALL_RECORD_IS_FOLDER' ? s.setupErrorRecordFolder(record, folder)
     : code === 'INVALID_CONNECT_RECORD' ? s.setupErrorConnectRecord
     : code === 'INSTALL_CONFLICT' ? s.setupErrorConflict(host)
     : code === 'UNSAFE_COMMAND_PATH' ? s.setupErrorUnsafePath
@@ -868,9 +874,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (record.foreignGroups !== undefined) object(record.foreignGroups)
       return record
     } catch (error) {
-      if (error instanceof SyntaxError || error instanceof Error && error.message === 'INVALID_JSON_OBJECT') throw Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: basename(file) })
+      if (error instanceof SyntaxError || error instanceof Error && error.message === 'INVALID_JSON_OBJECT') throw Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: basename(file), folder: homeShown(dirname(file), home) })
       // A folder with a record's name stops setup the same way, another agent's record too, and is named (#2540).
-      if (isInstallRun && (error as { code?: unknown } | null)?.code === 'EISDIR') throw Object.assign(new Error('INSTALL_RECORD_IS_FOLDER'), { record: basename(file) })
+      if (isInstallRun && (error as { code?: unknown } | null)?.code === 'EISDIR') throw Object.assign(new Error('INSTALL_RECORD_IS_FOLDER'), { record: basename(file), folder: homeShown(dirname(file), home) })
       throw error
     }
   }
