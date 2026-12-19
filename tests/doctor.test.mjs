@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { fork, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
@@ -42,7 +43,7 @@ const fixture = (t, { timeout = 4000, testEnv = {}, testSource = '' } = {}) => {
   writeFileSync(progress, '## synthetic\n')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, codexRoot: data, lang: 'en' })}\n${testSource ? `${testSource}\n` : ''}${BOARD_SCRIPT}`)
   const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: '', HOME: home, USERPROFILE: home, TEMP: home, TMP: home,
-    CODEX_HOME: codex, CLAUDE_CONFIG_DIR: join(home, '.claude'), LANG: 'en', ...testEnv }
+    ...codexHomes(codex), CLAUDE_CONFIG_DIR: join(home, '.claude'), LANG: 'en', ...testEnv }
   const cli = (args, entry = script, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, entry, ...args], { cwd: home, env, encoding: 'utf8', timeout, windowsHide: true })
   return { home, data, progress, lock, cli, codex, script, env, doctor: (...args) => cli(['--doctor', ...args]) }
 }

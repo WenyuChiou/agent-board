@@ -285,6 +285,13 @@ const isSplitStartCall = (headCode, nextCode, prevCode) => {
 
 export const rules = [
   {
+    id: 'codex-sqlite-home',
+    applies: path => path.startsWith('tests/'),
+    test: text => /\bCODEX_HOME\s*:/.test(text) && !/\bCODEX_SQLITE_HOME\s*:/.test(text) && !/\b(?:const|let|var)\s*\{[^}]*\bCODEX_HOME\s*:/.test(text),
+    cause: 'a test child can inherit the account’s Codex database directory.',
+    fix: 'spread codexHomes(home) from tests/helpers/codex-env.mjs or set CODEX_SQLITE_HOME on the same line.',
+  },
+  {
     id: 'start-through-child-start',
     applies: path => startFiles.includes(path),
     test: (text, item, context = {}) => {

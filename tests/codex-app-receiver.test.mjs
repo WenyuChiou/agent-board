@@ -2,6 +2,7 @@
 // turn in the background with Codex's own resume command, once the app no longer holds it. Synthetic data only: a stand-in
 // board client (or, where its timing matters, the real one against a stand-in board on 127.0.0.1) and a stand-in run, so no
 // Codex program, Codex home or board server is touched.
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
@@ -99,7 +100,7 @@ const receiver = (over = {}) => {
     now: () => clock,
     run: async (program, options) => { runs.push({ program, options }); return results[Math.min(runs.length - 1, results.length - 1)] },
     giveBackWaitMs: 0, onError: over.onError, ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
-    env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, CODEX_HOME: 'synthetic-home' },
+    env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, ...codexHomes('synthetic-home') },
   })
   return { app, client, runs, state, reads: () => reads, advance: ms => { clock += ms } }
 }

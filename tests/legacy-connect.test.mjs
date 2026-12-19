@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
@@ -114,7 +115,7 @@ const withSetup = (agent, check, setupArgs = home => []) => fixture(async f => {
     ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', AGENT_BOARD_SETUP_COMMAND: '',
     APPDATA: join(f.home, 'AppData', 'Roaming'), LOCALAPPDATA: join(f.home, 'AppData', 'Local'),
     CLAUDE_CONFIG_DIR: join(f.home, '.claude'), CLAUDE_PROGRESS_FILE: '',
-    CODEX_HOME: join(f.home, '.codex'), GROK_HOME: join(f.home, '.grok'), HERMES_HOME: join(f.home, '.hermes'),
+    ...codexHomes(join(f.home, '.codex')), GROK_HOME: join(f.home, '.grok'), HERMES_HOME: join(f.home, '.hermes'),
     XDG_CONFIG_HOME: join(f.home, '.config'), OPENCODE_CONFIG_DIR: join(f.home, '.config', 'opencode'),
     OPENCLAW_STATE_DIR: join(f.home, '.openclaw'), DSH_HOME: join(f.home, '.dsh'),
   }
@@ -2419,7 +2420,7 @@ test('a connector-wired Codex home hands a queued message over at its next turn 
     ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
     AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
     LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
-    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+    HERMES_HOME: join(f.home, '.hermes'), ...codexHomes(join(f.home, '.codex')), CODEX_THREAD_ID: session,
   }
   const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
   const now = Date.now()
@@ -2937,7 +2938,7 @@ test('a connector-wired Codex turn start hands the message over and writes no bl
     ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
     AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
     LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
-    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+    HERMES_HOME: join(f.home, '.hermes'), ...codexHomes(join(f.home, '.codex')), CODEX_THREAD_ID: session,
   }
   const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
   const now = Date.now()

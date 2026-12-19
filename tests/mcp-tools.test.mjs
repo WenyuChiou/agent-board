@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -79,7 +80,7 @@ test('stdio --mcp serves board_status, board_inbox, board_ack and board_send ove
   try {
     prepare(root)
     writeFileSync(join(root, 'loader.mjs'), loader)
-    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--messages-dir', join(root, 'messages'), '--progress-file', join(root, 'progress.md')], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, CODEX_HOME: root, XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--messages-dir', join(root, 'messages'), '--progress-file', join(root, 'progress.md')], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, ...codexHomes(root), XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     let stderr = ''
     child.stderr.on('data', chunk => { stderr += chunk })
     const exit = once(child, 'exit')
@@ -646,7 +647,7 @@ test('board_status settles an answer a turn ended without taking on each call, a
     writeFileSync(join(root, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...queued }))
     const stored = () => JSON.parse(readFileSync(join(root, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-MCP')
     writeFileSync(join(root, 'loader.mjs'), loader)
-    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--lang', 'en', '--messages-dir', join(root, 'messages'), '--progress-file', progress], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, CODEX_HOME: root, XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--lang', 'en', '--messages-dir', join(root, 'messages'), '--progress-file', progress], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, ...codexHomes(root), XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
     child.stdout.setEncoding('utf8')
     const lines = child.stdout[Symbol.asyncIterator]()
     let held = ''

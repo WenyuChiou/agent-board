@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -1226,7 +1227,7 @@ test('an update of a Codex installed with --codex-dir updates it there without t
   const mock = mockCodexEnv(f)
   writeFileSync(join(folder, 'mock-codex-state.json'), JSON.stringify({ trusted: true }))
   olderScript(f)
-  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable], { env: { CODEX_HOME: other } }), 'setup --update')
+  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable], { env: { ...codexHomes(other) } }), 'setup --update')
   assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
   assert.deepEqual([...new Set(JSON.parse(readFileSync(mock.homesFile, 'utf8')))], [folder], 'Codex was asked about the recorded folder only')
   assert.equal(output.includes('conflict'), false, output)
@@ -1286,7 +1287,7 @@ test('an update of a record from before hostDir takes the folder of its recorded
   assert.equal(readRecord(f, 'codex').config, join(codexFolder, 'hooks.json'), 'the Codex record names its config')
   assert.equal(readRecord(f, 'opencode').config, undefined, 'the OpenCode record names no config')
   olderScript(f)
-  const result = await bareUpdate(f, [], { terminal: false, env: { CODEX_HOME: other } })
+  const result = await bareUpdate(f, [], { terminal: false, env: { ...codexHomes(other) } })
   // With no Codex program there is nothing to ask (#2146): the update writes, and each record names the folder it updated.
   assert.match(result.stdout, /^Agent Board updated to 99\.0\.0\.\n/, `${result.stderr}\n${result.stdout}`)
   assert.equal(readRecord(f, 'codex').hostDir, codexFolder, result.stdout)

@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire, registerHooks } from 'node:module'
@@ -119,7 +120,7 @@ const isolatedEnv = (home, pathValue) => {
     CI: '1',
     LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
     CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: join(home, '.claude'),
-    CODEX_HOME: join(home, '.codex'), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
+    ...codexHomes(join(home, '.codex')), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
     XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
     OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
   }
@@ -2365,7 +2366,7 @@ const detectedSetupFixture = fn => fixture(f => {
   const bin = mkdtempSync(join(tmpdir(), 'setup commands-'))
   const env = {
     ...f.env, HOME: f.home, USERPROFILE: f.home, CLAUDE_PROGRESS_FILE: '', LANG: 'en',
-    CODEX_HOME: join(f.home, '.codex'), GROK_HOME: join(f.home, '.grok'), HERMES_HOME: join(f.home, '.hermes'),
+    ...codexHomes(join(f.home, '.codex')), GROK_HOME: join(f.home, '.grok'), HERMES_HOME: join(f.home, '.hermes'),
     OPENCODE_CONFIG_DIR: join(f.home, '.config', 'opencode'), XDG_CONFIG_HOME: join(f.home, '.config'),
     OPENCLAW_STATE_DIR: join(f.home, '.openclaw'), DSH_HOME: join(f.home, '.dsh'),
     CLAUDE_CONFIG_DIR: join(f.home, '.claude'), LOCALAPPDATA: join(f.home, 'local-app-data'),
@@ -6416,7 +6417,7 @@ test('--codex-trust prints one plain line by default and the JSON only with --js
 
 test('the installed Codex host grants only seven reviewed hashes and preserves unrelated config', { skip: !process.env.AGENT_BOARD_TEST_CODEX }, () => fixture(f => {
   const executable = process.env.AGENT_BOARD_TEST_CODEX
-  f.env.CODEX_HOME = join(f.home, '.codex')
+  Object.assign(f.env, codexHomes(join(f.home, '.codex')))
   const config = join(f.home, '.codex', 'config.toml')
   const original = '# Keep this comment\n[features]\nhooks = true\n[hooks.state.unrelated]\nenabled = false\n'
   f.save(config, original)
@@ -16950,7 +16951,7 @@ test('tidy keeps an explicit person origin and uses the home history when CODEX_
   rollout(f, helperSession, { source: 'exec', parent_thread_id: session })
   const kept = oldBlock(helperSession, 'Explicit person origin', ' origin=person')
   f.save(f.progress, '## demo\n' + oldBlock(execSession, 'Verified run') + kept)
-  const result = spawnSync(process.execPath, [f.script, '--tidy'], { env: { ...f.env, CODEX_HOME: '' }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  const result = spawnSync(process.execPath, [f.script, '--tidy'], { env: { ...f.env, ...codexHomes('', join(f.home, '.codex')) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(result.status, 0, result.stderr)
   const after = readFileSync(f.progress, 'utf8')
   assert.doesNotMatch(after, /Verified run/)
