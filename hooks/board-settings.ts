@@ -14,6 +14,16 @@ export const settingsLangOf = (text: string | null): SettingsLang | null => {
   } catch { return null }
 }
 
+// Whether the daily check for a new version is on (#1819): no file or no key means on, `versionCheck: false` means off, and text
+// that is not a JSON object means off too, as the check never runs on a file it cannot read.
+export const versionCheckOf = (text: string | null): boolean => {
+  if (text === null) return true
+  try {
+    const data: unknown = JSON.parse(text)
+    return data !== null && typeof data === 'object' && !Array.isArray(data) && (data as Record<string, unknown>).versionCheck !== false
+  } catch { return false }
+}
+
 // Automatic is an explicit choice to follow the system, including over a baked language.
 export const boardLanguage = (flag: Lang | 'auto' | null, saved: SettingsLang | null, baked: Lang | null, system: Lang | null): Lang => {
   const picked = flag ?? saved ?? baked
