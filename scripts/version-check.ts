@@ -7,7 +7,7 @@ import { readSettings } from './settings-file'
 // The record sits beside the board's address file. The person's choice to turn the check off is in the board's settings file
 // (`versionCheck`), in the data folder, so a new runtime folder after a logout does not undo it.
 export const versionCheckFile = (file: string): string => file.replace(/\.json$/, '-version-check.json')
-// One claim per minute: the minute is in the name, so a claim is made with `wx` and nobody ever removes another server's.
+// One claim per minute: the minute is in the name, so a claim is made with `wx`. One two or more minutes old is litter (below).
 const claimFile = (file: string, minute: number): string => file.replace(/\.json$/, `-version-check.${minute}.claim`)
 
 const DAY_MS = 86_400_000
@@ -128,9 +128,10 @@ const removeOldClaims = (file: string, minute: number): void => {
 
 // Taken before a request, so page servers started together send one. The claim is named for the minute it is made in; made
 // with `wx`, then the names of the minute before and after are looked at, and a server that finds one gives its own back and
-// does not ask. The later of two claims always sees the earlier, so at most one server asks, and nobody removes a claim that
-// is not their own: one left by a server that died stops the others for two minutes at most, and the next server that takes a
-// claim removes it. `between` is a step a test runs a
+// does not ask. One left by a server that died stops the others for two minutes at most. This keeps to one request a day in
+// ordinary use, not in every race (#1819): two claims in neighbouring minutes can both step back, so the check waits for the
+// next hourly pass; and the next server to take a claim removes any claim two or more minutes old, whoever made it, so a
+// server paused that long between its claim and its request can let a second one ask. `between` is a step a test runs a
 // second server in. Returns the claim's path, or null.
 export const takeClaim = (file: string, now: number, between?: () => void): string | null => {
   const minute = Math.floor(now / CLAIM_MS)
