@@ -10985,6 +10985,106 @@ syncFault2067()
   await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
 })
 
+// #2625: a retirement proof is published by one rename of a finished temp file, never opened at its own name, and a torn
+// one at that name is replaced. The preload logs every write-mode open and every rename that names a retirement proof,
+// and refuses the rename while `<progress>.refuse` exists.
+const proofWriteLog = `
+import faultFs2625 from 'node:fs'
+import { syncBuiltinESMExports as syncFault2625 } from 'node:module'
+const logFile2625 = globalThis.AGENT_BOARD.path + '.proof-log'
+const log2625 = line => faultFs2625.appendFileSync(logFile2625, line + '\\n')
+const open2625 = faultFs2625.openSync
+const rename2625 = faultFs2625.renameSync
+faultFs2625.openSync = (file, ...args) => {
+  if (String(file).includes('-questions-retired-') && typeof args[0] === 'string' && /[wa+]/.test(args[0])) log2625('open ' + args[0] + ' ' + String(file))
+  return open2625(file, ...args)
+}
+faultFs2625.renameSync = (from, to, ...args) => {
+  if (String(to).includes('-questions-retired-')) {
+    log2625('rename ' + String(to))
+    if (faultFs2625.existsSync(globalThis.AGENT_BOARD.path + '.refuse')) throw Object.assign(new Error('synthetic rename refusal'), { code: 'EACCES' })
+  }
+  return rename2625(from, to, ...args)
+}
+syncFault2625()
+`
+const withTickableQuestion = async (fault, run) => {
+  const board = await page(LIVE_QUESTION, {}, [], undefined, fault + BOARD_SCRIPT)
+  try {
+    const ledgerPath = join(board.dir, 'progress-questions.json')
+    let original
+    for (let n = 0; n < 20 && original === undefined; n += 1) {
+      await board.call('GET', '/api/board')
+      if (existsSync(ledgerPath)) original = JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.words === 'PDF or HTML?')
+      if (original === undefined) await delay(100)
+    }
+    assert.ok(original?.isPresent && original.isWaiting && original.isUnresolved, 'the ledger recorded the waiting question')
+    const hash = sha(original.id)
+    await run({
+      board, original, hash,
+      proof: join(board.dir, `progress-questions-retired-${hash}.json`),
+      ledger: () => JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.id === original.id),
+      tick: () => writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('- [?] PDF or HTML?', '- [x] PDF or HTML?')),
+      log: () => existsSync(board.path + '.proof-log') ? readFileSync(board.path + '.proof-log', 'utf8').split('\n').filter(Boolean) : [],
+    })
+  } finally { await board.close() }
+}
+const isRetiredFromLedger = record => !record || (!record.isPresent && !record.isWaiting)
+
+test('a question proof is published by a rename, never opened at its own name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofWriteLog, async ({ board, hash, proof, ledger, tick, log }) => {
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log().filter(line => line.startsWith('open ')), [], 'the proof name is never opened for writing')
+    assert.deepEqual(log().filter(line => line.startsWith('rename ')), [`rename ${proof}`], 'the proof appears by one rename')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(readdirSync(board.dir).filter(name => name.includes('-questions-retired-')), [basename(proof)], 'no temp file is left beside the proof')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger once its proof exists')
+  })
+})
+
+test('a page replaces a torn retirement proof and retires its question (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion('', async ({ board, hash, proof, ledger, tick }) => {
+    writeFileSync(proof, '{"version":1,"kind":"retir')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger')
+  })
+})
+
+test('a proof whose rename is refused stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofWriteLog, async ({ board, original, hash, proof, ledger, tick, log }) => {
+    writeFileSync(board.path + '.refuse', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log().filter(line => line.startsWith('rename ')), [`rename ${proof}`], 'the proof rename was attempted and refused')
+    assert.equal(existsSync(proof), false, 'a refused rename left no file at the proof name')
+    assert.deepEqual(ledger(), original, 'the question remains waiting in the ledger until its proof lands')
+    rmSync(board.path + '.refuse')
+    const recovered = await board.call('GET', '/api/board')
+    assert.equal(recovered.status, 200, recovered.body)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves only after its proof exists')
+    for (const name of readdirSync(board.dir).filter(one => /^progress-questions-(?:retired|consumed)-[a-f0-9]{64}\.json$/.test(one))) {
+      assert.match(readFileSync(join(board.dir, name), 'utf8'), /^\{"version":1,"kind":"(?:retired|consumed)","hash":"[a-f0-9]{64}"\}\n$/, `${name} is a whole proof`)
+    }
+  })
+})
+
+test('a valid retirement proof already at its name is not rewritten (#2625, guard)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion('', async ({ board, hash, proof, ledger, tick }) => {
+    writeFileSync(proof, proofJson('retired', hash))
+    const before = statSync(proof)
+    tick()
+    await board.call('GET', '/api/board')
+    const after = statSync(proof)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs])
+    assert.ok(isRetiredFromLedger(ledger()))
+  })
+})
+
 test('a page ignores its verified companion writes and wakes for another writer', { timeout: 30_000 }, async () => {
   const needle = BOARD_SCRIPT.match(/var watchBoard = \(\{[\s\S]*?watch = fsWatch[\s\S]*?\}\) => \{/)?.[0] ?? ''
   const wake = 'onChange: wakeAll, onFail:'
