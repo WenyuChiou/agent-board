@@ -1042,6 +1042,7 @@ export const EN: Strings = {
       saves: (agent: string, times: string, ago: string): string => `${agent} could not save progress ${times}, last ${ago}`,
       setup: (agent: string): string => `${agent} setup is incomplete`,
       setupRecord: (file: string): string => `setup cannot read ${file}, its own record of an earlier setup`,
+      setupRecordFolder: (file: string): string => `setup cannot read ${file}, its record of an earlier setup, because a folder has that name`,
       untrusted: (agent: string): string => `${agent} has not approved the board's hooks`,
       pluginNotLoaded: "the plugin did not load: a folder Claude Code needs for the agent-board marketplace or install is gone",
       pluginNotInstalled: 'the plugin is not installed in Claude Code',

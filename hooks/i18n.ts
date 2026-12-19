@@ -1081,6 +1081,7 @@ export const ZH_TW = {
       saves: (agent: string, times: string, ago: string): string => `${agent} 存進度失敗 ${times}，最近一次是 ${ago}`,
       setup: (agent: string): string => `${agent} 的設定不完整`,
       setupRecord: (file: string): string => `setup 讀不懂自己先前留下的安裝紀錄 ${file}`,
+      setupRecordFolder: (file: string): string => `setup 讀不了自己先前留下的安裝紀錄 ${file}，因為同名的是一個資料夾`,
       untrusted: (agent: string): string => `${agent} 還沒核准看板的 hook`,
       pluginNotLoaded: '外掛沒有載入：Claude Code 為 agent-board 的 marketplace 或安裝所需的資料夾已經不存在',
       pluginNotInstalled: 'Claude Code 還沒安裝這個外掛',

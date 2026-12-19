@@ -1034,6 +1034,7 @@ export const ZH_CN: Strings = {
       saves: (agent: string, times: string, ago: string): string => `${agent} 保存进度失败 ${times}，最近一次是 ${ago}`,
       setup: (agent: string): string => `${agent} 的设置不完整`,
       setupRecord: (file: string): string => `setup 读不懂自己先前留下的安装记录 ${file}`,
+      setupRecordFolder: (file: string): string => `setup 读不了自己先前留下的安装记录 ${file}，因为同名的是一个文件夹`,
       untrusted: (agent: string): string => `${agent} 还没批准看板的 hook`,
       pluginNotLoaded: '插件没有加载：Claude Code 为 agent-board 的 marketplace 或安装所需的文件夹已经不存在',
       pluginNotInstalled: 'Claude Code 还没安装这个插件',
