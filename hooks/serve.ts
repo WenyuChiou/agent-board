@@ -12,6 +12,7 @@ import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
+import { latestRowMessage, rowSessionAddresses } from './cli-send'
 import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
@@ -21,7 +22,7 @@ import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
 import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
-import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
+import type { AgentTarget, StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
 import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
 import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
@@ -77,6 +78,15 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+}
+// The last message a row's session sent, while it is newer than any message to that session: the sender's card says how it
+// went, as the terminal board does (`fallbackMessageLine`, hooks/board.ts). A line only, with no take back or Send again: the
+// message is that session's, not the person's (#1903).
+const sentLineOf = (row: Pick<TaskRow, 'agent' | 'nativeSession' | 'target'>, messages: readonly ShownMessage[], now: number, s: Strings, reportedAt?: number): Pick<ServeRow, 'sent'> => {
+  const one = latestRowMessage(messages, row)
+  if (one === undefined || !rowSessionAddresses(row).includes(one.from)) return {}
+  const said = messageStatus({ ...one, status: viewedStatus(one, now) }, now, s, reportedAt)
+  return said === null ? {} : { sent: { line: said.line, tone: said.tone } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -304,6 +314,8 @@ export type ServeAsk = {
 }
 
 export type ServeRow = {
+  // How the last message this row's session sent went, when nothing reached the session after it (#1903).
+  sent?: { line: string; tone: StatusTone }
   at?: number
   dir?: string | null
   sessionId?: string
@@ -806,6 +818,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
         ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at, lineOf.lineText)),
+        ...(isLan ? {} : sentLineOf(row, messaging?.messages ?? [], group?.now ?? 0, s, row.at)),
         key: item.key,
         project: row.project,
         title: row.title,
@@ -2833,6 +2846,12 @@ const PAGE_SCRIPT = String.raw`
     line.setAttribute('role', shown.tone === 'alert' ? 'alert' : 'status');
     return line;
   }
+  // The status of the last message the card's own session sent: a line, with no buttons (#1903).
+  function sentShown(sent) {
+    var line = el('p', 'receipt' + (sent.tone === 'alert' ? ' t-alert' : sent.tone === 'wait' ? ' t-wait' : ' t-done'), sent.line);
+    line.setAttribute('role', 'status');
+    return line;
+  }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
@@ -3165,10 +3184,11 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchTyped() {
     searchShelves(false);
+    // The notes load starts before the layout, so the layout knows the search still waits for them (#2467).
+    loadSearchContexts();
     if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
     else layout();
     showSearchFailed(searchFailed);
-    loadSearchContexts();
   }
   function loadSearchContexts() {
     if (!pg.query.trim() || searchLoad) return;
@@ -3186,6 +3206,8 @@ const PAGE_SCRIPT = String.raw`
       if (searchLoad !== load) return;
       searchLoad = null;
       showSearchFailed(true);
+      // The search no longer waits for these notes, so its empty line can show (#2467).
+      layout();
     };
     load = call('/api/item?notes=cut', undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
       if (searchLoad !== load) return;
@@ -3200,7 +3222,7 @@ const PAGE_SCRIPT = String.raw`
         contexts[fp] = { text: notes[fp] };
         count += 1;
       });
-      if (count) { contextsLoaded += 1; drawForSearch(); }
+      if (count) { contextsLoaded += 1; drawForSearch(); } else layout();
     }, failed);
     searchLoad = load;
     timer = setTimeout(function searchTimedOut() {
@@ -4130,6 +4152,7 @@ const PAGE_SCRIPT = String.raw`
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
       if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, !!row.delivery));
+      if (row.sent) add(inner, sentShown(row.sent));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
@@ -4613,6 +4636,8 @@ const PAGE_SCRIPT = String.raw`
     paintFilter();
     if (latest && latest.view) drawNote(chipEntries(latest.view));
     layout();
+    // A line about the search's notes goes with the search (#2467).
+    showSearchFailed(searchFailed);
   }
   var filterUi = null;
   var hudFilterOpen = false;
@@ -4793,17 +4818,30 @@ const PAGE_SCRIPT = String.raw`
       pg.nodes.needsOnWay.hidden = onWay <= 0;
     }
     // A folded shelf whose rows all wait for their load (#2291): with no filter it stays, since no filter can leave its rows
-    // out; under a search or filter it stays only if it was on the board at the last layout under the same ones, so a row's
-    // old copy never brings back a shelf the filter hid. While any row the view counts waits, nothing says it is empty.
+    // out; under a search or filter it stays only if it was on the board under the same ones while its rows had their data,
+    // so a row's old copy never brings back a shelf the filter hid. While any row the view counts waits, nothing says it is empty.
     var seenKey = filterKey();
     var kept = Object.create(null);
     var pending = false;
     ['older', 'waitingOthers', 'stopped', 'done'].forEach(function (name) {
-      kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || shelfSeen[name] === seenKey);
-      // A search says nothing matches only once every shelf it covers has answered (#2467).
-      if ((waiting[name] === true || tokens.length > 0 && shelfLoading(name)) && pg.view !== 'working' && (pg.view !== 'needs' || name === 'older' || name === 'waitingOthers')) pending = true;
-      shelfSeen[name] = count[name] > 0 || kept[name] ? seenKey : undefined;
+      // Where the shelf was seen is read from layouts whose rows had their data, so a filter pressed and undone while its
+      // rows wait does not lose a place the person saw it (#2467).
+      // A shelf the view leaves off the board is not seen there, so the view adds nothing to where it was seen (#2412).
+      var inView = pg.view !== 'working' && (pg.view !== 'needs' || name === 'older' || name === 'waitingOthers');
+      var seen = shelfSeen[name];
+      if (waiting[name] !== true) {
+        var revision = shelfRevision(name) || '';
+        if (!seen || seen.revision !== revision) seen = shelfSeen[name] = { revision: revision, keys: Object.create(null) };
+        if (count[name] > 0 && inView) seen.keys[seenKey] = true;
+        else if (inView) delete seen.keys[seenKey];
+      }
+      kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || !!seen && seen.keys[seenKey] === true);
+      // A search says nothing matches only once every shelf it covers has answered (#2467). A shelf whose load failed has
+      // answered: its rows will not come until it changes or is retried (#2412).
+      if ((waiting[name] === true && !shelfFailed(name) || tokens.length > 0 && shelfLoading(name)) && inView) pending = true;
     });
+    // Nor while the whole notes it reads are on their way (#2467).
+    if (tokens.length > 0 && searchLoad) pending = true;
     // A filter that hides every question must not read as "nothing needs you" while some wait elsewhere (#1144).
     var scope = pg.filters.agents.length
       ? pg.filters.agents.map(nameOf).join(', ')
@@ -6285,7 +6323,8 @@ const PAGE_SCRIPT = String.raw`
   var sideSearchInput = document.getElementById('side-search');
   var sideSearchRetry = document.getElementById('side-search-retry');
   if (sideSearchRetry && typeof sideSearchRetry.addEventListener === 'function') {
-    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); });
+    // The board is laid out again once the new loads are out, so the search waits for them again (#2467).
+    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); layout(); });
   }
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {

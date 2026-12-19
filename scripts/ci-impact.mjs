@@ -242,6 +242,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   'tests/doctor.test.mjs': 85_000, // slowest 43.2 s
   // New with #1819: 24.0 s on Windows Node 24 locally; 36 s (1.5x) until main measures it. By the rule of #1715, rounded up.
   'tests/version-check.test.mjs': 70_000, // slowest 36.0 s (estimated)
+  // Grew with #2467's shelf-load tests (#2603) and #2412's two: 45.3 s on Windows Node 24 part 4/15 (run 50470211455,
+  // #2604), over the 42 s line of the 60 s default. By the rule of #1715: 45.3 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/serve-model.test.mjs': 85_000, // slowest 45.3 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 

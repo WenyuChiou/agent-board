@@ -890,7 +890,9 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
   }
   return { call, isDeferred: () => hasDeferred, isCutOff: () => isCutOff, hasTransportError: () => hasTransportError, isAbsent: () => isAbsent, error: () => lastError }
 }
-export const mcpMailbox = (directory: string, budget = 1000) => mailboxAccess(directory, budget).call
+// The MCP server runs as long as its host, like an in-process plugin, so it hands a claim back through the store itself
+// when no board is running (#1636).
+export const mcpMailbox = (directory: string, budget = 1000) => mailboxAccess(directory, budget, budget, true).call
 // Antigravity's turn log (#1396, D2; turnsOfLog in hooks/hook-messages.ts): one append-only file per conversation in the
 // messages folder, named by its mailbox id, so its name holds no session id. Its hooks append to it, each line one write on a
 // descriptor opened for append and read from its own bytes only (#1890); the running board only reads it. A turn start

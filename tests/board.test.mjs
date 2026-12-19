@@ -16973,6 +16973,63 @@ test('a search whose notes are refused, or whose connection is lost, says so und
   } finally { await board.close() }
 })
 
+test('a search does not say nothing matches while the whole notes it reads are on their way (#2467)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    // Not settle: it waits for the held notes request.
+    for (let n = 0; n < 5; n++) await dom.flush()
+    assert.equal(items().length, 1, 'the search asks for the whole notes')
+    assert.ok(!shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), shownWords(dom.node('board')))
+    answer()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes('Review the plan'), 'the notes come, and the row they hold matches')
+  } finally { await board.close() }
+})
+
+test('a search whose notes failed says nothing matches once they have failed, and clearing it takes the failed line away (#2467)', async () => {
+  const { board, dom, answers } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const retry = dom.node('side-search-retry')
+    assert.equal(retry.hidden, false, 'the failed notes say so under the search')
+    assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'and the search no longer waits for them')
+    dom.node('filter-clear').click()
+    await dom.settle()
+    assert.equal(retry.hidden, true, 'clearing the search takes the line about its notes away')
+  } finally { await board.close() }
+})
+
+test('a search whose notes failed does not say nothing matches while its retry loads them (#2467)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'the failed notes leave nothing that matches')
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    dom.node('side-search-retry').events.click()
+    // Not settle: it waits for the held notes request.
+    for (let n = 0; n < 5; n++) await dom.flush()
+    assert.equal(items().length, 2, 'the retry asks for the notes again')
+    assert.ok(!shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), shownWords(dom.node('board')))
+    answer()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes('Review the plan'), 'the notes come, and the row they hold matches')
+  } finally { await board.close() }
+})
+
 // A page whose GETs the board answers, each held until the test lets it go when it asks to.
 const heldNotesPage = async source => {
   const { board, model, html } = await groupedPage(source)
