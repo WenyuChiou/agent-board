@@ -3,6 +3,7 @@ import { connectRecordPath, hasOwnConnectData, recoveryUnreadableCode } from './
 import { addressFileName, addressFolder, addressKey, createReceiver, emptyReceiver, parseAddress, RECEIVER_MS } from './receiver'
 import type { BoardAddress, Receiver } from './receiver'
 import { sha256 } from './sha256'
+import { pagePortOf, sshTargetOf } from './surface'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE, workerRequest, workerStage } from './connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from './settings-script'
 import { LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
@@ -1651,8 +1652,11 @@ const openRunningBoard = async ($: EngineInterface, path: string, s: Strings, is
   const url = link.status === 200 ? objectOf(link.text)?.url : undefined
   if (typeof url !== 'string' || !url.startsWith(`${address.origin}/open/`) || !/^[\w-]+$/.test(url.slice(address.origin.length + 6))) return refuse(s.serveBusy)
   const shown = (note?: string): LiveResult => ({ page: { url, isKept: false, ...(note === undefined ? {} : { note }) }, needsInstall: false })
-  const isRemote = Boolean(await $.env.get('SSH_CONNECTION')) || Boolean(await $.env.get('SSH_TTY'))
-  if (!isInteractive || isRemote) return shown()
+  const sshConnection = await $.env.get('SSH_CONNECTION')
+  const isRemote = Boolean(sshConnection) || Boolean(await $.env.get('SSH_TTY'))
+  // Over SSH the bare link opens the person's own loopback, so the line that forwards the port goes with it (#2154).
+  if (isRemote) return shown(s.serveSshHint(pagePortOf(url), sshTargetOf({ SSH_CONNECTION: sshConnection, HOSTNAME: await $.env.get('HOSTNAME') }), url))
+  if (!isInteractive) return shown()
   // A page already open, as the board command reads it (openPageState).
   const { pageHeardAgo, pageAgo, wantsKeyedPage } = ping
   const ago = typeof pageHeardAgo === 'number' ? pageHeardAgo : pageAgo

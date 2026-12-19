@@ -2075,12 +2075,25 @@ test('a window that was not asked to open shows the link and asks the board for 
   scriptNeverRun(world, board)
 })
 
-test('a window over SSH shows the link and asks the board for no window', async ($, on) => {
-  const { world, board } = await openedWith($, on, { env: { HOME: '/home/me', LANG: 'en_US.UTF-8', SSH_CONNECTION: '203.0.113.9 50000 198.51.100.1 22' } })
+// Over SSH the link alone opens the person's own loopback, so the line that forwards the port goes with it (#2154).
+const overSsh = async ($: Parameters<Parameters<typeof test>[1]>[0], on: On, ssh: Record<string, string>, host: string): Promise<void> => {
+  const { world, board } = await openedWith($, on, { env: { HOME: '/home/me', LANG: 'en_US.UTF-8', ...ssh } })
   const remote = await $.command.run(BOARD_COMMAND)
-  expect(remote.text).toBe(`${EN.boardPageOpened}\n<${LINK}>`)
+  expect(remote.text).toBe(`${EN.boardPageOpened}\n${EN.serveSshHint(Number(new URL(LINK).port), host, `<${LINK}>`)}`)
   expect(board.routes()).toEqual(['ping', 'open-link'])
   scriptNeverRun(world, board)
+}
+
+test('a window over SSH shows the link with the port-forward line and asks the board for no window (#2154)', async ($, on) => {
+  await overSsh($, on, { SSH_CONNECTION: '203.0.113.9 50000 198.51.100.1 22' }, '198.51.100.1')
+})
+
+test('a window over SSH on another port shows the port-forward line with that port (#2154)', async ($, on) => {
+  await overSsh($, on, { SSH_CONNECTION: '203.0.113.9 50000 198.51.100.1 2222' }, '-p 2222 198.51.100.1')
+})
+
+test('a window with only SSH_TTY shows the port-forward line with the host name (#2154)', async ($, on) => {
+  await overSsh($, on, { SSH_TTY: '/dev/pts/0', HOSTNAME: 'devbox' }, 'devbox')
 })
 
 test('the board\'s answer to a link or an open request decides what the window says, never an install', async ($, on) => {
