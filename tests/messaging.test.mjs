@@ -4144,22 +4144,112 @@ test('receiver polls do not keep an idle page open', async () => fixture(async b
   try { await waitFor(() => isExited) } finally { clearInterval(timer) }
 }, '', ['--idle-minutes', '0.01']))
 
-// #2624: a board with a message still open is in use, so its idle limit does not close it under that message; once the message
-// is finished the board is unused again and closes.
-test('a message still open keeps an idle page past its limit, and the page closes once it is acknowledged', async () => fixture(async (board, dir) => {
+// #2624: a message owed to a connected session keeps the page server; limit 0.6 s, checked every 0.6 s, so it has passed several times.
+const connectionOf = one => ({ connection: one.id, secret: one.secret, turn: one.turn })
+const whoOf = one => ({ connection: one.id, secret: one.secret })
+test('a message queued for a connected session keeps an idle page until that session takes it (#2624)', async () => fixture(async (board, dir) => {
   transportRow(dir, 'codex', 'waiting')
   const one = (await board.call('/api/messages/register', { agent: 'codex', session: 'waiting', turn: 'turn1', surface: SURFACE_IDS.cli })).body
   assert.equal((await board.call('/api/messages/send', { ...input, target: one.id })).status, 200)
   let isExited = false
   board.exited.then(() => { isExited = true })
-  // The limit is 0.6 s, checked every 0.6 s: it has passed several times.
-  await pause(3000)
+  // The session is working (receive false) and keeps its lease; the message stays queued for its turn end.
+  for (let i = 0; i < 15; i++) { await board.call('/api/messages/poll', { ...connectionOf(one), receive: false }); await pause(200) }
   assert.equal(isExited, false, board.stderr())
-  const claimed = (await board.call('/api/messages/poll', { connection: one.id, secret: one.secret, turn: one.turn })).body.messages[0]
-  const receipt = { id: input.id, nonce: claimed.nonce, status: 'acknowledged', reply: 'ACK ' + claimed.nonce, connection: one.id, secret: one.secret }
+  const claimed = (await board.call('/api/messages/poll', connectionOf(one))).body.messages[0]
+  assert.equal(claimed.id, input.id)
+  assert.equal((await board.call('/api/messages/receipt', { id: input.id, nonce: claimed.nonce, status: 'accepted', ...whoOf(one) })).status, 200)
+  assert.equal((await board.call('/api/board')).body.messaging.messages.find(m => m.id === input.id).status, 'accepted')
+}, '', ['--idle-minutes', '0.01']))
+
+test('an accepted message keeps an idle page while its session stays connected, and the page closes once it is acknowledged (#2624)', async () => fixture(async (board, dir) => {
+  transportRow(dir, 'codex', 'waiting')
+  const one = (await board.call('/api/messages/register', { agent: 'codex', session: 'waiting', turn: 'turn1', surface: SURFACE_IDS.cli })).body
+  assert.equal((await board.call('/api/messages/send', { ...input, target: one.id })).status, 200)
+  let isExited = false
+  board.exited.then(() => { isExited = true })
+  const claimed = (await board.call('/api/messages/poll', connectionOf(one))).body.messages[0]
+  assert.equal((await board.call('/api/messages/receipt', { id: input.id, nonce: claimed.nonce, status: 'accepted', ...whoOf(one) })).status, 200)
+  // The turn runs on while the session keeps polling; the limit has passed several times.
+  for (let i = 0; i < 15; i++) { await board.call('/api/messages/poll', { ...connectionOf(one), receive: false }); await pause(200) }
+  assert.equal(isExited, false, board.stderr())
+  const receipt = { id: input.id, nonce: claimed.nonce, status: 'acknowledged', reply: 'ACK ' + claimed.nonce, ...whoOf(one) }
   assert.equal((await board.call('/api/messages/receipt', receipt)).status, 200)
   await waitFor(() => isExited)
 }, '', ['--idle-minutes', '0.01']))
+
+test("a turn-end hold's looks keep an idle page as any request does, and the page closes after they stop (#2624)", async () => fixture(async (board, dir) => {
+  const conversation = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef03 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now() - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef03 -->\n`)
+  await board.call('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: 'agy TUI' })
+  const hold = mailboxId('antigravity', conversation)
+  let isExited = false
+  board.exited.then(() => { isExited = true })
+  for (const until = Date.now() + 3000; Date.now() < until;) { assert.equal((await board.call('/api/ping', undefined, { 'x-board-hold': hold })).status, 200); await pause(80) }
+  assert.equal(isExited, false, board.stderr())
+  // The hold stays live for HOLD_ALIVE_MS (6 s) after its last look, but only looks keep the server: it goes within the limit's own checks.
+  const stoppedAt = Date.now()
+  await waitFor(() => isExited)
+  assert.ok(Date.now() - stoppedAt < 4500, `exited ${Date.now() - stoppedAt} ms after the last look`)
+}, '', ['--idle-minutes', '0.01'], RECEIVER_ROUTES))
+
+// #2624, store level: what the idle exit reads is the connection's lease and the message's state, never when the message last changed.
+const awaitedWorld = fn => startHub(hub => {
+  const now = Date.now()
+  const live = (agent, session, extra = {}) => hub().act('register', { agent, session, surface: 'CLI', turn: 'turn1', ...extra }, now)
+  const send = (id, to) => hub().act('send', { id, target: to.id, turn: 'turn1', text: 'wait' }, now + 1)
+  const as = one => ({ connection: one.id, secret: one.secret, turn: 'turn1' })
+  const who = one => ({ connection: one.id, secret: one.secret })
+  const take = (one, at) => hub().act('poll', as(one), at).messages[0]
+  return fn({ hub, now, live, send, as, who, take })
+})
+test("a message counts as awaited by its connection's lease, not by its last change (#2624)", () => awaitedWorld(({ hub, now, live, send, as, who, take }) => {
+  const one = live('codex', 'lease-session')
+  send('AB-2624-LEASE', one)
+  assert.equal(hub().isAwaited(now + 2), true)
+  const claimed = take(one, now + 2)
+  hub().act('receipt', { ...who(one), id: 'AB-2624-LEASE', nonce: claimed.nonce, status: 'accepted' }, now + 3)
+  // Unchanged since now + 3; the session keeps polling, so the lease is renewed past the open limit.
+  let late = now + 3
+  while (late < now + OPEN_LIMIT_MS + 10_000) { late += 10_000; hub().act('poll', { ...as(one), receive: false }, late) }
+  assert.equal(hub().isAwaited(late), true)
+  assert.equal(hub().isAwaited(late + 14_000), true)
+  // 15 s (LEASE_MS) after the last poll the receiving program is gone.
+  assert.equal(hub().isAwaited(late + 15_001), false)
+}))
+
+test("an automatic receiver's message, an errored one and a contested connection's do not count as awaited (#2624)", () => awaitedWorld(({ hub, now, live, send, as, who, take }) => {
+  const automatic = live('codex', 'automatic-session', { unclaimed: true })
+  send('AB-2624-AUTO', automatic)
+  assert.equal(hub().isAwaited(now + 2), false)
+  hub().act('disconnect', as(automatic), now + 2)
+  const errored = live('codex', 'errored-session')
+  send('AB-2624-ERR', errored)
+  const claimed = take(errored, now + 2)
+  hub().act('receipt', { ...who(errored), id: 'AB-2624-ERR', nonce: claimed.nonce, status: 'uncertain', error: 'DELIVERY_UNCERTAIN' }, now + 3)
+  assert.equal(hub().isAwaited(now + 4), false)
+  const first = live('codex', 'contested-session')
+  send('AB-2624-CON', first)
+  assert.equal(hub().isAwaited(now + 4), true)
+  live('codex', 'contested-session')
+  assert.equal(hub().isAwaited(now + 4), false)
+}))
+
+test('a receipt that arrives after the idle exit is refused, and the next start reads the message as not confirmed (#2624)', () => startHub((hub, reopen, saved) => {
+  const now = Date.now()
+  const one = hub().act('register', { agent: 'codex', session: 'late-session', surface: 'CLI', turn: 'turn1' }, now)
+  hub().act('send', { id: 'AB-2624-LATE', target: one.id, turn: 'turn1', text: 'wait' }, now + 1)
+  const as = { connection: one.id, secret: one.secret, turn: 'turn1' }, who = { connection: one.id, secret: one.secret }
+  const claimed = hub().act('poll', as, now + 2).messages[0]
+  hub().act('receipt', { ...who, id: 'AB-2624-LATE', nonce: claimed.nonce, status: 'accepted' }, now + 3)
+  const before = saved('AB-2624-LATE')
+  hub().close()
+  assert.throws(() => hub().act('receipt', { ...who, id: 'AB-2624-LATE', nonce: claimed.nonce, status: 'acknowledged', reply: 'ACK ' + claimed.nonce }, now + 4), /MESSAGE_STORE_CLOSED/)
+  assert.deepEqual(saved('AB-2624-LATE'), before)
+  reopen()
+  const after = saved('AB-2624-LATE')
+  assert.deepEqual([after.status, after.error], ['accepted', 'DISCONNECTED'])
+}))
 
 // #1958: a call to a board that went names how the child ended and what it last wrote to stderr.
 const endOnFlag = `const flag = path.join(directory, 'end-now')

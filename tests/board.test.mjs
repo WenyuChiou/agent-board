@@ -2888,6 +2888,41 @@ test('a local board closes after 60 minutes unused by default, an explicit 0 nev
   } finally { await unlimited.close(); await standard.close(); await timed.close() }
 })
 
+// #2624: the process's own clock jumps past 60 minutes in each child, so the default limit really fires without waiting an hour; no
+// product seam. The idle interval for a 60-minute limit is 30 s, so the default server exits within about 31 s.
+test('a page server with no idle option exits once its clock passes 60 minutes with no page asking, and one started with 0 stays (#2624)', { timeout: 60_000 }, async () => {
+  const faults = mkdtempSync(join(tmpdir(), 'board-clock-'))
+  const flag = join(faults, 'jump')
+  const preload = join(faults, 'clock.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+let jump = 0
+const real = Date.now
+Date.now = () => real() + jump
+const check = setInterval(() => {
+  if (jump !== 0 || !fs.existsSync(${JSON.stringify(flag)})) return
+  jump = 3660000
+  fs.writeFileSync(${JSON.stringify(flag)} + '.' + process.pid + '.applied', '')
+}, 50)
+check.unref()
+`)
+  const env = { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+  const standard = await page('', env)
+  const unlimited = await page('', env, ['--idle-minutes', '0'])
+  const applied = () => readdirSync(faults).filter(name => name.endsWith('.applied')).length
+  try {
+    assert.equal((await standard.call('GET', '/api/ping')).json().idleMs, 3_600_000)
+    assert.equal((await unlimited.call('GET', '/api/ping')).json().idleMs, 0)
+    writeFileSync(flag, '')
+    const until = Date.now() + 10_000
+    while (applied() < 2 && Date.now() < until) await delay(50)
+    assert.equal(applied(), 2)
+    // No further request reaches the default server: it has to read its own clock and go.
+    assert.equal(await Promise.race([standard.exited, delay(45_000).then(() => 'still running')]), 0)
+    assert.equal(existsSync(standard.served), false)
+    assert.equal((await unlimited.call('GET', '/api/board')).status, 200)
+  } finally { await standard.close(); await unlimited.close(); rmSync(faults, { recursive: true, force: true }) }
+})
+
 test('the page answers only with its token and its own host, and closing it stops the server', { timeout: 30_000 }, async () => {
   const board = await page()
   try {
