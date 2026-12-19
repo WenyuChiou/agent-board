@@ -6127,6 +6127,35 @@ test('a send that ends while the board box holds newer words gives those words t
   } finally { await board.close() }
 })
 
+test('the same words typed again while their send is on its way stay in the box when the send ends (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, connected, {
+      post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    const box = dom.boxes()[0]
+    box.value = 'blue'
+    box.events.input()
+    dom.send().click()
+    await dom.flush()
+    // The person empties the box and types the same words again before the first send's answer arrives.
+    box.value = ''
+    box.events.input()
+    box.value = 'blue'
+    box.events.input()
+    answer()
+    await dom.settle()
+    assert.equal(dom.boxes()[0].value, 'blue', 'words typed again after the press stay in the box')
+    await dom.redraw(connected)
+    assert.equal(dom.boxes()[0].value, 'blue', 'the next draw keeps them')
+  } finally { await board.close() }
+})
+
 test('a reachable file error replaces the offline line and restores the previous button states', async () => {
   const board = await page(LIVE_QUESTION)
   try {

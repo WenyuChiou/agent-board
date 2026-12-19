@@ -2749,7 +2749,9 @@ const PAGE_SCRIPT = String.raw`
   // Only text equal to what was sent goes: words typed after the press, or kept across a new connection, stay (#782).
   // A card can be drawn in the board and in the detail rail: when one of its boxes keeps newer words, the other
   // boxes take those words instead of being emptied, so the next draw cannot copy an empty box over them (#1906).
-  function clearDraft(draftKey, sentText) {
+  // The same words typed again after the press are newer words too: when the card's boxes were typed in after
+  // pressedAt and hold nothing else, they stay (#2484).
+  function clearDraft(draftKey, sentText, pressedAt) {
     var detailRailEl = document.getElementById('detail-rail');
     var boxes = [];
     [board, detailRailEl].forEach(function (rootEl) {
@@ -2759,6 +2761,7 @@ const PAGE_SCRIPT = String.raw`
     });
     var kept = null;
     boxes.forEach(function (box) { if (box.value.trim() !== sentText && (kept === null || box.value.trim() !== '')) kept = box.value; });
+    if (kept === null && (draftTyped[draftKey] || 0) > pressedAt) return;
     boxes.forEach(function (box) { if (box.value.trim() === sentText) box.value = kept === null ? '' : kept; });
     if (kept !== null) pg.drafts[draftKey] = kept;
     else if (String(pg.drafts[draftKey] || '').trim() === sentText || pg.drafts[draftKey] === undefined) pg.drafts[draftKey] = '';
@@ -2864,6 +2867,9 @@ const PAGE_SCRIPT = String.raw`
   var MAX_REPLY = ${MAX_REPLY};
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.
   // extras.onCancel adds a Cancel button; extras.onDone(text) runs once the text was sent or copied.
+  // When each card's reply box was last typed in, by a count that also marks each press (#2484).
+  var draftTyped = Object.create(null);
+  var typedCount = 0;
   function replyBox(key, placeholder, mode, agent, where, isSending, session, asked, fp, delivery, extras) {
     var done = extras && extras.onDone;
     var box = el('div', 'composer');
@@ -2877,6 +2883,7 @@ const PAGE_SCRIPT = String.raw`
     // changes them, and the person's text stays; a send reads the connection that is drawn at that moment (#782).
     input.setAttribute('data-key', [key, session || '', asked || ''].join('\u0001'));
     var draftKey = input.getAttribute('data-key');
+    input.addEventListener('input', function () { draftTyped[draftKey] = ++typedCount; });
     // The card's route, from its receiver's record, says what the button is called and whether Copy sits beside it:
     // a route that waits for a turn or for the chat to open keeps Copy, one that goes in now, at a step's end,
     // or runs in the background does not.
@@ -2892,8 +2899,9 @@ const PAGE_SCRIPT = String.raw`
         if (size > MAX_REPLY) { say(w('replyTooLong', size, MAX_REPLY), 'alert', key); return; }
         // The same text goes again through the same path; the box keeps it until it was sent.
         var run = function () {
+          var pressedAt = ++typedCount;
           var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go);
-          return sent.then(function (ok) { if (ok) { clearDraft(draftKey, text); if (done) done(text); } return ok; });
+          return sent.then(function (ok) { if (ok) { clearDraft(draftKey, text, pressedAt); if (done) done(text); } return ok; });
         };
         sentLast[key] = { text: text, again: run };
         run();
