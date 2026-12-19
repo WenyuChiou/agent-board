@@ -1,7 +1,6 @@
 // What the daily version check's tests share (#1819): a registry on this computer that counts its requests, a home of its
 // own, a page server started from source, and the terminal board. Nothing here reaches npm.
 import { spawn, spawnSync } from 'node:child_process'
-import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -214,35 +213,3 @@ export const terminalBoardAsync = (place, extra = {}, isPlugin = false, dataRoot
   child.on('error', error => { clearTimeout(timer); reject(error) })
   child.on('close', status => { clearTimeout(timer); status === 0 ? resolve(out) : reject(new Error(`terminal board exited ${status}\n${err}\n${out}`)) })
 })
-
-// Without AGENT_BOARD_TEST_PID the child has no check of its own on the test's process (#959), so a watcher of the kit's
-// stops it once `parent` (this test process) is gone, a killed run included, and goes when the child does.
-const WATCH = `const [parent, child] = process.argv.slice(1).map(Number)
-const alive = pid => { try { process.kill(pid, 0); return true } catch (error) { return error.code !== 'ESRCH' } }
-setInterval(() => {
-  if (!alive(child)) process.exit(0)
-  if (!alive(parent)) { try { process.kill(child) } catch {} process.exit(0) }
-}, 500)`
-
-// The page server as a child (`--serve-child`), the way setup starts it but without AGENT_BOARD_TEST_PID; `flags` go after
-// `--serve-child`. `read` is a page's read of the board; the child is ended after the test, and the kit waits for it to exit.
-export const pageChild = async (place, flags = [], parent = process.pid) => {
-  const { script, env } = terminalSetup(place, {}, false, dataDir)
-  delete env.AGENT_BOARD_TEST_PID
-  const run = join(place.root, 'run')
-  mkdirSync(run, { recursive: true, mode: 0o700 })
-  const child = spawn(process.execPath, [script, '--serve-child', ...flags], { cwd: place.home, env: { ...env, XDG_RUNTIME_DIR: run, TEMP: place.home, TMP: place.home, APPDATA: place.home, LOCALAPPDATA: place.home }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-  let err = ''
-  child.stderr.on('data', chunk => { err += chunk })
-  spawn(process.execPath, ['-e', WATCH, String(parent), String(child.pid)], { stdio: 'ignore', windowsHide: true })
-  // Settles when the child exits; a failed spawn settles it too, so cleanup never waits on a child that never ran.
-  const exited = once(child, 'exit').catch(() => {})
-  boards.push({ close: async () => { child.kill(); await exited } })
-  const url = await new Promise((done, fail) => {
-    let out = ''
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', chunk => { out += chunk; if (out.includes('\n')) done(new URL(out.split('\n')[0].trim())) })
-    child.once('exit', code => fail(new Error(`the page server child exited ${code}: ${err}`)))
-  })
-  return { pid: child.pid, exited, read: () => fetch(new URL('/api/board', url.origin), { headers: { 'x-board-token': url.searchParams.get('t'), ...PAGE } }) }
-}

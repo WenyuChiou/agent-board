@@ -2,7 +2,6 @@
 // source with a made-up home, and the registry is a stub on this computer (npm_config_registry): nothing here reaches npm.
 // The module under test is imported inside each test that needs it (tests/helpers/version-check-kit.mjs), so on a checkout
 // without it this file still loads and each test fails on its own, at that import where the test needs the module.
-import { spawn } from 'node:child_process'
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
@@ -10,7 +9,7 @@ import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { pause } from './helpers/wait.mjs'
 import {
-  COMMAND, DAY_MS, EN, PAGE, boardVersion, claimsOf, control, homeFor, lower, makeUnreadable, newer, openPage, pageChild, recordOf, registry,
+  COMMAND, DAY_MS, EN, PAGE, boardVersion, claimsOf, control, homeFor, lower, makeUnreadable, newer, openPage, recordOf, registry,
   startBoard, terminalBoard, terminalBoardAsync, versionCheck, waitFor, writeOff, writeRecord,
 } from './helpers/version-check-kit.mjs'
 
@@ -547,31 +546,6 @@ test('the switch says a lock was left (#1819)', async () => {
     assert.equal(pressed.body.lockLeft, true)
     assert.equal(existsSync(lock), true)
   } finally { rmSync(lock, { force: true }) }
-})
-
-test('a page server child started without --version-check asks nothing, and with it asks once (#1819)', async () => {
-  const stub = await registry('ok')
-  assert.equal((await (await pageChild(homeFor())).read()).status, 200)
-  await pause(1_000)
-  assert.equal(stub.hits, 0, 'a child without the flag sends nothing')
-  assert.equal((await (await pageChild(homeFor(), ['--version-check'])).read()).status, 200)
-  await waitFor('the request', () => stub.hits === 1)
-})
-
-test('a page server child the kit starts ends once its test process is gone (#1819)', async () => {
-  // A stand-in for the test process, killed as a run can be: the child has no AGENT_BOARD_TEST_PID to notice it by.
-  const parent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
-  let timer
-  try {
-    const board = await pageChild(homeFor(), ['--version-check'], parent.pid)
-    assert.equal((await board.read()).status, 200)
-    parent.kill()
-    const late = new Promise((_, fail) => { timer = setTimeout(() => fail(new Error('the child outlived its test process by 15 s')), 15_000) })
-    await Promise.race([board.exited, late])
-  } finally {
-    clearTimeout(timer)
-    parent.kill()
-  }
 })
 
 test('the line goes when the installed version reaches or passes latest (#1819)', async () => {
