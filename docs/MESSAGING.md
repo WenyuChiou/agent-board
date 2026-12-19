@@ -437,8 +437,8 @@ disconnects its receivers; they must reconnect explicitly to the new board URL. 
 only the browser tab leaves the local service and receivers running. Local idle shutdown
 is 60 minutes with no page asking by default; `--idle-minutes 30` sets another time and
 `--idle-minutes 0` disables it. The board counts as in use, and does not close, while a
-delivery is under way, an Antigravity hold is live, or a message is still open (for at most
-30 minutes after its last change). The LAN listener's separate timeout
+delivery is under way or a message a connected session has yet to take or acknowledge is
+waiting (it stops counting 15 seconds after that session stops polling). The LAN listener's separate timeout
 is unchanged. Receiver traffic under `/api/messages/*` does not refresh either page's
 activity timer, so polling cannot prevent an idle shutdown.
 
