@@ -125,10 +125,11 @@ export const createMcpServer = (o: Options) => {
           if (level !== 'leased') throw new Error('NO_LEASE')
           return reply(toolResult(await access('mailbox-ack', { agent, session, id: args.id, nonce: args.nonce, reply: `ACK ${args.nonce}${args.summary ? ` ${args.summary}` : ''}` }, now)))
         }
-        // The claim is named, so a reply the host never got can hand it back (#1636).
-        const ref = randomBytes(6).toString('hex')
-        const result = await access('mailbox-turn', { ...binding(), ref, ...(level === 'leased' ? {} : { isRestricted: true }) }, now), message = result.message as Message | null
-        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access('mailbox-accept', { agent, session, id: message.id, nonce: message.nonce, ...(level === 'leased' ? { awaitsAck: true } : {}) }, now) : undefined, message ? () => access('mailbox-release', { agent, session, ref }, Date.now()) : undefined)
+        // The claim is named, so a reply the host never got can hand it back (#1636). An OpenCode session's named claims follow
+        // its plugin's wake rules (#724), which let an unmarked one be taken again at once, so its MCP claim stays unnamed.
+        const ref = agent === 'opencode' ? undefined : randomBytes(6).toString('hex')
+        const result = await access('mailbox-turn', { ...binding(), ...(ref === undefined ? {} : { ref }), ...(level === 'leased' ? {} : { isRestricted: true }) }, now), message = result.message as Message | null
+        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access('mailbox-accept', { agent, session, id: message.id, nonce: message.nonce, ...(level === 'leased' ? { awaitsAck: true } : {}) }, now) : undefined, message && ref !== undefined ? () => access('mailbox-release', { agent, session, ref }, Date.now()) : undefined)
       } catch (error) {
         const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'BOARD_NOT_RUNNING'
         if (code === 'CONTESTED' && name !== 'board_send') {
