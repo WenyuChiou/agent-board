@@ -9,7 +9,7 @@ import { settingsAgentState } from '../hooks/settings-agents'
 import type { SettingsAgentRow } from '../hooks/settings-agents'
 import { findProgram } from './child-start.mjs'
 import { discoverCodexBinary } from './codex-host'
-import { runCodexLocal, setupFailure } from './codex-local'
+import { homeShown, runCodexLocal, setupFailure } from './codex-local'
 import type { LocalPlan } from './codex-local'
 import { ConnectTransaction } from './connect-transaction'
 import { discoverSetupAgents, hasBoardPlugin, isBoardPluginDisabled, retiredAgents, setupAgents, setupRecordChanges } from './setup-discovery.mjs'
@@ -137,7 +137,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const state = settingsAgentState(isSetUp, onBoard.has(agent), agent === 'codex' && hooksTrusted === false, snapshot.found.has(agent), o.words())
       if (isSetUp && agent === 'codex' && hooksTrusted === 'unknown') state.state = o.words().localSummary.trustUnknown
       const name = o.words().agentNames[agent] ?? agent
-      const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json` }), agent, o.words()).message
+      const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? o.words().settingsAgentConnector(name)
         : isSetUp && (agent === 'claude' || setUp.size === 1) ? refusal(agent) : undefined
       return { agent, name, ...state, ...(note === undefined ? {} : { note }) }
