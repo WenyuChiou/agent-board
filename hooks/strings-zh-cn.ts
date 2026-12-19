@@ -1012,6 +1012,7 @@ export const ZH_CN: Strings = {
   settingsNotifications: '通知',
   settingsApprovals: '看板批准',
   settingsVersionCheck: '检查新版本',
+  versionSwitchNoSecret: '这个网页不能更改这项设置：请用看板命令（agent-board）打开看板，再在这里切换。',
   versionSwitchFailed: '无法切换版本检查：检查看板文件夹权限或标记文件，再试一次。',
   settingsOn: '开启',
   settingsOff: '关闭',

@@ -1387,7 +1387,7 @@ export const startServer = (o: ServeOptions): void => {
       loadedAt = 0
       return json(res, 200, {})
     }
-    if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
+    if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/version-check/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
       // Never from the page on the network.
       if (isLan) return json(res, 403, {})
       const now = Date.now()
@@ -1529,11 +1529,20 @@ export const startServer = (o: ServeOptions): void => {
       const secret = secretOf(req.headers, now)
       if (secret === '') {
         // The switch is drawn on every local page, so one that holds no secret asks for a keyed page.
-        if (url.pathname === '/api/approvals/switch' && !isApprovalOff) {
+        if ((url.pathname === '/api/approvals/switch' || url.pathname === '/api/version-check/switch') && !isApprovalOff) {
           isSwitchWanted = true
-          return json(res, 403, { note: o.s.approvalSwitchNoSecret })
+          return json(res, 403, { note: url.pathname === '/api/approvals/switch' ? o.s.approvalSwitchNoSecret : o.s.versionSwitchNoSecret })
         }
         return json(res, 403, { note: isApprovalOff ? o.s.approvalOff : o.s.approvalNoSecret })
+      }
+      if (url.pathname === '/api/version-check/switch') {
+        if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
+        if (typeof body.enabled !== 'boolean') return json(res, 400, {})
+        const isDone = o.addressFile !== undefined && (body.enabled ? removeOffMarker(o.addressFile, versionCheckOffFile) : writeOffMarker(o.addressFile, new Date(clockNow()).toISOString(), versionCheckOffFile))
+        if (!isDone) return json(res, 409, { note: o.s.versionSwitchFailed })
+        // Turned on again, the day's check runs now rather than at the next hour.
+        if (body.enabled && o.versionCheck === true && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow)
+        return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) })
       }
       if (url.pathname === '/api/approvals/switch') {
         // A switch that failed leaves the marker as the hook reads it: if it is there, the hook is off, so the board is too.
@@ -1740,16 +1749,6 @@ export const startServer = (o: ServeOptions): void => {
         if (saved.result !== 'ok') return json(res, 409, { note: saved.result === 'unsafe' ? o.s.barStyleUnsafe : o.s.barStyleUnreadable })
         const note = saved.lockLeft === undefined ? undefined : o.s.settingsLockLeft(isLan ? basename(saved.lockLeft) : saved.lockLeft)
         return json(res, 200, { style, ...(note === undefined ? {} : { note }) })
-      }
-      if (url.pathname === '/api/version-check/switch') {
-        // Like the other Settings, it needs the board's token only, not an approvals key; the page on the network has no switch.
-        if (isLan) return json(res, 403, {})
-        if (typeof body.enabled !== 'boolean') return json(res, 400, {})
-        const isDone = o.addressFile !== undefined && (body.enabled ? removeOffMarker(o.addressFile, versionCheckOffFile) : writeOffMarker(o.addressFile, new Date(clockNow()).toISOString(), versionCheckOffFile))
-        if (!isDone) return json(res, 409, { note: o.s.versionSwitchFailed })
-        // Turned on again, the day's check runs now rather than at the next hour.
-        if (body.enabled && o.versionCheck === true && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow)
-        return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) })
       }
       if (url.pathname === '/api/language') {
         const lang = body.lang

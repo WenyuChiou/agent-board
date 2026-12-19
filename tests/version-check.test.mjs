@@ -583,17 +583,13 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
   assert.equal(terminalBoard(place).includes(COMMAND), false, 'a record that does not parse gives no line and no error')
 })
 
-test('the version-check switch works from a page of the computer with the board token alone, writes and removes the marker, and refuses a non-boolean', async () => {
+test('the version-check switch needs the page secret, writes and removes the marker, and refuses a non-boolean', async () => {
   await registry('ok', lower)
   const place = homeFor()
   const board = await startBoard(place)
-  // A page opened from its address by hand (`--no-open`) holds no approvals key: like the other Settings, the switch needs none.
   const bare = await board.call('/api/version-check/switch', { enabled: false }, { origin: board.origin, 'x-board-page': 'p-synthetic' })
-  assert.equal(bare.status, 200)
-  assert.equal(bare.body.isOff, true)
-  assert.equal(existsSync(place.off), true)
-  const back = await board.call('/api/version-check/switch', { enabled: true }, { origin: board.origin, 'x-board-page': 'p-synthetic' })
-  assert.equal(back.body.isOff, false)
+  assert.equal(bare.status, 403)
+  assert.equal(bare.body.note, EN.versionSwitchNoSecret)
   assert.equal(existsSync(place.off), false)
   const headers = await openPage(board)
   assert.equal((await board.call('/api/version-check/switch', { enabled: 'no' }, headers)).status, 400)

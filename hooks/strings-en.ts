@@ -1020,6 +1020,7 @@ export const EN: Strings = {
   settingsNotifications: 'Notifications',
   settingsApprovals: 'Approvals on the board',
   settingsVersionCheck: 'Check for new versions',
+  versionSwitchNoSecret: "This page can't change this setting: open the board with its command (agent-board), then switch here.",
   versionSwitchFailed: 'Could not switch the version check: check the board folder and marker file, then try again.',
   settingsOn: 'On',
   settingsOff: 'Off',
