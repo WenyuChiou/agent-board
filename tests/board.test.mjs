@@ -11055,7 +11055,7 @@ const tornOpen2625 = tornFs2625.openSync
 tornFs2625.openSync = (file, ...args) => {
   const flag2625 = globalThis.AGENT_BOARD.path + '.torn'
   const target2625 = tornFs2625.existsSync(flag2625) ? tornFs2625.readFileSync(flag2625, 'utf8') : ''
-  if (target2625 !== '' && String(file).startsWith(target2625) && typeof args[0] === 'string' && args[0].startsWith('w') && !tornFs2625.existsSync(target2625)) tornFs2625.writeFileSync(target2625, '{"version":1,"kind":"retir')
+  if (target2625 !== '' && String(file).startsWith(target2625) && typeof args[0] === 'string' && args[0].startsWith('w') && !tornFs2625.existsSync(target2625)) { tornFs2625.writeFileSync(target2625, '{"version":1,"kind":"retir'); tornFs2625.writeFileSync(globalThis.AGENT_BOARD.path + '.torn-hit', '') }
   return tornOpen2625(file, ...args)
 }
 tornSync2625()
@@ -11066,6 +11066,7 @@ test('a page replaces a torn retirement proof and retires its question (#2625)',
     writeFileSync(board.path + '.torn', proof)
     tick()
     await board.call('GET', '/api/board')
+    assert.ok(existsSync(board.path + '.torn-hit'), 'the cut-short copy was at the proof name before the board wrote it')
     assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')
     assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger')
   })

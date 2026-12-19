@@ -1154,8 +1154,7 @@ test('two --fix runs move an abandoned question gate aside once (#2625)', { time
     const results = (await Promise.all([start(), start()])).map(result => fixJson(result, 0))
     assert.deepEqual(results.map(result => plannedGates(result).length), [1, 1])
     const gateStatuses = results.map(result => result.repairs.results.find(entry => entry.file.startsWith(GATE_NAME))?.status)
-    assert.ok(gateStatuses.includes('moved'), `one run moves the gate: ${gateStatuses}`)
-    assert.ok(gateStatuses.some(status => status === 'gone' || status === 'inUse'), `the other run finds it gone: ${gateStatuses}`)
+    assert.deepEqual([...gateStatuses].sort(), ['gone', 'moved'], `one run moves the gate and the other finds it gone: ${gateStatuses}`)
     assert.deepEqual(asideBytes(gate), [bytes])
   } finally {
     await Promise.all(started.filter(child => child.exitCode === null && child.signalCode === null).map(child => {
@@ -1215,7 +1214,8 @@ test('--fix does not touch a torn question proof while the question lock is held
   assert.notEqual(result.status, 0, 'a proof that could not be repaired is not a clean run')
   const parsed = JSON.parse(result.stdout)
   const entry = parsed.repairs.results.find(one => one.file.startsWith('progress-questions-retired-'))
-  assert.ok(entry && entry.status !== 'moved' && entry.status !== 'gone', `the proof is reported busy: ${JSON.stringify(entry)}`)
+  assert.equal(entry?.status, 'failed', `the proof is reported as not repaired: ${JSON.stringify(entry)}`)
+  assert.equal(entry.cause, 'The file is busy', 'the cause names the held question lock')
   assert.deepEqual(readFileSync(proof), torn)
   assert.deepEqual(asides(proof), [])
   assert.equal(readFileSync(lock, 'utf8'), held)
