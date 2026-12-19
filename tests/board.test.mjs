@@ -6224,6 +6224,47 @@ test('a box emptied while its send is on its way stays empty when the send ends,
   } finally { await board.close() }
 })
 
+test('a later send of the same words that the board refuses leaves the words typed again after an earlier send in the box (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const sending = { ...model, asks: [{ ...model.asks[0], send: 'send' }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    let sends = 0
+    const dom = await pageDom(html, sending, {
+      post: async request => {
+        if (request.path !== '/api/act') return { ok: true, json: async () => ({ ok: true, note: '' }) }
+        sends += 1
+        // The first send goes once the test lets it; the second is refused at once.
+        if (sends === 1) { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic sent' }) } }
+        return { ok: true, json: async () => ({ ok: false, note: 'Synthetic refused' }) }
+      },
+    })
+    const box = dom.boxes()[0]
+    box.value = 'blue'
+    box.events.input?.()
+    dom.send().click()
+    await dom.flush()
+    // The person types the same words again while the first send is on its way, and sends them again from the card's
+    // other place (the detail rail draws its own button for the same box); the board refuses that send.
+    box.value = ''
+    box.events.input?.()
+    box.value = 'blue'
+    box.events.input?.()
+    dom.send().disabled = false
+    dom.send().click()
+    await dom.flush()
+    answer()
+    await dom.settle()
+    assert.equal(sends, 2, 'both presses reached the board')
+    assert.equal(dom.boxes()[0].value, 'blue', 'a refused send does not count as sending the words typed again')
+    await dom.redraw(sending)
+    assert.equal(dom.boxes()[0].value, 'blue', 'the next draw keeps them')
+  } finally { await board.close() }
+})
+
 test('a reachable file error replaces the offline line and restores the previous button states', async () => {
   const board = await page(LIVE_QUESTION)
   try {
