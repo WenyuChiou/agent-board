@@ -6706,6 +6706,26 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
   assert.ok(!quiet.stdout.includes(EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')), quiet.stdout)
 }))
 
+// A CODEX_HOME so long that the socket path in it is longer than the system allows: the real proxy (codex-cli 0.177.3) ends at
+// once with "path must be shorter than SUN_LEN" and no system error. No service can listen on such a path, so the doctor says
+// only that the installed Codex is new enough, as with no service, and gives no restart advice (#2577).
+test('a Codex proxy whose socket path is too long reads as no Codex service running, with no restart advice (#2577)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
+  assert.ok(mockServerScript.includes(noServiceProxy))
+  writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+  f.save(executable, mockServerScript.replace(noServiceProxy, proxyFails('path must be shorter than SUN_LEN')))
+  const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion, JSON.parse(json.stdout).daemonAbsent], ['0.172.0', undefined, true], json.stdout)
+  const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', 'en'])
+  assert.ok(plain.stdout.split('\n').includes(EN.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
+  assert.ok(!plain.stdout.includes(EN.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), plain.stdout)
+  // The same words after a system error are not taken as too long a path: that error decides, as before.
+  f.save(executable, mockServerScript.replace(noServiceProxy, proxyFails('path must be shorter than SUN_LEN (os error 999)')))
+  assert.equal(JSON.parse(f.command(['--codex-doctor', '--codex-bin', executable, '--json']).stdout).daemonAbsent, undefined)
+}))
+
 // A Codex service that runs but cannot be read (its proxy stays up and never answers) may still be an old one, so an updated
 // program is not called current outright, and the restart advice stays (codex_915). This is the case #2541 left as it was.
 test('a running Codex service whose version cannot be read keeps the restart advice (#2541)', () => fixture(f => {
