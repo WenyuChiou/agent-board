@@ -2461,7 +2461,7 @@
     "tests/runtime-folder.test.mjs": 2269,
     "tests/same-release-page-reuse.test.mjs": 25007,
     "tests/script-digest.test.mjs": 32000,
-    "tests/serve-model.test.mjs": 20000,
+    "tests/serve-model.test.mjs": 45300,
     "tests/serve-opener-front.test.mjs": 21500,
     "tests/serve-opener.test.mjs": 18812,
     "tests/serve-watch.test.mjs": 57806,
