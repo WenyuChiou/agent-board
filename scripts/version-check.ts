@@ -48,6 +48,8 @@ export const recordState = (file: string, now: number): 'absent' | 'blocked' | V
   try {
     const stat = lstatSync(record)
     if (!stat.isFile()) return 'blocked'
+    // Readable first: a file too big to be ours is replaced only when it can be read.
+    try { closeSync(openSync(record, 'r')) } catch { return 'blocked' }
     if (stat.size > RECORD_MAX) return 'absent'
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'blocked'
@@ -134,6 +136,8 @@ const removeOldClaims = (file: string, minute: number): void => {
 export const takeClaim = (file: string, now: number, between?: () => void): string | null => {
   const minute = Math.floor(now / CLAIM_MS)
   const own = claimFile(file, minute)
+  // Windows makes the file a dangling link points to, so anything already at the name is another server's.
+  if (process.platform === 'win32' && isThere(own)) return null
   try {
     closeSync(openSync(own, 'wx', 0o600))
   } catch {
@@ -179,7 +183,8 @@ export const checkVersion = async (file: string, now: () => number = Date.now, i
     if (before === 'blocked' || isFresh(before, now())) return
     const at = now()
     const earlier = before === 'absent' ? undefined : before.latest
-    if (!writeRecord(file, at, earlier)) return
+    // The choice is read last, right before the day is spent: one saved off while the claim was taken sends nothing.
+    if (isOff() || !writeRecord(file, at, earlier)) return
     const answer = await askNpm()
     if (answer === null || isOff()) return
     writeRecord(file, at, answer)
