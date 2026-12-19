@@ -239,12 +239,18 @@ const assertCodexDeclWithWorker = (label, expectedDecl, actualDecl) => {
 }
 
 // #2473: the OpenCode plugin logs a failed open, take or end of its mailbox as MAILBOX_UNREACHABLE, where 0.25.1 logged
-// MAILBOX_FAILED; with those three codes put back, the plugin is 0.25.1's.
+// MAILBOX_FAILED. 0.25.1's text with exactly those three lines changed is the expected plugin, so a code changed at any
+// other place, or one of the three left as it was, still fails.
+const openCodeMailboxSites = ['isOpenFailing = true; hookError(', 'isTakeFailing = true; hookError(', 'if (round === 0) hookError(']
 const assertOpenCodeDeclWithMailboxCode = (label, expectedDecl, actualDecl) => {
-  const text = actualDecl.text
-  assert.equal(typeof text, 'string', `${label}: the OpenCode plugin was written`)
-  assert.equal(text.split("hookError('MAILBOX_UNREACHABLE')").length - 1, 3, `${label}: the open, take and end failures log MAILBOX_UNREACHABLE`)
-  assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, text: text.replaceAll("hookError('MAILBOX_UNREACHABLE')", "hookError('MAILBOX_FAILED')") })
+  assert.equal(typeof expectedDecl.text, 'string', `${label}: 0.25.1 wrote the OpenCode plugin`)
+  let text = expectedDecl.text
+  for (const site of openCodeMailboxSites) {
+    const before = `${site}'MAILBOX_FAILED')`
+    assert.equal(text.split(before).length - 1, 1, `${label}: 0.25.1's plugin logs MAILBOX_FAILED once at ${site}`)
+    text = text.replace(before, `${site}'MAILBOX_UNREACHABLE')`)
+  }
+  assertDeclarationsEqual(label, { ...expectedDecl, text }, actualDecl)
 }
 
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
