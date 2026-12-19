@@ -1,6 +1,6 @@
 // Page servers started together send one request to npm (#1819). A server says it is asking with a claim file named for the
-// minute it made it in, so nobody ever removes another server's claim and a claim left by a server that died stops the
-// others for two minutes at most. The tests place a second server between the steps of the first (the `between` step of
+// minute it made it in; a claim left by a server that died stops the others for two minutes at most, and the next server to
+// take a claim removes any claim two or more minutes old, whoever made it. The tests place a second server between the steps of the first (the `between` step of
 // `takeClaim`), which a pause and a count cannot do.
 import { existsSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'

@@ -1,7 +1,8 @@
 // The page server asks npm once a day and the page shows one line with the update command (#1819). The server runs from
 // source with a made-up home, and the registry is a stub on this computer (npm_config_registry): nothing here reaches npm.
 // The module under test is imported inside each test that needs it (tests/helpers/version-check-kit.mjs), so on a checkout
-// without it this file still loads and each test fails on its own assertion.
+// without it this file still loads and each test fails on its own, at that import where the test needs the module.
+import { spawn } from 'node:child_process'
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
@@ -555,6 +556,22 @@ test('a page server child started without --version-check asks nothing, and with
   assert.equal(stub.hits, 0, 'a child without the flag sends nothing')
   assert.equal((await (await pageChild(homeFor(), ['--version-check'])).read()).status, 200)
   await waitFor('the request', () => stub.hits === 1)
+})
+
+test('a page server child the kit starts ends once its test process is gone (#1819)', async () => {
+  // A stand-in for the test process, killed as a run can be: the child has no AGENT_BOARD_TEST_PID to notice it by.
+  const parent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  let timer
+  try {
+    const board = await pageChild(homeFor(), ['--version-check'], parent.pid)
+    assert.equal((await board.read()).status, 200)
+    parent.kill()
+    const late = new Promise((_, fail) => { timer = setTimeout(() => fail(new Error('the child outlived its test process by 15 s')), 15_000) })
+    await Promise.race([board.exited, late])
+  } finally {
+    clearTimeout(timer)
+    parent.kill()
+  }
 })
 
 test('the line goes when the installed version reaches or passes latest (#1819)', async () => {
