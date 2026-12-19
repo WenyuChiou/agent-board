@@ -10935,13 +10935,14 @@ test('a page keeps a waiting question until its retirement proof is written', { 
   const fault = `
 import faultFs2067 from 'node:fs'
 import { syncBuiltinESMExports as syncFault2067 } from 'node:module'
-const originalOpen2067 = faultFs2067.openSync
-faultFs2067.openSync = (file, ...args) => {
-  if (String(file).includes('-questions-retired-') && args[0] === 'wx' && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(file)) {
-    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(file))
+const originalRename2067 = faultFs2067.renameSync
+// A proof is published by renaming a finished temporary file onto its name (#2625), so the refusal is the rename's.
+faultFs2067.renameSync = (from, to, ...args) => {
+  if (String(to).includes('-questions-retired-') && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(to)) {
+    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(to))
     throw Object.assign(new Error('synthetic proof refusal'), { code: 'EACCES' })
   }
-  return originalOpen2067(file, ...args)
+  return originalRename2067(from, to, ...args)
 }
 syncFault2067()
 `
@@ -10979,9 +10980,9 @@ syncFault2067()
   const end = BOARD_SCRIPT.indexOf('var isCutSettledAt =', start)
   assert.ok(start >= 0 && end > start, 'the mutation targets the bundled proof writer')
   const writer = BOARD_SCRIPT.slice(start, end)
-  const needle = 'if (error?.code !== "EEXIST")\n      throw fileError(file, error);'
+  const needle = 'throw fileError(file, error);\n    }\n  }\n  const stamp = isWritten'
   assert.ok(writer.includes(needle), 'the mutation found the proof error propagation')
-  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'if (error?.code !== "EEXIST") { pendingQuestionProofs.delete(file); return; }') + BOARD_SCRIPT.slice(end)
+  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'pendingQuestionProofs.delete(file); return;\n    }\n  }\n  const stamp = isWritten') + BOARD_SCRIPT.slice(end)
   await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
 })
 
@@ -10996,7 +10997,7 @@ const log2625 = line => faultFs2625.appendFileSync(logFile2625, line + '\\n')
 const open2625 = faultFs2625.openSync
 const rename2625 = faultFs2625.renameSync
 faultFs2625.openSync = (file, ...args) => {
-  if (String(file).includes('-questions-retired-') && typeof args[0] === 'string' && /[wa+]/.test(args[0])) log2625('open ' + args[0] + ' ' + String(file))
+  if (String(file).includes('-questions-retired-') && String(file).endsWith('.json') && typeof args[0] === 'string' && /[wa+]/.test(args[0])) log2625('open ' + args[0] + ' ' + String(file))
   return open2625(file, ...args)
 }
 faultFs2625.renameSync = (from, to, ...args) => {
@@ -11043,9 +11044,26 @@ test('a question proof is published by a rename, never opened at its own name (#
   })
 })
 
+// A board that still writes a proof in place can leave a cut-short copy at the name just before this board's write.
+// (A torn proof already there when a view starts is another case: the read of the proofs refuses it and a hide is
+// refused, as `a restarted served board applies immutable retirement evidence…` pins.) The preload makes that copy
+// appear at the first write-mode open of the flagged proof, or of a file under its name.
+const tornProofAppears = `
+import tornFs2625 from 'node:fs'
+import { syncBuiltinESMExports as tornSync2625 } from 'node:module'
+const tornOpen2625 = tornFs2625.openSync
+tornFs2625.openSync = (file, ...args) => {
+  const flag2625 = globalThis.AGENT_BOARD.path + '.torn'
+  const target2625 = tornFs2625.existsSync(flag2625) ? tornFs2625.readFileSync(flag2625, 'utf8') : ''
+  if (target2625 !== '' && String(file).startsWith(target2625) && typeof args[0] === 'string' && args[0].startsWith('w') && !tornFs2625.existsSync(target2625)) tornFs2625.writeFileSync(target2625, '{"version":1,"kind":"retir')
+  return tornOpen2625(file, ...args)
+}
+tornSync2625()
+`
+
 test('a page replaces a torn retirement proof and retires its question (#2625)', { timeout: 60_000 }, async () => {
-  await withTickableQuestion('', async ({ board, hash, proof, ledger, tick }) => {
-    writeFileSync(proof, '{"version":1,"kind":"retir')
+  await withTickableQuestion(tornProofAppears, async ({ board, hash, proof, ledger, tick }) => {
+    writeFileSync(board.path + '.torn', proof)
     tick()
     await board.call('GET', '/api/board')
     assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')

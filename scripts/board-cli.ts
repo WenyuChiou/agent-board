@@ -752,6 +752,11 @@ const pendingQuestionCaptures = new Map<string, QuestionCapture>()
 // ~2 ms here and ~50 ms there.
 const QUESTION_CAPTURE_FLUSH_PER_TICK = 5
 const QUESTION_CAPTURE_LOCK_RETRY_MS = 100
+// A lock that stays busy is asked again after twice the last wait, up to this one, so a page whose lock is stuck does
+// not wake ten times a second for as long as it lives (#2625). Kept small: a queued capture can be the only copy of a
+// record a stale replay dropped (#921). A tick that lands a file, or an empty queue, starts the wait over.
+const QUESTION_CAPTURE_LOCK_RETRY_MAX_MS = 2000
+let questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
 let questionCaptureFlushScheduled = false
 let questionCaptureRetryTimer: ReturnType<typeof setTimeout> | null = null
 let loggedCaptureLockBusy = false
@@ -762,10 +767,12 @@ const clearQuestionCaptureRetry = (): void => {
 }
 const scheduleQuestionCaptureRetry = (): void => {
   if (questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
+  const wait = questionCaptureRetryMs
+  questionCaptureRetryMs = Math.min(wait * 2, QUESTION_CAPTURE_LOCK_RETRY_MAX_MS)
   const timer = setTimeout(() => {
     questionCaptureRetryTimer = null
     flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
-  }, QUESTION_CAPTURE_LOCK_RETRY_MS)
+  }, wait)
   timer.unref()
   questionCaptureRetryTimer = timer
 }
@@ -804,7 +811,8 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let landed = 0
   let hitLockBusy = false
   const bounds = isBackground ? { waitMs: 0 } : {}
-  for (const [key, capture] of [...pendingQuestionCaptures]) {
+  // The queue is walked in place: a blocked tick reads its first entry and stops, so it never copies a queue of hundreds (#2625).
+  for (const [key, capture] of pendingQuestionCaptures) {
     if (attempted >= budget) break
     attempted += 1
     try {
@@ -825,6 +833,7 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
     pendingQuestionCaptures.delete(key)
     landed += 1
   }
+  if (landed > 0 || pendingQuestionCaptures.size === 0) questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
   if (pendingQuestionCaptures.size === 0) {
     clearQuestionCaptureRetry()
     loggedCaptureLockBusy = false
@@ -849,15 +858,23 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
 const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
-  const text = questionProofJson(kind, hash)
+  // A whole proof is left as it is. Anything else at its name (nothing, or a copy a crash cut short) is replaced by a
+  // finished temporary file renamed over it, so no reader sees half a proof and a torn one cannot stay (#2625). The
+  // caller holds the question files lock, so no other writer is in this step. The temp name ends in .tmp, so no proof or
+  // capture reader takes it for a file of its own.
   let isWritten = false
-  try {
-    const fd = openSync(file, 'wx', 0o600)
-    try { writeFileSync(fd, text) } finally { closeSync(fd) }
-    writes += 1
-    isWritten = true
-  } catch (error) {
-    if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
+  if (!isQuestionProof(read(file), kind, hash)) {
+    const temp = `${file}.${process.pid}-${randomUUID()}.tmp`
+    try {
+      const fd = openSync(temp, 'wx', 0o600)
+      try { writeFileSync(fd, questionProofJson(kind, hash)) } finally { closeSync(fd) }
+      renameSync(temp, file)
+      writes += 1
+      isWritten = true
+    } catch (error) {
+      try { unlinkSync(temp) } catch {}
+      throw fileError(file, error)
+    }
   }
   const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })

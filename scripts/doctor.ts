@@ -3,7 +3,8 @@ import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { isSharedLockAging, isSharedLockHalfWritten, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
-import { isTornLedger, questionsPath } from '../hooks/questions'
+import { isQuestionProof, isTornLedger, questionProofOf, questionsPath } from '../hooks/questions'
+import { questionFilesLockPath } from './question-prune'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
 
@@ -25,7 +26,7 @@ export type Context = {
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'older' | 'busy' | 'unknown'; version?: string }>
   versions: Versions
 }
-export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER'
+export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER' | 'QUESTION_PROOF_TORN'
 export type RepairTarget = { code: RepairCode; file: string }
 const agents = [...setupAgents, ...retiredAgents, 'claude']
 const versionOf = (value: unknown): string | undefined => typeof value === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value) ? value : undefined
@@ -266,6 +267,14 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       ...fs.list(join(c.home, '.agent-board')).filter(name => /^hook-errors\.log\.\d+\.tmp$/.test(name)).map(name => join(c.home, '.agent-board', name)),
       ...fs.list(join(dir, 'progress-inbox')).filter(name => name.endsWith('.tmp')).map(name => join(dir, 'progress-inbox', name)),
     ]
+    // A proof a crash cut short fails its check on every later write, so the question it retires waits for good (#2625).
+    for (const name of fs.list(dir).filter(one => questionProofOf(progress, one) !== null)) {
+      const proof = questionProofOf(progress, name)
+      const text = fs.read(join(dir, name))
+      if (proof === null || text === null || isQuestionProof(text, proof.kind, proof.hash)) continue
+      add({ file: name.replace(/[0-9a-f]{8,}/gi, '•••') }, d.proof, 'QUESTION_PROOF_TORN')
+      targets?.push({ code: 'QUESTION_PROOF_TORN', file: join(dir, name) })
+    }
     const old = [...new Set(temps)].filter(file => {
       if (basename(file).endsWith('.aside')) return false
       const stamp = fs.mtime(file)
@@ -276,13 +285,18 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       for (const file of old) targets?.push({ code: 'TEMP_LEFTOVER', file })
     }
   })
+  // The question files have a lock and recovery gate of their own, beside the ledger (#2625).
+  const questionGate = `${questionFilesLockPath(progress)}.recover`
   await group('gate', add => {
-    const state = lockState(c, gate)
-    if (state.exists && (state.owner === 'dead' || state.owner === 'unreadable' && state.ageMs >= LOCAL_LOCK_STALE_MS)) {
-      add(state, d.gate, 'RECOVERY_GATE_STUCK')
-      targets?.push({ code: 'RECOVERY_GATE_STUCK', file: gate })
-    } else if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
-    else add(state, undefined, undefined, state.exists ? d.owners[state.owner] : undefined)
+    for (const file of [gate, questionGate]) {
+      const state = lockState(c, file)
+      if (file !== gate && !state.exists) continue
+      if (state.exists && (state.owner === 'dead' || state.owner === 'unreadable' && state.ageMs >= LOCAL_LOCK_STALE_MS)) {
+        add(state, d.gate, 'RECOVERY_GATE_STUCK')
+        targets?.push({ code: 'RECOVERY_GATE_STUCK', file })
+      } else if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
+      else add(state, undefined, undefined, state.exists ? d.owners[state.owner] : undefined)
+    }
   })
   await group('settings', add => {
     const file = `${settingsPath(progress)}.agent-board.lock`
@@ -398,6 +412,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'NUL_BYTES' || code === 'TORN_FILE') add(p.torn(String(check.file)), p.steps.restoreFile(String(check.file)))
     else if (code === 'TEMP_LEFTOVER') add(p.temps(Number(check.count)), fixStep)
     else if (code === 'RECOVERY_GATE_STUCK') add(p.gate, fixStep)
+    else if (code === 'QUESTION_PROOF_TORN') add(p.proof, fixStep)
     else if (code === 'SETTINGS_LOCK_STALE') add(p.settingsLock, fixStep)
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
     // A launcher reuses a running board, so an older one has to be stopped first.
