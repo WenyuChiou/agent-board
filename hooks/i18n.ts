@@ -290,7 +290,9 @@ export const ZH_TW = {
     "updateTrustUnread": "{host}：這次更新讀不到看板的 hooks 是否已被批准，所以沒有更動任何批准。要確認，先執行 {command} 預覽；要批准它們，再加上 --apply 重新執行同一命令。",
     "updateLater": "沒有任何變更。要更新，請在終端機執行這個命令並回答 y：{command}",
     "updatePlugin": "這個看板來自 Claude Code 外掛，setup 不會動它。請用 claude plugin update agent-board@agent-board 更新外掛，再開一個新的 Claude Code 工作階段。",
-    "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}"
+    "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}",
+    "useVersionCheck": "看板每天向 npm 查一次最新的版本號。",
+    "useVersionCheckOff": "看板設定裡的「檢查新版本」。"
   },
   setupNoAgent: {
     "anywhere": "setup 在這台電腦沒有找到 agent。它找過 {home} 裡的資料夾、PATH 上的命令和已安裝的應用程式。請安裝一個 agent 再執行一次 setup，或指定一個：{next}（或 cursor、opencode、grok、muse、hermes、openclaw、antigravity、deepseek、all）。",
@@ -1056,6 +1058,9 @@ export const ZH_TW = {
   settingsLanguageOverridden: '看板目前使用繁體中文（--lang）。此處的選擇會在稍後啟動時生效。',
   settingsNotifications: '通知',
   settingsApprovals: '看板核准',
+  settingsVersionCheck: '檢查新版本',
+  versionSwitchNoSecret: '這個網頁不能變更這項設定：請用看板指令（agent-board）開啟看板，再在這裡切換。',
+  versionSwitchFailed: '無法切換版本檢查：檢查看板資料夾權限或設定檔，再試一次。',
   settingsOn: '開啟',
   settingsOff: '關閉',
   settingsDenied: '瀏覽器已封鎖通知。',
@@ -1332,6 +1337,8 @@ export const ZH_TW = {
   pgMoreStepsOne: (n: number): string => `還有 ${n} 個步驟`,
   pgVersion: (board: string): string => `v${board}`,
   pgVersions: (board: string, pkg: string): string => `看板程式 ${board}，套件 ${pkg}`,
+  serveUpdateAvailable: (latest: string, command: string): string => `新版本 ${latest} 已發布。要更新，請執行：${command}`,
+  serveUpdateAvailablePlugin: (latest: string): string => `新版本 ${latest} 已發布。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`,
   serveOlderScriptSetup: (board: string, pkg: string, command: string): string => `看板程式是 ${board} 版，套件是 ${pkg}。更新前先預覽：${command}，再加上 --apply。`,
   serveOlderScriptPlugin: (board: string, pkg: string): string => `看板程式是 ${board} 版，套件是 ${pkg}，由 Claude Code 外掛寫入。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`,
   pgUnreadable: (agent: string): string => `無法讀取 ${agent} 的進度檔，部分任務可能未顯示。`,

@@ -251,7 +251,7 @@ test('every board option is classified for leading-option command lookup, and th
     '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
     '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--mcp',
     '--no-open', '--plan-event', '--print', '--quiet-board',
-    '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
+    '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status', '--version-check',
     '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
     '--cwd', '--days', '--event', '--hook-deadline', '--hook-event', '--hook-started', '--id', '--keys', '--legacy-connect-request', '--mailbox',
     '--messages-dir', '--nonce', '--older', '--project', '--ready-file', '--recovery-owner-created',
