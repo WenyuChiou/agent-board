@@ -16,7 +16,7 @@ import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
 import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser } from '../kit/page-measure.mjs'
-import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS } from './lib/budget.mjs'
+import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS, SERVE_WARM_UP_REQUESTS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
 import { spawnIsolated } from './lib/spawn.mjs'
@@ -264,13 +264,14 @@ const steps = [
       assert.equal(response.status, 200, 'First huge board request')
       const failures = []
       // G5 (#2190) as budget.ts and tests/serve-model.test.mjs define it: the first answer's size, and the middle time of
-      // three requests after it. The first request also reads the new 1.5 MB file, which a shared runner took 306 ms for once.
+      // three warm requests. The first request also reads the new 1.5 MB file, which a shared runner took 306 ms for once,
+      // and the next few are still slower while Node compiles the code they run, so they are not timed either (#2479).
       requireCap(failures, 'first API bytes', Buffer.byteLength(response.body), SERVE_FIRST_BYTES)
       const warm = []
-      for (let n = 0; n < 3; n++) {
+      for (let n = 1; n < SERVE_WARM_UP_REQUESTS + 3; n++) {
         const began = performance.now()
         const again = await server.get('/api/board', { first: true })
-        warm.push(Math.round(performance.now() - began))
+        if (n >= SERVE_WARM_UP_REQUESTS) warm.push(Math.round(performance.now() - began))
         if (again.status !== 200) failures.push('warm board request answered ' + again.status)
       }
       t.diagnostic(`first API: ${Buffer.byteLength(response.body)} bytes; warm ms ${warm.join('/')}`)
