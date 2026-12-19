@@ -387,7 +387,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
-export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
+export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
@@ -437,6 +437,8 @@ export type ServeModel = {
   details?: string
   pruned?: string
   health?: string[]
+  // The newer release the daily check found, for the computer's page (#1819).
+  update?: { latest: string }
   isCleanable?: true
   // Runs agents started for themselves that no session is known for, as one folded line (#399).
   background?: string
@@ -998,6 +1000,11 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       : s.serveOlderScriptSetup(group.versions.board, group.versions.package, command)
     model.health = [...(model.health ?? []), notice]
   }
+  // One line, and the command to run, when the daily check found a newer release (#1819). The page on the network gets none.
+  if (group?.update !== undefined && !isLan) {
+    model.update = group.update
+    if (group.updateLine !== undefined) model.health = [...(model.health ?? []), group.updateLine]
+  }
   // Repository names are computed locally before folder paths are removed for a phone.
   if (isLan) {
     for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.finished, ...model.recent]) delete item.dir
@@ -1425,7 +1432,7 @@ const PAGE_WORDS = [
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
-  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
+  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
@@ -5631,6 +5638,32 @@ const PAGE_SCRIPT = String.raw`
       approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
     });
   });
+  // The daily check for a new version (#1819): its own switch, drawn from what the board says.
+  var versionToggle = document.getElementById('settings-version-check-toggle');
+  var isVersionOff = false;
+  var isVersionSwitching = false;
+  function versionSwitchShown(state) {
+    isVersionOff = Boolean(state && state.isOff);
+    if (!versionToggle) return;
+    versionToggle.setAttribute('aria-checked', String(!isVersionOff));
+    versionToggle.textContent = w(isVersionOff ? 'settingsOff' : 'settingsOn');
+    versionToggle.disabled = isVersionSwitching || isUnreachable;
+  }
+  if (versionToggle) versionToggle.addEventListener('click', function () {
+    if (isVersionSwitching) return;
+    isVersionSwitching = true;
+    versionToggle.disabled = true;
+    call('/api/version-check/switch', { enabled: isVersionOff }).then(function (data) {
+      // A 200 whose body could not be read has no isOff: the page does not know what was switched, so it says it failed.
+      if (!data.ok || typeof data.isOff !== 'boolean') { settingsSay(data.note || w('versionSwitchFailed'), true); return; }
+      versionSwitchShown({ isOff: Boolean(data.isOff) });
+      settingsSay(data.note || w('settingsChanged', w('settingsVersionCheck'), w(data.isOff ? 'settingsOff' : 'settingsOn')));
+      refresh(true);
+    }, function () { settingsSay(w('versionSwitchFailed'), true); }).finally(function () {
+      isVersionSwitching = false;
+      versionToggle.disabled = isUnreachable;
+    });
+  });
   function approvalsWaiting(approvals) {
     if (!approvals) return 0;
     if (!approvals.cards) return approvals.waiting || 0;
@@ -6188,6 +6221,7 @@ const PAGE_SCRIPT = String.raw`
       connections = data.messaging && data.messaging.connections || [];
       latestApprovals = data.approvals || null;
       approvalsSwitchShown(latestApprovals);
+      versionSwitchShown(data.versionCheck);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });
       reconcileAttempts(data.model, text !== last);
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).

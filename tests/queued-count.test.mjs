@@ -388,7 +388,7 @@ os.networkInterfaces = () => ({ synthetic: [{ address: '192.168.42.2', family: '
 const listen = Server.prototype.listen
 Server.prototype.listen = function (...args) { if (args[1] === '192.168.42.2') args[1] = '127.0.0.1'; return Reflect.apply(listen, this, args) }
 `)
-  const env = { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', XDG_RUNTIME_DIR: join(dir, 'run'), LANG: 'en' }
+  const env = { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', XDG_RUNTIME_DIR: join(dir, 'run'), LANG: 'en', AGENT_BOARD_TEST_PID: String(process.pid) }
   const child = spawn(process.execPath, ['--require', preload, script, '--serve-child', '--messages-dir', messages], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let stderr = ''
   child.stderr.setEncoding('utf8')
@@ -486,7 +486,7 @@ os.networkInterfaces = () => ({ synthetic: [{ address: '192.168.42.2', family: '
 const listen = Server.prototype.listen
 Server.prototype.listen = function (...args) { if (args[1] === '192.168.42.2') args[1] = '127.0.0.1'; return Reflect.apply(listen, this, args) }
 `)
-  const env = { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', XDG_RUNTIME_DIR: join(dir, 'run'), LANG: 'en' }
+  const env = { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', XDG_RUNTIME_DIR: join(dir, 'run'), LANG: 'en', AGENT_BOARD_TEST_PID: String(process.pid) }
   const child = spawn(process.execPath, ['--require', preload, script, '--serve-child', '--messages-dir', messages], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let stderr = ''
   child.stderr.setEncoding('utf8')

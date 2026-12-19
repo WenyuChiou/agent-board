@@ -201,7 +201,9 @@ const summaries = [
     "updateTrustUnread": "{host}: the update could not read whether the board's hooks are approved, so it changed no approval. To check, preview {command}; to approve them, run it again with --apply.",
     "updateLater": "Nothing changed. To update, run this in a terminal and answer y: {command}",
     "updatePlugin": "This board comes from the Claude Code plugin, so setup leaves it alone. Update the plugin with claude plugin update agent-board@agent-board, then start a new Claude Code session.",
-    "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}"
+    "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}",
+    "useVersionCheck": "Once a day, the board asks npm for the newest version number.",
+    "useVersionCheckOff": "\"Check for new versions\" in the board's Settings."
   },
   {
     "previewCreate": "將建立 {count} 個設定檔案",
@@ -316,7 +318,9 @@ const summaries = [
     "updateTrustUnread": "{host}：這次更新讀不到看板的 hooks 是否已被批准，所以沒有更動任何批准。要確認，先執行 {command} 預覽；要批准它們，再加上 --apply 重新執行同一命令。",
     "updateLater": "沒有任何變更。要更新，請在終端機執行這個命令並回答 y：{command}",
     "updatePlugin": "這個看板來自 Claude Code 外掛，setup 不會動它。請用 claude plugin update agent-board@agent-board 更新外掛，再開一個新的 Claude Code 工作階段。",
-    "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}"
+    "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}",
+    "useVersionCheck": "看板每天向 npm 查一次最新的版本號。",
+    "useVersionCheckOff": "看板設定裡的「檢查新版本」。"
   },
   {
     "previewCreate": "将创建 {count} 个设置文件",
@@ -431,7 +435,9 @@ const summaries = [
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
     "updateLater": "没有任何更改。要更新，请在终端运行这个命令并回答 y：{command}",
     "updatePlugin": "这个看板来自 Claude Code 插件，setup 不会动它。请用 claude plugin update agent-board@agent-board 更新插件，再开一个新的 Claude Code 会话。",
-    "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}"
+    "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}",
+    "useVersionCheck": "看板每天向 npm 查询一次最新的版本号。",
+    "useVersionCheckOff": "看板设置里的「检查新版本」。"
   }
 ]
 const summary = summaries[['en', 'zh-TW', 'zh-CN'].indexOf(language)]
@@ -1034,7 +1040,8 @@ const main = () => {
       unread: own.filter(agent => !waiting.includes(agent) && facts(agent).trust === 'unknown' && facts(agent).approved !== false),
     })
     let { approvals, revoked, unread } = decide()
-    const uses = newUses.filter(one => own.some(agent => typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version)))
+    // A sidecar the connector manages has no install version to compare, so it is never a reason to ask about a new use (#1819).
+    const uses = newUses.filter(one => own.some(agent => !isSidecarOnly(agent) && (typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version))))
     const hooks = own.flatMap(agent => facts(agent).hooks.map(hook => ({ agent, ...hook })))
     const files = [...new Set(own.flatMap(agent => facts(agent).loaded))]
     // The release's own files, a hook's command among them, are the release's to change: only a host's approval and a new use
