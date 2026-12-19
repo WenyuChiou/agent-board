@@ -1097,6 +1097,7 @@ export const ZH_TW = {
       deliveryBreaks: '訊息可能沒送到代理程式',
       quiet: (agent: string, times: string, ago: string): string => `${agent} 的 hook 卡了一下 ${times}，最近一次是 ${ago}`,
       noBoard: (agent: string, times: string, ago: string): string => `${agent} 找不到執行中的看板 ${times}，最近一次是 ${ago}`,
+      mailbox: (agent: string, times: string, ago: string): string => `${agent} 無法透過看板程式開啟或讀取自己的信箱 ${times}，最近一次是 ${ago}`,
       nothingLost: '沒有遺失任何東西',
       unknownHook: '有 hook 替看板不認識的代理程式執行',
       retired: (agent: string): string => `${agent} 已退役，但之前 setup 寫的檔案還在`,

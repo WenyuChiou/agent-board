@@ -33,7 +33,7 @@ const versionNumber = (version: string): number => version.split('.').reduce((su
 const json = (text: string): unknown => JSON.parse(text.replace(/^\uFEFF/, ''))
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
-const hookLine = /^(\S+) ([a-z][a-z-]*) (?:([A-Za-z][\w-]*) )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
+const hookLine = /^(\S+) ([a-z][a-z-]*) (?:([A-Za-z][\w-]*) )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|MAILBOX_UNREACHABLE|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
 const hookWindowMs = 24 * 60 * 60 * 1000
 const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
 const progressName = '<board>/progress.md'
@@ -292,7 +292,7 @@ const plainAge = (s: Strings, ms: number): string => {
 // Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
 const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
 const fixStep = 'agent-board doctor --fix'
-type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard'
+type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard' | 'mailbox'
 // What each code a hook writes to hook-errors.log means for the person. A test holds every code a hook can log to this
 // table, so a new code gets its own place; a code that is still missing reads as a failed report.
 export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
@@ -308,6 +308,9 @@ export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
   GROK_ACCEPT_FAILED: 'delivery', GROK_GONE_NOT_GIVEN_BACK: 'delivery', ACK_CLAIM_UNSAVED: 'delivery',
   // A DeepSeek or OpenCode receiver's call to its mailbox failed, so an answer may not have arrived.
   MAILBOX_FAILED: 'delivery',
+  // An OpenCode receiver could not open, read or end its session's mailbox: the board script is missing, too old or did
+  // not answer in time. No message is known to be part of it, and sending again meets the same failure (#2473).
+  MAILBOX_UNREACHABLE: 'mailbox',
   BOARD_OLDER: 'older',
   // The hook stopped without losing anything: a report kept to send later, an answer given back to the queue, a hold
   // that was another session's, or a temporary file it could not remove.
@@ -343,7 +346,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     if (broken !== undefined && !out.breaks.includes(broken)) out.breaks.push(broken)
   }
   // One line part per agent and kind for hook errors and failed saves, whatever their codes.
-  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery' | 'quiet' | 'noBoard'; agent: string; count: number; lastAt: number; breaks?: string }>()
+  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery' | 'quiet' | 'noBoard' | 'mailbox'; agent: string; count: number; lastAt: number; breaks?: string }>()
   // A person reads the agent's own name; commands keep its id.
   const named = (agent: string): string => agentName(s, agent)
   for (const check of problems) {
@@ -388,6 +391,8 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (kind === 'delivery') add(p.delivery(named(agent), p.times(count), when), p.steps.resend, p.deliveryBreaks)
     else if (kind === 'quiet') add(p.quiet(named(agent), p.times(count), when), p.steps.none, p.nothingLost)
     else if (kind === 'noBoard') add(p.noBoard(named(agent), p.times(count), when), p.steps.reopen, p.deliveryBreaks)
+    // Setup writes the board script the receiver calls, so it mends a missing or older one; a slow answer passes by itself.
+    else if (kind === 'mailbox') add(p.mailbox(named(agent), p.times(count), when), setupStep(agent), p.deliveryBreaks)
     // Report failures have many causes and no one repair; --json names each one.
     else add(p.hooks(named(agent), p.times(count), when), p.steps.details, broken)
   }
