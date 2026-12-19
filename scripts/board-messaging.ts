@@ -448,6 +448,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     },
     close: (): void => {
       if (isClosed) return
+      // The store, not each receiver, settles what its live connections leave: an automatic receiver's queue gets its stamp so the
+      // next start keeps it, any other connection's is refused as a disconnect would (#2634). A busy lock never blocks the close.
+      try {
+        const now = Date.now()
+        save([...connections.values()].reduce((sum, one) => disconnectMessages(sum, one.id, now, keepsLeft(one)), state), now)
+      } catch {}
       // Quiesce every store method before releasing the lifetime claim.
       isClosed = true
       try {

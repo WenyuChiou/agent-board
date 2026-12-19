@@ -1071,7 +1071,12 @@ export const startServer = (o: ServeOptions): void => {
     // A press, a send, a message or a tidy can change the board: an open board request looks again once it is answered.
     // A connector's poll comes every 2 s per connector; only one that hands out a message, or changes its hold reason, wakes it (replyMessage).
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
+    // Once the stop has begun the board settles what is in flight and takes nothing new: a message stored now would meet a
+    // store that is about to close, and the next start would refuse it with its text gone (#2634). A moved board's own branch
+    // below already answers only these four.
+    const isSettleAction = (action: string): boolean => ['disconnect', 'receipt', 'mailbox-accept', 'mailbox-ack'].includes(action)
     const replyMessage = (action: string, payload: Record<string, unknown>): void => {
+      if (isStopping && !isSettleAction(action)) return json(res, 503, { error: 'BOARD_STOPPING' })
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
@@ -1118,7 +1123,7 @@ export const startServer = (o: ServeOptions): void => {
         // Before closeNonServer() closes messaging, let codexReceiver disconnect and any in-flight receipt finish cleanly (#1335).
         if (!isLan && !movedReleased && url.pathname.startsWith('/api/messages/')) {
           const action = url.pathname.slice('/api/messages/'.length)
-          if (['disconnect', 'receipt', 'mailbox-accept', 'mailbox-ack'].includes(action)) {
+          if (isSettleAction(action)) {
             return replyMessage(action, body)
           }
         }
@@ -1602,6 +1607,7 @@ export const startServer = (o: ServeOptions): void => {
         const statusNote = (receipt: ReturnType<typeof messaging.act>): string =>
           'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
+          if (isStopping) return json(res, 503, { error: 'BOARD_STOPPING' })
           try {
             const receipt = messaging.act('send', input, Date.now())
             return json(res, 200, { note: statusNote(receipt), receipt })

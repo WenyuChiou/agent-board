@@ -10478,7 +10478,8 @@ test('a board start changes no message of a live receiver: a claim nobody said s
   // The start's own step hands back nothing of theirs; the load's other rules do the rest.
   assert.equal(restartMessages(before, now + 2), before)
   reopen()
-  assert.deepEqual([saved('AB-LIVE-1').status, saved('AB-LIVE-1').error], ['rejected', 'DISCONNECTED'])
+  // A store that closes stamps a live automatic receiver's claim too (#2634); only a hard kill leaves it unstamped, and the next start refuses it.
+  assert.deepEqual([saved('AB-LIVE-1').status, saved('AB-LIVE-1').error, typeof saved('AB-LIVE-1').leftAt], ['queued', '', 'number'])
   assert.deepEqual([saved('AB-LIVE-2').status, saved('AB-LIVE-2').error, saved('AB-LIVE-2').leftAt], ['queued', '', stamp])
   assert.equal(saved('AB-LIVE-3').status, 'uncertain')
   const resumed = hub().act('register', { agent: 'codex', session: 'plain-session', surface: SURFACE_IDS.cli, turn: 'turn2' }, now + 3)
@@ -10599,13 +10600,13 @@ test('a late give-back from a connection whose claim the board already sent back
   assert.deepEqual(m5aOf(hub(), now + 20_002), back)
 }))
 
-test('a board restart with a Codex claim nobody said starting for refuses it as not delivered, not no reply confirmed (#1507)', () => m5aHub((hub, reopen) => {
+test('a board restart with a Codex claim nobody said starting for puts it back in the queue with its text, stamped by the store that closed, not no reply confirmed (#1507, #2634)', () => m5aHub((hub, reopen) => {
   const now = Date.now()
   const one = m5aRegister(hub(), now)
   hub().act('send', { id: 'AB-M5A-1', target: one.id, turn: 'session', text: 'Check the build.' }, now)
   m5aPoll(hub(), one, now + 1)
   const after = m5aOf(reopen(), now + 2)
-  assert.deepEqual([after.status, after.error], ['rejected', 'DISCONNECTED'])
+  assert.deepEqual([after.status, after.error, after.text, typeof after.leftAt], ['queued', '', 'Check the build.', 'number'])
 }))
 
 test('a Codex message settled with a reason keeps it when its connection later ends by a disconnect, a lapsed lease or a board restart (#1507)', () => {
