@@ -3679,6 +3679,35 @@ test('Antigravity setup keeps a user-edited skill and puts the new version besid
   assert.equal(readFileSync(`${antigravitySkill}.new`, 'utf8'), wanted)
 }))
 
+// With its record moved aside, as setup and doctor say to do with a record setup cannot read, setup finds its own hook
+// groups already in hooks.json and adopts them. They were also recorded as another's, so the next run rewrote the record
+// and setup read as incomplete until a second apply (#2598).
+test("setup run again after its record was moved aside is complete after one apply: its own hook groups are not recorded as another's (#2598)", () => fixture(f => {
+  const foreign = { hooks: [{ type: 'command', command: 'synthetic-foreign-stop' }] }
+  f.save(f.hooks, JSON.stringify({ hooks: { Stop: [foreign] } }))
+  const doctor = () => {
+    const result = f.command(['--codex-doctor', '--agent', 'codex', '--json'])
+    return JSON.parse(result.stdout)
+  }
+  const installed = f.install('--apply')
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  const before = doctor()
+  const hooks = readFileSync(f.hooks, 'utf8')
+  const record = join(f.root, 'install-codex.json')
+  renameSync(record, join(f.home, 'install-codex.json.moved'))
+  const applied = f.install('--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(f.hooks, 'utf8'), hooks)
+  const preview = f.install()
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.deepEqual(JSON.parse(preview.stdout).changes, [], preview.stdout)
+  const after = doctor()
+  assert.deepEqual([after.installed, after.changes], [before.installed, []])
+  // Only the person's own group is recorded as another's.
+  const foreignGroups = JSON.parse(readFileSync(record, 'utf8')).foreignGroups
+  assert.deepEqual(Object.entries(foreignGroups).filter(([, hashes]) => hashes.length > 0), [['Stop', [createHash('sha256').update(JSON.stringify(foreign)).digest('hex')]]])
+}))
+
 test('setup hashes foreign hook entries and restores a missing owned hook beside them', () => fixture(f => {
   const foreign = { hooks: [{ type: 'command', command: 'synthetic-foreign-stop --token synthetic-private-value' }] }
   f.save(f.hooks, JSON.stringify({ hooks: { Stop: [foreign] } }))
