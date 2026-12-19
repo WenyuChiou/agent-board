@@ -12,6 +12,7 @@ import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
+import { latestRowMessage, rowSessionAddresses } from './cli-send'
 import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
@@ -21,7 +22,7 @@ import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
 import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
-import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
+import type { AgentTarget, StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
 import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
 import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
@@ -77,6 +78,15 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+}
+// The last message a row's session sent, while it is newer than any message to that session: the sender's card says how it
+// went, as the terminal board does (`fallbackMessageLine`, hooks/board.ts). A line only, with no take back or Send again: the
+// message is that session's, not the person's (#1903).
+const sentLineOf = (row: Pick<TaskRow, 'agent' | 'nativeSession' | 'target'>, messages: readonly ShownMessage[], now: number, s: Strings, reportedAt?: number): Pick<ServeRow, 'sent'> => {
+  const one = latestRowMessage(messages, row)
+  if (one === undefined || !rowSessionAddresses(row).includes(one.from)) return {}
+  const said = messageStatus({ ...one, status: viewedStatus(one, now) }, now, s, reportedAt)
+  return said === null ? {} : { sent: { line: said.line, tone: said.tone } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -304,6 +314,8 @@ export type ServeAsk = {
 }
 
 export type ServeRow = {
+  // How the last message this row's session sent went, when nothing reached the session after it (#1903).
+  sent?: { line: string; tone: StatusTone }
   at?: number
   dir?: string | null
   sessionId?: string
@@ -804,6 +816,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
         ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at, lineOf.lineText)),
+        ...(isLan ? {} : sentLineOf(row, messaging?.messages ?? [], group?.now ?? 0, s, row.at)),
         key: item.key,
         project: row.project,
         title: row.title,
@@ -2826,6 +2839,12 @@ const PAGE_SCRIPT = String.raw`
     line.setAttribute('role', shown.tone === 'alert' ? 'alert' : 'status');
     return line;
   }
+  // The status of the last message the card's own session sent: a line, with no buttons (#1903).
+  function sentShown(sent) {
+    var line = el('p', 'receipt' + (sent.tone === 'alert' ? ' t-alert' : sent.tone === 'wait' ? ' t-wait' : ' t-done'), sent.line);
+    line.setAttribute('role', 'status');
+    return line;
+  }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
@@ -4123,6 +4142,7 @@ const PAGE_SCRIPT = String.raw`
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
       if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, !!row.delivery));
+      if (row.sent) add(inner, sentShown(row.sent));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
