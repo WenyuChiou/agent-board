@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { processStarted, START_DRIFT_MS } from './local-lock.ts'
 
 export type HookRecoveryOwner = { token: string; previous: string; pid: number; created: number }
 
@@ -16,30 +17,47 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
   let fd: number | undefined, temporary: string | undefined
   try {
     const before = lstatSync(file)
-    if (!before.isFile() || before.nlink !== 1 || before.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
+    if (!before.isFile() || before.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
     fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
     const actual = fstatSync(fd)
-    if (!actual.isFile() || actual.nlink !== 1 || actual.dev !== before.dev || actual.ino !== before.ino || actual.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
+    if (!actual.isFile() || actual.dev !== before.dev || actual.ino !== before.ino || actual.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
     const bytes = Buffer.alloc(2049)
     const count = readSync(fd, bytes, 0, bytes.length, 0)
     if (count > 2048 || count !== actual.size) throw new Error('RECOVERY_CLAIM_CHANGED')
     const text = bytes.subarray(0, count).toString('utf8')
-    const owner = JSON.parse(text) as { version?: unknown; pid?: unknown; token?: unknown; created?: unknown }
-    if (owner.version !== 1 || typeof owner.pid !== 'number' || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
-      || typeof owner.token !== 'string' || !/^[a-f0-9]{32}$/.test(owner.token)
-      || typeof owner.created !== 'number' || !Number.isSafeInteger(owner.created) || owner.created < 0 || owner.created > now + 60000) throw new Error('INVALID_RECOVERY_CLAIM')
-    if (owner.token === request.token && owner.pid === request.pid && owner.created === request.created) return true
-    if (owner.token !== request.previous) return false
-    if (request.previous === request.token) {
-      if (owner.created !== request.created) return false
+    let owner: { version?: unknown; pid?: unknown; started?: unknown; token?: unknown; created?: unknown } | null | undefined
+    try { owner = JSON.parse(text) } catch { owner = undefined }
+    const isOwner = actual.nlink === 1 && owner !== null && typeof owner === 'object' && owner.version === 1
+      && typeof owner.pid === 'number' && Number.isSafeInteger(owner.pid) && owner.pid > 0
+      && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token)
+      && typeof owner.created === 'number' && Number.isSafeInteger(owner.created) && owner.created >= 0 && owner.created <= now + 60000
+      && (owner.started === undefined || typeof owner.started === 'number' && Number.isSafeInteger(owner.started) && owner.started >= 0)
+    if (!isOwner || owner === null || owner === undefined) {
+      // A torn claim names no holder. Only the recovery that read these very bytes, once the file is as old as a live claim
+      // may be, replaces it; a recovery that read other bytes finds another claim has been written since (#2623).
+      const fingerprint = createHash('sha256').update(bytes.subarray(0, count)).digest('hex').slice(0, 32)
+      if (request.previous !== fingerprint || request.previous === request.token || now - actual.mtimeMs < 30000) return false
     } else {
-      if (now - owner.created < 30000) return false
-      let isDead = false
-      try { process.kill(owner.pid, 0) } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('RECOVERY_OWNER_UNVERIFIED')
-        isDead = true
+      const held = owner as { pid: number; started?: number; token: string; created: number }
+      if (held.token === request.token && held.pid === request.pid && held.created === request.created) return true
+      if (held.token !== request.previous) return false
+      if (request.previous === request.token) {
+        if (held.created !== request.created) return false
+      } else {
+        if (now - held.created < 30000) return false
+        let isDead = false
+        try { process.kill(held.pid, 0) } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('RECOVERY_OWNER_UNVERIFIED')
+          isDead = true
+        }
+        if (!isDead) {
+          // A live pid may be another process that took the number after the holder ended: the start time tells. A claim
+          // without one, or a start that cannot be read, keeps the holder (#2623).
+          if (held.started === undefined) return false
+          const actualStart = processStarted(held.pid, 2000)
+          if (typeof actualStart !== 'number' || Math.abs(actualStart - held.started) <= START_DRIFT_MS) return false
+        }
       }
-      if (!isDead) return false
     }
     const current = lstatSync(file)
     const checked = Buffer.alloc(2049)
@@ -49,7 +67,8 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
     closeSync(fd)
     fd = undefined
     temporary = `${file}.${process.pid}.${request.token}.tmp`
-    writeFileSync(temporary, JSON.stringify({ version: 1, pid: request.pid, token: request.token, created: request.created }), { flag: 'wx', mode: 0o600 })
+    const started = processStarted(request.pid, 1000)
+    writeFileSync(temporary, JSON.stringify({ version: 1, pid: request.pid, ...(typeof started === 'number' ? { started } : {}), token: request.token, created: request.created }), { flag: 'wx', mode: 0o600 })
     renameSync(temporary, file)
     temporary = undefined
     return true
