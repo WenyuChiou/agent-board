@@ -446,14 +446,25 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const to = address(agent, session)
       return state.messages.some(one => one.to === to && !isFinished(one))
     },
+    // Whether the store holds a message under this id, from memory: a send made again under a known id is answered with the
+    // stored message even while the board stops, since it stores nothing new (#2634).
+    holdsMessage: (id: unknown): boolean => {
+      try { const wanted = messageId(id); return state.messages.some(one => one.id === wanted) } catch { return false }
+    },
     close: (): void => {
       if (isClosed) return
-      // The store, not each receiver, settles what its live connections leave: an automatic receiver's queue gets its stamp so the
-      // next start keeps it, any other connection's is refused as a disconnect would (#2634). A busy lock never blocks the close.
+      // The store, not each receiver, stamps what its live automatic receivers leave, so the next start keeps it: a queued message
+      // and an unstarted claim, nothing else. Any other message, and every other connection's, waits for the next start's
+      // disconnect as on a hard kill, so an accepted message's ACK time starts there (#2634). A busy lock never blocks the close.
       try {
         const now = Date.now()
-        save([...connections.values()].reduce((sum, one) => disconnectMessages(sum, one.id, now, keepsLeft(one)), state), now)
-      } catch {}
+        const next = [...connections.values()].filter(one => keepsLeft(one)).reduce((sum, one) => disconnectMessages(sum, one.id, now, 'stop'), state)
+        if (next.messages.some((one, at) => one !== state.messages[at])) save(next, now)
+      } catch {
+        // A write that fails cannot stamp: the next start finds the store as it was and settles it as before. The code only, never
+        // the error's text or a path.
+        process.stderr.write('MESSAGE_STORE_CLOSE_FAILED\n')
+      }
       // Quiesce every store method before releasing the lifetime claim.
       isClosed = true
       try {

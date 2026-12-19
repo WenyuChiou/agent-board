@@ -3074,6 +3074,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
+      stopOnSignals: true,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),

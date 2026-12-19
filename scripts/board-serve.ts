@@ -52,6 +52,9 @@ import type { LockRepair } from './doctor-fix'
 
 export type ServeOptions = {
   allowResume?: boolean
+  // Only the serve child passes it: a signal that would end the process stops the page as /api/close does, so the store stamps
+  // what its automatic receivers leave as it closes (#2634). A test that starts the page in its own process leaves it off.
+  stopOnSignals?: boolean
   // The receivers' records in place of the built-in ones (the tests' stand-in, see board-cli.ts).
   routes?: readonly ReceiverRoutes[]
   messagesDirectory: string
@@ -920,6 +923,14 @@ export const startServer = (o: ServeOptions): void => {
     // is short.
     void goodbyes().then(finish)
   }
+  // Windows sends no SIGTERM: a process ended there never stamps, and a hard kill is the same anywhere. The store stamps on close
+  // (#2634), so a signal that can be caught goes through the same stop. A stop that never finishes cannot keep the process alive.
+  if (o.stopOnSignals === true) {
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(signal, () => {
+      stop()
+      setTimeout(() => process.exit(0), 5000).unref()
+    })
+  }
 
   // On the same port as the computer's page when it is free there, else on any.
   const listenLan = (address: string): Promise<{ url: string } | { note: string }> =>
@@ -1073,10 +1084,12 @@ export const startServer = (o: ServeOptions): void => {
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
     // Once the stop has begun the board settles what is in flight and takes nothing new: a message stored now would meet a
     // store that is about to close, and the next start would refuse it with its text gone (#2634). A moved board's own branch
-    // below already answers only these four.
+    // below answers only these four. `mailbox-end` settles and stores nothing, so the stop still takes it (a hook's SessionEnd
+    // sends it and drops a failure); a send under an id the store holds stores nothing either, and gets the stored message back.
     const isSettleAction = (action: string): boolean => ['disconnect', 'receipt', 'mailbox-accept', 'mailbox-ack'].includes(action)
+    const isStoppingAction = (action: string, payload: Record<string, unknown>): boolean => isSettleAction(action) || action === 'mailbox-end' || action === 'send' && messaging.holdsMessage(payload.id)
     const replyMessage = (action: string, payload: Record<string, unknown>): void => {
-      if (isStopping && !isSettleAction(action)) return json(res, 503, { error: 'BOARD_STOPPING' })
+      if (isStopping && !isStoppingAction(action, payload)) return json(res, 503, { error: 'BOARD_STOPPING' })
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
@@ -1607,7 +1620,7 @@ export const startServer = (o: ServeOptions): void => {
         const statusNote = (receipt: ReturnType<typeof messaging.act>): string =>
           'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
-          if (isStopping) return json(res, 503, { error: 'BOARD_STOPPING' })
+          if (isStopping && !messaging.holdsMessage(input.id)) return json(res, 503, { error: 'BOARD_STOPPING' })
           try {
             const receipt = messaging.act('send', input, Date.now())
             return json(res, 200, { note: statusNote(receipt), receipt })
