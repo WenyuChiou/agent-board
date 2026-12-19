@@ -621,14 +621,14 @@ test('an older plugin copy is told to update the plugin, and an older independen
 }))
 
 // #1314: an install that setup wrote in a data folder, whose board script an earlier release wrote and recorded as
-// setup's own, before the release that added the new uses. `age` makes it that older install again.
+// setup's own. `age` makes it that older install again; its record keeps the version setup wrote, so the update asks about no
+// use (the daily check of #1819 has its own test in tests/host-upgrade.test.mjs).
 const age = ({ pkg, root, script, records }) => {
   const text = `${readFileSync(script, 'utf8')}\n// older\n`
   save(script, text)
   for (const record of Object.values(records)) {
     const owned = JSON.parse(readFileSync(record, 'utf8'))
     for (const file of Object.keys(owned.files)) if (resolve(file) === resolve(script)) owned.files[file] = createHash('sha256').update(text).digest('hex')
-    delete owned.version
     save(record, `${JSON.stringify(owned, null, 2)}\n`)
   }
   save(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.0.1', board: ['${bodyHash(text)}'] }]\n`)
@@ -688,12 +688,13 @@ test('the first line comes within 300 ms', () => fixture(f => {
 // update with --update, so the duplicate preview/--apply notice is not printed in the same run, and the board still opens.
 test('a person who declines the launcher\'s update keeps the older script and the board still opens', () => fixture(f => {
   const { pkg, root, script, record, text } = olderInstall(f, 'hermes')
+  const kept = JSON.parse(readFileSync(record, 'utf8')).version
   for (const input of ['n\n', '']) {
     const result = f.run(pkg, ['--data-dir', root, '--print'], terminalLauncher(f), input)
     success(result)
     assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
     assert.equal(readFileSync(script, 'utf8'), text, 'the older script is left as it was')
-    assert.equal(JSON.parse(readFileSync(record, 'utf8')).version, undefined, 'the record is left as it was')
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).version, kept, 'the record is left as it was')
     const updateLines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/).filter(line => /\bTo update\b/.test(line))
     assert.equal(updateLines.length, 1, `declining prints exactly one update line\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`)
     assert.match(updateLines[0], /^Nothing changed\. To update, run this in a terminal and answer y: .* --update/)
