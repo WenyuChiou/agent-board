@@ -1283,6 +1283,22 @@ test('#2539: Archive now counts the tasks that moved, never says a task that mov
   } finally { await board.close() }
 })
 
+test('the line after Undo of Archive now names every task that came back, a task that went along with its session too (#2578)', { timeout: 40_000 }, async () => {
+  const board = await startBoard(BLOCKS)
+  try {
+    const pressed = await archiveAll(board)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.match(pressed.json().note, /“Open piece B” was still open and went with its session\./, pressed.json().note)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    const line = undone.json().note
+    assert.match(line, /^Restored “.*”\.$/, line)
+    assert.match(line, /Open piece B/, line)
+    for (const title of ['Finished piece A', 'Finished piece D']) assert.match(line, new RegExp(title), line)
+    assert.doesNotMatch(line, /…/, line)
+  } finally { await board.close() }
+})
+
 test('#2539: a finished task that shares a block with an open task of a session that is working now stays, and the notice says why', { timeout: 40_000 }, async () => {
   const initial = ['# Progress', '', '## demo',
     '<!-- auto session=f4440001 agent=claude state=working updated=2026-12-10T11:59:30Z -->', '### Epsilon running', '- [~] step', '### Epsilon finished', '- [x] step', '<!-- /auto session=f4440001 -->', ''].join('\n')

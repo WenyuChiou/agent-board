@@ -1998,9 +1998,10 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
     ...(spans.length > 1 ? { spans, owners: took.owners } : {}),
     ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), archiveEntries: entries,
   })
-  const titles = took.taken.map(action => action.title)
+  // The restore line names every task the Undo brings back, the ones that went along with their session too (#2578).
+  const titles = [...new Set([...took.taken.map(action => action.title), ...took.along.map(one => one.title)])]
   const token = randomUUID()
-  lastUndo = { token, record, label: titles.length > 3 ? `${titles.slice(0, 3).join(', ')}, …` : titles.join(', ') }
+  lastUndo = { token, record, label: titles.join(', ') }
   return { ok: true, note, canUndo: true, undoToken: token }
 }
 

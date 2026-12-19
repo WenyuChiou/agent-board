@@ -3956,6 +3956,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
   let clockNow = now === undefined ? Date.now() : now
   let scheduled, pollMs
   const delays = []
+  // How long each Undo the page offers stays before it leaves (#2578).
+  const undoDelays = []
   const timedOut = []
   const notesTimedOut = []
   // A send to a connected session that gets no answer is tried again every 2 s (#1843); a test fires the next try.
@@ -3993,6 +3995,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       if (run.name === 'actTimedOut') timedOut.push(run)
       if (run.name === 'contextTimedOut' || run.name === 'searchTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
+      if (run.name === 'expireUndo') undoDelays.push(delay)
       return 1
     },
     clearTimeout: () => {},
@@ -4055,6 +4058,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     active: () => document.activeElement,
     title: () => document.title,
     delays,
+    undoDelays,
     timePress: () => { timedOut.splice(0).forEach(run => run()) },
     timeNotes: () => { notesTimedOut.splice(0).forEach(run => run()) },
     retrySend: () => { retries.splice(0).forEach(run => run()) },
@@ -15297,6 +15301,27 @@ test('a filter or a view press keeps hidden-question and recent-action results b
   await dom.settle()
   assert.equal(pageCardResults(dom, 'recent')[0].textContent, 'Synthetic refusal')
   assert.equal(dom.node('note').textContent, '')
+})
+
+test('Undo after Archive now stays as long as its notice takes to read, 8 s for a short one and at most 30 s (#2578)', async () => {
+  const long = 'Archived 3 tasks. “Open piece B” was still open and went with its session. “Shipped the report” was not archived: It is part of a session that has not ended yet, so it stays until that session ends.'
+  const offered = async note => {
+    const model = redesignModel()
+    model.recent = model.recent.map(one => ({ ...one, key: 'row:finished-plan', canArchive: true, fp: 'synthetic' }))
+    const dom = await pageDom(await sourcePage(), model, { post: async () => ({ ok: true, json: async () => ({ ok: true, note, canUndo: true, undoToken: 'synthetic-undo' }) }), width: 1280 })
+    dom.node('jump-done').click()
+    dom.buttons().find(button => button.textContent === EN.archiveNow).click()
+    await dom.settle()
+    assert.equal(pageCardResults(dom, 'recent')[0].textContent.includes(note), true, pageCardResults(dom, 'recent')[0].textContent)
+    assert.ok(dom.allButtons().some(button => button.textContent === EN.serveUndo), 'Undo is offered')
+    return dom.undoDelays.at(-1)
+  }
+  const longMs = await offered(long)
+  // About 60 ms a letter: the three sentences above take longer than 8 s to read.
+  assert.ok(longMs >= long.replace(/\s/g, '').length * 60, `Undo stays ${longMs} ms`)
+  assert.ok(longMs > 8000 && longMs <= 30000, `Undo stays ${longMs} ms`)
+  assert.equal(await offered('Archived 1 task.'), 8000)
+  assert.equal(await offered('x'.repeat(5000)), 30000)
 })
 
 test("one press on an agent shows only that agent's work, and a refresh keeps its draft and open rows", async () => {

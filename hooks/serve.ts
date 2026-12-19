@@ -2208,7 +2208,14 @@ const PAGE_SCRIPT = String.raw`
   // The hidden-list key of each hide press still waiting for its answer (#1830).
   var hideWaiting = {};
   var ACT_WAIT_MS = 10000;
-  var UNDO_MS = 8000, undoTimer = 0, undoKey = '', pressSeq = 0;
+  var UNDO_MS = 8000, UNDO_MAX_MS = 30000, undoTimer = 0, undoKey = '', pressSeq = 0;
+  // Undo stays at least 8 s, and as long as it takes to read the notice beside it: 60 ms a letter, 200 ms a Chinese
+  // character, up to 30 s (#2578). Hovering or focusing it holds it longer (isHeld).
+  function undoTime(text) {
+    var ms = 0;
+    String(text || '').replace(/\S/g, function (ch) { ms += /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch) ? 200 : 60; return ch; });
+    return Math.min(UNDO_MAX_MS, Math.max(UNDO_MS, ms));
+  }
   // The last message sent from each card or row, so a failed one can go again or be copied.
   var sentLast = {};
   // The board's answer to a card's last press, its status line and tone, until the board's next read brings the receipt (#1843, B4).
@@ -2332,7 +2339,7 @@ const PAGE_SCRIPT = String.raw`
       var slot = resultSlots[key];
       var previous = results[key];
       var canUndo = typeof undoTargetKey === 'string' && undoTargetKey !== '' && typeof undoToken === 'string' && undoToken !== '';
-      if (canUndo) { undoKey = key; clearTimeout(undoTimer); undoTimer = setTimeout(expireUndo, UNDO_MS); }
+      if (canUndo) { undoKey = key; clearTimeout(undoTimer); undoTimer = setTimeout(expireUndo, undoTime(text)); }
       else if (undoKey === key) clearUndoOffer();
       results[key] = { text: text || w('pressFailed'), tone: tone || '', copyText: copyText, canRetry: canRetry === true, pending: tone !== 'done' && tone !== 'alert', awaitingRefresh: tone === 'done', revision: previous ? previous.revision : slot ? slot.revision : '', label: previous ? previous.label : slot ? slot.label : '', unhideKey: unhideKey, canUndo: canUndo, undoTargetKey: undoTargetKey || '', undoToken: undoToken || '' };
       paintResult(key);
