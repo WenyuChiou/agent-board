@@ -2179,7 +2179,7 @@ export const LINES = [
 "    const entries = hooks[event] ?? [];",
 "    const old = manifest.groups[event];",
 "    const kept = old === undefined ? entries : entries.filter((entry) => !isSame(entry, old));",
-"    foreignGroups[event] = kept.map((entry) => hash2(JSON.stringify(entry)));",
+"    foreignGroups[event] = (remove ? kept : kept.filter((entry) => !isSame(entry, group))).map((entry) => hash2(JSON.stringify(entry)));",
 "    if (isReadable && old !== undefined && !entries.some((entry) => isSame(entry, old))) {",
 "      const foreign = manifest.foreignGroups[event];",
 "      const hasUnknown = entries.some((entry) => !Array.isArray(foreign) || !foreign.includes(hash2(JSON.stringify(entry))));",

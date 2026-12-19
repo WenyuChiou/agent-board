@@ -2086,7 +2086,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]
     const kept = old === undefined ? entries : entries.filter(entry => !isSame(entry, old))
-    foreignGroups[event] = kept.map(entry => hash(JSON.stringify(entry)))
+    // A group with the exact bytes setup writes is adopted below, so it is setup's, not another's: recording it as foreign
+    // too left a record the next run rewrote, and setup read as incomplete until then (#2598).
+    foreignGroups[event] = (remove ? kept : kept.filter(entry => !isSame(entry, group))).map(entry => hash(JSON.stringify(entry)))
     if (isReadable && old !== undefined && !entries.some(entry => isSame(entry, old))) {
       // Remember foreign entries so a removed group cannot be confused with an edited command.
       const foreign = manifest.foreignGroups[event]
