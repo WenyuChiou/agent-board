@@ -512,26 +512,25 @@ test('the terminal board reads a whole record while a server writes it (#1819)',
   const lines = versions.map(lineFor)
   assert.notEqual(lines[0], lines[1])
   // A record is there from the start, so a read that finds no line is a read that went wrong. The writer then replaces it,
-  // each time a day and more later and with the other version, while terminal boards (started with `spawn`, so this process
-  // goes on serving the stand-in) read it all the while.
-  const clock = Date.now() - 100 * DAY_MS
+  // each time a day and more later and with the other version, until every terminal board (started with `spawn`, so this
+  // process goes on serving the stand-in) has read it: a reader that starts late on a busy computer still reads while the
+  // record changes. The clock starts far enough back that no record it writes is later than now.
+  const clock = Date.now() - 3000 * DAY_MS
   writeRecord(place, clock, versions[0])
   let isWriting = true
   let rounds = 0
   const writer = (async () => {
-    for (; rounds < 45 && isWriting; rounds += 1) {
+    for (; rounds < 1000 && isWriting; rounds += 1) {
       stub.version = versions[(rounds + 1) % 2]
       await checkVersion(place.file, () => clock + (rounds + 1) * 2 * DAY_MS)
       await pause(40)
     }
-    isWriting = false
   })()
   const seen = []
   const reader = async () => {
-    for (let read = 0; read < 3 || isWriting; read += 1) {
+    for (let read = 0; read < 4; read += 1) {
       const output = await terminalBoardAsync(place)
       seen.push(output.split('\n').filter(one => one.includes(COMMAND)))
-      if (read >= 12) break
     }
   }
   await Promise.all([reader(), reader(), reader()])
