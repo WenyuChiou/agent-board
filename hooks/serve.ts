@@ -3132,10 +3132,11 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchTyped() {
     searchShelves(false);
+    // The notes load starts before the layout, so the layout knows the search still waits for them (#2467).
+    loadSearchContexts();
     if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
     else layout();
     showSearchFailed(searchFailed);
-    loadSearchContexts();
   }
   function loadSearchContexts() {
     if (!pg.query.trim() || searchLoad) return;
@@ -3153,6 +3154,8 @@ const PAGE_SCRIPT = String.raw`
       if (searchLoad !== load) return;
       searchLoad = null;
       showSearchFailed(true);
+      // The search no longer waits for these notes, so its empty line can show (#2467).
+      layout();
     };
     load = call('/api/item?notes=cut', undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
       if (searchLoad !== load) return;
@@ -3167,7 +3170,7 @@ const PAGE_SCRIPT = String.raw`
         contexts[fp] = { text: notes[fp] };
         count += 1;
       });
-      if (count) { contextsLoaded += 1; drawForSearch(); }
+      if (count) { contextsLoaded += 1; drawForSearch(); } else layout();
     }, failed);
     searchLoad = load;
     timer = setTimeout(function searchTimedOut() {
@@ -4580,6 +4583,8 @@ const PAGE_SCRIPT = String.raw`
     paintFilter();
     if (latest && latest.view) drawNote(chipEntries(latest.view));
     layout();
+    // A line about the search's notes goes with the search (#2467).
+    showSearchFailed(searchFailed);
   }
   var filterUi = null;
   var hudFilterOpen = false;
@@ -4760,17 +4765,27 @@ const PAGE_SCRIPT = String.raw`
       pg.nodes.needsOnWay.hidden = onWay <= 0;
     }
     // A folded shelf whose rows all wait for their load (#2291): with no filter it stays, since no filter can leave its rows
-    // out; under a search or filter it stays only if it was on the board at the last layout under the same ones, so a row's
-    // old copy never brings back a shelf the filter hid. While any row the view counts waits, nothing says it is empty.
+    // out; under a search or filter it stays only if it was on the board under the same ones while its rows had their data,
+    // so a row's old copy never brings back a shelf the filter hid. While any row the view counts waits, nothing says it is empty.
     var seenKey = filterKey();
     var kept = Object.create(null);
     var pending = false;
     ['older', 'waitingOthers', 'stopped', 'done'].forEach(function (name) {
-      kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || shelfSeen[name] === seenKey);
+      // Where the shelf was seen is read from layouts whose rows had their data, so a filter pressed and undone while its
+      // rows wait does not lose a place the person saw it (#2467).
+      var seen = shelfSeen[name];
+      if (waiting[name] !== true) {
+        var revision = shelfRevision(name) || '';
+        if (!seen || seen.revision !== revision) seen = shelfSeen[name] = { revision: revision, keys: Object.create(null) };
+        if (count[name] > 0) seen.keys[seenKey] = true;
+        else delete seen.keys[seenKey];
+      }
+      kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || !!seen && seen.keys[seenKey] === true);
       // A search says nothing matches only once every shelf it covers has answered (#2467).
       if ((waiting[name] === true || tokens.length > 0 && shelfLoading(name)) && pg.view !== 'working' && (pg.view !== 'needs' || name === 'older' || name === 'waitingOthers')) pending = true;
-      shelfSeen[name] = count[name] > 0 || kept[name] ? seenKey : undefined;
     });
+    // Nor while the whole notes it reads are on their way (#2467).
+    if (tokens.length > 0 && searchLoad) pending = true;
     // A filter that hides every question must not read as "nothing needs you" while some wait elsewhere (#1144).
     var scope = pg.filters.agents.length
       ? pg.filters.agents.map(nameOf).join(', ')
