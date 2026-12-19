@@ -2749,8 +2749,8 @@ const PAGE_SCRIPT = String.raw`
   // Only text equal to what was sent goes: words typed after the press, or kept across a new connection, stay (#782).
   // A card can be drawn in the board and in the detail rail: when one of its boxes keeps newer words, the other
   // boxes take those words instead of being emptied, so the next draw cannot copy an empty box over them (#1906).
-  // The same words typed again after the press are newer words too: when the card's boxes were typed in after
-  // pressedAt and hold nothing else, they stay (#2484).
+  // The same words typed again after the press are newer words too: when the card was typed in after pressedAt and
+  // no box holds other words, they stay, and an empty box of the card takes them, so the next draw keeps them (#2484).
   function clearDraft(draftKey, sentText, pressedAt) {
     var detailRailEl = document.getElementById('detail-rail');
     var boxes = [];
@@ -2761,7 +2761,15 @@ const PAGE_SCRIPT = String.raw`
     });
     var kept = null;
     boxes.forEach(function (box) { if (box.value.trim() !== sentText && (kept === null || box.value.trim() !== '')) kept = box.value; });
-    if (kept === null && (draftTyped[draftKey] || 0) > pressedAt) return;
+    var retyped = null;
+    if ((draftTyped[draftKey] || 0) > pressedAt && (kept === null || kept.trim() === '')) {
+      boxes.forEach(function (box) { if (retyped === null && box.value.trim() === sentText) retyped = box.value; });
+    }
+    if (retyped !== null) {
+      boxes.forEach(function (box) { if (box.value.trim() === '') box.value = retyped; });
+      pg.drafts[draftKey] = retyped;
+      return;
+    }
     boxes.forEach(function (box) { if (box.value.trim() === sentText) box.value = kept === null ? '' : kept; });
     if (kept !== null) pg.drafts[draftKey] = kept;
     else if (String(pg.drafts[draftKey] || '').trim() === sentText || pg.drafts[draftKey] === undefined) pg.drafts[draftKey] = '';
