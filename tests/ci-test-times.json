@@ -297,7 +297,7 @@
       "More opens and closes by keyboard and keeps its state across a refresh": 23,
       "Needs you keeps a bracketed question and reads the text from a JSON question": 783,
       "Send to Codex is on by default; --no-codex-send turns it off, a plain command keeps either page, a replacement for another reason keeps it off, and each switch replaces a page with the other setting (#318)": 9221,
-      "Settings has one labelled button and five accessible sections in every language and keeps focus inside until closed": 33,
+      "Settings has one labelled button and six accessible sections in every language and keeps focus inside until closed": 33,
       "Settings language in the file beats baked and system language, --lang beats the file, and Automatic follows the system": 1754,
       "Settings language reloads after a successful change, restores its notice, and reports a failed write without reloading": 17,
       "Settings language saves alongside other keys, reloads the running page, localizes later actions and refuses damaged settings": 797,

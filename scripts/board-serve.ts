@@ -798,8 +798,23 @@ export const startServer = (o: ServeOptions): void => {
   // The newer release the daily check found, for the computer's page only (#1819), against the newer of the board script and the
   // package a launcher reports now, so the line goes without a restart once the person has updated.
   const isVersionOff = (): boolean => o.isVersionCheckOff?.() ?? false
+  // The switch and the line are kept in memory, so an idle poll touches no file for them (L4 D24 allows six file operations
+  // per poll). They are worked out again after each pass of the check and each press of the switch, and when the installed
+  // version changes; an edit of the settings file from outside shows at the next pass, while the check itself still reads the
+  // file every time it would ask npm.
+  let pending: { installed: string; isOff: boolean; latest: string | undefined } | undefined
+  const forgetPending = (): void => { pending = undefined }
+  const pendingOf = (addressFile: string): { isOff: boolean; latest: string | undefined } => {
+    const installed = packageVersion !== null && isNewerVersion(packageVersion, boardVersion) ? packageVersion : boardVersion
+    if (pending?.installed !== installed) {
+      const isOff = isVersionOff()
+      pending = { installed, isOff, latest: isOff ? undefined : pendingUpdate(addressFile, installed) }
+    }
+    return pending
+  }
   const updateOf = (isLan: boolean): Pick<GroupOptions, 'update' | 'updateLine'> => {
-    const latest = isLan || o.addressFile === undefined ? undefined : pendingUpdate(o.addressFile, packageVersion !== null && isNewerVersion(packageVersion, boardVersion) ? packageVersion : boardVersion, isVersionOff)
+    if (isLan || o.addressFile === undefined) return {}
+    const { latest } = pendingOf(o.addressFile)
     return latest === undefined ? {} : { update: { latest }, updateLine: updateLineFor(latest, o.s) }
   }
   let rawRefusal: RawRefusal = null
@@ -912,7 +927,7 @@ export const startServer = (o: ServeOptions): void => {
   const startVersionCheck = (): void => {
     if (versionTimer !== undefined || isStopping || o.versionCheck !== true || o.addressFile === undefined) return
     const addressFile = o.addressFile
-    const pass = (): void => void checkVersion(addressFile, clockNow, isVersionOff)
+    const pass = (): void => void checkVersion(addressFile, clockNow, isVersionOff).finally(forgetPending)
     pass()
     versionTimer = setInterval(pass, o.versionCheckMs ?? 3_600_000)
     versionTimer.unref()
@@ -1276,7 +1291,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(isLan || o.addressFile === undefined ? {} : { versionCheck: { isOff: isVersionOff() } }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(isLan || o.addressFile === undefined ? {} : { versionCheck: { isOff: pendingOf(o.addressFile).isOff } }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1561,8 +1576,9 @@ export const startServer = (o: ServeOptions): void => {
         // A settings file that cannot be read or written throws: the press says it could not save.
         try { saved = o.setVersionCheck?.(body.enabled) } catch {}
         if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        forgetPending()
         // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
-        if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff)
+        if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
         const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`
         return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) + lockNote, ...(saved.lockLeft === undefined ? {} : { lockLeft: true }) })
       }
