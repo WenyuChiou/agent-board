@@ -1,4 +1,5 @@
-import { closeSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { versionCheckOf } from '../hooks/board-settings'
 import { readSettings } from './settings-file'
 
@@ -113,10 +114,22 @@ const isThere = (path: string): boolean => {
   }
 }
 
+// Claims from a minute before the window (two minutes ago or earlier), left by servers that died, are litter.
+const removeOldClaims = (file: string, minute: number): void => {
+  try {
+    const stem = basename(file).replace(/\.json$/, '-version-check.')
+    for (const name of readdirSync(dirname(file))) {
+      const found = name.startsWith(stem) ? /^(\d+)\.claim$/.exec(name.slice(stem.length)) : null
+      if (found !== null && Number(found[1]) <= minute - 2) try { unlinkSync(join(dirname(file), name)) } catch {}
+    }
+  } catch {}
+}
+
 // Taken before a request, so page servers started together send one. The claim is named for the minute it is made in; made
 // with `wx`, then the names of the minute before and after are looked at, and a server that finds one gives its own back and
 // does not ask. The later of two claims always sees the earlier, so at most one server asks, and nobody removes a claim that
-// is not their own: one left by a server that died stops the others for two minutes at most. `between` is a step a test runs a
+// is not their own: one left by a server that died stops the others for two minutes at most, and the next server that takes a
+// claim removes it. `between` is a step a test runs a
 // second server in. Returns the claim's path, or null.
 export const takeClaim = (file: string, now: number, between?: () => void): string | null => {
   const minute = Math.floor(now / CLAIM_MS)
@@ -131,6 +144,7 @@ export const takeClaim = (file: string, now: number, between?: () => void): stri
     try { unlinkSync(own) } catch {}
     return null
   }
+  removeOldClaims(file, minute)
   return own
 }
 
