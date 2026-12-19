@@ -82,7 +82,7 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs,
   const post = (path, body, headers = {}) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
   let isClosed = false
   const board = {
-    root, claude, progress, inbox, ask, post, ping, isStopped, looks, get reads() { return reads },
+    root, claude, progress, inbox, ask, post, ping, isStopped, looks, origin, token, get reads() { return reads },
     // A board written the way the board itself and the hooks write it: a new file renamed over the old one.
     replace: title => {
       const temporary = `${progress}.${process.pid}.tmp`
@@ -523,6 +523,30 @@ describe('serve: independent wait-bound checks run side by side (#2168)', { conc
     const hidden = await startBoard({ holdMs: 300, idleMs: 1500 })
     await keepAsking(hidden, '0', 15_000)
     assert.ok(await settledWithin(hidden.isStopped.then(() => true), 1000), 'the server stayed up while only a hidden tab was waiting')
+  })
+
+  test('serve: what a hidden tab loads on its own as the board changes does not keep an idle server alive (#2468)', async () => {
+    // The page's own loads: a folded shelf's rows and the notes a search needs, asked again and again with nothing pressed.
+    const keepLoading = async (board, visible, ms) => {
+      const began = performance.now()
+      while (performance.now() - began < ms) {
+        for (const what of ['shelf=stopped', 'notes=cut']) {
+          try {
+            await fetch(new URL(`/api/item?${what}`, board.origin), { headers: { 'x-board-token': board.token, 'x-board-page': 'p-watch', 'x-board-visible': visible } }).then(response => response.text())
+          } catch { return }
+        }
+        if (await settledWithin(board.isStopped.then(() => true), 300)) return
+      }
+    }
+    // A tab in sight that loads them keeps the server up past its idle time.
+    const watched = await startBoard({ idleMs: 1500 })
+    await keepLoading(watched, '1', 4000)
+    assert.equal(await settledWithin(watched.isStopped.then(() => true), 0), undefined, 'the server went while a tab in sight was loading')
+    await watched.close()
+    // A hidden tab that loads them does not: the server goes after its idle time.
+    const hidden = await startBoard({ idleMs: 1500 })
+    await keepLoading(hidden, '0', 15_000)
+    assert.ok(await settledWithin(hidden.isStopped.then(() => true), 1000), 'the server stayed up while only a hidden tab was loading')
   })
 
   test('serve: when the file watch fails, the page still updates within 3 s from a timer check', async () => {
