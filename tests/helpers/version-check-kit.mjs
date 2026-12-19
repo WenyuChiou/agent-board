@@ -154,7 +154,8 @@ export const waitFor = async (what, isDone, ms = 4_000) => {
 export const control = async () => {
   const place = homeFor()
   await startBoard(place)
-  await waitFor('the control home to ask', () => existsSync(place.record))
+  // The day is written before the request goes out and the claim is given back when it ends: both say the request is over.
+  await waitFor('the control home to ask', () => existsSync(place.record) && claimsOf(place).length === 0)
 }
 export const recordOf = place => JSON.parse(readFileSync(place.record, 'utf8'))
 export const writeRecord = (place, checkedAt, latest) => writeFileSync(place.record, `${JSON.stringify({ checkedAt: new Date(checkedAt).toISOString(), ...(latest === undefined ? {} : { latest }) })}\n`)

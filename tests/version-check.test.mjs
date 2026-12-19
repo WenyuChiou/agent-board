@@ -179,6 +179,7 @@ test('switching off during a request keeps no answer and does not ask again when
   assert.equal(terminalBoard(place).includes(COMMAND), false)
   // Back on: the day was spent by the request that went out, so nothing more is sent.
   assert.equal((await board.call('/api/version-check/switch', { enabled: true }, headers)).body.isOff, false)
+  stub.mode = 'ok'
   await control()
   assert.equal(stub.hits, 2, 'the request of the first home and the control home, and no other')
 })
@@ -208,11 +209,9 @@ test('switching on again shows the kept line and asks at most once (#1819)', asy
   await waitFor('the request', () => stub.hits === 1)
   assert.equal((await board.call('/api/version-check/switch', { enabled: false }, headers)).body.isOff, true)
   assert.equal((await board.call('/api/version-check/switch', { enabled: true }, headers)).body.isOff, false)
-  await control()
-  assert.equal(stub.hits, 2, 'off and on again while the request is out sends no second one (the control home sent the other)')
   stub.release()
   await waitFor('the answer to be kept', () => recordOf(place).latest === newest)
-  assert.equal(stub.hits, 2, 'exactly one request for this home')
+  assert.equal(stub.hits, 1, 'off and on again while the request is out sent no second one: exactly one request')
   assert.deepEqual((await board.model()).model.update, { latest: newest })
 })
 
@@ -367,13 +366,15 @@ test('the hourly timer makes the day\'s check (#1819)', async () => {
   const stub = await registry('ok')
   const timed = homeFor()
   writeRecord(timed, Date.now() - 3_600_000, lower)
-  await startBoard(timed, { ms: 50 })
+  const board = await startBoard(timed, { ms: 50 })
   await pause(150)
   assert.equal(stub.hits, 0, 'a fresh record: the passes ask nothing')
   // Rewritten as 25 hours old, only the timer can make the request that follows.
   writeRecord(timed, Date.now() - 25 * 3_600_000, lower)
-  await waitFor('the timer\'s request', () => stub.hits === 1)
-  await waitFor('the answer', () => recordOf(timed).latest === newer)
+  try {
+    await waitFor('the timer\'s request', () => stub.hits === 1)
+    await waitFor('the answer', () => recordOf(timed).latest === newer)
+  } finally { await board.close() }
 })
 
 test('a home that cannot read its record asks at no pass of the timer (#1819)', async t => {
@@ -382,17 +383,21 @@ test('a home that cannot read its record asks at no pass of the timer (#1819)', 
   writeRecord(blocked, Date.now() - 25 * 3_600_000, newer)
   const undo = makeUnreadable(blocked.record)
   if (undo === null) { t.skip('this account cannot make a file unreadable'); return }
+  const boards = []
   try {
-    await startBoard(blocked, { ms: 50 })
+    boards.push(await startBoard(blocked, { ms: 50 }))
     // A home whose timer does make a request, over the same ticks.
     const timed = homeFor()
     writeRecord(timed, Date.now() - 3_600_000, lower)
-    await startBoard(timed, { ms: 50 })
+    boards.push(await startBoard(timed, { ms: 50 }))
     writeRecord(timed, Date.now() - 25 * 3_600_000, lower)
     await waitFor('the timer\'s request', () => stub.hits >= 1)
     await waitFor('the answer', () => recordOf(timed).latest === newer)
     assert.equal(stub.hits, 1, 'the unreadable home sent nothing over the same ticks')
-  } finally { undo() }
+  } finally {
+    for (const board of boards) await board.close()
+    undo()
+  }
 })
 
 test('a failed request after a newer latest keeps the line and spends the day (#1819)', async () => {

@@ -73,11 +73,12 @@ test('a server that asks keeps its claim for the whole request, and another serv
   const minute = Number(/\.(\d+)\.claim$/.exec(held)[1])
   // Another server's clock, a second after the claim and a minute and a second after it.
   let clock = minute * MINUTE + 30_000
-  await startBoard(place, { now: () => clock, ms: 50 })
+  const others = [await startBoard(place, { now: () => clock, ms: 50 })]
   clock = (minute + 1) * MINUTE + 1_000
-  await startBoard(place, { now: () => clock, ms: 50 })
+  others.push(await startBoard(place, { now: () => clock, ms: 50 }))
   assert.deepEqual(claimsOf(place), [held], 'the held claim is where it was')
   assert.equal(stub.hits, 1)
+  for (const other of others) await other.close()
   stub.release()
   await waitFor('the record', () => existsSync(place.record) && recordOf(place).latest === newer)
   await waitFor('the claim to go', () => claimsOf(place).length === 0)
