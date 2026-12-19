@@ -5592,7 +5592,8 @@ const PAGE_SCRIPT = String.raw`
     isVersionSwitching = true;
     versionToggle.disabled = true;
     call('/api/version-check/switch', { enabled: isVersionOff }).then(function (data) {
-      if (!data.ok) { settingsSay(data.note || w('versionSwitchFailed'), true); return; }
+      // A 200 whose body could not be read has no isOff: the page does not know what was switched, so it says it failed.
+      if (!data.ok || typeof data.isOff !== 'boolean') { settingsSay(data.note || w('versionSwitchFailed'), true); return; }
       versionSwitchShown({ isOff: Boolean(data.isOff) });
       settingsSay(data.note || w('settingsChanged', w('settingsVersionCheck'), w(data.isOff ? 'settingsOff' : 'settingsOn')));
       refresh(true);

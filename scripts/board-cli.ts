@@ -34,7 +34,7 @@ import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer, updateLineFor } from './board-serve'
-import { isNewerVersion, pendingUpdate } from './version-check'
+import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
@@ -2607,7 +2607,7 @@ const runtimeAddressFolder = (): string => {
 // The one line the daily check leaves for the terminal board (#1819): it only reads what the page server kept and never asks npm.
 const updateLine = (): string => {
   try {
-    const latest = pendingUpdate(join(runtimeAddressFolder(), addressFileName(board(path))), [boardVersion, process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''].reduce((newest, one) => /^\d+\.\d+\.\d+$/.test(one) && isNewerVersion(one, newest) ? one : newest))
+    const latest = pendingUpdate(join(runtimeAddressFolder(), addressFileName(board(path))), [boardVersion, process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''].reduce((newest, one) => /^\d+\.\d+\.\d+$/.test(one) && isNewerVersion(one, newest) ? one : newest), () => versionCheckOffAt(settingsPath(path)))
     return latest === undefined ? '' : `\n${updateLineFor(latest, s)}\n`
   } catch { return '' }
 }
@@ -3131,6 +3131,9 @@ const serveChild = (): void => {
       // With no pick saved, the panel shows the setup language the board uses, not Automatic.
       language: () => settingsLangOf(settingsNow()) ?? langOf(BAKED.lang) ?? 'auto',
       setLanguage: saveLanguage,
+      // Read from the settings file each time it is asked, not from the copy the page's idle poll keeps (#1819).
+      isVersionCheckOff: () => versionCheckOffAt(settingsPath(path)),
+      setVersionCheck: isOn => saveSettings({ versionCheck: isOn }),
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
