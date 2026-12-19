@@ -6,7 +6,7 @@ import { after, before, describe, test } from 'node:test'
 import { performance } from 'node:perf_hooks'
 import { parseProgress } from '../hooks/parse.ts'
 import { EN } from '../hooks/strings-en.ts'
-import { SERVE_FIRST_BYTES, SERVE_JSON_MS, SERVE_LIST_MS } from './e2e/lib/budget.mjs'
+import { SERVE_FIRST_BYTES, SERVE_JSON_MS, SERVE_LIST_MS, SERVE_WARM_UP_REQUESTS as WARM_UP_REQUESTS } from './e2e/lib/budget.mjs'
 import { openBoardView, pageDom, run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
@@ -15,9 +15,6 @@ const LIST_LINE = 160
 
 // The middle of a timed run: the first request of a server or a process also compiles the board, which a person pays once.
 const median = times => times.slice().sort((a, b) => a - b)[Math.floor(times.length / 2)]
-// A server's next few requests are still slower, while Node compiles the code that now runs often: 188, 127, 114, then 73
-// to 86 ms each on one PC. So the first four are not timed.
-const WARM_UP_REQUESTS = 4
 
 // Every value under `key` anywhere in a JSON value.
 const valuesOf = (value, key, found = []) => {
