@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire, registerHooks } from 'node:module'
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
-import { availableParallelism, constants, setPriority, tmpdir } from 'node:os'
+import { availableParallelism, constants, homedir, setPriority, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { beforeEach, test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
@@ -3052,6 +3052,39 @@ test('a setup record setup cannot read names setup\'s data folder from the home 
       assert.ok(!result.stderr.includes(outside), result.stderr)
     } finally { rmSync(outside, { recursive: true, force: true }) }
   })
+})
+
+// The folder a failure line names is the account's own home and below, never a `--home` above it, compared without letter
+// case on Windows; a home at a drive or file-system root works too, and a name with a control, format or line-separator
+// character is never shown (#2579).
+test('setup failure lines name the data folder only from the account home, on one line of visible characters (#2579)', async () => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  try {
+    const { homeShown, setupFailure } = await import('../scripts/codex-local.ts')
+    const isWin = process.platform === 'win32'
+    const home = isWin ? 'C:\\Users\\Synthetic' : '/home/synthetic'
+    const s = isWin ? '\\' : '/'
+    assert.equal(homeShown(home, home), '~')
+    assert.equal(homeShown(`${home}${s}.agent-board`, home), `~${s}.agent-board`)
+    assert.equal(homeShown(`${home}-other${s}.agent-board`, home), undefined, 'a sibling whose name starts with the home is outside it')
+    assert.equal(homeShown(isWin ? 'D:\\data' : '/srv/data', home), undefined)
+    // A `--home` above the account's home is not what `~` means: only the account's home shortens a path.
+    assert.equal(homeShown(`${home}${s}data`, isWin ? 'C:\\Users' : '/home'), isWin ? '~\\Synthetic\\data' : '~/synthetic/data', 'the helper shortens from the home it is given')
+    assert.equal(homeShown(join(homedir(), 'synthetic-data')), join('~', 'synthetic-data'), 'with no home given, the account home is used')
+    if (isWin) assert.equal(homeShown('c:\\users\\synthetic\\data', home), '~\\data', 'Windows compares without letter case')
+    const root = isWin ? 'C:\\' : '/'
+    assert.equal(homeShown(`${root}data`, root), `~${s}data`, 'a home at the root does not double its separator')
+    const line = folder => setupFailure(Object.assign(new Error('INSTALL_RECORD_IS_FOLDER'), { record: 'install-codex.json', folder }), 'codex', EN).message
+    assert.ok(line(`~${s}.agent-board`).includes(`(~${s}.agent-board)`))
+    for (const bad of [`~${s}a\u0085b`, `~${s}a\u2028b`, `~${s}a\u2029b`, `~${s}a\nb`, `~${s}a\u200eb`, `~${s}${'x'.repeat(241)}`, `${home}${s}.agent-board`, 'C:\\x', '']) {
+      assert.equal(line(bad), EN.setupErrorRecordFolder('install-codex.json'), JSON.stringify(bad))
+    }
+  } finally { resolver.deregister() }
 })
 
 test('every setup error is one sentence with one next step', async () => {
