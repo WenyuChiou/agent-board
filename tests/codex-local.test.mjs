@@ -15988,6 +15988,356 @@ require('node:module').syncBuiltinESMExports()
   }
 }))
 
+// A recovery claim that a crash tore, that another process's pid reused, or that several hooks found at once (#2623).
+// The probe records every helper start (with its pid) and every recovery pass (start and end, in ms). `pass` is the
+// body of a function (n, real, rawSpawnSync) that may answer pass number n itself; real() runs the pass.
+const recoveryProbe = (f, pass = '(n, real) => real()') => {
+  const spawnsFile = join(f.home, 'probe-helper-starts')
+  const passesFile = join(f.home, 'probe-recovery-passes')
+  const preload = join(f.home, 'probe-recovery.cjs')
+  f.save(preload, `const child = require('node:child_process')
+const fs = require('node:fs')
+const spawn = child.spawn
+const spawnSync = child.spawnSync
+child.spawn = (executable, args, options) => {
+  const result = spawn(executable, args, options)
+  if (Array.isArray(args) && args.includes('--recover-pending')) fs.appendFileSync(${JSON.stringify(spawnsFile)}, Date.now() + ' ' + result.pid + '\\n')
+  return result
+}
+const answer = ${pass}
+child.spawnSync = (executable, args, options) => {
+  if (!(Array.isArray(args) && args.includes('--recover-hooks'))) return spawnSync(executable, args, options)
+  const n = (fs.existsSync(${JSON.stringify(passesFile)}) ? fs.readFileSync(${JSON.stringify(passesFile)}, 'utf8').split('\\n').filter(Boolean).length : 0) + 1
+  const start = Date.now()
+  const result = answer(n, () => spawnSync(executable, args, options), spawnSync)
+  fs.appendFileSync(${JSON.stringify(passesFile)}, JSON.stringify({ n, start, end: Date.now() }) + '\\n')
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const lines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []
+  return {
+    preload,
+    env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
+    starts: () => lines(spawnsFile).map(line => { const [at, pid] = line.split(' ').map(Number); return { at, pid } }),
+    passes: () => lines(passesFile).map(line => JSON.parse(line)),
+  }
+}
+const stopRecoveryHelpers = async probe => { for (const { pid } of probe.starts()) if (isReporterAlive(pid)) await stopReporter(pid) }
+const recoverySession = (f, id) => ({
+  payload: JSON.stringify({ conversationId: id, invocationNum: 0, prompt: 'PRIVATE_PROMPT', approval: 'PRIVATE_APPROVAL' }),
+  record: join(f.root, 'sessions', createHash('sha256').update(`antigravity:${id}`).digest('hex') + '.json'),
+})
+const isRecoveryApplied = (f, id) => { const { record } = recoverySession(f, id); return existsSync(record) && JSON.parse(readFileSync(record, 'utf8')).state === 'waiting' }
+// The installed hook's worker, run by hand: it started 3 s ago, so it is past its deadline, queues its Stop and asks for recovery.
+const fireStopWorker = (f, env, id) => new Promise(done => {
+  const child = spawn(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const limit = setTimeout(() => child.kill('SIGKILL'), 8000)
+  child.on('close', status => { clearTimeout(limit); done({ status, stderr }) })
+  child.stdin.end(recoverySession(f, id).payload)
+})
+const ageFile = (file, ms) => { const when = new Date(Date.now() - ms); utimesSync(file, when, when) }
+const exitedProcessPid = f => {
+  const exited = spawnSync(process.execPath, ['-e', ''], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 5000 })
+  assert.equal(exited.status, 0)
+  assert.equal(isReporterAlive(exited.pid), false)
+  return exited.pid
+}
+const recoveryWitness = (f, recovery, probe) => () => `helper starts ${JSON.stringify(probe.starts().length)}, passes ${JSON.stringify(probe.passes().length)}, queued ${JSON.stringify(pendingFiles(f))}, claim ${existsSync(recovery.lease) ? JSON.stringify(readFileSync(recovery.lease, 'utf8').slice(0, 80)) : 'absent'}, hook log ends ${JSON.stringify(hookLog(f).split(/\r?\n/).filter(Boolean).slice(-2))}`
+// One hook worker meets the claim already in place: it starts one helper, the helper replays the event and leaves no claim.
+const expectOneRecovery = async (f, recovery, probe, id, env = probe.env) => {
+  const hook = await fireStopWorker(f, env, id)
+  assert.equal(hook.status, 0, hook.stderr)
+  const seen = recoveryWitness(f, recovery, probe)
+  await waitForAutomaticRecovery(() => probe.starts().length >= 1, () => 'the hook must start a recovery helper: ' + seen(), 6000)
+  await waitForAutomaticRecovery(() => isRecoveryApplied(f, id) && pendingFiles(f).length === 0 && !existsSync(recovery.lease), () => 'the queued event must be replayed and no claim left: ' + seen(), 6000)
+  assert.equal(probe.starts().length, 1, 'one helper only')
+}
+const claimBytes = (pid, token, created) => JSON.stringify({ version: 1, pid, token, created })
+
+test('automatic hook recovery replaces a torn claim past its age limit and replays the queued event (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  try {
+    // An empty file and a cut-off one, as a crash between creating the claim and finishing its write leaves them.
+    for (const [round, torn] of ['', '{"version":1,"pid":12'].entries()) {
+      f.save(recovery.lease, torn)
+      ageFile(recovery.lease, 10 * 60000)
+      rmSync(join(f.home, 'probe-helper-starts'), { force: true })
+      await expectOneRecovery(f, recovery, probe, `torn-claim-${round}`)
+    }
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('automatic hook recovery replaces a claim that fails its field checks once the file is past its age limit (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  // Valid JSON, but `created` is more than 60 s ahead, as after the clock was set back. The file itself is old.
+  f.save(recovery.lease, claimBytes(process.pid, 'e'.repeat(32), Date.now() + 10 * 60000))
+  ageFile(recovery.lease, 10 * 60000)
+  try { await expectOneRecovery(f, recovery, probe, 'invalid-claim') } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('two candidates for one torn recovery claim: exactly one takes it over (#2623)', { timeout: 15000 }, () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  const selected = process.platform === 'win32' ? resolve(f.progress).toLowerCase() : resolve(f.progress)
+  const claim = join(f.root, `hook-recovery-${createHash('sha256').update(selected).digest('hex')}.json`)
+  f.save(claim, '{"version":1,"pid":')
+  ageFile(claim, 10 * 60000)
+  const worker = join(f.home, 'torn-candidate.mjs')
+  f.save(worker, `import { claimHookRecovery } from ${JSON.stringify(new URL('../scripts/hook-recovery-owner.ts', import.meta.url).href)}
+import { withLocalLock } from ${JSON.stringify(new URL('../scripts/local-lock.ts', import.meta.url).href)}
+const [root, progress, value] = process.argv.slice(2)
+const request = { ...JSON.parse(value), pid: process.pid }
+const owned = withLocalLock(progress + '.agent-board-lock', () => claimHookRecovery(root, progress, request), { waitMs: 1500 })
+process.stdout.write(JSON.stringify({ owned, pid: process.pid, token: request.token }))
+`)
+  const created = Date.now()
+  // A torn claim names no token, so a candidate that has none to replace asks with its own as the previous one.
+  const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [worker, f.root, f.progress, JSON.stringify({ previous: token.repeat(32), token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
+  const outcomes = results.map(result => {
+    assert.equal(result.error, undefined, hookFailure(result))
+    assert.equal(result.status, 0, hookFailure(result))
+    return JSON.parse(result.stdout)
+  })
+  const winners = outcomes.filter(outcome => outcome.owned)
+  assert.equal(winners.length, 1, JSON.stringify(outcomes))
+  assert.deepEqual(JSON.parse(readFileSync(claim, 'utf8')), { version: 1, pid: winners[0].pid, token: winners[0].token, created })
+  assert.equal(existsSync(`${f.progress}.agent-board-lock`), false)
+}))
+
+test('a hook worker stopped while writing its recovery claim leaves no claim under the final name, and the next hook\'s recovery runs at once (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  // The first hook worker ends the moment it would write the claim's content, by whichever write it uses.
+  const killed = join(f.home, 'stop-on-claim-write.cjs')
+  f.save(killed, `const fs = require('node:fs')
+const isClaim = data => { const text = typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : ''; return text.length < 400 && text.includes('"token"') && text.includes('"pid"') && text.includes('"created"') && !text.includes('"argv"') && !text.includes('"event"') }
+for (const method of ['writeFileSync', 'writeSync', 'appendFileSync']) {
+  const original = fs[method]
+  fs[method] = (target, data, ...rest) => { if (!process.argv.includes('--recover-pending') && isClaim(data)) process.kill(process.pid, 'SIGKILL'); return original(target, data, ...rest) }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  try {
+    await fireStopWorker(f, { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(killed)}` }, 'stopped-worker')
+    assert.equal(existsSync(recovery.lease), false, 'nothing readable as a claim may stay under the final name: ' + recoveryWitness(f, recovery, probe)())
+    await expectOneRecovery(f, recovery, probe, 'next-hook')
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('automatic hook recovery takes over an old claim whose pid now belongs to another process (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  // The owner is gone; another process, started after the claim was made, now has its pid.
+  const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true })
+  try {
+    assert.ok(isReporterAlive(other.pid))
+    f.save(recovery.lease, claimBytes(other.pid, 'd'.repeat(32), Date.now() - 60000))
+    await expectOneRecovery(f, recovery, probe, 'reused-pid')
+  } finally {
+    await stopRecoveryHelpers(probe)
+    await stopReporter(other.pid)
+  }
+}))
+
+test('a recovery pass takes over an old claim whose pid now belongs to another process (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  const selected = process.platform === 'win32' ? resolve(f.progress).toLowerCase() : resolve(f.progress)
+  const claim = join(f.root, `hook-recovery-${createHash('sha256').update(selected).digest('hex')}.json`)
+  const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true })
+  try {
+    assert.ok(isReporterAlive(other.pid))
+    f.save(claim, claimBytes(other.pid, '5'.repeat(32), Date.now() - 60000))
+    const worker = join(f.home, 'reused-pid-candidate.mjs')
+    f.save(worker, `import { claimHookRecovery } from ${JSON.stringify(new URL('../scripts/hook-recovery-owner.ts', import.meta.url).href)}
+import { withLocalLock } from ${JSON.stringify(new URL('../scripts/local-lock.ts', import.meta.url).href)}
+const [root, progress, value] = process.argv.slice(2)
+const request = { ...JSON.parse(value), pid: process.pid }
+const owned = withLocalLock(progress + '.agent-board-lock', () => claimHookRecovery(root, progress, request), { waitMs: 1500 })
+process.stdout.write(JSON.stringify({ owned, pid: process.pid }))
+`)
+    const created = Date.now()
+    const result = spawnSync(process.execPath, [worker, f.root, f.progress, JSON.stringify({ previous: '5'.repeat(32), token: '6'.repeat(32), created })], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+    assert.equal(result.status, 0, hookFailure(result))
+    const outcome = JSON.parse(result.stdout)
+    assert.equal(outcome.owned, true, 'the pass must take the claim over, or the hook side and the pass side disagree')
+    assert.deepEqual(JSON.parse(readFileSync(claim, 'utf8')), { version: 1, pid: outcome.pid, token: '6'.repeat(32), created })
+  } finally { await stopReporter(other.pid) }
+}))
+
+// Hooks on a held board lock: each queues its event and asks for recovery, and the lock stays held while the helpers are counted.
+const heldLockHooks = async (f, recovery, probe, ids, seed) => {
+  const locked = lockedProgress(f)
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(probe.preload)}` }
+  seed?.()
+  const hooks = await Promise.all(ids.map(id => fireStopWorker(f, env, id)))
+  for (const hook of hooks) assert.equal(hook.status, 0, hook.stderr)
+  return { locked, starts: probe.starts().length }
+}
+
+test('three hooks that find the same stale claim at once start one recovery helper, and every queued event is replayed (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const ids = ['stale-a', 'stale-b', 'stale-c']
+  let locked
+  try {
+    const run = await heldLockHooks(f, recovery, probe, ids, () => f.save(recovery.lease, claimBytes(exitedProcessPid(f), 'b'.repeat(32), Date.now() - 31000)))
+    locked = run.locked
+    assert.equal(run.starts, 1, 'one helper for the stale claim: ' + recoveryWitness(f, recovery, probe)())
+    assert.equal(pendingFiles(f).length, 3)
+    unlinkSync(locked.marker)
+    await waitForAutomaticRecovery(() => ids.every(id => isRecoveryApplied(f, id)) && pendingFiles(f).length === 0 && !existsSync(recovery.lease), () => 'all three events must be replayed and no claim left: ' + recoveryWitness(f, recovery, probe)(), 12000)
+  } finally {
+    if (locked) rmSync(locked.marker, { force: true })
+    await stopRecoveryHelpers(probe)
+  }
+}))
+
+test('busy recovery passes wait longer before each retry and stay within three passes and the 8 s job (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  // Every pass answers at once that the board lock is busy, as the pass does while a writer holds it.
+  const probe = recoveryProbe(f, `(n) => ({ status: 0, signal: null, error: undefined, pid: 0, output: null, stderr: '', stdout: JSON.stringify({ recoveryVersion: 1, processed: 0, pending: 1, owner: 'busy' }) })`)
+  try {
+    const hook = await fireStopWorker(f, probe.env, 'busy-passes')
+    assert.equal(hook.status, 0, hook.stderr)
+    await waitForAutomaticRecovery(() => probe.starts().length === 1, 'the hook must start one recovery helper', 6000)
+    const [{ at, pid }] = probe.starts()
+    await waitForAutomaticRecovery(() => !isReporterAlive(pid), 'the helper must end within its job', 12000)
+    const passes = probe.passes()
+    assert.ok(passes.length >= 2 && passes.length <= 3, `passes made: ${passes.length}`)
+    const pauses = passes.slice(1).map((pass, index) => pass.start - passes[index].end)
+    for (const pause of pauses) assert.ok(pause > 20, `a retry after a busy pass must wait first; pauses (ms): ${JSON.stringify(pauses)}`)
+    if (pauses.length === 2) assert.ok(pauses[1] > pauses[0], `the pause must grow; pauses (ms): ${JSON.stringify(pauses)}`)
+    assert.ok(passes.at(-1).end - at < 8000, 'the job ends within 8 s')
+    assert.equal(existsSync(recovery.lease), false)
+    // Manual recovery stays possible.
+    assert.equal(pendingFiles(f).length, 1)
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    assert.equal(manual.status, 0, manual.stderr)
+    assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('an event queued during a recovery\'s last pass is replayed with no further prompt (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const late = recoverySession(f, 'queued-late')
+  const lateHook = { args: [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', 'LATE'], input: late.payload }
+  // Passes 1 and 2 are spent leaving work pending. Pass 3 is real; once it has drained the queue, and while the helper
+  // still holds its claim, another hook queues an event, and its request coalesces on that claim.
+  const probe = recoveryProbe(f, `(n, real, raw) => {
+    if (n < 3) return { status: 0, signal: null, error: undefined, pid: 0, output: null, stderr: '', stdout: JSON.stringify({ recoveryVersion: 1, processed: 0, pending: 1, owner: 'owned' }) }
+    const result = real()
+    if (n === 3) {
+      const hook = JSON.parse(process.env.AB_LATE_HOOK)
+      hook.args[hook.args.length - 1] = String(Date.now() - 3000)
+      raw(process.execPath, hook.args, { input: hook.input, encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    }
+    return result
+  }`)
+  const env = { ...probe.env, AB_LATE_HOOK: JSON.stringify(lateHook) }
+  try {
+    const first = await fireStopWorker(f, env, 'queued-first')
+    assert.equal(first.status, 0, first.stderr)
+    const seen = recoveryWitness(f, recovery, probe)
+    await waitForAutomaticRecovery(() => probe.passes().length >= 3, () => 'the helper must reach its third pass: ' + seen(), 8000)
+    await waitForAutomaticRecovery(() => isRecoveryApplied(f, 'queued-first') && isRecoveryApplied(f, 'queued-late') && pendingFiles(f).length === 0 && !existsSync(recovery.lease), () => 'the event queued during the last pass must be replayed with no further prompt: ' + seen(), 10000)
+    assert.ok(probe.starts().length <= 2, 'at most one follow-up helper after the first')
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('events that each arrive just after a recovery releases its claim start a bounded number of helpers and are all replayed with no further prompt (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const ids = Array.from({ length: 6 }, (_, index) => `after-release-${index}`)
+  try {
+    for (const id of ids) {
+      const hook = await fireStopWorker(f, probe.env, id)
+      assert.equal(hook.status, 0, hook.stderr)
+      // The next hook arrives as soon as this one's claim is gone.
+      const until = Date.now() + 3000
+      while (existsSync(recovery.lease) && Date.now() < until) await new Promise(done => setTimeout(done, 10))
+    }
+    await waitForAutomaticRecovery(() => ids.every(id => isRecoveryApplied(f, id)) && pendingFiles(f).length === 0, () => 'every event must be replayed with no further prompt: ' + recoveryWitness(f, recovery, probe)(), 12000)
+    assert.ok(probe.starts().length < ids.length, `helper starts must stay bounded; ${probe.starts().length} helpers for ${ids.length} events`)
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('automatic hook recovery starts one helper when two hooks find no claim at once (#2623)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  let locked
+  try {
+    const run = await heldLockHooks(f, recovery, probe, ['first-claimer', 'second-claimer'])
+    locked = run.locked
+    assert.equal(run.starts, 1, recoveryWitness(f, recovery, probe)())
+    unlinkSync(locked.marker)
+    await waitForAutomaticRecovery(() => isRecoveryApplied(f, 'first-claimer') && isRecoveryApplied(f, 'second-claimer') && !existsSync(recovery.lease), () => recoveryWitness(f, recovery, probe)(), 12000)
+  } finally {
+    if (locked) rmSync(locked.marker, { force: true })
+    await stopRecoveryHelpers(probe)
+  }
+}))
+
+test('automatic hook recovery leaves a claim alone that is younger than 30 s, even when its owner is gone (#2623)', { timeout: 15000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const claim = claimBytes(exitedProcessPid(f), 'a'.repeat(32), Date.now() - 5000)
+  f.save(recovery.lease, claim)
+  const hook = await fireStopWorker(f, probe.env, 'young-claim')
+  assert.equal(hook.status, 0, hook.stderr)
+  assert.equal(probe.starts().length, 0)
+  assert.equal(readFileSync(recovery.lease, 'utf8'), claim)
+  assert.equal(pendingFiles(f).length, 1)
+}))
+
+test('automatic hook recovery leaves a torn claim alone while the file is younger than its age limit (#2623)', { timeout: 15000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  // An older version's worker may still be writing it.
+  f.save(recovery.lease, '')
+  const hook = await fireStopWorker(f, probe.env, 'young-torn-claim')
+  assert.equal(hook.status, 0, hook.stderr)
+  assert.equal(probe.starts().length, 0)
+  assert.equal(readFileSync(recovery.lease, 'utf8'), '')
+  assert.equal(pendingFiles(f).length, 1)
+}))
+
+test('automatic hook recovery refuses an oversize or hard-linked claim at any age (#2623)', { timeout: 15000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const dead = exitedProcessPid(f)
+  const oversize = claimBytes(dead, 'a'.repeat(32), Date.now() - 60000).replace('}', `,"padding":"${'x'.repeat(2100)}"}`)
+  f.save(recovery.lease, oversize)
+  ageFile(recovery.lease, 10 * 60000)
+  const first = await fireStopWorker(f, probe.env, 'oversize-claim')
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(probe.starts().length, 0)
+  assert.equal(readFileSync(recovery.lease, 'utf8'), oversize)
+  const linked = claimBytes(dead, 'a'.repeat(32), Date.now() - 60000)
+  f.save(recovery.lease, linked)
+  ageFile(recovery.lease, 10 * 60000)
+  linkSync(recovery.lease, `${recovery.lease}.link`)
+  const second = await fireStopWorker(f, probe.env, 'linked-claim')
+  assert.equal(second.status, 0, second.stderr)
+  assert.equal(probe.starts().length, 0)
+  assert.equal(readFileSync(recovery.lease, 'utf8'), linked)
+}))
+
 test('a hook run whose reporter fails saves the event to pending instead of dropping it', { timeout: 30000 }, () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   // Only for its observers: the recovery helper's pid file and attempt count.
