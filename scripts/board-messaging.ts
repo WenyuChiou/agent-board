@@ -722,6 +722,21 @@ export const createMessaging = (directory: string, isDefault = false, gate?: Mes
 
 const CONTENTION_ERRNO = new Set(['EEXIST', 'EPERM', 'EBUSY', 'EAGAIN'])
 const WRITE_CONTENTION_ERRNO = new Set(['EPERM', 'EBUSY', 'EAGAIN'])
+// A save that did not happen: a file held for a moment, a store flush that failed, or the hub's own answer to either. Every
+// reader gives it the one answer, MESSAGE_STORE_BUSY, and a caller asks again with the same reference (#2628).
+export const isUnsaved = (error: unknown): boolean => {
+  const found = error as { code?: unknown; isFlushFailure?: unknown; message?: unknown } | null
+  return found?.isFlushFailure === true || WRITE_CONTENTION_ERRNO.has(String(found?.code ?? '')) || found?.message === 'MESSAGE_STORE_BUSY'
+}
+// A release is safe to repeat, so one that was not saved is asked again, a few times and while the deadline has time left.
+export const releaseWithin = async (ask: () => Promise<unknown>, deadline: number): Promise<void> => {
+  for (let asks = 1; ; asks++) {
+    try { await ask(); return } catch (error) {
+      if (!isUnsaved(error) || asks >= 5 || deadline - Date.now() < 100) throw error
+      await new Promise(done => setTimeout(done, 40))
+    }
+  }
+}
 const isClaimContention = (error: unknown): boolean => {
   if (!(error instanceof Error)) return false
   if (error.message === 'MESSAGE_STORE_IN_USE') return true
@@ -1088,7 +1103,7 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
         const left = deadline - Date.now()
         if (access.isDeferred() || access.isCutOff()) {
           isHeld = true
-          if (left > 0) try { await mailboxAccess(directory, Math.min(boardWait, left)).call('mailbox-release', { agent, session, ref }, Date.now()); isHeld = false } catch {}
+          if (left > 0) try { await releaseWithin(() => mailboxAccess(directory, Math.min(boardWait, Math.max(deadline - Date.now(), 1))).call('mailbox-release', { agent, session, ref }, Date.now()), deadline); isHeld = false } catch {}
         }
         throw error
       }
@@ -1120,8 +1135,10 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     send: async (body: { agent: string; session: string; text: string; id: string; from: string; folderDigest: string }, now: number): Promise<void> => { await access.call('peer-send', body, now) },
     // A plugin that took a message and cannot hand it over gives the claim back at once instead of holding it.
     release: async (agent: string, session: string, ref: string, now: number, isUnsent = false): Promise<void> => {
-      const left = deadline - Date.now()
-      await mailboxAccess(directory, Math.min(boardWait, left), Math.min(storeWait, left), true).call('mailbox-release', { agent, session, ref, ...(isUnsent ? { unsent: true } : {}) }, now)
+      await releaseWithin(() => {
+        const left = deadline - Date.now()
+        return mailboxAccess(directory, Math.min(boardWait, left), Math.min(storeWait, left), true).call('mailbox-release', { agent, session, ref, ...(isUnsent ? { unsent: true } : {}) }, now)
+      }, deadline)
     },
     // An OpenCode plugin marks the wake it is about to start, in the store it can write itself when no board runs (#724).
     attempt: async (agent: string, session: string, ref: string, now: number): Promise<void> => {

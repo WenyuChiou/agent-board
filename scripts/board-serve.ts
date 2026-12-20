@@ -27,7 +27,7 @@ import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddr
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
-import { createMessaging, readTurnLog } from './board-messaging'
+import { createMessaging, isUnsaved, readTurnLog } from './board-messaging'
 import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
 import { watchBoard } from './board-watch'
 import { IDLE_RETRY_MS, idleStep } from './board-idle'
@@ -1158,9 +1158,8 @@ export const startServer = (o: ServeOptions): void => {
       catch (error) {
         // A temporary file lock is storage unavailability, not a stale binding.
         // Only the owner's lease-bounded poller retries; sends and receipts do not.
-        const code = (error as { code?: unknown } | null)?.code
         // A store that could not be flushed saved nothing too: the same answer, so every client asks again (#2628).
-        if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code)) || (error as { isFlushFailure?: unknown } | null)?.isFlushFailure === true) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
+        if (isUnsaved(error)) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
       }
     }
@@ -1694,8 +1693,7 @@ export const startServer = (o: ServeOptions): void => {
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
             if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), receipt: first })
-            const code = (error as { code?: unknown } | null)?.code
-            if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
+            if (isUnsaved(error)) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
             if (error instanceof Error && error.message === 'NO_RECORDED_ROUTE' && decision !== undefined && !decision.canSend) {
               const state = sessionState(o.view(), agent, text(body.session))
@@ -1833,9 +1831,8 @@ export const startServer = (o: ServeOptions): void => {
         return json(res, pasted.isAdded ? 200 : 409, { note: pasted.note, review: pasted.review })
       }
     } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code
       if (url.pathname === '/api/repair-lock') return json(res, 500, { note: o.s.sharedLockRepairFailed })
-      if (url.pathname === '/api/act' && body.type === 'message' && ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
+      if (url.pathname === '/api/act' && body.type === 'message' && isUnsaved(error)) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
       const note = o.failure(error, isLan)
       if (note === null) {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)

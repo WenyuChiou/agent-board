@@ -457,18 +457,19 @@ const placeFile = async ($: EngineInterface, from: string, to: string, isWin: bo
 }
 
 // The completed temp file goes to disk before it replaces the ledger (#2628): the engine has no flush call, so a Node child
-// makes it. True when the child said it flushed. A child that started and did not finish (a timeout, a kill) or that failed is a
-// flush that did not happen, and the old ledger then stays. Only a computer where the child could not be started at all moves the
-// file unflushed, as before: a run rejected with a missing program (never a timeout) or the shell's 127 with no output.
+// makes it. True when the child said it flushed. Anything else is a flush that did not happen and the old ledger stays: a child
+// that started and did not finish (a timeout, a kill), one that failed, or a Node that could not be launched (EACCES, EAGAIN).
+// Only positive proof of no Node moves the file unflushed, as before: a run rejected with ENOENT or "command not found", or the
+// shell's 127 with no output and that same text on stderr.
+const NO_PROGRAM = /\bENOENT\b|command not found|is not recognized/i
 const flushFile = async ($: EngineInterface, file: string): Promise<boolean> => {
   let isAbsent = false
   const ran = await $.process.run(['node', '-e', LEDGER_FLUSH, '--', file], { timeoutMs: 10000 }).catch((error: unknown) => {
-    const text = messageOf(error)
-    isAbsent = !/ETIMEDOUT|timeout|timed out/i.test(text) && /ENOENT|not found|cannot start|spawn/i.test(text)
+    isAbsent = NO_PROGRAM.test(messageOf(error))
     return null
   })
   if (ran === null) return isAbsent
-  return ran.exitCode === 0 && ran.stdout === FLUSH_DONE || ran.exitCode === 127 && ran.stdout === ''
+  return ran.exitCode === 0 && ran.stdout === FLUSH_DONE || ran.exitCode === 127 && ran.stdout === '' && NO_PROGRAM.test(ran.stderr)
 }
 
 // The temp file is complete before it replaces the ledger, so readers never see half a write. On
