@@ -4275,7 +4275,6 @@ const writeMessageState = (root: string, changed: MessageState, now: number, cla
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
     writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(next) }), { mode: 0o600, flag: 'wx' })
-    flushFile(temp)
     replaceMessageFile(temp, file)
   } finally {
     try { unlinkSync(temp) } catch {}

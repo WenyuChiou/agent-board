@@ -118,27 +118,21 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // On Windows a virus scanner or indexer can hold a file just written, and a rename onto it then
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
-// A temp file is flushed to disk before it replaces a store, so a power loss cannot leave an empty or partial file under the
-// store's name (#2628). A flush that fails throws, and the caller's rename never runs: the old file stays. The open waits out the
-// same short holds the rename does (a scanner on Windows), so the store is called busy only if it stays busy. An error from here
-// says isFlushFailure: a save that did not happen, which is never read as an absent store or as a refusal of the caller's request.
+// The question ledger's temp file is flushed to disk before it is placed, so a power loss cannot leave an empty or partial file
+// under the ledger's name (#2628). A flush that fails throws, and the caller's placing never runs: the old ledger stays. The open
+// waits out the same short holds the rename does (a scanner on Windows), so the ledger is called busy only if it stays busy.
 export const flushFile = (file: string): void => {
-  try {
-    let fd = -1
-    for (let attempt = 0; fd < 0; attempt++) {
-      try {
-        fd = openSync(file, 'r+')
-      } catch (error) {
-        const wait = RENAME_WAITS_MS[attempt]
-        if (wait === undefined || !['EPERM', 'EBUSY', 'EAGAIN', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) throw error
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
-      }
+  let fd = -1
+  for (let attempt = 0; fd < 0; attempt++) {
+    try {
+      fd = openSync(file, 'r+')
+    } catch (error) {
+      const wait = RENAME_WAITS_MS[attempt]
+      if (wait === undefined || !['EPERM', 'EBUSY', 'EAGAIN', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
     }
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-  } catch (error) {
-    if (typeof error === 'object' && error !== null) (error as { isFlushFailure?: boolean }).isFlushFailure = true
-    throw error
   }
+  try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 const replaceFile = (from: string, to: string): void => {
   for (let attempt = 0; ; attempt++) {
@@ -365,7 +359,6 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // A temp file an earlier save could not remove would block every save after it.
       try { unlinkSync(temp) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
       writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(next) }), { mode: 0o600, flag: 'wx' })
-      flushFile(temp)
       replaceFile(temp, file)
       state = next
     } finally {
@@ -722,25 +715,6 @@ export const createMessaging = (directory: string, isDefault = false, gate?: Mes
 
 const CONTENTION_ERRNO = new Set(['EEXIST', 'EPERM', 'EBUSY', 'EAGAIN'])
 const WRITE_CONTENTION_ERRNO = new Set(['EPERM', 'EBUSY', 'EAGAIN'])
-// A save that did not happen: a file held for a moment, a store flush that failed, or the hub's own answer to either. Every
-// reader gives it the one answer, MESSAGE_STORE_BUSY, and a caller asks again with the same reference (#2628).
-export const isUnsaved = (error: unknown): boolean => {
-  const found = error as { code?: unknown; isFlushFailure?: unknown; message?: unknown } | null
-  return found?.isFlushFailure === true || WRITE_CONTENTION_ERRNO.has(String(found?.code ?? '')) || found?.message === 'MESSAGE_STORE_BUSY'
-}
-// A hand-back is safe to repeat, so one the hub did not save (its busy answer) is asked again until `end`, 40 ms apart; any other
-// error, or a timeout, ends it. Each ask is made by `ask`, which reads the time itself.
-const askUntil = async (ask: () => Promise<unknown>, end: number): Promise<void> => {
-  for (;;) {
-    try { await ask(); return } catch (error) {
-      if (!isUnsaved(error) || Date.now() + 40 >= end) throw error
-      await new Promise(done => setTimeout(done, 40))
-    }
-  }
-}
-// The cut take's hand-back gets a window of one second (or one board wait, when that is longer), and never the last 300 ms before
-// the hook's deadline: the hub's own "saved nothing" answer can take longer than one board wait (#2628).
-const HAND_BACK_MS = 1000, HAND_BACK_KEEP_MS = 300
 const isClaimContention = (error: unknown): boolean => {
   if (!(error instanceof Error)) return false
   if (error.message === 'MESSAGE_STORE_IN_USE') return true
@@ -904,7 +878,6 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         }
         try {
           writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(pruneMessages(state, now)) }), { flag: 'wx', mode: 0o600 })
-          flushFile(temp)
           replaceFile(temp, file)
         } catch (error) {
           if (WRITE_CONTENTION_ERRNO.has(String((error as NodeJS.ErrnoException | null)?.code ?? ''))) hasDeferred = true
@@ -919,8 +892,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         try { claim.release() } catch { held = claim }
       }
     } catch (error) {
-      // A temp file that went before its flush is a failed save, not a missing store folder.
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (error as { isFlushFailure?: boolean }).isFlushFailure !== true) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         hasDeferred = false
         if (action === 'mailbox-turn') {
           lastError = null
@@ -1103,15 +1075,11 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
           throw error
         }
         // The board may have claimed a message after this hook stopped waiting: hand it back (#990).
-        // Its own budget is a window (HAND_BACK_MS) inside what the hook has left; a claim not handed back waits out the lease.
+        // Its own budget is what the hook has left; a claim not handed back waits out the lease.
         const left = deadline - Date.now()
         if (access.isDeferred() || access.isCutOff()) {
           isHeld = true
-          if (left > 0) {
-            const end = Math.min(deadline - HAND_BACK_KEEP_MS, Date.now() + Math.max(boardWait, HAND_BACK_MS))
-            const ask = (): Promise<unknown> => mailboxAccess(directory, Math.max(Math.min(boardWait, deadline - Date.now()), end - Date.now(), 1)).call('mailbox-release', { agent, session, ref }, Date.now())
-            try { await askUntil(ask, end); isHeld = false } catch {}
-          }
+          if (left > 0) try { await mailboxAccess(directory, Math.min(boardWait, left)).call('mailbox-release', { agent, session, ref }, Date.now()); isHeld = false } catch {}
         }
         throw error
       }

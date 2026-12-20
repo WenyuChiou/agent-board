@@ -2178,68 +2178,6 @@ test('--mailbox open for OpenCode opens or renews the session mailbox and leaves
   assert.equal(readFileSync(file, 'utf8'), before)
 }))
 
-// #2628: ending a mailbox saves the store, and a save the disk refused to flush is not an end: the plugin hears of it.
-test('--mailbox end for DeepSeek answers ok false when the store flush fails, and the mailbox stays enrolled (#2628)', async () => mailboxFixture(async f => {
-  f.seed('deepseek')
-  const file = join(f.directory, 'messages.json')
-  const before = readFileSync(file, 'utf8')
-  const spy = join(f.home, 'flush-fault.cjs')
-  f.save(spy, `const fs = require('node:fs')
-const names = new Map()
-const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
-fs.openSync = (name, ...rest) => { const fd = originalOpen(name, ...rest); if (String(name).endsWith('.tmp')) names.set(fd, String(name)); return fd }
-fs.closeSync = fd => { names.delete(fd); return originalClose(fd) }
-fs.fsyncSync = fd => {
-  if (names.has(fd)) throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })
-  return originalFsync(fd)
-}
-require('node:module').syncBuiltinESMExports()
-`)
-  const ended = spawnSync(process.execPath, ['--require', spy, f.script, '--mailbox', 'end', '--agent', 'deepseek', '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--session', session], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
-  assert.equal(ended.status, 0, ended.stderr)
-  const answer = JSON.parse(ended.stdout.trim().split('\n').pop())
-  assert.equal(answer.ok, false, ended.stdout)
-  assert.equal(readFileSync(file, 'utf8'), before, 'the store is as it was')
-  assert.ok(f.state().mailboxes.some(one => one.id === f.mailboxId('deepseek', session)), 'the mailbox is still enrolled')
-}))
-
-// #2628: a CLI release is one ask; DeepSeek's plugin asks again on its own clock, so a save the hub refused is reported, not repeated here.
-test('--mailbox release for DeepSeek answers ok false after one ask when the store flush fails, and the next call gives the claim back (#2628)', async () => mailboxFixture(async f => {
-  const { createServer } = await import('node:http')
-  const releases = []
-  const server = createServer(async (req, res) => {
-    let body = ''
-    for await (const chunk of req) body += chunk
-    releases.push(JSON.parse(body).ref)
-    res.setHeader('content-type', 'application/json')
-    // The hub's first release saved nothing (its store flush failed); the next saves.
-    res.statusCode = releases.length === 1 ? 503 : 200
-    res.end(JSON.stringify(releases.length === 1 ? { error: 'MESSAGE_STORE_BUSY' } : { ok: true }))
-  })
-  await new Promise(done => server.listen(0, '127.0.0.1', done))
-  try {
-    mkdirSync(f.directory, { recursive: true })
-    writeFileSync(join(f.directory, 'server.lock'), String(process.pid))
-    writeFileSync(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
-    // Asynchronous, so this process keeps answering as the hub while the CLI runs.
-    const run = () => new Promise(done => {
-      const child = spawn(process.execPath, [f.script, '--mailbox', 'release', '--agent', 'deepseek', '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--session', session, '--ref', '0123456789ab'], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-      let stdout = '', stderr = ''
-      child.stdout.on('data', chunk => { stdout += chunk })
-      child.stderr.on('data', chunk => { stderr += chunk })
-      child.once('close', status => done({ status, stdout, stderr }))
-    })
-    const first = await run()
-    assert.equal(first.status, 0, first.stderr)
-    assert.equal(releases.length, 1, 'one ask')
-    assert.deepEqual(JSON.parse(first.stdout.trim().split('\n').pop()), { ok: false, code: 'MESSAGE_STORE_BUSY' })
-    const second = await run()
-    assert.equal(second.status, 0, second.stderr)
-    assert.deepEqual(JSON.parse(second.stdout.trim().split('\n').pop()), { ok: true })
-    assert.equal(releases.length, 2)
-  } finally { await new Promise(done => server.close(done)) }
-}))
-
 // Only nothing at the folder's path reads as "no board has run here"; every other state of that path is a failure the plugin must log (#1366).
 test('--mailbox open and --mailbox end for OpenCode answer ok true only when nothing is at the messages folder, and ok false for a dead link, a link to a folder or a file in its place (#1366 review)', async () => mailboxFixture(async f => {
   const run = (mode, name) => spawnSync(process.execPath, [f.script, '--mailbox', mode, '--agent', 'opencode', '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--session', name, '--surface', 'CLI'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
