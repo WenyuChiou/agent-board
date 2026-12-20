@@ -16134,7 +16134,14 @@ const passTable = probe => {
 // What a takeover names for a claim that was created and never written: the fingerprint of no bytes.
 const EMPTY_CLAIM = createHash('sha256').update(Buffer.alloc(0)).digest('hex').slice(0, 32)
 const timeoutsOf = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
-const stopRecoveryHelpers = async probe => { for (const { pid } of probe.starts()) if (isReporterAlive(pid)) await stopReporter(pid) }
+// A helper whose end its watcher recorded is never stopped by its number again: Windows soon hands that pid to another process.
+const stopRecoveryHelpers = async probe => {
+  const ends = probe.ends()
+  for (const { pid } of probe.starts()) {
+    if (ends.has(pid)) exitedPids.add(pid)
+    await stopReporter(pid)
+  }
+}
 const recoverySession = (f, id) => ({
   payload: JSON.stringify({ conversationId: id, invocationNum: 0, prompt: 'PRIVATE_PROMPT', approval: 'PRIVATE_APPROVAL' }),
   record: join(f.root, 'sessions', createHash('sha256').update(`antigravity:${id}`).digest('hex') + '.json'),
@@ -16169,6 +16176,15 @@ const expectOneRecovery = async (f, recovery, probe, id, env = probe.env) => {
 const claimBytes = (pid, token, created) => JSON.stringify({ version: 1, pid, token, created })
 
 // Row 1: a torn claim, or one that fails its field checks, is stale at any age.
+// The pid of a helper whose end its watcher recorded may already be another process's: the cleanup leaves that process running.
+test('the cleanup after a recovery test never stops a process by the pid of a helper whose end its watcher recorded (#2623)', { timeout: 20000 }, async () => {
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  try {
+    await stopRecoveryHelpers({ starts: () => [{ pid: other.pid }], ends: () => new Map([[other.pid, { code: 0, signal: null }]]) })
+    assert.equal(isReporterAlive(other.pid), true, 'a process that holds the pid of a helper that ended must be left running')
+  } finally { other.kill('SIGKILL') }
+})
+
 test('a recovery claim that is torn or fails its field checks is replaced at any age, by one helper that replays the queued event (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
