@@ -154,10 +154,9 @@ names this board's file (as `progress`, or after `--progress-file` in a `.raw.js
 A board takes saved events until 300 of its own are waiting (other boards sharing the data folder do not count); hooks that save at
 the same moment can leave a few more, and an event that was saved is never dropped to get back under 300. A hook that finds 300
 waiting drops its event and writes `REPORTER_QUEUE_FULL` to `hook-errors.log`; `agent-board --print` and `agent-board doctor` name
-the queue from 240 on and say, once events were dropped, that they were. A saved event keeps, besides its metadata, only the words
-its closing question is read from (the last line of the reply, or the choices it ends on with the question line and the line above
-it; a JSON reply keeps only its question field) and an approval's command and description with secrets masked: no other words of
-the reply, and no prompt or tool input.
+the queue from 240 on and say, once events were dropped, that they were. A saved event keeps, besides its metadata, only the question the reply ends on (found with the same
+code a direct event is read with, cut to one line of at most 121 characters) and an approval's command and description with secrets
+masked: no other words of the reply, and no prompt or tool input.
 The page does not show the queue yet.
 
 This feature does not send replies to an active desktop thread. A file, mock or accepted

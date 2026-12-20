@@ -1,6 +1,6 @@
 // The queue of hook events that could not be applied in time (`pending/` in the data folder), as both writers keep it:
 // the hook worker (`hooks/hook-safety.ts`) and the board script (`scripts/codex-local.ts`). One policy, so the two cannot
-// disagree about when it is full (#2622).
+// disagree about when it is full, nor about which field of an event holds the reply its question is read from (#2622).
 //
 // A board's queue takes events while the writer counts fewer than PENDING_LIMIT of that board's entries, whatever other boards share
 // the data folder. A writer counts once, before it saves, and a saved event is never taken back by a writer. Writers hold no lock,
@@ -9,8 +9,6 @@
 // mark (fullMarkName). The board and `doctor` show a queue from its count (PENDING_WARN and up is filling).
 export const PENDING_LIMIT = 300
 export const PENDING_WARN = 240
-// The most of a reply's closing words a queued event keeps.
-export const CLOSING_MAX = 1500
 
 // The functions below name nothing outside themselves: the hook worker is generated source that embeds
 // their text (`${fn}`), so each must stay a plain function with no import, constant or helper of this file.
@@ -50,42 +48,19 @@ export const fullMarkName = (path: any, progress: string, isWindows: boolean): s
   return `queue-full-${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}.mark`
 }
 
-// The words of a reply that its closing question is read from, and no more: the last line when it holds a question mark, or,
-// when the reply ends on a list of choices, that list, the question line above it and the line above that (the reader needs it to
-// tell a caption from a question). Code blocks are left out as the question reader leaves them. A reply that parses as a JSON
-// record keeps only its question (the first non-empty of question, ask, text, message, reply, answer, the reader's own list), as
-// {"question": words}; a JSON array keeps nothing. Undefined when those words hold no question mark, so a reply that asks nothing
-// keeps nothing. The replay reads the question from these words with the code a direct event is read with, and gets the same one.
-export const closingWords = (message: unknown, limit: number): string | undefined => {
-  if (typeof message !== 'string') return undefined
-  const prose = (text: string): string | undefined => {
-    const lines = text.replace(/```[\s\S]*?```/g, '\n\n').split(/\r?\n/)
-    const blank = (line: number): boolean => (lines[line] ?? '').trim() === ''
-    let last = lines.length - 1
-    while (last >= 0 && blank(last)) last -= 1
-    if (last < 0) return undefined
-    let first = last
-    if (!/[?？]/.test(lines[last] ?? '')) {
-      while (first >= 0 && (blank(first) || /^ {0,3}(?:(?:[-*+•]|\d+[.)]|[A-Za-z][.)])\s+|\d+、\s*)/.test(lines[first] ?? ''))) first -= 1
-      if (first < 0 || !/[?？]/.test(lines[first] ?? '')) return undefined
-      let lead = first - 1
-      while (lead >= 0 && blank(lead)) lead -= 1
-      if (lead >= 0) first = lead
-    }
-    const words = lines.slice(first, last + 1).join('\n')
-    return words.length > limit ? words.slice(-limit) : words
+// The reply a queued or direct event is read for its closing question from, by the one rule both writers follow: the field of the
+// payload `raw` that holds the agent's last message on the events that carry one, or undefined for any other event and for a
+// field that is not a string. `status` is the event's state (`--state`, else the payload's own).
+export const replyOf = (mode: string, agent: string, status: unknown, raw: any): string | undefined => {
+  const event = raw.hook_event_name
+  let reply: unknown
+  if (mode === '--codex-event') {
+    if ((agent === 'codex' || agent === 'openclaw') && event === 'Stop') reply = raw.last_assistant_message
+    else if (agent === 'cursor' && event === 'afterAgentResponse') reply = raw.text
+  } else if (mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes')) {
+    const extra = raw.extra !== null && typeof raw.extra === 'object' && !Array.isArray(raw.extra) ? raw.extra : {}
+    reply = typeof raw.last_assistant_message === 'string' ? raw.last_assistant_message : typeof raw.lastAssistantMessage === 'string' ? raw.lastAssistantMessage
+      : agent === 'hermes' && event === 'post_llm_call' ? extra.assistant_response : undefined
   }
-  let parsed: unknown
-  try { parsed = JSON.parse(message.trim().replace(/^\uFEFF/, '').trim()) } catch { return prose(message) }
-  if (parsed === null || typeof parsed !== 'object') return prose(message)
-  if (Array.isArray(parsed)) return undefined
-  const fields = parsed as Record<string, unknown>
-  for (const key of ['question', 'ask', 'text', 'message', 'reply', 'answer']) {
-    const value = Object.prototype.hasOwnProperty.call(fields, key) ? fields[key] : undefined
-    if (typeof value === 'string' && value.trim() !== '') {
-      const words = prose(value.trim())
-      return words === undefined ? undefined : JSON.stringify({ question: words })
-    }
-  }
-  return undefined
+  return typeof reply === 'string' ? reply : undefined
 }

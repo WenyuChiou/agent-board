@@ -15594,7 +15594,7 @@ fs.readFileSync = (file, ...args) => {
 }
 require('node:module').syncBuiltinESMExports()
 `)
-  const result = f.command(['--codex-event'], { session_id: 'r2622-own-session', hook_event_name: 'SessionStart' }, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+  const result = f.command(['--codex-event', '--hook-deadline', String(Date.now() + 2000)], { session_id: 'r2622-own-session', hook_event_name: 'SessionStart' }, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
   assert.equal(result.status, 0, result.stderr)
   assert.equal(existsSync(seen) ? readFileSync(seen, 'utf8') : 'no pending file was read', 'saved first')
   assert.ok(pendingFiles(f).includes('001.json') && pendingFiles(f).includes('002.json'), 'the other board\'s entries are untouched')

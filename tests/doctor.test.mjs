@@ -1440,7 +1440,8 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
   assert.match(line, /Codex setup is incomplete/)
   assert.match(line, /agent-board setup --agent codex/)
   assert.match(line, /Cursor's hooks hit a snag 2 times, last 20 minutes ago/)
-  assert.match(line, /Nothing was lost/)
+  // The line also says a report did not reach the board, so it no longer says nothing was lost.
+  assert.doesNotMatch(line, /Nothing was lost/)
   assert.match(line, /nothing to do/)
   assert.match(line, /Grok Build found no board running once, last 20 minutes ago/)
   assert.match(line, /run agent-board to open the board again/)

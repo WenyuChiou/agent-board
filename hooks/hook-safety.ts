@@ -1,5 +1,6 @@
 import { hookRecoverySource } from './hook-recovery.ts'
-import { CLOSING_MAX, PENDING_LIMIT, closingWords, fullMarkName, queuedNames } from './pending-queue.ts'
+import { questionKit } from './question-kit.ts'
+import { PENDING_LIMIT, fullMarkName, queuedNames, replyOf } from './pending-queue.ts'
 import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
@@ -263,7 +264,8 @@ ${hookRecoverySource(home, script, dataRoot)}
 // The queue's count and closing-words helpers, shared with the board script (hooks/pending-queue.ts, #2622).
 const queuedNames = ${queuedNames}
 const fullMarkName = ${fullMarkName}
-const closingWords = ${closingWords}
+const replyOf = ${replyOf}
+const questionKit = ${questionKit}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
@@ -427,26 +429,22 @@ const run = async () => {
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
       // What marks a question or an approval, bounded and masked here, as the board script reads it from a direct event (#2622):
-      // the words a reply's closing question is read from, and an approval's command and description with secrets masked. Nothing
-      // else of a reply, a prompt or a tool's input is kept.
+      // the reply's closing question, found with the code the board reads a direct event with and cut at 121 characters (the
+      // replay cuts it as the direct path does), and an approval's command and description with secrets masked. Nothing else
+      // of a reply, a prompt or a tool's input is kept.
       // Reading them fails open: a reply or an input this cannot read leaves them out, and the event is still saved with its
       // status, as it was before they were read.
       const hookName = payload.hook_event_name ?? payload.hookEventName
       try {
         const words = {}
         const isCodexEvent = args.includes('--codex-event')
-        const isAsked = isCodexEvent ? hookName === 'Stop' || agent === 'cursor' && hookName === 'afterAgentResponse' : args.includes('--agent-status') && (value('--state') ?? payload.state) === 'waiting'
-        if (isAsked) {
-          const extra = payload.extra !== null && typeof payload.extra === 'object' && !Array.isArray(payload.extra) ? payload.extra : {}
-          const replies = [['last_assistant_message', payload.last_assistant_message], ['lastAssistantMessage', payload.lastAssistantMessage], ...(agent === 'cursor' ? [['text', payload.text]] : []),
-            ...(agent === 'hermes' && hookName === 'post_llm_call' ? [['assistant_response', extra.assistant_response]] : [])]
-          for (const [name, reply] of replies) {
-            if (typeof reply !== 'string') continue
-            const closing = closingWords(reply, ${CLOSING_MAX})
-            if (name === 'assistant_response') words.extra = { assistant_response: closing ?? '' }
-            else if (closing !== undefined) words[name] = closing
-            if (isCodexEvent && reply.trim() !== '') words.has_response = true
-          }
+        const reply = replyOf(isCodexEvent ? '--codex-event' : args.includes('--agent-status') ? '--agent-status' : '', agent, value('--state') ?? payload.state, payload)
+        if (reply !== undefined) {
+          const question = questionKit(text => text).lastQuestion(reply, true)
+          if (question !== null) words.question = [...question].slice(0, 121).join('')
+        }
+        if (isCodexEvent && (agent === 'codex' && hookName === 'Stop' || agent === 'cursor' && hookName === 'afterAgentResponse')) {
+          if ([payload.last_assistant_message, payload.lastAssistantMessage, agent === 'cursor' ? payload.text : undefined].some(text => typeof text === 'string' && text.trim() !== '')) words.has_response = true
         }
         const tool = payload.tool_input
         if (agent === 'codex' && hookName === 'PermissionRequest' && tool !== null && typeof tool === 'object' && !Array.isArray(tool) && typeof tool.command === 'string') {

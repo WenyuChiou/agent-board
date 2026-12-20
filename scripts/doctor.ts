@@ -135,7 +135,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     // This board's events waiting to be applied (hooks/pending-queue.ts, #2622): from the filling mark up, the queue is named.
     const waiting = queuedNames({ readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN).length
     // A refusal shows in the log line, which another hook's write can overwrite, and in the mark the refusing writer leaves.
-    const isRefused = fs.read(join(c.data, fullMarkName({ resolve: (text: string) => text }, c.progress, process.platform === 'win32'))) !== null || [...errors.values()].some(error => error.code === 'REPORTER_QUEUE_FULL' && isRecent(error.lastAt))
+    const isRefused = fs.read(join(c.data, fullMarkName({ resolve: (text: string) => text }, c.progress, process.platform === 'win32'))) !== null
     if (waiting >= PENDING_WARN) add({ count: waiting, isRefused }, d.hooks, 'QUEUE_FILLING', `${waiting} / ${PENDING_LIMIT}`)
   })
   await group('saves', add => {
@@ -410,8 +410,8 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
     // A launcher reuses a running board, so an older one has to be stopped first.
     else if (code === 'QUEUE_FILLING') {
-      // Nothing is said to be safe once the queue is full or has refused an event.
-      add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait, Number(check.count) < PENDING_LIMIT && check.isRefused !== true ? p.nothingLost : check.isRefused === true ? p.reportsMissing : undefined)
+      // A count cannot show that nothing was lost, so this line never says it; only this board's own mark says events were dropped.
+      add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait, check.isRefused === true ? p.reportsMissing : undefined)
       if (check.isRefused === true) add(p.queueRefused, p.steps.wait, p.reportsMissing)
     }
     else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
@@ -440,6 +440,8 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     // Report failures have many causes and no one repair; --json names each one.
     else add(p.hooks(named(agent), p.times(count), when), p.steps.details, broken)
   }
+  // "Nothing was lost" holds only for a line with no other consequence.
+  if (out.breaks.length > 1) out.breaks = out.breaks.filter(broken => broken !== p.nothingLost)
   return out
 }
 

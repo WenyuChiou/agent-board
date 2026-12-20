@@ -2766,7 +2766,7 @@ const queueLine = (): string => {
     const folder = nodePath.join(settingsDataDir(), 'pending'), isWindows = process.platform === 'win32'
     const waiting = queuedNames(nodeFs, nodePath, folder, path, isWindows, PENDING_WARN).length
     if (waiting < PENDING_WARN) return ''
-    const refused = waiting >= PENDING_LIMIT && existsSync(nodePath.join(settingsDataDir(), fullMarkName(nodePath, path, isWindows)))
+    const refused = existsSync(nodePath.join(settingsDataDir(), fullMarkName(nodePath, path, isWindows)))
     return `\n${s.doctor.plain.queueFilling(waiting, PENDING_LIMIT)}${refused ? `: ${s.doctor.plain.queueRefused}` : ''}\n`
   } catch { return '' }
 }
