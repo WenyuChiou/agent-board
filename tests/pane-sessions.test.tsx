@@ -524,11 +524,85 @@ test('a pane ledger flush that starts and does not finish keeps the old ledger (
   expect(temps.length > 0).toBe(true)
   expect(world.files.get(QUESTIONS)).toBe(before)
   expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  // The run was rejected with a timeout: a child that started, so there is no second run to guess "no Node" from.
+  expect(world.ran?.filter(argv => argv[0] === 'node' && argv[1] === '--version').length).toBe(0)
   expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
   // Once the flush finishes again the change is written.
   world.isFlushHung = undefined
   await clock.advance(2100)
   expect(storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:')).toBe(true)
+})
+
+// The other session's ledger: the one this session wrote, and a second question the other session's board has.
+const peerLedger = (world: World): string => questionsJson(observeQuestions(JSON.parse(world.files.get(QUESTIONS) ?? '{}'), parseProgress('## demo\n### Release\n- [?] Publish, OK?\n### Other\n- [?] Keep peer question, OK?\n'), null, [], Date.now(), true, 'peer-session:1').ledger)
+
+test('a pane ledger another session replaced just before the write is not overwritten (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const concurrent = peerLedger(world)
+  world.ran = []
+  world.written = []
+  let isReplaced = false, reads = 0
+  // The other session's ledger lands right after `rewrite`'s last read of the ledger, before the writer starts (the third read
+  // of it in a pass: the torn-file check, the read before the change, the read just before the write).
+  world.afterRead = path => { if (path === QUESTIONS && ++reads === 3 && !isReplaced) { isReplaced = true; world.files.set(QUESTIONS, concurrent) } }
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  for (let pass = 0; pass < 5; pass++) await clock.advance(2100)
+  const stored = world.files.get(QUESTIONS) ?? ''
+  const first = ledgerTemps(world)[0] ?? ''
+  expect({
+    isReplaced,
+    hasPeer: stored.includes('Keep peer question, OK?'),
+    hasNew: storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:'),
+    movedStale: world.ran?.some(argv => moveArgv(argv, first)),
+    leftTemps: [...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`)),
+  }).toEqual({ isReplaced: true, hasPeer: true, hasNew: true, movedStale: false, leftTemps: false })
+})
+
+test('a pane ledger whose Node fails every call keeps the old ledger (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const before = world.files.get(QUESTIONS)
+  expect(before).toBeDefined()
+  world.ran = []
+  world.written = []
+  // A launcher named node that starts and fails on every call with a code of its own, not the shell's 127.
+  world.nodeExit = 2
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  expect(world.files.get(QUESTIONS)).toBe(before)
+  expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  // The flush was the only node run asked of it: no second run to guess from.
+  expect(world.ran?.filter(argv => argv[0] === 'node' && argv[1] === '--version').length).toBe(0)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
+})
+
+test('with no node on the path, the pane still writes the ledger, unflushed (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  expect(world.files.has(QUESTIONS)).toBe(true)
+  // The run cannot start the program (ENOENT): the ledger moves, as on a computer that never had the flush.
+  world.ran = []
+  world.flushDeny = 'ENOENT'
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  expect(storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:')).toBe(true)
+  // The shell answers 127 with no output: the same.
+  world.flushDeny = undefined
+  world.node = null
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish Friday, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  expect(storedQuestion(world, 'Publish Friday, OK?').startsWith('question:')).toBe(true)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
 })
 
 test('the pane says when the question ledger cannot be read', async ($, on) => {

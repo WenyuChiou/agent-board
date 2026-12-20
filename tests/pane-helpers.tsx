@@ -143,8 +143,12 @@ type World = {
   isRemoveRefused?: (path: string) => boolean
   // The flush of this file fails (exit 1), as when the disk reports an error (#2628).
   isFlushRefused?: (path: string) => boolean
-  // The flush child starts and never finishes (timeout): it ends 124 with no output (#2628).
+  // The flush child starts and never finishes: the run rejects with a timeout, as the engine's does (#2628).
   isFlushHung?: (path: string) => boolean
+  // The flush run rejects with this code (ENOENT: no node program to start at all) (#2628).
+  flushDeny?: string
+  // Every node run, the flush's included, ends with this code and no output: a launcher that fails on every call (#2628).
+  nodeExit?: number
   // Runs while the flush child runs: another session's write landing meanwhile (#2628).
   duringFlush?: (path: string) => void
   // Every flush the ledger writer asked for: the file and what it held when it was asked for (#2628).
@@ -382,8 +386,11 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       world.flushed?.push({ path: target, text: world.files.get(target) })
       const failed = (ledgerMove as Record<string, unknown>).FLUSH_FAILED
       world.duringFlush?.(target)
-      // A child that started and did not finish (a timeout) ends with no flush to show for it: not 0, not FLUSH_FAILED.
-      const exitCode = world.node === null ? 127 : world.isFlushHung?.(target) === true ? 124 : world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1
+      // A child that started and did not finish is a rejected run with a timeout, as the --serve stand-in's; one that could not
+      // be started at all is a rejected run too.
+      if (world.isFlushHung?.(target) === true) return { deny: 'ETIMEDOUT' }
+      if (world.flushDeny !== undefined) return { deny: world.flushDeny }
+      const exitCode = world.node === null ? 127 : world.nodeExit ?? (world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1)
       return { value: { exitCode, stdout: exitCode === 0 ? 'flushed' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv[2] === LEDGER_LINK && e.argv[3] === '--') {
@@ -507,7 +514,9 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
           : e.argv[0] === 'node'
             ? world.node === null
               ? { exitCode: 127, stdout: '', stderr: 'node: command not found' }
-              : { exitCode: 0, stdout: world.node ?? 'v24.1.0\n', stderr: '' }
+              : world.nodeExit !== undefined
+                ? { exitCode: world.nodeExit, stdout: '', stderr: 'launcher failed' }
+                : { exitCode: 0, stdout: world.node ?? 'v24.1.0\n', stderr: '' }
           : { exitCode: e.argv[0] === 'gh' ? 1 : 0, stdout: e.argv[0] === 'gh' ? '' : 'claude/progress-mod\n', stderr: '' }
     world.ran?.push([...e.argv])
     return { value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } }

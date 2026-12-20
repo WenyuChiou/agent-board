@@ -4442,7 +4442,10 @@ fs.fsyncSync = fd => {
     flushed = { fd, temp, text: originalRead(temp, 'utf8'), isClosed: false }
     if (fs.existsSync(flag)) {
       const [code, left, ...needle] = fs.readFileSync(flag, 'utf8').split(' ')
-      if (flushed.text.includes(needle.join(' '))) {
+      // <text it must hold>, or <text it must hold>&!<text it must not hold>: a starting receipt's save differs from its claim's
+      // only by the claim's awaitsStart mark that it drops.
+      const [want, avoid] = needle.join(' ').split('&!')
+      if (flushed.text.includes(want) && (avoid === undefined || !flushed.text.includes(avoid))) {
         if (Number(left) > 1) fs.writeFileSync(flag, code + ' ' + (Number(left) - 1) + ' ' + needle.join(' '))
         else fs.unlinkSync(flag)
         trace({ step: 'flush-failed' })
@@ -4511,8 +4514,9 @@ test('a receipt whose store flush fails is not acknowledged (#2628)', async () =
   const receipt = { connection: registered.id, secret: registered.secret, id: input.id, nonce: claimed.nonce, status: 'acknowledged', reply: `ACK ${claimed.nonce} on it` }
   writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"acknowledged"')
   const failed = await board.call('/api/messages/receipt', receipt)
-  assert.notEqual(failed.status, 200)
-  assert.equal(failed.body.error, 'synthetic message flush failure')
+  // The one answer every client reads as "saved nothing, ask again" (#2628).
+  assert.equal(failed.status, 503)
+  assert.equal(failed.body.error, 'MESSAGE_STORE_BUSY')
   assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
   assert.equal(readFileSync(file, 'utf8'), before, 'the store still holds the claim')
   assert.equal(JSON.parse(before).messages[0].status, 'uncertain')
@@ -8188,6 +8192,59 @@ test("a Codex claim whose give-back met a busy message store and whose thread st
     assert.ok(JSON.stringify(starts[0].params).includes('Check the build and tell me what failed.'))
     // Three busy answers, reported once: a store that stays busy does not report every tick it is asked again.
     assert.deepEqual([proxy.faults(), errors.filter(one => one === 'MESSAGE_STORE_BUSY').length], [3, 1])
+  } finally { await close() }
+}))
+
+// #2628: the Codex receiver reads one answer as "the board saved nothing, ask again": 503 MESSAGE_STORE_BUSY. A store flush that
+// fails saves nothing too, so it must be that answer. These two run the real receiver against a real hub whose store flush
+// fails once, on the save of the starting receipt, and on the save of the give-back.
+const codexFlushFixture = async fn => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-codex-flush-'))
+  codexKnown(dir, codexThread)
+  const board = await start(dir, messageFlushFault, undefined, codexRoutes)
+  try { await fn(board, dir) } finally { await board.close().catch(() => undefined); rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('a Codex starting receipt that meets a failed store flush is asked again and the message starts once (#2628)', () => codexFlushFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, {})
+  const held = await m5aReceiver(board, daemon, 'pass')
+  try {
+    // The starting receipt's save keeps the claim's status but drops its awaitsStart mark; the claim's own save keeps both.
+    const connection = await codexConnection(board)
+    writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"uncertain"&!"awaitsStart":true')
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(() => !existsSync(join(dir, 'fail-message-flush')))
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the starting receipt\'s flush was tried and failed')
+    assert.deepEqual(flushTrace(board).filter(entry => entry.step === 'flush-failed').length, 1)
+    assert.equal(codexStarts(daemon), 1, 'the message starts once')
+    assert.ok(held.proxy.startings() >= 2, 'the starting receipt was asked again')
+    assert.deepEqual(storeTemps(dir), [])
+  } finally { await held.close() }
+}))
+
+test('a Codex unsent receipt that meets a failed store flush is asked again and the message goes back (#2628)', () => codexFlushFixture(async (board, dir) => {
+  const errors = [], clock = codexClaimClock()
+  const { daemon, close } = await codexGiveBackCase(board, dir, 'pass', { onError: error => errors.push(error.message), receiverOptions: { claimNow: clock.now }, endTurn: async ({ daemon }) => {
+    // The claim's time stood still until the receiver left; now less than a whole wait and two ticks is left of it, so the receiver
+    // gives the claim back. The give-back's save is the first to queue the message after this point.
+    writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"queued"')
+    clock.set((await codexMessage(board, 'AB-CX-001')).claimed + 1801)
+    await waitFor(() => !existsSync(join(dir, 'fail-message-flush')))
+    // The flush failed and saved nothing; the give-back asked again puts the message back in the queue with its text.
+    await codexWaitStatus(board, daemon, 'queued', errors)
+    assert.equal(codexStarts(daemon), 0)
+    clock.set(0)
+    await pause(1400)
+  } })
+  try {
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    await pause(1500)
+    const starts = daemon.calls().filter(one => one.method === 'turn/start')
+    assert.equal(starts.length, 1, 'delivered once')
+    assert.ok(JSON.stringify(starts[0].params).includes('Check the build and tell me what failed.'))
+    assert.equal(flushTrace(board).filter(entry => entry.step === 'flush-failed').length, 1)
+    assert.equal(errors.filter(one => one === 'MESSAGE_STORE_BUSY').length, 1, 'the receiver heard a busy store, reported once')
   } finally { await close() }
 }))
 
