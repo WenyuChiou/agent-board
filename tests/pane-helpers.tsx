@@ -388,10 +388,11 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       world.duringFlush?.(target)
       // A child that started and did not finish is a rejected run with a timeout, as the --serve stand-in's; one that could not
       // be started at all is a rejected run too.
-      if (world.isFlushHung?.(target) === true) return { deny: 'ETIMEDOUT' }
+      if (world.isFlushHung?.(target) === true) return { deny: 'spawn node ETIMEDOUT' }
       if (world.flushDeny !== undefined) return { deny: world.flushDeny }
       const exitCode = world.node === null ? 127 : world.nodeExit ?? (world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1)
-      return { value: { exitCode, stdout: exitCode === 0 ? 'flushed' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      const stderr = world.node === null ? 'node: command not found' : world.nodeExit !== undefined ? 'launcher failed' : ''
+      return { value: { exitCode, stdout: exitCode === 0 ? 'flushed' : '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv[2] === LEDGER_LINK && e.argv[3] === '--') {
       world.ran?.push([...e.argv])

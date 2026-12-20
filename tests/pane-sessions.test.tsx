@@ -583,6 +583,66 @@ test('a pane ledger whose Node fails every call keeps the old ledger (#2628)', a
   expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
 })
 
+test('a pane ledger whose Node cannot be launched for lack of permission keeps the old ledger (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const before = world.files.get(QUESTIONS)
+  expect(before).toBeDefined()
+  world.ran = []
+  world.written = []
+  // The flush run is rejected: the program is there and cannot be started, which is not "no Node".
+  world.flushDeny = 'spawn node EACCES'
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  expect(world.files.get(QUESTIONS)).toBe(before)
+  expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
+})
+
+test('a pane ledger whose Node launch is refused for now keeps the old ledger (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const before = world.files.get(QUESTIONS)
+  expect(before).toBeDefined()
+  world.ran = []
+  world.written = []
+  // The flush run is rejected for now (EAGAIN): not "no Node" either.
+  world.flushDeny = 'spawn node EAGAIN'
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  expect(world.files.get(QUESTIONS)).toBe(before)
+  expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
+})
+
+test('a pane ledger whose launcher ends with 127 and its own error keeps the old ledger (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const before = world.files.get(QUESTIONS)
+  expect(before).toBeDefined()
+  world.ran = []
+  world.written = []
+  // A launcher that ends 127 with no output and its own error text, not the shell's "command not found".
+  world.nodeExit = 127
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  expect(world.files.get(QUESTIONS)).toBe(before)
+  expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
+})
+
 test('with no node on the path, the pane still writes the ledger, unflushed (#2628)', async ($, on) => {
   const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
   const clock = engineBeneath(on, world)
@@ -590,7 +650,7 @@ test('with no node on the path, the pane still writes the ledger, unflushed (#26
   expect(world.files.has(QUESTIONS)).toBe(true)
   // The run cannot start the program (ENOENT): the ledger moves, as on a computer that never had the flush.
   world.ran = []
-  world.flushDeny = 'ENOENT'
+  world.flushDeny = 'spawn node ENOENT'
   world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
   world.mtime += 1
   await clock.advance(2100)

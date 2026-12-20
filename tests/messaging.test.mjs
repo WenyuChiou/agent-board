@@ -4594,6 +4594,84 @@ test('a Claude receiver whose final receipt meets a store file held for a moment
   assert.equal(submitted.length, 1, 'delivered once')
 }, messageFlushFault))
 
+// A take the hub saved whose answer never arrived is handed back by the hook (#990). The hand-back is a save too: when its flush
+// fails the hub says "saved nothing" (503 MESSAGE_STORE_BUSY), and the hook asks again with the same ref (#2628).
+test('a Codex hook whose take answer is cut and whose hand-back meets a failed store flush hands the claim back on the next ask (#2628)', async () => fixture(async (board, dir) => {
+  const session = 'flush-cut-take'
+  const mailboxTarget = mailboxId('codex', session)
+  transportRow(dir, 'codex', session)
+  assert.equal((await board.call('/api/messages/mailbox-turn', { agent: 'codex', session, surface: 'CLI' })).status, 200)
+  const queued = await board.call('/api/messages/send', { ...input, target: mailboxTarget, turn: 'session' })
+  assert.equal(queued.status, 200, JSON.stringify(queued.body))
+  // A hook folder whose owner is a proxy to the hub: it forwards every ask, and cuts the answer of the take after the hub saved it.
+  const hookDir = join(dir, 'hook')
+  mkdirSync(hookDir)
+  writeFileSync(join(hookDir, 'server.lock'), String(process.pid))
+  const seen = []
+  const proxy = createServer(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const action = req.url.split('?')[0].split('/').at(-1), body = JSON.parse(text)
+    seen.push({ action, body })
+    const answer = await board.call('/api/messages/' + action, body)
+    if (action === 'mailbox-turn') {
+      // The take is saved; the next save, the hand-back's, meets one failed flush.
+      writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"queued"')
+      req.socket.destroy()
+      return
+    }
+    res.statusCode = answer.status
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(answer.body))
+  })
+  await new Promise(done => proxy.listen(0, '127.0.0.1', done))
+  try {
+    writeFileSync(join(hookDir, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${proxy.address().port}/?t=synthetic` }))
+    const box = hookMailbox(hookDir, 6000, 3000)
+    assert.equal(await box.turn('codex', session, 'CLI', Date.now()), null, 'the cut answer hands nothing out')
+    const takes = seen.filter(one => one.action === 'mailbox-turn'), releases = seen.filter(one => one.action === 'mailbox-release')
+    assert.equal(takes.length, 1)
+    assert.equal(releases.length, 2, 'the hand-back is asked again after the failed flush')
+    assert.deepEqual(releases.map(one => one.body.ref), [takes[0].body.ref, takes[0].body.ref], 'with the same ref')
+    assert.equal(box.hasHeldClaim, false, 'the claim is no longer held')
+    assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
+    assert.equal(flushTrace(board).filter(entry => entry.step === 'flush-failed').length, 1)
+    assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued', 'the message is queued again, never HOLDER_LOST')
+    assert.deepEqual(storeTemps(dir), [])
+    const next = await board.call('/api/messages/mailbox-turn', { agent: 'codex', session, surface: 'CLI' })
+    assert.equal(next.body.message?.id, input.id, 'the next take gets it')
+  } finally { proxy.closeAllConnections(); await new Promise(done => proxy.close(done)) }
+}, messageFlushFault))
+
+// A page's send meets the same failed flush as any other client's: "saved nothing, ask again", one answer for every route (#2628).
+test('a page send whose store flush fails answers MESSAGE_STORE_BUSY and queues nothing (#2628)', async () => fixture(async (board, dir) => {
+  const thread = '11111111-2222-4333-8444-555555555555'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Card reply fixture\n- [?] Confirm the synthetic choice?\n<!-- /auto session=abcdef01 -->\n`)
+  const connected = (await board.call('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).body
+  const ask = (await board.call('/api/board')).body.model.asks.find(one => one.agent === 'codex')
+  const request = { key: ask.key, type: 'message', id: 'AB-TEST-001', text: input.text, session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn }
+  const file = join(dir, 'messages', 'messages.json'), before = readFileSyncSafe(file)
+  // The page's message action.
+  writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"queued"')
+  const acted = await board.call('/api/act', request)
+  assert.equal(acted.status, 503)
+  assert.equal(acted.body.error, 'MESSAGE_STORE_BUSY')
+  assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
+  assert.equal(readFileSyncSafe(file), before, 'the store is as it was')
+  assert.deepEqual((await board.call('/api/board')).body.messaging.messages, [], 'nothing is queued')
+  // The page's send route.
+  writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"queued"')
+  const sent = await board.call('/api/messages/send', { ...input, target: connected.id })
+  assert.equal(sent.status, 503)
+  assert.equal(sent.body.error, 'MESSAGE_STORE_BUSY')
+  assert.equal(readFileSyncSafe(file), before, 'the store is as it was')
+  assert.deepEqual((await board.call('/api/board')).body.messaging.messages, [], 'nothing is queued')
+  assert.deepEqual(storeTemps(dir), [])
+  // Asked again, the same press is queued once.
+  assert.equal((await board.call('/api/act', request)).status, 200)
+  assert.equal((await board.call('/api/board')).body.messaging.messages.length, 1)
+}, messageFlushFault))
+
 test('an offline take whose temp file is gone before its flush is an error, not an empty mailbox (#2628)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mailbox-flush-gone-'))
   try {
