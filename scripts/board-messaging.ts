@@ -518,8 +518,22 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         ],
       }
     },
-    act: (action: string, body: Record<string, unknown>, now: number, reports: readonly ProgressBinding[] = []) => {
+    act: (action: string, body: Record<string, unknown>, now: number, reports: readonly ProgressBinding[] = [], isStopping = false) => {
+      // Once the board has begun to stop it settles what is in flight and answers retries of ids it still holds,
+      // while refusing new sends and new claims or registrations before touching the store (#2657).
+      if (isStopping) {
+        if (action === 'send' || action === 'peer-send') {
+          let wanted = ''
+          try { wanted = messageId(body.id) } catch {}
+          if (wanted === '' || !state.messages.some(one => one.id === wanted)) throw new Error('BOARD_STOPPING')
+        } else if (!['disconnect', 'receipt', 'mailbox-accept', 'mailbox-ack', 'mailbox-release', 'mailbox-attempt', 'mailbox-end', 'wake-report', 'dismiss', 'targets'].includes(action)) {
+          throw new Error('BOARD_STOPPING')
+        }
+      }
       expire(now)
+      if (isStopping && (action === 'send' || action === 'peer-send') && !state.messages.some(one => one.id === messageId(body.id))) {
+        throw new Error('BOARD_STOPPING')
+      }
       if (action === 'peer-pause') {
         messageFields(body, ['isPaused'])
         if (typeof body.isPaused !== 'boolean') throw new Error('INVALID_PAUSE')

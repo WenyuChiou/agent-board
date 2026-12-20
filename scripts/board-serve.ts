@@ -1150,12 +1150,13 @@ export const startServer = (o: ServeOptions): void => {
           return json(res, 200, { ok: true })
         }
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
-        const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined)
+        const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined, isStopping)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
         if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {
+        if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING' })
         // A temporary file lock is storage unavailability, not a stale binding.
         // Only the owner's lease-bounded poller retries; sends and receipts do not.
         const code = (error as { code?: unknown } | null)?.code
@@ -1686,9 +1687,10 @@ export const startServer = (o: ServeOptions): void => {
           'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
-            const receipt = messaging.act('send', input, Date.now())
+            const receipt = messaging.act('send', input, Date.now(), undefined, isStopping)
             return json(res, 200, { note: statusNote(receipt), receipt })
           } catch (error) {
+            if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING' })
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
@@ -1721,6 +1723,7 @@ export const startServer = (o: ServeOptions): void => {
           if (tooLong !== '') return json(res, 409, { note: tooLong })
           return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
+        if (!isLan && isStopping && text(body.type) === 'message') return json(res, 503, { error: 'BOARD_STOPPING' })
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
         const targets = deliveryTargets(state?.connections ?? [], state?.mailboxes, live => isRecordedRoute(live, (agent, session) => sessionState(view, agent, session), o.routes ?? RECEIVER_ROUTES))
