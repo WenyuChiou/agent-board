@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { registerHooks } from 'node:module'
 import assert from 'node:assert/strict'
 
-const { AWAITED_CAP_MS, awaitedStreak, IDLE_HOPS, IDLE_HOP_STALL_MS, idleStep } = await import('../scripts/board-idle.ts')
+const { AWAITED_CAP_MS, IDLE_HOPS, IDLE_HOP_STALL_MS, idleStep, owedAllowance } = await import('../scripts/board-idle.ts')
 // hooks/serve.ts imports its neighbours without an extension, which only the bundle build resolves.
 const { idleTimeout } = await (async () => {
   const loader = registerHooks({
@@ -97,28 +97,46 @@ test('an omitted idle option is 60 minutes, an explicit 0 never closes, an expli
   for (const bad of ['abc', '-1', '', '600000']) assert.throws(() => idleTimeout(bad), /INVALID_IDLE_MINUTES/, bad)
 })
 
-// #2624: messages owed to live sessions keep the board at most AWAITED_CAP_MS in a row. `judge` runs one idle check as the server's
-// judgeIdle does, on a synthetic clock: the streak first, then the step; the hops after it come 1 ms apart, an unbroken chain.
-test('messages owed to live sessions keep an idle page for at most 24 hours in a row, and then it closes (#2624)', () => {
-  const limit = 3_600_000
-  let since = null
-  const judge = (now, isAwaited, watch = null) => {
-    const streak = awaitedStreak(since, now, isAwaited)
-    since = streak.since
-    return idleStep(watch, now, 0, streak.isOwed, limit)
+// #2624: a message owed to a live session keeps the board at most AWAITED_CAP_MS from the first check that found it owed. `idleJudge`
+// runs idle checks as the server's judgeIdle does, on a synthetic clock: the allowance first, then the step. Nobody asks the page
+// after 0; the hops a test runs come 1 ms apart, an unbroken chain.
+const idleJudge = () => {
+  let first = new Map()
+  return (now, owed, watch = null) => {
+    const allowance = owedAllowance(first, now, owed)
+    first = allowance.first
+    return idleStep(watch, now, 0, allowance.isOwed, 3_600_000)
   }
-  // Checks every 30 s (the default limit's interval) find a message owed from minute 1 on; nobody asks the page after 0.
+}
+
+test('a message stops keeping an idle page exactly 24 hours after it was first found owed (#2624)', () => {
+  const judge = idleJudge()
   const start = 60_000
-  for (let now = start; now < start + AWAITED_CAP_MS; now += 30_000) assert.equal(judge(now, true).kind, 'stay', `at ${now} ms`)
-  // 24 hours into the streak the messages stop counting: the check starts the re-check chain, and its last hop stops the board.
+  for (let now = start; now < start + AWAITED_CAP_MS; now += 30_000) assert.equal(judge(now, ['AB-ONE']).kind, 'stay', `at ${now} ms`)
+  assert.equal(judge(start + AWAITED_CAP_MS - 1, ['AB-ONE']).kind, 'stay')
+  // At 86,400,000 ms it no longer counts: the check starts the re-check chain, and its last hop stops the board.
   let now = start + AWAITED_CAP_MS
-  let step = judge(now, true)
+  let step = judge(now, ['AB-ONE'])
   assert.equal(step.kind, 'hop')
-  while (step.kind === 'hop') { now += 1; step = judge(now, true, step.watch) }
+  while (step.kind === 'hop') { now += 1; step = judge(now, ['AB-ONE'], step.watch) }
   assert.equal(step.kind, 'stop')
-  // A check that finds nothing owed ends the streak; from the next one that does, owed messages count again for 24 hours.
-  assert.equal(judge(now + 30_000, false).kind, 'hop')
-  assert.equal(judge(now + 60_000, true).kind, 'stay')
-  assert.equal(judge(now + 60_000 + AWAITED_CAP_MS - 1, true).kind, 'stay')
-  assert.equal(judge(now + 60_000 + AWAITED_CAP_MS, true).kind, 'hop')
+  // A message first owed later starts at zero, and so does an id once a check found it no longer owed.
+  assert.equal(judge(now + 30_000, ['AB-LATER']).kind, 'stay')
+  assert.equal(judge(now + 30_000 + AWAITED_CAP_MS - 1, ['AB-LATER']).kind, 'stay')
+  assert.equal(judge(now + 30_000 + AWAITED_CAP_MS, ['AB-LATER']).kind, 'hop')
+  assert.equal(judge(now + 30_000 + AWAITED_CAP_MS + 30_000, ['AB-ONE']).kind, 'stay')
+})
+
+test('a new message is owed for its own 24 hours, whatever an older message of another session used up (#2624)', () => {
+  const judge = idleJudge()
+  const start = 60_000
+  for (let now = start; now < start + AWAITED_CAP_MS - 10_000; now += 30_000) assert.equal(judge(now, ['AB-A']).kind, 'stay', `at ${now} ms`)
+  // 10 s before session A's message has used its 24 hours, session B gets a new one; A's is acknowledged soon after.
+  const bAt = start + AWAITED_CAP_MS - 10_000
+  assert.equal(judge(bAt, ['AB-A', 'AB-B']).kind, 'stay')
+  assert.equal(judge(bAt + 5_000, ['AB-B']).kind, 'stay')
+  // B's session keeps polling past A's 24 hours: B's allowance runs from B's own first owed check.
+  for (let now = start + AWAITED_CAP_MS; now < bAt + AWAITED_CAP_MS; now += 30_000) assert.equal(judge(now, ['AB-B']).kind, 'stay', `at ${now} ms`)
+  assert.equal(judge(bAt + AWAITED_CAP_MS - 1, ['AB-B']).kind, 'stay')
+  assert.equal(judge(bAt + AWAITED_CAP_MS, ['AB-B']).kind, 'hop')
 })

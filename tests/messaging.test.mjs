@@ -4266,26 +4266,61 @@ test('an accepted message whose connection lapsed in a polling gap stays owed wh
   await owedExits(board, 5000)
 }))
 
-test('an accepted message whose session has no live connection lets an idle page close, and after a restart it reads accepted, keeps its text and is not handed out again (#2624)', () => owedWorld(async ({ dir, open, stored }) => {
+// A claim the session has not yet said accepted for drops in a polling gap as an accepted delivery does: its session's next connection
+// can still accept and acknowledge it, so it stays owed.
+test('a message claimed before a polling gap stays owed when its session reconnects, and is accepted and acknowledged on the new connection (#2624)', () => owedWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  transportRow(dir, 'claude', 'claim-gap-session')
+  const first = await owedJoin(board, 'claim-gap-session')
+  assert.equal((await owedSend(board, first, 'AB-2624-CLAIMGAP')).status, 200)
+  // The session takes the message at its turn end, and its polls stop before it says accepted.
+  const claimed = (await board.call('/api/messages/poll', connectionOf(first))).body.messages.find(one => one.id === 'AB-2624-CLAIMGAP')
+  assert.ok(claimed, 'AB-2624-CLAIMGAP handed out')
+  await owedPolls(board, first, 1200)
+  const again = await owedJoin(board, 'claim-gap-session', jumpBy(16_000))
+  assert.notEqual(again.id, first.id)
+  assert.equal(again.contested, false)
+  assert.deepEqual([stored('AB-2624-CLAIMGAP').status, stored('AB-2624-CLAIMGAP').error], ['uncertain', 'DISCONNECTED'])
+  await owedPolls(board, again, 2000)
+  assert.equal(board.isGone, false, board.stderr())
+  assert.equal((await board.call('/api/messages/receipt', { id: 'AB-2624-CLAIMGAP', nonce: claimed.nonce, status: 'accepted', ...whoOf(again) })).status, 200)
+  assert.equal(stored('AB-2624-CLAIMGAP').status, 'accepted')
+  assert.equal((await owedAck(board, again, 'AB-2624-CLAIMGAP', claimed)).status, 200)
+  assert.deepEqual([stored('AB-2624-CLAIMGAP').status, stored('AB-2624-CLAIMGAP').error], ['acknowledged', ''])
+  await owedExits(board, 5000)
+}))
+
+test('an accepted or claimed message whose session has no live connection lets an idle page close, and after a restart it reads not confirmed, keeps its text and is not handed out again (#2624)', () => owedWorld(async ({ dir, open, stored }) => {
   const board = await open()
   transportRow(dir, 'claude', 'absent-session')
+  transportRow(dir, 'claude', 'absent-claim-session')
   const one = await owedJoin(board, 'absent-session')
   assert.equal((await owedSend(board, one, 'AB-2624-ABSENT')).status, 200)
   const claimed = await owedTake(board, one, 'AB-2624-ABSENT')
-  await owedPolls(board, one, 1200)
+  // A second session took its message and has not said accepted.
+  const other = await owedJoin(board, 'absent-claim-session')
+  assert.equal((await owedSend(board, other, 'AB-2624-ABSENT-CLAIM')).status, 200)
+  assert.ok((await board.call('/api/messages/poll', connectionOf(other))).body.messages.some(message => message.id === 'AB-2624-ABSENT-CLAIM'))
+  await Promise.all([owedPolls(board, one, 1200), owedPolls(board, other, 1200)])
   assert.equal(board.isGone, false, board.stderr())
   // 16 s pass and the session does not come back: the clock moves on a request that is not the session's.
   assert.equal((await board.call('/api/messages/targets', {}, jumpBy(16_000))).status, 200)
   await owedExits(board, 5000)
   const before = stored('AB-2624-ABSENT')
   assert.deepEqual([before.status, before.error, before.text, before.nonce], ['accepted', 'DISCONNECTED', owedText('AB-2624-ABSENT'), claimed.nonce])
+  const claimBefore = stored('AB-2624-ABSENT-CLAIM')
+  assert.deepEqual([claimBefore.status, claimBefore.error, claimBefore.text], ['uncertain', 'DISCONNECTED', owedText('AB-2624-ABSENT-CLAIM')])
   const restarted = await open('0')
   const after = stored('AB-2624-ABSENT')
   assert.deepEqual([after.status, after.error, after.text, after.nonce, after.claimed], ['accepted', 'DISCONNECTED', owedText('AB-2624-ABSENT'), claimed.nonce, before.claimed])
-  // The session comes back later: nothing is handed out to it a second time.
+  const claimAfter = stored('AB-2624-ABSENT-CLAIM')
+  assert.deepEqual([claimAfter.status, claimAfter.text], ['uncertain', owedText('AB-2624-ABSENT-CLAIM')])
+  // The sessions come back later: nothing is handed out to either a second time.
   const back = await owedJoin(restarted, 'absent-session')
   assert.deepEqual((await restarted.call('/api/messages/poll', connectionOf(back))).body.messages, [])
   assert.deepEqual(stored('AB-2624-ABSENT'), after)
+  const otherBack = await owedJoin(restarted, 'absent-claim-session')
+  assert.deepEqual((await restarted.call('/api/messages/poll', connectionOf(otherBack))).body.messages, [])
 }))
 
 test("an automatic receiver that gives its message back again and again, an errored message and a contested connection do not keep an idle page, and after the exit the automatic receiver's message is still queued with its text (#2624)", () => owedWorld(async ({ dir, open, stored }) => {
@@ -4330,6 +4365,44 @@ test("an automatic receiver that gives its message back again and again, an erro
   assert.deepEqual([kept.status, kept.text], ['queued', owedText('AB-2624-AUTO')])
 }))
 
+// What an automatic receiver left behind, its queue and its own delivery that dropped, waits for the next automatic receiver of the
+// session (#2634), not for an ordinary connection, which cannot take or acknowledge it: one that joins keeps no idle page.
+test('a queue an automatic receiver left does not keep an idle page when an ordinary connection joins its session (#2624)', () => owedWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  const release = await owedHold(board, dir)
+  const join = (session, body) => board.call('/api/messages/register', { agent: 'codex', session, turn: 'turn1', ...body }).then(answer => answer.body)
+  // Two automatic receivers (registered unclaimed, as the Codex daemon receiver's is, saying starting before they ask their host)
+  // leave without a goodbye of their own: one after it started and accepted its message, one before it took its message.
+  const left = {}
+  for (const session of ['left-run-session', 'left-queue-session']) {
+    transportRow(dir, 'codex', session)
+    left[session] = await join(session, { surface: SURFACE_IDS.cli, unclaimed: true, marksStart: true })
+  }
+  assert.equal((await owedSend(board, left['left-run-session'], 'AB-2624-LEFT-RUN')).status, 200)
+  assert.equal((await owedSend(board, left['left-queue-session'], 'AB-2624-LEFT-QUEUE')).status, 200)
+  const taken = (await board.call('/api/messages/poll', connectionOf(left['left-run-session']))).body.messages
+  assert.deepEqual(taken.map(one => one.id), ['AB-2624-LEFT-RUN'])
+  for (const status of ['starting', 'accepted']) assert.equal((await board.call('/api/messages/receipt', { id: taken[0].id, nonce: taken[0].nonce, status, ...whoOf(left['left-run-session']) })).status, 200, status)
+  for (const one of Object.values(left)) assert.equal((await board.call('/api/messages/disconnect', connectionOf(one))).status, 200)
+  assert.deepEqual([stored('AB-2624-LEFT-RUN').status, stored('AB-2624-LEFT-RUN').error], ['accepted', 'DISCONNECTED'])
+  assert.deepEqual([stored('AB-2624-LEFT-QUEUE').status, stored('AB-2624-LEFT-QUEUE').error, typeof stored('AB-2624-LEFT-QUEUE').leftAt], ['queued', '', 'number'])
+  // An ordinary connection of each session, the Codex CLI proxy's, joins uncontested and keeps polling.
+  const ordinary = []
+  for (const session of Object.keys(left)) ordinary.push(await join(session, { surface: SURFACE_IDS.codexProxy }))
+  assert.deepEqual(ordinary.map(one => one.contested), [false, false])
+  let isPolling = true
+  const polls = Promise.all(ordinary.map(one => (async () => { while (isPolling) { await board.call('/api/messages/poll', { ...connectionOf(one), receive: false }).catch(() => undefined); await pause(200) } })()))
+  board.holds.push(() => { isPolling = false; return polls })
+  await pause(1500)
+  assert.equal(board.isGone, false, board.stderr())
+  // Once the held message is done, nothing the automatic receivers left keeps the page: it goes at its limit while the proxies poll.
+  await release()
+  await owedExits(board, 5000)
+  isPolling = false
+  await polls
+  assert.deepEqual([stored('AB-2624-LEFT-QUEUE').status, stored('AB-2624-LEFT-QUEUE').text], ['queued', owedText('AB-2624-LEFT-QUEUE')])
+}))
+
 test("a turn-end hold's looks keep an idle page as any request does, and the page closes after they stop (#2624)", async () => fixture(async (board, dir) => {
   const conversation = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
   writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef03 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now() - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef03 -->\n`)
@@ -4345,30 +4418,40 @@ test("a turn-end hold's looks keep an idle page as any request does, and the pag
   assert.ok(Date.now() - stoppedAt < 4500, `exited ${Date.now() - stoppedAt} ms after the last look`)
 }, '', ['--idle-minutes', '0.01'], RECEIVER_ROUTES))
 
-// #2624, store level: the idle exit reads whether the message's session still has a live connection, never when the message last
-// changed. Each call names its own time, as the server passes its clock.
-test('a message counts as awaited while a live connection of its session exists, whatever its last change, and not once none is left (#2624)', () => startHub(hub => {
+// #2624, store level: a message with no error counts by the connection it went to, and a dropped delivery by its session on its own
+// surface, never by when it last changed. Each call names its own time, as the server passes its clock.
+test('a message with no error counts by its target connection and a dropped one by its session, whatever its last change (#2624)', () => startHub(hub => {
   const now = Date.now()
-  const join = (session, at) => hub().act('register', { agent: 'codex', session, surface: 'CLI', turn: 'turn1' }, at)
+  const join = (session, at, extra = {}) => hub().act('register', { agent: 'codex', session, surface: 'CLI', turn: 'turn1', ...extra }, at)
   const as = one => ({ connection: one.id, secret: one.secret, turn: 'turn1' })
   const one = join('lease-session', now)
   hub().act('send', { id: 'AB-2624-LEASE', target: one.id, turn: 'turn1', text: 'wait' }, now + 1)
-  assert.equal(hub().isAwaited(now + 2), true)
+  assert.deepEqual(hub().owedIds(now + 2), ['AB-2624-LEASE'])
   const claimed = hub().act('poll', as(one), now + 2).messages[0]
   hub().act('receipt', { connection: one.id, secret: one.secret, id: 'AB-2624-LEASE', nonce: claimed.nonce, status: 'accepted' }, now + 3)
   // Unchanged since now + 3; the session keeps polling, so its connection stays live past the open limit.
   let late = now + 3
   while (late < now + OPEN_LIMIT_MS + 10_000) { late += 10_000; hub().act('poll', { ...as(one), receive: false }, late) }
-  assert.equal(hub().isAwaited(late), true)
-  assert.equal(hub().isAwaited(late + 14_000), true)
-  // 15 s (LEASE_MS) after the last poll the session has no live connection left; another session's connection is not its own.
-  assert.equal(hub().isAwaited(late + 15_001), false)
+  assert.deepEqual(hub().owedIds(late), ['AB-2624-LEASE'])
+  assert.deepEqual(hub().owedIds(late + 14_000), ['AB-2624-LEASE'])
+  // 15 s (LEASE_MS) after the last poll the connection it went to is gone; another session's connection is not its own.
+  assert.deepEqual(hub().owedIds(late + 15_001), [])
   join('other-session', late + 15_001)
-  assert.equal(hub().isAwaited(late + 15_002), false)
-  // A new connection of the same session takes the dropped delivery's place.
+  assert.deepEqual(hub().owedIds(late + 15_002), [])
+  // The dropped delivery counts while a new connection of its session on its surface can bring the ACK, and on no other surface.
   const again = join('lease-session', late + 15_003)
-  assert.equal(hub().isAwaited(late + 15_004), true)
-  assert.equal(hub().isAwaited(again.expires + 1), false)
+  assert.deepEqual(hub().owedIds(late + 15_004), ['AB-2624-LEASE'])
+  assert.deepEqual(hub().owedIds(again.expires + 1), [])
+  join('lease-session', again.expires + 2, { surface: 'TUI' })
+  assert.deepEqual(hub().owedIds(again.expires + 3), [])
+  // A queue an automatic receiver left points at a connection that is gone: an ordinary connection of its session does not count it.
+  const at = again.expires + 4
+  const automatic = join('auto-session', at, { unclaimed: true })
+  hub().act('send', { id: 'AB-2624-AUTOLEFT', target: automatic.id, turn: 'turn1', text: 'left' }, at + 1)
+  assert.deepEqual(hub().owedIds(at + 2), [])
+  hub().act('disconnect', as(automatic), at + 2)
+  join('auto-session', at + 3)
+  assert.deepEqual(hub().owedIds(at + 4), [])
 }))
 
 test('a receipt that arrives after the idle exit is refused, and the next start reads the message as not confirmed (#2624)', () => startHub((hub, reopen, saved) => {

@@ -24,15 +24,15 @@ export type IdleWatch = { seen: number; at: number; hops: number }
 // again from a new reading after IDLE_RETRY_MS (setTimeout); stop: the board is idle.
 export type IdleStep = { kind: 'stay' } | { kind: 'hop'; watch: IdleWatch } | { kind: 'retry' } | { kind: 'stop' }
 
-// Messages owed to live sessions (messaging.isAwaited) keep an idle board at most this long in a row (#2624): a session that keeps
-// polling while its message never settles (a turn that never ends, an ACK that never comes) cannot keep the page server up for good.
+// A message owed to a live session (messaging.owedIds) keeps an idle board at most this long from the first idle check that found
+// it owed (#2624): a session that keeps polling while its message never settles (a turn that never ends, an ACK that never comes)
+// cannot keep the page server up for good, and a new message has its own allowance, whatever an older one used up.
 export const AWAITED_CAP_MS = 24 * 60 * 60 * 1000
-// The streak of idle checks that found a message owed: when it began (null: the last check found none), and whether owed messages
-// still keep the board. The server keeps the streak in memory only; the first check that finds nothing owed ends it, and messages
-// count again from the next one that does.
-export const awaitedStreak = (since: number | null, now: number, isAwaited: boolean): { since: number | null; isOwed: boolean } => {
-  const began = isAwaited ? since ?? now : null
-  return { since: began, isOwed: began !== null && now - began < AWAITED_CAP_MS }
+// One idle check: when each message owed now was first found owed, and whether any of them is still within its allowance. The server
+// keeps the map in memory only; an id the check no longer finds owed is dropped, so it starts at zero if it is owed again.
+export const owedAllowance = (first: ReadonlyMap<string, number>, now: number, owed: readonly string[]): { first: Map<string, number>; isOwed: boolean } => {
+  const next = new Map(owed.map(id => [id, first.get(id) ?? now] as const))
+  return { first: next, isOwed: [...next.values()].some(at => now - at < AWAITED_CAP_MS) }
 }
 
 export const idleStep = (watch: IdleWatch | null, now: number, lastSeen: number, isBusy: boolean, idleMs: number): IdleStep => {

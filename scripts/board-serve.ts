@@ -30,7 +30,7 @@ import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resum
 import { createMessaging, readTurnLog } from './board-messaging'
 import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
 import { watchBoard } from './board-watch'
-import { awaitedStreak, IDLE_RETRY_MS, idleStep } from './board-idle'
+import { IDLE_RETRY_MS, idleStep, owedAllowance } from './board-idle'
 import type { IdleWatch } from './board-idle'
 import type { BoardWatch, WatchFn } from './board-watch'
 import { startCodexReceiver } from './codex-receiver.mjs'
@@ -2042,17 +2042,17 @@ export const startServer = (o: ServeOptions): void => {
     // this check runs in, so it starts a chain of setImmediate hops over several poll phases, and only the last hop of a
     // chain no stall broke stops the board (#1958, board-idle.ts).
     let idlePending: { timer: ReturnType<typeof setTimeout> | null; immediate: ReturnType<typeof setImmediate> | null } | null = null
-    // When the idle checks began to find a message owed without a break, in memory only: owed messages keep the page at most
-    // AWAITED_CAP_MS of such a streak (board-idle.ts).
-    let awaitedSince: number | null = null
+    // When each owed message was first found owed, in memory only: a message keeps the page at most AWAITED_CAP_MS from then
+    // (board-idle.ts).
+    let firstOwed = new Map<string, number>()
     const judgeIdle = (watch: IdleWatch | null): void => {
       idlePending = null
       if (isStopping) return
       const now = Date.now()
       touchWaiting(now)
-      const streak = awaitedStreak(awaitedSince, now, messaging.isAwaited(now))
-      awaitedSince = streak.since
-      const step = idleStep(watch, now, lastSeen, isBusySending() || streak.isOwed, o.idleMs)
+      const allowance = owedAllowance(firstOwed, now, messaging.owedIds(now))
+      firstOwed = allowance.first
+      const step = idleStep(watch, now, lastSeen, isBusySending() || allowance.isOwed, o.idleMs)
       if (step.kind === 'stop') stop()
       else if (step.kind === 'hop') idlePending = { timer: null, immediate: setImmediate(() => judgeIdle(step.watch)) }
       else if (step.kind === 'retry') idlePending = { timer: setTimeout(() => judgeIdle(null), IDLE_RETRY_MS), immediate: null }

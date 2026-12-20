@@ -480,16 +480,21 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const to = address(agent, session)
       return state.messages.some(one => one.to === to && !isFinished(one))
     },
-    // Whether a message is owed to a live session (the page server's idle exit, #2624): unfinished, and its session (agent and session,
-    // not the connection id, which a session that reconnects after a gap in its polls gets anew) has a live connection that is not an
-    // automatic receiver and not contested. Its error is empty, or it is an accepted delivery whose connection dropped (DISCONNECTED),
-    // whose ACK the session's new connection can still bring. An automatic receiver's session has no other uncontested connection, so
-    // its messages, approval waits included (#1516), stay out, and so does every other error (APPROVAL_TIMEOUT, DELIVERY_UNCERTAIN); a
-    // hook mailbox's message waits in its mailbox across a restart (#1432). Read from memory only, never from when the message last
-    // changed: it ends when the message settles, or 15 s (LEASE_MS) after the session's last poll.
-    isAwaited: (now: number): boolean => {
-      const served = new Set([...connections.values()].filter(one => one.expires > now && one.keepsQueued !== true && one.contested !== true).map(one => address(one.agent, one.session)))
-      return served.size > 0 && state.messages.some(one => served.has(one.to) && !isMailboxTarget(one.target) && !isFinished(one) && (one.error === '' || one.status === 'accepted' && one.error === 'DISCONNECTED'))
+    // The ids of the messages owed to a live session (the page server's idle exit, #2624), read from memory only. A message with no
+    // error (queued, claimed or accepted) can be taken or answered only by its own target connection, so it counts while that
+    // connection is live, uncontested and not an automatic receiver: a queue an automatic receiver left points at a connection that is
+    // gone, and never counts. A delivery whose connection dropped (DISCONNECTED, accepted or uncertain) can still be accepted or
+    // acknowledged by its session's next connection: it counts while the session has a live, uncontested connection that is not an
+    // automatic receiver, on the message's surface (any, when it names none; an automatic receiver's dropped delivery names its own).
+    // Every other error (APPROVAL_TIMEOUT, DELIVERY_UNCERTAIN), a hook mailbox's message (#1432) and a finished one never count.
+    owedIds: (now: number): string[] => {
+      const isServing = (one: Live | undefined): one is Live => one !== undefined && one.expires > now && one.keepsQueued !== true && one.contested !== true
+      const serving = [...connections.values()].filter(isServing)
+      const isOwed = (one: Message): boolean => one.error === ''
+        ? isServing(connections.get(one.target))
+        : one.error === 'DISCONNECTED' && (one.status === 'accepted' || one.status === 'uncertain')
+          && serving.some(live => address(live.agent, live.session) === one.to && (one.surface === undefined || one.surface === live.surface))
+      return state.messages.filter(one => !isMailboxTarget(one.target) && !isFinished(one) && isOwed(one)).map(one => one.id)
     },
     close: (): void => {
       if (isClosed) return
