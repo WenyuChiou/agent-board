@@ -458,14 +458,17 @@ const placeFile = async ($: EngineInterface, from: string, to: string, isWin: bo
 
 // The completed temp file goes to disk before it replaces the ledger (#2628): the engine has no flush call, so a Node child
 // makes it. True when the child said it flushed. A child that started and did not finish (a timeout, a kill) or that failed is a
-// flush that did not happen, and the old ledger then stays. Only a computer with no Node moves the file unflushed, as before:
-// it is told by asking Node for its version, which any Node that can flush answers at once.
+// flush that did not happen, and the old ledger then stays. Only a computer where the child could not be started at all moves the
+// file unflushed, as before: a run rejected with a missing program (never a timeout) or the shell's 127 with no output.
 const flushFile = async ($: EngineInterface, file: string): Promise<boolean> => {
-  const ran = await $.process.run(['node', '-e', LEDGER_FLUSH, '--', file], { timeoutMs: 10000 }).catch(() => null)
-  if (ran?.exitCode === 0 && ran.stdout === FLUSH_DONE) return true
-  const probe = await $.process.run(['node', '--version'], { timeoutMs: 10000 }).catch(() => null)
-
-  return probe === null || probe.exitCode !== 0
+  let isAbsent = false
+  const ran = await $.process.run(['node', '-e', LEDGER_FLUSH, '--', file], { timeoutMs: 10000 }).catch((error: unknown) => {
+    const text = messageOf(error)
+    isAbsent = !/ETIMEDOUT|timeout|timed out/i.test(text) && /ENOENT|not found|cannot start|spawn/i.test(text)
+    return null
+  })
+  if (ran === null) return isAbsent
+  return ran.exitCode === 0 && ran.stdout === FLUSH_DONE || ran.exitCode === 127 && ran.stdout === ''
 }
 
 // The temp file is complete before it replaces the ledger, so readers never see half a write. On
@@ -859,9 +862,8 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
       await breathe($)
       expected = questionsJson(observed)
       return questionsJson(observed) === questionsJson(parsed) ? null : questionsJson(observed)
-    }, undefined, async (target, text) => {
+    }, undefined, async (target, text, before) => {
       const temporary = `${target}.tmp-${session}-${questionWrite++}`
-      const seen = await readText($, target)
       await $.fs.write(temporary, text)
       if (!(await flushFile($, temporary))) {
         // The old ledger stays; the temp file only holds bytes that never reached the disk.
@@ -870,7 +872,7 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
       }
       // The flush gave another session time to write the ledger: a temp file made from the old one never replaces theirs.
       // The read-back then finds the ledger without this change, and the change is made again on top of it.
-      if (!wasMissing && await readText($, target) !== seen) {
+      if (!wasMissing && await readText($, target) !== before) {
         await removeFiles($, [temporary], isWin)
         return
       }
@@ -1899,7 +1901,7 @@ const rewrite = async (
   path: string,
   change: (before: string, isLast: boolean) => Promise<string | null | typeof AGAIN> | string | null | typeof AGAIN,
   isKept: (check: string, after: string) => boolean = (check, after) => check === after,
-  writer: (path: string, text: string) => Promise<void> = (path, text) => $.fs.write(path, text),
+  writer: (path: string, text: string, before: string) => Promise<void> = (path, text) => $.fs.write(path, text),
 ): Promise<string | null> => {
   let wrote: string | null = null
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
@@ -1912,7 +1914,7 @@ const rewrite = async (
     if (after === null || after === before) break
     wrote = null
     if (await readText($, path) !== before) continue
-    await writer(path, after)
+    await writer(path, after, before)
     wrote = after
     if (isKept(await readText($, path), after)) break
   }

@@ -26,7 +26,7 @@ try {
 // The engine has no flush call, so a Node child makes one: the completed temp file goes to disk before it replaces the ledger,
 // and a power loss cannot leave an empty or partial ledger under the real name (#2628). The child says `flushed` on stdout and
 // exits 0 only after fsync returned; FLUSH_FAILED is a file that could not be opened or flushed. Any other end (a timeout, a kill)
-// is a flush that did not finish, which the caller tells from a computer with no Node by asking Node for its version.
+// is a flush that did not finish; the caller tells it from a computer with no Node by how the run ended (a program that could not be started, or the shell's 127).
 // Run it as `node -e LEDGER_FLUSH -- <file>`.
 export const FLUSH_FAILED = 73
 export const FLUSH_DONE = 'flushed'
