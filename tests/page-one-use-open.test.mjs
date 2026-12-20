@@ -3109,6 +3109,9 @@ test('a reason sent with a denial is no longer unsent words, and one that was no
       ['denied with the reason', 'reason', '', [ok], []],
       ['denied with the reason, and typed again', 'reason', newer, [ok], [newer]],
       ['denied with the reason after a question, and typed again before it', 'reason', newer, [asks, ok], [newer]],
+      // Emptied and the same words typed again before the answer: newer words, which the answer must not take (#2146).
+      ['denied with the reason, emptied and the same reason typed again', 'reason', ['', reason], [ok], [reason]],
+      ['denied with the reason after a question, emptied and the same reason typed again before it', 'reason', ['', reason], [asks, ok], [reason]],
       ['refused', 'reason', '', [refused], [reason]],
       ['denied by the plain button, so the reason was not sent', 'deny', '', [ok], [reason]],
       ['allowed, so the reason was not sent', 'allow', '', [ok], [reason]],
@@ -3127,8 +3130,13 @@ test('a reason sent with a denial is no longer unsent words, and one that was no
       let polls = 0
       for (const [i, [status, answer]] of answers.entries()) {
         await waitUntil(() => presses.length > i, `${what}: press ${i + 1} is sent`)
-        // Typed once, before the first answer: nothing puts the words back if the page loses them.
-        if (typedAfter !== '' && i === 0) page.replyBoxes()[0].value = typedAfter
+        // Typed once, before the first answer: nothing puts the words back if the page loses them. Each value is typed as a
+        // person's keys type it, so the box's input listeners hear it.
+        if (typedAfter !== '' && i === 0) for (const value of [typedAfter].flat()) {
+          const box = page.replyBoxes()[0]
+          box.value = value
+          for (const fn of box.listeners.input ?? []) fn({})
+        }
         polls = page.pollCount()
         answerBoard = { moved: true, next: syntheticHandoff }
         presses[i].done(Response.json(answer, { status }))
