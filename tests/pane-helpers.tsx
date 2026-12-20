@@ -143,6 +143,10 @@ type World = {
   isRemoveRefused?: (path: string) => boolean
   // The flush of this file fails (exit 1), as when the disk reports an error (#2628).
   isFlushRefused?: (path: string) => boolean
+  // The flush child starts and never finishes (timeout): it ends 124 with no output (#2628).
+  isFlushHung?: (path: string) => boolean
+  // Runs while the flush child runs: another session's write landing meanwhile (#2628).
+  duringFlush?: (path: string) => void
   // Every flush the ledger writer asked for: the file and what it held when it was asked for (#2628).
   flushed?: Array<{ path: string; text: string | undefined }>
   // Paths that are a link or a folder, as the settings scripts see them (#1276).
@@ -377,8 +381,10 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       const target = posix(e.argv[4] ?? '')
       world.flushed?.push({ path: target, text: world.files.get(target) })
       const failed = (ledgerMove as Record<string, unknown>).FLUSH_FAILED
-      const exitCode = world.node === null ? 127 : world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1
-      return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      world.duringFlush?.(target)
+      // A child that started and did not finish (a timeout) ends with no flush to show for it: not 0, not FLUSH_FAILED.
+      const exitCode = world.node === null ? 127 : world.isFlushHung?.(target) === true ? 124 : world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1
+      return { value: { exitCode, stdout: exitCode === 0 ? 'flushed' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv[2] === LEDGER_LINK && e.argv[3] === '--') {
       world.ran?.push([...e.argv])

@@ -482,6 +482,55 @@ test('a pane ledger flush that fails keeps the old ledger (#2628)', async ($, on
   expect(storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:')).toBe(true)
 })
 
+test('a pane ledger another session replaced during the flush is not overwritten (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  // The other session's ledger: the one this session wrote, and a second question the other session's board has.
+  const peerBoard = '## demo\n### Release\n- [?] Publish, OK?\n### Other\n- [?] Keep peer question, OK?\n'
+  const concurrent = questionsJson(observeQuestions(JSON.parse(world.files.get(QUESTIONS) ?? '{}'), parseProgress(peerBoard), null, [], Date.now(), true, 'peer-session:1').ledger)
+  world.ran = []
+  world.written = []
+  let isReplaced = false
+  // The other session's ledger lands while the first temp file is being flushed.
+  world.duringFlush = () => { if (!isReplaced) { isReplaced = true; world.files.set(QUESTIONS, concurrent) } }
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  for (let pass = 0; pass < 5; pass++) await clock.advance(2100)
+  const stored = world.files.get(QUESTIONS) ?? ''
+  // The temp file made from the old ledger was never moved over theirs.
+  const first = ledgerTemps(world)[0] ?? ''
+  expect({
+    isReplaced,
+    hasPeer: stored.includes('Keep peer question, OK?'),
+    hasNew: storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:'),
+    movedStale: world.ran?.some(argv => moveArgv(argv, first)),
+    leftTemps: [...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`)),
+  }).toEqual({ isReplaced: true, hasPeer: true, hasNew: true, movedStale: false, leftTemps: false })
+})
+
+test('a pane ledger flush that starts and does not finish keeps the old ledger (#2628)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, hasTasks: true, ran: [], written: [], flushed: [], store: { autoConnectOff: true, inboxDone: {} } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const before = world.files.get(QUESTIONS)
+  world.ran = []
+  world.written = []
+  world.isFlushHung = path => path.startsWith(`${QUESTIONS}.tmp-`)
+  world.files.set(FILE, '## demo\n### Release\n- [?] Publish tomorrow, OK?\n')
+  world.mtime += 1
+  await clock.advance(2100)
+  const temps = ledgerTemps(world)
+  expect(temps.length > 0).toBe(true)
+  expect(world.files.get(QUESTIONS)).toBe(before)
+  expect(world.ran?.some(argv => temps.some(temp => moveArgv(argv, temp)))).toBe(false)
+  expect([...world.files.keys()].some(path => path.startsWith(`${QUESTIONS}.tmp-`))).toBe(false)
+  // Once the flush finishes again the change is written.
+  world.isFlushHung = undefined
+  await clock.advance(2100)
+  expect(storedQuestion(world, 'Publish tomorrow, OK?').startsWith('question:')).toBe(true)
+})
+
 test('the pane says when the question ledger cannot be read', async ($, on) => {
   const world: World = { files: new Map([[FILE, '## demo\n### Release\n- [?] Publish, OK?\n']]), mtime: 1, clockOffset: 0, hasTasks: true, store: { lang: 'en', autoConnectOff: true, inboxDone: {}, opened: ['waiting'] } }
   const clock = engineBeneath(on, world)

@@ -4419,7 +4419,19 @@ const isTemp = name => String(name).startsWith(store + '.') && String(name).ends
 const names = new Map()
 let flushed = null
 const trace = entry => process.stderr.write('TRACE ' + JSON.stringify(entry) + '\\n')
+// A second flag, fail-message-open, refuses the flush's own open of the temp file the same way (a scanner holding it).
 fs.openSync = (name, ...rest) => {
+  if (isTemp(name) && rest[0] === 'r+') {
+    const refusal = path.join(directory, 'fail-message-open')
+    if (fs.existsSync(refusal)) {
+      const [code, left, ...needle] = fs.readFileSync(refusal, 'utf8').split(' ')
+      if (originalRead(name, 'utf8').includes(needle.join(' '))) {
+        if (Number(left) > 1) fs.writeFileSync(refusal, code + ' ' + (Number(left) - 1) + ' ' + needle.join(' '))
+        else fs.unlinkSync(refusal)
+        throw Object.assign(new Error('synthetic open refusal'), { code })
+      }
+    }
+  }
   const fd = originalOpen(name, ...rest)
   if (isTemp(name)) names.set(fd, String(name))
   return fd
@@ -4525,6 +4537,80 @@ test('a send whose store flush fails is not reported as queued (#2628)', async (
   assert.deepEqual((await board.call('/api/board')).body.messaging.messages, [], 'the message is not in the view')
   assert.deepEqual(storeTemps(dir), [])
 }, messageFlushFault))
+
+// The Claude receiver (hooks/receiver.ts) on its real receipt path, against a real hub: its calls go to the hub's routes
+// and its answers come back as the receiver gets them, so what it does with a refusal or an unreached receipt is the real one.
+const claudeReceiver = async (board, dir, session) => {
+  const { createReceiver } = await import('../hooks/receiver.ts')
+  const kept = { state: undefined }, submitted = []
+  transportRow(dir, 'claude', session)
+  const receiver = createReceiver({
+    session: async () => session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => { const answer = await board.call('/api/messages/' + action, body); return { status: answer.status, json: answer.body } },
+    isBusy: () => false, now: async () => Date.now(),
+    submit: async prompt => { submitted.push(prompt); return {} },
+    load: async () => kept.state, save: async next => { kept.state = next },
+  })
+  await receiver.tick()
+  assert.ok(kept.state?.connection, 'the receiver registered')
+  const viewed = async () => (await board.call('/api/board')).body.messaging.messages[0]
+  return { receiver, kept, submitted, viewed, send: () => board.call('/api/messages/send', { ...input, target: kept.state.connection, turn: 'session' }) }
+}
+
+test('a Claude receiver whose accepted receipt meets a failed store flush keeps its message and delivers it once (#2628)', async () => fixture(async (board, dir) => {
+  const { receiver, kept, submitted, viewed, send } = await claudeReceiver(board, dir, 'flush-accepted')
+  assert.equal((await send()).status, 200)
+  writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"accepted"')
+  await receiver.tick()
+  assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
+  assert.notEqual(kept.state.pending, null, 'the receiver keeps the message to ask again')
+  assert.deepEqual(submitted, [], 'nothing was handed to the session before the hub took the receipt')
+  assert.equal((await viewed()).status, 'uncertain')
+  await receiver.tick()
+  assert.equal(submitted.length, 1, 'delivered once')
+  assert.equal((await viewed()).status, 'accepted')
+}, messageFlushFault))
+
+test('a Claude receiver whose final receipt meets a store file held for a moment keeps the receipt (#2628)', async () => fixture(async (board, dir) => {
+  const { receiver, kept, submitted, viewed, send } = await claudeReceiver(board, dir, 'flush-held')
+  assert.equal((await send()).status, 200)
+  await receiver.tick()
+  assert.equal(submitted.length, 1)
+  const { nonce, prompt } = kept.state.pending
+  assert.equal(await receiver.turnStarted(prompt, 'turn-1'), true)
+  // The flush's own open of the temp file is refused twice, as a scanner holds it, then it opens.
+  writeFileSync(join(dir, 'fail-message-open'), 'EBUSY 2 "status":"acknowledged"')
+  await receiver.turnEnded('turn-1', `ACK ${nonce}`, false)
+  assert.equal(existsSync(join(dir, 'fail-message-open')), false, 'the open was refused twice')
+  assert.equal((await viewed()).status, 'acknowledged')
+  assert.equal(kept.state.pending, null)
+  assert.equal(submitted.length, 1, 'delivered once')
+}, messageFlushFault))
+
+test('an offline take whose temp file is gone before its flush is an error, not an empty mailbox (#2628)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mailbox-flush-gone-'))
+  try {
+    const now = Date.now()
+    const file = join(dir, 'messages.json')
+    writeFileSync(file, JSON.stringify({ version: 2, ...mailboxQueue(mailboxSeed(now), 'flush-gone', 'board', now) }))
+    const before = readFileSync(file, 'utf8')
+    const open = fs.openSync
+    t.mock.method(fs, 'openSync', (name, flags, ...rest) => {
+      if (flags === 'r+' && String(name).endsWith('.tmp')) fs.unlinkSync(name)
+      return open(name, flags, ...rest)
+    })
+    syncBuiltinESMExports()
+    const box = hookMailbox(dir, 2000)
+    assert.equal(await box.turn('codex', 'mailbox-session', 'CLI', now), null)
+    assert.equal(box.error, 'ENOENT', 'the store error is exposed, not an empty take')
+    assert.equal(readFileSync(file, 'utf8'), before, 'the message is still queued')
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 // A disposable loopback proxy faults only heartbeat responses. The real store still
 // decides whether a message was durably claimed before the response was lost.

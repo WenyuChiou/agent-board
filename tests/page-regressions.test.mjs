@@ -622,3 +622,20 @@ test('the ledger flush child exits 0 for a file it flushed and FLUSH_FAILED for 
     assert.equal(flush(join(dir, 'missing.tmp')).status, FLUSH_FAILED)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('the ledger flush child calls fsync on the file and says so, and a failing fsync ends it with FLUSH_FAILED (#2628)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-flush-sync-'))
+  try {
+    const file = join(dir, 'ledger.tmp'), spy = join(dir, 'spy.cjs')
+    writeFileSync(file, '{"version":1}\n')
+    // A script the child runs first: it notes each fsync, and fails it when told to.
+    writeFileSync(spy, `const fs = require('node:fs'), original = fs.fsyncSync
+fs.fsyncSync = fd => { process.stderr.write('FSYNC\\n'); if (process.env.FAIL_FSYNC) throw new Error('synthetic'); return original(fd) }
+`)
+    const flush = env => spawnSync(process.execPath, ['-r', spy, '-e', LEDGER_FLUSH, '--', file], { encoding: 'utf8', timeout: 10000, env: { ...process.env, ...env } })
+    const flushed = flush({})
+    assert.deepEqual([flushed.status, flushed.stderr.trim(), flushed.stdout], [0, 'FSYNC', 'flushed'])
+    const failed = flush({ FAIL_FSYNC: '1' })
+    assert.deepEqual([failed.status, failed.stdout], [FLUSH_FAILED, ''])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
