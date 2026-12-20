@@ -16395,7 +16395,14 @@ require('node:module').syncBuiltinESMExports()
 const overStamps = f => readdirSync(f.root).filter(name => name.includes('.json.over.')).sort()
 const sumProcessed = probe => probe.passes().reduce((total, pass) => total + (pass.processed ?? 0), 0)
 // A helper has ended once its watcher recorded how; a start with no helper pid has nothing to wait for (expectHelpersClean fails it).
-const waitHelpersEnded = (probe, limit = 8000) => waitForAutomaticRecovery(() => { const ends = probe.ends(); return probe.starts().every(({ pid }) => !Number.isSafeInteger(pid) || ends.has(pid)) }, 'the recovery helpers must end', limit)
+// The helper each start began, by its pid. A start records it once the helper's watcher has named it; a watcher that named it
+// only after the hook stopped waiting (5 s) is found in the map by its own pid, and until then its helper is not known to have
+// ended (#2666). A start with no watcher began no helper.
+const helperPids = probe => {
+  const named = new Map((probe.watchers?.() ?? []).map(({ watcher, pid }) => [watcher, pid]))
+  return probe.starts().map(({ pid, watcher }) => Number.isSafeInteger(pid) ? pid : Number.isSafeInteger(watcher) ? named.get(watcher) ?? NaN : null)
+}
+const waitHelpersEnded = (probe, limit = 8000) => waitForAutomaticRecovery(() => { const ends = probe.ends(); return helperPids(probe).every(pid => pid === null || ends.has(pid)) }, 'the recovery helpers must end', limit)
 const resetProbe = f => { for (const name of ['probe-helper-starts', 'probe-recovery-passes', 'probe-recovery-tries', 'probe-helper-ends', 'probe-helper-map']) rmSync(join(f.home, name), { force: true }) }
 const tornFingerprint = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 32)
 // A recovery pass asks for the claim, as a helper's pass does, under the board lock; the answer is whether it owns the claim now.
@@ -16597,7 +16604,7 @@ child.spawn = (executable, args, options) => {
   }, 5000)
   // The claim the helper is to hold and the one it names: they differ only for a helper that is to take a claim over.
   const flag = name => { const at = args.indexOf(name); return at >= 0 ? args[at + 1] : '-' }
-  record(${JSON.stringify(spawnsFile)}, Date.now() + ' ' + pid + ' ' + process.pid + ' ' + flag('--recovery-token') + ' ' + flag('--recovery-previous'))
+  record(${JSON.stringify(spawnsFile)}, Date.now() + ' ' + pid + ' ' + process.pid + ' ' + flag('--recovery-token') + ' ' + flag('--recovery-previous') + ' ' + result.pid)
   return result
 }
 const answer = ${pass}
@@ -16631,7 +16638,9 @@ require('node:module').syncBuiltinESMExports()
   return {
     preload,
     env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
-    starts: () => lines(spawnsFile).map(line => { const [at, pid, by, token, previous] = line.split(' '); return { at: Number(at), pid: Number(pid), by: Number(by), token, previous } }),
+    starts: () => lines(spawnsFile).map(line => { const [at, pid, by, token, previous, watcher] = line.split(' '); return { at: Number(at), pid: Number(pid), by: Number(by), token, previous, watcher: Number(watcher) } }),
+    // Each watcher's pid and the pid of the helper it started, as the watcher wrote them.
+    watchers: () => lines(mapFile).map(line => { const [watcher, pid] = line.split(' '); return { watcher: Number(watcher), pid: Number(pid) } }),
     passes: () => lines(passesFile).map(line => JSON.parse(line)),
     tries: () => lines(triesFile).map(line => JSON.parse(line)),
     // How each helper ended, as its watcher saw it: its exit code, or the signal that stopped it.
@@ -16661,10 +16670,13 @@ const timeoutsOf = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
 // A helper whose end its watcher recorded is never stopped by its number again: Windows soon hands that pid to another process.
 const stopRecoveryHelpers = async probe => {
   const ends = probe.ends()
-  for (const { pid } of probe.starts()) {
+  for (const pid of helperPids(probe)) {
     if (ends.has(pid)) exitedPids.add(pid)
     await stopReporter(pid)
   }
+  // A helper's watcher writes the helper's end into the fixture's folder just after the helper exits: wait for that last write,
+  // or the folder can still be written to as the fixture removes it (#2666). One never written keeps the fixture.
+  await waitHelpersEnded(probe, 5000).catch(error => { throw Object.assign(error, { keepFixture: true }) })
 }
 const recoverySession = (f, id) => ({
   payload: JSON.stringify({ conversationId: id, invocationNum: 0, prompt: 'PRIVATE_PROMPT', approval: 'PRIVATE_APPROVAL' }),
