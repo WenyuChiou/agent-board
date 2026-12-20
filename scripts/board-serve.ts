@@ -1870,7 +1870,7 @@ export const startServer = (o: ServeOptions): void => {
         // of that shelf; no other press needs it, and its fingerprints stay as drawn.
         const isShelf = text(body.type) === 'hide' || text(body.type) === 'archive' && text(body.key).startsWith('older:')
         const baseItems = boardItems(view, o.pending(), true, isShelf)
-        const isDoneRowAction = (text(body.type) === 'archive' || text(body.type) === 'done') && !baseItems.some(one => one.key === text(body.key))
+        const isDoneRowAction = (text(body.type) === 'archive' || text(body.type) === 'done' || text(body.type) === 'message') && !baseItems.some(one => one.key === text(body.key))
         const actionItems = isDoneRowAction ? boardItems(view, o.pending(), true, isShelf, true) : baseItems
         const action = serveAction(actionItems, { key: text(body.key), type: text(body.type), text: text(body.text), session: text(body.session), asked: text(body.asked), fp: text(body.fp), line: lineOf(body.line), connection: text(body.connection), turn: text(body.turn) }, o.s, isLan, targets, true, o.allowResume, o.routes, view.hidden.map(item => item.hideKey))
         if (action.type === 'refuse') return json(res, 409, { note: action.note || o.s.pressNothing })

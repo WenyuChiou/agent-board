@@ -27,6 +27,41 @@ export type Context = {
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'older' | 'busy' | 'unknown'; version?: string }>
   versions: Versions
 }
+// A temporary write is named after the file it was writing: one of the board's own file names, then the exact tail its
+// writer adds (the board script's shared write, `atomic`, the proof and window writes, settings, the archive move, the
+// pane's ledger and page-state receipts, doctor's own probe), or a write the folder's files get under a fixed name whatever
+// the board is called (the page-state receipt, the connector's reporter and hook, the remote merge's `.progress-` file).
+// Only such a name is the board's leftover. A stem is the start of other boards' names (progress, progress.tmp.md) and a
+// progress file may have any name (progress.tmp-sprint-1), so no pattern on the name alone can tell (#2648). The progress
+// file itself is never a leftover, though its name may read like a folder file's write; names are compared ignoring case,
+// as Windows and macOS read them. A neighbour whose progress file is named exactly like one of these writes is still taken
+// for one, a stated limit.
+const PID = '\\d+'
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+const SHARED = `\\.${PID}\\.[0-9a-z]+\\.board-tmp`
+const PANE = '\\.tmp-[^.]+-\\d+'
+const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+export const ownTemporaryWrite = (progressName: string): ((name: string) => boolean) => {
+  const p = literal(progressName)
+  const s = literal(progressName.replace(/\.md$/i, ''))
+  const month = '\\d{4}-\\d{2}(?:-\\d+)?\\.md'
+  const owners: ReadonlyArray<readonly [string, string]> = [
+    [p, `${SHARED}|\\.${PID}\\.${UUID}\\.tmp|\\.${UUID}\\.board-tmp`],
+    [`${s}-journal-${month}`, `${SHARED}|\\.${PID}\\.${UUID}\\.tmp`],
+    [`${s}-(?:archive-${month}|seen\\.json|answered\\.json|archived-sessions\\.json|run-cursor\\.txt)`, SHARED],
+    [`${s}-questions\\.json`, `${SHARED}|${PANE}`],
+    [`${s}-(?:questions-proof|window\\.json)`, `\\.${PID}-${UUID}\\.tmp`],
+    [`${s}-settings\\.json`, `\\.${PID}\\.[0-9a-z]+\\.tmp`],
+    [`${s}-archive\\.pending`, `${SHARED}|\\.${PID}\\.[0-9a-f]{16}\\.board-tmp|\\.[0-9a-f]{16}\\.tmp`],
+    ['progress-page-state-done-[0-9a-f]{64}\\.json', PANE],
+    ['progress-report\\.(?:ps1|sh)|progress-hook\\.mjs', `\\.${PID}\\.[0-9a-f]{16}\\.tmp`],
+    ['\\.progress-[a-z0-9_]{8}', '\\.tmp'],
+  ]
+  const own = new RegExp(`^(?:${owners.map(([owner, tails]) => `(?:${owner})(?:${tails})`).join('|')})$`)
+  const self = progressName.toLowerCase()
+  return name => name.toLowerCase() !== self && own.test(name)
+}
+
 export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER' | 'QUESTION_PROOF_TORN'
 export type RepairTarget = { code: RepairCode; file: string }
 const agents = [...setupAgents, ...retiredAgents, 'claude']
@@ -264,10 +299,9 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       else if (path === progress ? progressTail(text) !== null : isTornLedger(text)) add({ file }, d.torn, 'TORN_FILE', file)
     }
     const dir = dirname(progress)
-    const prefix = basename(progress).replace(/\.md$/i, '')
+    const isOwnTemp = ownTemporaryWrite(basename(progress))
     const temps = [
-      ...fs.list(dir).filter(name => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`))
-        .filter(name => /\.(?:board-tmp$|tmp(?:$|-))/.test(name)).map(name => join(dir, name)),
+      ...fs.list(dir).filter(isOwnTemp).map(name => join(dir, name)),
       ...fs.list(join(c.home, '.agent-board')).filter(name => /^hook-errors\.log\.\d+\.tmp$/.test(name)).map(name => join(c.home, '.agent-board', name)),
       ...fs.list(join(dir, 'progress-inbox')).filter(name => name.endsWith('.tmp')).map(name => join(dir, 'progress-inbox', name)),
     ]
