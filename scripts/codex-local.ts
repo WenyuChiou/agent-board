@@ -1060,8 +1060,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         answer(mailbox.hasNoFolder ? { ok: true } : { ok: false, code: codeOf(error) })
       }
     } else {
-      await mailbox.end(agent, session, Date.now())
-      answer({ ok: true })
+      // A store the disk could not flush is not an end: the answer says so, and the mailbox stays enrolled (#2628).
+      try {
+        await mailbox.endOrThrow(agent, session, Date.now())
+        answer({ ok: true })
+      } catch (error) {
+        answer(mailbox.hasNoFolder ? { ok: true } : { ok: false, code: codeOf(error) })
+      }
     }
     return true
   }

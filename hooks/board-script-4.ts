@@ -3454,6 +3454,8 @@ export const LINES = [
 "        const code = error?.code;",
 "        if ([\"EPERM\", \"EBUSY\", \"EAGAIN\"].includes(String(code)))",
 "          return json(res, 503, { error: \"MESSAGE_STORE_BUSY\" });",
+"        if (error?.isFlushFailure === true)",
+"          return json(res, 503, { error: error instanceof Error ? error.message : \"MESSAGE_STORE_FAILED\" });",
 "        return json(res, 409, { error: error instanceof Error ? error.message : \"MESSAGE_FAILED\" });",
 "      }",
 "    };",

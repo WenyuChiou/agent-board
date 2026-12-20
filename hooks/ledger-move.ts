@@ -24,10 +24,12 @@ try {
 `
 
 // The engine has no flush call, so a Node child makes one: the completed temp file goes to disk before it replaces the ledger,
-// and a power loss cannot leave an empty or partial ledger under the real name (#2628). Exit 0 is flushed; FLUSH_FAILED is a file
-// that could not be opened or flushed, and the old ledger then stays. Any other end (no Node, a timeout) says nothing about the
-// file, so the move that follows runs as before. Run it as `node -e LEDGER_FLUSH -- <file>`.
+// and a power loss cannot leave an empty or partial ledger under the real name (#2628). The child says `flushed` on stdout and
+// exits 0 only after fsync returned; FLUSH_FAILED is a file that could not be opened or flushed. Any other end (a timeout, a kill)
+// is a flush that did not finish, which the caller tells from a computer with no Node by asking Node for its version.
+// Run it as `node -e LEDGER_FLUSH -- <file>`.
 export const FLUSH_FAILED = 73
+export const FLUSH_DONE = 'flushed'
 export const LEDGER_FLUSH = `
 const { closeSync, fsyncSync, openSync } = require('node:fs')
 try {
@@ -36,6 +38,7 @@ try {
 } catch {
   process.exit(${FLUSH_FAILED})
 }
+process.stdout.write('${FLUSH_DONE}')
 `
 
 // Renames many files in one Node start, so a batch of receipts does not pay a cold PowerShell

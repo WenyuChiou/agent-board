@@ -1160,6 +1160,9 @@ export const startServer = (o: ServeOptions): void => {
         // Only the owner's lease-bounded poller retries; sends and receipts do not.
         const code = (error as { code?: unknown } | null)?.code
         if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
+        // A store that could not be flushed saved nothing, and the request itself was fine: the receiver keeps what it asked
+        // about and asks again, as it does for a busy store, instead of reading a refusal (#2628).
+        if ((error as { isFlushFailure?: unknown } | null)?.isFlushFailure === true) return json(res, 503, { error: error instanceof Error ? error.message : 'MESSAGE_STORE_FAILED' })
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
       }
     }

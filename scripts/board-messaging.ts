@@ -119,10 +119,26 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
 // A temp file is flushed to disk before it replaces a store, so a power loss cannot leave an empty or partial file under the
-// store's name (#2628). A flush that fails throws, and the caller's rename never runs: the old file stays.
+// store's name (#2628). A flush that fails throws, and the caller's rename never runs: the old file stays. The open waits out the
+// same short holds the rename does (a scanner on Windows), so the store is called busy only if it stays busy. An error from here
+// says isFlushFailure: a save that did not happen, which is never read as an absent store or as a refusal of the caller's request.
 export const flushFile = (file: string): void => {
-  const fd = openSync(file, 'r+')
-  try { fsyncSync(fd) } finally { closeSync(fd) }
+  try {
+    let fd = -1
+    for (let attempt = 0; fd < 0; attempt++) {
+      try {
+        fd = openSync(file, 'r+')
+      } catch (error) {
+        const wait = RENAME_WAITS_MS[attempt]
+        if (wait === undefined || !['EPERM', 'EBUSY', 'EAGAIN', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+      }
+    }
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+  } catch (error) {
+    if (typeof error === 'object' && error !== null) (error as { isFlushFailure?: boolean }).isFlushFailure = true
+    throw error
+  }
 }
 const replaceFile = (from: string, to: string): void => {
   for (let attempt = 0; ; attempt++) {
@@ -884,7 +900,8 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         try { claim.release() } catch { held = claim }
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      // A temp file that went before its flush is a failed save, not a missing store folder.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (error as { isFlushFailure?: boolean }).isFlushFailure !== true) {
         hasDeferred = false
         if (action === 'mailbox-turn') {
           lastError = null
