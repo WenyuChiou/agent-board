@@ -1504,7 +1504,8 @@ test('plain doctor reads a timed-out wait, hold or hand-over hook as a message t
 })
 
 // A board's events saved for replay are held to 300. Doctor counts them from the pending folder through its own reader, names the
-// board's queue when it is filling, and says from the count alone that an event that comes in while it is full is dropped (#2622).
+// board's queue when it is filling, and says from the count alone that an event that comes in while it is full is dropped; only a logged refusal says reports were
+// lost (#2622).
 const queueEntry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
 const queueFiles = (count, extra = {}) => {
   const queued = Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, queueEntry(index)]))
@@ -1528,6 +1529,8 @@ test('doctor reports a filling queue and a full queue with its reason (#2622)', 
   assert.match(full, /queue/i)
   assert.match(full, /full/i)
   assert.match(full, /is dropped/)
+  // The count alone cannot show that a report was lost: only a logged refusal says so.
+  assert.doesNotMatch(full, /did not reach the board/)
   assert.notEqual(full, filling)
 })
 
@@ -1535,6 +1538,7 @@ test('doctor says a full queue drops new events, and never that nothing was lost
   const text = await queueDoctor(300, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUED\n` })
   assert.match(text, /is dropped/)
   assert.doesNotMatch(text, /nothing was lost/i)
+  assert.doesNotMatch(text, /did not reach the board/)
 })
 
 test('doctor does not say this board dropped events when only the account\'s log holds a refusal (#2622)', async () => {
@@ -1543,6 +1547,7 @@ test('doctor does not say this board dropped events when only the account\'s log
   assert.match(text, /filling: 240 of 300/)
   assert.doesNotMatch(text, /is dropped/)
   assert.match(text, /hook queue was full/, 'the per-agent history line is still shown')
+  assert.match(text, /did not reach the board/, 'a logged refusal is what says reports were lost')
 })
 
 // A queue entry another process removed, or one that cannot be read at that moment, is not this board's entry to count: a
