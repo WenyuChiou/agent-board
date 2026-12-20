@@ -408,12 +408,13 @@ const fixture = async fn => {
   const save = (file, text) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text) }
   const report = (state = 'working', steps = ['- [~] Real task']) => command(['--codex-report'], { title: 'Task', state, steps })
   const event = (name, turn = 'turn-1', extra = {}, extraEnv = {}) => command(['--codex-event'], { session_id: session, hook_event_name: name, turn_id: turn, ...extra }, extraEnv)
-  // What a test asks to run once its body has ended, passed or failed, before the folder is removed, so no test can leave it out.
-  // One that fails keeps the folder; a body's own error stays the one thrown, with the cleanup's message added to it (#2666).
+  // What a test asks to run once its body has ended, passed or failed, before the folder is removed, so no test can leave it out:
+  // last asked, first run, so a hook worker started after a probe has ended before the probe settles. One that fails keeps the
+  // folder; a body's own error stays the one thrown, with the cleanup's message added to it (#2666).
   const atEndRuns = []
   const atEnd = run => { atEndRuns.push(run) }
   const runAtEnd = async error => {
-    for (const run of atEndRuns.splice(0)) {
+    for (const run of atEndRuns.splice(0).reverse()) {
       try { await run() }
       catch (failure) {
         const message = failure?.message ?? String(failure)
@@ -16661,7 +16662,8 @@ child.spawnSync = (executable, args, options) => {
 }
 require('node:module').syncBuiltinESMExports()
 `)
-  const lines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []
+  // A record file that is not there has no lines; one that cannot be read fails, and never reads as empty (#2666).
+  const lines = file => { try { return readFileSync(file, 'utf8').split('\n').filter(Boolean) } catch (error) { if (error.code === 'ENOENT') return []; throw error } }
   const probe = {
     preload,
     env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
@@ -16707,13 +16709,13 @@ const timeoutsOf = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
 // watcher recorded is never stopped by its number again: Windows soon hands that pid to another process.
 const settleProbe = async (probe, limit = 5000) => {
   try {
-    const { opened, closed } = probe.launches()
-    const ends = probe.ends()
-    const helpers = new Map(probe.watchers().map(({ id, pid }) => [id, pid]))
-    for (const id of opened.filter(one => !closed.has(one))) {
-      const pid = helpers.get(id)
+    // Each launch is read again before its helper is stopped: an earlier stop takes time, in which another helper can end and
+    // Windows can hand its pid to another process.
+    for (const id of probe.launches().opened) {
+      if (probe.launches().closed.has(id)) continue
+      const pid = new Map(probe.watchers().map(one => [one.id, one.pid])).get(id)
       if (!Number.isSafeInteger(pid)) continue
-      if (ends.has(pid)) exitedPids.add(pid)
+      if (probe.ends().has(pid)) { exitedPids.add(pid); continue }
       await stopReporter(pid)
     }
     await waitForAutomaticRecovery(() => { const now = probe.launches(); return now.opened.every(id => now.closed.has(id)) }, () => { const now = probe.launches(); return 'every recovery helper launch must close: ' + JSON.stringify({ open: now.opened.filter(id => !now.closed.has(id)), watchers: probe.watchers(), ends: [...probe.ends()] }) }, limit)
@@ -16728,14 +16730,19 @@ const recoverySession = (f, id) => ({
 })
 const isRecoveryApplied = (f, id) => { const { record } = recoverySession(f, id); return existsSync(record) && JSON.parse(readFileSync(record, 'utf8')).state === 'waiting' }
 // The installed hook's worker, run by hand: it started 3 s ago, so it is past its deadline, queues its Stop and asks for recovery.
-const fireStopWorker = (f, env, id) => new Promise(done => {
-  const child = spawn(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-  let stderr = ''
-  child.stderr.on('data', chunk => { stderr += chunk })
-  const limit = setTimeout(() => child.kill('SIGKILL'), 8000)
-  child.on('close', status => { clearTimeout(limit); done({ status, stderr, pid: child.pid }) })
-  child.stdin.end(recoverySession(f, id).payload)
-})
+// The fixture also waits for it after the test, before a probe settles: a worker still running can still start a helper (#2666).
+const fireStopWorker = (f, env, id) => {
+  const ended = new Promise(done => {
+    const child = spawn(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr += chunk })
+    const limit = setTimeout(() => child.kill('SIGKILL'), 8000)
+    child.on('close', status => { clearTimeout(limit); done({ status, stderr, pid: child.pid }) })
+    child.stdin.end(recoverySession(f, id).payload)
+  })
+  f.atEnd?.(() => ended)
+  return ended
+}
 const ageFile = (file, ms) => { const when = new Date(Date.now() - ms); utimesSync(file, when, when) }
 const exitedProcessPid = f => {
   const exited = spawnSync(process.execPath, ['-e', ''], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 5000 })
