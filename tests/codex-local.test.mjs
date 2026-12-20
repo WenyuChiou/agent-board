@@ -14557,9 +14557,8 @@ const r2622Hold = (f, progress) => {
   f.save(join(f.root, `hook-recovery-${createHash('sha256').update(normalized).digest('hex')}.json`), JSON.stringify({ version: 1, pid: process.pid, token: createHash('sha256').update(f.root).digest('hex').slice(0, 32), created: Date.now() }))
 }
 // Compares one event through the direct path (session `direct`) with the same event saved by a late worker (session `late`).
-const r2622SameQuestion = (f, { agent, prepare, send, late, expected }) => {
+const r2622SameQuestion = (f, { agent, prepare, send, late, expected, reply = 'SYNTHETIC-PRIVATE-REPLY that is not part of the question.\n\nKeep this choice?', hidden = ['SYNTHETIC-PRIVATE-REPLY'], shown = [] }) => {
   holdAutomaticRecovery(f)
-  const reply = 'SYNTHETIC-PRIVATE-REPLY that is not part of the question.\n\nKeep this choice?'
   const direct = `r2622-direct-${agent}`, saved = `r2622-late-${agent}`
   prepare(direct)
   prepare(saved)
@@ -14568,7 +14567,9 @@ const r2622SameQuestion = (f, { agent, prepare, send, late, expected }) => {
   assert.equal(worker.status, 0, hookFailure(worker))
   const files = r2622RawFiles(f)
   assert.equal(files.length, 1, JSON.stringify(pendingFiles(f)))
-  assert.ok(!readFileSync(join(f.root, 'pending', files[0]), 'utf8').includes('SYNTHETIC-PRIVATE-REPLY'), 'only the closing question is kept')
+  const rawText = readFileSync(join(f.root, 'pending', files[0]), 'utf8')
+  for (const text of hidden) assert.ok(!rawText.includes(text), `only the closing question is kept, not ${text}`)
+  for (const text of shown) assert.ok(rawText.includes(text), `the copy keeps ${text}`)
   r2622Drain(f)
   const want = r2622Shape(r2622Record(f, agent, direct))
   assert.equal(want.steps[want.asked], expected, 'the direct path asks the question')
@@ -14635,7 +14636,8 @@ test('a Grok waiting event saved by the raw fallback replays its closing questio
 
 test('an OpenCode waiting event saved by the raw fallback replays its closing question (#2622)', () => fixture(f => {
   assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
-  r2622WaitingQuestion(f, 'opencode', (id, reply) => ({ session_id: id, last_assistant_message: reply }))
+  // The installed plugin sends the state in the payload and no --state flag.
+  r2622WaitingQuestion(f, 'opencode', (id, reply) => ({ session_id: id, state: 'waiting', last_assistant_message: reply }), ['--agent-status', '--agent', 'opencode'])
 }))
 
 test('a Hermes waiting event saved by the raw fallback replays its closing question (#2622)', () => fixture(f => {
@@ -14652,6 +14654,54 @@ test('an OpenClaw Stop saved by the raw fallback replays its closing question (#
     send: (id, reply) => openclaw(id, 'Stop', { last_assistant_message: reply }),
     late: (id, reply) => r2622Late(f, ['--hook-event', 'Stop', '--codex-event', '--agent', 'openclaw'], { session_id: id, turn_id: 'queued-run', hook_event_name: 'Stop', prompt_submitted: false, last_assistant_message: reply }),
   })
+}))
+
+// Codex and Cursor cases for what a reply holds, each compared with the direct path.
+const r2622CodexCase = f => ({
+  agent: 'codex',
+  prepare: id => assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id }).status, 0),
+  send: (id, reply) => f.event('Stop', 'turn-1', { session_id: id, last_assistant_message: reply }),
+  late: (id, reply) => r2622Late(f, ['--hook-event', 'Stop', '--codex-event', '--agent', 'codex'], { session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1', last_assistant_message: reply }),
+})
+
+test('a Codex Stop whose reply is a short JSON record saved by the raw fallback keeps its question and not the record\'s other fields (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: '- [?] Keep this choice?', reply: JSON.stringify({ summary: 'SYNTHETIC-PRIVATE-FIELD', question: 'Keep this choice?' }), hidden: ['SYNTHETIC-PRIVATE-FIELD'] })
+}))
+
+test('a Codex Stop whose long reply starts with a bracket and ends on a question keeps that question in the raw fallback (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const reply = `[WIP] SYNTHETIC-PRIVATE-REPLY ${'filler words '.repeat(200)}\n\nKeep this choice?`
+  assert.ok(reply.length > 1500)
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: '- [?] Keep this choice?', reply })
+}))
+
+test('a Cursor response with a reply that asks nothing is saved by the raw fallback and replays the same report event as the direct path (#2622)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'cursor', '--apply').status, 0)
+  const cursor = (id, event, extra = {}) => f.command(['--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id: 'generation-1', hook_event_name: event, ...extra })
+  r2622SameQuestion(f, {
+    agent: 'cursor', expected: undefined, reply: 'Done.', hidden: [],
+    prepare: id => assert.equal(cursor(id, 'beforeSubmitPrompt').status, 0),
+    send: (id, reply) => cursor(id, 'afterAgentResponse', { text: reply }),
+    late: (id, reply) => r2622Late(f, ['--hook-event', 'afterAgentResponse', '--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id: 'generation-1', hook_event_name: 'afterAgentResponse', text: reply }),
+  })
+  assert.ok(r2622Record(f, 'cursor', 'r2622-late-cursor').events.some(event => /^StopReport:/.test(event)), JSON.stringify(r2622Record(f, 'cursor', 'r2622-late-cursor').events))
+}))
+
+test('a Codex Stop whose reply asks nothing is saved by the raw fallback and replays the same record as the direct path (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: undefined, reply: 'SYNTHETIC-PRIVATE-REPLY. All done.' })
+}))
+
+// Guards: these pass on main, where the raw copy kept no words of a reply at all.
+test('a reply that is a JSON array keeps nothing in the raw fallback and still replays its status (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: undefined, reply: '["SYNTHETIC-PRIVATE-ITEM","Which one?"]', hidden: ['SYNTHETIC-PRIVATE-ITEM'] })
+}))
+
+test('a question over choices is saved with the line above it and replays the same as the direct path (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: '- [?] Which one do you want?', reply: 'SYNTHETIC-EARLIER-TEXT\n\nSYNTHETIC-CAPTION line.\nWhich one do you want?\n- red\n- blue', hidden: ['SYNTHETIC-EARLIER-TEXT'], shown: ['SYNTHETIC-CAPTION line.'] })
 }))
 
 // The board script's own queued copy is stopped mid-write, so only its .tmp is left under the queue id: the worker, which
@@ -14823,37 +14873,55 @@ test('a second board on the same data root still queues and applies while the fi
   assert.match(readFileSync(other, 'utf8'), /^## Other board$/m)
 }))
 
-test('two writers that both publish before either counts leave the older name in the queue and refuse the newer with its reason (#2622)', { timeout: 40000 }, () => fixture(async f => {
+test('two writers that both check before either saves are both saved, neither is refused, and replay applies each once (#2622)', { timeout: 60000 }, () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
-  assert.equal(f.event('UserPromptSubmit').status, 0)
   holdAutomaticRecovery(f)
+  const sessions = ['r2622-writer-a', 'r2622-writer-b']
+  for (const id of sessions) assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id }).status, 0)
   r2622Seed(f, 299, { step: 0 })
   const locked = lockedProgress(f)
-  const published = join(f.home, 'r2622-published')
-  const stall = join(f.home, 'r2622-stall-after-publish.cjs')
-  // Each board script waits right after its queued copy is published until both have published, so both then count 301.
+  const checked = join(f.home, 'r2622-checked'), published = join(f.home, 'r2622-published'), timeout = join(f.home, 'r2622-barrier-timeout')
+  const stall = join(f.home, 'r2622-two-barriers.cjs')
+  // Barrier 1, before a queued copy is renamed into place: both writers have checked the capacity, and saw 299. Barrier 2, after:
+  // both copies are in place before either looks again, so any count after the save sees 301. A wait that runs out leaves a file.
   f.save(stall, `const fs = require('node:fs')
 const path = require('node:path')
 const rename = fs.renameSync
+const barrier = (folder, note) => {
+  fs.mkdirSync(folder, { recursive: true })
+  fs.writeFileSync(path.join(folder, String(process.pid)), note)
+  const until = Date.now() + 6000
+  while (fs.readdirSync(folder).length < 2 && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+  if (fs.readdirSync(folder).length < 2) fs.writeFileSync(${JSON.stringify(timeout)}, '')
+}
 fs.renameSync = (from, to) => {
   const name = String(to)
+  const isQueued = path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json')
+  if (isQueued) barrier(${JSON.stringify(checked)}, '')
   const result = rename(from, to)
-  if (process.argv.includes('--hook-recovery-parent') && path.basename(path.dirname(name)) === 'pending' && name.endsWith('.json') && !name.endsWith('.raw.json')) {
-    fs.mkdirSync(${JSON.stringify(published)}, { recursive: true })
-    fs.writeFileSync(path.join(${JSON.stringify(published)}, String(process.pid)), '')
-    const until = Date.now() + 4000
-    while (fs.readdirSync(${JSON.stringify(published)}).length < 2 && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
-  }
+  if (isQueued) barrier(${JSON.stringify(published)}, path.basename(name))
   return result
 }
 require('node:module').syncBuiltinESMExports()
 `)
   const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(stall)}` }
-  const results = await Promise.all([0, 1].map(() => fireCommand({ ...f, env }, r2622StopCommand(f), r2622StopInput)))
+  const command = r2622StopCommand(f)
+  const results = await Promise.all(sessions.map((id, index) => fireCommand({ ...f, env }, command, JSON.stringify({ session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1', last_assistant_message: `Earlier words.\n\nKeep writer ${index}?` }), 30000)))
   for (const result of results) assert.equal(result.status, 0, hookFailure(result))
-  assert.equal(readdirSync(published).length, 2, 'both writers published before either counted')
-  assert.equal(pendingFiles(f).length, 300, hookLog(f))
-  assert.equal(hookLog(f).split(/\r?\n/).filter(line => /REPORTER_QUEUE_FULL/.test(line)).length, 1, hookLog(f))
+  assert.equal(existsSync(timeout), false, 'a barrier wait ran out')
+  assert.equal(readdirSync(checked).length, 2, 'both writers checked before either saved')
+  const names = readdirSync(published).map(name => readFileSync(join(published, name), 'utf8'))
+  assert.equal(names.length, 2, 'both writers published')
+  assert.equal(pendingFiles(f).length, 301, hookLog(f))
+  for (const name of names) assert.ok(pendingFiles(f).includes(name), `${name} was taken back`)
+  assert.doesNotMatch(hookLog(f), /REPORTER_QUEUE_FULL/)
+  assert.deepEqual(readdirSync(f.root).filter(name => /^queue-full-.*\.mark$/.test(name)), [], 'no refusal mark')
+  // Replay applies each saved event once: the seeded entries only held the places.
+  for (const name of pendingFiles(f).filter(name => !names.includes(name))) unlinkSync(join(f.root, 'pending', name))
+  unlinkSync(locked.marker)
+  r2622Drain(f)
+  const board = readFileSync(f.progress, 'utf8')
+  for (const index of [0, 1]) assert.equal(board.split(`- [?] Keep writer ${index}?`).length - 1, 1, board)
 }))
 
 test('a full queue drains each event exactly once and clears its warning (#2622)', { timeout: 40000 }, () => fixture(async f => {

@@ -1528,6 +1528,42 @@ test('doctor reports a filling queue and a full queue with its reason (#2622)', 
   assert.notEqual(full, filling)
 })
 
+// A refusal is a refusal whether doctor reads its log line or only its mark: the words say events were dropped, never that nothing
+// was lost. Mark and log can each be missing, since the log line can be overwritten by another hook's write (#2622).
+test('doctor says events were dropped, and never that nothing was lost, when a full queue has a recent refusal in its log or its mark (#2622)', async () => {
+  const [{ fullMarkName }] = await loadSources('../hooks/pending-queue.ts')
+  const entry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
+  const queued = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, entry(index)]))
+  const mark = fullMarkName({ resolve: text => text }, '/synthetic/progress.md', false)
+  const doctor = async extra => {
+    const files = { ...queued, ...extra }
+    const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
+    return text
+  }
+  for (const [name, extra] of [['the log line', { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUE_FULL\n` }], ['the mark alone', { [mark]: '' }]]) {
+    const text = await doctor(extra)
+    assert.match(text, /dropped/i, `${name}: says events were dropped`)
+    assert.doesNotMatch(text, /nothing was lost/i, `${name}: does not say nothing was lost`)
+  }
+})
+
+// A queue entry another process removed, or one that cannot be read at that moment, is not this board's entry to count: a
+// writer that counted it would refuse an event while a place was free (#2622).
+test('a queued entry that vanished or cannot be read is not counted against the board (#2622)', async () => {
+  const [{ queuedNames }] = await loadSources('../hooks/pending-queue.ts')
+  const path = { resolve: text => text, join: (...parts) => parts.join('/') }
+  const entry = progress => JSON.stringify({ version: 1, progress })
+  for (const code of ['ENOENT', 'EPERM', 'EBUSY']) {
+    const own = Array.from({ length: 299 }, (_, index) => `${String(index).padStart(15, '0')}-own-${index}.json`)
+    const names = [...own, `${String(999).padStart(15, '0')}-gone.json`]
+    const fs = {
+      readdirSync: () => names,
+      readFileSync: file => { if (file.endsWith('-gone.json')) throw Object.assign(new Error(code), { code }); return entry('/board/a.md') },
+    }
+    assert.equal(queuedNames(fs, path, '/pending', '/board/a.md', false, 300).length, 299, code)
+  }
+})
+
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
 // unseen. The scan sees a code written as a literal directly after a log call's opening, every code prefix a writer
 // builds at run time, and a quoted name the reader would take. A code the reader does not take is not seen when it
