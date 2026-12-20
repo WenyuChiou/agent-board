@@ -6287,7 +6287,7 @@ export const LINES = [
 "        }",
 "        const ref = agent === \"opencode\" ? undefined : randomBytes9(6).toString(\"hex\");",
 "        const result = await access(\"mailbox-turn\", { ...binding(), ...ref === undefined ? {} : { ref }, ...level === \"leased\" ? {} : { isRestricted: true } }, now), message = result.message;",
-"        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access(\"mailbox-accept\", { agent, session, id: message.id, nonce: message.nonce, ...level === \"leased\" ? { awaitsAck: true } : {} }, now) : undefined, message && ref !== undefined ? () => releaseWithin(() => access(\"mailbox-release\", { agent, session, ref }, Date.now()), Date.now() + 1000) : undefined);",
+"        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access(\"mailbox-accept\", { agent, session, id: message.id, nonce: message.nonce, ...level === \"leased\" ? { awaitsAck: true } : {} }, now) : undefined, message && ref !== undefined ? () => access(\"mailbox-release\", { agent, session, ref }, Date.now()) : undefined);",
 "      } catch (error) {",
 "        const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : \"BOARD_NOT_RUNNING\";",
 "        if (code === \"CONTESTED\" && name !== \"board_send\") {",

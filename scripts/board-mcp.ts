@@ -9,7 +9,7 @@ import type { Strings } from '../hooks/i18n'
 import { MCP_LEASE_MS, mcpRequest, rpcError, toolResult } from '../hooks/mcp-tools'
 import type { McpLevel } from '../hooks/mcp-tools'
 import { folderIdentity } from './folder-identity'
-import { mcpMailbox, releaseWithin } from './board-messaging'
+import { mcpMailbox } from './board-messaging'
 
 // How long a tool call may wait on the lookup below, the budget roadmap invariant 5 names.
 export const MCP_VERIFY_WAIT_MS = 120
@@ -129,7 +129,7 @@ export const createMcpServer = (o: Options) => {
         // its plugin's wake rules (#724), which let an unmarked one be taken again at once, so its MCP claim stays unnamed.
         const ref = agent === 'opencode' ? undefined : randomBytes(6).toString('hex')
         const result = await access('mailbox-turn', { ...binding(), ...(ref === undefined ? {} : { ref }), ...(level === 'leased' ? {} : { isRestricted: true }) }, now), message = result.message as Message | null
-        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access('mailbox-accept', { agent, session, id: message.id, nonce: message.nonce, ...(level === 'leased' ? { awaitsAck: true } : {}) }, now) : undefined, message && ref !== undefined ? () => releaseWithin(() => access('mailbox-release', { agent, session, ref }, Date.now()), Date.now() + 1000) : undefined)
+        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access('mailbox-accept', { agent, session, id: message.id, nonce: message.nonce, ...(level === 'leased' ? { awaitsAck: true } : {}) }, now) : undefined, message && ref !== undefined ? () => access('mailbox-release', { agent, session, ref }, Date.now()) : undefined)
       } catch (error) {
         const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'BOARD_NOT_RUNNING'
         if (code === 'CONTESTED' && name !== 'board_send') {
