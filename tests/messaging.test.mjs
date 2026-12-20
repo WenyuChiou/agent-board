@@ -4643,6 +4643,86 @@ test('a Codex hook whose take answer is cut and whose hand-back meets a failed s
   } finally { proxy.closeAllConnections(); await new Promise(done => proxy.close(done)) }
 }, messageFlushFault))
 
+// The hub's own "saved nothing" answer to a hand-back whose temp file was held takes 185 ms, longer than the hook's 150 ms wait: the
+// hook must wait longer than one hub save (a window), or the claim is never handed back and its text expires (#2628).
+test('a Codex hook with the default waits whose hand-back meets a store file held for 185 ms hands the claim back on the next ask (#2628)', async () => fixture(async (board, dir) => {
+  const session = 'held-file-cut-take'
+  const mailboxTarget = mailboxId('codex', session)
+  transportRow(dir, 'codex', session)
+  assert.equal((await board.call('/api/messages/mailbox-turn', { agent: 'codex', session, surface: 'CLI' })).status, 200)
+  const queued = await board.call('/api/messages/send', { ...input, target: mailboxTarget, turn: 'session' })
+  assert.equal(queued.status, 200, JSON.stringify(queued.body))
+  const hookDir = join(dir, 'hook')
+  mkdirSync(hookDir)
+  writeFileSync(join(hookDir, 'server.lock'), String(process.pid))
+  const seen = []
+  const proxy = createServer(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const action = req.url.split('?')[0].split('/').at(-1), body = JSON.parse(text)
+    seen.push({ action, body })
+    const answer = await board.call('/api/messages/' + action, body)
+    if (action === 'mailbox-turn') {
+      // The take is saved; the hand-back's temp file is then refused five times (185 ms of the hub's own waits).
+      writeFileSync(join(dir, 'fail-message-open'), 'EBUSY 5 "status":"queued"')
+      req.socket.destroy()
+      return
+    }
+    res.statusCode = answer.status
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(answer.body))
+  })
+  await new Promise(done => proxy.listen(0, '127.0.0.1', done))
+  try {
+    writeFileSync(join(hookDir, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${proxy.address().port}/?t=synthetic` }))
+    const box = hookMailbox(hookDir, 6000)
+    assert.equal(await box.turn('codex', session, 'CLI', Date.now()), null, 'the cut answer hands nothing out')
+    const takes = seen.filter(one => one.action === 'mailbox-turn'), releases = seen.filter(one => one.action === 'mailbox-release')
+    assert.equal(takes.length, 1)
+    assert.equal(releases.length, 2, 'the hand-back is asked again after the hub saved nothing')
+    assert.deepEqual(releases.map(one => one.body.ref), [takes[0].body.ref, takes[0].body.ref], 'with the same ref')
+    assert.equal(box.hasHeldClaim, false, 'the claim is no longer held')
+    assert.equal(existsSync(join(dir, 'fail-message-open')), false, 'the open was refused five times')
+    assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued', 'the message is queued again, never HOLDER_LOST')
+    assert.deepEqual(storeTemps(dir), [])
+    const next = await board.call('/api/messages/mailbox-turn', { agent: 'codex', session, surface: 'CLI' })
+    assert.equal(next.body.message?.id, input.id, 'the next take gets it')
+  } finally { proxy.closeAllConnections(); await new Promise(done => proxy.close(done)) }
+}, messageFlushFault))
+
+// Guard row (passes before and after the change): the window is bounded, so a hub that never answers the hand-back does not hold the
+// hook to its kill.
+test('a Codex hook whose hand-back gets no answer stops asking after a second and reports the held claim (#2628)', async () => fixture(async (board, dir) => {
+  const session = 'silent-hand-back'
+  const mailboxTarget = mailboxId('codex', session)
+  transportRow(dir, 'codex', session)
+  assert.equal((await board.call('/api/messages/mailbox-turn', { agent: 'codex', session, surface: 'CLI' })).status, 200)
+  assert.equal((await board.call('/api/messages/send', { ...input, target: mailboxTarget, turn: 'session' })).status, 200)
+  const hookDir = join(dir, 'hook')
+  mkdirSync(hookDir)
+  writeFileSync(join(hookDir, 'server.lock'), String(process.pid))
+  const seen = []
+  const proxy = createServer(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const action = req.url.split('?')[0].split('/').at(-1), body = JSON.parse(text)
+    seen.push({ action, body })
+    if (action === 'mailbox-release') return
+    await board.call('/api/messages/' + action, body)
+    req.socket.destroy()
+  })
+  await new Promise(done => proxy.listen(0, '127.0.0.1', done))
+  try {
+    writeFileSync(join(hookDir, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${proxy.address().port}/?t=synthetic` }))
+    const box = hookMailbox(hookDir, 6000)
+    const started = Date.now()
+    assert.equal(await box.turn('codex', session, 'CLI', started), null)
+    assert.ok(Date.now() - started < 2500, `returned in ${Date.now() - started} ms, not at the hook's deadline`)
+    assert.equal(seen.filter(one => one.action === 'mailbox-release').length, 1, 'one ask')
+    assert.equal(box.hasHeldClaim, true, 'the claim is still held')
+  } finally { proxy.closeAllConnections(); await new Promise(done => proxy.close(done)) }
+}))
+
 // A page's send meets the same failed flush as any other client's: "saved nothing, ask again", one answer for every route (#2628).
 test('a page send whose store flush fails answers MESSAGE_STORE_BUSY and queues nothing (#2628)', async () => fixture(async (board, dir) => {
   const thread = '11111111-2222-4333-8444-555555555555'
