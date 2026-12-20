@@ -1241,6 +1241,76 @@ test('doctor --fix for progress.md leaves the ledger, proofs and other files of 
   }
 })
 
+// A temporary write is named after the file it was writing, so doctor knows one only as one of this board's own file
+// names followed by the exact tail its writer adds; a pattern on the name lets another board's files through (#2648).
+const TEMP_UUID = '0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0'
+const TEMP_HEX = '0123456789abcdef'
+const tempTime = () => (Date.now() - 3600000).toString(36)
+const keptAside = (f, names) => {
+  for (const name of names) {
+    assert.equal(readFileSync(join(f.data, name), 'utf8'), `synthetic ${name}\n`, `${name} stays where its board reads it`)
+    assert.deepEqual(asides(join(f.data, name)), [], name)
+  }
+}
+
+test('doctor --fix moves every temporary write a board makes, named after the file it was writing, and keeps the files themselves (#2648)', t => {
+  const f = fixture(t)
+  const time = tempTime()
+  const shared = owner => `${owner}.${DEAD_PID}.${time}.board-tmp`
+  const temps = [
+    shared('progress.md'), `progress.md.${DEAD_PID}.${TEMP_UUID}.tmp`, `progress.md.${TEMP_UUID}.board-tmp`,
+    shared('progress-questions.json'), `progress-questions.json.tmp-${TEMP_UUID}-3`,
+    `progress-questions-proof.${DEAD_PID}-${TEMP_UUID}.tmp`, `progress-window.json.${DEAD_PID}-${TEMP_UUID}.tmp`, `progress-settings.json.${DEAD_PID}.${time}.tmp`,
+    shared('progress-archive.pending'), `progress-archive.pending.${DEAD_PID}.${TEMP_HEX}.board-tmp`, `progress-archive.pending.${TEMP_HEX}.tmp`,
+    shared('progress-journal-2026-12.md'), `progress-journal-2026-12-2.md.${DEAD_PID}.${TEMP_UUID}.tmp`, shared('progress-archive-2026-11.md'),
+    shared('progress-archive-2026-11-2.md'), shared('progress-seen.json'), shared('progress-answered.json'), shared('progress-archived-sessions.json'),
+    shared('progress-run-cursor.txt'), `progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`,
+  ]
+  const own = [`progress-questions-retired-${proofHash}.json`, 'progress-seen.json', 'progress-window.json', 'progress-archived-sessions.json',
+    'progress-archive-2026-11.md', 'progress-journal-2026-12.md', 'progress-run-cursor.txt', `progress-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`]
+  for (const name of temps) expired(join(f.data, name), 'synthetic crashed write')
+  for (const name of own) expired(join(f.data, name), name.includes('-retired-') ? proofText('retired') : `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), temps.map(() => ['TEMP_LEFTOVER', 'moved']))
+  for (const name of temps) assert.equal(existsSync(join(f.data, name)), false, `${name} is moved aside`)
+  assert.equal(readFileSync(join(f.data, own[0]), 'utf8'), proofText('retired'))
+  keptAside(f, own.slice(1))
+})
+
+test('doctor --fix for progress.md moves nothing of boards beside it named progress.tmp, progress.tmp-sprint-1 or progress.tmp-december.board-tmp, nor a crashed write of a progress.tmp.md (#2648)', t => {
+  const f = fixture(t)
+  const time = tempTime()
+  const names = ['progress.tmp', 'progress.tmp-sprint-1', 'progress.tmp-december.board-tmp', 'progress.tmp-journal-2026-12.md', 'progress.tmp.md.agent-board-lock',
+    'progress.tmp-archive.pending', 'progress.tmp-run-cursor.txt', `progress.tmp-questions.json.${DEAD_PID}.${time}.board-tmp`, `progress.tmp.md.${DEAD_PID}.${TEMP_UUID}.tmp`,
+    'progress-questions.json.tmp-a', 'progress-questions.json.tmp-a-questions.json', `progress-questions.json.tmp-a-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`]
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  keptAside(f, names)
+})
+
+test('doctor --fix for a progress file named progress, with no extension, moves its own crashed write and nothing of progress.tmp, progress.tmp-sprint-1, progress.123.tmp or progress.md beside it (#2648)', t => {
+  const f = fixture(t, { name: 'progress' })
+  const names = ['progress.tmp', 'progress.tmp-sprint-1', 'progress.123.tmp', 'progress.md']
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const crashed = join(f.data, `progress.${DEAD_PID}.${TEMP_UUID}.tmp`)
+  expired(crashed, 'synthetic crashed write')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
+  assert.equal(existsSync(crashed), false)
+  keptAside(f, names)
+})
+
+test('doctor --fix for board.md moves an old temporary write of the folder\'s page-state receipt, which every board names progress-page-state-done-... (#2648)', t => {
+  const f = fixture(t, { name: 'board.md' })
+  const crashed = join(f.data, `progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`)
+  expired(crashed, '{"version":1')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
+  assert.equal(existsSync(crashed), false)
+})
+
 test('a torn question proof is named and repaired by --fix (#2625)', t => {
   const f = fixture(t)
   const proof = proofFileOf(f)
@@ -1394,7 +1464,7 @@ test('--fix moves old temp leftovers aside and leaves a fresh one', t => {
 
 test('--fix leaves a temp file whose writer is alive, whatever its age', t => {
   const f = fixture(t)
-  const live = `${f.progress}.${process.pid}-00000000-0000-4000-8000-000000000000.tmp`
+  const live = `${f.progress}.${process.pid}.00000000-0000-4000-8000-000000000000.tmp`
   const dead = `${f.progress}.${2 ** 31 - 1}.aaa.board-tmp`
   expired(live, 'live writer')
   expired(dead, 'crashed writer')
@@ -1519,7 +1589,7 @@ test('--fix output holds no home path, token or session id', t => {
       throw Object.assign(new Error('denied ' + file + ' ${session} ${token}'), { code: 'EACCES' })
     }`)
     expired(f.lock, owner(2 ** 31 - 1))
-    const temp = join(f.data, `progress.${session}.${token}.board-tmp`)
+    const temp = join(f.data, `progress-questions.json.tmp-${session}-${token}-1`)
     expired(temp, 'old temporary bytes')
     const result = f.doctor('--fix', ...args)
     assert.equal(result.status, 1, result.stderr)
