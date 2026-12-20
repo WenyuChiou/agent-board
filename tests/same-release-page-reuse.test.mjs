@@ -346,6 +346,45 @@ test('a same-release copy with a different baked codexRoot replaces the running 
   }
 })
 
+// #2545: the Claude Code plugin starts its page with `--lang zh-TW` from a copy whose settings line says `en`; setup's copy of the
+// same build holds `zh-TW` in its own line and is run with no flag. Both show zh-TW, so opening the board from the other copy
+// must keep the running server, in both directions. A copy of a newer build still takes over.
+test('a copy of the same build opened from another host keeps the running page, whichever language its line holds (#2545)', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const progress = board.boardPath
+    const dataFolder = join(board.home, '.agent-board')
+    const pluginCopy = board.writeCopy('claude-plugin.mjs', { hookVersion: 1, path: progress, lang: 'en' }, BOARD_SCRIPT, new Date('2026-12-17T01:00:00Z'))
+    const setupCopy = board.writeCopy('setup-copy.mjs', { hookVersion: 1, path: progress, codexRoot: dataFolder, lang: 'zh-TW' }, BOARD_SCRIPT, new Date('2026-12-17T01:05:00Z'))
+    // What /progress passes (hooks/live-page.ts), and what setup's skill runs.
+    const pluginOptions = ['--quiet-board', '--idle-minutes', '30', '--lang', 'zh-TW']
+
+    const url1 = await board.pageOf(await board.serve(pluginCopy, pluginOptions))
+    urls.push(url1)
+    const first = board.recordOf()
+
+    assert.equal(await board.pageOf(await board.serve(setupCopy, ['--quiet-board'])), url1, "setup's copy opens the plugin's page")
+    const second = board.recordOf()
+    assert.deepEqual([second.pid, second.port], [first.pid, first.port], 'the same server process and port')
+
+    // A copy of a newer build still takes over, then the other direction: setup's newer copy first, the plugin's run second.
+    const newer = `${BOARD_SCRIPT}\n// synthetic-next-build\n`
+    const setupNewer = board.writeCopy('setup-newer.mjs', { hookVersion: 1, path: progress, codexRoot: dataFolder, lang: 'zh-TW' }, newer, new Date('2026-12-17T02:00:00Z'))
+    const pluginNewer = board.writeCopy('claude-plugin-newer.mjs', { hookVersion: 1, path: progress, lang: 'en' }, newer, new Date('2026-12-17T02:05:00Z'))
+    const url3 = await board.pageOf(await board.serve(setupNewer, ['--quiet-board']))
+    urls.push(url3)
+    const third = board.recordOf()
+    assert.notEqual(third.pid, first.pid, 'a copy of a newer build takes over')
+
+    assert.equal(await board.pageOf(await board.serve(pluginNewer, pluginOptions)), url3, "the plugin's copy opens setup's page")
+    const fourth = board.recordOf()
+    assert.deepEqual([fourth.pid, fourth.port], [third.pid, third.port], 'the same server process and port, the other way round')
+  } finally {
+    await board.end(urls)
+  }
+})
+
 // The printed-link reader (#1650): these test the reading itself with synthetic output.
 const READ_PORT = 45678
 const READ_CODE = 'A'.repeat(32)
@@ -354,6 +393,25 @@ const READ_TOKEN = 'synthetictoken0001'
 const READ_OPTIONS = { wordings: [EN.serveAt, ZH_TW.serveAt, ZH_CN.serveAt], secrets: [READ_TOKEN] }
 const READ_SHAPE = { link: READ_LINK, port: READ_PORT, code: READ_CODE }
 const readOf = (stdout, stderr = '', options = READ_OPTIONS) => () => readPrintedLink({ stdout, stderr }, options)
+
+// #2545: this run's own --lang counts as one more way to match. A page that shows English from a copy whose line says `en` is kept
+// when a copy of the same build whose line says `zh-TW` is opened with `--lang en`: both show English. Before, it was replaced.
+test('a copy of the same build opened with --lang naming the language the running page shows keeps that page (#2545)', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const copyEn = board.writeCopy('line-en.mjs', { hookVersion: 1, path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, new Date('2026-12-17T03:00:00Z'))
+    const copyZhTw = board.writeCopy('line-zh-tw.mjs', { hookVersion: 1, path: board.boardPath, lang: 'zh-TW' }, BOARD_SCRIPT, new Date('2026-12-17T03:05:00Z'))
+    const url1 = await board.pageOf(await board.serve(copyEn, ['--quiet-board']))
+    urls.push(url1)
+    const first = board.recordOf()
+    assert.equal(await board.pageOf(await board.serve(copyZhTw, ['--quiet-board', '--lang', 'en'])), url1, 'both show English')
+    const second = board.recordOf()
+    assert.deepEqual([second.pid, second.port], [first.pid, first.port], 'the same server process and port')
+  } finally {
+    await board.end(urls)
+  }
+})
 
 test('the printed-link reader refuses a longer address that starts like a one-use link', () => {
   assert.deepEqual(readPrintedLink({ stdout: `\n${EN.serveAt(READ_LINK)}\n`, stderr: '' }, READ_OPTIONS), READ_SHAPE)

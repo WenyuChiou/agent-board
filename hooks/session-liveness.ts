@@ -124,6 +124,58 @@ export const goneBlocks = (projects: readonly ProgressProject[], probe: Liveness
   return gone
 }
 
+// Claude Code's own record of a running session, `<config folder>/sessions/<pid>.json`: the
+// process id, the session id, when the process started and which computer it ran on. The
+// plugin's worker has no `process` object to name its own pid from, so this record is where a
+// Claude Code session finds the process the board can check later (#2550). Only the fields
+// the claim needs are read, and anything unreadable is no claim.
+export type SessionRecordClaim = { pid: number; started?: number; domain: string; startedAt: number }
+
+const FILETIME = /^\d{1,20}$/
+const DOMAIN = /^(win32|linux|darwin):[^\s]{1,255}$/
+
+// A Windows file time (100 ns since 1601) as epoch ms, as scripts/local-lock.ts reads a process's start.
+const fileTimeMs = (text: string): number | undefined => {
+  if (!FILETIME.test(text)) return undefined
+  const ms = Number(BigInt(text) / 10000n - 11644473600000n)
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined
+}
+
+// The record's claim for `sessionId`, or null: another session, a Claude desktop app session (its
+// process is the app's to start and stop), a pid that is not a safe positive integer, or a record
+// with no computer name. The start time is kept only where it is a Windows file time, the one form
+// the board's own lookup reads the same way; elsewhere a live pid with no start time keeps the card.
+export const claimOfSessionRecord = (text: string, sessionId: string): SessionRecordClaim | null => {
+  let record: unknown
+  try { record = JSON.parse(text) } catch { return null }
+  if (record === null || typeof record !== 'object') return null
+  const one = record as { pid?: unknown; sessionId?: unknown; procStart?: unknown; pidDomain?: unknown; entrypoint?: unknown; startedAt?: unknown }
+  if (one.sessionId !== sessionId || one.entrypoint === 'claude-desktop') return null
+  if (typeof one.pid !== 'number' || !Number.isSafeInteger(one.pid) || one.pid <= 0) return null
+  if (typeof one.pidDomain !== 'string' || !DOMAIN.test(one.pidDomain)) return null
+  const started = typeof one.procStart === 'string' && one.pidDomain.startsWith('win32:') ? fileTimeMs(one.procStart) : undefined
+  const startedAt = typeof one.startedAt === 'number' && Number.isFinite(one.startedAt) ? one.startedAt : 0
+  return { pid: one.pid, ...(started === undefined ? {} : { started }), domain: one.pidDomain, startedAt }
+}
+
+// The newest record among several for one session (a resume leaves the old process's record
+// beside the new one's), as a claim with its host hash.
+export const claimOfSessionRecords = (texts: readonly string[], sessionId: string): AgentClaim | null => {
+  let best: SessionRecordClaim | null = null
+  for (const text of texts) {
+    const found = claimOfSessionRecord(text, sessionId)
+    if (found !== null && (best === null || found.startedAt >= best.startedAt)) best = found
+  }
+  if (best === null) return null
+  return { pid: best.pid, ...(best.started === undefined ? {} : { started: best.started }), host: sha256(best.domain.toLowerCase()) }
+}
+
+// Which process a Claude Code block names once a turn starts (#2550): the session's own record when one reads. With none, a
+// block that already names a process keeps it (null: leave the block as it is), and only a block that names none takes the
+// worker's own process, where a worker has one. Claude Code's worker has none, so there a record is the only source.
+export const turnClaim = (named: number | undefined, recorded: AgentClaim | null, own: AgentClaim | null): AgentClaim | null =>
+  recorded ?? (named === undefined ? own : null)
+
 // Process identity (pid, start time, host hash) belongs only in the person's
 // own progress file (#1092, PM Q3): every stored or transmitted copy drops
 // it — the question ledger, the plugin's stored mirror, the completion

@@ -616,6 +616,17 @@ for (const s of Object.values(STRINGS)) test(`a hand-run connect names each appr
   expect(status.text.split(s.setupHermesTrust)).toHaveLength(2)
 })
 
+// #2380: with Codex alone, Codex's own line would be empty next to the approval problem, and an empty line or a second
+// copy of the approval would show in the reply. The reply is the connected line, how to open the board, and the one question.
+for (const s of Object.values(STRINGS)) test(`a hand-run connect with only Codex has no empty line and says its approval once, in ${s.lang}`, { options: { autoConnect: false } }, async ($, on) => {
+  const world: World = { files: new Map([['/home/me/.codex/config.toml', '']]), mtime: 1, hasTasks: true }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  await $.command.run({ ...TIDY, args: `lang ${s.lang}` })
+  const connected = await $.command.run({ ...TIDY, args: 'connect' })
+  expect(connected.text.split('\n'), s.lang).toEqual([s.connectDone('Codex'), s.boardEverywhere('/home/me/.claude/agent-board.mjs'), s.setupCodexApproval()])
+})
+
 for (const [kind, file] of [
   ['board script', '/home/me/.claude/agent-board.mjs'],
   ['reporter', '/home/me/.claude/progress-report.sh'],

@@ -1,5 +1,6 @@
 // Real bundled CLI subprocesses in disposable homes; only the requested filesystem calls
 // are fault-injected. These are not live agent sessions or actual disk/permission failures.
+import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
@@ -33,7 +34,7 @@ const fixture = run => {
       writeFileSync(preload, `const fs = require('node:fs')\nconst { syncBuiltinESMExports } = require('node:module')\nDate.now = () => ${NOW}\n${fault}\nsyncBuiltinESMExports()\n`)
       return spawnSync(process.execPath, ['-r', preload, script, '--lang', lang, ...(args.length ? args : isWatch ? ['--watch'] : ['--keys', key])], {
         cwd: dir, encoding: 'utf8', timeout: 10000,
-        env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir, CODEX_HOME: join(dir, '.codex'), CLAUDE_PROGRESS_FILE: paths.board, NO_COLOR: '1' },
+        env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir, ...codexHomes(join(dir, '.codex')), CLAUDE_PROGRESS_FILE: paths.board, NO_COLOR: '1' },
       })
     }
     run({ dir, paths, play })
@@ -369,7 +370,7 @@ for (const key of ['x', 'd']) for (const first of ['reporter', 'board']) {
       ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:AGENT_BOARD_|CLAUDE_|CODEX_|XDG_|GROK_|HERMES_|OPENCODE_|OPENCLAW_|DSH_)/i.test(name))),
       HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir,
       LOCALAPPDATA: join(dir, 'AppData', 'Local'), APPDATA: join(dir, 'AppData', 'Roaming'),
-      CODEX_HOME: join(dir, '.codex'), XDG_CONFIG_HOME: dir, XDG_RUNTIME_DIR: join(dir, 'runtime'),
+      ...codexHomes(join(dir, '.codex')), XDG_CONFIG_HOME: dir, XDG_RUNTIME_DIR: join(dir, 'runtime'),
       CLAUDE_PROGRESS_FILE: progress, CODEX_THREAD_ID: 'synthetic-storage-reporter',
       NO_COLOR: '1', AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_NO_OPEN: '1',
     }

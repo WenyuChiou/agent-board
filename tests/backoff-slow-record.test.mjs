@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
@@ -30,7 +31,7 @@ const makeBox = () => {
     ...withoutSsh(process.env),
     HOME: home, USERPROFILE: home, TEMP: tmp, TMP: tmp,
     CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: join(home, '.claude'),
-    CODEX_HOME: join(home, '.codex'), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
+    ...codexHomes(join(home, '.codex')), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
     OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
     XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
     XDG_DATA_HOME: join(home, '.local/share'), XDG_STATE_HOME: join(home, '.local/state'),

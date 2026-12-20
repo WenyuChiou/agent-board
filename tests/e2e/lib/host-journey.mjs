@@ -1,3 +1,4 @@
+import { codexHomes } from '../../helpers/codex-env.mjs'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -63,7 +64,7 @@ export const fixture = signs => {
     ...world.env, HOME: home, USERPROFILE: home,
     LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
     CLAUDE_PROGRESS_FILE: progress, CLAUDE_CONFIG_DIR: join(home, '.claude'),
-    CODEX_HOME: join(home, '.codex'), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
+    ...codexHomes(join(home, '.codex')), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
     XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
     OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
     LANG: 'en',

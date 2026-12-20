@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import childProcess, { execFileSync, spawn, spawnSync } from 'node:child_process'
 import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
@@ -2914,7 +2915,7 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
   const startedAt = performance.now()
   // The boards these tests start take every route as shown live, like the page tests; the real records are tested apart.
   const routesFile = join(dir, 'routes.json'); writeFileSync(routesFile, JSON.stringify(routes))
-  const child = spawn(process.execPath, ['-r', tracer, ...(fault ? ['-r', preload] : []), script, '--serve-child', ...args], { windowsHide: true, env: { ...process.env, AGENT_BOARD_CODEX_BIN: process.env.AGENT_BOARD_CODEX_BIN ?? '', CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_ROUTES: routesFile, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, TMPDIR: dir, APPDATA: dir, LOCALAPPDATA: dir, XDG_CONFIG_HOME: dir, XDG_DATA_HOME: dir, XDG_STATE_HOME: dir, XDG_CACHE_HOME: dir, CLAUDE_CONFIG_DIR: dir, HERMES_HOME: dir, CODEX_HOME: dir, GROK_HOME: dir, OPENCLAW_STATE_DIR: dir, XDG_RUNTIME_DIR: runtime, AGENT_BOARD_TEST_START_TRACE: trace, ...(handoff === undefined ? {} : { [RUNTIME_FOLDER_ENV]: handoff }), ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, ['-r', tracer, ...(fault ? ['-r', preload] : []), script, '--serve-child', ...args], { windowsHide: true, env: { ...process.env, AGENT_BOARD_CODEX_BIN: process.env.AGENT_BOARD_CODEX_BIN ?? '', CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_ROUTES: routesFile, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, TMPDIR: dir, APPDATA: dir, LOCALAPPDATA: dir, XDG_CONFIG_HOME: dir, XDG_DATA_HOME: dir, XDG_STATE_HOME: dir, XDG_CACHE_HOME: dir, CLAUDE_CONFIG_DIR: dir, HERMES_HOME: dir, ...codexHomes(dir), GROK_HOME: dir, OPENCLAW_STATE_DIR: dir, XDG_RUNTIME_DIR: runtime, AGENT_BOARD_TEST_START_TRACE: trace, ...(handoff === undefined ? {} : { [RUNTIME_FOLDER_ENV]: handoff }), ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
   const exited = new Promise(done => child.once('exit', done))
   // The child's stderr, kept for the whole run: a call that cannot reach the board names why it went (#1958).
   let err = ''
@@ -2966,7 +2967,7 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
     }
     finally { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited }
   }
-  return { address, call, close, exited, kill: signal => child.kill(signal), stderr: () => err, report: async () => `${await childReport()}; child: ${startTrace(trace)}` }
+  return { address, call, close, exited, pid: child.pid, kill: signal => child.kill(signal), stderr: () => err, report: async () => `${await childReport()}; child: ${startTrace(trace)}` }
 }
 const readFileSyncSafe = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
 // Transport sends need an exact progress row so the board can establish the receiver's state.
@@ -5459,6 +5460,41 @@ test('a retry of a known message id after its receiver reconnected returns the f
   const stored = (await board.call('/api/board')).body.messaging.messages
   assert.deepEqual(stored.map(one => [one.id, one.to, one.status]), [['AB-RECONNECT-1', `codex:${thread}`, 'queued']])
 }))
+
+test('a reply over 4,000 characters is refused whole, with its length and the limit, and none of it is sent (#2483)', async () => fixture(async (board, dir) => {
+  const thread = '11111111-2222-4333-8444-555555555555'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Long reply fixture\n- [?] Blue or green?\n<!-- /auto session=abcdef01 -->\n`)
+  await board.call('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli, unclaimed: true })
+  const ask = (await board.call('/api/board')).body.model.asks.find(one => one.session === thread)
+  const press = (id, text) => board.call('/api/act', { key: ask.key, type: 'message', id, text, session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
+  const stored = async () => (await board.call('/api/board')).body.messaging.messages.map(one => [one.id, one.text.length])
+  const over = await press('AB-LONG-1', 'x'.repeat(4001))
+  assert.equal(over.status, 409)
+  assert.equal(over.body.note, EN.replyTooLong(4001, 4000))
+  assert.deepEqual(await stored(), [])
+  // The count is of the text as it would be sent: spaces at both ends and control characters do not count against it.
+  const full = await press('AB-LONG-2', `  ${'y'.repeat(3999)}\u0007z\r\n `)
+  assert.equal(full.status, 200)
+  assert.deepEqual(await stored(), [['AB-LONG-2', 4000]])
+  // The same id again with more words after the same first 4,000: the board does not answer it with the stored message.
+  const longer = await press('AB-LONG-2', `${'y'.repeat(3999)}ztail`)
+  assert.equal(longer.status, 409)
+  assert.equal(longer.body.note, EN.replyTooLong(4004, 4000))
+  assert.deepEqual(await stored(), [['AB-LONG-2', 4000]])
+}))
+
+test('the refusal of a reply over 4,000 characters names both numbers in en, zh-TW and zh-CN (#2483)', async () => {
+  const { boardItems } = await import('../hooks/board.ts')
+  const view = buildView(parseProgress(`## Synthetic\n<!-- auto session=abcdef01 agent=codex state=waiting updated=${new Date().toISOString()} -->\n### Long reply fixture\n- [?] Blue or green?\n<!-- /auto session=abcdef01 -->\n`), [], null, Date.now(), 0, {}, EN)
+  const items = boardItems(view, [], true)
+  const ask = items.find(one => one.type === 'ask')
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const action = serveAction(items, { key: ask.key, type: 'send', text: 'x'.repeat(4001), session: '' }, s)
+    assert.equal(action.type, 'refuse')
+    assert.ok(action.note.includes('4001') && action.note.includes('4000'), action.note)
+    assert.equal(action.note, s.replyTooLong(4001, 4000))
+  }
+})
 
 test("a known message id pressed on another agent's card with the same session id is refused", async () => fixture(async (board, dir) => {
   const thread = '11111111-2222-4333-8444-555555555555'
@@ -10088,7 +10124,7 @@ test('a Codex desktop app conversation found through CODEX_HOME, with no --codex
     const appRoutes = testUnitRoutes.map(one => one.agent === 'codex' && one.kind === 'live'
       ? { ...one, routes: { ...one.routes, idle: { ...one.routes.idle, surfaces: [...one.routes.idle.surfaces, SURFACE_IDS.codexApp], surfaceLines: { [SURFACE_IDS.codexApp]: 'reopen' } } } }
       : one)
-    board = await start(dir, '', ['--messages-dir', join(dir, 'messages'), '--codex-send'], appRoutes, { CODEX_HOME: given })
+    board = await start(dir, '', ['--messages-dir', join(dir, 'messages'), '--codex-send'], appRoutes, { ...codexHomes(given) })
     delete process.env.AGENT_BOARD_CODEX_BIN
     const connection = await waitFor(async () => (await board.call('/api/board')).body.messaging.connections.find(one => one.session === app && one.surface === SURFACE_IDS.codexApp))
     const send = await board.call('/api/messages/send', { id: 'AB-APP-004', target: connection.id, turn: 'session', text: 'Teal.' })
@@ -10732,7 +10768,7 @@ const m5aRegister = (hub, now, session = 'm5a-session') => hub.act('register', {
 const m5aPoll = (hub, one, now) => hub.act('poll', { connection: one.id, secret: one.secret, turn: 'session' }, now).messages
 const m5aOf = (hub, now, id = 'AB-M5A-1') => hub.snapshot(now).messages.find(one => one.id === id)
 
-test('a board start changes no message of a live receiver: a claim nobody said starting for is refused, a left one keeps its stamp, a claimed one still takes its receipt (#1507, #318)', () => startHub((hub, reopen, saved, store) => {
+test('a board start changes no message of a live receiver: a claim nobody said starting for stays queued with its stamp, a left one keeps its stamp, a claimed one still takes its receipt (#1507, #318, #2634)', () => startHub((hub, reopen, saved, store) => {
   const now = Date.now()
   // A Codex claim nobody said starting for.
   const starting = m5aRegister(hub(), now)
@@ -10752,14 +10788,16 @@ test('a board start changes no message of a live receiver: a claim nobody said s
   // The start's own step hands back nothing of theirs; the load's other rules do the rest.
   assert.equal(restartMessages(before, now + 2), before)
   reopen()
-  assert.deepEqual([saved('AB-LIVE-1').status, saved('AB-LIVE-1').error], ['rejected', 'DISCONNECTED'])
-  assert.deepEqual([saved('AB-LIVE-2').status, saved('AB-LIVE-2').error, saved('AB-LIVE-2').leftAt], ['queued', '', stamp])
+  // The start stamps what the automatic receivers left, a claim nobody said starting for included (#2634).
+  assert.deepEqual([saved('AB-LIVE-1').status, saved('AB-LIVE-1').error, typeof saved('AB-LIVE-1').leftAt], ['queued', '', 'number'])
+  assert.deepEqual([saved('AB-LIVE-2').status, saved('AB-LIVE-2').error, typeof saved('AB-LIVE-2').leftAt], ['queued', '', 'number'])
+  const restamped = saved('AB-LIVE-2').leftAt
   assert.equal(saved('AB-LIVE-3').status, 'uncertain')
   const resumed = hub().act('register', { agent: 'codex', session: 'plain-session', surface: SURFACE_IDS.cli, turn: 'turn2' }, now + 3)
   hub().act('receipt', { connection: resumed.id, secret: resumed.secret, id: 'AB-LIVE-3', nonce: claim.nonce, status: 'acknowledged', reply: `ACK ${claim.nonce}` }, now + 4)
   assert.equal(saved('AB-LIVE-3').status, 'acknowledged')
   // The left one is refused once its stamp is LEFT_MS old.
-  const refused = hub().snapshot(stamp + 10 * 60_000 + 1).messages.find(one => one.id === 'AB-LIVE-2')
+  const refused = hub().snapshot(restamped + 10 * 60_000 + 1).messages.find(one => one.id === 'AB-LIVE-2')
   assert.deepEqual([refused.status, refused.error], ['rejected', 'DISCONNECTED'])
 }))
 
@@ -10873,13 +10911,13 @@ test('a late give-back from a connection whose claim the board already sent back
   assert.deepEqual(m5aOf(hub(), now + 20_002), back)
 }))
 
-test('a board restart with a Codex claim nobody said starting for refuses it as not delivered, not no reply confirmed (#1507)', () => m5aHub((hub, reopen) => {
+test('a board restart with a Codex claim nobody said starting for puts it back in the queue with its text, stamped at the start, not no reply confirmed (#1507, #2634)', () => m5aHub((hub, reopen) => {
   const now = Date.now()
   const one = m5aRegister(hub(), now)
   hub().act('send', { id: 'AB-M5A-1', target: one.id, turn: 'session', text: 'Check the build.' }, now)
   m5aPoll(hub(), one, now + 1)
   const after = m5aOf(reopen(), now + 2)
-  assert.deepEqual([after.status, after.error], ['rejected', 'DISCONNECTED'])
+  assert.deepEqual([after.status, after.error, after.text, typeof after.leftAt], ['queued', '', 'Check the build.', 'number'])
 }))
 
 test('a Codex message settled with a reason keeps it when its connection later ends by a disconnect, a lapsed lease or a board restart (#1507)', () => {
@@ -13372,3 +13410,908 @@ test('an OpenCode unconfirmed wake frees its card and attempt id for the same wo
   assert.deepEqual(cxLocal.holdingIds, ['m-cx-unc'])
 })
 
+
+// #2487: an answer an automatic receiver took and gave back because its check failed. These tests share one board that runs in
+// this process, so a test can hold a request or its answer, answer for the board, move the board's clock and read the board's
+// answer to every receipt. It starts at the first of them (a start costs seconds on Windows, for its folder's ACL); each test has
+// its own sessions and message ids and runs alone, so a clock one test moved on only ever runs ahead for the next.
+const { messageStatus: giveBackStatus } = await import('../hooks/message-status.ts')
+let giveBackShared = null
+after(async () => {
+  if (giveBackShared === null) return
+  giveBackShared.server.closeAllConnections?.()
+  await new Promise(done => giveBackShared.server.close(done))
+  try { giveBackShared.messaging.close() } catch { /* Closed already. */ }
+  rmSync(giveBackShared.dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })
+})
+const giveBackHub = async () => {
+  if (giveBackShared !== null) { giveBackShared.hooks = {}; return giveBackShared }
+  const dir = mkdtempSync(join(tmpdir(), 'board-give-back-'))
+  const token = 'synthetic-2487-token'
+  const hub = { dir, count: 0, seq: 0, offset: 0, receipts: [], claims: [], goodbyes: [], hooks: {}, messaging: openTestMessaging(join(dir, 'messages'), false, { stateOfSession: () => 'idle', routes: codexRoutes }) }
+  // The board's clock: the wall clock, moved on by `offset`, which a test only ever raises.
+  hub.now = () => Date.now() + hub.offset
+  hub.act = (action, body) => hub.messaging.act(action, body, hub.now())
+  hub.message = id => hub.messaging.snapshot(hub.now()).messages.find(one => one.id === id)
+  hub.connection = session => hub.messaging.snapshot(hub.now()).connections.find(one => one.session === session)
+  // What the board answered to each receipt for a message: its status and the HTTP code.
+  hub.receiptsOf = id => hub.receipts.filter(one => one.id === id).map(one => [one.status, one.code])
+  hub.card = id => giveBackStatus(hub.message(id), hub.now(), EN)?.line
+  hub.server = createServer(async (req, res) => {
+    // When the request reached the board, on the wall clock.
+    const at = Date.now()
+    // Every answer closes its connection, as in pollingProxy above.
+    res.setHeader('connection', 'close')
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const answer = (code, value) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
+    if (req.headers['x-board-token'] !== token || !req.url.startsWith('/api/messages/')) return answer(403, {})
+    const action = req.url.slice('/api/messages/'.length)
+    const body = JSON.parse(text || '{}')
+    // A hook may hold the request until something has happened, or answer it for the board (a store that saved nothing).
+    let reply = await hub.hooks.before?.(action, body)
+    if (reply === undefined) {
+      // As the page's server answers (scripts/board-serve.ts): a store file that could not be replaced is a busy store.
+      try { reply = { code: 200, value: hub.act(action, body) } } catch (error) {
+        reply = ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(error?.code)) ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : { code: 409, value: { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' } }
+      }
+    }
+    if (action === 'receipt') hub.receipts.push({ id: body.id, status: body.status, code: reply.code, connection: body.connection, at, seq: ++hub.seq })
+    if (action === 'poll') for (const one of reply.value?.messages ?? []) hub.claims.push({ id: one.id, connection: body.connection })
+    // Every goodbye the board answered, with what it said (`ended` or not). `seq` orders receipts and goodbyes together.
+    if (action === 'disconnect') hub.goodbyes.push({ connection: body.connection, ended: body.ended === true, code: reply.code, seq: ++hub.seq })
+    // 'lose': the board has done what it was asked, and its answer never reaches the receiver.
+    if (await hub.hooks.after?.(action, body, reply) === 'lose') { req.socket.destroy(); return }
+    answer(reply.code, reply.value)
+  })
+  await new Promise(done => hub.server.listen(0, '127.0.0.1', done))
+  // The file's last hook closes it, and that hook runs only once nothing else keeps the process alive.
+  hub.server.unref()
+  hub.address = `http://127.0.0.1:${hub.server.address().port}/?t=${token}`
+  giveBackShared = hub
+  return hub
+}
+// A session id of its own for each use, in the form the Codex receivers take.
+const giveBackThread = hub => '22222222-2487-4333-8444-' + String(++hub.count).padStart(12, '0')
+const giveBackText = 'Synthetic answer: use the blue one.'
+const giveBackSend = (hub, target, id, extra = {}) => hub.act('send', { id, target, turn: 'session', text: giveBackText, ...extra })
+// The stand-in daemon for one thread, with the files that fault it: listMute and unlisted hold a count of listings that get no
+// answer or show no thread (tests/helpers/codex-daemon-mock.mjs), and pidFile names its process, to end it as a crash would.
+const giveBackDaemon = (hub, thread) => {
+  const sub = join(hub.dir, thread)
+  mkdirSync(sub, { recursive: true })
+  const file = join(sub, 'mock.json'), log = join(sub, 'rpc.log')
+  const files = { pidFile: join(sub, 'pid'), listMute: join(sub, 'list-mute'), unlisted: join(sub, 'unlisted') }
+  writeFileSync(file, JSON.stringify({ log, loaded: [thread], status: 'idle', start: 'ack', turn: 'turn-busy', ...files }))
+  return { ...files, executable: fileURLToPath(codexMock), env: { ...process.env, CODEX_MOCK_CONFIG: file }, starts: () => parseCodexLogCalls(readFileSyncSafe(log)).filter(one => one.method === 'turn/start').length }
+}
+// The daemon receiver on a thread of its own, attached to the board. `board` is what it reads of the board: 'listed' (the
+// session), 'ended' (no session), or 'unreadable', a read that fails, so every tick stops before it looks at the daemon: it
+// neither drops the board connection nor connects again, and the check a claim makes is the next listing the receiver asks for.
+const giveBackOnDaemon = async hub => {
+  const thread = giveBackThread(hub)
+  const daemon = giveBackDaemon(hub, thread)
+  // reads: how many board reads each tick has made, by what it read. onError: a test's own look at the errors the receiver and
+  // its board connection report, such as a busy store's answer to a receipt.
+  const run = { thread, daemon, board: 'listed', reads: { listed: 0, ended: 0, unreadable: 0 }, onError: undefined }
+  const threads = () => {
+    run.reads[run.board] += 1
+    if (run.board === 'unreadable') throw new Error('SYNTHETIC_BOARD_UNREADABLE')
+    return run.board === 'listed' ? [thread] : []
+  }
+  run.receiver = startCodexReceiver({ boardUrl: hub.address, threads, executable: daemon.executable, env: daemon.env, tickMs: 100, pollMs: codexPollMs, unloadMs: codexUnloadMs, unloadMarginMs: codexUnloadMs, clients: codexOneClient, onError: error => run.onError?.(error) })
+  run.connection = await waitFor(() => hub.connection(thread))
+  return run
+}
+// Ends the stand-in daemon's process outright, as a crash would, and waits until the receiver can have heard of it. Returns when,
+// on the wall clock, it was ended.
+const giveBackKill = async daemon => {
+  const pid = Number(readFileSync(daemon.pidFile, 'utf8'))
+  const killedAt = Date.now()
+  process.kill(pid)
+  await waitFor(() => { try { process.kill(pid, 0); return false } catch { return true } })
+  await pause(300)
+  return killedAt
+}
+// Stops the receiver's ticks from reading the board, and returns once a tick has found it unreadable. Ticks run one at a time
+// (codex-receiver.mjs, tick), so by then a listing an earlier tick had already asked for has been answered, and a fault the test
+// sets up next (listMute, unlisted) meets the listing the claim's check asks for, not that one.
+const giveBackQuiet = async run => {
+  run.board = 'unreadable'
+  const from = run.reads.unreadable
+  await waitFor(() => run.reads.unreadable > from)
+}
+// The board's leave limit for a message an automatic receiver left queued: 10 minutes from its `leftAt` stamp
+// (scripts/board-messaging.ts, LEFT_MS). The board is read at the last millisecond before it and at it, on the board's own clock,
+// which then stays at least that far on.
+const giveBackLeaveLimit = (hub, id) => {
+  const limit = hub.message(id).leftAt + 10 * 60_000
+  const at = now => { const message = hub.messaging.snapshot(now).messages.find(one => one.id === id); return { message, card: giveBackStatus(message, now, EN)?.line } }
+  const before = at(limit - 1), after = at(limit)
+  hub.offset = Math.max(hub.offset, limit - Date.now())
+  return { before, after }
+}
+// Holds the answer to the poll that hands `id` out until `during` has run, so a test can change what the receiver's check will
+// find. From then on a goodbye waits, at most 10 s, until the board has answered a receipt for `id`: a receipt sent at the check
+// reaches the board before the receiver's goodbye, here as on main. `before` and `after` are the test's own hooks, asked first.
+const giveBackClaim = (hub, id, { during = async () => undefined, before, after } = {}) => {
+  const claim = { connection: null }
+  hub.hooks = {
+    before: async (action, body) => {
+      const reply = await before?.(action, body)
+      if (reply !== undefined || action !== 'disconnect' || claim.connection === null) return reply
+      const until = Date.now() + 10_000
+      while (Date.now() < until && !hub.receipts.some(one => one.id === id)) await pause(20)
+      return undefined
+    },
+    after: async (action, body, reply) => {
+      if (action === 'poll' && claim.connection === null && reply.value?.messages?.some(one => one.id === id)) {
+        claim.connection = body.connection
+        await during()
+      }
+      return after?.(action, body, reply)
+    },
+  }
+  return claim
+}
+// What the board held for the message when it answered the first receipt for it, and the card's words then.
+const giveBackSeen = (hub, id) => {
+  const seen = { message: undefined, card: undefined }
+  seen.after = async (action, body) => {
+    if (action !== 'receipt' || body.id !== id || seen.message !== undefined) return
+    seen.message = hub.message(id)
+    seen.card = hub.card(id)
+  }
+  return seen
+}
+// An automatic receiver of the daemon's kind made with the board client alone. `check` is what its check finds: 'there', 'gone',
+// or 'throws'. Its delivery says `starting`, takes the message and answers with the ACK.
+const giveBackClient = async (hub, session) => {
+  const one = { check: 'there', delivered: [] }
+  one.client = await boardClient(hub.address).attach({
+    agent: 'codex', session, surface: SURFACE_IDS.codexDaemon, scope: 'session', turn: 'session', unclaimed: true, marksStart: true, pollMs: 200,
+    verify: async () => { if (one.check === 'throws') throw new Error('SYNTHETIC_CHECK_FAILED'); return one.check === 'there' },
+    deliver: async (message, accepted, begin, unsent, starting) => { await starting(); begin(); one.delivered.push(message.id); return 'ACK ' + message.nonce },
+  })
+  return one
+}
+const isRefusal = ([status]) => status === 'rejected'
+
+test('an answer the Codex receiver took just before its daemon connection ended goes back to the queue and is started once by the next connection (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-01'
+  const run = await giveBackOnDaemon(hub)
+  const seen = giveBackSeen(hub, id)
+  try {
+    giveBackClaim(hub, id, { during: async () => { run.board = 'unreadable'; await giveBackKill(run.daemon) }, after: seen.after })
+    giveBackSend(hub, run.connection.id, id)
+    await waitFor(() => seen.message !== undefined)
+    // Nothing was asked of Codex: the answer goes back, text and all, and waits for the next connection.
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    assert.equal(seen.message.status, 'queued')
+    assert.equal(seen.message.text, giveBackText)
+    assert.ok(seen.card.startsWith(EN.statusQueued(EN.statusWhenAfterWait)), seen.card)
+    run.board = 'listed'
+    await waitFor(() => hub.message(id)?.status === 'acknowledged')
+    await pause(300)
+    assert.equal(run.daemon.starts(), 1)
+    assert.equal(hub.receiptsOf(id).filter(isRefusal).length, 0)
+    assert.notEqual(hub.receipts.find(one => one.id === id && one.status === 'starting').connection, run.connection.id)
+  } finally { hub.hooks = {}; await run.receiver.close() }
+})
+
+test('an answer whose check was cut off by the daemon connection ending goes back to the queue, not refused (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-02'
+  const run = await giveBackOnDaemon(hub)
+  const seen = giveBackSeen(hub, id)
+  let killed = Promise.resolve(), mutedAt = Infinity
+  try {
+    giveBackClaim(hub, id, {
+      during: async () => {
+        await giveBackQuiet(run)
+        // The check's listing gets no answer, and the daemon connection ends while the check waits for one. The listing is asked
+        // only after this, so its 5 s limit (codex-receiver.mjs, the daemon's `request`) ends no earlier than 5 s from here.
+        mutedAt = Date.now()
+        writeFileSync(run.daemon.listMute, '1')
+        killed = waitFor(() => readFileSyncSafe(run.daemon.listMute) === '0').then(() => giveBackKill(run.daemon))
+      },
+      after: seen.after,
+    })
+    giveBackSend(hub, run.connection.id, id)
+    await waitFor(() => seen.message !== undefined)
+    const killedAt = await killed
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    // It was the daemon connection ending that ended the check, while the listing's limit was still to come: the receipt reached
+    // the board after the daemon was ended and before that limit could have passed.
+    const { at } = hub.receipts.find(one => one.id === id)
+    assert.ok(killedAt <= at && at < mutedAt + 5000, `ended ${killedAt - mutedAt} ms and receipt ${at - mutedAt} ms after the listing was muted`)
+    assert.equal(seen.message.status, 'queued')
+    assert.equal(seen.message.text, giveBackText)
+    run.board = 'listed'
+    await waitFor(() => hub.message(id)?.status === 'acknowledged')
+    await pause(300)
+    assert.equal(run.daemon.starts(), 1)
+    assert.equal(hub.receiptsOf(id).filter(isRefusal).length, 0)
+  } finally { hub.hooks = {}; await run.receiver.close() }
+})
+
+test('an answer whose check got no listing in time goes back to the queue, not refused (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-03'
+  const run = await giveBackOnDaemon(hub)
+  const seen = giveBackSeen(hub, id)
+  try {
+    // The daemon connection stays open; the check's listing gets no answer within its 5 s.
+    const claim = giveBackClaim(hub, id, { during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.listMute, '1') }, after: seen.after })
+    giveBackSend(hub, run.connection.id, id)
+    await waitFor(() => seen.message !== undefined)
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    assert.equal(seen.message.status, 'queued')
+    assert.equal(seen.message.text, giveBackText)
+    // The connection whose check failed may take the answer again, and starts nothing on it.
+    await pause(1000)
+    assert.equal(run.daemon.starts(), 0)
+    run.board = 'listed'
+    await waitFor(() => hub.message(id)?.status === 'acknowledged')
+    await pause(300)
+    assert.equal(run.daemon.starts(), 1)
+    const starts = hub.receipts.filter(one => one.id === id && one.status === 'starting')
+    assert.equal(starts.length, 1)
+    assert.notEqual(starts[0].connection, claim.connection)
+    assert.equal(hub.receiptsOf(id).filter(isRefusal).length, 0)
+  } finally { hub.hooks = {}; await run.receiver.close() }
+})
+
+test('an answer taken again by a connection its check already failed on is not started there (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-04'
+  const run = await giveBackOnDaemon(hub)
+  const seen = giveBackSeen(hub, id)
+  try {
+    // One listing, the check's, shows no thread; the daemon lists it again at the next, so the same connection takes it again.
+    const claim = giveBackClaim(hub, id, { during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.unlisted, '1') }, after: seen.after })
+    giveBackSend(hub, run.connection.id, id)
+    await waitFor(() => hub.claims.filter(one => one.id === id).length >= 2 || hub.message(id)?.status === 'rejected')
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    assert.equal(seen.message.status, 'queued')
+    assert.equal(hub.claims.filter(one => one.id === id)[1].connection, claim.connection)
+    await pause(1000)
+    assert.equal(run.daemon.starts(), 0)
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    // The connection marked lost goes; the next one starts the answer, once.
+    run.board = 'listed'
+    await waitFor(() => hub.message(id)?.status === 'acknowledged')
+    await pause(300)
+    assert.equal(run.daemon.starts(), 1)
+    const starts = hub.receipts.filter(one => one.id === id && one.status === 'starting')
+    assert.equal(starts.length, 1)
+    assert.notEqual(starts[0].connection, claim.connection)
+  } finally { hub.hooks = {}; await run.receiver.close() }
+})
+
+test('an answer given back for a session that has really ended is refused as disconnected, at once or at the leave limit, and never started (#2487)', async () => {
+  const hub = await giveBackHub()
+  // The tick's goodbye comes first: it says the session ended, and the answer is refused at once.
+  const first = await giveBackOnDaemon(hub)
+  const seen = giveBackSeen(hub, 'AB-2487-05A')
+  try {
+    giveBackClaim(hub, 'AB-2487-05A', {
+      during: async () => { await giveBackQuiet(first); writeFileSync(first.daemon.unlisted, '1') },
+      after: async (action, body) => { await seen.after(action, body); if (seen.message !== undefined) first.board = 'ended' },
+    })
+    giveBackSend(hub, first.connection.id, 'AB-2487-05A')
+    await waitFor(() => hub.message('AB-2487-05A')?.status === 'rejected')
+    assert.deepEqual(hub.receiptsOf('AB-2487-05A'), [['unsent', 200]])
+    assert.equal(seen.message.status, 'queued')
+    assert.ok(seen.card.startsWith(EN.statusQueued(EN.statusWhenAfterWait)), seen.card)
+    const refused = hub.message('AB-2487-05A')
+    assert.equal(refused.error, 'DISCONNECTED')
+    assert.equal(refused.text, '')
+    assert.equal(hub.card('AB-2487-05A'), EN.statusNotDelivered(EN.statusWhyRefused))
+    assert.equal(first.daemon.starts(), 0)
+    // The connection's one goodbye is the tick's, which says the session ended.
+    assert.deepEqual(hub.goodbyes.filter(one => one.connection === first.connection.id).map(({ ended, code }) => [ended, code]), [[true, 200]])
+  } finally { hub.hooks = {}; await first.receiver.close() }
+  // The poll's goodbye comes first: it cannot tell that the session ended, so the answer waits out the leave limit.
+  const second = await giveBackOnDaemon(hub)
+  try {
+    giveBackClaim(hub, 'AB-2487-05B', { during: async () => { await giveBackQuiet(second); writeFileSync(second.daemon.unlisted, '1000') } })
+    giveBackSend(hub, second.connection.id, 'AB-2487-05B')
+    await waitFor(() => hub.message('AB-2487-05B')?.leftAt !== undefined || hub.message('AB-2487-05B')?.status === 'rejected')
+    assert.deepEqual(hub.receiptsOf('AB-2487-05B'), [['unsent', 200]])
+    const goodbyesOf = () => hub.goodbyes.filter(one => one.connection === second.connection.id).map(({ ended, code }) => [ended, code])
+    // The poll's goodbye, which does not say the session ended, is the one the board has.
+    assert.deepEqual(goodbyesOf(), [[false, 200]])
+    // Then the ticks read the session as ended: the first such tick lets the thread go as ended (codex-receiver.mjs, tick; ticks
+    // run one at a time, so a second read means the first tick is done), and that goodbye is not sent, since the poll's was first
+    // (message-client.mjs, close). The answer stays queued with its stamp.
+    const stamp = hub.message('AB-2487-05B').leftAt
+    second.board = 'ended'
+    const from = second.reads.ended
+    await waitFor(() => second.reads.ended >= from + 2)
+    assert.deepEqual(goodbyesOf(), [[false, 200]])
+    assert.equal(hub.message('AB-2487-05B').status, 'queued')
+    assert.equal(hub.message('AB-2487-05B').leftAt, stamp)
+    // Queued up to the last millisecond before the leave limit, refused at it.
+    const { before, after } = giveBackLeaveLimit(hub, 'AB-2487-05B')
+    assert.equal(before.message.status, 'queued')
+    assert.ok(before.card.startsWith(EN.statusQueued(EN.statusWhenAfterWait)), before.card)
+    assert.equal(after.message.status, 'rejected')
+    assert.equal(after.message.error, 'DISCONNECTED')
+    assert.equal(after.message.text, '')
+    assert.equal(after.card, EN.statusNotDelivered(EN.statusWhyRefused))
+    assert.equal(second.daemon.starts(), 0)
+    assert.deepEqual(hub.receiptsOf('AB-2487-05B'), [['unsent', 200]])
+  } finally { hub.hooks = {}; await second.receiver.close() }
+})
+
+test('an answer given back that no receiver takes again is refused after 10 minutes (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-06'
+  const one = await giveBackClient(hub, giveBackThread(hub))
+  try {
+    giveBackClaim(hub, id, { during: async () => { one.check = 'gone' } })
+    giveBackSend(hub, one.client.id, id)
+    // Its next poll finds the host gone too, and that goodbye cannot say the session ended. No receiver of it comes back.
+    await waitFor(() => hub.message(id)?.leftAt !== undefined || hub.message(id)?.status === 'rejected')
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    // The goodbye the board has is the poll's, which does not say the session ended.
+    assert.deepEqual(hub.goodbyes.filter(goodbye => goodbye.connection === one.client.id).map(({ ended, code }) => [ended, code]), [[false, 200]])
+    // Queued with its text up to the last millisecond before the leave limit, refused at it.
+    const { before, after } = giveBackLeaveLimit(hub, id)
+    assert.equal(before.message.status, 'queued')
+    assert.equal(before.message.text, giveBackText)
+    assert.ok(before.card.startsWith(EN.statusQueued(EN.statusWhenAfterWait)), before.card)
+    assert.equal(after.message.status, 'rejected')
+    assert.equal(after.message.error, 'DISCONNECTED')
+    assert.equal(after.message.text, '')
+    assert.equal(after.card, EN.statusNotDelivered(EN.statusWhyRefused))
+    assert.deepEqual(one.delivered, [])
+  } finally { hub.hooks = {}; await one.client.close() }
+})
+
+test('a give-back a busy store did not save is not followed by a refusal (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-08'
+  const one = await giveBackClient(hub, giveBackThread(hub))
+  try {
+    giveBackClaim(hub, id, {
+      during: async () => { one.check = 'gone' },
+      // The store was busy and saved nothing: the board answers as it does then.
+      before: async (action, body) => action === 'receipt' && body.id === id && body.status === 'unsent' ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : undefined,
+    })
+    giveBackSend(hub, one.client.id, id)
+    // The claim stays the connection's until its goodbye, which puts it back in the queue.
+    await waitFor(() => hub.message(id)?.leftAt !== undefined || hub.message(id)?.status === 'rejected')
+    await pause(500)
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 503]])
+    assert.equal(hub.message(id).status, 'queued')
+    assert.equal(hub.message(id).text, giveBackText)
+    assert.deepEqual(one.delivered, [])
+  } finally { hub.hooks = {}; await one.client.close() }
+  // The Codex daemon receiver, whose check fails on one listing and whose daemon lists the thread again from the next: it is still
+  // registered, and its checks pass again, after it has heard the busy store refuse the give-back. It starts nothing there, since
+  // the failed check marked that connection lost; its next tick lets the connection go, that goodbye puts the claim back in the
+  // queue, and its next connection starts the answer once.
+  const run = await giveBackOnDaemon(hub)
+  const daemonId = id + '-DAEMON'
+  try {
+    // polls: each poll of the first connection the board answered, with what the board held then. heard: how many of them the
+    // board had answered when the receiver heard the busy store's 503 (its onError, MESSAGE_STORE_BUSY).
+    let refused, heard
+    const polls = []
+    run.onError = error => { if (error?.message === 'MESSAGE_STORE_BUSY' && heard === undefined) heard = polls.length }
+    giveBackClaim(hub, daemonId, {
+      during: async () => { await giveBackQuiet(run); writeFileSync(run.daemon.unlisted, '1') },
+      before: async (action, body) => action === 'receipt' && body.id === daemonId && body.status === 'unsent' ? { code: 503, value: { error: 'MESSAGE_STORE_BUSY' } } : undefined,
+      after: async (action, body) => {
+        if (action === 'receipt' && body.id === daemonId && refused === undefined) refused = { connection: hub.connection(run.thread)?.id, message: hub.message(daemonId) }
+        else if (action === 'poll' && body.connection === run.connection.id) polls.push({ message: hub.message(daemonId), starts: run.daemon.starts() })
+      },
+    })
+    giveBackSend(hub, run.connection.id, daemonId)
+    await waitFor(() => refused !== undefined)
+    assert.deepEqual(hub.receiptsOf(daemonId), [['unsent', 503]])
+    assert.equal(refused.connection, run.connection.id)
+    assert.equal(refused.message.status, 'uncertain')
+    assert.equal(refused.message.target, run.connection.id)
+    // A poll reaches the board only once the connection's check has passed, and a poll starts its check only after the poll before
+    // it has its answer (message-client.mjs, poll). The first poll the board answered after the receiver heard the 503 may have
+    // passed its check before that. The next one started its check once that answer was in, so after the 503, and passed it.
+    await waitFor(() => heard !== undefined && polls.length >= heard + 2)
+    const fresh = polls[heard + 1]
+    assert.equal(fresh.message.status, 'uncertain')
+    assert.equal(fresh.message.target, run.connection.id)
+    assert.equal(fresh.starts, 0)
+    // Then the ticks read the board again.
+    run.board = 'listed'
+    await waitFor(() => ['acknowledged', 'rejected'].includes(hub.message(daemonId)?.status))
+    await pause(300)
+    assert.equal(hub.message(daemonId).status, 'acknowledged')
+    assert.deepEqual(hub.receiptsOf(daemonId).map(([status]) => status), ['unsent', 'starting', 'accepted', 'acknowledged'])
+    const starting = hub.receipts.find(one => one.id === daemonId && one.status === 'starting')
+    assert.notEqual(starting.connection, run.connection.id)
+    const goodbye = hub.goodbyes.find(one => one.connection === run.connection.id)
+    assert.deepEqual([goodbye.ended, goodbye.code], [false, 200])
+    assert.ok(goodbye.seq < starting.seq)
+    assert.equal(run.daemon.starts(), 1)
+  } finally { hub.hooks = {}; await run.receiver.close() }
+})
+
+test('a give-back whose answer was lost is not sent again, and the answer is started once (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-09'
+  const thread = giveBackThread(hub)
+  const first = await giveBackClient(hub, thread)
+  let next
+  try {
+    giveBackClaim(hub, id, {
+      during: async () => { first.check = 'gone' },
+      after: async (action, body) => action === 'receipt' && body.id === id && body.status === 'unsent' ? 'lose' : undefined,
+    })
+    giveBackSend(hub, first.client.id, id)
+    await waitFor(() => hub.message(id)?.leftAt !== undefined || hub.message(id)?.status === 'rejected')
+    assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]])
+    // The next receiver of the session takes it over and starts it, once.
+    next = await giveBackClient(hub, thread)
+    await waitFor(() => hub.message(id)?.status === 'acknowledged')
+    await pause(500)
+    assert.deepEqual(hub.receiptsOf(id).map(([status]) => status), ['unsent', 'starting', 'acknowledged'])
+    assert.deepEqual(first.delivered, [])
+    assert.deepEqual(next.delivered, [id])
+  } finally { hub.hooks = {}; await first.client.close(); await next?.client.close() }
+})
+
+test('a second answer sent while the first is back in the queue is refused, and one turn starts (#2487)', async () => {
+  const hub = await giveBackHub()
+  const id = 'AB-2487-10'
+  const one = await giveBackClient(hub, giveBackThread(hub))
+  let note, second
+  try {
+    giveBackClaim(hub, id, {
+      during: async () => { one.check = 'gone' },
+      // As the board answers the check's receipt, the person answers the same question from a second page; the host is back.
+      after: async (action, body) => {
+        if (action !== 'receipt' || body.id !== id || note !== undefined || second !== undefined) return
+        one.check = 'there'
+        try { second = hub.act('send', { id: id + '-B', target: one.client.id, turn: 'session', text: 'Synthetic second answer.', answers: 'Q-2487-10' }) }
+        catch (error) { note = error.message === 'ANSWER_OPEN' ? EN.statusAnswerOpen(giveBackStatus(error.receipt, hub.now(), EN).line) : error.message }
+      },
+    })
+    giveBackSend(hub, one.client.id, id, { answers: 'Q-2487-10' })
+    await waitFor(() => ['acknowledged', 'rejected'].includes(hub.message(id)?.status))
+    await pause(500)
+    assert.equal(second, undefined)
+    assert.ok(note?.startsWith(EN.statusAnswerOpen(EN.statusQueued(EN.statusWhenAfterWait))), String(note))
+    assert.equal(hub.message(id + '-B'), undefined)
+    assert.equal(hub.message(id).status, 'acknowledged')
+    assert.deepEqual(one.delivered, [id])
+  } finally { hub.hooks = {}; await one.client.close() }
+})
+
+test('the same failed check puts an automatic receiver\'s answer back in the queue and still refuses a person-bound connector\'s (#2487)', async () => {
+  const hub = await giveBackHub()
+  const opened = []
+  try {
+    // Automatic receivers, with a check that says false and one that throws: nothing was asked of the host, so the answer goes back.
+    for (const [id, fault] of [['AB-2487-12A', 'gone'], ['AB-2487-12B', 'throws']]) {
+      const one = await giveBackClient(hub, giveBackThread(hub))
+      opened.push(() => one.client.close())
+      const seen = giveBackSeen(hub, id)
+      giveBackClaim(hub, id, { during: async () => { one.check = fault }, after: seen.after })
+      giveBackSend(hub, one.client.id, id)
+      await waitFor(() => seen.message !== undefined)
+      assert.deepEqual(hub.receiptsOf(id), [['unsent', 200]], fault)
+      assert.equal(seen.message.status, 'queued', fault)
+      assert.equal(seen.message.text, giveBackText, fault)
+      assert.deepEqual(one.delivered, [], fault)
+    }
+    // Connectors bound to one person's session or turn refuse it as before: their owner or turn is gone for good.
+    const refuses = async (connector, id, turn, fault) => {
+      giveBackClaim(hub, id, { during: fault })
+      await connector.send({ id, target: connector.id, turn, text: giveBackText })
+      await waitFor(() => hub.receipts.some(one => one.id === id))
+      await waitFor(() => hub.message(id)?.status !== 'queued')
+      assert.deepEqual(hub.receiptsOf(id), [['rejected', 200]], id)
+      assert.equal(hub.message(id).status, 'rejected', id)
+      assert.equal(hub.card(id), EN.statusNotDelivered(EN.statusWhyRefused), id)
+    }
+    // A session connector whose owner check says false.
+    const sessionThread = giveBackThread(hub)
+    const asked = []
+    let isOwner = true
+    const session = await attachCodexSession({
+      boardUrl: hub.address, thread: sessionThread, state: () => ({ thread: sessionThread, status: 'idle', turn: null }), verifyOwner: async () => isOwner,
+      transport: { listen: () => () => undefined, request: async method => { asked.push(method); return method === 'thread/loaded/list' ? { data: [sessionThread], nextCursor: null } : {} } },
+    })
+    opened.push(() => session.close())
+    await refuses(session, 'AB-2487-12C', 'session', async () => { isOwner = false })
+    assert.equal(asked.includes('turn/start'), false)
+    // An Antigravity stream whose owner check throws.
+    const agyThread = giveBackThread(hub)
+    let isThrowing = false, writes = 0
+    const agy = await attachAntigravitySession({
+      boardUrl: hub.address, session: agyThread, state: () => ({ session: agyThread, status: 'idle', turns: 0, step: -1 }),
+      verifyOwner: async () => { if (isThrowing) throw new Error('SYNTHETIC_OWNER_CHECK_FAILED'); return true },
+      transport: { listen: () => () => undefined, write: async () => { writes += 1 } },
+    })
+    opened.push(() => agy.close())
+    await refuses(agy, 'AB-2487-12D', 'session', async () => { isThrowing = true })
+    assert.equal(writes, 0)
+    // A one-turn proxy connector whose listing no longer shows its thread.
+    const proxyThread = giveBackThread(hub)
+    const sub = join(hub.dir, proxyThread)
+    mkdirSync(sub, { recursive: true })
+    const fake = join(sub, 'proxy.mjs'), gone = join(sub, 'gone'), log = join(sub, 'rpc.log')
+    writeFileSync(fake, `import { serveWebSocketProxy } from ${JSON.stringify(new URL('./helpers/ws-proxy-mock.mjs', import.meta.url).href)}
+import { appendFileSync, existsSync } from 'node:fs'
+serveWebSocketProxy({ onMessage: (value, emit) => {
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify(value) + '\\n')
+  if (value.method === 'initialize') emit({ id: value.id, result: {} })
+  if (value.method === 'thread/loaded/list') emit({ id: value.id, result: { data: existsSync(${JSON.stringify(gone)}) ? [] : [${JSON.stringify(proxyThread)}], nextCursor: null } })
+  if (value.method === 'thread/resume') emit({ id: value.id, result: { thread: { id: value.params.threadId } } })
+} })
+`)
+    const proxy = await connectCodexProxy({ boardUrl: hub.address, executable: fake, thread: proxyThread, turn: 'turn1', surface: SURFACE_IDS.codexProxy })
+    opened.push(() => proxy.close())
+    await refuses(proxy, 'AB-2487-12E', 'turn1', async () => { writeFileSync(gone, '') })
+    assert.equal(parseCodexLogCalls(readFileSyncSafe(log)).some(one => one.method === 'turn/steer'), false)
+  } finally {
+    hub.hooks = {}
+    for (const close of opened) await close().catch(() => undefined)
+  }
+})
+
+
+test('a session has a message waiting while one sent to it is queued, in doubt or accepted, never after its receipt, and no other session does (idle CPU)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'waiting-for-'))
+  let hub
+  try {
+    const now = Date.now()
+    hub = createMessaging(dir)
+    const live = hub.act('register', { agent: 'codex', session: 'waiting-session', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+    const waits = () => [hub.hasWaitingFor('codex', 'waiting-session'), hub.hasWaitingFor('codex', 'other-session'), hub.hasWaitingFor('openclaw', 'waiting-session')]
+    assert.deepEqual(waits(), [false, false, false], 'nothing sent yet')
+    hub.act('send', { id: 'AB-WAITING-1', target: live.id, turn: 'turn1', text: 'Teal.' }, now)
+    assert.deepEqual(waits(), [true, false, false], 'queued')
+    const [claimed] = hub.act('poll', { connection: live.id, secret: live.secret, turn: 'turn1' }, now + 1).messages
+    assert.equal(claimed.status, 'uncertain')
+    assert.deepEqual(waits(), [true, false, false], 'in doubt')
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-1', nonce: claimed.nonce, status: 'accepted' }, now + 2)
+    assert.equal(hub.snapshot(now + 2).messages[0].status, 'accepted')
+    assert.deepEqual(waits(), [true, false, false], 'accepted')
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-1', nonce: claimed.nonce, status: 'acknowledged', reply: `ACK ${claimed.nonce} Teal.` }, now + 3)
+    assert.deepEqual(waits(), [false, false, false], 'after its receipt')
+    // A refused message is finished too.
+    hub.act('send', { id: 'AB-WAITING-2', target: live.id, turn: 'turn1', text: 'Pink.' }, now + 4)
+    const [second] = hub.act('poll', { connection: live.id, secret: live.secret, turn: 'turn1' }, now + 5).messages
+    hub.act('receipt', { connection: live.id, secret: live.secret, id: 'AB-WAITING-2', nonce: second.nonce, status: 'rejected', error: 'BUSY' }, now + 6)
+    assert.deepEqual(waits(), [false, false, false], 'after a refusal')
+  } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+// #2634: the store records its live automatic receivers while they are connected, so the next start keeps what they left, however the board ended.
+// A queued message of a recorded receiver is kept with its text and stamped at the start; any other connection's is refused as before.
+test('a message an automatic receiver gave back stays queued with its text across an idle exit and the next start (#2634)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-idle-giveback-'))
+  const args = ['--messages-dir', join(dir, 'messages'), '--idle-minutes', '0.01']
+  const id = 'AB-2634-GIVEBACK'
+  let board
+  try {
+    board = await start(dir, '', args)
+    transportRow(dir, 'fixture', 'giveback-session')
+    const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'giveback-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
+    assert.equal((await board.call('/api/messages/send', { id, target: receiver.id, turn: 'session', text: 'Check the build.' })).status, 200)
+    // The receiver cannot write into its session's transcript: it takes the message and gives it back, three times, and says no goodbye.
+    for (let round = 1; round <= 3; round++) {
+      const taken = (await board.call('/api/messages/poll', { connection: receiver.id, secret: receiver.secret, turn: 'session' })).body.messages
+      assert.deepEqual(taken.map(one => one.id), [id], 'take ' + round)
+      assert.equal((await board.call('/api/messages/receipt', { connection: receiver.id, secret: receiver.secret, id, nonce: taken[0].nonce, status: 'unsent' })).status, 200, 'give back ' + round)
+    }
+    await board.exited
+    board = await start(dir, '', args)
+    const stored = JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === id)
+    assert.deepEqual([stored?.status, stored?.error, stored?.text, typeof stored?.leftAt], ['queued', '', 'Check the build.', 'number'])
+  } finally {
+    await board?.close().catch(() => undefined)
+    await removeKilledPageFolder(dir)
+  }
+})
+
+// A store the way a hard end leaves it: the file as it stood before the hub went, since a killed board writes nothing more. The
+// hub is closed only to give its lock back, and whatever its close wrote is put back as it was (#2634).
+const withHardEnds = async fn => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-hard-end-'))
+  const file = join(dir, 'messages.json')
+  let hub = createMessaging(dir)
+  // A register alone writes no file on a board without the list, so a missing file reads as an empty store.
+  const store = () => existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { messages: [] }
+  const saved = id => store().messages.find(one => one.id === id)
+  const hardEnd = () => { const bytes = readFileSync(file); hub.close(); writeFileSync(file, bytes) }
+  const startAgain = () => { hub = createMessaging(dir); return hub }
+  try { return await fn({ hub: () => hub, hardEnd, startAgain, store, saved, dir, file }) } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+}
+// An automatic receiver of one session, as the page's own receivers register (unclaimed, session scope).
+const automaticReceiver = (hub, now, session, extra = {}) => hub.act('register', { agent: 'codex', session, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true, ...extra }, now)
+const sendTo = (hub, now, id, receiver, text = 'Check the build.') => hub.act('send', { id, target: receiver.id, turn: 'session', text }, now)
+// What a kept message must read like at the start that kept it: queued, no error, its text, stamped with the start.
+const assertKept = (one, text, from, to) => {
+  assert.deepEqual([one?.status, one?.error, one?.text], ['queued', '', text])
+  assert.ok(one.leftAt >= from && one.leftAt <= to, `leftAt ${one.leftAt} is not the start time (${from} to ${to})`)
+}
+
+// #2634: the store records its live automatic receivers, so the next start keeps what they left however the board ended.
+test('a hard end keeps an automatic receiver\'s queued message with its text, stamped at the next start, and the start empties the receivers list (#2634)', () => withHardEnds(({ hub, hardEnd, startAgain, store, saved }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row1-session')
+  sendTo(hub(), now, 'AB-2634-R1', receiver)
+  hardEnd()
+  const before = Date.now()
+  startAgain()
+  const after = Date.now()
+  assertKept(saved('AB-2634-R1'), 'Check the build.', before, after)
+  assert.deepEqual(store().receivers ?? [], [])
+}))
+
+test('a hard end puts back an unstarted claim of an automatic receiver with its text beside a queued message of another, and new receivers of their sessions take both (#2634)', () => withHardEnds(({ hub, hardEnd, startAgain, saved }) => {
+  const now = Date.now()
+  // One receiver holds a claim it never said starting for; another's message is still queued.
+  const claiming = m5aRegister(hub(), now, 'row2-claim')
+  sendTo(hub(), now, 'AB-2634-R2A', claiming, 'Check the build.')
+  assert.deepEqual(m5aPoll(hub(), claiming, now + 1).map(one => one.id), ['AB-2634-R2A'])
+  const queued = automaticReceiver(hub(), now, 'row2-queued')
+  sendTo(hub(), now, 'AB-2634-R2B', queued, 'Run the tests.')
+  hardEnd()
+  const before = Date.now()
+  startAgain()
+  const after = Date.now()
+  assertKept(saved('AB-2634-R2A'), 'Check the build.', before, after)
+  assertKept(saved('AB-2634-R2B'), 'Run the tests.', before, after)
+  // A new automatic receiver of each session takes its message over.
+  const first = m5aRegister(hub(), after + 1, 'row2-claim'), second = automaticReceiver(hub(), after + 1, 'row2-queued')
+  assert.deepEqual(m5aPoll(hub(), first, after + 2).map(one => one.id), ['AB-2634-R2A'])
+  assert.deepEqual(m5aPoll(hub(), second, after + 2).map(one => one.id), ['AB-2634-R2B'])
+}))
+
+test('an automatic receiver is on the store file\'s receivers list as soon as its register returns, and a register whose save fails leaves no connection and the file as it was (#2634)', t => withHardEnds(({ hub, store, file }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row3-session')
+  assert.deepEqual(store().receivers, [receiver.id])
+  // A second register whose save fails: the rename onto the store file throws.
+  const before = readFileSync(file, 'utf8')
+  const realRename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to, ...rest) => {
+    if (String(to).endsWith('messages.json')) throw Object.assign(new Error('synthetic save failure'), { code: 'EIO' })
+    return realRename(from, to, ...rest)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.throws(() => automaticReceiver(hub(), now + 1, 'row3-other-session'), /synthetic save failure/)
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
+  assert.deepEqual(hub().snapshot(now + 2).connections.map(one => one.session), ['row3-session'])
+  assert.equal(readFileSync(file, 'utf8'), before)
+}))
+
+test('a disconnect that says the session ended refuses the receiver\'s queued message and takes its id off the receivers list in the same file write (#2634)', t => withHardEnds(({ hub, store, saved }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row4-session')
+  sendTo(hub(), now, 'AB-2634-R4', receiver)
+  assert.deepEqual(store().receivers, [receiver.id])
+  // Every file write the disconnect makes, read as it is renamed into place.
+  const writes = []
+  const realRename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to, ...rest) => {
+    if (String(to).endsWith('messages.json')) writes.push(JSON.parse(readFileSync(from, 'utf8')))
+    return realRename(from, to, ...rest)
+  })
+  syncBuiltinESMExports()
+  try {
+    hub().act('disconnect', { connection: receiver.id, secret: receiver.secret, turn: 'session', ended: true }, now + 1)
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
+  assert.ok(writes.length > 0, 'the disconnect wrote the store')
+  for (const written of writes) {
+    const isRefused = written.messages.find(one => one.id === 'AB-2634-R4')?.status === 'rejected'
+    assert.equal((written.receivers ?? []).includes(receiver.id), !isRefused, 'the message and the list change in one write')
+  }
+  assert.deepEqual([saved('AB-2634-R4').status, saved('AB-2634-R4').error], ['rejected', 'DISCONNECTED'])
+  assert.deepEqual(store().receivers ?? [], [])
+}))
+
+test('an offline write of the store between a hard end and the next start keeps the receivers list, so the start still keeps the message (#2634)', () => withHardEnds(async ({ hub, hardEnd, startAgain, store, saved, dir }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'row5-session')
+  sendTo(hub(), now, 'AB-2634-R5', receiver)
+  hardEnd()
+  // A hook of another session enrolls its mailbox while no board runs: it reads the store and writes it back.
+  await hookMailbox(dir, 500).turn('codex', 'row5-hook-session', 'CLI', Date.now())
+  assert.equal(store().mailboxes?.length, 1, 'the offline writer wrote the store')
+  assert.deepEqual(store().receivers, [receiver.id])
+  const before = Date.now()
+  startAgain()
+  const after = Date.now()
+  assertKept(saved('AB-2634-R5'), 'Check the build.', before, after)
+  assert.deepEqual(store().receivers ?? [], [])
+}))
+
+test('a message left by an idle exit is not given a new 10 minutes by a start 9 minutes later: still queued, refused 10 minutes after the goodbye (#2634, guard)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-idle-nine-'))
+  let hub = createMessaging(dir)
+  const store = () => JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8'))
+  try {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const now = Date.now()
+    const receiver = automaticReceiver(hub, now, 'idle-session')
+    sendTo(hub, now, 'AB-2634-IDLE', receiver)
+    // The idle exit: the receiver says goodbye (the stamp), then the board closes.
+    hub.act('disconnect', { connection: receiver.id, secret: receiver.secret, turn: 'session' }, now + 1)
+    hub.close()
+    t.mock.timers.tick(9 * 60_000)
+    hub = createMessaging(dir)
+    const kept = store().messages.find(one => one.id === 'AB-2634-IDLE')
+    assert.deepEqual([kept.status, kept.error, kept.text, kept.leftAt], ['queued', '', 'Check the build.', now + 1])
+    assert.equal(hub.snapshot(now + 1 + 10 * 60_000 - 1).messages.find(one => one.id === 'AB-2634-IDLE').status, 'queued')
+    const refused = hub.snapshot(now + 1 + 10 * 60_000).messages.find(one => one.id === 'AB-2634-IDLE')
+    assert.deepEqual([refused.status, refused.error], ['rejected', 'DISCONNECTED'])
+  } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a message kept by a start after a hard end is still refused 10 minutes after that start when the board is killed again and starts again, not kept for ever (#2634)', t => withHardEnds(({ hub, hardEnd, startAgain, saved }) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'twice-killed')
+  sendTo(hub(), now, 'AB-2634-TWICE', receiver)
+  hardEnd()
+  startAgain()
+  const first = Date.now()
+  assert.deepEqual([saved('AB-2634-TWICE').status, saved('AB-2634-TWICE').leftAt], ['queued', first])
+  // Killed again 9 minutes later with no receiver back, then started again: the 10 minutes still run from the first start.
+  t.mock.timers.tick(9 * 60_000)
+  hardEnd()
+  startAgain()
+  assert.deepEqual([saved('AB-2634-TWICE').status, saved('AB-2634-TWICE').text, saved('AB-2634-TWICE').leftAt], ['queued', 'Check the build.', first])
+  assert.equal(hub().snapshot(first + 10 * 60_000 - 1).messages.find(one => one.id === 'AB-2634-TWICE').status, 'queued')
+  const refused = hub().snapshot(first + 10 * 60_000).messages.find(one => one.id === 'AB-2634-TWICE')
+  assert.deepEqual([refused.status, refused.error], ['rejected', 'DISCONNECTED'])
+}))
+
+// What these two rows check is the saved list after the transition, not that it is one write (#2645 carries the one-write and crash cases).
+test('a lease that ran out leaves the receiver\'s id off the saved receivers list, and its queued message stamped (#2634)', () => withHardEnds(({ hub, store, saved }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'lapse-session')
+  sendTo(hub(), now, 'AB-2634-LAPSE', receiver)
+  assert.deepEqual(store().receivers, [receiver.id])
+  assert.deepEqual(hub().snapshot(now + 60_000).connections, [])
+  assert.deepEqual(store().receivers ?? [], [])
+  assert.deepEqual([saved('AB-2634-LAPSE').status, typeof saved('AB-2634-LAPSE').leftAt], ['queued', 'number'])
+}))
+
+test('a credential replacement leaves the old id off the saved receivers list and the new one on it (#2634)', () => withHardEnds(({ hub, store }) => {
+  const now = Date.now()
+  const old = automaticReceiver(hub(), now, 'replace-session')
+  assert.deepEqual(store().receivers, [old.id])
+  const next = automaticReceiver(hub(), now + 1, 'replace-session', { connection: old.id, secret: old.secret })
+  assert.notEqual(next.id, old.id)
+  assert.deepEqual(store().receivers, [next.id])
+}))
+
+test('an expiry whose save fails keeps the connection and its id on the list, and the next request takes both off (#2634)', t => withHardEnds(({ hub, store, file }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'expiry-fail-session')
+  sendTo(hub(), now, 'AB-2634-EXPFAIL', receiver)
+  const before = readFileSync(file, 'utf8')
+  const realRename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to, ...rest) => {
+    if (String(to).endsWith('messages.json')) throw Object.assign(new Error('synthetic save failure'), { code: 'EIO' })
+    return realRename(from, to, ...rest)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.throws(() => hub().snapshot(now + 60_000), /synthetic save failure/)
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
+  assert.equal(readFileSync(file, 'utf8'), before)
+  assert.deepEqual(store().receivers, [receiver.id])
+  assert.deepEqual(hub().snapshot(now + 60_001).connections, [])
+  assert.deepEqual(store().receivers ?? [], [])
+}))
+
+// A board killed the hard way: SIGKILL, and on Windows `taskkill /F`, which gives the process no chance to write anything.
+const killHard = board => {
+  if (process.platform === 'win32') execFileSync('taskkill', ['/F', '/PID', String(board.pid)], { stdio: 'ignore' })
+  else board.kill('SIGKILL')
+}
+
+test('a served board killed hard keeps an automatic receiver\'s queued message with its text, stamped at the next start (#2634)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-kill-hard-'))
+  const messagesDir = join(dir, 'messages')
+  const args = ['--messages-dir', messagesDir]
+  const id = 'AB-2634-KILL'
+  let board
+  try {
+    board = await start(dir, '', args)
+    transportRow(dir, 'fixture', 'kill-session')
+    const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'kill-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
+    assert.equal((await board.call('/api/messages/send', { id, target: receiver.id, turn: 'session', text: 'Check the build.' })).status, 200)
+    // The receiver says no goodbye and nothing signals the board: the process is simply gone.
+    killHard(board)
+    await board.exited
+    // The launcher that restarts a page in real use clears the dead page's address file first; this test starts the page itself.
+    for (const name of readdirSync(runtimeFolder(join(dir, 'runtime')))) if (/^agent-board-.*\.json$/.test(name)) rmSync(join(runtimeFolder(join(dir, 'runtime')), name), { force: true })
+    const before = Date.now()
+    board = await start(dir, '', args)
+    const after = Date.now()
+    assertKept(storedMessages(messagesDir).find(one => one.id === id), 'Check the build.', before, after)
+    assert.deepEqual(JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).receivers ?? [], [])
+  } finally {
+    await board?.close().catch(() => undefined)
+    await removeKilledPageFolder(dir)
+  }
+})
+
+
+const storedMessages = messagesDir => { const text = readFileSyncSafe(join(messagesDir, 'messages.json')); return text === null ? [] : JSON.parse(text).messages }
+
+test('a message accepted on a connection that is not an automatic receiver\'s keeps its ACK time from the next start, so an ACK 31 minutes after the close is taken (#2634)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-ack-time-'))
+  let hub = createMessaging(dir)
+  try {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const now = Date.now()
+    const plain = hub.act('register', { agent: 'codex', session: 'ack-session', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+    hub.act('send', { id: 'AB-2634-ACK', target: plain.id, turn: 'turn1', text: 'Check the build.' }, now)
+    const [claim] = hub.act('poll', { connection: plain.id, secret: plain.secret, turn: 'turn1' }, now + 1).messages
+    hub.act('receipt', { connection: plain.id, secret: plain.secret, id: 'AB-2634-ACK', nonce: claim.nonce, status: 'accepted' }, now + 2)
+    // The store closes with the connection still live; the next start is 31 minutes later.
+    hub.close()
+    t.mock.timers.tick(31 * 60 * 1000)
+    hub = createMessaging(dir)
+    const later = Date.now()
+    assert.deepEqual([m5aOf(hub, later, 'AB-2634-ACK')?.status, m5aOf(hub, later, 'AB-2634-ACK')?.error], ['accepted', 'DISCONNECTED'])
+    const resumed = hub.act('register', { agent: 'codex', session: 'ack-session', surface: SURFACE_IDS.cli, turn: 'turn2' }, later)
+    assert.deepEqual(hub.act('receipt', { connection: resumed.id, secret: resumed.secret, id: 'AB-2634-ACK', nonce: claim.nonce, status: 'acknowledged', reply: 'ACK ' + claim.nonce }, later + 1), { ok: true })
+    assert.equal(m5aOf(hub, later + 2, 'AB-2634-ACK')?.status, 'acknowledged')
+  } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a message queued on a connection that is not an automatic receiver\'s is refused as DISCONNECTED at the next start (#2634)', () => startHub((hub, reopen, saved) => {
+  const now = Date.now()
+  const plain = hub().act('register', { agent: 'codex', session: 'plain-queued', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+  hub().act('send', { id: 'AB-2634-PLAIN', target: plain.id, turn: 'turn1', text: 'Run the tests.' }, now)
+  reopen()
+  assert.deepEqual([saved('AB-2634-PLAIN').status, saved('AB-2634-PLAIN').error, saved('AB-2634-PLAIN').text, saved('AB-2634-PLAIN').leftAt], ['rejected', 'DISCONNECTED', '', undefined])
+}))
+
+test('an old store with no receivers field and an unstamped queued message is refused as DISCONNECTED at the next start, as on main (#2634, guard)', () => withHardEnds(({ hub, hardEnd, startAgain, store, saved, file }) => {
+  const now = Date.now()
+  const receiver = automaticReceiver(hub(), now, 'old-session')
+  sendTo(hub(), now, 'AB-2634-OLD', receiver)
+  hardEnd()
+  // The store as a board without the list wrote it.
+  const { receivers: _receivers, ...old } = store()
+  writeFileSync(file, JSON.stringify(old))
+  startAgain()
+  assert.deepEqual([saved('AB-2634-OLD').status, saved('AB-2634-OLD').error, saved('AB-2634-OLD').text, saved('AB-2634-OLD').leftAt], ['rejected', 'DISCONNECTED', '', undefined])
+}))
+
+test('a second start right after a first changes nothing in the store (#2634, guard)', () => withHardEnds(({ hub, hardEnd, startAgain, file }) => {
+  const now = Date.now()
+  // A message accepted on an automatic receiver, one queued on a connection that is not one, and a claim of the receiver's in doubt.
+  const receiver = automaticReceiver(hub(), now, 'twice-session', { marksStart: true })
+  sendTo(hub(), now, 'AB-2634-TWICE-1', receiver)
+  const [claim] = m5aPoll(hub(), receiver, now + 1)
+  hub().act('receipt', { connection: receiver.id, secret: receiver.secret, id: claim.id, nonce: claim.nonce, status: 'starting' }, now + 2)
+  hub().act('receipt', { connection: receiver.id, secret: receiver.secret, id: claim.id, nonce: claim.nonce, status: 'accepted' }, now + 3)
+  // A claim another receiver said starting for and nobody accepted yet.
+  const started = automaticReceiver(hub(), now, 'twice-started', { marksStart: true })
+  sendTo(hub(), now, 'AB-2634-TWICE-3', started)
+  const [held] = m5aPoll(hub(), started, now + 1)
+  hub().act('receipt', { connection: started.id, secret: started.secret, id: held.id, nonce: held.nonce, status: 'starting' }, now + 2)
+  const plain = hub().act('register', { agent: 'codex', session: 'twice-plain', surface: SURFACE_IDS.cli, turn: 'turn1' }, now)
+  hub().act('send', { id: 'AB-2634-TWICE-2', target: plain.id, turn: 'turn1', text: 'Run the tests.' }, now)
+  hardEnd()
+  startAgain()
+  const first = readFileSync(file, 'utf8')
+  hub().close()
+  startAgain()
+  assert.equal(readFileSync(file, 'utf8'), first)
+}))

@@ -26,16 +26,19 @@ import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings 
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
 import type { BarStyle } from '../hooks/progress-bar'
-import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeTask, setManualStep } from '../hooks/blocks'
+import { archivableAsking, blockHeading, countManualDone, isBlockArchivable, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
+import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, undoneNotesOf } from '../hooks/archived-block'
+import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
-import type { ProgressProject } from '../types'
-import { boardVersion, startServer } from './board-serve'
-import { moveLockAside, readQueuedMessaging } from './board-messaging'
+import type { ProgressProject, ProgressTask } from '../types'
+import { boardVersion, startServer, updateLineFor } from './board-serve'
+import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
+import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
-import { readSettings, settingsLockName, updateSettings } from './settings-file'
+import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
@@ -60,6 +63,9 @@ import { doneSettle, idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
+import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
+import * as nodeFs from 'node:fs'
+import * as nodePath from 'node:path'
 import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
@@ -67,10 +73,10 @@ import { RELEASED } from '../hooks/released'
 import type { AnswerRoute, BoardAction, BoardState, PendingTurn } from '../hooks/board'
 import { inboxTime, LOG_TAIL, isInboxFile, keepInboxDone } from '../hooks/inbox'
 import { oldMonthFiles, OLD_MONTHS_FOLDER } from '../hooks/old-months'
-import { appendJournal, archivePath, countDay, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
+import { appendJournal, archivePath, countDay, dropArchiveEntries, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
 import type { PendingArchiveRecord } from '../hooks/journal'
 import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, storageDetails } from '../hooks/retention'
-import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
+import { isTaskComplete, parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
 import { foldRuns } from '../hooks/runs'
 import { qrModules, qrText } from '../hooks/qr'
 import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../hooks/strings'
@@ -79,7 +85,7 @@ import type { TaskRef, View } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
 import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, resolvedQuestionsToRetire, runQuestionsClosed } from '../hooks/questions'
 import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from '../hooks/questions'
-import { sha256 } from '../hooks/sha256'
+import { sha256, useSha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
 import { runMarked } from '../hooks/codex'
@@ -97,6 +103,9 @@ import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
 import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
+// Node's own SHA-256 gives the same hashes as the module's loop, faster on a task's long notes (#2656).
+useSha256(text => createHash('sha256').update(text, 'utf8').digest('hex'))
+
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
 
@@ -108,7 +117,7 @@ const BOOL_FLAGS = new Set([
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '--version-check', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -381,21 +390,88 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
   return appendJournal(text, doneBlockLines(doneProjects, text, now, staleTimeoutMs(), gone), s)
 }
 
-// An interactive board also saves those lines to the month's journal, which the weekly report reads.
+// An interactive board also saves those lines to the month's journal, which the weekly report reads. A line a read found stays
+// queued until it is saved: the next read saves it even when a newer report has replaced the finished block it came from
+// (#2537), and a line another writer saved meanwhile is not added twice.
 let doneSaveError: BoardFileError | null = null
+const unsavedDone = new Map<string, { now: number; lines: string[] }>()
+// A save that keeps failing queues a new line for every distinct task the reads find, and a long run of failures must not grow
+// memory without end. Only after a failed save, and only queued lines whose block is no longer in the progress file, are capped:
+// past this many lines per file the oldest are let go. A line whose finished block is still in the file, of any day, is never let
+// go, because the file bounds those; the queue keeps one line per task and day, so a block reported again adds none.
+// The lines let go are kept, bounded, in droppedDone until the journal holds them, so the warning counts only tasks still missing.
+const MAX_UNSAVED_DONE_LINES = 200
+const droppedDone = new Map<string, { now: number; lines: string[]; isMore: boolean }>()
+const journalKey = (entry: { at: string; project: string; task: string }): string => `${entry.at}\n${entry.project}\n${entry.task}`
+const firstPerKey = (lines: readonly string[]): string[] => {
+  const seen = new Set<string>()
+  return lines.filter(line => {
+    const [entry] = parseJournal(line)
+    if (entry === undefined || seen.has(journalKey(entry))) return false
+    seen.add(journalKey(entry))
+    return true
+  })
+}
+const unwrittenDoneLines = (lines: readonly string[], journal: string): string[] => {
+  const written = new Set(parseJournal(journal).map(journalKey))
+  return lines.filter(line => {
+    const [entry] = parseJournal(line)
+    if (entry === undefined || written.has(journalKey(entry))) return false
+    written.add(journalKey(entry))
+    return true
+  })
+}
 const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
-  const staleMs = staleTimeoutMs()
   const file = journalPath(path, now)
+  let found: string[] = []
   try {
     doneSaveError = null
-    if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
-    rewrite(partOf(file), past => {
-      const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
-      return missing.length === 0 ? null : appendJournal(past, missing, s)
-    })
+    let journal = ''
+    let unread: unknown = null
+    try { journal = journalRaw(now) } catch (error) { unread = error }
+    found = doneBlockLines(projects, journal, now, staleTimeoutMs(), gone)
+    if (found.length > 0) unsavedDone.set(file, { now, lines: firstPerKey([...(unsavedDone.get(file)?.lines ?? []), ...found]) })
+    if (unread !== null) throw unread
+    for (const [target, held] of [...unsavedDone]) {
+      rewrite(partOf(target), past => {
+        const missing = unwrittenDoneLines(held.lines, `${journalRaw(held.now)}\n${past}`)
+        return missing.length === 0 ? null : appendJournal(past, missing, s)
+      })
+      unsavedDone.delete(target)
+    }
+    for (const [target, lost] of [...droppedDone]) {
+      const lines = unwrittenDoneLines(lost.lines, journalRaw(lost.now))
+      if (lines.length === 0 && !lost.isMore) droppedDone.delete(target)
+      else droppedDone.set(target, { ...lost, lines })
+    }
   } catch (error) {
-    // The board still counts the task through journalToday and tries again on the next read; the warning says the history is not saved.
+    // The board still counts the task through journalToday and tries again on the next read, with the lines it found kept; the warning says the history is not saved.
     doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
+    // Every month's queue is capped, not only this month's: the save that failed can be the retry of an earlier month's journal.
+    // A line is held while its finished block is still in the file, whatever day it finished: a read finds only today's (#2537).
+    // Its key is built the way the line is, so a name the journal rewrites still matches.
+    const present = new Set<string>()
+    for (const project of projects) {
+      for (const task of project.tasks) {
+        const updated = task.auto?.state === 'done' ? task.auto.updated : undefined
+        if (updated === undefined || !Number.isFinite(updated) || updated <= 0 || updated > now) continue
+        const [entry] = parseJournal(journalLine({ project: project.name || s.uncategorized, task: task.title || s.unnamed, step: '-' }, updated, s))
+        if (entry !== undefined) present.add(journalKey(entry))
+      }
+    }
+    const isHeld = (line: string): boolean => {
+      const [entry] = parseJournal(line)
+      return entry !== undefined && present.has(journalKey(entry))
+    }
+    for (const [target, held] of [...unsavedDone]) {
+      const old = held.lines.filter(line => !isHeld(line))
+      if (old.length <= MAX_UNSAVED_DONE_LINES) continue
+      const out = new Set(old.slice(0, old.length - MAX_UNSAVED_DONE_LINES))
+      unsavedDone.set(target, { now: held.now, lines: held.lines.filter(line => !out.has(line)) })
+      const past = droppedDone.get(target)
+      const all = [...new Set([...(past?.lines ?? []), ...out])]
+      droppedDone.set(target, { now: held.now, lines: all.slice(-MAX_UNSAVED_DONE_LINES), isMore: (past?.isMore ?? false) || all.length > MAX_UNSAVED_DONE_LINES })
+    }
   }
 }
 
@@ -682,6 +758,11 @@ const pendingQuestionCaptures = new Map<string, QuestionCapture>()
 // ~2 ms here and ~50 ms there.
 const QUESTION_CAPTURE_FLUSH_PER_TICK = 5
 const QUESTION_CAPTURE_LOCK_RETRY_MS = 100
+// A lock that stays busy is asked again after twice the last wait, up to this one, so a page whose lock is stuck does
+// not wake ten times a second for as long as it lives (#2625). Kept small: a queued capture can be the only copy of a
+// record a stale replay dropped (#921). A tick that lands a file, or an empty queue, starts the wait over.
+const QUESTION_CAPTURE_LOCK_RETRY_MAX_MS = 2000
+let questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
 let questionCaptureFlushScheduled = false
 let questionCaptureRetryTimer: ReturnType<typeof setTimeout> | null = null
 let loggedCaptureLockBusy = false
@@ -692,10 +773,12 @@ const clearQuestionCaptureRetry = (): void => {
 }
 const scheduleQuestionCaptureRetry = (): void => {
   if (questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
+  const wait = questionCaptureRetryMs
+  questionCaptureRetryMs = Math.min(wait * 2, QUESTION_CAPTURE_LOCK_RETRY_MAX_MS)
   const timer = setTimeout(() => {
     questionCaptureRetryTimer = null
     flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
-  }, QUESTION_CAPTURE_LOCK_RETRY_MS)
+  }, wait)
   timer.unref()
   questionCaptureRetryTimer = timer
 }
@@ -734,7 +817,8 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let landed = 0
   let hitLockBusy = false
   const bounds = isBackground ? { waitMs: 0 } : {}
-  for (const [key, capture] of [...pendingQuestionCaptures]) {
+  // The queue is walked in place: a blocked tick reads its first entry and stops, so it never copies a queue of hundreds (#2625).
+  for (const [key, capture] of pendingQuestionCaptures) {
     if (attempted >= budget) break
     attempted += 1
     try {
@@ -755,6 +839,7 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
     pendingQuestionCaptures.delete(key)
     landed += 1
   }
+  if (landed > 0 || pendingQuestionCaptures.size === 0) questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
   if (pendingQuestionCaptures.size === 0) {
     clearQuestionCaptureRetry()
     loggedCaptureLockBusy = false
@@ -779,16 +864,34 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
 const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
-  const text = questionProofJson(kind, hash)
+  // The proof is finished in a temporary file and linked onto its name, which never replaces a file already there, so
+  // no reader sees half a proof. A name that is taken holds a whole proof, which stays as it is, or a copy a crash cut
+  // short, which the finished one replaces (#2625). The caller holds the question files lock. A refused link is not
+  // sent to the move program: the proof stays pending and the next view tries again. The temp name ends in .tmp and
+  // is shorter than the proof's, so no proof or capture reader takes it for a file of its own.
   let isWritten = false
+  const temp = `${path.replace(/\.md$/i, '')}-questions-proof.${process.pid}-${randomUUID()}.tmp`
   try {
-    const fd = openSync(file, 'wx', 0o600)
-    try { writeFileSync(fd, text) } finally { closeSync(fd) }
-    writes += 1
-    isWritten = true
+    const fd = openSync(temp, 'wx', 0o600)
+    try { writeFileSync(fd, questionProofJson(kind, hash)) } finally { closeSync(fd) }
+    try {
+      linkSync(temp, file)
+      isWritten = true
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code
+      if (code !== 'EEXIST') {
+        // A volume without hard links cannot link at all (Windows reports EPERM); there a free name takes the temp file by rename. A folder that refuses changes refuses the rename too, and the proof stays pending.
+        if (code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EPERM') throw error
+        if (lstatSync(file, { throwIfNoEntry: false }) === undefined) { renameSync(temp, file); isWritten = true }
+      }
+      if (!isWritten && !isQuestionProof(read(file), kind, hash)) { renameSync(temp, file); isWritten = true }
+    }
+    if (isWritten) writes += 1
   } catch (error) {
-    if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
+    try { unlinkSync(temp) } catch {}
+    throw fileError(file, error)
   }
+  try { unlinkSync(temp) } catch {}
   const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })
   rememberOwnWrite(file, stamp)
@@ -1007,6 +1110,11 @@ const readBoardView = (source: string, now: number) => {
       }
     }
   }
+  // A writer that kept nothing this time says so: with no page open, the only copy of a question may be a report the next
+  // one replaces, so the server reads again rather than count this read as kept (#2529). So does one that read progress.md
+  // before it had held still for a second, the first read after a start included: only a settled read retires a question
+  // that left the board, and the same words asked later would otherwise be taken for the old, perhaps hidden, one.
+  const isUnsaved = isQuestionWriter && (questions === null || (stat !== '' && projects.length > 0 && !isSettled))
   questions ??= observeWriterQuestions(lastQuestions, projects, null, answered, now, isSettled, 'preview', previewProofs ?? undefined, turns, [], frozen).ledger
   // A record that left the ledger while its capture is still pending (retired
   // in a later pass) stays visible until the flush lands, as a synchronous
@@ -1021,7 +1129,7 @@ const readBoardView = (source: string, now: number) => {
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
   if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some(one => one.isMore))] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
@@ -1032,13 +1140,17 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(isUnsaved ? { isUnsaved: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
   isViewQuestionRead = true
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
 }
+
+// The text the board was last drawn from: the read a press's fingerprints were checked against (#2499). The page answers a
+// press, and the terminal board a key, from a view drawn just before it; with none drawn yet, the file as it is now.
+const drawnText = (): string => progressProjectCache?.source ?? read(path)
 
 // The board as it is now. Only the page server's poll (`isPoll`) reads what idleReads kept (#254):
 // a press, a send or a lookup that decides one reads the files fresh.
@@ -1079,12 +1191,12 @@ const barStyleNow = (): BarStyle => barStyleOf(settingsNow())
 // file exists but does not read as a JSON object, 'unsafe' when it is a link or a non-regular file: it is
 // left as it is either way. A read or write error throws.
 type SaveResult = ReturnType<typeof updateSettings>
-const saveSettings = (patch: Record<string, unknown>): SaveResult => {
+const saveSettings = (patch: Record<string, unknown>, isBlankRefused = false): SaveResult => {
   const file = settingsPath(path)
   // The change is worked out from the file as it is when written, so a save made meanwhile is kept (#1276).
   // A failed read or write names the file on the page.
   let saved: ReturnType<typeof updateSettings>
-  try { saved = updateSettings(file, text => withBoardSettings(text, patch)) } catch (error) { throw fileError(file, error) }
+  try { saved = updateSettings(file, text => withBoardSettings(text, patch, isBlankRefused)) } catch (error) { throw fileError(file, error) }
   if (saved.result === 'ok') settingsKept = { text: saved.text ?? null, at: Date.now() }
   return saved
 }
@@ -1276,6 +1388,12 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       isOwned = true
       closeSync(fd)
       writeFileSync(temp, after)
+      // The ledger is flushed before it is placed, so a power loss cannot leave an empty or partial file under its name;
+      // a flush that fails leaves the old ledger as it is (#2628). progress.md is not flushed. It comes before the
+      // chmod, since a read-only mode would refuse the flush's own open. Not in the page server (`--serve-child`, the
+      // only process that runs startServer): it answers every message on this event loop, and a flush there would hold
+      // them all while the disk answers; its ledger write stays as main's until #2628 flushes it off the loop.
+      if (isLedger && !args.includes('--serve-child')) flushFile(temp)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
@@ -1604,6 +1722,15 @@ const isSymlinkOrNonRegular = (file: string): boolean => {
 // the same entry text, and both leave (#231).
 type ArchiveCapture = { before: string; after: string; span?: BlockSpan; spans?: readonly BlockSpan[]; archiveFile?: string; archiveAfter?: string; entries: string[] }
 
+// The entries a press appended on its earlier tries (`written`) that this try no longer takes: of each text, the copies the
+// press counts as archived beyond those this try takes, at most as many as it appended itself. An entry an interrupted
+// earlier save left (taken over from the pending note) stays where it is.
+const givenBack = (written: readonly string[], taken: readonly string[], counted: ReadonlyMap<string, number>): string[] =>
+  [...new Set(written)].flatMap(entry => {
+    const extra = Math.min(written.filter(one => one === entry).length, (counted.get(entry) ?? 0) - taken.filter(one => one === entry).length)
+    return extra > 0 ? Array.from({ length: extra }, () => entry) : []
+  })
+
 const archiveOut = (take: (text: string, isLast: boolean) => { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] } | null | typeof AGAIN, now: number, onReplaced?: () => void, onArchived?: (details: ArchiveCapture) => void): number | null => {
   const archived = new Map<string, number>()
   const pendingFile = pendingArchivePath(path)
@@ -1618,31 +1745,56 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
   let archiveAfter: string | undefined
   const writtenAll: string[] = []
   let lastCapture: ArchiveCapture | null = null
-  const wrote = rewrite(path, (text, isLast) => {
+  // The notes (#2548) this call has made for the blocks it takes out, and those of the try that stands: the ones that do not
+  // stand are taken out again, and all of them when the replace never happens.
+  const noted: NoteKey[] = []
+  let standing: NoteKey[] = []
+  // A press (an Archive or a bulk archive, which asks what it archived) is one transaction (#2499): the archive is written in
+  // one part for the whole press, a try that no longer takes a row gives back the entry an earlier try appended for it, and
+  // once the progress file is replaced the press takes nothing more. Tidy sweeps keep their retries as they were.
+  const isPress = onArchived !== undefined
+  let isReplaced = false
+  let pressPart: string | undefined
+  let wrote: string | null = null
+  try { wrote = rewrite(path, (text, isLast) => {
+    // Read back after the replace, another writer's file is that writer's: the press's write and its Undo stand as made.
+    if (isPress && isReplaced) return text
     didRemove = false
     lastCapture = null
     const currentBoardHash = createHash('sha256').update(text).digest('hex')
-    const taken = take(text, isLast)
-    if (taken === AGAIN) return AGAIN
-    if (taken === null) return text
+    const result = take(text, isLast)
+    if (result === AGAIN) return AGAIN
+    const taken: { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] } = result ?? { text, entries: [] }
+    // This press's own appends beyond what this try takes: their rows were edited or removed since an earlier try.
+    const dropped = isPress ? givenBack(writtenAll, taken.entries, archived) : []
     // Text changed with nothing to archive (a hidden date added to a finished step, #922).
-    if (taken.entries.length === 0) return taken.text
-    didRemove = true
-    const fresh = unwrittenEntries(taken.entries, archived)
+    if (taken.entries.length === 0 && dropped.length === 0) return result === null ? text : taken.text
+    didRemove = taken.entries.length > 0
+    const counted = new Map(archived)
+    for (const entry of dropped) counted.set(entry, (counted.get(entry) ?? 0) - 1)
+    for (const [entry, count] of counted) if (count <= 0) counted.delete(entry)
+    const fresh = unwrittenEntries(taken.entries, counted)
     let batchMissing: string[] = []
-    if (fresh.length > 0 || archived.size > 0) {
+    if (fresh.length > 0 || counted.size > 0 || dropped.length > 0) {
       const month = archivePath(path, now)
-      const part = partOf(month)
+      const part = isPress ? (pressPart ??= partOf(month)) : partOf(month)
       // Earlier parts of this month keep the copy-count baseline stable across part rotations.
       const earlier = monthParts(month, existsSync).filter(one => one !== part).map(read)
-      const kept = rewrite(part, past => {
+      const kept = rewrite(part, written => {
+        const past = dropped.length === 0 ? written : dropArchiveEntries(written, dropped, s.archiveTitle)
         // A previous process may have saved the archive but failed to remove the task.
-        const planned = nextPendingArchive([past, ...earlier], fresh, archived, pending, currentBoardHash)
+        const planned = nextPendingArchive([past, ...earlier], fresh, counted, pending, currentBoardHash)
         archiveFile = part
         batchMissing = planned.missing
-        if (planned.missing.length === 0 && archived.size === 0) return past
+        if (planned.missing.length === 0 && counted.size === 0 && past === written) return past
         if (isSymlinkOrNonRegular(pendingFile)) {
           throw fileError(pendingFile, Object.assign(new Error('EEXIST: refusing to write symlinked or non-regular pending note'), { code: 'EEXIST' }))
+        }
+        // With every entry given back, no save of this press is pending any more.
+        if (planned.records.length === 0) {
+          try { if (isRegularFile(pendingFile)) unlinkSync(pendingFile) } catch (error) { throw fileError(part, error) }
+          pending = []
+          return past
         }
         const temp = `${pendingFile}.${process.pid}.${Date.now().toString(36)}.board-tmp`
         try {
@@ -1659,12 +1811,25 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
       })
       if (kept === null) return null
       archiveAfter = kept
+      for (const entry of dropped) writtenAll.splice(writtenAll.lastIndexOf(entry), 1)
+      archived.clear()
+      for (const [entry, count] of counted) archived.set(entry, count)
       writtenAll.push(...batchMissing)
       for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     }
-    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...writtenAll] }
+    // Noted where the archive entry is appended, before progress.md is replaced: the session's own write in between finds the
+    // block still there, and one after the replace finds its note (#2548). Made again on a retry, the note is the same.
+    standing = taken.entries.length > 0 ? archivedNotesOf(text, taken.text) : []
+    if (standing.length > 0) { editNotes(past => addNotes(past, standing, now)); noted.push(...standing) }
+    // Undo puts back the pass that is written: its rows, and the entries of exactly those rows.
+    if (taken.entries.length > 0) lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...taken.entries] }
     return taken.text
-  }, () => { onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
+  }, () => {
+    isReplaced = true
+    onReplaced?.()
+    if (lastCapture !== null) onArchived?.(lastCapture)
+  }) } catch (error) { dropNoted(noted); throw error }
+  dropNoted(wrote === null ? noted : noted.filter(note => !standing.some(one => sameBlock(one, note))))
 
   if (wrote !== null && didRemove && isRegularFile(pendingFile)) {
     try {
@@ -1678,6 +1843,14 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
 
   return wrote === null ? null : [...archived.values()].reduce((sum, one) => sum + one, 0)
 }
+
+// A change to the note file (#2548): read again and made over the newest text by `rewrite`, written whole by a rename, so a note the
+// pane saved meanwhile is kept. A file that cannot be read or is not a whole version-1 file is left as it is (`change` answers
+// null), and a failure here is never an error: the block only comes back, as it did before this fix.
+const editNotes = (change: (past: string) => string | null): void => {
+  try { rewrite(archivedNotesPath(path), past => change(past)) } catch {}
+}
+const dropNoted = (gone: readonly NoteKey[]): void => { if (gone.length > 0) editNotes(past => dropNotes(past, gone)) }
 
 // How long ago the hidden list was written; 0 when that cannot be told, so a list that is not
 // JSON counts as a write caught half-way and a press never writes over the marks in it.
@@ -1712,7 +1885,7 @@ const undoJournal = (added: Map<string, number>, journal: string, writesBefore: 
 }
 
 // Only the latest Confirm done or Archive press in this server process can be undone (#566).
-let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal' } | null = null
+let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal' | 'done'; label?: string } | null = null
 const undoProject = (text: string, project: string): string => project === s.uncategorized && sectionOfProject(seenOf(linesOf(text)), project) === null ? '' : project
 
 const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?: boolean } => {
@@ -1734,16 +1907,142 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
     })
     if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? s.undoChanged : s.boardWriteFailed }
   }
-  const failStage = (stage: 'archive' | 'journal') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
-  if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0) {
+  const failStage = (stage: 'archive' | 'journal' | 'done') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
+  // The archive step is one write for the whole press. Once the file is replaced it is done, even if reading it back failed:
+  // a retry never takes the entries out a second time.
+  if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0 && entry.stage !== 'done') {
+    let isReplaced = false
     try {
-      if (rewrite(record.archiveFile, past => { const c = applyArchiveUndo(past, record, s.archiveTitle); return c.ok ? c.text : null }) === null) return failStage('archive')
-    } catch { return failStage('archive') }
+      if (rewrite(record.archiveFile, past => { const c = applyArchiveUndo(past, record, s.archiveTitle); return c.ok ? c.text : null }, () => { isReplaced = true }) === null && !isReplaced) return failStage('archive')
+    } catch { return failStage(isReplaced ? 'done' : 'archive') }
   } else if (record.kind === 'done' && record.journalFile !== undefined && record.journalLines.length > 0) {
     try { undoJournal(new Map(record.journalLines), record.journalFile, writes) } catch { return failStage('journal') }
   }
+  // The undone block is on the board again: the session's write of it is a write like any other.
+  if (record.kind === 'archive') dropNoted(undoneNotesOf(record))
   try { view() } catch {}
-  return { ok: true, note: s.undoneOne(record.title) }
+  return { ok: true, note: s.undoneOne(entry.label ?? record.title) }
+}
+
+// The rows a Done section shows, taken in one press (#2499): every row was resolved against one view of the board, they
+// are looked up together in the file, and the progress file and the archive are each written once. One Undo record keeps
+// the whole press, and one archive step takes its entries back out. A row that stays is named; if the progress file was
+// replaced but could not be read back, the rows still count as moved and the Undo is kept.
+type ArchiveAsk = Extract<BoardAction, { type: 'archive' }>
+// The task a row's reference names (review of #2512): a hand-kept namesake at another line of the project is not this row, so
+// its questions neither hold this row back nor count as this row's.
+const rowTasks = (projects: readonly ProgressProject[], ref: TaskRef): ProgressTask[] => {
+  const tasks = refTasks(projects, ref)
+  if (ref.session !== null || tasks.length < 2) return tasks
+  return tasks.filter(task => task.line === ref.line)
+}
+// What the press found in the file it took from (#2539): `moved` the tasks that left (a block takes every task written in it,
+// not only the row pressed), `along` those of them that no row of the press named, `why` a row that stays because it is
+// written inside a session's block, and `swept` a row that left with such a block.
+type ManyPass = {
+  taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }>
+  moved: number; along: Array<{ title: string; isOpen: boolean }>; why: Map<ArchiveAsk, string>; swept: ArchiveAsk[]
+}
+// The tasks a press took out of `text`, and why a row it could not take stays (#2539). A session's block takes every task
+// written in it with the row that names it, so those leave too: they are counted, and one that is still open is named. A
+// row for a task written inside a block (a hand-kept task between its markers) cannot leave alone: it moved if its block did,
+// else it stays with its block, whose state tells why.
+const whereTasksWent = (text: string, current: readonly ProgressProject[], got: { spans: readonly BlockSpan[]; missed: readonly TaskRef[]; pressed: readonly number[] }, eligible: readonly ArchiveAsk[], now: number, gone: ReadonlySet<string>): Pick<ManyPass, 'moved' | 'along' | 'why' | 'swept'> => {
+  const tasks = current.flatMap(project => project.tasks)
+  const inside = (spans: readonly BlockSpan[], line: number): boolean => spans.some(span => line >= span.start && line <= span.end)
+  const leaving = tasks.filter(task => inside(got.spans, task.line))
+  // A row of the press names its own span's first task (takeTasks says which); every other task that left went along.
+  const along = leaving.filter(task => !got.pressed.includes(task.line)).map(task => ({ title: task.title, isOpen: !isTaskComplete(task) }))
+  const blocks = scanBlocks(linesOf(text))
+  const seen = seenOf(linesOf(text))
+  const why = new Map<ArchiveAsk, string>()
+  const swept: ArchiveAsk[] = []
+  for (const action of eligible.filter(one => got.missed.includes(one.ref))) {
+    if (action.ref.session !== null) continue
+    const task = rowTasks(current, action.ref)[0]
+    if (task === undefined) continue
+    if (inside(got.spans, task.line)) { swept.push(action); continue }
+    const block = blocks.find(one => task.line >= one.start && task.line <= one.end)
+    // The block is live only when archiving its own row would be refused too: the check takeTask makes.
+    if (block !== undefined) why.set(action, isBlockArchivable(text, block, blockHeading(seen, block), true, now, lastSeen, staleTimeoutMs(), gone) ? s.archiveInBlock : s.archiveInLiveBlock)
+  }
+  return { moved: leaving.length, along, why, swept }
+}
+const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
+  // The last Undo is replaced only when this press writes: a press that finds its rows gone (a second press of the same
+  // icon) leaves the first press's Undo as it was (#2552).
+  const now = Date.now()
+  const stayed = refusals.map(one => s.archiveRowStayed(one.title, one.note))
+  if (actions.length === 0) return { ok: false, note: stayed.length > 0 ? stayed.join(' ') : s.archiveGone }
+  // Each row as the page drew it, from the read its fingerprint was checked against: the press takes that text or nothing (#2499).
+  const drawnSource = drawnText()
+  const drawnGone = goneBlocksOf(parseProgress(drawnSource))
+  const drawn = new Map<TaskRef, string>()
+  for (const action of actions) {
+    const one = rowText(drawnSource, action.ref, now, s, lastSeen, staleTimeoutMs(), drawnGone)
+    if (one !== null) drawn.set(action.ref, one)
+  }
+  view()
+  const projects = parseProgress(read(path))
+  const ledger = readQuestions(questionsPath(path))
+  const eligible: ArchiveAsk[] = []
+  for (const action of actions) {
+    const hasQuestions = rowTasks(projects, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
+    if (hasQuestions && (ledger === null || !archiveQuestionsKept(projects, action.ref, ledger))) stayed.push(s.archiveRowStayed(action.title, s.questionRetentionFailed))
+    else eligible.push(action)
+  }
+  if (eligible.length === 0) return { ok: false, note: stayed.join(' ') }
+  const byRef = new Map(eligible.map(action => [action.ref, action] as const))
+  const rowsOf = (refs: readonly TaskRef[]): ArchiveAsk[] => refs.flatMap(ref => byRef.get(ref) ?? [])
+  // What the latest look at the file found, and the look of the one write the press made (#2499: one press, one write).
+  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [], moved: 0, along: [], why: new Map(), swept: [] }
+  let committed: { details: ArchiveCapture; pass: ManyPass } | null = null
+  let count: number | null = null
+  let failure: unknown = null
+  try {
+    count = archiveOut(text => {
+      const current = parseProgress(text)
+      let frozen: ReadonlySet<string> | null = null
+      const skip = (ref: TaskRef): boolean => {
+        const asking = rowTasks(current, ref).some(task => task.steps.some(step => step.status === 'waiting'))
+        frozen ??= cutOffScopes(current, cutOffSpans(text, isCutSettledAt(now)))
+        return asking && !keepAskedQuestions(current, ref, now, frozen)
+      }
+      const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
+      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible, now, goneBlocksOf(current)) }
+      return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
+    }, now, undefined, details => { lastUndo = null; committed = { details, pass } })
+  } catch (error) {
+    failure = error
+  }
+  const wrote = committed as { details: ArchiveCapture; pass: ManyPass } | null
+  const named = (one: ManyPass): string[] => [
+    ...one.retention.map(action => s.archiveRowStayed(action.title, s.questionRetentionFailed)),
+    ...one.missed.filter(action => !one.swept.includes(action)).map(action => s.archiveRowStayed(action.title, one.why.get(action) ?? s.archiveGone)),
+  ]
+  if (wrote === null) {
+    if (failure !== null) throw failure
+    if (count === null) return { ok: false, note: s.boardWriteFailed }
+    return { ok: false, note: [...stayed, ...named(pass)].join(' ') }
+  }
+  // Undo puts back the pass that was written: its rows, their spans and owners, and their entries.
+  const { details, pass: took } = wrote
+  const opened = took.along.filter(one => one.isOpen).map(one => one.title)
+  const note = [s.tidyMoved(Math.max(took.moved, took.taken.length)), ...(opened.length > 0 ? [s.archiveAlongOpen(opened)] : []), ...stayed, ...named(took)].join(' ')
+  try { trimQuestionFiles(now) } catch {}
+  const { before, after, spans, archiveFile, archiveAfter, entries } = details
+  const first = took.owners[0]
+  if (spans === undefined || spans.length === 0 || first === undefined || took.taken[0] === undefined) return { ok: true, note }
+  const record = recordUndo(before, after, {
+    kind: 'archive', title: first.title, project: undoProject(before, took.taken[0].ref.project), session: first.session, start: spans[0]!.start, end: first.last ?? spans[0]!.end,
+    ...(spans.length > 1 ? { spans, owners: took.owners } : {}),
+    ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), archiveEntries: entries,
+  })
+  // The restore line names every task the Undo brings back, the ones that went along with their session too (#2578).
+  const titles = [...new Set([...took.taken.map(action => action.title), ...took.along.map(one => one.title)])]
+  const token = randomUUID()
+  lastUndo = { token, record, label: titles.join(', ') }
+  return { ok: true, note, canUndo: true, undoToken: token }
 }
 
 // What a key's action does to the files, and the line the board shows after it.
@@ -1845,6 +2144,10 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     return done(s.boardTicked(action.ref.step))
   }
   if (action.type === 'archive') {
+    // The task as the board drew it, from the read the press was checked against: the press takes that text or nothing (#2499).
+    const drawnSource = drawnText()
+    const drawn = rowText(drawnSource, action.ref, now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(parseProgress(drawnSource)))
+    if (drawn === null) return s.archiveGone
     view()
     const projects = parseProgress(read(path))
     const ledger = readQuestions(questionsPath(path))
@@ -1860,7 +2163,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
         return { text, entries: [] }
       }
       const gone = goneBlocksOf(current)
-      return takeTask(text, action.ref, now, s, lastSeen, staleTimeoutMs(), gone)
+      return takeRow(text, action.ref, drawn, now, s, lastSeen, staleTimeoutMs(), gone)
     }, now, undefined, details => { captured = details })
     if (retentionFailed) return s.questionRetentionFailed
     if (count === null) return s.boardWriteFailed
@@ -2340,6 +2643,14 @@ const runtimeAddressFolder = (): string => {
   return runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
 }
 
+// The one line the daily check leaves for the terminal board (#1819): it only reads what the page server kept and never asks npm.
+const updateLine = (): string => {
+  try {
+    const latest = pendingUpdate(join(runtimeAddressFolder(), addressFileName(board(path))), [boardVersion, process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''].reduce((newest, one) => /^\d+\.\d+\.\d+$/.test(one) && isNewerVersion(one, newest) ? one : newest), () => versionCheckOffAt(settingsPath(path)))
+    return latest === undefined ? '' : `\n${updateLineFor(latest, s)}\n`
+  } catch { return '' }
+}
+
 // The running page, found without making its folder: the terminal board only looks for one.
 const runningAddress = async (): Promise<Running | null> => {
   const folder = runtimeAddressFolder()
@@ -2483,6 +2794,16 @@ const serveFile = (): string => {
   if (served !== undefined) return served
   const name = addressFileName(board(path))
   return (served = join(runFolder(name), name))
+}
+// The terminal board's own words when this board's queue of waiting hook events is filling or full (hooks/pending-queue.ts, #2622),
+// from the count alone: a full queue drops an event that comes in. Empty while the queue is short. The page does not show it yet.
+const queueLine = (): string => {
+  try {
+    const folder = nodePath.join(settingsDataDir(), 'pending'), isWindows = process.platform === 'win32'
+    const waiting = queuedNames(nodeFs, nodePath, folder, path, isWindows, PENDING_WARN).length
+    if (waiting < PENDING_WARN) return ''
+    return `\n${s.doctor.plain.queueFilling(waiting, PENDING_LIMIT)}${waiting >= PENDING_LIMIT ? `: ${s.doctor.plain.queueRefused}` : ''}\n`
+  } catch { return '' }
 }
 const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (hasAnyFlag(['--mcp', '--send']) ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))
 const settingsDataDir = (): string => {
@@ -2811,6 +3132,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
+      versionCheck: hasFlag('--version-check') && process.env.AGENT_BOARD_TEST_PID === undefined,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
@@ -2837,7 +3159,7 @@ const serveChild = (): void => {
       },
       get s() { return s },
       port: requestedPort,
-      ping: { path, built: built(), get lang() { return defaultLang() }, dataDirectory: settingsDataDir(), idleMs: idleMs(), staleMs: staleTimeoutMs(), allowResume: hasFlag('--allow-resume'), codexSend: isCodexSendOn(), noCodexSend: hasFlag('--no-codex-send'), messagesDirectory: messagesDirectory() },
+      ping: { path, built: built(), get lang() { return defaultLang() }, get shownLang() { return currentLang() }, dataDirectory: settingsDataDir(), idleMs: idleMs(), staleMs: staleTimeoutMs(), allowResume: hasFlag('--allow-resume'), codexSend: isCodexSendOn(), noCodexSend: hasFlag('--no-codex-send'), messagesDirectory: messagesDirectory() },
       // Every page request starts by reading the board.
       view: freshView,
       // An open board request is answered when progress.md or the hooks' inbox changes (#359).
@@ -2845,6 +3167,7 @@ const serveChild = (): void => {
       // The poll's second look at the inbox, after its view, reads what that view kept (#254).
       pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,
+      archiveMany,
       undo: undoLastPress,
       undoToken: () => lastUndo?.token ?? null,
       dropUndo: () => { lastUndo = null },
@@ -2857,6 +3180,9 @@ const serveChild = (): void => {
       // With no pick saved, the panel shows the setup language the board uses, not Automatic.
       language: () => settingsLangOf(settingsNow()) ?? langOf(BAKED.lang) ?? 'auto',
       setLanguage: saveLanguage,
+      // Read from the settings file each time it is asked, not from the copy the page's idle poll keeps (#1819).
+      isVersionCheckOff: () => versionCheckOffAt(settingsPath(path)),
+      setVersionCheck: isOn => saveSettings({ versionCheck: isOn }, true),
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
@@ -3000,6 +3326,16 @@ const keptPage = async (file: string): Promise<Running | null> => {
   return null
 }
 
+// Whether a running page shows the language this run would show, as the language resolves rather than as it was given (#2545).
+// A page has the language its copy's settings line holds (`lang`) unless it was started with `--lang` (`shownLang`); the Claude
+// Code plugin starts its page with `--lang` while setup's copy holds its own language in its settings line, so two copies of one
+// build can show the same language and still hold different lines. This run's own `--lang` stays no reason to replace a page
+// (#1831): its flag counts only as one more way to match. A page of a build before `shownLang` reports `lang` alone.
+const isLangKept = (answer: Record<string, unknown>): boolean => {
+  const wanted: unknown[] = [defaultLang(), currentLang()]
+  return [answer.lang, answer.shownLang].some(language => typeof language === 'string' && wanted.includes(language))
+}
+
 // The running page of this copy for this file, or null. Any other page found in the file (one
 // that no longer answers, or an older copy's) is let go, so a new one can write the file; but an
 // older copy's page that will not close (a reply is on its way) is kept, and `isKept` says so.
@@ -3022,6 +3358,10 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   // as gone and a second one starts.
   const first = await ping(running)
   const answer = first !== null && first !== 'silent' ? first : isRunning(running.pid) ? await ping(running, 5000) : first
+  // `stop` asks a running page to close itself once, in `stopBoard`. A page that is slow to
+  // answer is taken as it is here: `stays` would ask it to close, and `stopBoard` would ask a
+  // second time and then report the wrong outcome (#2470).
+  if (isStopping && answer === 'silent' && isRunning(running.pid)) return { page: running, isKept: true }
   // An idle preference must not close a page that may hold an unsent reply.
   const requestedStale = staleTimeoutMs()
   // A run that cannot read its own script cannot tell its build from the board's (#2141): an empty digest is never the
@@ -3030,7 +3370,7 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   if (built() === '' && answer !== null && (answer !== 'silent' || isRunning(running.pid))) return { page: running, isKept: true }
   // Send to Codex (#318): a plain command keeps a page whether its receiver is on or off, so `/agent-board` never ends a page the
   // person turned it off for; `--codex-send` asks for a page with it on, `--no-codex-send` for one with it off.
-  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && (isStopping || (built() !== '' && answer.built === built() && (!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
+  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && (isStopping || (built() !== '' && answer.built === built() && (!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || isLangKept(answer)) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
   if (await stays(running, serveFile(), isReplacing && replacementMove(running))) return { page: running, isKept: true }
   if (replaced !== undefined && answer !== null && answer !== 'silent' && answer.noCodexSend === true) replaced.isCodexSendOff = true
   return null
@@ -3233,7 +3573,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
       let url: string | null = null
       try {
         for (const name of [ready, err]) writeFileSync(name, '', { flag: 'wx', mode: 0o600 })
-        child = windowsStart(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', ...rest, ...codexSwitch(), '--ready-file', ready], { isHidden: true, env: childEnv, isPiped: true })
+        child = windowsStart(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', '--version-check', ...rest, ...codexSwitch(), '--ready-file', ready], { isHidden: true, env: childEnv, isPiped: true })
         child.stdout?.on('data', (chunk: Buffer) => {
           launcherOutput += chunk.toString('utf8')
           const found = /(?:^|\r?\n)([1-9][0-9]*)\r?\n/.exec(launcherOutput)
@@ -3272,7 +3612,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         for (const name of [ready, err]) { try { unlinkSync(name) } catch {} }
       }
     }
-    const child = startOwnAsync(script, ['--serve-child', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
+    const child = startOwnAsync(script, ['--serve-child', '--version-check', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-16_384) })
     // The child prints its address once it listens; it exits at once when it cannot.
@@ -3660,6 +4000,11 @@ const stopBoard = async (): Promise<void> => {
     return
   }
   if (await letGo(found.page, serveFile())) {
+    process.stdout.write(`${s.serveStopped}\n`)
+  } else if (!isRunning(found.page.pid)) {
+    // The page answered and then exited by itself before the close request reached it, so
+    // there is nothing left to stop (#2470).
+    unlinkIf(serveFile(), () => readRunning(serveFile())?.pid === found.page.pid)
     process.stdout.write(`${s.serveStopped}\n`)
   } else {
     process.stdout.write(`${s.serveNotStopped}\n`)
@@ -4254,6 +4599,11 @@ const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
       if (found.kind === 'unsafe') throw new Error()
       return found.kind === 'ok' ? found.text : null
     },
+    readLinked: file => {
+      const found = readRegularFile(file)
+      if (found.kind === 'unsafe') throw new Error()
+      return found.kind === 'ok' ? found.text : null
+    },
     mtime: file => optionalDoctorFile(() => {
       const stat = lstatSync(file)
       if (!stat.isFile()) throw new Error()
@@ -4262,6 +4612,10 @@ const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
     list: dir => optionalDoctorFile(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
   } }
 }
+
+// How long doctor waits for the open page's answer. The page answers at once when idle; a page that is starting, or
+// busy with a save that waits for the shared lock, can take a second or two, mostly on Windows (#2453).
+const DOCTOR_PING_MS = 2_000
 
 const hasStuckSharedLock = (): boolean => {
   try {
@@ -4315,16 +4669,27 @@ const doctor = async (): Promise<void> => {
     server: async () => {
       const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
-      const stamp = lstatSync(file)
+      // A page that is stopping removes its address file; one gone since the look above is no page.
+      const stamp = optionalDoctorFile(() => lstatSync(file))
+      if (stamp === null) return { state: 'absent' }
       // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
       if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
-      const running = parseRunning(read(file))
+      // readFileSync, not read: read() returns an empty text for a file that is gone (#2459).
+      const text = optionalDoctorFile(() => readFileSync(file, 'utf8'))
+      if (text === null) return { state: 'absent' }
+      const running = parseRunning(text)
       if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
-      const answer = await ping(running, 500)
-      if (answer === 'silent') return { state: lockContext.owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
+      const answer = await ping(running, DOCTOR_PING_MS)
+      if (answer === 'silent') {
+        const owner = lockContext.owner(running.pid)
+        return { state: owner === 'dead' ? 'gone' : owner === 'alive' ? 'busy' : 'unknown' }
+      }
       if (answer === null || typeof answer.path !== 'string' || board(answer.path) !== board(path)) return { state: 'gone' }
       const version = typeof answer.version === 'string' ? answer.version : answer.built === built() ? boardVersion
         : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
+      // A page has named its version since 0.26.0 (#2238); one that names none was started by an earlier release, whose
+      // ping carried the script's modified time where later ones carry its hash, so no release table can name it (#2453).
+      if (version === undefined && answer.version === undefined) return { state: 'older' }
       return { state: 'running', version }
     },
   }
@@ -4479,7 +4844,7 @@ const run = async (): Promise<void> => {
     // may settle an answer a turn ended without taking (#2431); it writes nothing else.
     await settleOnRead()
     const at = Date.now()
-    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)))
+    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)) + queueLine() + updateLine())
   } else if (flag('--keys') !== undefined) {
     await settleOnRead()
     let state = emptyBoardState
@@ -4506,7 +4871,7 @@ const run = async (): Promise<void> => {
     // still paints it, for `| less -R`).
     await settleOnRead()
     try {
-      process.stdout.write(boardText(view(), pending(), s, options()))
+      process.stdout.write(boardText(view(), pending(), s, options()) + updateLine())
     } catch (error) {
       process.stdout.write(`${failureNote(error)}\n`)
     }
@@ -4544,7 +4909,7 @@ const run = async (): Promise<void> => {
       await runWatchTerminal()
     } else {
       await settleOnRead()
-      process.stdout.write(boardText(view(), pending(), s, options()))
+      process.stdout.write(boardText(view(), pending(), s, options()) + updateLine())
     }
   }
 }

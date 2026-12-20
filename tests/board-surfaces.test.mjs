@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
@@ -25,6 +26,7 @@ test('the journey chat reader runs the retained chat surface', async () => {
     const script = join(root, 'probe.mjs')
     writeFileSync(script, 'process.stdout.write(JSON.stringify(process.argv.slice(2)))')
     const env = { ...process.env, ...Object.fromEntries(ISOLATED_VARIABLES.map(name => [name, join(root, name)])) }
+    Object.assign(env, codexHomes(env.CODEX_HOME))
     const result = await chat({ script, root, env })
     assert.equal(result.status, 0, result.stderr)
     assert.deepEqual(JSON.parse(result.stdout), ['--chat'])

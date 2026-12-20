@@ -1,5 +1,7 @@
 import { hookRecoverySource } from './hook-recovery.ts'
 import { EN } from './strings-en.ts'
+import { PENDING_LIMIT, queuedNames } from './pending-queue.ts'
+import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
 // Keep the existing per-event host floors until the host descriptors own this table.
@@ -267,6 +269,8 @@ const isPlan = args.includes('--plan-event')
 const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.includes('--deliver-only')
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
+// The queue's count, shared with the board script (hooks/pending-queue.ts, #2622).
+const queuedNames = ${queuedNames}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
@@ -434,8 +438,11 @@ const run = async () => {
         if (failure) hookError(failure)
         return fail('REPORTER_QUEUED')
       }
-      // Concurrent workers can pass 64 by a few because the count and write are separate.
-      if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')
+      // One policy for this worker and the board script (hooks/pending-queue.ts): a board's queue takes events while it holds fewer
+      // than ${PENDING_LIMIT}; a saved event is never taken back, so workers checking together can pass it by a few.
+      const board = String(value('--progress-file') ?? ''), isWindows = process.platform === 'win32'
+      // A refused event is told apart from a timeout in the log.
+      if (queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}).length >= ${PENDING_LIMIT}) return fail('REPORTER_QUEUE_FULL')
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
@@ -451,6 +458,16 @@ const run = async () => {
       if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
+      // An approval keeps its command and description, bounded and masked here with the code the board script masks with, as a direct
+      // event shows them (#2622). Nothing read from a reply is kept: no question and no flag that a reply was there. Reading the
+      // approval fails open: an input this cannot read leaves it out, and the event is still saved with its status.
+      try {
+        const tool = payload.tool_input
+        if (args.includes('--codex-event') && agent === 'codex' && (payload.hook_event_name ?? payload.hookEventName) === 'PermissionRequest' && tool !== null && typeof tool === 'object' && !Array.isArray(tool) && typeof tool.command === 'string') {
+          const mask = (text, max) => (${redactionKit})().approvalWords(text, ${JSON.stringify(home)}, isWindows, max)
+          kept.tool_input = { command: mask(tool.command, 2000), ...(typeof tool.description === 'string' ? { description: mask(tool.description, 500) } : {}) }
+        }
+      } catch {}
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
       temporary = file + '.tmp'
       // Match normalized entries' UTC text; replay still orders by the precise source milliseconds.
@@ -552,12 +569,12 @@ const run = async () => {
       const detail = reason === 'INVALID_STEP' ? /^AGENT_BOARD_DETAIL (".*")$/m.exec(result.stderr ?? '')?.[1] : undefined
       if (detail && detail.length <= 1024) process.stderr.write('AGENT_BOARD_DETAIL ' + detail + '\\n')
     }
-    const failure = reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
+    const failure = reason === 'QUEUE_FULL' ? 'REPORTER_QUEUE_FULL' : reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
     // A report is answered to its agent, never queued. Any other event that failed is saved, so a failure nobody
     // foresaw (#241) costs a retry, not the event. A refusal of the event itself (INVALID_SESSION, say) would refuse
     // its replay too, and replay drops such an entry, so it is only logged. A refusal missing here is saved and dropped
     // at replay, which wastes a replay; a retryable code listed here would lose its event.
-    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
+    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|QUEUE_FULL$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
     return queue(failure)
   }
   if (!isReport && !isWait && result.stderr?.split(/\\r?\\n/).includes('AGENT_BOARD_HOOK_PENDING')) requestRecovery()

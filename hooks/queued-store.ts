@@ -74,7 +74,9 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
     }
     if (new Set(saved.mailboxes.map(one => one.id)).size !== saved.mailboxes.length) throw new Error('INVALID_MESSAGE_STORE')
   }
-  return pruneMessages({ messages, ...(saved.mailboxes === undefined ? {} : { mailboxes: saved.mailboxes }), ...(saved.pausePeerMessages === undefined ? {} : { pausePeerMessages: saved.pausePeerMessages }) }, now)
+  // A list that is not an array of non-empty strings reads as absent: the store then behaves as a board without the list.
+  const receivers = Array.isArray(saved.receivers) && saved.receivers.length > 0 && saved.receivers.length <= 100 && saved.receivers.every(one => typeof one === 'string' && one !== '') ? saved.receivers : undefined
+  return pruneMessages({ messages, ...(saved.mailboxes === undefined ? {} : { mailboxes: saved.mailboxes }), ...(saved.pausePeerMessages === undefined ? {} : { pausePeerMessages: saved.pausePeerMessages }), ...(receivers === undefined ? {} : { receivers }) }, now)
 }
 
 // The answers waiting for a session's next turn, in the shape the page's model reads: no connection (only the

@@ -1,7 +1,9 @@
 // The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -9,14 +11,17 @@ import { promisify } from 'node:util'
 import { parseProgress } from '../hooks/parse.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
+import { seenWithin } from './e2e/lib/expect.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
+import { block } from './e2e/lib/writers.mjs'
 import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
+import { hidePage } from './kit/hidden-page.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
-import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, readInBrowser, settledDraw } from './kit/page-measure.mjs'
+import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -206,10 +211,55 @@ describe('life-cycle kit', { concurrency: true }, () => {
     assert.equal(coldOpenMs({ startMs: 800, firstDrawnMs: 1500 }), 2300)
   })
 
+  test('the times of a page are counted from its navigation, and one the browser never had is a question mark', () => {
+    const times = { origin: 1000, asked: 12.4, answered: 20.6, dataAsked: 31 }
+    assert.equal(pageTimes(times, 900), 'page asked at 112 and answered at 121; data asked at 131 and answered at ?')
+    assert.equal(pageTimes(undefined, 900), 'page asked at ? and answered at ?; data asked at ? and answered at ?')
+  })
+
   test('only a browser that never started or connected is a start failure', async () => {
     // Node refuses the browser's flags and exits at once, before any debugging port exists.
     await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: process.execPath, limitMs: 3000, pollMs: 10 }), error => error instanceof BrowserStartError)
     await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: '' }), error => !(error instanceof BrowserStartError))
+  })
+
+  // The board answers a waiting page when the clock's minute turns, and the open command's first request is what wakes the
+  // page, just before the mark is made (#2426: both failed runs had a minute's end inside the step).
+  test('a minimized page still hears the front mark when the minute turns just before it', async () => {
+    const world = makeWorld()
+    try {
+      block(world, { agent: 'codex', resume: '60300000-2222-4333-8444-555555555555', dir: world.root, title: 'Synthetic gateway', steps: ['- [~] Check the routes'] })
+      const server = await serve.start(world)
+      const page = await hidePage(server, { limitMs: 20_000 })
+      try {
+        const jumped = world.jump('1m')
+        // The board's process reads the moved clock a moment later. A real minute that ends here is not the jump.
+        await seenWithin(async () => (await server.get('/api/board')).json().now, now => now >= jumped, 5000)
+        assert.equal((await server.post('/api/open-link', {})).status, 200)
+        await seenWithin(() => page.answers.length, count => count > 0, 5000)
+        assert.equal(page.answers[0], '200 no mark', 'the waiting request was answered for the new minute')
+        const { mark } = (await server.post('/api/front', {})).json()
+        assert.match(mark, /^[0-9a-f]{12}$/)
+        assert.equal((await page.held)?.front, mark, 'page answers: ' + page.answers.join('; '))
+      } finally { await page.stop() }
+    } finally { await world.close() }
+  })
+
+  test('a minimized page takes no front mark from an answer that is not 200', async () => {
+    let asked = 0
+    const board = createServer((_, answer) => {
+      answer.writeHead(++asked === 1 ? 200 : 500, { etag: '"synthetic"', 'content-type': 'application/json' })
+      answer.end(JSON.stringify({ front: 'synthetic-mark' }))
+    })
+    await new Promise(done => board.listen(0, '127.0.0.1', done))
+    try {
+      const page = await hidePage({ url: 'http://127.0.0.1:' + board.address().port + '/?t=synthetic' })
+      assert.equal(await page.held, null)
+      assert.deepEqual(page.answers, ['500'])
+    } finally {
+      board.closeAllConnections()
+      await new Promise(done => board.close(done))
+    }
   })
 
   test('the item route is the known missing one only when it answers 404 with an empty object', () => {
@@ -229,4 +279,63 @@ describe('life-cycle kit', { concurrency: true }, () => {
     assert.ok(isReleaseScript('// header\nbody\n', 'globalThis.AGENT_BOARD = {}\nbody\n'))
     assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
   })
+})
+
+// A browser that is still starting can leave its first /json/list request hanging; that request counts as no answer yet, so
+// the read asks again until its limit instead of failing on the first slow answer (#2416). `readInBrowser` waits through
+// `browserTarget`; a stand-in browser here is a profile folder naming a local server's port.
+const standInBrowser = async (answers) => {
+  const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-probe-'))
+  let asked = 0
+  const held = []
+  const server = createServer((request, answer) => {
+    if (request.url !== '/json/list') return answer.end('[]')
+    asked += 1
+    if (!answers(asked)) return held.push(answer)
+    answer.setHeader('content-type', 'application/json')
+    answer.end(JSON.stringify([{ type: 'background_page' }, { type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/one' }]))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  writeFileSync(join(profile, 'DevToolsActivePort'), `${server.address().port}\n/devtools/browser/one\n`)
+  return {
+    profile, asked: () => asked,
+    close: async () => {
+      for (const answer of held) answer.destroy()
+      await new Promise(done => server.close(done))
+      rmSync(profile, { recursive: true, force: true })
+    },
+  }
+}
+
+test('the browser read asks /json/list again after a request that hangs, and finds the page (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.browserTarget, 'function', 'the wait for the browser page is its own step')
+  const browser = await standInBrowser(asked => asked > 1)
+  try {
+    const target = await kit.browserTarget({ profile: browser.profile, until: Date.now() + 10_000, probeMs: 200 })
+    assert.equal(target?.webSocketDebuggerUrl, 'ws://127.0.0.1:1/devtools/page/one', 'the next request finds the page')
+    assert.equal(browser.asked(), 2, 'a request that hung past its time was asked again, once')
+  } finally { await browser.close() }
+})
+
+test('a browser whose /json/list never answers ends as no page within the read\'s limit (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.browserTarget, 'function', 'the wait for the browser page is its own step')
+  const browser = await standInBrowser(() => false)
+  try {
+    const started = Date.now()
+    await assert.rejects(kit.browserTarget({ profile: browser.profile, until: started + 1_000, probeMs: 300 }), /gave no page/)
+    assert.ok(Date.now() - started < 2_500, `it gave up near its limit, not after a 10 s probe (${Date.now() - started} ms)`)
+    assert.ok(browser.asked() >= 2, `it asked more than once (${browser.asked()})`)
+  } finally { await browser.close() }
+})
+
+test('the probe for the browser page treats a refused /json/list request as no answer yet (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.pageTarget, 'function', 'the probe for the page is its own step')
+  const closed = createServer()
+  await new Promise(done => closed.listen(0, '127.0.0.1', done))
+  const { port } = closed.address()
+  await new Promise(done => closed.close(done))
+  assert.equal(await kit.pageTarget(port, 500), undefined, 'a refused request is no answer yet')
 })

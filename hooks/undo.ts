@@ -1,4 +1,4 @@
-import { type BlockSpan, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
+import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
 import { readable } from './parse'
 import { sha256 } from './sha256'
 
@@ -6,11 +6,14 @@ const TASK = /^###\s+(.+?)\s*#*\s*$/, PROJECT = /^##\s+(.+?)\s*#*\s*$/
 export type UndoKind = 'archive' | 'done'
 export type UndoSpan = {
   kind: UndoKind; title: string; project: string; session: string | null; start: number; end: number; spans?: readonly BlockSpan[]
+  // With several spans (a press that took more than one row): each span's own title and session (null for a hand-kept task), and
+  // for a hand-kept task the last line it keeps, without the blank lines that leave with it.
+  owners?: ReadonlyArray<{ title: string; session: string | null; last?: number }>
   archiveFile?: string; archiveAfter?: string; archiveEntries?: readonly string[]; journalFile?: string; journalLines?: ReadonlyArray<readonly [string, number]>
 }
 export type UndoRecord = {
   kind: UndoKind; title: string; project: string; session: string | null; before: string; afterHash: string
-  blockLines: readonly string[]; sectionIdx: number; secDropped: boolean; afterSections: number
+  blockLines: readonly string[]; sectionIdx: number; secDropped: boolean; afterSections: number; isUnplaced: boolean
   afterSessionFps: readonly string[]; afterBlockFp: string | null; occurrence: number; titleCount: number; afterTitleCount: number
   nextProject: string | null; nextProjectIdx: number; nextItemAnchor: string | null; anchorIdx: number; anchorTotal: number
   archiveFile?: string; archiveEntries: readonly string[]; archiveTargets: ReadonlyArray<readonly [number, string]>
@@ -37,13 +40,13 @@ const sectionItemStarts = (lines: readonly string[], seen: readonly string[], se
 }
 const manualRangesIn = (lines: readonly string[], seen: readonly string[], sec: Sec | undefined) => {
   if (sec === undefined) return []
-  const spans = scanBlocks(lines), slots: Array<{ start: number; end: number; heading: string }> = []
+  const spans = scanBlocks(lines), closers = closingLinesOf(lines), slots: Array<{ start: number; end: number; heading: string }> = []
   for (let i = sec.heading + 1; i < sec.end;) {
     const owned = spans.find(s => i >= s.start && i <= s.end)
     if (owned !== undefined) { i = owned.end + 1; continue }
     const heading = TASK.exec(seen[i] ?? '')?.[1]
     if (heading === undefined) { i += 1; continue }
-    const last = Math.min(manualTaskLast(lines, seen, i), sec.end - 1); slots.push({ start: i, end: last, heading }); i = last + 1
+    const last = Math.min(manualTaskLast(lines, seen, i, closers), sec.end - 1); slots.push({ start: i, end: last, heading }); i = last + 1
   }
   return slots
 }
@@ -64,21 +67,19 @@ const archiveTargetsOf = (archiveAfter: string | undefined, entries: readonly st
   return targets.sort((a, b) => b[0] - a[0])
 }
 
-// Captures the minimum baseline needed to restore one Archive or Confirm done action
-// safely, refusing if that task, its sibling/section placement, or archive entry changed after.
-export const recordUndo = (before: string, after: string, span: UndoSpan): UndoRecord => {
+const buildRecord = (before: string, after: string, span: UndoSpan): UndoRecord => {
   if (span.spans !== undefined && span.spans.length > 1) {
     const bLines = linesOf(before), bBlocks = scanBlocks(bLines)
-    const todo = [...span.spans].sort((a, b) => b.start - a.start).map(one => {
+    const todo = span.spans.map((one, at) => ({ one, at })).sort((a, b) => b.one.start - a.one.start).map(({ one, at }) => {
       const raw = bLines.slice(one.start, one.end + 1).join('\n')
-      return { one, raw, occ: bBlocks.filter(b => b.start < one.start && b.project === one.project && bLines.slice(b.start, b.end + 1).join('\n') === raw).length }
+      return { one, at, raw, occ: bBlocks.filter(b => b.start < one.start && b.project === one.project && bLines.slice(b.start, b.end + 1).join('\n') === raw).length }
     })
     let cur = before, chain: UndoRecord | undefined
     for (let i = 0; i < todo.length; i += 1) {
-      const { one, raw, occ } = todo[i]!, isLast = i === todo.length - 1, cLines = linesOf(cur)
+      const { one, at, raw, occ } = todo[i]!, isLast = i === todo.length - 1, cLines = linesOf(cur), owner = span.owners?.[at]
       const live = scanBlocks(cLines).filter(b => b.project === one.project && cLines.slice(b.start, b.end + 1).join('\n') === raw)[occ] ?? one
       const nextText = isLast ? after : removeSpans(cur, [live])
-      const step = recordUndo(cur, nextText, { kind: 'archive', title: span.title, project: live.project, session: live.session, start: live.start, end: live.end, ...(isLast ? { archiveFile: span.archiveFile, archiveAfter: span.archiveAfter, archiveEntries: span.archiveEntries } : {}) })
+      const step = buildRecord(cur, nextText, { kind: 'archive', title: owner?.title ?? span.title, project: live.project, session: owner === undefined ? live.session : owner.session, start: live.start, end: owner?.last ?? live.end, ...(isLast ? { archiveFile: span.archiveFile, archiveAfter: span.archiveAfter, archiveEntries: span.archiveEntries } : {}) })
       chain = chain === undefined ? step : { ...step, twinNext: chain }; cur = nextText
     }
     return chain!
@@ -98,7 +99,9 @@ export const recordUndo = (before: string, after: string, span: UndoSpan): UndoR
     afterBlockFp = idx >= 0 ? blockFp(list[idx]!.project, afterLines.slice(list[idx]!.start, list[idx]!.end + 1)) : null
   } else {
     const keptHeads = allHeads.filter((h, idx) => headName(beforeSeen[h]) !== proj || beforeLines.slice(h + 1, allHeads[idx + 1] ?? beforeLines.length).some((l, k) => (h + 1 + k < span.start || h + 1 + k > span.end) && l.trim() !== ''))
-    secDropped = proj !== '' && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading))
+    // The press may keep a heading the section's last task leaves empty, when dropping it would change how later lines read
+    // (a heading that closes a comment, #2499): the section counts as dropped only when the file after the press lost it.
+    secDropped = proj !== '' && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading) && afterSecs.length < beforeSecs.length)
     outSectionIdx = proj === '' || secDropped || beforeSec === undefined ? sectionIdx : keptHeads.filter(h => h < beforeSec.heading && headName(beforeSeen[h]) === proj).length
     const afterSec = afterSecs[outSectionIdx]
     if (!secDropped && span.session === null) afterTitleCount = manualRangesIn(afterLines, afterSeen, afterSec).filter(one => one.heading === span.title).length
@@ -113,6 +116,7 @@ export const recordUndo = (before: string, after: string, span: UndoSpan): UndoR
   return {
     kind: span.kind, title: span.title, project: proj, session: span.session, before, afterHash: sha256(after),
     blockLines: beforeLines.slice(span.start, span.end + 1), sectionIdx: outSectionIdx, secDropped, afterSections: afterSecs.length,
+    isUnplaced: false,
     afterSessionFps, afterBlockFp, occurrence, titleCount, afterTitleCount, nextProject, nextProjectIdx, nextItemAnchor, anchorIdx, anchorTotal,
     ...(span.archiveFile === undefined ? {} : { archiveFile: span.archiveFile }), archiveEntries: span.archiveEntries ?? [], archiveTargets: archiveTargetsOf(span.archiveAfter, span.archiveEntries ?? []),
     ...(span.journalFile === undefined ? {} : { journalFile: span.journalFile }), journalLines: span.journalLines ?? [],
@@ -145,7 +149,7 @@ const insertRestoredBlock = (current: string, record: UndoRecord): string | null
   return (lines.length === 0 ? [heading, ...block] : [...lines, ...(lines.at(-1)?.trim() === '' ? [] : ['']), heading, ...block]).join(eol) + eol
 }
 
-const applySingleUndo = (current: string, record: UndoRecord): UndoOutcome => {
+const applySingleUndo = (current: string, record: UndoRecord, isReplay = false): UndoOutcome => {
   const lines = linesOf(current), seen = seenOf(lines), secs = sectionsOf(seen, record.project)
   if (record.kind === 'done') {
     const list = record.session !== null
@@ -159,21 +163,60 @@ const applySingleUndo = (current: string, record: UndoRecord): UndoOutcome => {
   if (secs.length !== record.afterSections) return { ok: false, reason: 'changed' }
   if (record.session !== null && JSON.stringify(sessionFps(lines, record.session)) !== JSON.stringify(record.afterSessionFps)) return { ok: false, reason: 'changed' }
   if (record.session === null && !record.secDropped && manualRangesIn(lines, seen, secs[record.sectionIdx]).filter(one => one.heading === record.title).length !== record.afterTitleCount) return { ok: false, reason: 'changed' }
-  if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
+  if (!isReplay && sha256(current) === record.afterHash) return { ok: true, text: record.before }
+  // A record that did not pass its check at the press (recordUndo) refuses after another write rather than put a task
+  // under the wrong heading (#2499, owner's call on #2512); Undo right after the press is the byte-identical case above.
+  if (record.isUnplaced) return { ok: false, reason: 'changed' }
   const restored = insertRestoredBlock(current, record)
   return restored === null ? { ok: false, reason: 'changed' } : { ok: true, text: restored }
 }
 
 // Reverts the recorded press onto `current` progress text, keeping unrelated edits
 // added meanwhile and refusing if the target block moved, changed, or vanished.
-export const applyUndo = (current: string, record: UndoRecord): UndoOutcome => {
+export const applyUndo = (current: string, record: UndoRecord, isReplay = false): UndoOutcome => {
   let text = current
   for (let cur: UndoRecord | undefined = record; cur !== undefined; cur = cur.twinNext) {
-    const res = applySingleUndo(text, cur)
+    const res = applySingleUndo(text, cur, isReplay)
     if (!res.ok) return res
     text = res.text
   }
   return { ok: true, text }
+}
+
+// What a restore is judged by: the lines that are not blank, without a plain heading that holds nothing (Undo after another
+// write spaces a task its own way, and does not bring back a section of the project's name that was already empty). A plain
+// heading counts by its name: Undo writes a heading it brings back as `## name`, as for `## alpha ##` (docs/FORMAT.md).
+const judged = (text: string): string => {
+  const lines = linesOf(text), seen = seenOf(lines)
+  return lines.flatMap((line, at) => {
+    if (line.trim() === '') return []
+    if (line !== seen[at] || !PROJECT.test(line)) return [line]
+    let next = at + 1; while (next < lines.length && (lines[next] ?? '').trim() === '') next += 1
+    return next < lines.length && !PROJECT.test(seen[next] ?? '') ? [`## ${headName(line)}`] : []
+  }).join('\n')
+}
+
+// The owner's call on #2512 (fail closed): with two or more sections of a project's name, a record cannot say for sure which
+// section its task came from once another write has moved things, so Undo after another write refuses whatever the layout.
+const hasTwinSection = (record: UndoRecord): boolean => {
+  for (let one: UndoRecord | undefined = record; one !== undefined; one = one.twinNext) {
+    if (one.project !== '' && sectionsOf(seenOf(linesOf(one.before)), one.project).length > 1) return true
+  }
+  return false
+}
+
+// Captures the minimum baseline needed to restore one Archive or Confirm done action
+// safely, refusing if that task, its sibling/section placement, or archive entry changed after.
+// An Archive record of a project with two or more sections of its name is kept for Undo right after the press only (the
+// owner's call on #2512). Any other Archive record is tried at once (#2499): put back the way Undo works after another write,
+// on the very file the press left, it must give the file the press read; a record that does not is kept for Undo right
+// after the press only.
+export const recordUndo = (before: string, after: string, span: UndoSpan): UndoRecord => {
+  const record = buildRecord(before, after, span)
+  if (span.kind !== 'archive') return record
+  if (hasTwinSection(record)) return { ...record, isUnplaced: true }
+  const replayed = applyUndo(after, record, true)
+  return replayed.ok && judged(replayed.text) === judged(before) ? record : { ...record, isUnplaced: true }
 }
 
 // Removes the exact entries written to `progress-archive-*.md` by an Archive

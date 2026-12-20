@@ -4,11 +4,12 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { GroupOptions } from '../hooks/serve'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { deliveryTargets } from '../hooks/hook-messages'
@@ -22,7 +23,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isHostTurn, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -46,7 +47,8 @@ import type { BarStyle } from '../hooks/progress-bar'
 import { isSettingsLang } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
-import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
+import { checkVersion, pendingUpdate } from './version-check'
+import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress, reasonTooLongNote } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
 import type { LockRepair } from './doctor-fix'
@@ -83,6 +85,8 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
+  // The rows a Done section shows, archived together under one Undo offer (#2499).
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // A bulk archive in two steps: a preview names the count, a confirm archives it.
   bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
@@ -131,9 +135,16 @@ export type ServeOptions = {
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
-  boardTimes?: { holdMs?: number; fallbackMs?: number }
+  boardTimes?: { holdMs?: number; fallbackMs?: number; keepMs?: number; keepSettleMs?: number; keepPollMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
+  // The daily look at npm for a newer release (#1819). Only the shipped page turns it on, so no test reaches the registry unasked.
+  // The choice to turn it off is in the board's settings file, read each time it is asked (`isVersionCheckOff`) and written by
+  // the Settings switch (`setVersionCheck`); `versionCheckMs` is the test's shorter wait between passes (the board waits an hour).
+  versionCheck?: boolean
+  isVersionCheckOff?: () => boolean
+  setVersionCheck?: (isOn: boolean) => { result: 'ok' | 'invalid' | 'unsafe'; lockLeft?: string }
+  versionCheckMs?: number
   // Wall clock override and one-use open-link lifetime override for tests.
   now?: () => number
   openLinkMs?: number
@@ -150,6 +161,16 @@ type Result = { ok: boolean; note: string }
 const isWindows = process.platform === 'win32'
 
 const MAX_BODY = 64 * 1024
+// The most rows one press of a Done section's archive icon takes (#2499).
+const ARCHIVE_SHOWN_LIMIT = 500
+// That press sends each row's key, which holds its project heading and task title, and fingerprint: 500 rows of ordinary
+// titles pass 64 KB, and short titles under one long heading pass 1 MB, so its body from the computer has a budget of its
+// own, 500 rows of about 8,000 characters each (Greptile and Codex on #2534). The page on the network keeps 64 KB. The
+// request is checked for its token before the body is read.
+const ARCHIVE_SHOWN_MAX_BODY = 4 * 1024 * 1024
+// A selection over its budget, up to this size, is read to its end and dropped, and the page is told why rather than
+// finding the board gone; a larger one is cut off.
+const ARCHIVE_SHOWN_DRAIN_MAX = 16 * 1024 * 1024
 // The page on the local network stops after this long without a request from it, so an
 // address a phone was given does not stay open for the page's whole life.
 const LAN_IDLE = 10 * 60 * 1000
@@ -172,6 +193,18 @@ const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
+// With no page waiting, progress.md and the inbox folder are stat-ed this often (no file is read), and the board is read
+// once after either changed (#2529): the board's own reading journals a finished task and keeps a question's words before
+// a newer report replaces them, which the receivers' polls used to do every 2 s whether or not anything changed.
+const BOARD_KEEP_MS = 2000
+// After a read for a change, the board is read once more when nothing changed for this long: a report still being written
+// is kept only once its last block settles (CUT_SETTLE_MS, 10 s, in hooks/blocks.ts), a question once the file held still,
+// and a read that failed or could not save is tried again at this pace.
+const BOARD_KEEP_SETTLE_MS = 12_000
+// A page that asks without waiting (#254's poll: 3 s after each answer) reads the board itself, so the keep timer stands
+// down this long after the last answer, then looks at once: a change after the polls stop is read within about one poll's
+// gap, and a slow answer does not cut the stand-down short before the next poll.
+const BOARD_KEEP_POLL_MS = 3500
 
 const HEADERS = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }
 const REFUSAL_MAX_BYTES = 4096
@@ -324,14 +357,17 @@ let packageVersion: string | null = /^\d+\.\d+\.\d+$/.test(packageVersionValue) 
 // (scripts/setup-agent.mjs `quote`): bare when it holds only word, dot, slash, colon, at,
 // equals, comma or dash characters, else single-quoted, so `$`, backticks and double quotes in
 // a custom folder reach the shell unchanged. A double-quoted folder would let the shell expand
-// `$` and backticks. That helper lives in the setup script, which runs on import, so this is
+// `$` and backticks. PowerShell ends a single-quoted string at the curly single quotes too, so each is doubled like the
+// ASCII one (#1303, #1819). That helper lives in the setup script, which runs on import, so this is
 // the same rule written here, not an import.
 export const quoteArg = (value: string): string => /^[\w./:@=,-]+$/.test(value) ? value : process.platform === 'win32'
-  ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`
-const olderScriptUpdate = (): { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } | undefined => {
-  if (packageVersion === null) return undefined
+  ? `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
+// How this board was installed, for the notices that name an update: the plugin wrote it, or setup did, with the agents it
+// installed and the data folder when that is not the default. Both the older-script notice and the daily check's line (#1819)
+// read it, in the page and in the terminal board.
+const installOf = (): 'plugin' | { agentOpts: string; dataOpts: string } => {
   const prelude = (globalThis as { AGENT_BOARD?: { codexRoot?: unknown } }).AGENT_BOARD ?? {}
-  if (typeof prelude.codexRoot !== 'string') return { update: 'plugin' }
+  if (typeof prelude.codexRoot !== 'string') return 'plugin'
   let root = resolve(prelude.codexRoot)
   // Only what setup sets up: setup refuses a retired agent in any selection that is
   // not a removal (#1327), so a retained install-gemini.json from an earlier Gemini
@@ -343,6 +379,18 @@ const olderScriptUpdate = (): { update: 'setup' | 'plugin'; command?: string; la
   if (!agents) { root = dirname(process.argv[1] ?? ''); agents = listed(root) ?? [] }
   const agentOpts = agents.length ? ` --agent ${agents.join(',')}` : ''
   const dataOpts = root !== join(homedir(), '.agent-board') ? ` --data-dir ${quoteArg(root)}` : ''
+  return { agentOpts, dataOpts }
+}
+// The line for a newer release the daily check found: the plugin's update, or setup's own command for this install.
+export const updateLineFor = (latest: string, s: Strings): string => {
+  const install = installOf()
+  return install === 'plugin' ? s.serveUpdateAvailablePlugin(latest) : s.serveUpdateAvailable(latest, `npx @wenyuchiou/agent-board@latest setup --update${install.agentOpts}${install.dataOpts}`)
+}
+const olderScriptUpdate = (): { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } | undefined => {
+  if (packageVersion === null) return undefined
+  const install = installOf()
+  if (install === 'plugin') return { update: 'plugin' }
+  const { agentOpts, dataOpts } = install
   const base = `npx @wenyuchiou/agent-board@${packageVersion} setup`
   // The page on the local network is plain HTTP: its advice is the same command without the
   // data folder, built here beside the full one, so no path can survive redaction (#1304).
@@ -366,21 +414,26 @@ const json = (res: ServerResponse, status: number, body: unknown): void => {
   res.end(JSON.stringify(body))
 }
 
-// A JSON object of at most 64 KB, or null.
-const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+// A JSON object of at most `max` bytes, or null. With `drainMax` above `max`, a body between the two is read to its end
+// and dropped, and the answer is 'large'; past `drainMax`, or past `max` without it, the request is cut off.
+const readBodyOf = (req: IncomingMessage, max: number, drainMax: number): Promise<Record<string, unknown> | null | 'large'> =>
   new Promise(resolve => {
     const chunks: Buffer[] = []
     let size = 0
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY) {
+      if (size > Math.max(max, drainMax)) {
         resolve(null)
         req.destroy()
         return
       }
-      chunks.push(chunk)
+      if (size <= max) chunks.push(chunk)
     })
     req.on('end', () => {
+      if (size > max) {
+        resolve('large')
+        return
+      }
       try {
         const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
         resolve(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null)
@@ -391,6 +444,10 @@ const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null>
     req.on('error', () => resolve(null))
   })
 
+// A JSON object of at most 64 KB, or null.
+const readBody = (req: IncomingMessage): Promise<Record<string, unknown> | null> =>
+  readBodyOf(req, MAX_BODY, MAX_BODY).then(body => (body === 'large' ? null : body))
+
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 
 // A press names its step by its file line; anything else is no line, so the press ticks
@@ -399,7 +456,8 @@ const lineOf = (value: unknown): number | undefined => (typeof value === 'number
 
 export const startServer = (o: ServeOptions): void => {
   // Whether a closed Codex terminal window's session may still be resumed, read now (#2037); set once that receiver starts.
-  let isCliResumable: ((session: string) => boolean) | null = null
+  // The sessions it may still resume, listed once for each look at who is offered (#2626).
+  let resumableCli: (() => Set<string>) | null = null
   const messaging = (() => {
     try {
       return createMessaging(o.messagesDirectory, o.isDefaultMessagesDirectory, {
@@ -412,7 +470,11 @@ export const startServer = (o: ServeOptions): void => {
         // A resume connection is offered only while its session is still one the receiver may resume, looked up at this moment:
         // one archived or deleted since the receiver's last look is offered no box and takes no send (#2037). One with a turn
         // running stays, so that turn's receipt still reads as the page reads it; its row is working and takes no send then.
-        isOffered: one => one.agent !== 'codex' || one.surface !== SURFACE_IDS.codexCli || isCliResumable === null || codexCliReceiver?.isRunning(one.session) === true || isCliResumable(one.session),
+        // The listing reads the progress file and the session files, so one look makes it once, and only when a resume connection asks.
+        offering: () => {
+          let listed: Set<string> | undefined
+          return one => one.agent !== 'codex' || one.surface !== SURFACE_IDS.codexCli || resumableCli === null || codexCliReceiver?.isRunning(one.session) === true || (listed ??= resumableCli()).has(one.session)
+        },
       })
     }
     // The code (EACCES, EPERM) goes along, so the person gets advice that fits the cause.
@@ -438,6 +500,10 @@ export const startServer = (o: ServeOptions): void => {
   let wakeTimer: ReturnType<typeof setTimeout> | null = null
   let fallbackTimer: ReturnType<typeof setInterval> | null = null
   let probeTimer: ReturnType<typeof setInterval> | null = null
+  let keepTimer: ReturnType<typeof setTimeout> | null = null
+  // When a page last asked for the board, or was last answered: a page that polls reads the board itself, so the keep timer
+  // stands down (#2529).
+  let boardAskedAt = 0
   // Several changes in a burst (a hook writes the inbox and progress.md) wake the waiting requests once.
   const wakeAll = (): void => {
     if (wakeTimer !== null || waiters.size === 0) return
@@ -747,6 +813,31 @@ export const startServer = (o: ServeOptions): void => {
   let isSwitchWanted = false
   let lastPassedAskAt = 0
   let isUserOff = o.addressFile !== undefined && isOffMarkerAt(o.addressFile)
+  // The newer release the daily check found, for the computer's page only (#1819), against the newer of the board script and the
+  // package a launcher reports now, so the line goes without a restart once the person has updated.
+  const isVersionOff = (): boolean => o.isVersionCheckOff?.() ?? false
+  // The switch and the line are kept in memory, so an idle poll touches no file for them (L4 D24 allows six file operations
+  // per poll). They are worked out again after each pass of the check, each save of the settings file from this page (whether
+  // it reports success or not), any change in the record's folder (another server's answer), a change of the installed
+  // version, and at least every PENDING_MS, as the settings copy the board script keeps (an edit from outside the board). The
+  // check itself still reads the settings file every time it would ask npm.
+  const PENDING_MS = 10_000
+  let pending: { installed: string; at: number; isOff: boolean; latest: string | undefined } | undefined
+  const forgetPending = (): void => { pending = undefined }
+  const pendingOf = (addressFile: string): { isOff: boolean; latest: string | undefined } => {
+    const installed = packageVersion !== null && isNewerVersion(packageVersion, boardVersion) ? packageVersion : boardVersion
+    const now = Date.now()
+    if (pending?.installed !== installed || !(now - pending.at >= 0 && now - pending.at < PENDING_MS)) {
+      const isOff = isVersionOff()
+      pending = { installed, at: now, isOff, latest: isOff ? undefined : pendingUpdate(addressFile, installed) }
+    }
+    return pending
+  }
+  const updateOf = (isLan: boolean): Pick<GroupOptions, 'update' | 'updateLine'> => {
+    if (isLan || o.addressFile === undefined) return {}
+    const { latest } = pendingOf(o.addressFile)
+    return latest === undefined ? {} : { update: { latest }, updateLine: updateLineFor(latest, o.s) }
+  }
   let rawRefusal: RawRefusal = null
   let isApprovalFilesDirty = true
   let lastApprovalFilesReadAt = 0
@@ -843,12 +934,26 @@ export const startServer = (o: ServeOptions): void => {
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
+    if (keepTimer !== null) clearTimeout(keepTimer)
     clearDeadline()
     server.close()
     server.closeAllConnections()
     o.onStop()
   }
 
+  let versionTimer: ReturnType<typeof setInterval> | undefined
+  // The daily check starts at the first look a page takes at the board (a read that names its page: the header identifies, it does
+  // not authorize), not when the server is ready: the terminal board's route refresh sends the token only and starts nothing
+  // (#1819). Then once and each hour after: cheap while the record is fresh, and a page left open for days still asks once a day.
+  // It runs beside the requests and gives up after 2 s, so it never holds a page up.
+  const startVersionCheck = (): void => {
+    if (versionTimer !== undefined || isStopping || o.versionCheck !== true || o.addressFile === undefined) return
+    const addressFile = o.addressFile
+    const pass = (): void => void checkVersion(addressFile, clockNow, isVersionOff).finally(forgetPending)
+    pass()
+    versionTimer = setInterval(pass, o.versionCheckMs ?? 3_600_000)
+    versionTimer.unref()
+  }
   const stop = (moved = false): void => {
     if (isStopping) {
       if (!moved && isMoved) {
@@ -858,6 +963,7 @@ export const startServer = (o: ServeOptions): void => {
       return
     }
     isStopping = true
+    if (versionTimer !== undefined) clearInterval(versionTimer)
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
     // A closed Codex terminal window's receiver says goodbye before the store closes (#2037): a queued answer of a connection
@@ -1154,9 +1260,12 @@ export const startServer = (o: ServeOptions): void => {
       }
     }
     // A hidden tab waiting on the board (#359) is not someone using it: a tab left open behind others does not keep an idle
-    // server, or the address a phone was given, alive. A tab in sight still counts while it waits, so the server does not
-    // go while someone reads the board; so do loading the page, a request for the whole board and every press.
-    const isWaitingAsk = req.method === 'GET' && url.pathname === '/api/board' && req.headers['x-board-wait'] === '1' && req.headers['x-board-visible'] === '0'
+    // server, or the address a phone was given, alive. Nor is what a hidden tab loads on its own as the board changes: a
+    // folded shelf's rows, the notes a search or an open box needs (GET /api/item, #2468). A tab in sight still counts while
+    // it waits, so the server does not go while someone reads the board; so do loading the page, a request for the whole
+    // board and every press.
+    const isHiddenGet = req.method === 'GET' && req.headers['x-board-visible'] === '0'
+    const isWaitingAsk = isHiddenGet && ((url.pathname === '/api/board' && req.headers['x-board-wait'] === '1') || url.pathname === '/api/item')
     if (!url.pathname.startsWith('/api/messages/') && !isWaitingAsk) {
       lastSeen = Date.now()
       if (side !== null) side.lastSeen = lastSeen
@@ -1184,6 +1293,8 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
         if (isReplaced) return json(res, 200, SUPERSEDED)
+        boardAskedAt = Date.now()
+        if (!isLan && pageIdOf(req.headers) !== '') startVersionCheck()
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1198,12 +1309,12 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, cardMessages(state, isLan), o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, cardMessages(state, isLan), o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(isLan || o.addressFile === undefined ? {} : { versionCheck: { isOff: pendingOf(o.addressFile).isOff } }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1229,11 +1340,24 @@ export const startServer = (o: ServeOptions): void => {
             return true
           }
         }
+        // The keep timer's stand-down counts from the request and from an answer of the board the page received: one
+        // whose write ended. A request the page dropped (a closed tab's open request) answered nothing, one told the page
+        // moved or left (as /api/page-gone does to a closing tab's) read no board, a board answer still being written
+        // when the tab closed reached no page, and one whose write ended after the page said it left reached a page that
+        // asks no more, so none of them holds the timer back (Codex rounds 6 to 9).
+        let isBoardAnswer = false
+        const askingPage = isLan ? '' : pageIdOf(req.headers)
+        res.once('finish', () => { if (isBoardAnswer && (askingPage === '' || !isRetiredPage(askingPage))) boardAskedAt = Date.now() })
+        const answerBoard = (isLast: boolean): boolean => {
+          const isAnswered = answer(isLast)
+          if (isAnswered) isBoardAnswer = true
+          return isAnswered
+        }
         // Only a page that holds the board it would be answered with waits; the terminal board and scripts never do.
         const wantsWait = req.headers['x-board-wait'] === '1' && ifNoneMatch !== undefined && !isStopping
-        if (answer(!wantsWait)) return
+        if (answerBoard(!wantsWait)) return
         const waitingNow = Date.now()
-        holdBoard(res, { id: isLan ? '' : pageIdOf(req.headers), secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answer(false), () => answer(true))
+        holdBoard(res, { id: askingPage, secret: isLan ? '' : secretOf(req.headers, waitingNow), isVisible: req.headers['x-board-visible'] !== '0', isLan }, () => answerBoard(false), () => answerBoard(true))
         return
       }
       // One item whole, by its key, when the page opens it (#2143): the list carries one line of its notes.
@@ -1243,7 +1367,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, cardMessages(state, isLan), o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
@@ -1290,7 +1414,9 @@ export const startServer = (o: ServeOptions): void => {
       }
       return json(res, 404, {})
     }
-    const body = await readBody(req)
+    // The Done archive press has a budget of its own, on the computer only, and one over it is told so (Codex on #2534).
+    const body = url.pathname === '/api/archive-shown' ? await readBodyOf(req, isLan ? MAX_BODY : ARCHIVE_SHOWN_MAX_BODY, ARCHIVE_SHOWN_DRAIN_MAX) : await readBody(req)
+    if (body === 'large') return json(res, 413, { ok: false, note: o.s.archiveShownTooLarge })
     if (body === null) return json(res, 400, {})
     if (url.pathname === '/api/open-link') {
       if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
@@ -1319,7 +1445,7 @@ export const startServer = (o: ServeOptions): void => {
       loadedAt = 0
       return json(res, 200, {})
     }
-    if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
+    if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/version-check/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
       // Never from the page on the network.
       if (isLan) return json(res, 403, {})
       const now = Date.now()
@@ -1461,11 +1587,25 @@ export const startServer = (o: ServeOptions): void => {
       const secret = secretOf(req.headers, now)
       if (secret === '') {
         // The switch is drawn on every local page, so one that holds no secret asks for a keyed page.
-        if (url.pathname === '/api/approvals/switch' && !isApprovalOff) {
+        if ((url.pathname === '/api/approvals/switch' || url.pathname === '/api/version-check/switch') && !isApprovalOff) {
           isSwitchWanted = true
-          return json(res, 403, { note: o.s.approvalSwitchNoSecret })
+          return json(res, 403, { note: url.pathname === '/api/approvals/switch' ? o.s.approvalSwitchNoSecret : o.s.versionSwitchNoSecret })
         }
         return json(res, 403, { note: isApprovalOff ? o.s.approvalOff : o.s.approvalNoSecret })
+      }
+      if (url.pathname === '/api/version-check/switch') {
+        if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
+        if (typeof body.enabled !== 'boolean') return json(res, 400, {})
+        let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
+        // A settings file that cannot be read or written throws: the press says it could not save.
+        try { saved = o.setVersionCheck?.(body.enabled) } catch {}
+        // Read again whatever the save said: a failure after the new file was in place still changed it.
+        forgetPending()
+        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
+        if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
+        const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`
+        return json(res, 200, { isOff: !body.enabled, note: o.s.settingsChanged(o.s.settingsVersionCheck, body.enabled ? o.s.settingsOn : o.s.settingsOff) + lockNote, ...(saved.lockLeft === undefined ? {} : { lockLeft: true }) })
       }
       if (url.pathname === '/api/approvals/switch') {
         // A switch that failed leaves the marker as the hook reads it: if it is there, the hook is off, so the board is too.
@@ -1508,6 +1648,9 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/approvals/press') {
         const press = readPress(body)
         if (press === null) return json(res, 400, {})
+        // A reason over the limit is refused whole, never cut before the agent reads it (#2496).
+        const tooLong = reasonTooLongNote(press, o.s)
+        if (tooLong !== '') return json(res, 409, { note: tooLong })
         // A page paired a moment ago waits out the grace window: if its key was stolen, the real
         // page's own use of the key turns approvals off before this page can press.
         const wait = graceMs - (now - (pageSecrets.get(secret)?.pairedAt ?? now))
@@ -1628,7 +1771,11 @@ export const startServer = (o: ServeOptions): void => {
           const card = boardItems(o.view(), o.pending(), true, false).find(one => one.key === text(body.key))
           const cardAgent = card === undefined ? agentOf(known.to) : card.type === 'ask' ? card.ask.agent || 'claude' : card.type === 'row' ? card.row.agent || 'claude' : ''
           if (known.from !== 'board' || known.to !== address(cardAgent, text(body.session))) return json(res, 409, { note: o.s.messagesConflict })
-          return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: replyText(text(body.text)) }, agentOf(known.to))
+          // A longer text under this id is refused, never cut until it reads as the stored one (#2483).
+          const again = replyText(text(body.text))
+          const tooLong = tooLongNote(again, o.s)
+          if (tooLong !== '') return json(res, 409, { note: tooLong })
+          return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
@@ -1661,6 +1808,34 @@ export const startServer = (o: ServeOptions): void => {
         const result = o.undo(text(body.token))
         return json(res, result.ok ? 200 : 409, result)
       }
+      if (url.pathname === '/api/archive-shown') {
+        if (o.archiveMany === undefined) return json(res, 400, { note: o.s.pressFailed })
+        // Only the rows the page drew, each checked against its fingerprint like a single Archive press.
+        // A selection over the limit is refused whole: nothing is written for a part of it.
+        const rows: unknown[] = Array.isArray(body.rows) ? body.rows : []
+        if (rows.length > ARCHIVE_SHOWN_LIMIT) return json(res, 413, { ok: false, note: o.s.archiveShownTooMany(ARCHIVE_SHOWN_LIMIT) })
+        // Every row is resolved once, against one look at the board, as a single press of its own; the press itself
+        // takes them together from the file in one write (#2499).
+        const view = o.view()
+        const items = boardItems(view, o.pending(), true, false, true)
+        const hidden = view.hidden.map(item => item.hideKey)
+        const actions: Array<Extract<BoardAction, { type: 'archive' }>> = []
+        const refusals: Array<{ title: string; note: string }> = []
+        const seen = new Set<string>()
+        for (const row of rows) {
+          const one = typeof row === 'object' && row !== null ? row as Record<string, unknown> : {}
+          const key = text(one.key)
+          if (seen.has(key)) continue
+          seen.add(key)
+          const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
+          if (action.type === 'archive') { actions.push(action); continue }
+          const named = items.find(item => item.type === 'row' && item.row.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+        }
+        if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
+        const result = o.archiveMany(actions, refusals)
+        return json(res, result.ok ? 200 : 409, result)
+      }
       if (url.pathname === '/api/tidy') {
         const note = o.tidy()
         return json(res, note === o.s.boardWriteFailed ? 409 : 200, { note })
@@ -1673,7 +1848,9 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/style') {
         const style = body.style
         if (!isBarStyle(style) || o.setBarStyle === undefined) return json(res, 400, { note: o.s.pressFailed })
-        const saved = o.setBarStyle(style)
+        // A save of the settings file can turn a blank file, which reads as the version check off, into one that reads on.
+        let saved: ReturnType<NonNullable<typeof o.setBarStyle>>
+        try { saved = o.setBarStyle(style) } finally { forgetPending() }
         if (saved.result !== 'ok') return json(res, 409, { note: saved.result === 'unsafe' ? o.s.barStyleUnsafe : o.s.barStyleUnreadable })
         const note = saved.lockLeft === undefined ? undefined : o.s.settingsLockLeft(isLan ? basename(saved.lockLeft) : saved.lockLeft)
         return json(res, 200, { style, ...(note === undefined ? {} : { note }) })
@@ -1681,7 +1858,8 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/language') {
         const lang = body.lang
         if (!isSettingsLang(lang) || o.setLanguage === undefined) return json(res, 400, { note: o.s.pressFailed })
-        const saved = o.setLanguage(lang)
+        let saved: ReturnType<NonNullable<typeof o.setLanguage>>
+        try { saved = o.setLanguage(lang) } finally { forgetPending() }
         if (saved.result !== 'ok') return json(res, 409, { note: saved.result === 'unsafe' ? o.s.barStyleUnsafe : o.s.barStyleUnreadable })
         const isOverridden = o.isLangOverridden?.() ?? false
         const note = isOverridden ? o.s.settingsLanguageOverridden : o.s.settingsLanguageChanged
@@ -1788,12 +1966,58 @@ export const startServer = (o: ServeOptions): void => {
     messaging.markPublished()
     if (o.watch !== undefined) {
       const { progress, inbox, fs, isOwn } = o.watch
+      // With no page waiting, the keep timer stats progress.md and the inbox folder (no file is read) and reads the board
+      // once after either changed (#2529). It does not follow the watch: the companion files other sessions write every
+      // second (progress-page-state*.json) are changes to a page but not to what a reading keeps.
+      const stampOf = (file: string): string => { try { const one = statSync(file); return `${one.ino}:${one.size}:${one.mtimeMs}` } catch (error) { return `none:${(error as NodeJS.ErrnoException).code ?? ''}` } }
+      const boardStamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
+      // The board on disk at the start is read once the settling wait has passed, as after a change: a finished task already
+      // there is kept too, but a cold read of a large home (seconds) never holds up the command's request for its link or
+      // the page it opens, which reads the board itself (#2529).
+      let keptStamp = boardStamp()
+      let againAt = Date.now() + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS)
+      // Each look returns when to look next.
+      const keep = (): number => {
+        const now = Date.now()
+        const keepMs = o.boardTimes?.keepMs ?? BOARD_KEEP_MS
+        // A waiting page reads the board itself when it changes, and so does one that polls: until a poll's gap has passed
+        // since its last answer, nothing here is read or even looked at, and the next look is when that gap ends.
+        if (waiters.size > 0) return keepMs
+        const pollLeft = boardAskedAt + (o.boardTimes?.keepPollMs ?? BOARD_KEEP_POLL_MS) - now
+        if (pollLeft > 0) return pollLeft
+        const stamp = boardStamp()
+        const isChanged = stamp !== keptStamp
+        if (!isChanged && (againAt === 0 || now < againAt)) return keepMs
+        // Taken before the read, so a report written while it reads is read next time.
+        keptStamp = stamp
+        let isKept = false
+        try {
+          // A fresh read, not the idle poll's kept copies: a file written after their last look could be missing (#254).
+          const shown = o.view()
+          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true && shown.isUnsaved !== true
+        } catch {
+          // Tried again below, as a read that could not save is.
+        }
+        againAt = isChanged || !isKept ? now + (o.boardTimes?.keepSettleMs ?? BOARD_KEEP_SETTLE_MS) : 0
+        return keepMs
+      }
+      // Each wait starts when a read ends, so a slow read is never followed at once by the next.
+      const keepNext = (delay: number): void => {
+        keepTimer = setTimeout(() => {
+          if (isFinished) return
+          const next = keep()
+          if (!isFinished) keepNext(next)
+        }, delay)
+      }
+      keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch
           const watcher = watchFn(dirname(o.addressFile), () => {
             isApprovalFilesDirty = true
+            // The version record lives here too: another server's answer shows at the next read.
+            forgetPending()
             wakeAll()
           })
           watcher.on('error', () => {
@@ -1836,17 +2060,20 @@ export const startServer = (o: ServeOptions): void => {
           // The Codex home the conversations were found in, so their runs resume from it too.
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          // A conversation with no message waiting is not read from the board at each poll (idle CPU).
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           // The daemon receiver has a conversation it is attached to; two connections would contest its card.
           isTaken: id => codexReceiver?.attached().includes(id) === true,
         })
         process.once('exit', () => codexAppReceiver?.kill())
       }
       if (cliList !== undefined) {
-        isCliResumable = session => { try { return cliList().some(one => one.id === session) } catch { return false } }
+        resumableCli = () => { try { return new Set(cliList().map(one => one.id)) } catch { return new Set() } }
         codexCliReceiver = startCodexAppReceiver({
           boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
+          hasWaiting: id => messaging.hasWaitingFor('codex', id),
           isTaken: id => isDaemonsThread(codexReceiver, id),
         })
         process.once('exit', () => codexCliReceiver?.kill())
@@ -1857,6 +2084,7 @@ export const startServer = (o: ServeOptions): void => {
       openclawReceiver = startOpenclawReceiver({
         boardUrl: url, executable, sessions, openclawHome: home, ...(stateDir === undefined ? {} : { stateDir }),
         stateOf: id => sessionState(o.view(), 'openclaw', id),
+        hasWaiting: id => messaging.hasWaitingFor('openclaw', id),
       })
       process.once('exit', () => openclawReceiver?.kill())
     }

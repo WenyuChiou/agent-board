@@ -30,6 +30,8 @@ import { nameLimitProbe, traceHandlers } from './fixtures/limit-probe'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../hooks/connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from '../hooks/settings-script'
 import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../hooks/ledger-move'
+// The flush script (#2628) is read through the namespace, so a build without it leaves the stand-in below unused instead of failing every pane test.
+import * as ledgerMove from '../hooks/ledger-move'
 import { hasOwnConnectData, connectDataRoots } from '../hooks/connect-pure'
 import type { ConnectState, LegacyConnectRequest } from '../scripts/connect-transaction'
 
@@ -80,6 +82,8 @@ type World = {
   files: Map<string, string>
   dirs?: Set<string>
   unlistable?: Set<string>
+  // Files a folder listing reports as a link.
+  linkFiles?: Set<string>
   mtime: number
   hasTasks: boolean
   surfaces?: readonly string[]
@@ -137,6 +141,18 @@ type World = {
   isMoveRefused?: (path: string) => boolean
   // A delete of this file fails, as with a file another program holds open.
   isRemoveRefused?: (path: string) => boolean
+  // The flush of this file fails (exit 1), as when the disk reports an error (#2628).
+  isFlushRefused?: (path: string) => boolean
+  // The flush child starts and never finishes: the run rejects with a timeout, as the engine's does (#2628).
+  isFlushHung?: (path: string) => boolean
+  // The flush run rejects with this code (ENOENT: no node program to start at all) (#2628).
+  flushDeny?: string
+  // Every node run, the flush's included, ends with this code and no output: a launcher that fails on every call (#2628).
+  nodeExit?: number
+  // Runs while the flush child runs: another session's write landing meanwhile (#2628).
+  duringFlush?: (path: string) => void
+  // Every flush the ledger writer asked for: the file and what it held when it was asked for (#2628).
+  flushed?: Array<{ path: string; text: string | undefined }>
   // Paths that are a link or a folder, as the settings scripts see them (#1276).
   unsafeFiles?: Set<string>
   // Files whose guarded read fails (exit 1), as a killed or failed read script would (#1296).
@@ -361,6 +377,23 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       if (left !== undefined) return { value: { exitCode: SETTINGS_LOCK_LEFT, stdout: left.stdout, stderr: '', isStdoutTruncated: left.isTruncated === true, isStderrTruncated: false } }
       return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
+    // `node -e LEDGER_FLUSH -- <file>`: opens the file for writing, flushes it to disk, exits 0 (#2628).
+    // A file that is not there, or one the test refuses, ends with FLUSH_FAILED.
+    const flushScript = (ledgerMove as Record<string, unknown>).LEDGER_FLUSH
+    if (e.argv[0] === 'node' && typeof flushScript === 'string' && e.argv[2] === flushScript && e.argv[3] === '--') {
+      world.ran?.push([...e.argv])
+      const target = posix(e.argv[4] ?? '')
+      world.flushed?.push({ path: target, text: world.files.get(target) })
+      const failed = (ledgerMove as Record<string, unknown>).FLUSH_FAILED
+      world.duringFlush?.(target)
+      // A child that started and did not finish is a rejected run with a timeout, as the --serve stand-in's; one that could not
+      // be started at all is a rejected run too.
+      if (world.isFlushHung?.(target) === true) return { deny: 'spawn node ETIMEDOUT' }
+      if (world.flushDeny !== undefined) return { deny: world.flushDeny }
+      const exitCode = world.node === null ? 127 : world.nodeExit ?? (world.files.has(target) && world.isFlushRefused?.(target) !== true ? 0 : typeof failed === 'number' ? failed : 1)
+      const stderr = world.node === null ? 'node: command not found' : world.nodeExit !== undefined ? 'launcher failed' : ''
+      return { value: { exitCode, stdout: exitCode === 0 ? 'flushed' : '', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (e.argv[0] === 'node' && e.argv[2] === LEDGER_LINK && e.argv[3] === '--') {
       world.ran?.push([...e.argv])
       const from = posix(e.argv[4] ?? '')
@@ -482,7 +515,9 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
           : e.argv[0] === 'node'
             ? world.node === null
               ? { exitCode: 127, stdout: '', stderr: 'node: command not found' }
-              : { exitCode: 0, stdout: world.node ?? 'v24.1.0\n', stderr: '' }
+              : world.nodeExit !== undefined
+                ? { exitCode: world.nodeExit, stdout: '', stderr: 'launcher failed' }
+                : { exitCode: 0, stdout: world.node ?? 'v24.1.0\n', stderr: '' }
           : { exitCode: e.argv[0] === 'gh' ? 1 : 0, stdout: e.argv[0] === 'gh' ? '' : 'claude/progress-mod\n', stderr: '' }
     world.ran?.push([...e.argv])
     return { value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } }
@@ -530,7 +565,7 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
     const dir = `${posix(e.path ?? '').replace(/\/$/, '')}/`
     const names = [...world.files.keys()].filter(path => path.startsWith(dir) && !path.slice(dir.length).includes('/'))
     return {
-      value: names.map(path => ({ name: path.slice(dir.length), kind: 'file' as const, size: (world.files.get(path) ?? '').length, mtimeMs: world.mtimes?.[path] ?? world.mtime, isLink: false })),
+      value: names.map(path => ({ name: path.slice(dir.length), kind: 'file' as const, size: (world.files.get(path) ?? '').length, mtimeMs: world.mtimes?.[path] ?? world.mtime, isLink: world.linkFiles?.has(path) === true })),
     }
   })
   on('fs.read', async ($, e) => {

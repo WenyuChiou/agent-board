@@ -9,7 +9,9 @@ export const setupAgents = ['codex', 'cursor', 'opencode', 'grok', 'muse', 'herm
 // What a release starts doing that reaches the network or reads files it did not read before, with the version that added
 // it, its off switch (#1314), and its Settings panel switch id (#1812). Only shipped uses with a real Settings switch
 // belong here; an update from an install record older than an entry asks about it once.
-export const newUses = []
+export const newUses = [
+  { id: 'version-check', version: '0.27.0', use: 'useVersionCheck', off: 'useVersionCheckOff', switchId: 'settings-version-check-toggle' },
+]
 const versionParts = value => String(value).split(/[.+-]/).slice(0, 3).map(part => Number.parseInt(part, 10) || 0)
 export const isNewer = (one, other) => {
   const [a, b] = [versionParts(one), versionParts(other)]

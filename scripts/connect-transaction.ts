@@ -129,6 +129,21 @@ export class ConnectTransaction {
     return text
   }
 
+  // The text of a file whose bytes are valid UTF-8, '' when it is missing; otherwise it throws. A byte that is not UTF-8 reads
+  // as U+FFFD, so a file read as text and written back would no longer hold the bytes its owner wrote (#2554). The BOM stays in
+  // the text, as `read` keeps it, so the hashes agree.
+  readStrict(file: string): string {
+    let bytes: Buffer
+    try { bytes = readFileSync(file) } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') throw error
+      if (!this.observed.has(file)) this.observed.set(file, null)
+      return ''
+    }
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+    if (!this.observed.has(file)) this.observed.set(file, hash(text))
+    return text
+  }
+
   exists(file: string): boolean { return existsSync(file) }
 
   // Whether a file is known to be gone: it or a folder on its path is missing. A file that cannot be read (a folder that
@@ -174,8 +189,10 @@ export class ConnectTransaction {
       this.recoverStep()
       throw error
     }
-    this.recoverStep()
+    // Before the step is closed: saving the state can fail after the file landed, and a later write of this file must
+    // then start from the bytes that are there (#2538).
     this.observed.set(file, text === null ? null : hash(text))
+    this.recoverStep()
   }
 
   recoverStep(): void {

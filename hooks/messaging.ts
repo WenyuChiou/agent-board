@@ -86,7 +86,9 @@ export type Message = {
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
   holdUntil?: number
 }
-export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean }
+// receivers: the connection ids of the automatic receivers live now, written with their register and dropped with their disconnect,
+// so a start after any end of the board knows whose queued messages to keep (#2634).
+export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean; receivers?: string[] }
 // When a message from the board reaches an agent, as the receiver's own record states it (#1351). `line`:
 // now (goes in at once), afterWait (goes in after a wait, such as the Codex daemon's, within seconds with a Codex window open and up to 10 minutes without, #1814, #1652),
 // stepEnd (when its current step ends), nextTurn (at its next turn; it does not wake it), chatOpen (when this

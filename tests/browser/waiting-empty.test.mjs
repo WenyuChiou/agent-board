@@ -156,6 +156,50 @@ test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all 
   assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
 })
 
+test('a Needs you row with answer buttons shows its Paste needed pill and its age whole, inside the card, from 320 to 1600 px (#2452)', { timeout: 90_000 }, async () => {
+  const source = ['## Synthetic rainfall forecast and validation', [
+    '<!-- auto session=abcd1234 agent=codex state=waiting updated=2026-10-30T11:54:00Z -->',
+    '### Review the forecast',
+    '- [?] Apply the synthetic forecast change?',
+    '<!-- options=["Yes, go ahead","No, hold off"] -->',
+    '<!-- /auto session=abcd1234 -->',
+  ].join('\n'), ''].join('\n')
+  const clipped = []
+  const seen = []
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const s = STRINGS[lang]
+      const model = modelOf(source, s)
+      const page = await browser.newPage({ reducedMotion: 'reduce' })
+      try {
+        await page.route('**/*', async route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === '/api/board') await route.fulfill({ json: { model } })
+          else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+          else await route.fulfill({ status: 404, body: '' })
+        })
+        for (const width of [320, 375, 560, 800, 1280, 1600]) {
+          await page.setViewportSize({ width, height: 800 })
+          await page.goto('https://agent-board.example.test/?t=synthetic')
+          const row = page.locator('#needs article.card:not(.open)').first()
+          await row.locator('.c-line2 .answers button:visible').first().waitFor()
+          await page.evaluate(() => document.fonts.ready)
+          const measured = await row.evaluate(card => [...card.querySelectorAll('.c-line2 .c-meta > .route-pill, .c-line2 .c-meta > span:not(.surf-pill, .ag, .c-project, .route-pill)')]
+            .filter(node => node.textContent.trim() !== '')
+            .map(node => ({ text: node.textContent.trim(), isPill: node.classList.contains('route-pill'), scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, past: Math.round(node.getBoundingClientRect().right - card.getBoundingClientRect().right) })))
+          seen.push({ lang, width, measured })
+          if (!measured.some(one => one.isPill)) clipped.push({ lang, width, missing: 'pill' })
+          if (measured.length < 2) clipped.push({ lang, width, missing: 'age' })
+          for (const one of measured) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth || one.past > 0) clipped.push({ lang, width, ...one })
+        }
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+  if (process.env.AB_SHOW) console.log(JSON.stringify(seen))
+  assert.deepEqual(clipped, [], 'the pill and the age text fit their boxes')
+})
+
 const historyQuestion = '24 hours or 7 days of history?'
 const historyChoices = ['24 hours', '7 days']
 const waitingProjects = [
@@ -261,4 +305,125 @@ test('opened Needs you cards show every choice and send the same answer as the r
     }
     assert.deepEqual(missing, [], 'the opened card has one button per choice')
   })
+})
+
+test('each agent row in the sidebar carries the agent name as a tooltip and accessible name at 1280 px in all three languages (#2454)', { timeout: 60_000 }, async () => {
+  const agents = [['codex', 'Codex'], ['antigravity', 'Antigravity'], ['opencode', 'OpenCode'], ['claude', 'Claude Code'], ['cursor', 'Cursor']]
+  const source = ['## Synthetic rainfall forecast and validation', ...agents.map(([agent], index) => [
+    `<!-- auto session=abcd123${index} agent=${agent} state=working updated=2026-10-30T11:59:00Z -->`,
+    `### Synthetic task ${index}`,
+    '- [~] Run the synthetic check',
+    `<!-- /auto session=abcd123${index} -->`,
+  ].join('\n')), ''].join('\n')
+  const missing = []
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const s = STRINGS[lang]
+      const model = modelOf(source, s)
+      const page = await browser.newPage({ reducedMotion: 'reduce' })
+      try {
+        await page.route('**/*', async route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === '/api/board') await route.fulfill({ json: { model } })
+          else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+          else await route.fulfill({ status: 404, body: '' })
+        })
+        await page.setViewportSize({ width: 1280, height: 800 })
+        await page.goto('https://agent-board.example.test/?t=synthetic')
+        await page.locator('#side-agents .s-agent').first().waitFor()
+        const rows = await page.locator('#side-agents .s-agent').evaluateAll(nodes => nodes.map(node => ({
+          id: node.getAttribute('data-agent'), title: node.getAttribute('title') ?? '', label: node.getAttribute('aria-label') ?? '', text: node.textContent ?? '',
+        })))
+        for (const [id, name] of agents) {
+          const row = rows.find(one => one.id === id)
+          if (!row || !row.title.startsWith(name) || !row.label.startsWith(name) || !row.text.includes(name)) missing.push({ lang, id, name, row })
+        }
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+  assert.deepEqual(missing, [], 'every agent row names its agent in its tooltip and its accessible name')
+})
+
+test('a pick on a copy-only Needs you card shows a labeled Copy choice step, and the question wraps to two lines before it cuts (#2564)', { timeout: 90_000 }, async () => {
+  const shortQuestion = 'Should I keep the old login page for 24 hours or 7 days?'
+  const longQuestion = 'Should I keep the old login page, the old signup page and the old password reset page for 24 hours or for 7 days while we check that nobody still uses them, or remove them now?'
+  const source = ['## Synthetic login cleanup', ...[['abcd1111', shortQuestion], ['abcd1112', longQuestion]].map(([id, question]) => [
+    `<!-- auto session=${id} agent=codex state=waiting updated=2026-10-30T11:59:00Z -->`,
+    '### Review the login pages',
+    `- [?] ${question}`,
+    '<!-- options=["24 hours","7 days"] -->',
+    `<!-- /auto session=${id} -->`,
+  ].join('\n')), ''].join('\n')
+  const problems = []
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const s = STRINGS[lang]
+      const model = modelOf(source, s)
+      const page = await browser.newPage({ reducedMotion: 'reduce' })
+      try {
+        // Only the clipboard is recorded, so the test sees exactly what a person would paste.
+        await page.addInitScript(() => {
+          window.__copied = []
+          Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.__copied.push(text) } }, configurable: true })
+        })
+        await page.route('**/*', async route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === '/api/board') await route.fulfill({ json: { model } })
+          else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+          else await route.fulfill({ status: 404, body: '' })
+        })
+        for (const width of [1280, 375]) {
+          await page.setViewportSize({ width, height: 800 })
+          await page.goto('https://agent-board.example.test/?t=synthetic')
+          const card = page.locator('#needs article.card').filter({ hasText: shortQuestion })
+          await card.waitFor()
+          await page.evaluate(() => document.fonts.ready)
+          const at = `${lang} at ${width}px`
+
+          // The title shows whole in up to two lines; a longer one is cut at the second line, not the first.
+          const titles = await page.locator('#needs article.card .q-toggle .q').evaluateAll(nodes => nodes.map(node => {
+            const lineHeight = parseFloat(getComputedStyle(node).lineHeight)
+            return { text: node.textContent, height: node.clientHeight, lineHeight, isCut: node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1 }
+          }))
+          for (const title of titles) {
+            if (title.height > title.lineHeight * 2 + 1) problems.push(`${at}: a title takes more than two lines: ${title.text.slice(0, 30)}`)
+            if (title.text === shortQuestion && title.isCut) problems.push(`${at}: the short title is cut`)
+            if (title.text === longQuestion && !title.isCut) problems.push(`${at}: the long title is not cut at two lines`)
+          }
+
+          // A pick alone copies nothing; the step after it is a button that says what it does.
+          const choice = card.getByRole('button', { name: '24 hours', exact: true })
+          await choice.focus()
+          await page.keyboard.press('Enter')
+          assert.equal(await choice.getAttribute('aria-pressed'), 'true', at)
+          assert.deepEqual(await page.evaluate(() => window.__copied), [], `${at}: picking copies nothing`)
+          const step = card.getByRole('button', { name: s.pgCopyChoice, exact: true })
+          // Tab walks past the other choice, then lands on the step.
+          let isFocused = false
+          for (let presses = 0; presses < 2 && !isFocused; presses++) {
+            await page.keyboard.press('Tab')
+            isFocused = await step.evaluate(node => node === document.activeElement)
+          }
+          if (!isFocused) { problems.push(`${at}: Tab after the pick does not reach the labeled step`); await step.focus() }
+          const label = step.locator('.sr-lbl')
+          const box = await label.boundingBox()
+          const shown = await label.evaluate(node => { const style = getComputedStyle(node); return style.position !== 'absolute' && style.clipPath === 'none' })
+          if (!shown || !box || box.width < 20 || box.height < 8 || (await label.textContent()) !== s.pgCopyChoice) problems.push(`${at}: the next step shows no visible label ${s.pgCopyChoice}`)
+          if (lang === 'en' && s.pgCopyChoice !== 'Copy choice') problems.push(`${at}: the label reads ${s.pgCopyChoice}`)
+          const stepBox = await step.boundingBox()
+          const cardBox = await card.boundingBox()
+          if (stepBox.x < cardBox.x - 1 || stepBox.x + stepBox.width > cardBox.x + cardBox.width + 1) problems.push(`${at}: the step sticks out of the card`)
+
+          // Pressing it copies the picked answer and says to paste it.
+          await page.keyboard.press('Enter')
+          await page.waitForFunction(() => window.__copied.length > 0)
+          assert.deepEqual(await page.evaluate(() => window.__copied), ['24 hours'], at)
+          await card.getByText(s.pgPasteIn('24 hours', 'Codex')).first().waitFor({ state: 'attached' })
+        }
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+  assert.deepEqual(problems, [], 'the pick, the labeled step and the question title')
 })
