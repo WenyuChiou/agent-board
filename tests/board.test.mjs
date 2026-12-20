@@ -1112,6 +1112,44 @@ fs.fsyncSync = fd => {
   }
 })
 
+// Guard (#2628): the page server answers polls, claims and releases on one event loop, so it writes the ledger as main
+// does, with no flush that could hold every message while the disk answers. The flush here fails, so a server that
+// flushed would keep the old (missing) ledger; one that does not writes it and never asks for the flush.
+test('the page server writes the ledger without a flush, as on main (#2628)', { timeout: 30_000 }, async () => {
+  const faults = mkdtempSync(join(tmpdir(), 'board-fault-'))
+  const preload = join(faults, 'fault.cjs'), flushes = join(faults, 'flushes.txt')
+  writeFileSync(preload, `const fs = require('node:fs')
+const path = require('node:path')
+const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const isTemp = name => { const base = path.basename(String(name)); return base.startsWith('progress-questions.json.') && base.endsWith('.board-tmp') }
+const names = new Set()
+fs.openSync = (name, ...rest) => { const fd = originalOpen(name, ...rest); if (isTemp(name)) names.add(fd); return fd }
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    fs.appendFileSync(${JSON.stringify(flushes)}, 'flush\\n')
+    throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => { names.delete(fd); return originalClose(fd) }
+require('node:module').syncBuiltinESMExports()
+`)
+  let board
+  try {
+    board = await page('', { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+    const seen = await board.call('GET', '/api/board')
+    assert.equal(seen.status, 200, seen.body)
+    const ledger = join(board.dir, 'progress-questions.json')
+    assert.ok(existsSync(ledger), 'the page server wrote the ledger for the board\'s question')
+    assert.ok(JSON.parse(readFileSync(ledger, 'utf8')).records.length > 0, 'the ledger holds the question')
+    assert.equal(existsSync(flushes), false, 'the page server asked for no ledger flush')
+    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp')), [])
+  } finally {
+    await board?.close()
+    rmSync(faults, { recursive: true, force: true })
+  }
+})
+
 test('a refused rename retry rechecks the destination and preserves another writer\'s progress or question update', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
