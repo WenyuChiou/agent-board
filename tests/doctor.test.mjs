@@ -1265,9 +1265,12 @@ test('doctor --fix moves every temporary write a board makes, named after the fi
     shared('progress-journal-2026-12.md'), `progress-journal-2026-12-2.md.${DEAD_PID}.${TEMP_UUID}.tmp`, shared('progress-archive-2026-11.md'),
     shared('progress-archive-2026-11-2.md'), shared('progress-seen.json'), shared('progress-answered.json'), shared('progress-archived-sessions.json'),
     shared('progress-run-cursor.txt'), `progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`,
+    // The connector's writes beside the board (connect-transaction.ts): fixed names whatever the board is called.
+    `progress-report.ps1.${DEAD_PID}.${TEMP_HEX}.tmp`, `progress-report.sh.${DEAD_PID}.${TEMP_HEX}.tmp`, `progress-hook.mjs.${DEAD_PID}.${TEMP_HEX}.tmp`,
   ]
   const own = [`progress-questions-retired-${proofHash}.json`, 'progress-seen.json', 'progress-window.json', 'progress-archived-sessions.json',
-    'progress-archive-2026-11.md', 'progress-journal-2026-12.md', 'progress-run-cursor.txt', `progress-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`]
+    'progress-archive-2026-11.md', 'progress-journal-2026-12.md', 'progress-run-cursor.txt', `progress-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`,
+    'progress-report.ps1', 'progress-report.sh', 'progress-hook.mjs', 'progress-page-state.json', `progress-page-state-done-${'d'.repeat(64)}.json`]
   for (const name of temps) expired(join(f.data, name), 'synthetic crashed write')
   for (const name of own) expired(join(f.data, name), name.includes('-retired-') ? proofText('retired') : `synthetic ${name}\n`)
   const result = fixJson(f.doctor('--fix', '--json'), 0)
@@ -1302,13 +1305,54 @@ test('doctor --fix for a progress file named progress, with no extension, moves 
   keptAside(f, names)
 })
 
-test('doctor --fix for board.md moves an old temporary write of the folder\'s page-state receipt, which every board names progress-page-state-done-... (#2648)', t => {
+test('doctor --fix for board.md moves old temporary writes of the folder\'s files that every board names the same: the page-state receipt, progress-report and progress-hook.mjs (#2648)', t => {
   const f = fixture(t, { name: 'board.md' })
-  const crashed = join(f.data, `progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`)
-  expired(crashed, '{"version":1')
+  const temps = [`progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`, `progress-report.ps1.${DEAD_PID}.${TEMP_HEX}.tmp`,
+    `progress-report.sh.${DEAD_PID}.${TEMP_HEX}.tmp`, `progress-hook.mjs.${DEAD_PID}.${TEMP_HEX}.tmp`]
+  for (const name of temps) expired(join(f.data, name), 'synthetic crashed write')
   const result = fixJson(f.doctor('--fix', '--json'), 0)
-  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
-  assert.equal(existsSync(crashed), false)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), temps.map(() => ['TEMP_LEFTOVER', 'moved']))
+  for (const name of temps) assert.equal(existsSync(join(f.data, name)), false, `${name} is moved aside`)
+})
+
+// The remote merge script writes `.progress-` and 8 random characters `.tmp` in the board's folder, whatever the board is
+// called (remote-reporter/merge.py), so it is the folder's leftover beside a board of any name.
+test('doctor --fix moves an old temporary write of the remote merge script, .progress- and eight characters .tmp, beside a board of any name (#2648)', t => {
+  for (const name of ['.progress.md', 'progress.md', 'board.md']) {
+    const f = fixture(t, { name })
+    const crashed = join(f.data, '.progress-abc12_xy.tmp')
+    expired(crashed, 'synthetic crashed write')
+    const result = fixJson(f.doctor('--fix', '--json'), 0)
+    assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']], name)
+    assert.equal(existsSync(crashed), false, name)
+  }
+})
+
+test('doctor --fix for progress.md moves no file that only looks like a temporary write of a folder file: .progress-abc.tmp, .progress-abc12_xy.tmp.bak, progress-report.sh.tmp, progress-hook.mjs.123.tmp (#2648)', t => {
+  const f = fixture(t)
+  const names = ['.progress-abc.tmp', '.progress-abc12_xy.tmp.bak', 'progress-report.sh.tmp', 'progress-hook.mjs.123.tmp']
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  keptAside(f, names)
+})
+
+// A folder file has a fixed name, so the progress file, whose name the person picks, may be spelled like a temporary write of
+// one. The progress file is never a leftover; its own crashed write still is.
+test('doctor --fix never moves the progress file itself when its name reads like a temporary write of a folder file, and still moves its own crashed write (#2648)', t => {
+  for (const name of [`progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`, `progress-report.sh.${DEAD_PID}.${TEMP_HEX}.tmp`,
+    `progress-hook.mjs.${DEAD_PID}.${TEMP_HEX}.tmp`, '.progress-abc12_xy.tmp']) {
+    const f = fixture(t, { name })
+    utimesSync(f.progress, old, old)
+    const crashed = `${f.progress}.${DEAD_PID}.${TEMP_UUID}.tmp`
+    expired(crashed, 'synthetic crashed write')
+    const result = fixJson(f.doctor('--fix', '--json'), 0)
+    assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']], name)
+    assert.equal(existsSync(crashed), false, name)
+    assert.equal(readFileSync(f.progress, 'utf8'), '## synthetic\n', name)
+    assert.deepEqual(asides(f.progress), [], name)
+  }
 })
 
 test('a torn question proof is named and repaired by --fix (#2625)', t => {
