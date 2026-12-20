@@ -90,6 +90,7 @@ import {
   type World,
 } from './pane-helpers'
 import { parsePendingArchive } from '../hooks/journal'
+import { questionProofJson } from '../hooks/questions'
 import { linesOf, scanBlocks, takeArchivable } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
 import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, parseNotes, undoneNotesOf } from '../hooks/archived-block'
@@ -633,6 +634,42 @@ test('retirement proofs reject stale active replay and proof storage failures ke
   world.unlistable = new Set(['/home/me/.claude'])
   await clock.advance(2100)
   expect(await ui.find({ type: 'Button', key: `${key}::hide` })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a proof left pending after a failed write is written whole over the torn copy at its name (#2625)', async ($, on) => {
+  const board = `## data-pipeline\n<!-- auto session=a1b2c3d4 state=waiting updated=2026-10-16T11:50:00Z -->\n### Ship\n- [?] Ship it, OK?\n<!-- /auto session=a1b2c3d4 -->\n`
+  const world: World = { files: new Map([[FILE, board]]), mtime: 1, hasTasks: true, store: { opened: ['waiting', 'hidden'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const key = 'data-pipeline::Ship::0'
+  const id = storedQuestion(world, 'Ship it, OK?')
+  const proof = questionProofPath(FILE, 'retired', sha256(id))
+  // The write of the proof fails, so it stays pending.
+  world.unwritable = new Set([proof])
+  world.files.set(FILE, board.replace('- [?]', '- [x]'))
+  world.mtime += 1
+  await clock.advance(2100)
+  expect(world.files.has(proof)).toBe(false)
+  // The failed write left a copy cut short at the name; the next pass writes the proof whole over it.
+  world.files.set(proof, '{')
+  world.mtime += 1
+  world.unwritable.clear()
+  await clock.advance(2100)
+  expect(world.files.get(proof)).toBe(questionProofJson('retired', sha256(id)))
+  const record = (JSON.parse(world.files.get(QUESTIONS) ?? '{"records":[]}') as { records: { id: string; isWaiting: boolean }[] }).records.find(one => one.id === id)
+  expect(record?.isWaiting ?? false).toBe(false)
+  // The same words asked again are a new question, and hiding it works.
+  world.files.set(FILE, board)
+  world.mtime += 1
+  await clock.advance(2100)
+  const renewed = storedQuestion(world, 'Ship it, OK?')
+  expect(renewed).not.toBe('')
+  expect(renewed).not.toBe(id)
+  await ui.press({ key: `${key}::hide` })
+  expect(JSON.parse(world.files.get(ANSWERED) ?? '{}').answered).toEqual([renewed])
+  expect(await ui.find({ type: 'Button', key: `${key}::unhide` })).toBeDefined()
   await ui.unmount()
 })
 

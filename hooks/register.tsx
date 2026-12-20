@@ -642,7 +642,8 @@ const keepQuestionProof = async ($: EngineInterface, path: string, kind: keyof Q
   pendingQuestionProofs.set(file, { path, kind, hash })
   const text = questionProofJson(kind, hash)
   if (await $.fs.exists(file)) {
-    if (!isQuestionProof(await $.fs.read(file), kind, hash)) throw new Error('QUESTION_PROOF_UNREADABLE')
+    // A copy a crash cut short is written again whole; the name already says what the proof proves (#2625).
+    if (!isQuestionProof(await $.fs.read(file), kind, hash)) await $.fs.write(file, text)
   } else {
     await $.fs.write(file, text)
   }
