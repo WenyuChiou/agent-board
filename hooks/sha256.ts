@@ -100,11 +100,21 @@ const CACHE_ENTRIES = 2048
 const CACHE_INPUT = 4096
 const cache = new Map<string, string>()
 
+// The board script runs on Node, whose own SHA-256 of a task's long notes is several times faster than the loop above;
+// a confirm key hashes those notes on every read of the board (#2656). It hands that hash in here; the plugin keeps the
+// loop. Both give the same hash of every string: Node encodes a lone surrogate as U+FFFD, as TextEncoder does.
+let engine: (text: string) => string = computeSha256
+
+export const useSha256 = (hash: (text: string) => string): void => {
+  engine = hash
+  cache.clear()
+}
+
 export const sha256 = (text: string): string => {
-  if (text.length > CACHE_INPUT) return computeSha256(text)
+  if (text.length > CACHE_INPUT) return engine(text)
   const held = cache.get(text)
   if (held !== undefined) return held
-  const hash = computeSha256(text)
+  const hash = engine(text)
   if (cache.size >= CACHE_ENTRIES) cache.clear()
   cache.set(text, hash)
   return hash
