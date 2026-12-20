@@ -1357,8 +1357,10 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       writeFileSync(temp, after)
       // The ledger is flushed before it is placed, so a power loss cannot leave an empty or partial file under its name;
       // a flush that fails leaves the old ledger as it is (#2628). progress.md is not flushed. It comes before the
-      // chmod, since a read-only mode would refuse the flush's own open.
-      if (isLedger) flushFile(temp)
+      // chmod, since a read-only mode would refuse the flush's own open. Not in the page server (`--serve-child`, the
+      // only process that runs startServer): it answers every message on this event loop, and a flush there would hold
+      // them all while the disk answers; its ledger write stays as main's until #2628 flushes it off the loop.
+      if (isLedger && !args.includes('--serve-child')) flushFile(temp)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
