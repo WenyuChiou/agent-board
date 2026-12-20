@@ -373,13 +373,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       state = expireMailboxes(state, Date.now())
       // A message an automatic receiver left queued keeps its stamp across a restart of the hub; expire() refuses it on time.
       // A lapsed mailbox's queued message stays queued for its session's return, with no time limit (#1432).
-      // The ids the store recorded as live automatic receivers were cut off with the board: what they left is kept like a goodbye's, and
-      // every message kept is stamped with this start, so its 10 minutes count the board's uptime (#2634).
+      // The ids the store recorded as live automatic receivers were cut off with the board: what they left is kept like a goodbye's: a queued
+      // message with no stamp is stamped with this start, and one that has a stamp keeps it, so a restart never restarts its 10 minutes (#2634).
       const recorded = state.receivers ?? []
       for (const id of new Set(state.messages.map(one => one.target))) {
         const isLapsed = isMailboxTarget(id) && state.messages.some(one => one.target === id && one.status === 'queued' && one.lapsedAt !== undefined)
         if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), isLapsed ? 'lapsed' : recorded.includes(id) || state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
-        if (!isLapsed && !state.mailboxes?.some(one => one.id === id)) state = { ...state, messages: state.messages.map(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined ? { ...one, leftAt: Date.now() } : one) }
       }
       const { receivers: _recorded, ...cleared } = state
       state = cleared

@@ -85,6 +85,9 @@ export type Message = {
   // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
   holdUntil?: number
+  // The connections this message was bound to before a later receiver took it over, the last four: a retry of the send that names one
+  // of them still finds the message (#2634).
+  formerTargets?: string[]
 }
 // receivers: the connection ids of the automatic receivers live now, written with their register and dropped with their disconnect,
 // so a start after any end of the board knows whose queued messages to keep (#2634).
@@ -291,7 +294,7 @@ export const senderLabel = (from: string): string => {
 export const textHash = (text: string): string => sha256(JSON.stringify(text))
 // What anyone but the receiver is shown of a message: no nonce or hash, no wake error code (#1609), and a reply without
 // the nonce its ACK line carries.
-export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError'> => ({
+export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, formerTargets: _formerTargets, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError' | 'formerTargets'> => ({
   ...one,
   reply: nonce !== '' && (one.reply === `ACK ${nonce}` || one.reply.startsWith(`ACK ${nonce} `)) ? one.reply.slice(`ACK ${nonce}`.length).trimStart() : one.reply,
 })
@@ -475,7 +478,7 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   const existing = state.messages.find(one => one.id === request.id)
   if (existing) {
     const isMovedMailbox = request.target === `mailbox_${sha256(existing.to).slice(0, 24)}` && request.turn === 'session'
-    if ((!isMovedMailbox && (existing.target !== request.target || existing.turn !== request.turn)) || existing.from !== request.from || existing.hash !== textHash(request.text)) throw new Error('ID_CONFLICT')
+    if ((!isMovedMailbox && ((existing.target !== request.target && existing.formerTargets?.includes(request.target) !== true) || existing.turn !== request.turn)) || existing.from !== request.from || existing.hash !== textHash(request.text)) throw new Error('ID_CONFLICT')
     return { state, message: existing }
   }
   if (from !== 'board') {
@@ -689,5 +692,5 @@ export const rebindMessages = (state: MessageState, target: Connection, isLive: 
   // The app's clock goes with the app: a receiver of another surface that takes the message over starts none (#557, #1578).
   const isClockKept = HELD_CLOCK_SURFACES.includes(target.surface)
   const moved = (one: Message): Partial<Message> => isMoved(one) ? { surface: target.surface, line: CODEX_TERMINAL_LINES[target.surface] } : {}
-  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), ...moved(one), target: target.id, turn: target.turn } }) } : state
+  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, formerTargets: [...(one.formerTargets ?? []), one.target].slice(-4), ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), ...moved(one), target: target.id, turn: target.turn } }) } : state
 }

@@ -49,6 +49,8 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
     if (one.wakeError !== undefined && (one.wake !== 'failed' || typeof one.wakeError !== 'string')) throw new Error('INVALID_MESSAGE_STORE')
     if (one.wakeError !== undefined) messageId(one.wakeError)
     if (one.surface !== undefined && (typeof one.surface !== 'string' || one.surface === '' || /[\r\n]/.test(one.surface))) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.formerTargets !== undefined && (!Array.isArray(one.formerTargets) || one.formerTargets.length > 4)) throw new Error('INVALID_MESSAGE_STORE')
+    for (const former of one.formerTargets ?? []) messageId(former)
     messageId(one.target)
     messageId(one.turn)
     messageText(one.from, 300)
