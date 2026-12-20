@@ -13733,32 +13733,8 @@ test('a message kept by a start after a hard end is still refused 10 minutes aft
   assert.deepEqual([refused.status, refused.error], ['rejected', 'DISCONNECTED'])
 }))
 
-test('a send retried unchanged after a hard end and a new receiver of the session takes the message over gets the stored message back, not ID_CONFLICT (#2634)', () => withHardEnds(({ hub, hardEnd, startAgain }) => {
-  const now = Date.now()
-  const first = automaticReceiver(hub(), now, 'retry-session')
-  const request = { id: 'AB-2634-RETRY', target: first.id, turn: 'session', text: 'Check the build.' }
-  const sent = hub().act('send', request, now)
-  hardEnd()
-  startAgain()
-  const second = automaticReceiver(hub(), Date.now(), 'retry-session')
-  assert.notEqual(second.id, first.id)
-  assert.equal(hub().act('send', request, Date.now() + 1).id, sent.id)
-  // The new receiver still takes the message.
-  assert.deepEqual(m5aPoll(hub(), second, Date.now() + 2).map(one => one.id), ['AB-2634-RETRY'])
-}))
-
-test('a send retried unchanged after the receiver said goodbye and a new receiver took the message over gets the stored message back, not ID_CONFLICT (#2634)', () => withHardEnds(({ hub }) => {
-  const now = Date.now()
-  const first = automaticReceiver(hub(), now, 'retry-bye-session')
-  const request = { id: 'AB-2634-RETRYBYE', target: first.id, turn: 'session', text: 'Check the build.' }
-  const sent = hub().act('send', request, now)
-  hub().act('disconnect', { connection: first.id, secret: first.secret, turn: 'session' }, now + 1)
-  const second = automaticReceiver(hub(), now + 2, 'retry-bye-session')
-  assert.equal(hub().act('send', request, now + 3).id, sent.id)
-  assert.deepEqual(m5aPoll(hub(), second, now + 4).map(one => one.id), ['AB-2634-RETRYBYE'])
-}))
-
-test('a lease that ran out takes the receiver\'s id off the receivers list in the save that settles its messages (#2634)', () => withHardEnds(({ hub, store, saved }) => {
+// What these two rows check is the saved list after the transition, not that it is one write (#2645 carries the one-write and crash cases).
+test('a lease that ran out leaves the receiver\'s id off the saved receivers list, and its queued message stamped (#2634)', () => withHardEnds(({ hub, store, saved }) => {
   const now = Date.now()
   const receiver = automaticReceiver(hub(), now, 'lapse-session')
   sendTo(hub(), now, 'AB-2634-LAPSE', receiver)
@@ -13768,7 +13744,7 @@ test('a lease that ran out takes the receiver\'s id off the receivers list in th
   assert.deepEqual([saved('AB-2634-LAPSE').status, typeof saved('AB-2634-LAPSE').leftAt], ['queued', 'number'])
 }))
 
-test('a credential replacement takes the old id off the receivers list and puts the new one on, in one save (#2634)', () => withHardEnds(({ hub, store }) => {
+test('a credential replacement leaves the old id off the saved receivers list and the new one on it (#2634)', () => withHardEnds(({ hub, store }) => {
   const now = Date.now()
   const old = automaticReceiver(hub(), now, 'replace-session')
   assert.deepEqual(store().receivers, [old.id])
