@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { registerHooks } from 'node:module'
 import assert from 'node:assert/strict'
 
-const { IDLE_HOPS, IDLE_HOP_STALL_MS, idleStep } = await import('../scripts/board-idle.ts')
+const { AWAITED_CAP_MS, awaitedStreak, IDLE_HOPS, IDLE_HOP_STALL_MS, idleStep } = await import('../scripts/board-idle.ts')
 // hooks/serve.ts imports its neighbours without an extension, which only the bundle build resolves.
 const { idleTimeout } = await (async () => {
   const loader = registerHooks({
@@ -95,4 +95,30 @@ test('an omitted idle option is 60 minutes, an explicit 0 never closes, an expli
   assert.equal(idleTimeout('30'), 1_800_000)
   assert.equal(idleTimeout('0.02'), 1200)
   for (const bad of ['abc', '-1', '', '600000']) assert.throws(() => idleTimeout(bad), /INVALID_IDLE_MINUTES/, bad)
+})
+
+// #2624: messages owed to live sessions keep the board at most AWAITED_CAP_MS in a row. `judge` runs one idle check as the server's
+// judgeIdle does, on a synthetic clock: the streak first, then the step; the hops after it come 1 ms apart, an unbroken chain.
+test('messages owed to live sessions keep an idle page for at most 24 hours in a row, and then it closes (#2624)', () => {
+  const limit = 3_600_000
+  let since = null
+  const judge = (now, isAwaited, watch = null) => {
+    const streak = awaitedStreak(since, now, isAwaited)
+    since = streak.since
+    return idleStep(watch, now, 0, streak.isOwed, limit)
+  }
+  // Checks every 30 s (the default limit's interval) find a message owed from minute 1 on; nobody asks the page after 0.
+  const start = 60_000
+  for (let now = start; now < start + AWAITED_CAP_MS; now += 30_000) assert.equal(judge(now, true).kind, 'stay', `at ${now} ms`)
+  // 24 hours into the streak the messages stop counting: the check starts the re-check chain, and its last hop stops the board.
+  let now = start + AWAITED_CAP_MS
+  let step = judge(now, true)
+  assert.equal(step.kind, 'hop')
+  while (step.kind === 'hop') { now += 1; step = judge(now, true, step.watch) }
+  assert.equal(step.kind, 'stop')
+  // A check that finds nothing owed ends the streak; from the next one that does, owed messages count again for 24 hours.
+  assert.equal(judge(now + 30_000, false).kind, 'hop')
+  assert.equal(judge(now + 60_000, true).kind, 'stay')
+  assert.equal(judge(now + 60_000 + AWAITED_CAP_MS - 1, true).kind, 'stay')
+  assert.equal(judge(now + 60_000 + AWAITED_CAP_MS, true).kind, 'hop')
 })

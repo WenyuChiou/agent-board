@@ -437,10 +437,14 @@ disconnects its receivers; they must reconnect explicitly to the new board URL. 
 only the browser tab leaves the local service and receivers running. Local idle shutdown
 is 60 minutes with no page asking by default; `--idle-minutes 30` sets another time and
 `--idle-minutes 0` disables it. The board counts as in use, and does not close, while a
-delivery is under way or a message a connected session has yet to take or acknowledge is
-waiting (it stops counting 15 seconds after that session stops polling). The LAN listener's separate timeout
-is unchanged. Receiver traffic under `/api/messages/*` does not refresh either page's
-activity timer, so polling cannot prevent an idle shutdown.
+delivery is under way or a message waits for a connected session to take or acknowledge it,
+including one the session accepted before its connection dropped and it connected again. A
+message counts only while its session has a live connection that is neither an automatic
+receiver nor contested (until 15 seconds after the session's last poll), never when it went
+to an automatic receiver or a hook mailbox or carries another error, and for at most 24 hours
+in a row. The LAN listener's separate timeout is unchanged. Receiver traffic under
+`/api/messages/*` does not refresh either page's activity timer: polling alone never keeps
+the board open, only while such a message waits for that session.
 
 ## What the receipts mean
 

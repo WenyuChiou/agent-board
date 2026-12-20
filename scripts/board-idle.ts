@@ -24,6 +24,17 @@ export type IdleWatch = { seen: number; at: number; hops: number }
 // again from a new reading after IDLE_RETRY_MS (setTimeout); stop: the board is idle.
 export type IdleStep = { kind: 'stay' } | { kind: 'hop'; watch: IdleWatch } | { kind: 'retry' } | { kind: 'stop' }
 
+// Messages owed to live sessions (messaging.isAwaited) keep an idle board at most this long in a row (#2624): a session that keeps
+// polling while its message never settles (a turn that never ends, an ACK that never comes) cannot keep the page server up for good.
+export const AWAITED_CAP_MS = 24 * 60 * 60 * 1000
+// The streak of idle checks that found a message owed: when it began (null: the last check found none), and whether owed messages
+// still keep the board. The server keeps the streak in memory only; the first check that finds nothing owed ends it, and messages
+// count again from the next one that does.
+export const awaitedStreak = (since: number | null, now: number, isAwaited: boolean): { since: number | null; isOwed: boolean } => {
+  const began = isAwaited ? since ?? now : null
+  return { since: began, isOwed: began !== null && now - began < AWAITED_CAP_MS }
+}
+
 export const idleStep = (watch: IdleWatch | null, now: number, lastSeen: number, isBusy: boolean, idleMs: number): IdleStep => {
   if (idleMs <= 0 || isBusy || now - lastSeen <= idleMs) return { kind: 'stay' }
   // A first stale reading, or one after a request that still left the board stale: a new chain from here.

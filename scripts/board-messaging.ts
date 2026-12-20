@@ -480,15 +480,17 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const to = address(agent, session)
       return state.messages.some(one => one.to === to && !isFinished(one))
     },
-    // Whether a message is owed to a live session receiver (the page server's idle exit, #2624): open, with no error, and its target
-    // connection's lease still running. An automatic receiver (its leaving leaves messages queued) or a contested connection does not
-    // count, and a hook mailbox is not a connection. Read from memory only, never from when the message last changed: it ends when the
-    // message settles or the lease runs out (15 s after the receiving program stops polling).
-    isAwaited: (now: number): boolean => state.messages.some(one => {
-      if (isFinished(one) || one.error !== '') return false
-      const to = connections.get(one.target)
-      return to !== undefined && to.expires > now && to.keepsQueued !== true && to.contested !== true
-    }),
+    // Whether a message is owed to a live session (the page server's idle exit, #2624): unfinished, and its session (agent and session,
+    // not the connection id, which a session that reconnects after a gap in its polls gets anew) has a live connection that is not an
+    // automatic receiver and not contested. Its error is empty, or it is an accepted delivery whose connection dropped (DISCONNECTED),
+    // whose ACK the session's new connection can still bring. An automatic receiver's session has no other uncontested connection, so
+    // its messages, approval waits included (#1516), stay out, and so does every other error (APPROVAL_TIMEOUT, DELIVERY_UNCERTAIN); a
+    // hook mailbox's message waits in its mailbox across a restart (#1432). Read from memory only, never from when the message last
+    // changed: it ends when the message settles, or 15 s (LEASE_MS) after the session's last poll.
+    isAwaited: (now: number): boolean => {
+      const served = new Set([...connections.values()].filter(one => one.expires > now && one.keepsQueued !== true && one.contested !== true).map(one => address(one.agent, one.session)))
+      return served.size > 0 && state.messages.some(one => served.has(one.to) && !isMailboxTarget(one.target) && !isFinished(one) && (one.error === '' || one.status === 'accepted' && one.error === 'DISCONNECTED'))
+    },
     close: (): void => {
       if (isClosed) return
       // Quiesce every store method before releasing the lifetime claim.
