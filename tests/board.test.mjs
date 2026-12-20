@@ -10998,6 +10998,7 @@ syncFault2067()
 // the name, so it is never opened at its own name. The preload logs, for a retirement proof, every write-mode open, link and
 // rename (`<call>\t<proof>\t<source>`), and acts on flags kept beside the progress file:
 //   `.refuse`  refuses the link with EACCES, and the move program a refused link falls back to;
+//   `.nolink`  makes the link fail with EPERM, as a volume without hard links does; `.norename` refuses a rename onto a proof name;
 //   `.torn`    names a proof; a cut-short copy appears at it at the first write-mode open of its name, or the first link onto it;
 //   `.valid`   names a proof; a whole copy appears at the first link onto it (only a link), its inode and time written to `.valid-hit`.
 const proofFaults = `
@@ -11035,12 +11036,14 @@ faultFs2625.linkSync = (from, to, ...args) => {
   if (isProof2625(to)) {
     log2625('link', String(to), String(from))
     appear2625(to, true)
+    if (faultFs2625.existsSync(base2625 + '.nolink')) throw Object.assign(new Error('synthetic no hard links'), { code: 'EPERM' })
     if (faultFs2625.existsSync(base2625 + '.refuse')) throw Object.assign(new Error('synthetic link refusal'), { code: 'EACCES' })
   }
   return link2625(from, to, ...args)
 }
 faultFs2625.renameSync = (from, to, ...args) => {
   if (isProof2625(to)) log2625('rename', String(to), String(from))
+  if (isProof2625(to) && faultFs2625.existsSync(base2625 + '.norename')) throw Object.assign(new Error('synthetic rename refusal'), { code: 'EACCES' })
   return rename2625(from, to, ...args)
 }
 faultCp2625.spawnSync = (tool, argv, ...rest) => {
@@ -11110,6 +11113,39 @@ test('a page replaces a torn retirement proof and retires its question (#2625)',
     assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')
     assert.deepEqual(temps(), [])
     assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger')
+  })
+})
+
+test('a proof lands by rename when the link gives EPERM on a volume without hard links (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, log, temps }) => {
+    writeFileSync(base + '.nolink', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the link was tried and refused with EPERM')
+    assert.deepEqual(log('rename').map(parts => parts[1]), [proof], 'the free name took the temp file by rename')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question is retired')
+  })
+})
+
+test('a proof refused at the link and at the rename stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, original, hash, board, proof, ledger, tick, log, temps }) => {
+    writeFileSync(base + '.nolink', '')
+    writeFileSync(base + '.norename', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('rename').map(parts => parts[1]), [proof], 'the rename was tried and refused')
+    assert.equal(existsSync(proof), false, 'nothing is at the proof name')
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.deepEqual(ledger(), original, 'the question stays waiting until its proof lands')
+    rmSync(base + '.nolink')
+    rmSync(base + '.norename')
+    const recovered = await board.call('GET', '/api/board')
+    assert.equal(recovered.status, 200, recovered.body)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves once its proof exists')
   })
 })
 
