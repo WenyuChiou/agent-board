@@ -24,22 +24,24 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
     const count = readSync(fd, bytes, 0, bytes.length, 0)
     if (count > 2048 || count !== actual.size) throw new Error('RECOVERY_CLAIM_CHANGED')
     const text = bytes.subarray(0, count).toString('utf8')
-    const owner = JSON.parse(text) as { version?: unknown; pid?: unknown; token?: unknown; created?: unknown }
-    if (owner.version !== 1 || typeof owner.pid !== 'number' || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
-      || typeof owner.token !== 'string' || !/^[a-f0-9]{32}$/.test(owner.token)
-      || typeof owner.created !== 'number' || !Number.isSafeInteger(owner.created) || owner.created < 0 || owner.created > now + 60000) throw new Error('INVALID_RECOVERY_CLAIM')
-    if (owner.token === request.token && owner.pid === request.pid && owner.created === request.created) return true
-    if (owner.token !== request.previous) return false
-    if (request.previous === request.token) {
-      if (owner.created !== request.created) return false
+    let owner: { version?: unknown; pid?: unknown; token?: unknown; created?: unknown } | null | undefined
+    try { owner = JSON.parse(text) } catch { owner = undefined }
+    const isOwner = owner !== null && typeof owner === 'object' && owner.version === 1
+      && typeof owner.pid === 'number' && Number.isSafeInteger(owner.pid) && owner.pid > 0
+      && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token)
+      && typeof owner.created === 'number' && Number.isSafeInteger(owner.created) && owner.created >= 0
+    if (!isOwner) {
+      // A torn claim names no holder: the takeover that read these very bytes replaces it, at any age.
+      const fingerprint = createHash('sha256').update(bytes.subarray(0, count)).digest('hex').slice(0, 32)
+      if (request.previous !== fingerprint || request.previous === request.token) return false
     } else {
-      if (now - owner.created < 30000) return false
-      let isDead = false
-      try { process.kill(owner.pid, 0) } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('RECOVERY_OWNER_UNVERIFIED')
-        isDead = true
-      }
-      if (!isDead) return false
+      const held = owner as { pid: number; token: string; created: number }
+      if (held.token === request.token && held.pid === request.pid && held.created === request.created) return true
+      if (held.token !== request.previous) return false
+      if (request.previous === request.token) {
+        if (held.created !== request.created) return false
+      // Stale as the hook read it: the takeover carries the hook's clock, so the pass and the hook agree on the same claim.
+      } else if (held.created <= request.created && request.created - held.created <= 10000) return false
     }
     const current = lstatSync(file)
     const checked = Buffer.alloc(2049)

@@ -948,6 +948,208 @@ fs.renameSync = (from, to, ...rest) => {
   assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
 })
 
+// #2628: a power loss between the rename and the disk's own write-back can leave the ledger empty or
+// cut off, so the temp file is flushed (fsync) and closed before it is renamed or linked into place.
+// Real power loss cannot be tested here: these tests prove the order of the calls and the failure path.
+// The fault stands in for the disk: it records, for the ledger's own temp file, whether the file was
+// flushed, what it held when it was, and whether it was closed before it was moved onto the ledger.
+// `onFlush` runs inside the flush with `temp` and `count` (the flush's number, from 1) in scope.
+const ledgerFlushFault = (onFlush = '') => questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const originalRename = fs.renameSync, originalLink = fs.linkSync, originalRead = fs.readFileSync
+const isTemp = name => String(name).startsWith(ledger + '.') && String(name).endsWith('.board-tmp')
+const names = new Map()
+let flushed = null, count = 0
+const trace = entry => process.stderr.write('TRACE ' + JSON.stringify(entry) + '\\n')
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  if (isTemp(name)) names.set(fd, String(name))
+  return fd
+}
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    const temp = names.get(fd)
+    count += 1
+    trace({ step: 'flush', count })
+    ${onFlush}
+    flushed = { fd, temp, text: originalRead(temp, 'utf8'), isClosed: false }
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => {
+  if (flushed !== null && flushed.fd === fd) flushed.isClosed = true
+  names.delete(fd)
+  return originalClose(fd)
+}
+const landing = step => (from, to, ...rest) => {
+  if (String(to) === ledger && isTemp(from)) {
+    const own = flushed !== null && flushed.temp === String(from) ? flushed : null
+    trace({ step, isFlushed: own !== null, isClosed: own !== null && own.isClosed, isWhole: own !== null && own.text === originalRead(from, 'utf8'), landed: originalRead(from, 'utf8') })
+    flushed = null
+  }
+  return (step === 'rename' ? originalRename : originalLink)(from, to, ...rest)
+}
+fs.renameSync = landing('rename')
+fs.linkSync = landing('link')`)
+const flushTrace = ran => ran.stderr.split('\n').filter(line => line.startsWith('TRACE ')).map(line => JSON.parse(line.slice(6)))
+const ledgerDir = dir => ({ ...questionFiles(dir), temps: readdirSync(dir).filter(name => name.endsWith('.board-tmp')) })
+
+test('the board flushes the ledger\'s temp file before it renames it (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir, preload: ledgerFlushFault() })
+  assert.equal(ran.status, 0, ran.stderr)
+  assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
+  const landings = flushTrace(ran).filter(entry => entry.step === 'rename')
+  assert.ok(landings.length > 0, 'the ledger was renamed into place')
+  for (const landing of landings) {
+    assert.equal(landing.isFlushed, true, 'the temp file was flushed before the rename')
+    assert.equal(landing.isWhole, true, 'the flush came after the whole text was written')
+    assert.equal(landing.isClosed, true, 'the temp file was closed before the rename')
+  }
+  assert.equal(ran.files['progress-questions.json'], landings.at(-1).landed)
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a first ledger is flushed before it is linked into place (#2628)', () => {
+  const ran = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: ledgerDir, preload: ledgerFlushFault() })
+  assert.equal(ran.status, 0, ran.stderr)
+  const landings = flushTrace(ran).filter(entry => entry.step === 'link')
+  assert.equal(landings.length, 1, 'the first ledger was linked into place once')
+  assert.equal(landings[0].isFlushed, true, 'the temp file was flushed before the link')
+  assert.equal(landings[0].isWhole, true, 'the flush came after the whole text was written')
+  assert.equal(landings[0].isClosed, true, 'the temp file was closed before the link')
+  assert.equal(ran.files['progress-questions.json'], landings[0].landed)
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a ledger flush that fails keeps the old ledger and fails the press (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    preload: ledgerFlushFault(`throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`),
+  })
+  assert.equal(ran.status, 1, ran.stdout + ran.stderr)
+  assert.match(ran.stderr.replace(/^TRACE .*$/gm, ''), /\S/, 'the press says it failed')
+  assert.ok(flushTrace(ran).some(entry => entry.step === 'flush'), 'the ledger was flushed')
+  assert.deepEqual(flushTrace(ran).filter(entry => entry.step !== 'flush'), [], 'no temp file was moved onto the ledger')
+  assert.equal(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the old ledger is kept byte for byte')
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a ledger flush that fails once is written on the next try (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    preload: ledgerFlushFault(`if (count === 1) throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`),
+  })
+  assert.equal(ran.status, 0, ran.stderr)
+  const trace = flushTrace(ran)
+  assert.ok(trace.filter(entry => entry.step === 'flush').length >= 2, 'the write was tried again after the failed flush')
+  const landings = trace.filter(entry => entry.step === 'rename')
+  assert.equal(landings.length, 1, 'the ledger was renamed into place once')
+  assert.equal(landings[0].isFlushed, true)
+  assert.equal(ran.files['progress-questions.json'], landings[0].landed)
+  assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
+  assert.deepEqual(ran.temps, [], 'the failed temp file was removed')
+})
+
+test('a ledger another writer replaced during the flush is not overwritten (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const peerFile = '# Progress\n\n## demo\n### Concurrent task\n- [?] Keep peer question, OK?\n'
+  const peerAnswered = chatRun(['--keys', 'x'], { file: () => peerFile, inspect: questionFiles })
+  assert.equal(peerAnswered.status, 0, peerAnswered.stderr)
+  const peerRecord = JSON.parse(peerAnswered.files['progress-questions.json']).records[0]
+  const concurrentLedger = JSON.stringify({
+    ...JSON.parse(seed.files['progress-questions.json']),
+    records: [...JSON.parse(seed.files['progress-questions.json']).records, peerRecord],
+  })
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    // The other writer's ledger lands while the first temp file is being flushed.
+    preload: ledgerFlushFault(`if (count === 1) fs.writeFileSync(ledger, ${JSON.stringify(concurrentLedger)})`),
+  })
+  assert.equal(ran.status, 0, ran.stderr)
+  const final = JSON.parse(ran.files['progress-questions.json'])
+  assert.ok(final.records.some(one => one.words.includes('Keep peer question')), 'the other writer\'s record survives: ' + ran.files['progress-questions.json'])
+  const ticked = final.records.find(one => one.words.includes('Ship it'))
+  assert.ok(ticked, 'the change is made again on top')
+  assert.equal(ticked.isWaiting, false)
+  for (const landing of flushTrace(ran).filter(entry => entry.step === 'rename')) {
+    assert.ok(landing.landed.includes('Keep peer question'), 'no temp file made from the old ledger was renamed over theirs')
+  }
+  assert.deepEqual(ran.temps, [])
+})
+
+// Guard (#2628): only the question ledger is flushed. Progress.md, its journal, and the answered and hidden files
+// keep their rewrite as it was: no flush, so a press does not wait for the disk more than once.
+test('a rewrite of progress.md or of the answered file calls no flush (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
+const names = new Map()
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  names.set(fd, path.basename(String(name)))
+  return fd
+}
+fs.fsyncSync = fd => {
+  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
+  return originalFsync(fd)
+}`)
+  const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
+  const inspect = dir => ({ progress: readFileSync(join(dir, 'progress.md'), 'utf8') })
+  const ticked = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect, preload: everyFlush })
+  assert.equal(ticked.status, 0, ticked.stderr)
+  assert.ok(ticked.progress.includes('- [x] Ship it, OK?'), 'progress.md was rewritten')
+  const hidden = chatRun(['--keys', 'down h'], { beside: seed.files, inspect, preload: everyFlush })
+  assert.equal(hidden.status, 0, hidden.stderr)
+  assert.ok(hidden.answered, 'the answered file was rewritten')
+  for (const ran of [ticked, hidden]) {
+    for (const name of flushedNames(ran)) assert.ok(name.startsWith('progress-questions.json.'), `${name} was flushed, and only the ledger's temp file is`)
+  }
+})
+
+// Guard (#2628): the page server answers polls, claims and releases on one event loop, so it writes the ledger as main
+// does, with no flush that could hold every message while the disk answers. The flush here fails, so a server that
+// flushed would keep the old (missing) ledger; one that does not writes it and never asks for the flush.
+test('the page server writes the ledger without a flush, as on main (#2628)', { timeout: 30_000 }, async () => {
+  const faults = mkdtempSync(join(tmpdir(), 'board-fault-'))
+  const preload = join(faults, 'fault.cjs'), flushes = join(faults, 'flushes.txt')
+  writeFileSync(preload, `const fs = require('node:fs')
+const path = require('node:path')
+const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const isTemp = name => { const base = path.basename(String(name)); return base.startsWith('progress-questions.json.') && base.endsWith('.board-tmp') }
+const names = new Set()
+fs.openSync = (name, ...rest) => { const fd = originalOpen(name, ...rest); if (isTemp(name)) names.add(fd); return fd }
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    fs.appendFileSync(${JSON.stringify(flushes)}, 'flush\\n')
+    throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => { names.delete(fd); return originalClose(fd) }
+require('node:module').syncBuiltinESMExports()
+`)
+  let board
+  try {
+    board = await page('', { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+    const seen = await board.call('GET', '/api/board')
+    assert.equal(seen.status, 200, seen.body)
+    const ledger = join(board.dir, 'progress-questions.json')
+    assert.ok(existsSync(ledger), 'the page server wrote the ledger for the board\'s question')
+    assert.ok(JSON.parse(readFileSync(ledger, 'utf8')).records.length > 0, 'the ledger holds the question')
+    assert.equal(existsSync(flushes), false, 'the page server asked for no ledger flush')
+    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp')), [])
+  } finally {
+    await board?.close()
+    rmSync(faults, { recursive: true, force: true })
+  }
+})
+
 test('a refused rename retry rechecks the destination and preserves another writer\'s progress or question update', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
@@ -1909,14 +2111,19 @@ test('a served model failure reports its HTTP status and note before questions a
   }
 })
 
+// `now`: a number freezes the board's clock there; `{ from }` starts it there and lets it run on, so a test that waits on the
+// server's own timers does not depend on the hour it runs (#2553). The fixture's times come from the same clock.
 const page = async (more = '', env = {}, serveArgs = [], now, source = BOARD_SCRIPT, setup, cwd) => {
+  const clockFrom = typeof now === 'object' && now !== null ? now.from : undefined
+  const startedAt = Date.now()
+  const clock = () => clockFrom === undefined ? Date.now() : clockFrom + (Date.now() - startedAt)
   const dir = mkdtempSync(join(tmpdir(), 'board-serve-'))
   const work = join(dir, 'api-gateway')
   mkdirSync(work)
   const run = join(dir, 'run')
   mkdirSync(run, { mode: 0o700 })
   const path = join(dir, 'progress.md')
-  const recent = new Date((now ?? Date.now()) - 10 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const recent = new Date((clockFrom ?? now ?? Date.now()) - 10 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
   writeFileSync(path, `# Progress
 
 ## api-gateway
@@ -1944,7 +2151,7 @@ writeFileSync(${JSON.stringify(join(dir, 'grok-ran.json'))}, JSON.stringify({ ar
 setTimeout(() => process.stdout.write('Redis it is; wiring it up now.\\n'), 1000)
 `)
   const script = join(dir, 'agent-board.mjs')
-  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\n${now === undefined ? '' : `Date.now = () => ${now}\n`}${source}`)
+  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\n${now === undefined ? '' : clockFrom === undefined ? `Date.now = () => ${now}\n` : `{ const real = Date.now, t0 = real(); Date.now = () => ${clockFrom} + (real() - t0) }\n`}${source}`)
   setup?.(dir, path)
   const child = spawn(process.execPath, [script, '--serve-child', ...serveArgs], {
     cwd,
@@ -2000,7 +2207,7 @@ setTimeout(() => process.stdout.write('Redis it is; wiring it up now.\\n'), 1000
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     return code
   }
-  return { dir, path, url, port, token, call, rows, rowOf, keyOf, close, exited, stderr: () => stderr, served: servedAt(run, path) }
+  return { dir, path, url, port, token, call, rows, rowOf, keyOf, close, exited, clock, stderr: () => stderr, served: servedAt(run, path) }
 }
 
 test('the page archives an ended same-prefix peer and leaves the other session on the board', { timeout: 30_000 }, async () => {
@@ -3951,6 +4158,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
   let clockNow = now === undefined ? Date.now() : now
   let scheduled, pollMs
   const delays = []
+  // How long each Undo the page offers stays before it leaves (#2578).
+  const undoDelays = []
   const timedOut = []
   const notesTimedOut = []
   // A send to a connected session that gets no answer is tried again every 2 s (#1843); a test fires the next try.
@@ -3988,6 +4197,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       if (run.name === 'actTimedOut') timedOut.push(run)
       if (run.name === 'contextTimedOut' || run.name === 'searchTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
+      if (run.name === 'expireUndo') undoDelays.push(delay)
       return 1
     },
     clearTimeout: () => {},
@@ -4050,6 +4260,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     active: () => document.activeElement,
     title: () => document.title,
     delays,
+    undoDelays,
     timePress: () => { timedOut.splice(0).forEach(run => run()) },
     timeNotes: () => { notesTimedOut.splice(0).forEach(run => run()) },
     retrySend: () => { retries.splice(0).forEach(run => run()) },
@@ -4230,7 +4441,8 @@ test('the serve page and the terminal board answer every action with a visible l
       asks: [{ key: 'ask-demo', task: 'Question card', project: 'Demo', text: 'Ship it, OK?', kind: 'confirm', chip: 'Confirm', answers: ['Yes', 'No'], canTick: true, canHide: true, command: 'echo demo', reopen: 'claude --resume synthetic-session', send: 'copy', fp: 'first' }],
       groups: [{ project: 'Demo', rows: [{ key: 'row-demo', title: 'Task card', next: 'Next step', canArchive: true, canConfirm: true, resume: 'claude --resume synthetic-session', steps: [], send: 'copy', hasCopyBox: true, fp: 'first' }] }],
       hidden: [{ key: 'hidden:demo', task: 'Hidden card', text: 'Hidden question', project: 'Demo' }],
-      idle: [], stopped: [], turns: [], recent: [{ project: 'Demo', title: 'Finished card', when: 'Just now' }],
+      // A finished row as the server sends it (key, canArchive, fp): the Done icon archives the rows the section shows (#2499).
+      idle: [], stopped: [], turns: [], recent: [{ key: 'row:demo-finished', project: 'Demo', title: 'Finished card', when: 'Just now', canArchive: true, fp: 'first' }],
     }
     const first = await pageDom(html, model)
     const firstButtons = first.buttons()
@@ -4322,7 +4534,7 @@ const pressRuntime = async () => {
     assert.notEqual(skipped, BOARD_SCRIPT, 'the generated entry point must be disabled before import')
     const old = PRESS_NOW - 10 * 86400000
     const header = `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nconst fixtureClock = { now: ${old} };\nconst Date = class extends globalThis.Date { constructor(...args) { super(...(args.length ? args : [fixtureClock.now])); } static now() { return fixtureClock.now; } };\n`
-    write(script, `${header}${skipped}\nexport { view, pending, act, press, boardItems, boardKey, boardScreen, pinned, emptyBoardState, serveModel, serveAction, tidy, failureNote, s, fixtureClock, path, buildView, parseProgress, fit };\n`)
+    write(script, `${header}${skipped}\nexport { view, pending, act, archiveMany, press, boardItems, boardKey, boardScreen, pinned, emptyBoardState, serveModel, serveAction, tidy, failureNote, s, fixtureClock, path, buildView, parseProgress, fit };\n`)
     const blocks = new Map()
     for (const [index, cell] of PRESS_CELLS.entries()) {
       if (cell.kind === 'inbox') continue
@@ -4590,6 +4802,18 @@ test('every terminal board key on every card kind from every agent answers with 
   } finally { fixture.close() }
 })
 
+// The server sends each Done row with its key, its fingerprint and whether it can be archived (serveModel with its group
+// options). The Done icon archives the rows the section shows (#2499), so the page model here carries them too; each such
+// row also offers its own Archive.
+const pressDoneFields = (runtime, model, view, pending) => {
+  const sent = runtime.serveModel(view, pending, runtime.s, new Set(), false, undefined, false, { now: PRESS_NOW, repoOf: () => null, versions: { board: '0.0.0', package: null }, unreadable: [] })
+  return { ...model, recent: model.recent.map(row => {
+    const one = sent.recent.find(other => other.title === row.title)
+    assert.ok(one?.key && one.canArchive && one.fp, `${row.title}: the server sends the Done row's key and fingerprint`)
+    return { ...row, key: one.key, canArchive: one.canArchive, fp: one.fp }
+  }) }
+}
+
 const pressPageCell = (model, cell) => {
   const ask = model.asks.filter(one => one.task === cell.title || one.text.startsWith(cell.title))
   const groups = model.groups.map(group => ({ ...group, rows: group.rows.filter(row => row.title === cell.title) })).filter(group => group.rows.length)
@@ -4599,7 +4823,7 @@ const pressPageCell = (model, cell) => {
   const row = [...groups.flatMap(group => group.rows), ...selected.idle, ...selected.stopped][0]
   const askButtons = ask.reduce((total, one) => total + Number(one.canTick) + one.answers.length + Number(one.command !== null) + Number(one.reopen !== null) + Number(one.canHide) + Number(!one.canTick), 0)
   const rowButtons = [...groups.flatMap(group => group.rows), ...selected.idle, ...selected.stopped].reduce((total, one) => total + Number(one.next !== null) + Number(one.canArchive || one.archiveNote !== '') + Number(one.canConfirm) + Number(one.resume !== null) + Number(one.send === 'send' || one.send === 'connected' || one.hasCopyBox), 0)
-  const expected = askButtons + rowButtons + selected.hidden.length + Number(selected.recent.length > 0)
+  const expected = askButtons + rowButtons + selected.hidden.length + Number(selected.recent.length > 0) + selected.recent.filter(one => one.canArchive || one.archiveNote).length
   return { model: selected, expected, ask: ask[0], row }
 }
 
@@ -4616,7 +4840,7 @@ test('every serve page action on every card kind from every agent answers with a
   try {
     const html = (await board.call('GET', `/?t=${board.token}`)).body
     for (const cell of PRESS_CELLS) {
-      const original = runtime.serveModel(fixture.fullView, fixture.fullPending, runtime.s)
+      const original = pressDoneFields(runtime, runtime.serveModel(fixture.fullView, fixture.fullPending, runtime.s), fixture.fullView, fixture.fullPending)
       let projected = pressPageCell(original, cell)
       seen.add(cell.title)
       inventory += projected.expected * 2
@@ -4625,7 +4849,7 @@ test('every serve page action on every card kind from every agent answers with a
       groups.add(group)
       expectedActions += projected.expected * 2
       fixture.reset(cell)
-      projected = pressPageCell(runtime.serveModel(runtime.view(), runtime.pending(), runtime.s), cell)
+      projected = pressPageCell(pressDoneFields(runtime, runtime.serveModel(runtime.view(), runtime.pending(), runtime.s), runtime.view(), runtime.pending()), cell)
       for (const failing of [false, true]) for (let index = 0; index < projected.expected; index += 1) {
         fixture.reset(cell)
         let serverNote, serverExpected, actionType, isRefused = false
@@ -4634,8 +4858,28 @@ test('every serve page action on every card kind from every agent answers with a
           fixture.enable(failing)
           try {
             if (request.path === '/api/tidy') { serverNote = runtime.tidy(); serverExpected = runtime.s.tidyMoved(1); if (!failing) assert.equal(runtime.view().recent.length, 0, cell.title) }
+            else if (request.path === '/api/archive-shown') {
+              // The Done icon archives the rows the section shows (#2499): each row is checked as the server checks it, and
+              // the press takes them together.
+              const view = runtime.view()
+              const items = runtime.boardItems(view, runtime.pending(), true, false, true)
+              const hidden = view.hidden.map(item => item.hideKey)
+              const actions = [], refusals = []
+              for (const one of request.body.rows) {
+                const action = runtime.serveAction(items, { key: one.key, type: 'archive', text: '', session: '', asked: '', fp: one.fp, line: undefined, connection: '', turn: '' }, runtime.s, false, [], true, false, undefined, hidden)
+                if (action.type === 'archive') actions.push(action)
+                else refusals.push({ title: one.key, note: action.type === 'refuse' ? action.note : runtime.s.archiveGone })
+              }
+              assert.equal(actions.length, 1, `${cell.title}: the shown Done row is offered for archive`)
+              serverNote = runtime.archiveMany(actions, refusals).note
+              serverExpected = runtime.s.tidyMoved(1)
+              if (!failing) assert.equal(runtime.view().recent.length, 0, cell.title)
+            }
             else {
-              const items = runtime.boardItems(runtime.view(), runtime.pending(), true, true)
+              const base = runtime.boardItems(runtime.view(), runtime.pending(), true, true)
+              // A Done row's own Archive is checked against the Done rows too, as the server checks it.
+              const isDoneRow = ['archive', 'done'].includes(request.body.type) && !base.some(one => one.key === request.body.key)
+              const items = isDoneRow ? runtime.boardItems(runtime.view(), runtime.pending(), true, true, true) : base
               const action = runtime.serveAction(items, request.body, runtime.s)
               actionType = action.type
               isRefused = action.type === 'refuse'
@@ -4674,7 +4918,7 @@ test('every serve page action on every card kind from every agent answers with a
         button.click()
         await dom.flush(); await dom.flush()
         const key = pageCard(button).getAttribute('data-card-key')
-        const card = [...projected.model.asks, ...projected.model.groups.flatMap(group => group.rows), ...projected.model.hidden, ...projected.model.idle, ...projected.model.stopped, ...projected.model.turns].find(one => one.key === key)
+        const card = [...projected.model.asks, ...projected.model.groups.flatMap(group => group.rows), ...projected.model.hidden, ...projected.model.idle, ...projected.model.stopped, ...projected.model.turns, ...projected.model.recent].find(one => one.key === key)
         const label = key === 'recent' ? runtime.s.pgDone : card?.task || card?.title || card?.project
         assert.notEqual(label, undefined, `${cell.title}: the original card has a label`)
         const results = pageHasCard(refreshed, key) ? pageCardResults(dom, key) : pageLostResults(dom, label)
@@ -4713,8 +4957,9 @@ test('every serve page action on every card kind from every agent answers with a
       }
     }
     assert.deepEqual([...seen].sort(), PRESS_CELLS.map(cell => cell.title).sort())
-    assert.equal(inventory, 1052, 'all host/source page controls remain covered by the pure inventory (a running task offers Archive, which the board refuses)')
-    assert.equal(actions, 228, 'distinct normal/refused page controls')
+    // A Done row as the server sends it offers its own Archive beside the Done icon (#2499): 16 Done cells, normal and refused.
+    assert.equal(inventory, 1084, 'all host/source page controls remain covered by the pure inventory (a running task offers Archive, which the board refuses)')
+    assert.equal(actions, 232, 'distinct normal/refused page controls')
     assert.equal(actions, expectedActions, 'exact grouped normal/refused page action inventory')
     console.log(`page runtime matrix: ${seen.size} cells, ${groups.size} groups, ${actions} normal/refused button presses, ${((performance.now() - started) / 1000).toFixed(3)} s`)
   } finally { await board.close(); fixture.close() }
@@ -6089,6 +6334,144 @@ test('a send that ends while the board box holds newer words gives those words t
     assert.equal(railBox.value, 'green', 'the other box of the card takes the newer words instead of being emptied')
     await dom.redraw(connected)
     assert.equal(dom.boxes()[0].value, 'green', 'the next draw keeps the newer words')
+  } finally { await board.close() }
+})
+
+test('the same words typed again while their send is on its way stay in the box when the send ends (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, connected, {
+      post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    const box = dom.boxes()[0]
+    // A typing person fires input on the box; a page with no listener for it has none to call.
+    box.value = 'blue'
+    box.events.input?.()
+    dom.send().click()
+    await dom.flush()
+    // The person empties the box and types the same words again before the first send's answer arrives.
+    box.value = ''
+    box.events.input?.()
+    box.value = 'blue'
+    box.events.input?.()
+    answer()
+    await dom.settle()
+    assert.equal(dom.boxes()[0].value, 'blue', 'words typed again after the press stay in the box')
+    await dom.redraw(connected)
+    assert.equal(dom.boxes()[0].value, 'blue', 'the next draw keeps them')
+  } finally { await board.close() }
+})
+
+test('the same words typed again in one box of a card while their send is on its way stay, and the card\'s empty box takes them (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, connected, {
+      post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    const boardBox = dom.boxes()[0]
+    const key = boardBox.getAttribute('data-key')
+    // The same card drawn in the detail rail, its box left empty.
+    const railBox = dom.element('textarea')
+    railBox.setAttribute('data-key', key)
+    dom.node('detail-rail').appendChild(railBox)
+    boardBox.value = 'blue'
+    boardBox.events.input?.()
+    dom.send().click()
+    await dom.flush()
+    boardBox.value = ''
+    boardBox.events.input?.()
+    boardBox.value = 'blue'
+    boardBox.events.input?.()
+    answer()
+    await dom.settle()
+    assert.equal(boardBox.value, 'blue', 'words typed again after the press stay in the box they were typed in')
+    assert.equal(railBox.value, 'blue', 'the card\'s empty box takes them')
+    await dom.redraw(connected)
+    assert.equal(dom.boxes()[0].value, 'blue', 'the next draw keeps them')
+  } finally { await board.close() }
+})
+
+test('a box emptied while its send is on its way stays empty when the send ends, and the card\'s other box with the sent words is emptied too (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, connected, {
+      post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    const boardBox = dom.boxes()[0]
+    const key = boardBox.getAttribute('data-key')
+    // The same card drawn in the detail rail, its box holding the same words, not typed in.
+    const railBox = dom.element('textarea')
+    railBox.setAttribute('data-key', key)
+    dom.node('detail-rail').appendChild(railBox)
+    boardBox.value = 'blue'
+    boardBox.events.input?.()
+    railBox.value = 'blue'
+    dom.send().click()
+    await dom.flush()
+    boardBox.value = ''
+    boardBox.events.input?.()
+    answer()
+    await dom.settle()
+    assert.equal(boardBox.value, '', 'the box emptied after the press stays empty')
+    assert.equal(railBox.value, '', 'the sent words are not copied back from the other box')
+    await dom.redraw(connected)
+    assert.equal(dom.boxes()[0].value, '', 'the next draw keeps the box empty')
+  } finally { await board.close() }
+})
+
+test('a later send of the same words that the board refuses leaves the words typed again after an earlier send in the box (#2484)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const sending = { ...model, asks: [{ ...model.asks[0], send: 'send' }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    let sends = 0
+    const dom = await pageDom(html, sending, {
+      post: async request => {
+        if (request.path !== '/api/act') return { ok: true, json: async () => ({ ok: true, note: '' }) }
+        sends += 1
+        // The first send goes once the test lets it; the second is refused at once.
+        if (sends === 1) { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic sent' }) } }
+        return { ok: true, json: async () => ({ ok: false, note: 'Synthetic refused' }) }
+      },
+    })
+    const box = dom.boxes()[0]
+    box.value = 'blue'
+    box.events.input?.()
+    dom.send().click()
+    await dom.flush()
+    // The person types the same words again while the first send is on its way, and sends them again from the card's
+    // other place (the detail rail draws its own button for the same box); the board refuses that send.
+    box.value = ''
+    box.events.input?.()
+    box.value = 'blue'
+    box.events.input?.()
+    dom.send().disabled = false
+    dom.send().click()
+    await dom.flush()
+    answer()
+    await dom.settle()
+    assert.equal(sends, 2, 'both presses reached the board')
+    assert.equal(dom.boxes()[0].value, 'blue', 'a refused send does not count as sending the words typed again')
+    await dom.redraw(sending)
+    assert.equal(dom.boxes()[0].value, 'blue', 'the next draw keeps them')
   } finally { await board.close() }
 })
 
@@ -9479,7 +9862,7 @@ const timer = setInterval(() => {
   const board = await page('', agents, ['--allow-resume'])
   const script = join(board.dir, 'agent-board.mjs')
   // Every home and settings folder an agent or the board reads is the fixture's own.
-  const homes = ['HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'CLAUDE_CONFIG_DIR', 'HERMES_HOME', 'CODEX_HOME', 'GROK_HOME', 'OPENCLAW_STATE_DIR']
+  const homes = ['HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'CLAUDE_CONFIG_DIR', 'HERMES_HOME', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'GROK_HOME', 'OPENCLAW_STATE_DIR']
   const env = { ...withoutSsh(process.env), ...Object.fromEntries(homes.map(key => [key, board.dir])), CLAUDE_PROGRESS_FILE: '', NO_COLOR: '1', XDG_RUNTIME_DIR: join(board.dir, 'run'), ...agents }
   const ran = () => (existsSync(calls) ? readFileSync(calls, 'utf8').split('\n').filter(Boolean) : [])
   // A condition, not a fixed number of sleeps, advances each phase. The test's existing
@@ -10757,14 +11140,23 @@ const proofJson = (kind, hash) => `${JSON.stringify({ version: 1, kind, hash })}
 test('a page keeps a waiting question until its retirement proof is written', { timeout: 60_000 }, async () => {
   const fault = `
 import faultFs2067 from 'node:fs'
+import cpFault2067 from 'node:child_process'
 import { syncBuiltinESMExports as syncFault2067 } from 'node:module'
-const originalOpen2067 = faultFs2067.openSync
-faultFs2067.openSync = (file, ...args) => {
-  if (String(file).includes('-questions-retired-') && args[0] === 'wx' && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(file)) {
-    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(file))
+const originalLink2067 = faultFs2067.linkSync
+// A proof is published by linking a finished temporary file onto its name (#2625), so the refusal is the link's; the move
+// program a refused link falls back to is refused for the same proof.
+faultFs2067.linkSync = (from, to, ...args) => {
+  if (String(to).includes('-questions-retired-') && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(to)) {
+    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(to))
     throw Object.assign(new Error('synthetic proof refusal'), { code: 'EACCES' })
   }
-  return originalOpen2067(file, ...args)
+  return originalLink2067(from, to, ...args)
+}
+const originalSpawn2067 = cpFault2067.spawnSync
+cpFault2067.spawnSync = (tool, argv, ...rest) => {
+  const proof2067 = faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') ? faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') : ''
+  if (proof2067 !== '' && Array.isArray(argv) && argv.some(arg => String(arg) === proof2067)) return { status: 1, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] }
+  return originalSpawn2067(tool, argv, ...rest)
 }
 syncFault2067()
 `
@@ -10802,10 +11194,226 @@ syncFault2067()
   const end = BOARD_SCRIPT.indexOf('var isCutSettledAt =', start)
   assert.ok(start >= 0 && end > start, 'the mutation targets the bundled proof writer')
   const writer = BOARD_SCRIPT.slice(start, end)
-  const needle = 'if (error?.code !== "EEXIST")\n      throw fileError(file, error);'
+  const needle = 'throw fileError(file, error);\n  }\n  try {'
   assert.ok(writer.includes(needle), 'the mutation found the proof error propagation')
-  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'if (error?.code !== "EEXIST") { pendingQuestionProofs.delete(file); return; }') + BOARD_SCRIPT.slice(end)
+  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'pendingQuestionProofs.delete(file); return;\n  }\n  try {') + BOARD_SCRIPT.slice(end)
   await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
+})
+
+// #2625: a retirement proof is published by one hard link of a finished temp file, which never replaces a file already at
+// the name, so it is never opened at its own name. The preload logs, for a retirement proof, every write-mode open, link and
+// rename (`<call>\t<proof>\t<source>`), and acts on flags kept beside the progress file:
+//   `.refuse`  refuses the link with EACCES, and the move program a refused link falls back to;
+//   `.nolink`  makes the link fail with EPERM, as a volume without hard links does; `.norename` refuses a rename onto a proof name;
+//   `.torn`    names a proof; a cut-short copy appears at it at the first write-mode open of its name, or the first link onto it;
+//   `.valid`   names a proof; a whole copy appears at the first link onto it (only a link), its inode and time written to `.valid-hit`.
+const proofFaults = `
+import faultFs2625 from 'node:fs'
+import faultCp2625 from 'node:child_process'
+import { syncBuiltinESMExports as syncFault2625 } from 'node:module'
+const base2625 = globalThis.AGENT_BOARD.path
+const flag2625 = name => faultFs2625.existsSync(base2625 + '.' + name) ? faultFs2625.readFileSync(base2625 + '.' + name, 'utf8') : ''
+const log2625 = (...parts) => faultFs2625.appendFileSync(base2625 + '.proof-log', parts.join('\\t') + '\\n')
+const open2625 = faultFs2625.openSync
+const link2625 = faultFs2625.linkSync
+const rename2625 = faultFs2625.renameSync
+const spawn2625 = faultCp2625.spawnSync
+const isProof2625 = file => /-questions-retired-[a-f0-9]{64}\\.json$/.test(String(file))
+const appear2625 = (file, isLink) => {
+  if (faultFs2625.existsSync(String(file))) return
+  if (flag2625('torn') === String(file)) {
+    faultFs2625.writeFileSync(String(file), '{"version":1,"kind":"retir')
+    faultFs2625.writeFileSync(base2625 + '.torn-hit', '')
+  } else if (isLink && flag2625('valid') === String(file)) {
+    const hash = /-questions-retired-([a-f0-9]{64})\\.json$/.exec(String(file))[1]
+    faultFs2625.writeFileSync(String(file), JSON.stringify({ version: 1, kind: 'retired', hash }) + '\\n')
+    const stat = faultFs2625.statSync(String(file))
+    faultFs2625.writeFileSync(base2625 + '.valid-hit', JSON.stringify({ ino: stat.ino, mtimeMs: stat.mtimeMs }))
+  }
+}
+faultFs2625.openSync = (file, ...args) => {
+  if (isProof2625(file) && typeof args[0] === 'string' && /[wa+]/.test(args[0])) {
+    log2625('open', String(file), args[0])
+    appear2625(file, false)
+  }
+  return open2625(file, ...args)
+}
+faultFs2625.linkSync = (from, to, ...args) => {
+  if (isProof2625(to)) {
+    log2625('link', String(to), String(from))
+    appear2625(to, true)
+    if (faultFs2625.existsSync(base2625 + '.nolink')) throw Object.assign(new Error('synthetic no hard links'), { code: 'EPERM' })
+    if (faultFs2625.existsSync(base2625 + '.refuse')) throw Object.assign(new Error('synthetic link refusal'), { code: 'EACCES' })
+  }
+  return link2625(from, to, ...args)
+}
+faultFs2625.renameSync = (from, to, ...args) => {
+  if (isProof2625(to)) log2625('rename', String(to), String(from))
+  if (isProof2625(to) && faultFs2625.existsSync(base2625 + '.norename')) throw Object.assign(new Error('synthetic rename refusal'), { code: 'EACCES' })
+  return rename2625(from, to, ...args)
+}
+faultCp2625.spawnSync = (tool, argv, ...rest) => {
+  if (faultFs2625.existsSync(base2625 + '.refuse') && Array.isArray(argv) && argv.some(arg => isProof2625(arg))) {
+    log2625('move-refused', String(argv.find(arg => isProof2625(arg))))
+    return { status: 1, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] }
+  }
+  return spawn2625(tool, argv, ...rest)
+}
+syncFault2625()
+`
+// `stem` is the progress file's name without .md; the page serves the file the preload names, so a long one is tested.
+const withTickableQuestion = async (fault, run, { stem = 'progress' } = {}) => {
+  const long = stem === 'progress' ? '' : `
+import faultPath2625 from 'node:path'
+globalThis.AGENT_BOARD.path = faultPath2625.join(faultPath2625.dirname(globalThis.AGENT_BOARD.path), ${JSON.stringify(stem + '.md')})
+`
+  const setup = stem === 'progress' ? undefined : (dir, path) => renameSync(path, join(dir, `${stem}.md`))
+  const board = await page(LIVE_QUESTION, {}, [], undefined, long + fault + BOARD_SCRIPT, setup)
+  try {
+    const base = join(board.dir, `${stem}.md`)
+    const ledgerPath = join(board.dir, `${stem}-questions.json`)
+    let original
+    for (let n = 0; n < 20 && original === undefined; n += 1) {
+      await board.call('GET', '/api/board')
+      if (existsSync(ledgerPath)) original = JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.words === 'PDF or HTML?')
+      if (original === undefined) await delay(100)
+    }
+    assert.ok(original?.isPresent && original.isWaiting && original.isUnresolved, 'the ledger recorded the waiting question')
+    const hash = sha(original.id)
+    const logPath = base + '.proof-log'
+    await run({
+      board, base, original, hash,
+      proof: join(board.dir, `${stem}-questions-retired-${hash}.json`),
+      ledger: () => JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.id === original.id),
+      tick: () => writeFileSync(base, readFileSync(base, 'utf8').replace('- [?] PDF or HTML?', '- [x] PDF or HTML?')),
+      log: kind => (existsSync(logPath) ? readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => line.split('\t')) : []).filter(parts => kind === undefined || parts[0] === kind),
+      temps: () => readdirSync(board.dir).filter(name => name.endsWith('.tmp') && name.includes('-questions-')),
+    })
+  } finally { await board.close() }
+}
+const isRetiredFromLedger = record => !record || (!record.isPresent && !record.isWaiting)
+
+test('a question proof is published by a link, never opened at its own name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, hash, proof, ledger, tick, log, temps }) => {
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('open'), [], 'the proof name is never opened for writing')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the proof appears by one link')
+    assert.deepEqual(log('rename'), [], 'nothing is renamed onto a name that was free')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger once its proof exists')
+  })
+})
+
+// A board that still writes a proof in place can leave a cut-short copy at the name just before this board's write.
+// (A torn proof already there when a view starts is another case: the read of the proofs refuses it and a hide is
+// refused, as `a restarted served board applies immutable retirement evidence…` pins.) The preload makes that copy
+// appear at the first write-mode open of the name, or the first link onto it, and writes a marker.
+test('a page replaces a torn retirement proof and retires its question (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, temps }) => {
+    writeFileSync(base + '.torn', proof)
+    tick()
+    await board.call('GET', '/api/board')
+    assert.ok(existsSync(base + '.torn-hit'), 'the cut-short copy was at the proof name when the board wrote it')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger')
+  })
+})
+
+test('a proof lands by rename when the link gives EPERM on a volume without hard links (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, log, temps }) => {
+    writeFileSync(base + '.nolink', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the link was tried and refused with EPERM')
+    assert.deepEqual(log('rename').map(parts => parts[1]), [proof], 'the free name took the temp file by rename')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question is retired')
+  })
+})
+
+test('a proof refused at the link and at the rename stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, original, hash, board, proof, ledger, tick, log, temps }) => {
+    writeFileSync(base + '.nolink', '')
+    writeFileSync(base + '.norename', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('rename').map(parts => parts[1]), [proof], 'the rename was tried and refused')
+    assert.equal(existsSync(proof), false, 'nothing is at the proof name')
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.deepEqual(ledger(), original, 'the question stays waiting until its proof lands')
+    rmSync(base + '.nolink')
+    rmSync(base + '.norename')
+    const recovered = await board.call('GET', '/api/board')
+    assert.equal(recovered.status, 200, recovered.body)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves once its proof exists')
+  })
+})
+
+test('a valid proof that appears at the link is kept, not replaced (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, temps }) => {
+    writeFileSync(base + '.valid', proof)
+    tick()
+    await board.call('GET', '/api/board')
+    assert.ok(existsSync(base + '.valid-hit'), 'a whole proof was at the proof name when the board wrote it')
+    const placed = JSON.parse(readFileSync(base + '.valid-hit', 'utf8'))
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    const after = statSync(proof)
+    assert.deepEqual([after.ino, after.mtimeMs], [placed.ino, placed.mtimeMs], 'the whole proof was not rewritten')
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question is retired')
+  })
+})
+
+test('a proof whose link is refused stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, base, original, hash, proof, ledger, tick, log }) => {
+    writeFileSync(base + '.refuse', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the proof link was attempted and refused')
+    assert.equal(existsSync(proof), false, 'a refused link left no file at the proof name')
+    assert.deepEqual(ledger(), original, 'the question remains waiting in the ledger until its proof lands')
+    rmSync(base + '.refuse')
+    const recovered = await board.call('GET', '/api/board')
+    assert.equal(recovered.status, 200, recovered.body)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves only after its proof exists')
+    for (const name of readdirSync(board.dir).filter(one => /^progress-questions-(?:retired|consumed)-[a-f0-9]{64}\.json$/.test(one))) {
+      assert.match(readFileSync(join(board.dir, name), 'utf8'), /^\{"version":1,"kind":"(?:retired|consumed)","hash":"[a-f0-9]{64}"\}\n$/, `${name} is a whole proof`)
+    }
+  })
+})
+
+// A name over the file system's limit fails to open at all, so a temp name longer than the proof's would stop the longest
+// stems that the proof itself fits.
+test('a proof lands for a long progress file name, and its temp name is no longer than the proof name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, hash, proof, ledger, tick, log }) => {
+    tick()
+    await board.call('GET', '/api/board')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the proof lands')
+    const sources = [...log('link'), ...log('rename')].map(parts => basename(parts[2]))
+    assert.ok(sources.length > 0, 'the proof was published from a temp file')
+    for (const source of sources) assert.ok(source.length <= basename(proof).length, `the temp name ${source.length} is no longer than the proof name ${basename(proof).length}`)
+    assert.ok(isRetiredFromLedger(ledger()))
+  }, { stem: 'p'.repeat(130) })
+})
+
+test('a valid retirement proof already at its name is not rewritten (#2625, guard)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion('', async ({ board, hash, proof, ledger, tick }) => {
+    writeFileSync(proof, proofJson('retired', hash))
+    const before = statSync(proof)
+    tick()
+    await board.call('GET', '/api/board')
+    const after = statSync(proof)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs])
+    assert.ok(isRetiredFromLedger(ledger()))
+  })
 })
 
 test('a page ignores its verified companion writes and wakes for another writer', { timeout: 30_000 }, async () => {
@@ -10949,6 +11557,26 @@ test('--tidy keeps a block that asks again in the words of an answered question 
   assert.equal(again.board, board)
   assert.equal(again.archive, '')
   assert.deepEqual(archivedCopies(again.files), [])
+})
+
+test('--tidy keeps a block that asks again while the retirement proof of the answered question is torn (#2625, guard)', () => {
+  const board = askingBoard()
+  const seed = chatRun(['--keys', ''], { file: () => board, inspect: sweepFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ledger = JSON.parse(seed.files['progress-questions.json'])
+  const old = ledger.records.find(record => record.words === 'Publish Old plan, OK?')
+  const answered = { ...old, isUnresolved: false, isWaiting: false, isPresent: false, resolvedAt: Date.now() - 200 * 3600000 }
+  const receipt = `${JSON.stringify({ version: 1, disposition: 'resolved', record: answered })}\n`
+  const files = {
+    ...seed.files,
+    'progress-questions.json': `${JSON.stringify({ ...ledger, records: ledger.records.map(record => record.id === old.id ? answered : record) }, null, 2)}\n`,
+    [`progress-questions-source-${sha(receipt)}.json`]: receipt,
+    [`progress-questions-retired-${sha(old.id)}.json`]: '{"version":1,"kind":"retir',
+  }
+  const kept = chatRun(['--tidy'], { file: () => board, beside: files, inspect: sweepFiles })
+  assert.equal(kept.status, 0, kept.stderr)
+  assert.equal(kept.board, board)
+  assert.equal(kept.archive, '')
 })
 
 test('the terminal board reads each question copy and proof once, however often it draws', () => {
@@ -11219,6 +11847,112 @@ test('question companion polls reuse filename validation until a listed name lea
     assert.equal(fixture.reader.read(false).length, 1)
     assert.equal(checked.length, first + 1, 'a name that returns must be checked again')
   } finally { fixture.end() }
+})
+
+test('serve: with no page open, a finished task on disk when the server starts, and one written later, reach the journal before a newer report replaces them (#2529)', async () => {
+  // The board's clock starts at local midday and runs on, and stamps the fixture too, so a run in the first ten minutes after
+  // midnight does not put the finished task on yesterday, which the journal does not take (#2553).
+  const board = await page('', {}, [], { from: new Date().setHours(12, 0, 0, 0) })
+  try {
+    // No page request is made: only the server's own keep timer reads the board.
+    // Only a saved journal counts: the server writes a temporary file first and renames it (Codex round 12 note).
+    const journal = () => {
+      const name = readdirSync(board.dir).find(one => /-journal-\d{4}-\d{2}(-\d+)?\.md$/.test(one))
+      try { return name === undefined ? '' : readFileSync(join(board.dir, name), 'utf8') } catch { return '' }
+    }
+    const until = async (words, label, tries = 150) => {
+      for (let n = 0; n < tries && !journal().includes(words); n += 1) await delay(100)
+      assert.ok(journal().includes(words), `${label}: ${journal() || '(no journal)'}`)
+    }
+    // Read once the server's 12 s settling wait has passed, not at once.
+    await until('Fix the broken links', 'the finished task on disk at start reached the journal', 300)
+    const before = readFileSync(board.path, 'utf8')
+    const recent = new Date(board.clock() - 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    writeFileSync(board.path, `${before}\n## release-notes\n<!-- auto session=d4e5f6a7 agent=codex state=done updated=${recent} -->\n### Write the notes\n- [x] Draft them\n<!-- /auto session=d4e5f6a7 -->\n`)
+    await until('Write the notes', 'a finished task written later reached the journal')
+    // The newer report that replaces it leaves the journal as it was.
+    writeFileSync(board.path, before)
+    await delay(3000)
+    assert.ok(journal().includes('Write the notes') && journal().includes('Fix the broken links'))
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a read that could not keep a question is tried again after the companion is repaired, though progress.md and the inbox never changed (#2529)', async () => {
+  // A folder named as a question capture makes every read of the capture files fail, and kept nothing; taking it away
+  // changes neither progress.md nor the inbox folder, so only the keep timer's retry keeps the question.
+  const blocker = dir => join(dir, `progress-questions-source-${'0'.repeat(64)}.json`)
+  const board = await page('', {}, [], undefined, BOARD_SCRIPT, dir => mkdirSync(blocker(dir)))
+  try {
+    const kept = () => readdirSync(board.dir).filter(name => name.includes('-questions-source-')).some(name => {
+      try { return readFileSync(join(board.dir, name), 'utf8').includes('Redis or Memcached?') } catch { return false }
+    })
+    // The first read comes after the server's 12 s settling wait and fails to keep the question.
+    await delay(15_000)
+    assert.equal(kept(), false, 'the question was kept while its companion could not be read')
+    rmdirSync(blocker(board.dir))
+    for (let n = 0; n < 250 && !kept(); n += 1) await delay(100)
+    assert.ok(kept(), 'the question was never kept once its companion could be read again')
+  } finally { await board.close() }
+})
+
+test('serve: with no page open, a question gone from an unchanged board when the server starts is retired, so the same words asked again are a new question (#2529)', { timeout: 90_000 }, async () => {
+  // A read retires a question that left progress.md only once the file held still for a second, which the first read
+  // after a start cannot know; with no page open and nothing changing, the keep timer must read once more.
+  const present = dir => {
+    try { return JSON.parse(readFileSync(join(dir, 'progress-questions.json'), 'utf8')).records.filter(record => record.words.includes('Redis or Memcached?') && record.isPresent).length } catch { return null }
+  }
+  const first = await page()
+  let kept
+  try {
+    // Two page reads a second apart record the question as on the board.
+    await first.rows()
+    await delay(1200)
+    await first.rows()
+    assert.equal(present(first.dir), 1, 'the question was not recorded as on the board')
+    kept = readdirSync(first.dir).filter(name => name.startsWith('progress-questions')).map(name => [name, readFileSync(join(first.dir, name))])
+  } finally { await first.close() }
+  // The step was removed while no server ran; the next server starts on that board, with no page open.
+  const second = await page('', {}, [], undefined, BOARD_SCRIPT, (dir, path) => {
+    for (const [name, bytes] of kept) writeFileSync(join(dir, name), bytes)
+    writeFileSync(path, readFileSync(path, 'utf8').replace('- [?] Redis or Memcached?\n', ''))
+  })
+  try {
+    assert.equal(present(second.dir), 1, 'the copied ledger did not hold the question')
+    for (let n = 0; n < 450 && present(second.dir) !== 0; n += 1) await delay(100)
+    assert.equal(present(second.dir), 0, 'a question gone from the board at the start stayed on it with no page open')
+  } finally { await second.close() }
+})
+
+test('question companion watch that drops events checks every stamp and rereads only a moved file, not the whole folder (#2530)', () => {
+  const fixture = questionFilesFixture()
+  const originalRead = fs.readFileSync
+  const opened = []
+  fs.readFileSync = (...args) => {
+    if (String(args[0]).startsWith(fixture.directory)) opened.push(String(args[0]))
+    return originalRead(...args)
+  }
+  syncBuiltinESMExports()
+  try {
+    const names = ['first kept question', 'second kept question', 'third kept question'].map(text => fixture.add(text))
+    const first = fixture.reader.read(false)
+    assert.equal(first.length, 3)
+    assert.equal(opened.length, 3)
+    // Windows reports a change with no name when the watch buffer overflowed.
+    fixture.watchers[0].changed(null)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false), first)
+    assert.deepEqual(opened, [], 'a read after dropped events reopened files whose stamp did not move')
+    fixture.watchers[0].changed(null)
+    const moved = join(fixture.directory, names[1])
+    utimesSync(moved, 5, 5)
+    opened.length = 0
+    assert.equal(fixture.reader.read(false).length, 3)
+    assert.deepEqual(opened, [moved], 'only the file whose stamp moved is read again')
+  } finally {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+    fixture.end()
+  }
 })
 
 test('question companion hints reread a changed file even when its size and modification time stay fixed', () => {
@@ -13677,6 +14411,36 @@ test('words sent again after a Claude message went nowhere are a new message, no
   assert.equal(new Set(ids).size, 4, ids.join())
 })
 
+test('a reply over 4,000 characters is not sent from the page: it says how long it is and keeps all of it in the box, in en, zh-TW and zh-CN (#2483)', async () => {
+  const { servePage } = await sourceBoard()
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const model = redesignModel()
+    const ask = { ...model.asks[0], key: 'ask-long', agent: 'claude', answers: ['Yes'], kind: 'confirm', session: 'synthetic-session', fp: 'f1', send: 'connected', delivery: { id: 'c1', turn: 'session', agent: 'claude' } }
+    model.asks = [ask]
+    const dom = await pageDom(servePage(s, 'synthetic'), model, { post: async () => ({ ok: true, json: async () => ({ ok: true }) }) })
+    const card = () => cardWithKey(dom, ask.key)
+    pressWalk(card()).find(node => node.tag === 'button' && node.textContent === s.pgWriteOwn).click()
+    const box = () => pressWalk(card()).find(node => node.tag === 'textarea')
+    const send = async () => {
+      pressWalk(card()).find(node => node.tag === 'button' && node.textContent === s.serveSend('Claude')).click()
+      await dom.settle()
+    }
+    const long = 'x'.repeat(4001)
+    box().value = long
+    await send()
+    assert.deepEqual(dom.requests.map(request => request.body.text), [], 'nothing was sent')
+    assert.ok(shownWords(card()).includes(s.replyTooLong(4001, 4000)), shownWords(card()))
+    assert.equal(box().value, long)
+    // The next read of the board draws the card again, and the box still holds every character.
+    await dom.redraw(model)
+    assert.equal(box().value, long)
+    // The count is of the text as it would be sent, so spaces at both ends and control characters do not count.
+    box().value = `  ${'y'.repeat(3999)}\u0007z\n `
+    await send()
+    assert.deepEqual(dom.requests.map(request => request.body.text), [`${'y'.repeat(3999)}\u0007z`])
+  }
+})
+
 test("a Claude card draws the line the board sends, its buttons follow its message, and Take back and Dismiss end it", async () => {
   const html = await sourcePage()
   const model = redesignModel()
@@ -15104,6 +15868,8 @@ test('a sent answer stops counting as waiting for you', async () => {
 test('a filter or a view press keeps hidden-question and recent-action results beside their controls', async () => {
   const model = redesignModel()
   model.hidden = [{ key: 'hidden-demo', project: 'Alpha', agent: 'codex', task: 'Hidden plan', text: 'Hidden question' }]
+  // The finished row as the server sends it (key, canArchive, fp), so the Done icon has a shown row to archive (#2499).
+  model.recent = model.recent.map(one => ({ ...one, key: 'row:finished-plan', canArchive: true, fp: 'synthetic' }))
   const dom = await pageDom(await sourcePage(), model, { post: async () => ({ ok: false, json: async () => ({ note: 'Synthetic refusal' }) }), width: 1280 })
   dom.node('view-needs').click()
   const show = dom.buttons().find(button => button.textContent === EN.showAgain)
@@ -15124,6 +15890,27 @@ test('a filter or a view press keeps hidden-question and recent-action results b
   await dom.settle()
   assert.equal(pageCardResults(dom, 'recent')[0].textContent, 'Synthetic refusal')
   assert.equal(dom.node('note').textContent, '')
+})
+
+test('Undo after Archive now stays the time its notice takes to read and 8 s more, at most 30 s (#2578)', async () => {
+  const long = 'Archived 3 tasks. “Open piece B” was still open and went with its session. “Shipped the report” was not archived: It is part of a session that has not ended yet, so it stays until that session ends.'
+  const offered = async note => {
+    const model = redesignModel()
+    model.recent = model.recent.map(one => ({ ...one, key: 'row:finished-plan', canArchive: true, fp: 'synthetic' }))
+    const dom = await pageDom(await sourcePage(), model, { post: async () => ({ ok: true, json: async () => ({ ok: true, note, canUndo: true, undoToken: 'synthetic-undo' }) }), width: 1280 })
+    dom.node('jump-done').click()
+    dom.buttons().find(button => button.textContent === EN.archiveNow).click()
+    await dom.settle()
+    assert.equal(pageCardResults(dom, 'recent')[0].textContent.includes(note), true, pageCardResults(dom, 'recent')[0].textContent)
+    assert.ok(dom.allButtons().some(button => button.textContent === EN.serveUndo), 'Undo is offered')
+    return dom.undoDelays.at(-1)
+  }
+  const longMs = await offered(long)
+  // About 60 ms a letter to read, then the 8 s a short notice always had to decide.
+  assert.equal(longMs, 8000 + long.replace(/\s/g, '').length * 60)
+  assert.equal(await offered('Archived 1 task.'), 8000 + 14 * 60)
+  assert.equal(await offered('已封存 3 項工作。'), 8000 + 7 * 200 + 60)
+  assert.equal(await offered('x'.repeat(5000)), 30000)
 })
 
 test("one press on an agent shows only that agent's work, and a refresh keeps its draft and open rows", async () => {
@@ -16014,6 +16801,86 @@ test('a six-day-old inbox question sits under Earlier', async () => {
   assert.equal(dom.title(), 'Agent Board')
 })
 
+test('a reason for Deny over 2,000 characters is not sent from the page: it says how long it is and keeps all of it in the box, in en, zh-TW and zh-CN (#2496)', async () => {
+  const { servePage } = await sourceBoard()
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const model = redesignModel()
+    const card = { id: 'synthetic-long-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-production', turn: 'synthetic-turn-1', state: 'shown', canPress: true, canMessage: true }
+    const dom = await pageDom(servePage(s, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: s.approvalDenied }) }) })
+    const board = () => dom.node('board')
+    const presses = () => dom.requests.filter(one => one.path === '/api/approvals/press').map(one => one.body.reason)
+    pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalDenyWhy).click()
+    const box = () => pressWalk(board()).find(node => node.tag === 'textarea')
+    assert.equal(box().getAttribute('data-key'), `approval:${card.id}`)
+    // The box takes all of a paste; the press, not the box, says it is too long.
+    assert.notEqual(box().maxLength, 2000)
+    const send = async () => {
+      pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalSendDeny).click()
+      await dom.settle()
+    }
+    const long = 'x'.repeat(2001)
+    box().value = long
+    await send()
+    assert.deepEqual(presses(), [], 'nothing was sent')
+    assert.equal(dom.node('note').textContent, s.approvalReasonTooLong(2001, 2000))
+    assert.equal(box().value, long)
+    // The count is of the reason as it would be sent, so the spaces at both ends do not count.
+    box().value = `  ${'y'.repeat(1999)}z\n `
+    await send()
+    assert.deepEqual(presses(), [`${'y'.repeat(1999)}z`])
+  }
+})
+
+test('a reason for Deny the page would not send stays under Needs, read-only, after the press time runs out and after the board lets the card go, until it is closed; a sent reason is not kept (#2496)', async () => {
+  const { servePage } = await sourceBoard()
+  const model = redesignModel()
+  const card = { id: 'synthetic-late-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-production', turn: 'synthetic-turn-1', state: 'shown', canPress: true, canMessage: true }
+  const other = { id: 'synthetic-no-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-staging', turn: 'synthetic-turn-2', state: 'shown', canPress: true, canMessage: true }
+  const sent = { id: 'synthetic-sent-reason', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic-test', turn: 'synthetic-turn-3', state: 'shown', canPress: true, canMessage: true }
+  let cards = [card, other, sent]
+  const dom = await pageDom(servePage(EN, 'synthetic'), model, { currentBoard: () => ({ approvals: cards.length ? { cards } : undefined }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: EN.approvalDenied }) }) })
+  const board = () => dom.node('board')
+  const boxes = () => pressWalk(board()).filter(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
+  const boxOf = one => boxes().find(box => box.getAttribute('data-key') === `approval:${one.id}`)
+  const sectionOf = node => { for (let up = node; up; up = up.parentNode) if (up.getAttribute?.('data-sec') !== null && up.getAttribute?.('data-sec') !== undefined) return up.getAttribute('data-sec'); return null }
+  const press = (owner, label) => {
+    for (let up = owner; up; up = up.parentNode) if (up.tag === 'article') return pressWalk(up).find(node => node.tag === 'button' && node.textContent === label).click()
+    assert.fail(`no card holds ${label}`)
+  }
+  for (const one of [card, sent]) pressWalk(board()).filter(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy)[[card, other, sent].indexOf(one)].click()
+  const long = 'x'.repeat(2001)
+  boxOf(card).value = long
+  press(boxOf(card), EN.approvalSendDeny)
+  await dom.settle()
+  assert.equal(dom.node('note').textContent, EN.approvalReasonTooLong(2001, 2000))
+  // A reason that is sent is answered: the board lets that card go, and nothing of it is kept.
+  boxOf(sent).value = 'Synthetic reason, sent'
+  press(boxOf(sent), EN.approvalSendDeny)
+  await dom.settle()
+  assert.equal(dom.requests.filter(one => one.path === '/api/approvals/press').length, 1)
+  cards = [card, other]
+  // The press time runs out for both: the host asks in its own window, and neither card has a button.
+  for (const one of [card, other]) Object.assign(one, { state: 'window', canPress: false, note: EN.approvalAskedInWindow })
+  await dom.redraw(model)
+  assert.equal(pressWalk(board()).some(node => node.tag === 'button' && node.textContent === EN.approvalSendDeny), false)
+  // Only the reason typed and not sent is kept, all of it, read-only, under Needs: the view the page opens on.
+  assert.deepEqual(boxes().map(box => box.getAttribute('data-key')), [`approval:${card.id}`])
+  assert.equal(boxOf(card).value, long)
+  assert.equal(boxOf(card).readOnly, true)
+  assert.equal(sectionOf(boxOf(card)), 'needs')
+  // The board lets the card go a minute later: the reason stays.
+  cards = []
+  await dom.redraw(model)
+  assert.equal(boxOf(card)?.value, long)
+  assert.equal(sectionOf(boxOf(card)), 'needs')
+  // Closed by the person: gone, and it does not come back.
+  press(boxOf(card), EN.awayDismiss)
+  await dom.settle()
+  assert.deepEqual(boxes(), [])
+  await dom.redraw(model)
+  assert.deepEqual(boxes(), [])
+})
+
 test('an approval still comes first ahead of sendable and paste-only asks', async () => {
   const source = [
     groupedBlock('49930001', 'gemini', 'waiting', 'release-plan', 'Paste a reply', ['- [?] Paste this?'], 3),
@@ -16554,6 +17421,63 @@ test('a search whose notes are refused, or whose connection is lost, says so und
     assert.equal(retry.hidden, true)
     const shown = shownWords(dom.node('board'))
     assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+test('a search does not say nothing matches while the whole notes it reads are on their way (#2467)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    // Not settle: it waits for the held notes request.
+    for (let n = 0; n < 5; n++) await dom.flush()
+    assert.equal(items().length, 1, 'the search asks for the whole notes')
+    assert.ok(!shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), shownWords(dom.node('board')))
+    answer()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes('Review the plan'), 'the notes come, and the row they hold matches')
+  } finally { await board.close() }
+})
+
+test('a search whose notes failed says nothing matches once they have failed, and clearing it takes the failed line away (#2467)', async () => {
+  const { board, dom, answers } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const retry = dom.node('side-search-retry')
+    assert.equal(retry.hidden, false, 'the failed notes say so under the search')
+    assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'and the search no longer waits for them')
+    dom.node('filter-clear').click()
+    await dom.settle()
+    assert.equal(retry.hidden, true, 'clearing the search takes the line about its notes away')
+  } finally { await board.close() }
+})
+
+test('a search whose notes failed does not say nothing matches while its retry loads them (#2467)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'the failed notes leave nothing that matches')
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    dom.node('side-search-retry').events.click()
+    // Not settle: it waits for the held notes request.
+    for (let n = 0; n < 5; n++) await dom.flush()
+    assert.equal(items().length, 2, 'the retry asks for the notes again')
+    assert.ok(!shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), shownWords(dom.node('board')))
+    answer()
+    await dom.settle()
+    assert.ok(shownWords(dom.node('board')).includes('Review the plan'), 'the notes come, and the row they hold matches')
   } finally { await board.close() }
 })
 
@@ -17149,7 +18073,7 @@ test('#1085: a style picked on the page is written to the settings file with its
   } finally { await board.close() }
 })
 
-test('Settings has one labelled button and five accessible sections in every language and keeps focus inside until closed', async () => {
+test('Settings has one labelled button and six accessible sections in every language and keeps focus inside until closed', async () => {
   for (const [lang, words] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
     const html = await sourcePage(lang)
     assert.equal((html.match(/data-settings-toggle\b/g) ?? []).length, 2, 'one markup button and one head-script selector')
@@ -17157,7 +18081,8 @@ test('Settings has one labelled button and five accessible sections in every lan
     assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="settings-title"/)
     const panel = html.match(/<div id="settings"[\s\S]*?(?=<script type="application\/json")/)[0]
     for (const label of [words.settingsTitle, words.settingsLanguage, words.themeMenu, words.settingsNotifications, words.settingsApprovals, words.settingsClose, 'English', '繁體中文', '简体中文']) assert.ok(panel.includes(label), label)
-    assert.equal((panel.match(/<section\b/g) ?? []).length, 5)
+    // Language, theme, notifications, approvals, the daily version check (#1819, the computer's page only) and agents; Close is a button.
+    assert.equal((panel.match(/<section\b/g) ?? []).length, 6)
     const dom = await pageDom(html, redesignModel(), { width: 375 })
     assert.equal(dom.node('settings').hidden, true)
     dom.node('settings-toggle').click()
@@ -17957,4 +18882,98 @@ test('a page poll writes no question proof from its kept board while another wri
   // Without the guard the same poll retires the newer board's ask: the case the guard is for.
   const unguarded = await run(false)
   assert.ok(unguarded.added.length > 0, `the unguarded poll retired nothing, so this test no longer meets the race: ${unguarded.ledger}`)
+})
+
+test('stop closes a running board that is slow to answer once and says it stopped (#2470)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  // Answers no ping, like a board on a busy disk: the request is never written to.
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url])
+    if (req.url === '/api/close') res.end('{"ok":true}')
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-slow`
+    addressFixture(board.served, JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+  } finally {
+    fake.closeAllConnections()
+    await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop asks a board that is slow to answer once, then says it did not stop and exits 1 (#2470)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  // Answers no ping, and refuses to close: a reply is on its way.
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url])
+    if (req.url === '/api/close') {
+      res.writeHead(409)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-slow-busy`
+    const address = JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' })
+    addressFixture(board.served, address)
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 1, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveNotStopped)
+    assert.equal(readFileSync(board.served, 'utf8'), address)
+  } finally {
+    fake.closeAllConnections()
+    await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop says it stopped when the page exits by itself before the close request (#2470)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })
+  const gonePid = gone.pid
+  await new Promise(done => gone.on('exit', done))
+  const fake = createServer((req, res) => {
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      // The page is already gone: no connection is there to take the close.
+      req.socket.destroy()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-gone`
+    addressFixture(board.served, JSON.stringify({ pid: gonePid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+  } finally {
+    fake.closeAllConnections()
+    await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
 })

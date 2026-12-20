@@ -31,6 +31,26 @@ export const readSettings = (file: string): SettingsRead => {
   }
 }
 
+// Reads a file that may be a link to a regular file (a dotfiles-managed one). The path is opened once, without waiting
+// for a writer, and the open descriptor is checked and read: a path swapped for a FIFO or a folder after the open
+// cannot block or redirect the read, and anything but a regular file is refused (#2560).
+export const readRegularFile = (file: string): SettingsRead => {
+  let fd: number
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  } catch (error) {
+    if (isCode(error, ['ENOENT'])) return { kind: 'missing' }
+    if (isCode(error, ['ELOOP', 'EISDIR', 'ENXIO', 'EAGAIN'])) return { kind: 'unsafe' }
+    throw error
+  }
+  try {
+    return fstatSync(fd).isFile() ? { kind: 'ok', text: readFileSync(fd, 'utf8') } : { kind: 'unsafe' }
+  } catch (error) {
+    if (isCode(error, ['EISDIR'])) return { kind: 'unsafe' }
+    throw error
+  } finally { closeSync(fd) }
+}
+
 // A save by our other writer (the plugin's `/progress style` script) between the last re-read and the rename would be
 // overwritten while both report success. Both writers therefore take `<settings file>.agent-board.lock`, created
 // exclusively (`wx`) and holding the pid and the time, around the re-read, the new file, the rename and the read-back.

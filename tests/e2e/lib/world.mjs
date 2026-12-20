@@ -1,3 +1,4 @@
+import { codexHomes } from '../../helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -31,7 +32,7 @@ export const makeWorld = ({ lang = 'en' } = {}) => {
   const directories = {
     HOME: home, USERPROFILE: home, HERMES_HOME: join(home, '.hermes'),
     GROK_HOME: join(home, '.grok'), OPENCLAW_STATE_DIR: join(home, '.openclaw'),
-    CODEX_HOME: join(home, '.codex'), XDG_CONFIG_HOME: join(home, '.config'),
+    ...codexHomes(join(home, '.codex')), XDG_CONFIG_HOME: join(home, '.config'),
     XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'),
     XDG_CACHE_HOME: join(root, 'cache'), XDG_RUNTIME_DIR: join(root, 'run'),
     LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),

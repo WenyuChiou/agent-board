@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -79,7 +80,7 @@ test('stdio --mcp serves board_status, board_inbox, board_ack and board_send ove
   try {
     prepare(root)
     writeFileSync(join(root, 'loader.mjs'), loader)
-    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--messages-dir', join(root, 'messages'), '--progress-file', join(root, 'progress.md')], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, CODEX_HOME: root, XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--messages-dir', join(root, 'messages'), '--progress-file', join(root, 'progress.md')], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, ...codexHomes(root), XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     let stderr = ''
     child.stderr.on('data', chunk => { stderr += chunk })
     const exit = once(child, 'exit')
@@ -381,9 +382,18 @@ test('a hub-less store is served and missing folders stay absent', async t => {
     output.on('error', () => {})
     await runMcp(options(root), Readable.from([JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'board_inbox' } }) + '\n']), output)
     const saved = JSON.parse(readFileSync(file))
-    await t.test('a write failure leaves uncertain', () => assert.equal(saved.messages[0].status, 'uncertain'))
+    // The host never got the reply, so the claim goes back and a later take has the message again (#1636).
+    await t.test('a write failure hands the claim back: the message is queued again, with no claim', () => {
+      assert.equal(saved.messages[0].status, 'queued')
+      assert.equal(saved.messages[0].ref, undefined)
+      assert.equal(saved.messages[0].claimed, 0)
+    })
     assert.equal(saved.pausePeerMessages, true)
-    assert.deepEqual((await call(createMcpServer(options(root)), 'board_inbox', {}, Date.now())).data, { message: null })
+    await t.test('the next take after a failed write gets the same message', async () => {
+      const again = (await call(createMcpServer(options(root)), 'board_inbox', {}, Date.now())).data
+      assert.equal(again.message?.id, 'writefail')
+      assert.equal(JSON.parse(readFileSync(file)).messages[0].status, 'uncertain')
+    })
     assert.throws(() => parseMessageStore(JSON.stringify({ ...saved, messages: [{ ...saved.messages[0], framingNonce: 'bad' }] }), Date.now()))
     await t.test('stdout acceptance waits for the completed write callback', async () => {
       state = enrollMcp(saved, 'codex', 'gamma', 'mcp', '123:start', cwdDigest(root), Date.now() + MCP_LEASE_MS, Date.now(), 100000)
@@ -403,6 +413,20 @@ test('a hub-less store is served and missing folders stay absent', async t => {
       complete()
       await running
       assert.equal(JSON.parse(readFileSync(file)).messages[1].status, 'accepted')
+    })
+    await t.test("an OpenCode session's MCP claim stays unnamed, so its plugin's wake rules never hand it out again at once", async () => {
+      state = enrollMcp(JSON.parse(readFileSync(file)), 'opencode', 'delta', 'mcp', '123:start', cwdDigest(root), Date.now() + MCP_LEASE_MS, Date.now(), 100000)
+      const target = state.mailboxes.find(one => one.id === mailboxId('opencode', 'delta'))
+      state = queueMessage(state, { id: 'opencodefail', target: target.id, turn: 'session', text: 'hello' }, 'board', target, Date.now()).state
+      writeFileSync(file, JSON.stringify({ version: 2, ...state }))
+      const failing = new Writable({ write(chunk, enc, done) { done(new Error('write failed')) } })
+      failing.on('error', () => {})
+      const env = { ...binding, AGENT_BOARD_AGENT: 'opencode', AGENT_BOARD_SESSION_ID: 'delta' }
+      await runMcp(options(root, { env }), Readable.from([JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'board_inbox' } }) + '\n']), failing)
+      const one = JSON.parse(readFileSync(file)).messages.find(message => message.id === 'opencodefail')
+      assert.equal(one.status, 'uncertain')
+      assert.equal(one.ref, undefined)
+      assert.deepEqual((await call(createMcpServer(options(root, { env })), 'board_inbox', {}, Date.now())).data, { message: null })
     })
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -646,7 +670,7 @@ test('board_status settles an answer a turn ended without taking on each call, a
     writeFileSync(join(root, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...queued }))
     const stored = () => JSON.parse(readFileSync(join(root, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-MCP')
     writeFileSync(join(root, 'loader.mjs'), loader)
-    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--lang', 'en', '--messages-dir', join(root, 'messages'), '--progress-file', progress], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, CODEX_HOME: root, XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--lang', 'en', '--messages-dir', join(root, 'messages'), '--progress-file', progress], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, ...codexHomes(root), XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
     child.stdout.setEncoding('utf8')
     const lines = child.stdout[Symbol.asyncIterator]()
     let held = ''

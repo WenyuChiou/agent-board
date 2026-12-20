@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -46,7 +47,7 @@ const fixture = (run, fault = '') => async t => {
   const progress = join(dir, 'progress.md'), lock = `${progress}.agent-board-lock`, gate = `${lock}.recover`
   const script = join(dir, 'board.mjs'), preload = join(dir, 'fault.cjs'), runtime = join(dir, 'runtime')
   mkdirSync(runtime, { mode: 0o700 })
-  const env = { ...process.env, HOME: dir, USERPROFILE: dir, CODEX_HOME: dir, CLAUDE_CONFIG_DIR: dir,
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, ...codexHomes(dir), CLAUDE_CONFIG_DIR: dir,
     CLAUDE_PROGRESS_FILE: progress, XDG_RUNTIME_DIR: runtime, AGENT_BOARD_TEST_PID: String(process.pid) }
   if (process.platform === 'win32') {
     const folder = await privateRuntimeFolderAsync(join(runtime, 'agent-board'))

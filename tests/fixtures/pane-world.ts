@@ -2,7 +2,7 @@ import type { On, RenderPropsOf } from 'claude-code'
 import { mock } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../../hooks/connect-worker'
-import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../../hooks/ledger-move'
+import { FLUSH_DONE, LEDGER_FLUSH, LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../../hooks/ledger-move'
 import { sha256 } from '../../hooks/sha256'
 import { SETTINGS_READ } from '../../hooks/settings-script'
 import { memoryConnect } from './connect-memory'
@@ -248,6 +248,13 @@ export const engineBeneath = (rawOn: On, world: World): MockClock => {
         if (world.afterMove?.(from, to)) exitCode = 1
       }
       return { value: { exitCode, stdout: '', stderr: exitCode === 127 ? 'node: command not found' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    // `node -e LEDGER_FLUSH -- <file>` (#2628): answers the done text, or exits 127 with the shell's text when there is no node.
+    if (e.argv[0] === 'node' && e.argv[2] === LEDGER_FLUSH && e.argv[3] === '--') {
+      world.ran?.push([...e.argv])
+      return { value: world.node === null
+        ? { exitCode: 127, stdout: '', stderr: 'node: command not found', isStdoutTruncated: false, isStderrTruncated: false }
+        : { exitCode: 0, stdout: FLUSH_DONE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv[1] === '--version' && world.nodeGate !== undefined) {
       const gate = world.nodeGate

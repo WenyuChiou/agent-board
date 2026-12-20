@@ -81,7 +81,7 @@ const markOf = (task: ProgressMirrorTask): string => {
   return task.status === 'in_progress' ? '~' : ' '
 }
 
-const writtenResume = (mirror: { sessionId: string; resume?: string | null }): string | null => {
+export const writtenResume = (mirror: { sessionId: string; resume?: string | null }): string | null => {
   if (mirror.resume !== undefined && mirror.resume !== null && RESUME.test(mirror.resume)) return mirror.resume
   if (mirror.sessionId.length > 8 && RESUME.test(mirror.sessionId)) return mirror.sessionId
   return null
@@ -443,6 +443,32 @@ export const upsertAutoBlock = (text: string, mirror: ProgressMirror, s: Strings
   return placeUnder(lines, mirror.project, block, eol, s)
 }
 
+// Lines that `readable` reads four ways at the end of a file: plain, inside a comment, inside a code fence, or both (the
+// closing mark ends a comment, the fence line flips a fence). The `##` line comes first: `readable` reads a cut-off marker
+// that a board boundary follows before any closing mark as it reads one never closed, so these lines change no line above.
+const FILE_END = ['## end', '-->', '```', '-->']
+
+// Whether every line left reads as it did once the lines `isGone` names leave (#2499). `readable` itself is the judge, so
+// no layout has to be foreseen: a comment or a code fence that no longer opens or closes, or a cut-off marker that now
+// finds another closing mark, shows as a line left that reads differently. The lines of FILE_END count as lines left, so
+// the file also ends as it did.
+const readsAsBefore = (lines: readonly string[], isGone: (index: number) => boolean): boolean => {
+  const kept = lines.flatMap((_, index) => (isGone(index) ? [] : [index]))
+  const all = seenOf([...lines, ...FILE_END])
+  const left = seenOf([...kept.map(index => lines[index] ?? ''), ...FILE_END])
+
+  return left.every((line, at) => line === all[kept[at] ?? lines.length + at - kept.length])
+}
+
+// Whether the lines `from` to `to` read on their own as they read in place, and end outside any comment or code fence
+// (#2499). An archive entry is those lines under a heading of its own, with other entries after it: only then does the
+// entry read there as the task read here, and leave the entries after it alone.
+const readsAlone = (lines: readonly string[], seen: readonly string[], from: number, to: number): boolean => {
+  const here = [...seen.slice(from, to + 1), ...seenOf(FILE_END)]
+
+  return seenOf([...lines.slice(from, to + 1), ...FILE_END]).every((line, index) => line === here[index])
+}
+
 // Drops `##` sections left with nothing in them, only among `touched` (the projects whose
 // blocks or tasks were just removed): an empty section someone keeps on purpose stays.
 const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void => {
@@ -455,7 +481,8 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
     let end = index + 1
     while (end < lines.length && !PROJECT.test(seen[end] ?? '')) end += 1
     const body = lines.slice(index + 1, end)
-    if (body.every(line => line.trim() === '')) {
+    // A heading that closes or opens a comment stays, as an empty section: without it the lines after it would read differently.
+    if (body.every(line => line.trim() === '') && readsAsBefore(lines, at => at >= index && at < end)) {
       lines.splice(index, end - index)
       seen = seenOf(lines)
     }
@@ -465,11 +492,13 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
 export const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
-  for (const span of [...spans].sort((a, b) => b.start - a.start)) {
-    const end = span.isClosed ? span.end : span.start
-    lines.splice(span.start, end - span.start + 1)
-    trimBlankEdges(lines, Math.min(span.start, lines.length))
-  }
+  // Every span leaves before any blank lines are collapsed (review of #2512): a hand-kept span can end with the blank lines
+  // after it, and collapsing them around a later span first would move an earlier span's lines out from under its indices.
+  const sorted = [...spans].sort((a, b) => b.start - a.start)
+  const sizes = sorted.map(span => (span.isClosed ? span.end : span.start) - span.start + 1)
+  sorted.forEach((span, at) => { lines.splice(span.start, sizes[at]) })
+  // Where each span was, once the earlier spans are gone too: the latest first, so a collapse never moves a place still to come.
+  sorted.forEach((span, at) => trimBlankEdges(lines, Math.min(span.start - sizes.slice(at + 1).reduce((sum, size) => sum + size, 0), lines.length)))
   dropEmptySections(lines, new Set(spans.map(span => span.project)))
   while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
 
@@ -528,11 +557,15 @@ export const confirmMatches = (text: string, ref: ConfirmRef, s: Strings = ZH_TW
 
 export type ConfirmedTask = { text: string; ref: ConfirmRef; entries: Array<Omit<JournalEntry, 'at'>>; auto: ProgressTask['auto']; span: { start: number; end: number } }
 
-export const manualTaskLast = (lines: readonly string[], seen: readonly string[], at: number): number => {
+// The lines that close a block: only a closing line that matches an open block ends a hand-kept task above it, as
+// the parser reads it; a stray one (no opening line, or another session's) is part of the task around it (#2500).
+export const closingLinesOf = (lines: readonly string[]): ReadonlySet<number> => new Set(scanBlocks(lines).filter(span => span.isClosed).map(span => span.end))
+
+export const manualTaskLast = (lines: readonly string[], seen: readonly string[], at: number, closers: ReadonlySet<number> = closingLinesOf(lines)): number => {
   let end = at
   for (let index = at + 1; index < lines.length; index += 1) {
     const line = seen[index] ?? ''
-    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
+    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line) || closers.has(index)) break
     if ((lines[index] ?? '').trim() !== '') end = index
   }
   return end
@@ -745,13 +778,13 @@ export const takeManualDone = (
   const spans: BlockSpan[] = []
   const entries: string[] = []
   const keys: string[] = []
+  const blocks = scanBlocks(lines)
+  const closers = closingLinesOf(lines)
   for (const { project, task, key, at } of manualDoneTasks(parseProgress(text), now, seenAt, isNow)) {
-    let end = task.line
-    for (let index = task.line + 1; index < lines.length; index += 1) {
-      const line = seen[index] ?? ''
-      if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
-      if ((lines[index] ?? '').trim() !== '') end = index
-    }
+    // A task written between a block's markers goes only with its block: archived whole or not at all (#2500).
+    if (blocks.some(block => task.line >= block.start && task.line <= block.end)) continue
+    // A block's closing line ends the task: it belongs to its opening line, never to a hand-kept task above it.
+    let end = manualTaskLast(lines, seen, task.line, closers)
     const last = end
     // The blank lines after it go too, so the next task moves up into its place.
     while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
@@ -765,6 +798,47 @@ export const takeManualDone = (
   return { text: removeSpans(text, spans), entries, keys }
 }
 
+// The line of a block's own heading: the first ### inside it, or -1 when a step comes before any.
+export const blockHeading = (seen: readonly (string | undefined)[], one: BlockSpan): number => {
+  for (let at = one.start + 1; at <= one.end; at += 1) {
+    if (TASK.test(seen[at] ?? '')) return at
+    if (STEP.test(seen[at] ?? '')) return -1
+  }
+  return -1
+}
+
+// Whether a session's block may be archived now (#2539): an ended block always; a working or waiting one only when its session has stopped.
+// takeTask and the Archive now notice both ask this, so the notice never says to wait for a block an archive would take.
+export const isBlockArchivable = (text: string, span: BlockSpan, heading: number, isDuplicate: boolean, now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>): boolean => {
+  if (span.state !== 'working' && span.state !== 'waiting') return true
+  // Recheck ownership at the write boundary: a stopped row may have resumed since it
+  // was drawn. Unknown clocks cannot prove that a working/waiting session stopped.
+  // A working row quiet past the Working now limit is no longer at work (#1000), so
+  // its archive goes through, as the row offers; a waiting row keeps today's refusal.
+  const tasks = parseProgress(text).flatMap(project => project.tasks)
+  const task = tasks.find(one => one.line === heading)
+  const auto = task?.auto ?? null
+  // The older block of a twin pair is offered for archive while it still looks live (#399):
+  // a newer block with the same agent and full id is the one that runs.
+  const isTwin = isDuplicate && task !== undefined && isOutranked(tasks, task, { now, staleMs, gone })
+  const updated = auto === null ? 0 : observedTime(auto, now, observations).updated
+  // A silence-classified row is kept for review: the write guard refuses its archive
+  // as the row does (#1051, #1000).
+  const isSilence = span.state === 'working' && task !== undefined && isSilenceTask(task.steps, updated, now)
+  // The quiet-time path needs a readable time: unknown age never archives (#1000).
+  // A session whose agent process is gone has certainly stopped, so its archive
+  // goes through even when the silence check would keep the row for review (#1092).
+  // A Codex card that says the window may be closed offers Archive (#1092): the person's press
+  // is the decision, and the question is kept as for any archive.
+  const isMaybe = task !== undefined && isMaybeClosed(auto, task.steps, now, updated, auto === null ? false : observedTime(auto, now, observations).isFuture)
+  // A session whose real work is finished (`state=waiting` with all non-lifecycle steps `[x]` or `[-]`)
+  // leaves `waiting` for Done (#1839) and accepts a manual Archive press without waiting 12 h;
+  // unattended sweeps (`isArchivable`/`takeArchivable`) still leave it untouched.
+  const isFinishedWaiting = span.state === 'waiting' && task !== undefined && (isTaskComplete(task) || isWorkDone(task.steps))
+  const stopped = isTwin || isStopped(auto, now, updated, staleMs, gone) || isMaybe || isFinishedWaiting || span.state === 'working' && task !== undefined && !isSilence && updated > 0 && !isWorkingTask(task.steps, updated, now)
+  return auto !== null && stopped
+}
+
 // One task out now, at the person's word (a row's 封存): an ended session's block, or a
 // hand-kept task from its heading to its last line, in the entry form takeArchivable uses.
 // null when it cannot be found for sure: a block without its end marker, a heading that is
@@ -776,13 +850,7 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   const spans = scanBlocks(lines)
   const heading = `## ${ref.project || s.uncategorized} · ${localDay(now)}`
   if (ref.session !== null) {
-    const ownHeading = (one: BlockSpan): number => {
-      for (let at = one.start + 1; at <= one.end; at += 1) {
-        if (TASK.test(seen[at] ?? '')) return at
-        if (STEP.test(seen[at] ?? '')) return -1
-      }
-      return -1
-    }
+    const ownHeading = (one: BlockSpan): number => blockHeading(seen, one)
     // Two blocks can carry one id (a resumed session, two machines). Only a block's first heading is its own row;
     // a later ### is a hand-kept task (docs/FORMAT.md), so match that heading alone.
     const same = spans.filter(one => one.session === ref.session).map(one => {
@@ -796,34 +864,7 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     const span = matches.find(one => one.heading === ref.line)
       ?? (matches.length === 1 ? matches[0] : undefined)
     if (span === undefined || !span.isClosed) return null
-    // Recheck ownership at the write boundary: a stopped row may have resumed since it
-    // was drawn. Unknown clocks cannot prove that a working/waiting session stopped.
-    // A working row quiet past the Working now limit is no longer at work (#1000), so
-    // its archive goes through, as the row offers; a waiting row keeps today's refusal.
-    if (span.state === 'working' || span.state === 'waiting') {
-      const tasks = parseProgress(text).flatMap(project => project.tasks)
-      const task = tasks.find(one => one.line === span.heading)
-      const auto = task?.auto ?? null
-      // The older block of a twin pair is offered for archive while it still looks live (#399):
-      // a newer block with the same agent and full id is the one that runs.
-      const isTwin = ref.isDuplicate === true && task !== undefined && isOutranked(tasks, task, { now, staleMs, gone })
-      const updated = auto === null ? 0 : observedTime(auto, now, observations).updated
-      // A silence-classified row is kept for review: the write guard refuses its archive
-      // as the row does (#1051, #1000).
-      const isSilence = span.state === 'working' && task !== undefined && isSilenceTask(task.steps, updated, now)
-      // The quiet-time path needs a readable time: unknown age never archives (#1000).
-      // A session whose agent process is gone has certainly stopped, so its archive
-      // goes through even when the silence check would keep the row for review (#1092).
-      // A Codex card that says the window may be closed offers Archive (#1092): the person's press
-      // is the decision, and the question is kept as for any archive.
-      const isMaybe = task !== undefined && isMaybeClosed(auto, task.steps, now, updated, auto === null ? false : observedTime(auto, now, observations).isFuture)
-      // A session whose real work is finished (`state=waiting` with all non-lifecycle steps `[x]` or `[-]`)
-      // leaves `waiting` for Done (#1839) and accepts a manual Archive press without waiting 12 h;
-      // unattended sweeps (`isArchivable`/`takeArchivable`) still leave it untouched.
-      const isFinishedWaiting = span.state === 'waiting' && task !== undefined && (isTaskComplete(task) || isWorkDone(task.steps))
-      const stopped = isTwin || isStopped(auto, now, updated, staleMs, gone) || isMaybe || isFinishedWaiting || span.state === 'working' && task !== undefined && !isSilence && updated > 0 && !isWorkingTask(task.steps, updated, now)
-      if (auto === null || !stopped) return null
-    }
+    if (!isBlockArchivable(text, span, span.heading, ref.isDuplicate === true, now, observations, staleMs, gone)) return null
 
     const day = localDay(now)
     const visible = sweepTwins && span.resume != null ? readable(lines) : null
@@ -847,9 +888,122 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
   const last = manualTaskLast(lines, seen, at)
   let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
+  // A task leaves only as a whole piece of the file (#2499): the lines left read as before, and its own lines read alone
+  // as they read here. One that shares a comment or a code fence with the lines around it stays, whichever edge it crosses.
+  if (!readsAsBefore(lines, index => index >= at && index <= end) || !readsAlone(lines, seen, at, last)) return null
   const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
 
   return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
+}
+
+// The exact lines a row stands for in `text` (#2499): its block, or a hand-kept task from its heading (with a comment the
+// heading closes) to its last line, as takeTask finds it. null when takeTask cannot take it for sure.
+export const rowText = (text: string, ref: TaskRef, now: number, s: Strings = ZH_TW, observations: Readonly<Record<string, number>> = {}, staleMs: number = STALE_MS, gone: ReadonlySet<string> = new Set()): string | null => {
+  const one = takeTask(text, ref, now, s, observations, staleMs, gone)
+  return one?.span === undefined ? null : linesOf(text).slice(one.span.start, one.span.end + 1).join('\n')
+}
+
+// A press takes a row only as the page drew it (#2499): `drawn` is the row's exact text from the read its fingerprint was
+// checked against. A block is found by its session, as takeTask finds it. A hand-kept task of the row's project and title is
+// taken at the row's line while it still reads so, else the one such task that does. A row edited, removed or replaced by a
+// namesake since stays (null).
+export const takeRow = (text: string, ref: TaskRef, drawn: string, now: number, s: Strings = ZH_TW, observations: Readonly<Record<string, number>> = {}, staleMs: number = STALE_MS, gone: ReadonlySet<string> = new Set()): Archived | null => {
+  const lines = linesOf(text)
+  const isDrawn = (one: Archived | null): one is Archived => one?.span !== undefined && lines.slice(one.span.start, one.span.end + 1).join('\n') === drawn
+  if (ref.session !== null) {
+    const one = takeTask(text, ref, now, s, observations, staleMs, gone)
+    return isDrawn(one) ? one : null
+  }
+  const same = parseProgress(text).filter(project => (project.name || s.uncategorized) === ref.project).flatMap(project => project.tasks)
+    .filter(task => task.auto === null && task.title === ref.title)
+    .flatMap(task => {
+      const one = takeTask(text, { ...ref, line: task.line }, now, s, observations, staleMs, gone)
+      return isDrawn(one) ? [{ line: task.line, one }] : []
+    })
+  return (same.find(found => found.line === ref.line) ?? (same.length === 1 ? same[0] : undefined))?.one ?? null
+}
+
+// Several rows out in one press (#2499): every ref is looked up in the same unmodified text, as one press of its own,
+// and the spans they name leave together, so the file is written once and a row's key never depends on the rows
+// before it. `refused` are the refs `skip` turned down (a row whose questions cannot be kept); `missed` the refs
+// takeTask could not find for sure, or that no longer read as `drawn` holds them. A span two refs share (a twin pair
+// swept by both rows) leaves once. A hand-kept task's `last` is its last line without the blank lines that go with it,
+// which the undo record keeps.
+export type TakenMany = {
+  text: string
+  entries: string[]
+  spans: BlockSpan[]
+  owners: Array<{ title: string; session: string | null; last?: number }>
+  taken: TaskRef[]
+  refused: TaskRef[]
+  missed: TaskRef[]
+  // The heading line of each taken row's own span (#2539): a session's block heading, a hand-kept task's first line. A twin
+  // swept along with a row is not here, unless another row of the press names it.
+  pressed: number[]
+}
+
+export const takeTasks = (
+  text: string,
+  refs: readonly TaskRef[],
+  now: number,
+  s: Strings = ZH_TW,
+  observations: Readonly<Record<string, number>> = {},
+  staleMs: number = STALE_MS,
+  gone: ReadonlySet<string> = new Set(),
+  skip: (ref: TaskRef) => boolean = () => false,
+  drawn?: ReadonlyMap<TaskRef, string>,
+): TakenMany => {
+  const lines = linesOf(text)
+  const tasks = parseProgress(text).flatMap(project => project.tasks)
+  const spans: BlockSpan[] = []
+  const entries: string[] = []
+  const owners: TakenMany['owners'] = []
+  const taken: TaskRef[] = []
+  const refused: TaskRef[] = []
+  const missed: TaskRef[] = []
+  const pressed: number[] = []
+  const seen = seenOf(lines)
+  const known = new Set<string>()
+  for (const ref of refs) {
+    if (skip(ref)) { refused.push(ref); continue }
+    // With the rows as the page drew them, a row is taken only while it reads exactly so (#2499).
+    const shown = drawn?.get(ref)
+    const one = drawn === undefined ? takeTask(text, ref, now, s, observations, staleMs, gone) : shown === undefined ? null : takeRow(text, ref, shown, now, s, observations, staleMs, gone)
+    if (one === null) { missed.push(ref); continue }
+    // A hand-kept row is taken only while it is finished, as the whole file reads it (a comment opened above its heading
+    // can close on the heading's line), so an open namesake that moved onto the line since the page drew it stays.
+    const span = one.span
+    const found = ref.session === null && span !== undefined ? tasks.find(task => task.auto === null && task.line >= span.start && task.line <= span.end) : null
+    if (found === undefined || found !== null && !isTaskComplete(found)) { missed.push(ref); continue }
+    const named = one.spans ?? (one.span === undefined ? [] : [one.span])
+    // Two rows never share a line (#2499): removing overlapping spans together would take lines no row holds.
+    const isShared = named.some(span => !known.has(`${span.start}:${span.end}`) && spans.some(other => span.start <= other.end && other.start <= span.end))
+    if (isShared) { missed.push(ref); continue }
+    // The rows of one press leave together, so the lines left are read against all of them at once: two tasks that may
+    // each leave alone can share a comment (one heading closes it, and the next closes it again).
+    const leaving = [...spans, ...named]
+    if (!readsAsBefore(lines, index => leaving.some(span => index >= span.start && index <= span.end))) { missed.push(ref); continue }
+    taken.push(ref)
+    // The row's own span is the one takeTask resolved for it, whether or not a twin pressed before it swept it already.
+    if (span !== undefined) {
+      const own = ref.session === null ? span.start : blockHeading(seen, span)
+      if (own >= 0) pressed.push(own)
+    }
+    named.forEach((span, at) => {
+      const id = `${span.start}:${span.end}`
+      if (known.has(id)) return
+      known.add(id)
+      // A hand-kept task takes the blank lines after it, so the next task moves up into its place.
+      const isHandKept = ref.session === null
+      let end = span.end
+      if (isHandKept) while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
+      spans.push(isHandKept ? { ...span, end } : span)
+      entries.push(one.entries[at] ?? '')
+      owners.push({ title: ref.title, session: isHandKept || span.session === '' ? null : span.session, ...(isHandKept ? { last: span.end } : {}) })
+    })
+  }
+
+  return { text: spans.length === 0 ? text : removeSpans(text, spans), entries, spans, owners, taken, refused, missed, pressed }
 }
 
 // A quick add from the pane: a hand-kept task at the end of its project's section (made

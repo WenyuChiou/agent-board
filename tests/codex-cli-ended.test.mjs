@@ -219,10 +219,12 @@ test('codex-cli-ended: an ended row\'s answer runs Codex\'s resume command once,
   // One open answer per session: while the first is queued, and while its run lasts, a second send is refused with PAIR_BUSY.
   assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
   await waitFor(() => runs.length === 1, 15_000, 'the first run under way')
-  assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
+  // Looked up again after each wait: a listing older than two ticks may have ended the first connection meanwhile (#2297).
+  const running = await f.connectionOn(CLI)
+  assert.throws(() => f.send(running, 'AB-END-B'), /PAIR_BUSY/)
   release()
   await waitFor(() => f.messageOf('AB-END-A')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
-  f.send(conn, 'AB-END-B')
+  f.send(await f.connectionOn(CLI), 'AB-END-B')
   await waitFor(() => f.messageOf('AB-END-B')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
   await pause(600)
   assert.equal(runs.length, 2, 'later ticks run nothing')
@@ -599,7 +601,7 @@ test('codex-cli-ended: a thread listed again during a run waits for the receipt'
   for (const [what, change] of [
     ['archived', world => world.archive(THREAD)], ['deleted', world => world.remove(THREAD)],
     ['removed', world => world.unrow(THREAD)], ['done', world => world.row(THREAD, 'done', { mark: true })],
-  ]) for (const result of [answered, { ...answered, stdout: 'Blue it is.\n' }]) await withWorld(async world => {
+  ]) for (const result of [answered, { ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }]) await withWorld(async world => {
     candidate(world)
     let release, count = 0
     const r = receiver(world, { run: () => { count += 1; return new Promise(done => { release = () => done(result) }) } })
@@ -908,7 +910,9 @@ test('codex-cli-ended: the run\'s own hooks never end, re-run or strand the row'
   f.send(conn, 'AB-END-HOOKS')
   await waitFor(() => f.messageOf('AB-END-HOOKS')?.status === 'acknowledged', 20_000, 'acknowledged')
   assert.deepEqual(states, ['idle', 'working', 'idle', 'idle'])
-  assert.deepEqual([...held], [conn.id], 'the one connection is kept through the run')
+  // The run's own: before it starts, a listing older than two ticks may end the one the answer was sent on (#2297).
+  assert.equal(held.size, 1, 'the one connection is kept through the run')
+  assert.equal(held.has(undefined), false, 'and there is one all along')
   await pause(500)
   assert.equal(runs.length, 1)
   // The row waits, so a second answer goes by the #2054 route, once.
@@ -1020,10 +1024,10 @@ test('codex-cli-ended: a refused writer on an ended row goes back queued and is 
 
 test('codex-cli-ended: a run that may have reached the model without an ACK is uncertain and never run again', async () => {
   for (const [result, code] of [
-    [{ ...answered, stdout: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n', stdoutHead: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
     [failed('Error: model request failed'), 'EXIT_FAILED'],
-    [{ ...answered, exitCode: null, timedOut: true, stdout: '' }, 'EXIT_TIMEOUT'],
+    [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
     [{ ...archivedRefusal, stderr: `${archivedLine(THREAD)}\nError: something else\n` }, 'EXIT_FAILED'],
     [{ ...archivedRefusal, isOutputOpen: true }, 'EXIT_FAILED'],
     [{ ...writerHeld, isStderrCut: true }, 'EXIT_FAILED'],
