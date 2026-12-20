@@ -110,7 +110,10 @@ export const immutableQuestionFiles = <T>(options: {
           const file = join(options.directory, name)
           const entry = statSync(file)
           const stamp = `${entry.size}:${entry.mtimeMs}:${entry.ctimeMs}:${entry.ino}`
-          if (previous === undefined || previous.stamp !== stamp || isUncertain || dirty.has(name)) {
+          // A watch that dropped events (no name, or a failed read) leaves each file to its stamp, as having no watch does:
+          // the name holds the file's hash. Reparsing every file then took seconds on a big home, the watch dropped
+          // events again meanwhile, and no read was ever certain again (#2530).
+          if (previous === undefined || previous.stamp !== stamp || dirty.has(name)) {
             const parsed = options.parse(readFileSync(file, 'utf8'), name)
             if (parsed === null) {
               dirty.add(name)

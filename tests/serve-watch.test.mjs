@@ -5,6 +5,7 @@
 // tests/e2e/l1-first-run.test.mjs.
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -39,7 +40,9 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
-const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+// `keepSettleMs` is the keep timer's follow-up wait, `keepPollMs` how long it stands down after a page's poll; `shape` may
+// change or refuse each read's view.
+const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -57,11 +60,11 @@ const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md',
   const address = await new Promise((resolve, reject) => {
     startServer({
       port: 0, messagesDirectory: messages, routes, s: EN, ping: {},
-      view: isPoll => { reads += 1; looks.push(isPoll === true); return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
+      view: isPoll => { reads += 1; looks.push(isPoll === true); return shape(buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN)) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
-      ...(holdMs === undefined ? {} : { boardTimes: { holdMs } }),
+      ...(holdMs === undefined && keepMs === undefined && keepSettleMs === undefined && keepPollMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }), ...(keepSettleMs === undefined ? {} : { keepSettleMs }), ...(keepPollMs === undefined ? {} : { keepPollMs }) } }),
       onReady: url => { resolve(url); return true },
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
     })
@@ -70,16 +73,16 @@ const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md',
   const origin = `http://127.0.0.1:${url.port}`
   const token = url.searchParams.get('t')
   // The page's board request: with the etag of the board it holds, it waits for a change.
-  const ask = async (etag, { headers = {}, page = 'p-watch' } = {}) => {
-    const response = await fetch(new URL('/api/board', origin), { headers: { 'x-board-token': token, 'x-board-page': page, 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }), ...headers } })
+  const ask = async (etag, { headers = {}, page = 'p-watch', signal } = {}) => {
+    const response = await fetch(new URL('/api/board', origin), { headers: { 'x-board-token': token, 'x-board-page': page, 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }), ...headers }, ...(signal === undefined ? {} : { signal }) })
     const text = await response.text()
     return { status: response.status, etag: response.headers.get('etag'), text, at: performance.now() }
   }
   const ping = (headers = {}) => fetch(new URL('/api/ping', origin), { headers: { 'x-board-token': token, ...headers } }).then(response => response.json())
-  const post = (path, body) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
+  const post = (path, body, headers = {}) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
   let isClosed = false
   const board = {
-    root, claude, progress, inbox, ask, post, ping, isStopped, looks, get reads() { return reads },
+    root, claude, progress, inbox, ask, post, ping, isStopped, looks, origin, token, get reads() { return reads },
     // A board written the way the board itself and the hooks write it: a new file renamed over the old one.
     replace: title => {
       const temporary = `${progress}.${process.pid}.tmp`
@@ -522,6 +525,30 @@ describe('serve: independent wait-bound checks run side by side (#2168)', { conc
     assert.ok(await settledWithin(hidden.isStopped.then(() => true), 1000), 'the server stayed up while only a hidden tab was waiting')
   })
 
+  test('serve: what a hidden tab loads on its own as the board changes does not keep an idle server alive (#2468)', async () => {
+    // The page's own loads: a folded shelf's rows and the notes a search needs, asked again and again with nothing pressed.
+    const keepLoading = async (board, visible, ms) => {
+      const began = performance.now()
+      while (performance.now() - began < ms) {
+        for (const what of ['shelf=stopped', 'notes=cut']) {
+          try {
+            await fetch(new URL(`/api/item?${what}`, board.origin), { headers: { 'x-board-token': board.token, 'x-board-page': 'p-watch', 'x-board-visible': visible } }).then(response => response.text())
+          } catch { return }
+        }
+        if (await settledWithin(board.isStopped.then(() => true), 300)) return
+      }
+    }
+    // A tab in sight that loads them keeps the server up past its idle time.
+    const watched = await startBoard({ idleMs: 1500 })
+    await keepLoading(watched, '1', 4000)
+    assert.equal(await settledWithin(watched.isStopped.then(() => true), 0), undefined, 'the server went while a tab in sight was loading')
+    await watched.close()
+    // A hidden tab that loads them does not: the server goes after its idle time.
+    const hidden = await startBoard({ idleMs: 1500 })
+    await keepLoading(hidden, '0', 15_000)
+    assert.ok(await settledWithin(hidden.isStopped.then(() => true), 1000), 'the server stayed up while only a hidden tab was loading')
+  })
+
   test('serve: when the file watch fails, the page still updates within 3 s from a timer check', async () => {
     // The watch cannot be set up at all.
     {
@@ -755,4 +782,259 @@ test('serve: only the page\'s board request may read the kept idle-poll view; a 
   await board.post('/api/act', { key: 'ask:codex:abcd1234', type: 'send', text: 'yes', session: 'abcd1234' })
   assert.ok(board.looks.length > 0, 'the press never read the board')
   assert.ok(board.looks.every(isPoll => !isPoll), `a press read the kept view: ${JSON.stringify(board.looks)}`)
+})
+
+test('serve: with no page open, a changed board is read once, so its finished tasks reach the journal before a newer report replaces them, and an unchanged board is not read (#2529)', async () => {
+  // The board's own reading journals a finished task and keeps a question's words (scripts/board-cli.ts); the receivers'
+  // polls used to read it every 2 s, and with nothing waiting they no longer do.
+  const board = await startBoard({ keepMs: 100 })
+  try {
+    await pause(300)
+    const quiet = board.reads
+    await pause(1000)
+    assert.equal(board.reads, quiet, 'an unchanged board is not read while no page is open')
+    board.replace('Finished synthetic task')
+    const changed = board.reads
+    for (let n = 0; n < 60 && board.reads === changed; n += 1) await pause(50)
+    assert.ok(board.reads > changed, 'a changed board is read with no page open')
+    await pause(300)
+    const once = board.reads
+    await pause(1000)
+    assert.equal(board.reads, once, 'read once for a change, not again while the board stays the same')
+    // The inbox the hooks write is watched the same way.
+    mkdirSync(board.inbox, { recursive: true })
+    writeFileSync(join(board.inbox, 'synthetic-report.json'), '{}')
+    const inboxed = board.reads
+    for (let n = 0; n < 60 && board.reads === inboxed; n += 1) await pause(50)
+    assert.ok(board.reads > inboxed, 'a new inbox file is read with no page open')
+  } finally { await board.close() }
+})
+
+test('serve: while a page polls, the keep timer reads nothing, and it reads a changed board once the polls stop (#2529)', async () => {
+  // A page that asks every few seconds without waiting (#254's poll) reads the board itself: a read of the keep timer
+  // between its polls would cost what an idle poll must not, and race the page's own reads.
+  // Polls 150 ms apart against a 1 s stand-down: a runner that stalls for most of a second still keeps them inside it.
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, keepPollMs: 1000 })
+  try {
+    for (let n = 0; n < 40 && board.reads === 0; n += 1) await pause(25)
+    board.looks.length = 0
+    for (let n = 0; n < 6; n += 1) {
+      assert.equal((await board.ask()).status, 200)
+      board.replace(`Polled synthetic task ${n}`)
+      await pause(150)
+    }
+    assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the keep timer read while the page polled: ${JSON.stringify(board.looks)}`)
+    board.looks.length = 0
+    for (let n = 0; n < 120 && board.looks.length === 0; n += 1) await pause(25)
+    assert.deepEqual(board.looks, [false], 'the board changed after the last poll and was not read once the polls stopped')
+  } finally { await board.close() }
+})
+
+test('serve: a page that stops polling leaves the keep timer to look within one poll\'s gap, so a task finished after the last poll is read before a newer report replaces it (#2529)', async () => {
+  // The stand-down after a poll is about the page's own gap between polls, not the settling wait: a report finished after
+  // the page closed and replaced a few seconds later must still be read in between.
+  const finished = []
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 8000, keepPollMs: 600, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  try {
+    assert.equal((await board.ask()).status, 200)
+    board.looks.length = 0
+    finished.length = 0
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(1000)
+    const atReplace = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(atReplace.includes(true), `the task finished after the last poll was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: a slow answer to a page\'s poll does not cut the keep timer\'s stand-down short before the next poll (#2529)', async () => {
+  // #254's page asks again a set time after each answer; counting the stand-down from the request, a slow answer would
+  // leave a gap before the next poll in which the timer reads a board the page is about to read.
+  // A read of 1.5 s and the page's 0.6 s wait after it: counted from the request the gap is 2.1 s, past the 1.5 s
+  // stand-down; counted from the answer it is 0.6 s, which leaves 0.9 s for a stalled runner.
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, keepPollMs: 1500, shape: view => {
+    const until = Date.now() + 1500
+    while (Date.now() < until) { /* a slow read */ }
+    return view
+  } })
+  try {
+    for (let n = 0; n < 160 && board.reads === 0; n += 1) await pause(25)
+    board.looks.length = 0
+    for (let n = 0; n < 3; n += 1) {
+      assert.equal((await board.ask()).status, 200)
+      board.replace(`Slowly polled synthetic task ${n}`)
+      await pause(600)
+    }
+    assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the keep timer read between slow polls: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: an open request the page drops does not hold the keep timer back, so a task finished after the page closed is read (#2529)', async () => {
+  // A closed tab drops its open board request without an answer: the stand-down counts from answers sent, so the timer
+  // looks again at once rather than wait a poll's gap after the drop.
+  // A 3 s stand-down: a drop that started one would hide the next 3 s, far past the 0.9 s this test watches.
+  await clearOfMinute(7000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  try {
+    const { etag } = await board.ask()
+    const dropped = new AbortController()
+    const open = board.ask(etag, { signal: dropped.signal }).catch(() => undefined)
+    // Past the stand-down counted from that request, so only the drop itself could start a new one.
+    await pause(3500)
+    board.looks.length = 0
+    finished.length = 0
+    dropped.abort()
+    await open
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page dropped its request was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: a page that leaves while its request waits does not hold the keep timer back, so a task finished after it left is read (#2529)', async () => {
+  // A closing tab says it left (/api/page-gone) while its board request still waits: that request is told the page
+  // moved, with no board, so its answer starts no stand-down and the timer looks again at once.
+  await clearOfMinute(7000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  try {
+    const { etag } = await board.ask()
+    const open = board.ask(etag)
+    // Past the stand-down counted from that request, so only the answer the page's leaving brings could start a new one.
+    await pause(3500)
+    board.looks.length = 0
+    finished.length = 0
+    assert.equal((await board.post('/api/page-gone', {}, { 'x-board-page': 'p-watch' })).status, 200)
+    assert.equal(JSON.parse((await open).text).superseded, true, 'the waiting request was not told the page left')
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page left was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally { await board.close() }
+})
+
+test('serve: an answer still being written when its page closes does not hold the keep timer back, so a task finished after the page closed is read (#2529)', async () => {
+  // A board answer handed to a slow socket reaches the page only when its write ends; a tab that closes first got no
+  // board, so the stand-down counts from an answer delivered, not one queued. The write is held here as a busy machine
+  // or a slow network would hold it: the board's answers to /api/board are ended 1.5 s late, while this test runs.
+  await clearOfMinute(9000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  const realEnd = ServerResponse.prototype.end
+  let held = null
+  try {
+    const { etag } = await board.ask()
+    const dropped = new AbortController()
+    const open = board.ask(etag, { signal: dropped.signal }).catch(() => undefined)
+    // Past the stand-down counted from that request, so only the answer the change below brings could start a new one.
+    await pause(3500)
+    const isQueued = new Promise(done => {
+      ServerResponse.prototype.end = function (...args) {
+        if (this.req?.url?.startsWith('/api/board')) {
+          held = setTimeout(() => realEnd.apply(this, args), 1500)
+          done()
+          return this
+        }
+        return realEnd.apply(this, args)
+      }
+    })
+    board.replace('Waking synthetic task')
+    assert.ok(await Promise.race([isQueued.then(() => true), pause(3000).then(() => false)]), 'no board answer was held')
+    dropped.abort()
+    await open
+    board.looks.length = 0
+    finished.length = 0
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page closed during its answer was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally {
+    ServerResponse.prototype.end = realEnd
+    if (held !== null) clearTimeout(held)
+    await board.close()
+  }
+})
+
+test('serve: a board answer delivered after its page said it left does not hold the keep timer back, so a task finished after it left is read (#2529)', async () => {
+  // A closing tab says it left (/api/page-gone) while its last board answer is still being written; the write ends after,
+  // to a page already gone, so it starts no stand-down. The write is held 1.5 s as in the test above.
+  await clearOfMinute(9000)
+  const finished = []
+  const board = await startBoard({ holdMs: 20_000, keepMs: 50, keepSettleMs: 8000, keepPollMs: 3000, shape: view => { finished.push(JSON.stringify(view).includes('Finished synthetic task')); return view } })
+  const realEnd = ServerResponse.prototype.end
+  let held = null
+  try {
+    const { etag } = await board.ask()
+    const open = board.ask(etag)
+    // Past the stand-down counted from that request, so only the late answer could start a new one.
+    await pause(3500)
+    const isQueued = new Promise(done => {
+      ServerResponse.prototype.end = function (...args) {
+        if (this.req?.url?.startsWith('/api/board')) {
+          held = setTimeout(() => realEnd.apply(this, args), 1500)
+          done()
+          return this
+        }
+        return realEnd.apply(this, args)
+      }
+    })
+    board.replace('Waking synthetic task')
+    assert.ok(await Promise.race([isQueued.then(() => true), pause(3000).then(() => false)]), 'no board answer was held')
+    ServerResponse.prototype.end = realEnd
+    assert.equal((await board.post('/api/page-gone', {}, { 'x-board-page': 'p-watch' })).status, 200)
+    // The held answer reaches the page after it left.
+    assert.equal((await open).status, 200)
+    board.looks.length = 0
+    finished.length = 0
+    await pause(100)
+    board.replace('Finished synthetic task')
+    await pause(800)
+    const read = board.looks.map((isPoll, at) => !isPoll && finished[at])
+    board.replace('Newer synthetic task')
+    assert.ok(read.includes(true), `the task finished after the page left was not read before the newer report: ${JSON.stringify(board.looks)}`)
+  } finally {
+    ServerResponse.prototype.end = realEnd
+    if (held !== null) clearTimeout(held)
+    await board.close()
+  }
+})
+
+test('serve: with no page open, the board on disk at the start is read after the settling wait, not at once, once more after a change settles, and again after a read that failed or could not save (#2529)', async () => {
+  // A finished task already on disk when the server starts is kept too, but not at once: a cold read of a large home
+  // takes seconds and would hold up the command's request for its link. A report still being written is kept only once
+  // it settles, and a read that throws or reports it could not save (a warning, a shared lock) leaves the task unkept.
+  let refusal = null
+  const board = await startBoard({ keepMs: 50, keepSettleMs: 400, shape: view => {
+    if (refusal === 'throw') throw new Error('synthetic read failure')
+    return refusal === 'warning' ? { ...view, warning: 'synthetic journal failure' } : view
+  } })
+  try {
+    await pause(200)
+    assert.equal(board.reads, 0, 'the board was read as the server started, before its settling wait')
+    for (let n = 0; n < 40 && board.reads === 0; n += 1) await pause(25)
+    assert.equal(board.reads, 1, 'the board on disk at the start is read once the settling wait has passed')
+    await pause(900)
+    assert.equal(board.reads, 1, 'then not again while nothing changes')
+    for (const kind of ['throw', 'warning']) {
+      refusal = kind
+      board.replace(`Finished synthetic task (${kind})`)
+      const before = board.reads
+      await pause(1300)
+      assert.ok(board.reads >= before + 3, `a read that ${kind === 'throw' ? 'failed' : 'could not save'} is tried again: ${board.reads - before} reads`)
+      refusal = null
+      await pause(900)
+      const settled = board.reads
+      await pause(900)
+      assert.equal(board.reads, settled, `after a good read the ${kind} retries stop`)
+    }
+  } finally { await board.close() }
 })

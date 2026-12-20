@@ -81,4 +81,7 @@ export const KIT_BASELINE_REF = '1bf341fdc29c2bd7537acbd93b9b1304258d3db4'
 // --json's middle time over three runs.
 export const SERVE_FIRST_BYTES = 200 * 1024
 export const SERVE_LIST_MS = 300
+// A server's first requests still get faster while Node compiles the code that now runs often (188, 127, 114, then 73
+// to 86 ms each on one PC), so a timed run of warm requests starts after this many (#2479).
+export const SERVE_WARM_UP_REQUESTS = 4
 export const SERVE_JSON_MS = 1000

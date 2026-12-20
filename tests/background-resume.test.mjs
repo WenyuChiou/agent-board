@@ -24,7 +24,7 @@ const { buildView } = await import('../hooks/view.ts')
 const { SURFACE_IDS, claimMessages, enrollMailbox, queueMessage, sendDecision, shownMessage } = await import('../hooks/messaging.ts')
 const { enrollMailbox: initMailbox } = await import('../hooks/hook-messages.ts')
 const { routeText, rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
-const { checkLiveResumeRecord, disallowedPermissionFlag, isLoopbackUrl, parseResumeOutput, runBackgroundResume, runSendPlan } = await import('../scripts/background-resume.ts')
+const { checkLiveResumeRecord, disallowedPermissionFlag, isLoopbackUrl, parseResumeOutput, parseRunOutput, runBackgroundResume, runSendPlan } = await import('../scripts/background-resume.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
 
@@ -103,6 +103,54 @@ test('parseResumeOutput extracts exact ACK line and single-line reply summary', 
   assert.equal(missing.ack, null)
   assert.equal(missing.reply, 'Done without ACK line.')
   assert.equal(missing.receiptReply, null)
+})
+
+test('parseRunOutput reads the ACK in the last part of the output, and in the first part only when the last has none and the output was cut (#2486)', () => {
+  const ack = 'ACK abc123'
+  // A run of 8,000 characters or less keeps the same part twice: read as before, also when it ends in the code with no newline.
+  for (const short of [`${ack}\nDone.\n`, ack, `${ack}\nThe code I used is ${ack}`, `${ack}${ack}`]) {
+    assert.deepEqual(parseRunOutput({ stdout: short, stdoutHead: short }, 'abc123'), parseResumeOutput(short, 'abc123'))
+  }
+  // A long reply: the ACK is only in the first part, and the reading is the first part's.
+  const body = 'Blue it is\n'.repeat(1000)
+  const long = parseRunOutput({ stdout: body.slice(-8000), stdoutHead: `${ack}\n${body}`.slice(0, 8000) }, 'abc123')
+  assert.equal(long.ack, ack)
+  assert.ok(long.receiptReply.startsWith('ACK abc123 Blue it is'), long.receiptReply)
+  // The ACK in both parts: the last part's reading, as before, which has the whole reply.
+  const both = `${'w'.repeat(7980)}\n${ack} Blue it is, and the tests pass.\n`
+  assert.equal(parseRunOutput({ stdout: both.slice(-8000), stdoutHead: both.slice(0, 8000) }, 'abc123').receiptReply, 'ACK abc123 Blue it is, and the tests pass.')
+  // The ACK in the last part only (printed late) is still found there.
+  assert.ok(parseRunOutput({ stdout: `${body.slice(-100)}${ack}\nDone.\n`, stdoutHead: body.slice(0, 8000) }, 'abc123').receiptReply.endsWith(' Done.'))
+  // The ACK and a long reply on one line: the first part ends in the middle of that line, and its ACK still counts. So does one
+  // before a long second line.
+  const line = 'x'.repeat(9000)
+  for (const output of [`${ack} ${line}\n`, `${ack}\n${line}\n`]) {
+    assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply?.slice(0, 14), 'ACK abc123 xxx')
+  }
+  // The first part may end in the middle of a longer, wrong code, also when the code is there twice: that line is no ACK. The
+  // right one there is still read where the last part holds it. Only empty lines come before, so it is the first line with words.
+  const cutAt = code => `${'\n'.repeat(7990)}ACK ${code}\n`
+  const twice = `${'\n'.repeat(7980)}${ack}${ack}\n${'y'.repeat(9000)}\n`
+  assert.ok(twice.slice(0, 8000).endsWith(`\n${ack}${ack}`))
+  assert.equal(parseRunOutput({ stdout: twice.slice(-8000), stdoutHead: twice.slice(0, 8000) }, 'abc123').receiptReply, null)
+  for (const [output, isRead] of [[`${cutAt('abc1234')}${'y'.repeat(9000)}\n`, false], [`${cutAt('abc123')}${'y'.repeat(100)}\n`, true]]) {
+    assert.ok(output.slice(0, 8000).endsWith(`\n${ack}`))
+    assert.equal(parseRunOutput({ stdout: output.slice(-8000), stdoutHead: output.slice(0, 8000) }, 'abc123').receiptReply !== null, isRead)
+  }
+  // In the first part the ACK counts only where the reply is asked to start with it. A reply that shows the line further down, as
+  // an example, has not confirmed anything.
+  for (const start of [`The line to send is:\n\`\`\`\n${ack}\n\`\`\`\n`, `Blue it is\n${ack} Done.\n`, `  ${ack}\n`, `${ack}4\n${ack}\n`]) {
+    const quoted = `${start}${body}`
+    assert.equal(parseRunOutput({ stdout: quoted.slice(-8000), stdoutHead: quoted.slice(0, 8000) }, 'abc123').receiptReply, null, start)
+  }
+  // A whole ACK at the start counts, after empty lines too, also when the first part ends in the code told once more.
+  for (const start of [`${ack} `, `\n\n${ack} `, `${ack}\n`, `\r\n${ack}\r\n`]) {
+    const again = `${start}${'x'.repeat(7989 - start.length)} ${ack}${line}\n`
+    assert.ok(again.slice(0, 8000).endsWith(` ${ack}`))
+    assert.equal(parseRunOutput({ stdout: again.slice(-8000), stdoutHead: again.slice(0, 8000) }, 'abc123').receiptReply?.slice(0, 14), 'ACK abc123 xxx', JSON.stringify(start))
+  }
+  // No ACK in either part: the last part's reading.
+  assert.deepEqual(parseRunOutput({ stdout: 'The end.\n', stdoutHead: 'The start.\n' }, 'abc123'), parseResumeOutput('The end.\n', 'abc123'))
 })
 
 suite('background resume CLI stand-in', { concurrency: 1 }, () => {
@@ -353,6 +401,44 @@ if (args.at(-1)?.includes('SLOW_TURN')) {
     assert.equal(timedOut.error, 'EXIT_TIMEOUT')
   } finally {
     messaging?.close()
+    if (previous === undefined) delete process.env.AGENT_BOARD_CURSOR
+    else process.env.AGENT_BOARD_CURSOR = previous
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+  }
+})
+
+test('a reply of 9,000 characters with the right ACK on its first line is acknowledged, and one without it stays uncertain (#2486)', async () => {
+  const dir = makeTempDir()
+  const script = writeFakeCli(dir, `
+const args = process.argv.slice(2)
+const match = /ACK ([0-9a-f]+)/.exec(args.at(-1) || '')
+console.log(args.at(-1)?.includes('NO_ACK') ? 'Blue it is' : 'ACK ' + match[1])
+for (let n = 0; n < 9000 / 11; n += 1) console.log('Blue it is')
+if (args.at(-1)?.includes('FAILS_AT_END')) { console.log('boom'); process.exitCode = 1 }
+`)
+  const previous = process.env.AGENT_BOARD_CURSOR
+  process.env.AGENT_BOARD_CURSOR = script
+  try {
+    const target = { agent: 'cursor', command: 'cursor-agent', resumeFlag: '--resume', conversation: 'conv-1234', cwd: dir, surface: SURFACE_IDS.cli }
+    const acknowledged = await runBackgroundResume(target, { message: { id: 'msg-long-1', text: 'Continue', nonce: 'abc123' }, state: 'idle', routes: RECORDED_REOPEN_ROUTES, s: EN })
+    assert.equal(acknowledged.ok, true)
+    assert.equal(acknowledged.status, 'acknowledged')
+    assert.equal(acknowledged.ack, 'ACK abc123')
+    assert.ok(acknowledged.receiptReply.startsWith('ACK abc123 Blue it is'), acknowledged.receiptReply)
+
+    const missing = await runBackgroundResume(target, { message: { id: 'msg-long-2', text: 'NO_ACK', nonce: 'abc123' }, state: 'idle', routes: RECORDED_REOPEN_ROUTES, s: EN })
+    assert.equal(missing.ok, false)
+    assert.equal(missing.status, 'uncertain')
+    assert.equal(missing.error, 'ACK_REQUIRED')
+
+    // A run that fails after a long reply keeps the ACK from its first part, and says why from its last part.
+    const failed = await runBackgroundResume(target, { message: { id: 'msg-long-3', text: 'FAILS_AT_END', nonce: 'abc123' }, state: 'idle', routes: RECORDED_REOPEN_ROUTES, s: EN })
+    assert.equal(failed.ok, false)
+    assert.equal(failed.error, 'EXIT_FAILED')
+    assert.equal(failed.ack, 'ACK abc123')
+    assert.ok(failed.reply.endsWith('Blue it is boom'), failed.reply.slice(-40))
+    assert.ok(failed.note.endsWith('boom'), failed.note.slice(-40))
+  } finally {
     if (previous === undefined) delete process.env.AGENT_BOARD_CURSOR
     else process.env.AGENT_BOARD_CURSOR = previous
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })

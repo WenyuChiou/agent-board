@@ -127,7 +127,7 @@ const boardReceiver = (client, directory, replay) => {
     opening.delete(session)
     if (typeof answer?.watch === 'string') follow(answer.watch)
     if (answer?.ok === true) isOpenFailing = false
-    else if (!isOpenFailing) { isOpenFailing = true; hookError('MAILBOX_FAILED') }
+    else if (!isOpenFailing) { isOpenFailing = true; hookError('MAILBOX_UNREACHABLE') }
     if (ending.has(session)) closeMailbox(session)
   }
   // The host's own view of a session. OpenCode lists only sessions that are not idle (F9: \`{}\` for an idle
@@ -201,7 +201,7 @@ const boardReceiver = (client, directory, replay) => {
     // with ok false, which is not the same as an empty mailbox. It is logged once, until a take works again,
     // so a tick that keeps asking does not fill the log.
     if (taken === null || typeof taken !== 'object' || taken.ok === false) {
-      if (!isTakeFailing) { isTakeFailing = true; hookError('MAILBOX_FAILED') }
+      if (!isTakeFailing) { isTakeFailing = true; hookError('MAILBOX_UNREACHABLE') }
       return
     }
     isTakeFailing = false
@@ -397,7 +397,7 @@ const boardReceiver = (client, directory, replay) => {
     const round = ending.get(session)
     if (round === undefined) return
     if (answer?.ok === true) { ending.delete(session); stopIfIdle(); return }
-    if (round === 0) hookError('MAILBOX_FAILED')
+    if (round === 0) hookError('MAILBOX_UNREACHABLE')
     if (round >= 8 || roots.has(session)) { ending.delete(session); stopIfIdle(); return }
     ending.set(session, round + 1)
   }

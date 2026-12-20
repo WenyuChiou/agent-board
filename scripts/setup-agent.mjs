@@ -121,6 +121,7 @@ const summaries = [
     "codexUnnamed": "names no version, so the board reads it as older than the {least} that messages from the board need: update Codex to {least} or newer",
     "codexCurrent": "version {version}, {least} or newer as messages from the board need",
     "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
+    "codexPathTooLong": "version {version}, {least} or newer as messages from the board need; the path of Codex's socket under CODEX_HOME is longer than the system allows, so the board cannot reach a Codex service through it: set CODEX_HOME to a shorter folder",
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
     "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
@@ -180,6 +181,10 @@ const summaries = [
     "updateDetails": "Details: {file}",
     "updateDetailsFailed": "Details could not be saved to {file}.",
     "updateKept": "Setup kept files you edited. Details: {file}",
+    "updateDone": "Agent Board {version} was updated. What was done:",
+    "updateHookDone": "{host}: the {event} hook command was replaced by the {version} one.",
+    "updateLoadedDone": "Files your agents run were changed: {files}",
+    "keptTextDone": "{file} (you edited it, so setup kept your copy; the new version was written to {beside})",
     "setUpDone": "Set up: {parts}.",
     "removeWill": "Removes the board's setup files from: {agents}.",
     "removeKeeps": "Stops the board if it is running. Your progress.md and its history stay: {progress}",
@@ -196,7 +201,9 @@ const summaries = [
     "updateTrustUnread": "{host}: the update could not read whether the board's hooks are approved, so it changed no approval. To check, preview {command}; to approve them, run it again with --apply.",
     "updateLater": "Nothing changed. To update, run this in a terminal and answer y: {command}",
     "updatePlugin": "This board comes from the Claude Code plugin, so setup leaves it alone. Update the plugin with claude plugin update agent-board@agent-board, then start a new Claude Code session.",
-    "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}"
+    "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}",
+    "useVersionCheck": "Once a day, the board asks npm for the newest version number.",
+    "useVersionCheckOff": "\"Check for new versions\" in the board's Settings."
   },
   {
     "previewCreate": "將建立 {count} 個設定檔案",
@@ -231,6 +238,7 @@ const summaries = [
     "codexUnnamed": "沒有寫出版本，看板當它比訊息需要的 {least} 舊：請把 Codex 更新到 {least} 以上",
     "codexCurrent": "版本 {version}，已是看板訊息需要的 {least} 以上",
     "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
+    "codexPathTooLong": "版本 {version}，已是看板訊息需要的 {least} 以上；CODEX_HOME 底下 Codex 的 socket 路徑比系統允許的長，看板沒辦法透過它連到 Codex 服務：請把 CODEX_HOME 改成較短的資料夾",
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
@@ -290,6 +298,10 @@ const summaries = [
     "updateDetails": "詳細資料：{file}",
     "updateDetailsFailed": "詳細資料無法存到 {file}。",
     "updateKept": "setup 保留了你改過的檔案。詳細資料：{file}",
+    "updateDone": "Agent Board {version} 已更新。做了這些事：",
+    "updateHookDone": "{host}：{event} hook 的命令已換成 {version} 的版本。",
+    "updateLoadedDone": "agent 會執行的檔案已更新：{files}",
+    "keptTextDone": "{file}（你改過這個檔案，所以 setup 保留了你的版本，新版已寫在 {beside}）",
     "setUpDone": "已設定：{parts}。",
     "removeWill": "從這些 AI 移除看板的設定檔：{agents}。",
     "removeKeeps": "看板若在執行會先停止。你的 progress.md 與歷史紀錄會保留：{progress}",
@@ -306,7 +318,9 @@ const summaries = [
     "updateTrustUnread": "{host}：這次更新讀不到看板的 hooks 是否已被批准，所以沒有更動任何批准。要確認，先執行 {command} 預覽；要批准它們，再加上 --apply 重新執行同一命令。",
     "updateLater": "沒有任何變更。要更新，請在終端機執行這個命令並回答 y：{command}",
     "updatePlugin": "這個看板來自 Claude Code 外掛，setup 不會動它。請用 claude plugin update agent-board@agent-board 更新外掛，再開一個新的 Claude Code 工作階段。",
-    "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}"
+    "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}",
+    "useVersionCheck": "看板每天向 npm 查一次最新的版本號。",
+    "useVersionCheckOff": "看板設定裡的「檢查新版本」。"
   },
   {
     "previewCreate": "将创建 {count} 个设置文件",
@@ -341,6 +355,7 @@ const summaries = [
     "codexUnnamed": "没有写出版本，看板当它比消息需要的 {least} 旧：请把 Codex 更新到 {least} 以上",
     "codexCurrent": "版本 {version}，已是看板消息需要的 {least} 以上",
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
+    "codexPathTooLong": "版本 {version}，已是看板消息需要的 {least} 以上；CODEX_HOME 底下 Codex 的 socket 路径比系统允许的长，看板没办法通过它连到 Codex 服务：请把 CODEX_HOME 改成较短的文件夹",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
@@ -400,6 +415,10 @@ const summaries = [
     "updateDetails": "详细信息：{file}",
     "updateDetailsFailed": "详细信息无法保存到 {file}。",
     "updateKept": "setup 保留了你改过的文件。详细信息：{file}",
+    "updateDone": "Agent Board {version} 已更新。做了这些事：",
+    "updateHookDone": "{host}：{event} hook 的命令已换成 {version} 的版本。",
+    "updateLoadedDone": "agent 会运行的文件已更新：{files}",
+    "keptTextDone": "{file}（你改过这个文件，所以 setup 保留了你的版本，新版已写在 {beside}）",
     "setUpDone": "已设置：{parts}。",
     "removeWill": "从这些 AI 移除看板的设置文件：{agents}。",
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
@@ -416,7 +435,9 @@ const summaries = [
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
     "updateLater": "没有任何更改。要更新，请在终端运行这个命令并回答 y：{command}",
     "updatePlugin": "这个看板来自 Claude Code 插件，setup 不会动它。请用 claude plugin update agent-board@agent-board 更新插件，再开一个新的 Claude Code 会话。",
-    "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}"
+    "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}",
+    "useVersionCheck": "看板每天向 npm 查询一次最新的版本号。",
+    "useVersionCheckOff": "看板设置里的「检查新版本」。"
   }
 ]
 const summary = summaries[['en', 'zh-TW', 'zh-CN'].indexOf(language)]
@@ -777,12 +798,17 @@ const main = () => {
     const isCurrent = version => typeof version === 'string' && !isNewer(least, version)
     // After a yes, a running Codex service as new as the board needs is part of the one line that says what was set up (#2146).
     if (isQuietWhenCurrent && plan.daemonVersion !== undefined && isCurrent(plan.daemonVersion)) return ''
+    // With no Codex service running, an updated Codex starts on its own version: nothing is said about restarting one (#2541).
+    if (isQuietWhenCurrent && plan.daemonAbsent === true && isCurrent(plan.codexVersion)) return ''
     const one = version => version === null ? words('codexUnnamed', { least }) : isCurrent(version) ? words('codexCurrent', { version, least }) : words('codexOld', { version, least })
     const { daemonVersion: daemon, codexVersion: version } = plan
     if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
     if (version === undefined || (version !== null && typeof version !== 'string')) return ''
-    // No daemon reached: a current program does not vouch for a service that may have started before the update.
-    return isCurrent(version) ? words('codexCurrentUnread', { version, least }) : one(version)
+    // A socket path too long to reach any service is said even after a yes: the board cannot send to Codex until it is shorter (#2577).
+    if (isCurrent(version) && plan.daemonPathTooLong === true) return words('codexPathTooLong', { version, least })
+    // No service running: the program's own version is the plain answer. A service that runs and could not be read is not vouched
+    // for by a current program: it may have started before the update (#2541).
+    return isCurrent(version) && plan.daemonAbsent !== true ? words('codexCurrentUnread', { version, least }) : one(version)
   }
   // After an apply that read Codex back, or the asking flow's yes, the version line is read again, read-only (--codex-version
   // lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on PATH (#2038).
@@ -885,8 +911,8 @@ const main = () => {
   })
   lines.push(...agentLines)
   // A file the person edited is named once, even when several agents share it (#1302).
-  const keptLines = list => [...new Set(list.filter(plan => !plan.conflicts.length).flatMap(plan => [
-    ...(plan.keptText ?? []).map(one => `  ${words('keptText', { file: shortPath(one.file), beside: shortPath(one.beside) })}`),
+  const keptLines = (list, isDone = false) => [...new Set(list.filter(plan => !plan.conflicts.length).flatMap(plan => [
+    ...(plan.keptText ?? []).map(one => `  ${words(isDone ? 'keptTextDone' : 'keptText', { file: shortPath(one.file), beside: shortPath(one.beside) })}`),
     ...(plan.keptCode ?? []).map(file => `  ${words('keptCode', { file: shortPath(file) })}`),
     ...(plan.keptHeld ?? []).map(one => `  ${words('keptHeld', { file: shortPath(one.file), by: one.by })}`),
   ]))]
@@ -984,6 +1010,12 @@ const main = () => {
   const hasChanges = changedAgents.length > 0
   const isRepair = hasChanges && changedAgents.every(agent => touched.includes(agent))
   const isPluginInstallNeeded = isPluginNeeded && !isRepair
+  // Claude Code is here and its plugin is not, but setup cannot install it itself (no claude program it may start, or another
+  // home): the two plugin commands are named, before the question and after the yes, so "connects through its plugin" is not
+  // read as done (#2561). A bare `claude` command in the person's shell sets up their own Claude Code: it is named only when that is
+  // the one setup looked at (its own home, or the folder CLAUDE_CONFIG_DIR names), never for another account's --home.
+  const isOwnClaude = !!process.env.CLAUDE_CONFIG_DIR || homeAt < 0 || resolve(home) === resolve(homedir())
+  const isPluginNamed = isOwnClaude && hasClaude && !isPluginInstalled && !isPluginInstallNeeded && !isRepair
   if (isUpdate) {
     // One plan, then the writes: every file is written only after the yes, or with nothing to ask, so a no, a closed input
     // or no terminal leaves the install as it was (#1314).
@@ -1008,7 +1040,8 @@ const main = () => {
       unread: own.filter(agent => !waiting.includes(agent) && facts(agent).trust === 'unknown' && facts(agent).approved !== false),
     })
     let { approvals, revoked, unread } = decide()
-    const uses = newUses.filter(one => own.some(agent => typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version)))
+    // A sidecar the connector manages has no install version to compare, so it is never a reason to ask about a new use (#1819).
+    const uses = newUses.filter(one => own.some(agent => !isSidecarOnly(agent) && (typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version))))
     const hooks = own.flatMap(agent => facts(agent).hooks.map(hook => ({ agent, ...hook })))
     const files = [...new Set(own.flatMap(agent => facts(agent).loaded))]
     // The release's own files, a hook's command among them, are the release's to change: only a host's approval and a new use
@@ -1020,6 +1053,13 @@ const main = () => {
       ...(uses.length ? [words('updateUses', { uses: uses.map(one => words(one.use)).join(' ') })] : []),
     ]
     const kept = keptLines(own.map(planOf))
+    // The file an update that asked nothing leaves says what was done, in the past tense: a replaced hook command is one
+    // short line, never the command itself (#2455).
+    const doneDetails = [
+      ...hooks.map(hook => words('updateHookDone', { host: names[hook.agent], event: hook.event, version: setupVersion })),
+      ...(files.length ? [words('updateLoadedDone', { files: files.map(shortPath).join(', ') })] : []),
+      ...keptLines(own.map(planOf), true),
+    ]
     const details = [
       ...hooks.map(hook => words('updateHook', { host: names[hook.agent], event: hook.event, before: hook.before.join(' ; ') || '-', after: hook.after.join(' ; ') || '-' })),
       ...(files.length ? [words('updateLoaded', { files: files.map(shortPath).join(', ') })] : []),
@@ -1031,7 +1071,7 @@ const main = () => {
     // does is kept, and the details are not saved. The new text goes in beside it, the old file is read again, and only
     // when it is unchanged is the new one renamed over it and read back.
     const saveDetails = key => {
-      const text = `${[words('updateAsk', { version: setupVersion }), ...details].join('\n')}\n`
+      const text = `${(key === 'updateKept' ? [words('updateDone', { version: setupVersion }), ...doneDetails] : [words('updateAsk', { version: setupVersion }), ...details]).join('\n')}\n`
       const temporary = `${detailsFile}.${process.pid}.tmp`
       try {
         const current = () => {
@@ -1112,7 +1152,7 @@ const main = () => {
     // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
     const changedNames = changed.map(agent => names[agent])
     const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length || failed.size ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
@@ -1232,7 +1272,7 @@ const main = () => {
       // its own line already.
       const brief = isVerbose ? lines : lines.flatMap(line => line.split('\n')).filter(line => !line.startsWith('  '))
       const asks = [...approvals.map(agent => agent === 'codex' ? words('trustPartAt', { host: names[agent], codex }) : words('trustPart', { host: names[agent] })), ...(isPluginInstallNeeded ? [words('installPlugin')] : [])]
-      process.stdout.write(`${[...brief, ...asks, ...(codexMissing ? [codexMissing] : [])].join('\n')}\n`)
+      process.stdout.write(`${[...brief, ...asks, ...(codexMissing ? [codexMissing] : []), ...(isPluginNamed ? [words('plugin')] : [])].join('\n')}\n`)
       isCodexMissingSaid = codexMissing !== ''
       hasConsent = askYes()
       process.stdout.write('\n')
@@ -1337,6 +1377,7 @@ const main = () => {
       const skippedAgents = selected.filter((agent, i) => plans[i].conflicts.length)
       if (skippedAgents.length) next.push(words('retry', { command: setupCommand(['--agent', skippedAgents.join(','), '--apply']) }))
       if (!isRepair && hasInstalledPlugin && isPluginDisabled(claudeDirectory)) next.push(enablePluginStep())
+      if (isPluginNamed) next.push(words('plugin'))
       if (!isRepair && isPluginReady) {
         sessions.push('Claude Code')
         ways.set('Claude Code', 'slash')
