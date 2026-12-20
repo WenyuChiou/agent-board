@@ -1214,13 +1214,31 @@ test('the question ledger of a progress file named with .tmp is not taken for a 
   const kept = readFileSync(ledger)
   assert.ok(JSON.parse(kept.toString('utf8')).records.some(record => record.words === 'Publish the draft, OK?'), 'the board wrote the question to its ledger')
   utimesSync(ledger, old, old)
-  const leftover = join(f.data, `board.tmp-questions.json.${DEAD_PID}.tmp`)
+  // The form the board's own ledger write uses (board-cli.ts): `<ledger>.<pid>.<time>.board-tmp`.
+  const leftover = join(f.data, `board.tmp-questions.json.${DEAD_PID}.${(Date.now() - 3600000).toString(36)}.board-tmp`)
   expired(leftover, '{"version":1')
   const result = fixJson(f.doctor('--fix', '--json'), 0)
   assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
   assert.deepEqual(readFileSync(ledger), kept, 'the ledger stays as the board wrote it')
   assert.deepEqual(asides(ledger), [])
   assert.equal(existsSync(leftover), false)
+})
+
+// Two boards in one folder: `progress.md` and `progress.tmp.md`. The second board's files start with `progress.tmp-`,
+// so a `.tmp-` anywhere after the first board's stem must not make them leftovers; only a temporary write's ending does.
+test('doctor --fix for progress.md leaves the ledger, proofs and other files of a progress.tmp.md beside it alone (#2648)', t => {
+  const f = fixture(t)
+  const names = ['progress.tmp.md', 'progress.tmp-questions.json', `progress.tmp-questions-retired-${proofHash}.json`, `progress.tmp-questions-source-${proofHash}.json`,
+    'progress.tmp-answered.json', 'progress.tmp-seen.json', 'progress.tmp-settings.json', 'progress.tmp-window.json', 'progress.tmp-archived-sessions.json',
+    'progress.tmp-archive-2026-11.md', `progress.tmp-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`]
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  for (const name of names) {
+    assert.equal(readFileSync(join(f.data, name), 'utf8'), `synthetic ${name}\n`, `${name} stays where its board reads it`)
+    assert.deepEqual(asides(join(f.data, name)), [], name)
+  }
 })
 
 test('a torn question proof is named and repaired by --fix (#2625)', t => {
