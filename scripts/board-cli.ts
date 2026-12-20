@@ -35,7 +35,7 @@ import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion, startServer, updateLineFor } from './board-serve'
 import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
-import { moveLockAside, readQueuedMessaging } from './board-messaging'
+import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
@@ -755,6 +755,11 @@ const pendingQuestionCaptures = new Map<string, QuestionCapture>()
 // ~2 ms here and ~50 ms there.
 const QUESTION_CAPTURE_FLUSH_PER_TICK = 5
 const QUESTION_CAPTURE_LOCK_RETRY_MS = 100
+// A lock that stays busy is asked again after twice the last wait, up to this one, so a page whose lock is stuck does
+// not wake ten times a second for as long as it lives (#2625). Kept small: a queued capture can be the only copy of a
+// record a stale replay dropped (#921). A tick that lands a file, or an empty queue, starts the wait over.
+const QUESTION_CAPTURE_LOCK_RETRY_MAX_MS = 2000
+let questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
 let questionCaptureFlushScheduled = false
 let questionCaptureRetryTimer: ReturnType<typeof setTimeout> | null = null
 let loggedCaptureLockBusy = false
@@ -765,10 +770,12 @@ const clearQuestionCaptureRetry = (): void => {
 }
 const scheduleQuestionCaptureRetry = (): void => {
   if (questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
+  const wait = questionCaptureRetryMs
+  questionCaptureRetryMs = Math.min(wait * 2, QUESTION_CAPTURE_LOCK_RETRY_MAX_MS)
   const timer = setTimeout(() => {
     questionCaptureRetryTimer = null
     flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
-  }, QUESTION_CAPTURE_LOCK_RETRY_MS)
+  }, wait)
   timer.unref()
   questionCaptureRetryTimer = timer
 }
@@ -807,7 +814,8 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let landed = 0
   let hitLockBusy = false
   const bounds = isBackground ? { waitMs: 0 } : {}
-  for (const [key, capture] of [...pendingQuestionCaptures]) {
+  // The queue is walked in place: a blocked tick reads its first entry and stops, so it never copies a queue of hundreds (#2625).
+  for (const [key, capture] of pendingQuestionCaptures) {
     if (attempted >= budget) break
     attempted += 1
     try {
@@ -828,6 +836,7 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
     pendingQuestionCaptures.delete(key)
     landed += 1
   }
+  if (landed > 0 || pendingQuestionCaptures.size === 0) questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
   if (pendingQuestionCaptures.size === 0) {
     clearQuestionCaptureRetry()
     loggedCaptureLockBusy = false
@@ -852,16 +861,34 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
 const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
-  const text = questionProofJson(kind, hash)
+  // The proof is finished in a temporary file and linked onto its name, which never replaces a file already there, so
+  // no reader sees half a proof. A name that is taken holds a whole proof, which stays as it is, or a copy a crash cut
+  // short, which the finished one replaces (#2625). The caller holds the question files lock. A refused link is not
+  // sent to the move program: the proof stays pending and the next view tries again. The temp name ends in .tmp and
+  // is shorter than the proof's, so no proof or capture reader takes it for a file of its own.
   let isWritten = false
+  const temp = `${path.replace(/\.md$/i, '')}-questions-proof.${process.pid}-${randomUUID()}.tmp`
   try {
-    const fd = openSync(file, 'wx', 0o600)
-    try { writeFileSync(fd, text) } finally { closeSync(fd) }
-    writes += 1
-    isWritten = true
+    const fd = openSync(temp, 'wx', 0o600)
+    try { writeFileSync(fd, questionProofJson(kind, hash)) } finally { closeSync(fd) }
+    try {
+      linkSync(temp, file)
+      isWritten = true
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code
+      if (code !== 'EEXIST') {
+        // A volume without hard links cannot link at all (Windows reports EPERM); there a free name takes the temp file by rename. A folder that refuses changes refuses the rename too, and the proof stays pending.
+        if (code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EPERM') throw error
+        if (lstatSync(file, { throwIfNoEntry: false }) === undefined) { renameSync(temp, file); isWritten = true }
+      }
+      if (!isWritten && !isQuestionProof(read(file), kind, hash)) { renameSync(temp, file); isWritten = true }
+    }
+    if (isWritten) writes += 1
   } catch (error) {
-    if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
+    try { unlinkSync(temp) } catch {}
+    throw fileError(file, error)
   }
+  try { unlinkSync(temp) } catch {}
   const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })
   rememberOwnWrite(file, stamp)
@@ -1358,6 +1385,12 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       isOwned = true
       closeSync(fd)
       writeFileSync(temp, after)
+      // The ledger is flushed before it is placed, so a power loss cannot leave an empty or partial file under its name;
+      // a flush that fails leaves the old ledger as it is (#2628). progress.md is not flushed. It comes before the
+      // chmod, since a read-only mode would refuse the flush's own open. Not in the page server (`--serve-child`, the
+      // only process that runs startServer): it answers every message on this event loop, and a flush there would hold
+      // them all while the disk answers; its ledger write stays as main's until #2628 flushes it off the loop.
+      if (isLedger && !args.includes('--serve-child')) flushFile(temp)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {

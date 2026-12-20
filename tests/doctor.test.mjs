@@ -6,6 +6,7 @@ import { once } from 'node:events'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
+import { createHash } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -691,7 +692,7 @@ test('a torn progress.md is named', t => {
 const fixFixture = (t, hook = '', isTrusted = true) => fixture(t, {
   testEnv: { AGENT_BOARD_TEST_PID: isTrusted ? String(process.pid) : '0' },
   testSource: `
-    import { unlinkSync as testUnlink, writeFileSync as testWrite } from 'node:fs'
+    import { existsSync as testExists, statSync as testStat, unlinkSync as testUnlink, writeFileSync as testWrite } from 'node:fs'
     const liveOwner = JSON.stringify({ version: 1, pid: process.ppid, token: ${JSON.stringify(token)} })
     const lock = globalThis.AGENT_BOARD.path + '.agent-board-lock'
     const deny = () => { throw Object.assign(new Error('private ${session} ${token}'), { code: 'EACCES' }) }
@@ -1064,6 +1065,247 @@ test('--fix moves an unreadable recovery gate older than the stale time', t => {
   const result = fixJson(f.doctor('--fix', '--json'), 0)
   assert.ok(result.repairs.results.some(entry => entry.code === 'RECOVERY_GATE_STUCK' && entry.status === 'moved'))
   assert.deepEqual(asideBytes(gate), [Buffer.alloc(92)])
+})
+
+// #2625: the question files have their own lock and recovery gate, and their proofs can be torn. Doctor looks at both.
+const GATE_NAME = 'progress-questions.json.agent-board-lock.recover'
+const questionGate = f => join(f.data, GATE_NAME)
+const plannedGates = result => result.repairs.planned.filter(entry => entry.file.startsWith(GATE_NAME))
+const proofHash = 'ab'.repeat(32)
+const proofText = (kind, hash = proofHash) => `${JSON.stringify({ version: 1, kind, hash })}\n`
+const proofFileOf = (f, kind = 'retired', hash = proofHash) => join(f.data, `progress-questions-${kind}-${hash}.json`)
+const proofNames = f => readdirSync(f.data).filter(name => /^progress-questions-(?:retired|consumed)-[a-f0-9]{64}\.json$/.test(name))
+
+test('an abandoned question gate whose owner is dead is named and moved aside by --fix (#2625)', t => {
+  const f = fixture(t)
+  const gate = questionGate(f)
+  const bytes = Buffer.from(owner(DEAD_PID))
+  expired(gate, bytes)
+  const found = readChecks(f.doctor('--json'), 1)
+  assert.ok(found.some(check => check.status === 'finding'), 'doctor names the abandoned question gate')
+  assert.deepEqual(readFileSync(gate), bytes)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.equal(plannedGates(result).length, 1)
+  assert.ok(result.repairs.results.some(entry => entry.file.startsWith(GATE_NAME) && entry.status === 'moved'))
+  assert.deepEqual(asideBytes(gate), [bytes])
+  assert.equal(existsSync(gate), false)
+})
+
+// The finding says which lock's gate it is: the JSON names the scope and the words are the question files', not the
+// shared lock's, in each language (#2625).
+test('a question gate is named as the question files gate and a shared lock gate as the shared lock gate, in each language (#2625)', async t => {
+  const tables = await loadSources('../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  for (const [lang, strings] of [['en', tables[0].EN], ['zh-TW', tables[1].ZH_TW], ['zh-CN', tables[2].ZH_CN]]) {
+    const f = fixture(t)
+    expired(questionGate(f), owner(DEAD_PID))
+    expired(f.lock + '.recover', owner(DEAD_PID))
+    const json = f.doctor('--json', '--lang', lang)
+    assert.equal(json.status, 1, json.stderr)
+    const gates = JSON.parse(json.stdout).checks.filter(check => check.check === 'gate' && check.status === 'finding')
+    assert.deepEqual(gates.map(check => check.scope).sort(), ['questions', 'shared'], `${lang}: each gate finding carries its scope`)
+    const asked = gates.find(check => check.scope === 'questions')
+    assert.deepEqual([asked.breaks, asked.fix], strings.doctor.questionGate, `${lang}: the question gate has its own cause and fix`)
+    assert.notDeepEqual(strings.doctor.questionGate, strings.doctor.gate)
+    const plain = f.doctor('--lang', lang)
+    assert.equal(typeof strings.doctor.plain.gate, 'function', `${lang}: the plain gate line is chosen by scope`)
+    assert.ok(plain.stdout.includes(strings.doctor.plain.gate('questions')), `${lang}: the plain output says the question files gate`)
+    assert.ok(plain.stdout.includes(strings.doctor.plain.gate('shared')), `${lang}: the plain output says the shared lock gate`)
+    assert.notEqual(strings.doctor.plain.gate('questions'), strings.doctor.plain.gate('shared'))
+  }
+})
+
+test('--fix moves an unreadable question gate older than the stale time (#2625)', t => {
+  const f = fixture(t)
+  const gate = questionGate(f)
+  expired(gate, Buffer.alloc(92))
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.equal(plannedGates(result).length, 1)
+  assert.ok(result.repairs.results.some(entry => entry.file.startsWith(GATE_NAME) && entry.status === 'moved'))
+  assert.deepEqual(asideBytes(gate), [Buffer.alloc(92)])
+  assert.equal(existsSync(gate), false)
+})
+
+test('--fix leaves an unreadable question gate younger than the stale time and one whose owner is alive (#2625, guard)', t => {
+  const f = fixture(t)
+  const gate = questionGate(f)
+  writeFileSync(gate, Buffer.alloc(92))
+  const young = snapshot(f.home)
+  assert.deepEqual(fixJson(f.doctor('--fix', '--json'), 0).repairs.planned, [])
+  assert.deepEqual(snapshot(f.home), young)
+  expired(gate, owner(process.pid))
+  const alive = snapshot(f.home)
+  assert.deepEqual(fixJson(f.doctor('--fix', '--json'), 0).repairs.planned, [])
+  assert.deepEqual(snapshot(f.home), alive)
+})
+
+// Stage `move` is inside the move's guard, after its first recheck and before its second: only a recheck that runs
+// there sees the live owner. A marker proves the hook ran, so a repair that never reached the move cannot pass.
+test('--fix leaves a question gate that a live process took after it was diagnosed (#2625)', t => {
+  const f = fixFixture(t, `if (stage === 'move' && String(file).endsWith(${JSON.stringify(GATE_NAME)})) { testWrite(file, liveOwner); testWrite(file + '.hook-ran', '') }`)
+  const gate = questionGate(f)
+  expired(gate, owner(DEAD_PID))
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.equal(existsSync(gate + '.hook-ran'), true, 'the live process took the path inside the move')
+  assert.equal(plannedGates(result).length, 1)
+  assert.deepEqual(result.repairs.results.filter(entry => entry.file.startsWith(GATE_NAME)).map(entry => entry.status), ['inUse'])
+  assert.equal(readFileSync(gate, 'utf8'), owner(process.pid))
+  assert.deepEqual(asides(gate), [])
+})
+
+test('two --fix runs move an abandoned question gate aside once (#2625)', { timeout: 15_000 }, async t => {
+  const f = fixFixture(t, `if (stage === 'planned') return new Promise(resolve => {
+    process.once('message', resolve)
+    process.send('planned')
+  })`)
+  const gate = questionGate(f)
+  const bytes = Buffer.from(owner(DEAD_PID))
+  expired(gate, bytes)
+  const children = []
+  const started = []
+  const start = () => new Promise((resolve, reject) => {
+    const child = fork(f.script, ['--doctor', '--fix', '--json'], { cwd: f.home, env: f.env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'], timeout: 8000 })
+    started.push(child)
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', data => { stdout += data })
+    child.stderr.setEncoding('utf8').on('data', data => { stderr += data })
+    child.on('error', reject)
+    child.on('close', status => resolve({ status, stdout, stderr }))
+    child.once('message', message => {
+      if (message !== 'planned') return reject(new Error('doctor did not reach the planned repair'))
+      children.push(child)
+      if (children.length === 2) for (const pending of children) pending.send('continue')
+    })
+  })
+  try {
+    const results = (await Promise.all([start(), start()])).map(result => fixJson(result, 0))
+    assert.deepEqual(results.map(result => plannedGates(result).length), [1, 1])
+    const gateStatuses = results.map(result => result.repairs.results.find(entry => entry.file.startsWith(GATE_NAME))?.status)
+    assert.deepEqual([...gateStatuses].sort(), ['gone', 'moved'], `one run moves the gate and the other finds it gone: ${gateStatuses}`)
+    assert.deepEqual(asideBytes(gate), [bytes])
+  } finally {
+    await Promise.all(started.filter(child => child.exitCode === null && child.signalCode === null).map(child => {
+      const exited = once(child, 'exit')
+      child.kill()
+      return exited
+    }))
+  }
+})
+
+test('a torn question proof is named and repaired by --fix (#2625)', t => {
+  const f = fixture(t)
+  const proof = proofFileOf(f)
+  const torn = Buffer.from('{"version":1,"kind":"retir')
+  expired(proof, torn)
+  const found = f.doctor('--json')
+  assert.equal(found.status, 1, found.stderr)
+  assert.ok(JSON.parse(found.stdout).checks.some(check => check.status === 'finding'), 'doctor names the torn proof')
+  assert.ok(found.stdout.includes('progress-questions-retired-'), 'the finding names the proof file')
+  assert.doesNotMatch(found.stdout, /[a-f0-9]{64}/, 'the file name is redacted')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  const entry = result.repairs.results.find(one => one.file.startsWith('progress-questions-retired-'))
+  assert.equal(entry?.status, 'moved', JSON.stringify(entry))
+  assert.doesNotMatch(JSON.stringify(result), /[a-f0-9]{64}/)
+  // The proof says what its name says, so the repair keeps the damaged copy and leaves the proof whole.
+  assert.equal(readFileSync(proof, 'utf8'), proofText('retired'), 'the proof is whole')
+  assert.deepEqual(asideBytes(proof), [torn], 'the aside holds the torn bytes')
+  assert.deepEqual(readdirSync(f.data).filter(name => name.endsWith('.tmp')), [])
+})
+
+// An answered question whose retirement proof was cut short: if the repair left no proof, the same words asked again would
+// read as the old answer and --tidy would archive the block that asks them.
+test('--fix leaves a torn retirement proof whole, so --tidy keeps the block that asks the same words again (#2625)', t => {
+  const f = fixture(t)
+  const sha = text => createHash('sha256').update(text).digest('hex')
+  const at = Date.now()
+  writeFileSync(f.progress, `## Synthetic\n<!-- auto session=a1b2c321 agent=codex state=ended updated=${new Date(at - 100 * 3600000).toISOString()} -->\n### Old plan\n- [x] Draft\n- [?] Publish Old plan, OK?\n<!-- /auto session=a1b2c321 -->\n`)
+  const board = readFileSync(f.progress, 'utf8')
+  const seeded = f.cli(['--keys', ''])
+  assert.equal(seeded.status, 0, seeded.stderr)
+  const ledgerPath = join(f.data, 'progress-questions.json')
+  const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'))
+  const old = ledger.records.find(record => record.words === 'Publish Old plan, OK?')
+  assert.ok(old)
+  const answered = { ...old, isUnresolved: false, isWaiting: false, isPresent: false, resolvedAt: Date.now() - 200 * 3600000 }
+  const receipt = `${JSON.stringify({ version: 1, disposition: 'resolved', record: answered })}\n`
+  writeFileSync(ledgerPath, `${JSON.stringify({ ...ledger, records: ledger.records.map(record => record.id === old.id ? answered : record) }, null, 2)}\n`)
+  for (const name of readdirSync(f.data).filter(one => one.startsWith('progress-questions-source-'))) unlinkSync(join(f.data, name))
+  writeFileSync(join(f.data, `progress-questions-source-${sha(receipt)}.json`), receipt)
+  const hash = sha(old.id)
+  const proof = join(f.data, `progress-questions-retired-${hash}.json`)
+  const torn = Buffer.from('{"version":1,"kind":"retir')
+  expired(proof, torn)
+  const fixed = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.equal(fixed.repairs.results.find(one => one.file.startsWith('progress-questions-retired-'))?.status, 'moved')
+  assert.equal(readFileSync(proof, 'utf8'), proofText('retired', hash), 'the retirement proof is whole')
+  const tidy = f.cli(['--tidy'])
+  assert.equal(tidy.status, 0, tidy.stderr)
+  assert.equal(readFileSync(f.progress, 'utf8'), board, 'the block that asks again stays')
+  assert.deepEqual(readdirSync(f.data).filter(name => name.startsWith('progress-archive-')), [])
+})
+
+test('--fix moves an old proof temp file whose writer is gone aside, and leaves one whose writer is alive (#2625, guard)', t => {
+  const f = fixture(t)
+  const dead = join(f.data, `progress-questions-proof.${DEAD_PID}-00000000-0000-4000-8000-000000000000.tmp`)
+  const live = join(f.data, `progress-questions-proof.${process.pid}-00000000-0000-4000-8000-000000000001.tmp`)
+  expired(dead, 'cut short')
+  expired(live, 'writer alive')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => entry.status).sort(), ['inUse', 'moved'])
+  assert.deepEqual(asideBytes(dead), [Buffer.from('cut short')])
+  assert.equal(readFileSync(live, 'utf8'), 'writer alive')
+})
+
+test('--fix leaves a valid question proof alone (#2625, guard)', t => {
+  const f = fixture(t)
+  expired(proofFileOf(f, 'retired'), proofText('retired'))
+  expired(proofFileOf(f, 'consumed', 'cd'.repeat(32)), proofText('consumed', 'cd'.repeat(32)))
+  const before = snapshot(f.home)
+  assert.deepEqual(fixJson(f.doctor('--fix', '--json'), 0).repairs.planned, [])
+  assert.deepEqual(snapshot(f.home), before)
+})
+
+// Stage `move` is inside the move's guard, after its first recheck and before its second. The hook writes the valid proof
+// there and records what it looked like and whether the question files lock was held, so the test shows the recheck that
+// ran under the lock, not the one before it.
+test('--fix leaves a question proof that a board made valid after it was diagnosed (#2625)', t => {
+  const valid = proofText('retired')
+  const f = fixFixture(t, `if (stage === 'move' && String(file).endsWith(${JSON.stringify(`progress-questions-retired-${proofHash}.json`)})) {
+    testWrite(file, ${JSON.stringify(valid)})
+    const written = testStat(file)
+    testWrite(file + '.hook-ran', JSON.stringify({ ino: written.ino, mtimeMs: written.mtimeMs, isHeld: testExists(globalThis.AGENT_BOARD.path.replace(/\\.md$/, '') + '-questions.json.agent-board-lock') }))
+  }`)
+  const proof = proofFileOf(f)
+  expired(proof, '{"version":1,"kind":"retir')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.equal(result.repairs.planned.length, 1)
+  const ran = JSON.parse(readFileSync(proof + '.hook-ran', 'utf8'))
+  assert.equal(ran.isHeld, true, 'the question files lock was held when the board made the proof valid')
+  assert.deepEqual(result.repairs.results.map(entry => entry.status), ['gone'])
+  assert.equal(readFileSync(proof, 'utf8'), valid)
+  const after = statSync(proof)
+  assert.deepEqual([after.ino, after.mtimeMs], [ran.ino, ran.mtimeMs], 'the valid proof was not rewritten')
+  assert.deepEqual(asides(proof), [])
+  assert.deepEqual(readdirSync(f.data).filter(name => name.endsWith('.tmp')), [])
+})
+
+test('--fix does not touch a torn question proof while the question lock is held (#2625)', t => {
+  const f = fixture(t)
+  const proof = proofFileOf(f)
+  const torn = Buffer.from('{"version":1,"kind":"retir')
+  expired(proof, torn)
+  const lock = join(f.data, 'progress-questions.json.agent-board-lock')
+  const held = JSON.stringify({ version: 1, pid: process.pid, started: Date.now(), token })
+  writeFileSync(lock, held)
+  const result = f.doctor('--fix', '--json')
+  assert.notEqual(result.status, 0, 'a proof that could not be repaired is not a clean run')
+  const parsed = JSON.parse(result.stdout)
+  const entry = parsed.repairs.results.find(one => one.file.startsWith('progress-questions-retired-'))
+  assert.equal(entry?.status, 'failed', `the proof is reported as not repaired: ${JSON.stringify(entry)}`)
+  assert.equal(entry.cause, 'The file is busy', 'the cause names the held question lock')
+  assert.deepEqual(readFileSync(proof), torn)
+  assert.deepEqual(asides(proof), [])
+  assert.equal(readFileSync(lock, 'utf8'), held)
 })
 
 test('--fix moves a stale settings lock aside and leaves the settings file', t => {

@@ -948,6 +948,208 @@ fs.renameSync = (from, to, ...rest) => {
   assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
 })
 
+// #2628: a power loss between the rename and the disk's own write-back can leave the ledger empty or
+// cut off, so the temp file is flushed (fsync) and closed before it is renamed or linked into place.
+// Real power loss cannot be tested here: these tests prove the order of the calls and the failure path.
+// The fault stands in for the disk: it records, for the ledger's own temp file, whether the file was
+// flushed, what it held when it was, and whether it was closed before it was moved onto the ledger.
+// `onFlush` runs inside the flush with `temp` and `count` (the flush's number, from 1) in scope.
+const ledgerFlushFault = (onFlush = '') => questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const originalRename = fs.renameSync, originalLink = fs.linkSync, originalRead = fs.readFileSync
+const isTemp = name => String(name).startsWith(ledger + '.') && String(name).endsWith('.board-tmp')
+const names = new Map()
+let flushed = null, count = 0
+const trace = entry => process.stderr.write('TRACE ' + JSON.stringify(entry) + '\\n')
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  if (isTemp(name)) names.set(fd, String(name))
+  return fd
+}
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    const temp = names.get(fd)
+    count += 1
+    trace({ step: 'flush', count })
+    ${onFlush}
+    flushed = { fd, temp, text: originalRead(temp, 'utf8'), isClosed: false }
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => {
+  if (flushed !== null && flushed.fd === fd) flushed.isClosed = true
+  names.delete(fd)
+  return originalClose(fd)
+}
+const landing = step => (from, to, ...rest) => {
+  if (String(to) === ledger && isTemp(from)) {
+    const own = flushed !== null && flushed.temp === String(from) ? flushed : null
+    trace({ step, isFlushed: own !== null, isClosed: own !== null && own.isClosed, isWhole: own !== null && own.text === originalRead(from, 'utf8'), landed: originalRead(from, 'utf8') })
+    flushed = null
+  }
+  return (step === 'rename' ? originalRename : originalLink)(from, to, ...rest)
+}
+fs.renameSync = landing('rename')
+fs.linkSync = landing('link')`)
+const flushTrace = ran => ran.stderr.split('\n').filter(line => line.startsWith('TRACE ')).map(line => JSON.parse(line.slice(6)))
+const ledgerDir = dir => ({ ...questionFiles(dir), temps: readdirSync(dir).filter(name => name.endsWith('.board-tmp')) })
+
+test('the board flushes the ledger\'s temp file before it renames it (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir, preload: ledgerFlushFault() })
+  assert.equal(ran.status, 0, ran.stderr)
+  assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
+  const landings = flushTrace(ran).filter(entry => entry.step === 'rename')
+  assert.ok(landings.length > 0, 'the ledger was renamed into place')
+  for (const landing of landings) {
+    assert.equal(landing.isFlushed, true, 'the temp file was flushed before the rename')
+    assert.equal(landing.isWhole, true, 'the flush came after the whole text was written')
+    assert.equal(landing.isClosed, true, 'the temp file was closed before the rename')
+  }
+  assert.equal(ran.files['progress-questions.json'], landings.at(-1).landed)
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a first ledger is flushed before it is linked into place (#2628)', () => {
+  const ran = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: ledgerDir, preload: ledgerFlushFault() })
+  assert.equal(ran.status, 0, ran.stderr)
+  const landings = flushTrace(ran).filter(entry => entry.step === 'link')
+  assert.equal(landings.length, 1, 'the first ledger was linked into place once')
+  assert.equal(landings[0].isFlushed, true, 'the temp file was flushed before the link')
+  assert.equal(landings[0].isWhole, true, 'the flush came after the whole text was written')
+  assert.equal(landings[0].isClosed, true, 'the temp file was closed before the link')
+  assert.equal(ran.files['progress-questions.json'], landings[0].landed)
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a ledger flush that fails keeps the old ledger and fails the press (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    preload: ledgerFlushFault(`throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`),
+  })
+  assert.equal(ran.status, 1, ran.stdout + ran.stderr)
+  assert.match(ran.stderr.replace(/^TRACE .*$/gm, ''), /\S/, 'the press says it failed')
+  assert.ok(flushTrace(ran).some(entry => entry.step === 'flush'), 'the ledger was flushed')
+  assert.deepEqual(flushTrace(ran).filter(entry => entry.step !== 'flush'), [], 'no temp file was moved onto the ledger')
+  assert.equal(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the old ledger is kept byte for byte')
+  assert.deepEqual(ran.temps, [])
+})
+
+test('a ledger flush that fails once is written on the next try (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    preload: ledgerFlushFault(`if (count === 1) throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`),
+  })
+  assert.equal(ran.status, 0, ran.stderr)
+  const trace = flushTrace(ran)
+  assert.ok(trace.filter(entry => entry.step === 'flush').length >= 2, 'the write was tried again after the failed flush')
+  const landings = trace.filter(entry => entry.step === 'rename')
+  assert.equal(landings.length, 1, 'the ledger was renamed into place once')
+  assert.equal(landings[0].isFlushed, true)
+  assert.equal(ran.files['progress-questions.json'], landings[0].landed)
+  assert.notEqual(ran.files['progress-questions.json'], seed.files['progress-questions.json'], 'the tick rewrote the ledger')
+  assert.deepEqual(ran.temps, [], 'the failed temp file was removed')
+})
+
+test('a ledger another writer replaced during the flush is not overwritten (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const peerFile = '# Progress\n\n## demo\n### Concurrent task\n- [?] Keep peer question, OK?\n'
+  const peerAnswered = chatRun(['--keys', 'x'], { file: () => peerFile, inspect: questionFiles })
+  assert.equal(peerAnswered.status, 0, peerAnswered.stderr)
+  const peerRecord = JSON.parse(peerAnswered.files['progress-questions.json']).records[0]
+  const concurrentLedger = JSON.stringify({
+    ...JSON.parse(seed.files['progress-questions.json']),
+    records: [...JSON.parse(seed.files['progress-questions.json']).records, peerRecord],
+  })
+  const ran = chatRun(['--keys', 'x'], {
+    file: () => HAND_FILE, beside: seed.files, inspect: ledgerDir,
+    // The other writer's ledger lands while the first temp file is being flushed.
+    preload: ledgerFlushFault(`if (count === 1) fs.writeFileSync(ledger, ${JSON.stringify(concurrentLedger)})`),
+  })
+  assert.equal(ran.status, 0, ran.stderr)
+  const final = JSON.parse(ran.files['progress-questions.json'])
+  assert.ok(final.records.some(one => one.words.includes('Keep peer question')), 'the other writer\'s record survives: ' + ran.files['progress-questions.json'])
+  const ticked = final.records.find(one => one.words.includes('Ship it'))
+  assert.ok(ticked, 'the change is made again on top')
+  assert.equal(ticked.isWaiting, false)
+  for (const landing of flushTrace(ran).filter(entry => entry.step === 'rename')) {
+    assert.ok(landing.landed.includes('Keep peer question'), 'no temp file made from the old ledger was renamed over theirs')
+  }
+  assert.deepEqual(ran.temps, [])
+})
+
+// Guard (#2628): only the question ledger is flushed. Progress.md, its journal, and the answered and hidden files
+// keep their rewrite as it was: no flush, so a press does not wait for the disk more than once.
+test('a rewrite of progress.md or of the answered file calls no flush (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
+const names = new Map()
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  names.set(fd, path.basename(String(name)))
+  return fd
+}
+fs.fsyncSync = fd => {
+  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
+  return originalFsync(fd)
+}`)
+  const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
+  const inspect = dir => ({ progress: readFileSync(join(dir, 'progress.md'), 'utf8') })
+  const ticked = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect, preload: everyFlush })
+  assert.equal(ticked.status, 0, ticked.stderr)
+  assert.ok(ticked.progress.includes('- [x] Ship it, OK?'), 'progress.md was rewritten')
+  const hidden = chatRun(['--keys', 'down h'], { beside: seed.files, inspect, preload: everyFlush })
+  assert.equal(hidden.status, 0, hidden.stderr)
+  assert.ok(hidden.answered, 'the answered file was rewritten')
+  for (const ran of [ticked, hidden]) {
+    for (const name of flushedNames(ran)) assert.ok(name.startsWith('progress-questions.json.'), `${name} was flushed, and only the ledger's temp file is`)
+  }
+})
+
+// Guard (#2628): the page server answers polls, claims and releases on one event loop, so it writes the ledger as main
+// does, with no flush that could hold every message while the disk answers. The flush here fails, so a server that
+// flushed would keep the old (missing) ledger; one that does not writes it and never asks for the flush.
+test('the page server writes the ledger without a flush, as on main (#2628)', { timeout: 30_000 }, async () => {
+  const faults = mkdtempSync(join(tmpdir(), 'board-fault-'))
+  const preload = join(faults, 'fault.cjs'), flushes = join(faults, 'flushes.txt')
+  writeFileSync(preload, `const fs = require('node:fs')
+const path = require('node:path')
+const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalClose = fs.closeSync
+const isTemp = name => { const base = path.basename(String(name)); return base.startsWith('progress-questions.json.') && base.endsWith('.board-tmp') }
+const names = new Set()
+fs.openSync = (name, ...rest) => { const fd = originalOpen(name, ...rest); if (isTemp(name)) names.add(fd); return fd }
+fs.fsyncSync = fd => {
+  if (names.has(fd)) {
+    fs.appendFileSync(${JSON.stringify(flushes)}, 'flush\\n')
+    throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })
+  }
+  return originalFsync(fd)
+}
+fs.closeSync = fd => { names.delete(fd); return originalClose(fd) }
+require('node:module').syncBuiltinESMExports()
+`)
+  let board
+  try {
+    board = await page('', { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+    const seen = await board.call('GET', '/api/board')
+    assert.equal(seen.status, 200, seen.body)
+    const ledger = join(board.dir, 'progress-questions.json')
+    assert.ok(existsSync(ledger), 'the page server wrote the ledger for the board\'s question')
+    assert.ok(JSON.parse(readFileSync(ledger, 'utf8')).records.length > 0, 'the ledger holds the question')
+    assert.equal(existsSync(flushes), false, 'the page server asked for no ledger flush')
+    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp')), [])
+  } finally {
+    await board?.close()
+    rmSync(faults, { recursive: true, force: true })
+  }
+})
+
 test('a refused rename retry rechecks the destination and preserves another writer\'s progress or question update', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
@@ -10934,14 +11136,23 @@ const proofJson = (kind, hash) => `${JSON.stringify({ version: 1, kind, hash })}
 test('a page keeps a waiting question until its retirement proof is written', { timeout: 60_000 }, async () => {
   const fault = `
 import faultFs2067 from 'node:fs'
+import cpFault2067 from 'node:child_process'
 import { syncBuiltinESMExports as syncFault2067 } from 'node:module'
-const originalOpen2067 = faultFs2067.openSync
-faultFs2067.openSync = (file, ...args) => {
-  if (String(file).includes('-questions-retired-') && args[0] === 'wx' && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(file)) {
-    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(file))
+const originalLink2067 = faultFs2067.linkSync
+// A proof is published by linking a finished temporary file onto its name (#2625), so the refusal is the link's; the move
+// program a refused link falls back to is refused for the same proof.
+faultFs2067.linkSync = (from, to, ...args) => {
+  if (String(to).includes('-questions-retired-') && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(to)) {
+    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(to))
     throw Object.assign(new Error('synthetic proof refusal'), { code: 'EACCES' })
   }
-  return originalOpen2067(file, ...args)
+  return originalLink2067(from, to, ...args)
+}
+const originalSpawn2067 = cpFault2067.spawnSync
+cpFault2067.spawnSync = (tool, argv, ...rest) => {
+  const proof2067 = faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') ? faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') : ''
+  if (proof2067 !== '' && Array.isArray(argv) && argv.some(arg => String(arg) === proof2067)) return { status: 1, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] }
+  return originalSpawn2067(tool, argv, ...rest)
 }
 syncFault2067()
 `
@@ -10979,10 +11190,226 @@ syncFault2067()
   const end = BOARD_SCRIPT.indexOf('var isCutSettledAt =', start)
   assert.ok(start >= 0 && end > start, 'the mutation targets the bundled proof writer')
   const writer = BOARD_SCRIPT.slice(start, end)
-  const needle = 'if (error?.code !== "EEXIST")\n      throw fileError(file, error);'
+  const needle = 'throw fileError(file, error);\n  }\n  try {'
   assert.ok(writer.includes(needle), 'the mutation found the proof error propagation')
-  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'if (error?.code !== "EEXIST") { pendingQuestionProofs.delete(file); return; }') + BOARD_SCRIPT.slice(end)
+  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'pendingQuestionProofs.delete(file); return;\n  }\n  try {') + BOARD_SCRIPT.slice(end)
   await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
+})
+
+// #2625: a retirement proof is published by one hard link of a finished temp file, which never replaces a file already at
+// the name, so it is never opened at its own name. The preload logs, for a retirement proof, every write-mode open, link and
+// rename (`<call>\t<proof>\t<source>`), and acts on flags kept beside the progress file:
+//   `.refuse`  refuses the link with EACCES, and the move program a refused link falls back to;
+//   `.nolink`  makes the link fail with EPERM, as a volume without hard links does; `.norename` refuses a rename onto a proof name;
+//   `.torn`    names a proof; a cut-short copy appears at it at the first write-mode open of its name, or the first link onto it;
+//   `.valid`   names a proof; a whole copy appears at the first link onto it (only a link), its inode and time written to `.valid-hit`.
+const proofFaults = `
+import faultFs2625 from 'node:fs'
+import faultCp2625 from 'node:child_process'
+import { syncBuiltinESMExports as syncFault2625 } from 'node:module'
+const base2625 = globalThis.AGENT_BOARD.path
+const flag2625 = name => faultFs2625.existsSync(base2625 + '.' + name) ? faultFs2625.readFileSync(base2625 + '.' + name, 'utf8') : ''
+const log2625 = (...parts) => faultFs2625.appendFileSync(base2625 + '.proof-log', parts.join('\\t') + '\\n')
+const open2625 = faultFs2625.openSync
+const link2625 = faultFs2625.linkSync
+const rename2625 = faultFs2625.renameSync
+const spawn2625 = faultCp2625.spawnSync
+const isProof2625 = file => /-questions-retired-[a-f0-9]{64}\\.json$/.test(String(file))
+const appear2625 = (file, isLink) => {
+  if (faultFs2625.existsSync(String(file))) return
+  if (flag2625('torn') === String(file)) {
+    faultFs2625.writeFileSync(String(file), '{"version":1,"kind":"retir')
+    faultFs2625.writeFileSync(base2625 + '.torn-hit', '')
+  } else if (isLink && flag2625('valid') === String(file)) {
+    const hash = /-questions-retired-([a-f0-9]{64})\\.json$/.exec(String(file))[1]
+    faultFs2625.writeFileSync(String(file), JSON.stringify({ version: 1, kind: 'retired', hash }) + '\\n')
+    const stat = faultFs2625.statSync(String(file))
+    faultFs2625.writeFileSync(base2625 + '.valid-hit', JSON.stringify({ ino: stat.ino, mtimeMs: stat.mtimeMs }))
+  }
+}
+faultFs2625.openSync = (file, ...args) => {
+  if (isProof2625(file) && typeof args[0] === 'string' && /[wa+]/.test(args[0])) {
+    log2625('open', String(file), args[0])
+    appear2625(file, false)
+  }
+  return open2625(file, ...args)
+}
+faultFs2625.linkSync = (from, to, ...args) => {
+  if (isProof2625(to)) {
+    log2625('link', String(to), String(from))
+    appear2625(to, true)
+    if (faultFs2625.existsSync(base2625 + '.nolink')) throw Object.assign(new Error('synthetic no hard links'), { code: 'EPERM' })
+    if (faultFs2625.existsSync(base2625 + '.refuse')) throw Object.assign(new Error('synthetic link refusal'), { code: 'EACCES' })
+  }
+  return link2625(from, to, ...args)
+}
+faultFs2625.renameSync = (from, to, ...args) => {
+  if (isProof2625(to)) log2625('rename', String(to), String(from))
+  if (isProof2625(to) && faultFs2625.existsSync(base2625 + '.norename')) throw Object.assign(new Error('synthetic rename refusal'), { code: 'EACCES' })
+  return rename2625(from, to, ...args)
+}
+faultCp2625.spawnSync = (tool, argv, ...rest) => {
+  if (faultFs2625.existsSync(base2625 + '.refuse') && Array.isArray(argv) && argv.some(arg => isProof2625(arg))) {
+    log2625('move-refused', String(argv.find(arg => isProof2625(arg))))
+    return { status: 1, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] }
+  }
+  return spawn2625(tool, argv, ...rest)
+}
+syncFault2625()
+`
+// `stem` is the progress file's name without .md; the page serves the file the preload names, so a long one is tested.
+const withTickableQuestion = async (fault, run, { stem = 'progress' } = {}) => {
+  const long = stem === 'progress' ? '' : `
+import faultPath2625 from 'node:path'
+globalThis.AGENT_BOARD.path = faultPath2625.join(faultPath2625.dirname(globalThis.AGENT_BOARD.path), ${JSON.stringify(stem + '.md')})
+`
+  const setup = stem === 'progress' ? undefined : (dir, path) => renameSync(path, join(dir, `${stem}.md`))
+  const board = await page(LIVE_QUESTION, {}, [], undefined, long + fault + BOARD_SCRIPT, setup)
+  try {
+    const base = join(board.dir, `${stem}.md`)
+    const ledgerPath = join(board.dir, `${stem}-questions.json`)
+    let original
+    for (let n = 0; n < 20 && original === undefined; n += 1) {
+      await board.call('GET', '/api/board')
+      if (existsSync(ledgerPath)) original = JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.words === 'PDF or HTML?')
+      if (original === undefined) await delay(100)
+    }
+    assert.ok(original?.isPresent && original.isWaiting && original.isUnresolved, 'the ledger recorded the waiting question')
+    const hash = sha(original.id)
+    const logPath = base + '.proof-log'
+    await run({
+      board, base, original, hash,
+      proof: join(board.dir, `${stem}-questions-retired-${hash}.json`),
+      ledger: () => JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.id === original.id),
+      tick: () => writeFileSync(base, readFileSync(base, 'utf8').replace('- [?] PDF or HTML?', '- [x] PDF or HTML?')),
+      log: kind => (existsSync(logPath) ? readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => line.split('\t')) : []).filter(parts => kind === undefined || parts[0] === kind),
+      temps: () => readdirSync(board.dir).filter(name => name.endsWith('.tmp') && name.includes('-questions-')),
+    })
+  } finally { await board.close() }
+}
+const isRetiredFromLedger = record => !record || (!record.isPresent && !record.isWaiting)
+
+test('a question proof is published by a link, never opened at its own name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, hash, proof, ledger, tick, log, temps }) => {
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('open'), [], 'the proof name is never opened for writing')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the proof appears by one link')
+    assert.deepEqual(log('rename'), [], 'nothing is renamed onto a name that was free')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger once its proof exists')
+  })
+})
+
+// A board that still writes a proof in place can leave a cut-short copy at the name just before this board's write.
+// (A torn proof already there when a view starts is another case: the read of the proofs refuses it and a hide is
+// refused, as `a restarted served board applies immutable retirement evidence…` pins.) The preload makes that copy
+// appear at the first write-mode open of the name, or the first link onto it, and writes a marker.
+test('a page replaces a torn retirement proof and retires its question (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, temps }) => {
+    writeFileSync(base + '.torn', proof)
+    tick()
+    await board.call('GET', '/api/board')
+    assert.ok(existsSync(base + '.torn-hit'), 'the cut-short copy was at the proof name when the board wrote it')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the torn proof is replaced')
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves the ledger')
+  })
+})
+
+test('a proof lands by rename when the link gives EPERM on a volume without hard links (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, log, temps }) => {
+    writeFileSync(base + '.nolink', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the link was tried and refused with EPERM')
+    assert.deepEqual(log('rename').map(parts => parts[1]), [proof], 'the free name took the temp file by rename')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.ok(isRetiredFromLedger(ledger()), 'the question is retired')
+  })
+})
+
+test('a proof refused at the link and at the rename stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, original, hash, board, proof, ledger, tick, log, temps }) => {
+    writeFileSync(base + '.nolink', '')
+    writeFileSync(base + '.norename', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('rename').map(parts => parts[1]), [proof], 'the rename was tried and refused')
+    assert.equal(existsSync(proof), false, 'nothing is at the proof name')
+    assert.deepEqual(temps(), [], 'no temp file is left')
+    assert.deepEqual(ledger(), original, 'the question stays waiting until its proof lands')
+    rmSync(base + '.nolink')
+    rmSync(base + '.norename')
+    const recovered = await board.call('GET', '/api/board')
+    assert.equal(recovered.status, 200, recovered.body)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves once its proof exists')
+  })
+})
+
+test('a valid proof that appears at the link is kept, not replaced (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ base, hash, board, proof, ledger, tick, temps }) => {
+    writeFileSync(base + '.valid', proof)
+    tick()
+    await board.call('GET', '/api/board')
+    assert.ok(existsSync(base + '.valid-hit'), 'a whole proof was at the proof name when the board wrote it')
+    const placed = JSON.parse(readFileSync(base + '.valid-hit', 'utf8'))
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    const after = statSync(proof)
+    assert.deepEqual([after.ino, after.mtimeMs], [placed.ino, placed.mtimeMs], 'the whole proof was not rewritten')
+    assert.deepEqual(temps(), [])
+    assert.ok(isRetiredFromLedger(ledger()), 'the question is retired')
+  })
+})
+
+test('a proof whose link is refused stays pending and lands on the next view (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, base, original, hash, proof, ledger, tick, log }) => {
+    writeFileSync(base + '.refuse', '')
+    tick()
+    await board.call('GET', '/api/board')
+    assert.deepEqual(log('link').map(parts => parts[1]), [proof], 'the proof link was attempted and refused')
+    assert.equal(existsSync(proof), false, 'a refused link left no file at the proof name')
+    assert.deepEqual(ledger(), original, 'the question remains waiting in the ledger until its proof lands')
+    rmSync(base + '.refuse')
+    const recovered = await board.call('GET', '/api/board')
+    assert.equal(recovered.status, 200, recovered.body)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.ok(isRetiredFromLedger(ledger()), 'the question leaves only after its proof exists')
+    for (const name of readdirSync(board.dir).filter(one => /^progress-questions-(?:retired|consumed)-[a-f0-9]{64}\.json$/.test(one))) {
+      assert.match(readFileSync(join(board.dir, name), 'utf8'), /^\{"version":1,"kind":"(?:retired|consumed)","hash":"[a-f0-9]{64}"\}\n$/, `${name} is a whole proof`)
+    }
+  })
+})
+
+// A name over the file system's limit fails to open at all, so a temp name longer than the proof's would stop the longest
+// stems that the proof itself fits.
+test('a proof lands for a long progress file name, and its temp name is no longer than the proof name (#2625)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion(proofFaults, async ({ board, hash, proof, ledger, tick, log }) => {
+    tick()
+    await board.call('GET', '/api/board')
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash), 'the proof lands')
+    const sources = [...log('link'), ...log('rename')].map(parts => basename(parts[2]))
+    assert.ok(sources.length > 0, 'the proof was published from a temp file')
+    for (const source of sources) assert.ok(source.length <= basename(proof).length, `the temp name ${source.length} is no longer than the proof name ${basename(proof).length}`)
+    assert.ok(isRetiredFromLedger(ledger()))
+  }, { stem: 'p'.repeat(130) })
+})
+
+test('a valid retirement proof already at its name is not rewritten (#2625, guard)', { timeout: 60_000 }, async () => {
+  await withTickableQuestion('', async ({ board, hash, proof, ledger, tick }) => {
+    writeFileSync(proof, proofJson('retired', hash))
+    const before = statSync(proof)
+    tick()
+    await board.call('GET', '/api/board')
+    const after = statSync(proof)
+    assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+    assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs])
+    assert.ok(isRetiredFromLedger(ledger()))
+  })
 })
 
 test('a page ignores its verified companion writes and wakes for another writer', { timeout: 30_000 }, async () => {
@@ -11126,6 +11553,26 @@ test('--tidy keeps a block that asks again in the words of an answered question 
   assert.equal(again.board, board)
   assert.equal(again.archive, '')
   assert.deepEqual(archivedCopies(again.files), [])
+})
+
+test('--tidy keeps a block that asks again while the retirement proof of the answered question is torn (#2625, guard)', () => {
+  const board = askingBoard()
+  const seed = chatRun(['--keys', ''], { file: () => board, inspect: sweepFiles })
+  assert.equal(seed.status, 0, seed.stderr)
+  const ledger = JSON.parse(seed.files['progress-questions.json'])
+  const old = ledger.records.find(record => record.words === 'Publish Old plan, OK?')
+  const answered = { ...old, isUnresolved: false, isWaiting: false, isPresent: false, resolvedAt: Date.now() - 200 * 3600000 }
+  const receipt = `${JSON.stringify({ version: 1, disposition: 'resolved', record: answered })}\n`
+  const files = {
+    ...seed.files,
+    'progress-questions.json': `${JSON.stringify({ ...ledger, records: ledger.records.map(record => record.id === old.id ? answered : record) }, null, 2)}\n`,
+    [`progress-questions-source-${sha(receipt)}.json`]: receipt,
+    [`progress-questions-retired-${sha(old.id)}.json`]: '{"version":1,"kind":"retir',
+  }
+  const kept = chatRun(['--tidy'], { file: () => board, beside: files, inspect: sweepFiles })
+  assert.equal(kept.status, 0, kept.stderr)
+  assert.equal(kept.board, board)
+  assert.equal(kept.archive, '')
 })
 
 test('the terminal board reads each question copy and proof once, however often it draws', () => {

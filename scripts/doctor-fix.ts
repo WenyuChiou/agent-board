@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { closeSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { redact } from '../hooks/redact'
 import { sharedLock } from '../hooks/history'
 import { isSharedLockStuck, LOCAL_LOCK_STALE_MS } from '../hooks/lock-state'
 import { withLocalLock } from './local-lock'
+import { questionFilesLockPath } from './question-prune'
+import { isQuestionProof, questionProofJson, questionProofOf } from '../hooks/questions'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import type { Context, RepairTarget } from './doctor'
 
@@ -32,6 +34,15 @@ const repairState = (c: LockRepairContext, { code, file }: RepairTarget): Result
       }
       return Date.now() - stamp < LOCAL_LOCK_STALE_MS ? 'fresh' : null
     }
+    if (code === 'QUESTION_PROOF_TORN') {
+      // Read again where the move happens: a board may have written a whole proof since doctor looked (#2625).
+      const proof = questionProofOf(c.progress, basename(file))
+      // A folder, link or other non-regular entry is not read: mtime refuses it.
+      if (c.fs.mtime(file) === null) return 'gone'
+      const text = c.fs.read(file)
+      if (text === null || proof === null || isQuestionProof(text, proof.kind, proof.hash)) return 'gone'
+      return null
+    }
     const state = lockState({ ...c, now: Date.now() }, file, code === 'SETTINGS_LOCK_STALE')
     if (!state.exists) return 'gone'
     if (state.owner === 'alive') return 'inUse'
@@ -47,7 +58,10 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
   const shared = code === 'LOCK_STUCK'
   // The board's reclaimer uses the same gate. Other doctor moves take a per-file
   // lock so a second doctor cannot rename a replacement acquired after the first move.
-  const guard = shared ? `${file}.recover` : join(dirname(file), `.${basename(file)}.doctor-lock`)
+  // A proof moves under the question files lock, which the command line writers and pruners of those files hold; the pane
+  // does not, and may write the same whole proof meanwhile, which loses nothing (#2625).
+  const isProof = code === 'QUESTION_PROOF_TORN'
+  const guard = shared ? `${file}.recover` : isProof ? questionFilesLockPath(c.progress) : join(dirname(file), `.${basename(file)}.doctor-lock`)
   let moved: string | undefined
   const check = () => repairState(c, target)
   try {
@@ -72,9 +86,24 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
           test?.('move', file)
           const latest = check()
           if (latest !== null) return { status: latest }
-          try { renameSync(file, aside) } catch (error) {
-            if (errorCode(error) === 'ENOENT' && statIfPresent(file) === undefined) return { status: 'gone' }
-            throw error
+          if (isProof) {
+            // The name says what the proof proves, so the damaged copy is kept beside it and the proof is written whole:
+            // a retired question must not come back as waiting, nor an answered key migrate again (#2625).
+            const proof = questionProofOf(c.progress, basename(file))
+            const temp = join(dirname(file), `${basename(c.progress).replace(/\.md$/i, '')}-questions-proof.${process.pid}-${randomUUID()}.tmp`)
+            try {
+              copyFileSync(file, aside)
+              writeFileSync(temp, questionProofJson(proof?.kind ?? 'retired', proof?.hash ?? ''), { flag: 'wx', mode: 0o600 })
+              renameSync(temp, file)
+            } catch (error) {
+              try { unlinkSync(temp) } catch {}
+              throw error
+            }
+          } else {
+            try { renameSync(file, aside) } catch (error) {
+              if (errorCode(error) === 'ENOENT' && statIfPresent(file) === undefined) return { status: 'gone' }
+              throw error
+            }
           }
           moved = aside
           return { status: 'moved', aside }
@@ -82,7 +111,7 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
           if (moved === undefined) unlinkSync(aside)
         }
       }
-    }, { isRecoveryDisabled: shared })
+    }, isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared })
   } catch (error) {
     const state = moved === undefined ? check() : null
     if (errorCode(error) === 'ENOENT' && state === 'gone' || error instanceof Error && error.message === 'LOCK_BUSY' && state !== null) return { status: state }
@@ -151,7 +180,7 @@ export const repairSharedLock = (c: LockRepairContext): LockRepair => {
   return probe.status === 'passed' ? repaired : failed
 }
 
-const repairCodes = new Set<string>(['LOCK_STUCK', 'RECOVERY_GATE_STUCK', 'SETTINGS_LOCK_STALE', 'TEMP_LEFTOVER'])
+const repairCodes = new Set<string>(['LOCK_STUCK', 'RECOVERY_GATE_STUCK', 'SETTINGS_LOCK_STALE', 'TEMP_LEFTOVER', 'QUESTION_PROOF_TORN'])
 export const fixDoctor = async (c: Context, isJson: boolean, write: (text: string) => void, test?: DoctorTest): Promise<number> => {
   const r = c.words.doctor.repair
   const safeName = (file: string): string => {

@@ -5,7 +5,7 @@ import type { BoardAddress, Receiver } from './receiver'
 import { sha256 } from './sha256'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE, workerRequest, workerStage } from './connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from './settings-script'
-import { LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
+import { FLUSH_DONE, LEDGER_FLUSH, LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
 import type { PendingStage } from './ledger-move'
 import type { LegacyConnectRequest, ConnectState } from '../scripts/connect-transaction'
 import { atom, read, update } from 'claude-code'
@@ -456,6 +456,22 @@ const placeFile = async ($: EngineInterface, from: string, to: string, isWin: bo
   return ran !== null && ran.exitCode === 0 && !(await $.fs.exists(from))
 }
 
+// The completed temp file goes to disk before it replaces the ledger (#2628): the engine has no flush call, so a Node child
+// makes it. True when the child said it flushed. Anything else is a flush that did not happen and the old ledger stays: a child
+// that started and did not finish (a timeout, a kill), one that failed, or a Node that could not be launched (EACCES, EAGAIN).
+// Only positive proof of no Node moves the file unflushed, as before: a run rejected with ENOENT or "command not found", or the
+// shell's 127 with no output and that same text on stderr.
+const NO_PROGRAM = /\bENOENT\b|command not found|is not recognized/i
+const flushFile = async ($: EngineInterface, file: string): Promise<boolean> => {
+  let isAbsent = false
+  const ran = await $.process.run(['node', '-e', LEDGER_FLUSH, '--', file], { timeoutMs: 10000 }).catch((error: unknown) => {
+    isAbsent = NO_PROGRAM.test(messageOf(error))
+    return null
+  })
+  if (ran === null) return isAbsent
+  return ran.exitCode === 0 && ran.stdout === FLUSH_DONE || ran.exitCode === 127 && ran.stdout === '' && NO_PROGRAM.test(ran.stderr)
+}
+
 // The temp file is complete before it replaces the ledger, so readers never see half a write. On
 // Windows a reader can still find no ledger for a moment while the replace runs.
 const replaceFile = async ($: EngineInterface, from: string, to: string, isWin: boolean): Promise<boolean> => {
@@ -642,7 +658,8 @@ const keepQuestionProof = async ($: EngineInterface, path: string, kind: keyof Q
   pendingQuestionProofs.set(file, { path, kind, hash })
   const text = questionProofJson(kind, hash)
   if (await $.fs.exists(file)) {
-    if (!isQuestionProof(await $.fs.read(file), kind, hash)) throw new Error('QUESTION_PROOF_UNREADABLE')
+    // A copy a crash cut short is written again whole; the name already says what the proof proves (#2625).
+    if (!isQuestionProof(await $.fs.read(file), kind, hash)) await $.fs.write(file, text)
   } else {
     await $.fs.write(file, text)
   }
@@ -847,9 +864,20 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
       await breathe($)
       expected = questionsJson(observed)
       return questionsJson(observed) === questionsJson(parsed) ? null : questionsJson(observed)
-    }, undefined, async (target, text) => {
+    }, undefined, async (target, text, before) => {
       const temporary = `${target}.tmp-${session}-${questionWrite++}`
       await $.fs.write(temporary, text)
+      if (!(await flushFile($, temporary))) {
+        // The old ledger stays; the temp file only holds bytes that never reached the disk.
+        await removeFiles($, [temporary], isWin)
+        throw new Error('QUESTION_LEDGER_FLUSH_FAILED')
+      }
+      // The flush gave another session time to write the ledger: a temp file made from the old one never replaces theirs.
+      // The read-back then finds the ledger without this change, and the change is made again on top of it.
+      if (!wasMissing && await readText($, target) !== before) {
+        await removeFiles($, [temporary], isWin)
+        return
+      }
       // A ledger rebuilt because none was there never replaces one another session put in place
       // meanwhile (on Windows the ledger is also missing for a moment while a replace runs): the
       // read back then sees theirs, and the change is made again on top of it.
@@ -1875,7 +1903,7 @@ const rewrite = async (
   path: string,
   change: (before: string, isLast: boolean) => Promise<string | null | typeof AGAIN> | string | null | typeof AGAIN,
   isKept: (check: string, after: string) => boolean = (check, after) => check === after,
-  writer: (path: string, text: string) => Promise<void> = (path, text) => $.fs.write(path, text),
+  writer: (path: string, text: string, before: string) => Promise<void> = (path, text) => $.fs.write(path, text),
 ): Promise<string | null> => {
   let wrote: string | null = null
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
@@ -1888,7 +1916,7 @@ const rewrite = async (
     if (after === null || after === before) break
     wrote = null
     if (await readText($, path) !== before) continue
-    await writer(path, after)
+    await writer(path, after, before)
     wrote = after
     if (isKept(await readText($, path), after)) break
   }
