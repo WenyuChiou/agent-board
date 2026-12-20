@@ -1,3 +1,4 @@
+import { codexHomes } from '../helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -59,7 +60,7 @@ const isolatedEnvironment = root => {
     AGENT_BOARD_ROUTES: fileURLToPath(new URL('../helpers/recorded-routes.json', import.meta.url)),
     HOME: home,
     USERPROFILE: home,
-    CODEX_HOME: directories.codex,
+    ...codexHomes(directories.codex),
     CLAUDE_CONFIG_DIR: directories.claude,
     GROK_HOME: directories.grok,
     HERMES_HOME: directories.hermes,

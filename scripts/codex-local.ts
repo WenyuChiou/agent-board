@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import * as nodeFs from 'node:fs'
+import * as nodePath from 'node:path'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -27,9 +29,10 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
+import { PENDING_LIMIT, queuedNames } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
-import { readDaemonVersion } from './codex-receiver.mjs'
+import { probeDaemon } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
@@ -563,6 +566,11 @@ export type LocalPlan = {
   // The version the running Codex daemon names, which the receiver delivers through, or null when it names none; absent when it
   // could not be reached. It can be older than the program until the daemon restarts (#2038).
   daemonVersion?: string | null
+  // True when no Codex service runs: the proxy ended at once, with nothing to connect to. A service that runs and cannot be read
+  // sets neither field (#2541).
+  daemonAbsent?: true
+  // True when the socket path under CODEX_HOME is longer than the system allows, so no service can be reached through it (#2577).
+  daemonPathTooLong?: true
 }
 
 const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] => [
@@ -577,25 +585,32 @@ const isCodexCurrent = (version: string | null | undefined): version is string =
 const codexVersionLine = (version: string | null, words: Strings['localSummary']): string => version === null ? words.codexVersionUnnamed(CODEX_LEAST_VERSION)
   : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
 // The running daemon's version counts when it was reached, since the receiver delivers through it; an older daemon in front of a
-// current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on;
-// a current one says the running service was not read.
-const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion'>, words: Strings['localSummary']): string[] => {
+// current program is told to restart, not to update. With no service running, the program's version is what a daemon would start on,
+// so the line is the plain one for the program. A service that runs and could not be read is not called current outright: an older
+// one may still run, and a current program says the running service was not read (#2541).
+const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion' | 'daemonAbsent' | 'daemonPathTooLong'>, words: Strings['localSummary']): string[] => {
   const { daemonVersion, codexVersion } = result
   if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
-  // A current program in front of a daemon the probe could not reach is not called current outright: an older daemon may still run.
-  return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
+  if (codexVersion === undefined) return []
+  // A socket path too long to reach any service: the cause and its fix, not a restart (#2577).
+  if (isCodexCurrent(codexVersion) && result.daemonPathTooLong === true) return [words.codexVersionPathTooLong(codexVersion, CODEX_LEAST_VERSION)]
+  return [isCodexCurrent(codexVersion) && result.daemonAbsent !== true ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
 }
 // The Codex the person named, else the one found on PATH or, on Windows, in %LOCALAPPDATA% (never one in the folder setup was started in).
 export const codexProgram = (named?: string): string | undefined => findProgram('codex', { named, searches: [[discoverCodexBinary, process.env, process.platform, process.arch]] })
 // Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
-// codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.
-const daemonVersionThrough = async (executable: string | undefined, codexHome: string): Promise<string | null | undefined> => {
+// codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used. The
+// answer is the fields a plan carries: daemonVersion when read, daemonAbsent when no service runs, neither when one runs and cannot
+// be read (#2541).
+type DaemonFields = Pick<LocalPlan, 'daemonVersion' | 'daemonAbsent' | 'daemonPathTooLong'>
+const daemonThrough = async (executable: string | undefined, codexHome: string): Promise<DaemonFields> => {
   let target: string
   try {
-    if (executable === undefined || !isAbsolute(executable)) return undefined
+    if (executable === undefined || !isAbsolute(executable)) return {}
     target = codexLaunchTarget(executable)
-  } catch { return undefined }
-  return readDaemonVersion({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
+  } catch { return {} }
+  const { version, isAbsent, isPathTooLong } = await probeDaemon({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
+  return version !== undefined ? { daemonVersion: version } : isAbsent ? { daemonAbsent: true } : isPathTooLong ? { daemonPathTooLong: true } : {}
 }
 
 export const codexDoctorOutput = (result: LocalPlan & {
@@ -663,16 +678,31 @@ export const codexSetupOutput = (result: LocalPlan, s: Strings, command: string,
   return `${lines.join('\n')}\n`
 }
 
+// Setup's data folder as a person finds it from the screen alone (#2579): under the account's home it is named from `~`,
+// the home itself left out as the launcher does; any other place is left out, as failure lines leave out paths (#465).
+// `~` is the account's own home, never a `--home` given to setup, which can sit above it and would show its name.
+// Windows paths compare without letter case.
+export const homeShown = (folder: string, home: string = resolve(homedir())): string | undefined => {
+  const same = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path
+  const base = home.endsWith(sep) ? home : home + sep
+  if (same(folder) === same(home) || same(folder) === same(base)) return '~'
+  return same(folder).startsWith(same(base)) ? `~${sep}${folder.slice(base.length)}` : undefined
+}
+
 // What a person reads when a setup mode fails (#465): one sentence with its next step, never the code name, a stack or a path.
 export const setupFailure = (error: unknown, agent: string, s: Strings): { code: string; message: string; reason?: string } => {
-  const detail = error as { code?: unknown; message?: unknown; record?: unknown } | null | undefined
+  const detail = error as { code?: unknown; message?: unknown; record?: unknown; folder?: unknown } | null | undefined
   const isCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value)
   const code = isCode(detail?.code) ? detail.code : isCode(detail?.message) ? detail.message : 'UNKNOWN'
   const unknown = s.setupAgentUnknown.toLowerCase()
   const host = localAgents.includes(agent as LocalAgent) ? s.agentNames[agent] ?? unknown : unknown
   const record = typeof detail?.record === 'string' && /^install-[a-z]+(?:-sidecar)?\.json$/.test(detail.record) ? detail.record : 'install-*.json'
+  // Only a folder named from the home, on one line of visible characters, is shown (#2579): no control, format or
+  // unassigned character and no line or paragraph separator.
+  const folder = typeof detail?.folder === 'string' && /^~(?:[\\/][^\p{C}\p{Zl}\p{Zp}]{1,240})?$/u.test(detail.folder) ? detail.folder : undefined
   const message = code === 'MISSING_ARGUMENT' ? s.setupErrorMissingValue
-    : code === 'INVALID_INSTALL_RECORD' ? s.setupErrorRecord(record)
+    : code === 'INVALID_INSTALL_RECORD' ? s.setupErrorRecord(record, folder)
+    : code === 'INSTALL_RECORD_IS_FOLDER' ? s.setupErrorRecordFolder(record, folder)
     : code === 'INVALID_CONNECT_RECORD' ? s.setupErrorConnectRecord
     : code === 'INSTALL_CONFLICT' ? s.setupErrorConflict(host)
     : code === 'UNSAFE_COMMAND_PATH' ? s.setupErrorUnsafePath
@@ -860,7 +890,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (record.foreignGroups !== undefined) object(record.foreignGroups)
       return record
     } catch (error) {
-      if (error instanceof SyntaxError || error instanceof Error && error.message === 'INVALID_JSON_OBJECT') throw Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: basename(file) })
+      if (error instanceof SyntaxError || error instanceof Error && error.message === 'INVALID_JSON_OBJECT') throw Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: basename(file), folder: homeShown(dirname(file)) })
+      // A folder with a record's name stops setup the same way, another agent's record too, and is named (#2540).
+      if (isInstallRun && (error as { code?: unknown } | null)?.code === 'EISDIR') throw Object.assign(new Error('INSTALL_RECORD_IS_FOLDER'), { record: basename(file), folder: homeShown(dirname(file)) })
       throw error
     }
   }
@@ -1475,170 +1507,191 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // A run another session started writes no block: its parent's row counts it. A run that names
       // no parent writes one, marked as a run, and shows in the Background runs line (#2272).
       const isRun = isStrongRun(origin) && origin.parent !== undefined
-      const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
-      const text = bytes.toString('utf8')
-      const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
-      const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
       const isGenericTitle = (title: string): boolean => isGenericTitleOf(agent, title)
-      const given = reportPlan(payload, previous, agent)
-      // A reply that ends on a question waits for the person, even after the agent reported its own steps done.
-      const state = isBoardPrompt && previous ? previous.state : status === 'working' ? 'working' : previous?.state === 'done' && !(typeof payload.question === 'string' && payload.question.trim() !== '') ? 'done' : status
-      const placeholder = localAgentLifecycleStep(state, s)
-      const held = !Array.isArray(previous?.steps)
-        ? [placeholder]
-        : previous.steps.map((step, index) =>
-            index === 0 && isLifecycleStep(step)
-              ? state === 'done' && /^- \[[x\-]\]/.test(step)
-                ? step
-                : placeholder
-              : step
-          )
-      const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
-      // Keep the recovery format. Causality uses the host event's milliseconds,
-      // which the display clock can round or carry forward.
-      const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
-        : mode === '--agent-status' ? validateCodexReport({
-          // These are already validated stored steps, including up to two owned lines beyond
-          // the explicit report's forty user steps. A status is not a fresh task report.
-          ...(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
-          state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
-          ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
-          askedOptions: question.askedOptions,
-        }, session) : codexReport(previous, session, given, clock, s)
       // A queued folder is cleaned again: the queue file is not trusted to hold a clean name.
       const name = folderProject(folder)
-      // Antigravity hooks carry no folder or title (#814, #1401): name each row by the client's
-      // conversation summary title, else the clipped first line of its first prompt, else the
-      // fallback name, and keep its millisecond start time as secondary context text.
-      const antigravityState = (() => {
-        if (mode !== '--agent-status' || agent !== 'antigravity') return null
-        const startedAt = previous === null
-          ? sourceAt
-          : previous.startedAt ?? legacyStartedAt(previous.title, agent) ?? (Number.isFinite(Date.parse(previous.updated)) ? Date.parse(previous.updated) : undefined) ?? sourceAt
-        const isGeneric = previous !== null && isGenericTitle(previous.title)
-        const isExplicit = previous !== null && !isGeneric && previous.titleSource !== 'fallback' && previous.titleSource !== 'prompt' && previous.titleSource !== 'summary'
-        const context = isExplicit && previous.context ? previous.context : s.localAgentStarted(distinctStarted(startedAt))
-        const incoming = typeof payload.title === 'string' && (payload.titleSource === 'summary' || payload.titleSource === 'prompt') ? { title: payload.title, source: payload.titleSource } : null
-        const picked: { title: string; titleSource: CodexReport['titleSource'] } = isExplicit
-          ? { title: previous.title, titleSource: previous.titleSource }
-          : incoming?.source === 'summary'
-            ? { title: incoming.title, titleSource: 'summary' }
-            : previous?.titleSource === 'summary' && !isGeneric
-              ? { title: previous.title, titleSource: 'summary' }
-              : incoming?.source === 'prompt'
-                ? { title: incoming.title, titleSource: 'prompt' }
-                : previous?.titleSource === 'prompt' && !isGeneric
-                  ? { title: previous.title, titleSource: 'prompt' }
-                  : { title: sessionTitle(name, s.localAgentTask(agent)), titleSource: 'fallback' }
-        return { ...picked, startedAt, context }
-      })()
-      const initial = antigravityState !== null ? validateCodexReport({
-        ...base, ...antigravityState, project: previous?.project ?? (name || agent),
-      }, session) : filesByFolder(mode, agent) && !previous ? validateCodexReport({
-        ...base, title: sessionTitle(name, s.localAgentTask(agent)), project: previous?.project ?? (name || agent),
-      }, session) : mode === '--codex-report' ? {
-        ...base, titleSource: typeof payload.planTitle === 'string'
-          ? (previous !== null && !isGenericTitle(previous.title) && previous.titleSource !== 'fallback' && previous.titleSource !== undefined ? previous.titleSource : 'plan' as const)
-          : 'report' as const,
-      } : base
-      const priorActivity = previous?.activity ?? []
-      // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
-      const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
-      const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
-      const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
       const directory = agent === 'codex' && mode === '--codex-event' && name !== ''
         ? { folder: name, folderDigest, folderCanonicalDigest }
         : { folder: original?.folder, folderDigest: folderDigest ?? original?.folderDigest,
           folderCanonicalDigest: folderDigest === undefined ? original?.folderCanonicalDigest : folderCanonicalDigest }
-      const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
-      const { report, entries, cut } = limitReport(full)
-      if (entry === current) {
-        reportCut = cut
-        reportDropped = mode === '--codex-report' && Array.isArray(given.steps) ? Math.max(0, given.steps.length - 40) : 0
-      }
-      const saveFullText = (): void => {
-        if (entries.length === 0) return
-        const now = Date.parse(clock)
-        const journal = currentPart(journalPath(progress, now), file => {
-          try { return statSync(file).size } catch (error) {
-            if ((error as { code?: string }).code === 'ENOENT') return null
-            throw error
-          }
-        })
-        // Everything after the minute stamp: the same overflow reported again is not new.
-        const tail = (line: string): string => line.replace(/^(?:> )?- \d{4}-\d{2}-\d{2} \d{2}:\d{2} · /, '')
-        const changed = new Error('JOURNAL_CHANGED')
-        let hasRaced = false
-        // The board's own writers (a done or tick press) share this file. Read it again just
-        // before the replace and again after it; when it moved, work from the new text so a
-        // line another writer added survives. checkDeadline bounds the retries.
-        for (;;) {
-          checkDeadline()
-          const past = readLocal(journal) ?? ''
-          // Test-only seam: lands one line from another writer between this read and the replace.
-          const racing = process.env.AGENT_BOARD_TEST_JOURNAL_RACE
-          if (racing !== undefined && !hasRaced) {
-            hasRaced = true
-            writeFileSync(journal, appendJournal(past, [racing], s))
-          }
-          const seen = new Set(past.split(/\r?\n/).map(tail))
-          // Overflow is evidence of the report, not a newly completed step.
-          const lines = entries.map(entry => `> ${journalLine(entry, now, s)}`).filter(line => !seen.has(tail(line)))
-          const next = appendJournal(past, lines, s)
-          if (next === past) return
-          try {
-            atomic(journal, next, () => {
-              checkDeadline()
-              if ((readLocal(journal) ?? '') !== past) throw changed
-            })
-          } catch (error) {
-            if (error === changed) continue
-            throw error
-          }
-          if (readLocal(journal) === next) return
+      const changed = new Error('PROGRESS_CHANGED')
+      let savedTail: Buffer | null = null
+      let finalReport: CodexReport
+      // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock:
+      // check the bytes read at the start right before the replace and verify the written snapshot right
+      // after it, re-reading and reapplying over fresh bytes within checkDeadline when progress.md moved (#2627).
+      for (;;) {
+        checkDeadline()
+        const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
+        const text = bytes.toString('utf8')
+        const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
+        const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
+        const given = reportPlan(payload, previous, agent)
+        // A reply that ends on a question waits for the person, even after the agent reported its own steps done.
+        const state = isBoardPrompt && previous ? previous.state : status === 'working' ? 'working' : previous?.state === 'done' && !(typeof payload.question === 'string' && payload.question.trim() !== '') ? 'done' : status
+        const placeholder = localAgentLifecycleStep(state, s)
+        const held = !Array.isArray(previous?.steps)
+          ? [placeholder]
+          : previous.steps.map((step, index) =>
+              index === 0 && isLifecycleStep(step)
+                ? state === 'done' && /^- \[[x\-]\]/.test(step)
+                  ? step
+                  : placeholder
+                : step
+            )
+        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
+        // Keep the recovery format. Causality uses the host event's milliseconds,
+        // which the display clock can round or carry forward.
+        const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
+          : mode === '--agent-status' ? validateCodexReport({
+            // These are already validated stored steps, including up to two owned lines beyond
+            // the explicit report's forty user steps. A status is not a fresh task report.
+            ...(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
+            state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
+            ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
+            askedOptions: question.askedOptions,
+          }, session) : codexReport(previous, session, given, clock, s)
+        // Antigravity hooks carry no folder or title (#814, #1401): name each row by the client's
+        // conversation summary title, else the clipped first line of its first prompt, else the
+        // fallback name, and keep its millisecond start time as secondary context text.
+        const antigravityState = (() => {
+          if (mode !== '--agent-status' || agent !== 'antigravity') return null
+          const startedAt = previous === null
+            ? sourceAt
+            : previous.startedAt ?? legacyStartedAt(previous.title, agent) ?? (Number.isFinite(Date.parse(previous.updated)) ? Date.parse(previous.updated) : undefined) ?? sourceAt
+          const isGeneric = previous !== null && isGenericTitle(previous.title)
+          const isExplicit = previous !== null && !isGeneric && previous.titleSource !== 'fallback' && previous.titleSource !== 'prompt' && previous.titleSource !== 'summary'
+          const context = isExplicit && previous.context ? previous.context : s.localAgentStarted(distinctStarted(startedAt))
+          const incoming = typeof payload.title === 'string' && (payload.titleSource === 'summary' || payload.titleSource === 'prompt') ? { title: payload.title, source: payload.titleSource } : null
+          const picked: { title: string; titleSource: CodexReport['titleSource'] } = isExplicit
+            ? { title: previous.title, titleSource: previous.titleSource }
+            : incoming?.source === 'summary'
+              ? { title: incoming.title, titleSource: 'summary' }
+              : previous?.titleSource === 'summary' && !isGeneric
+                ? { title: previous.title, titleSource: 'summary' }
+                : incoming?.source === 'prompt'
+                  ? { title: incoming.title, titleSource: 'prompt' }
+                  : previous?.titleSource === 'prompt' && !isGeneric
+                    ? { title: previous.title, titleSource: 'prompt' }
+                    : { title: sessionTitle(name, s.localAgentTask(agent)), titleSource: 'fallback' }
+          return { ...picked, startedAt, context }
+        })()
+        const initial = antigravityState !== null ? validateCodexReport({
+          ...base, ...antigravityState, project: previous?.project ?? (name || agent),
+        }, session) : filesByFolder(mode, agent) && !previous ? validateCodexReport({
+          ...base, title: sessionTitle(name, s.localAgentTask(agent)), project: previous?.project ?? (name || agent),
+        }, session) : mode === '--codex-report' ? {
+          ...base, titleSource: typeof payload.planTitle === 'string'
+            ? (previous !== null && !isGenericTitle(previous.title) && previous.titleSource !== 'fallback' && previous.titleSource !== undefined ? previous.titleSource : 'plan' as const)
+            : 'report' as const,
+        } : base
+        const priorActivity = previous?.activity ?? []
+        // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
+        const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const { report, entries, cut } = limitReport(full)
+        if (entry === current) {
+          reportCut = cut
+          reportDropped = mode === '--codex-report' && Array.isArray(given.steps) ? Math.max(0, given.steps.length - 40) : 0
         }
-      }
-      if (isRun) {
-        // A lazy history file can prove that a block written from a hint is a run.
-        // Once the record is strong, later reports still never read the board.
+        const saveFullText = (): void => {
+          if (entries.length === 0) return
+          const now = Date.parse(clock)
+          const journal = currentPart(journalPath(progress, now), file => {
+            try { return statSync(file).size } catch (error) {
+              if ((error as { code?: string }).code === 'ENOENT') return null
+              throw error
+            }
+          })
+          // Everything after the minute stamp: the same overflow reported again is not new.
+          const tail = (line: string): string => line.replace(/^(?:> )?- \d{4}-\d{2}-\d{2} \d{2}:\d{2} · /, '')
+          const changed = new Error('JOURNAL_CHANGED')
+          let hasRaced = false
+          // The board's own writers (a done or tick press) share this file. Read it again just
+          // before the replace and again after it; when it moved, work from the new text so a
+          // line another writer added survives. checkDeadline bounds the retries.
+          for (;;) {
+            checkDeadline()
+            const past = readLocal(journal) ?? ''
+            // Test-only seam: lands one line from another writer between this read and the replace.
+            const racing = process.env.AGENT_BOARD_TEST_JOURNAL_RACE
+            if (racing !== undefined && !hasRaced) {
+              hasRaced = true
+              writeFileSync(journal, appendJournal(past, [racing], s))
+            }
+            const seen = new Set(past.split(/\r?\n/).map(tail))
+            // Overflow is evidence of the report, not a newly completed step.
+            const lines = entries.map(entry => `> ${journalLine(entry, now, s)}`).filter(line => !seen.has(tail(line)))
+            const next = appendJournal(past, lines, s)
+            if (next === past) return
+            try {
+              atomic(journal, next, () => {
+                checkDeadline()
+                if ((readLocal(journal) ?? '') !== past) throw changed
+              })
+            } catch (error) {
+              if (error === changed) continue
+              throw error
+            }
+            if (readLocal(journal) === next) return
+          }
+        }
+        if (isRun) {
+          // A lazy history file can prove that a block written from a hint is a run.
+          // Once the record is strong, later reports still never read the board.
+          saveFullText()
+          if (original !== null && (!isStrongRun(original) || original.parent === undefined)) withdrawRunBlock(owner)
+          atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
+          return report
+        }
+        // A replay can skip writes only after a board completion reached the cache too.
+        // A new hook event is not a replay even when the block reads the same: its record keeps the event.
+        const repaired = reporterTail(bytes)
+        const named = blockClaimOf(text, owner, agent, session)
+        const namedHost = agent === 'antigravity' ? blockHostOf(text, owner, agent, session) : null
+        const { claim, hostOnly } = agent === 'antigravity'
+          ? resolveAntigravityIdentity(cleanAntigravityIdentity(entry.antigravityIdentity) ?? undefined, named, namedHost)
+          : agent === 'codex'
+            ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
+            : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
+        const namedHostOnly = named === null ? namedHost : null
+        if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
+          if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
+          return report
+        }
+        // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
+        const encoded = (value: string): string => Buffer.from(value, 'utf8').toString('latin1')
+        const next = Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
+          ...report, title: encoded(report.title), project: encoded(report.project), ...(report.context === undefined ? {} : { context: encoded(report.context) }), steps: report.steps.map(encoded),
+        }, owner, mode === '--codex-report' && previous !== null && previous.project !== report.project, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
         saveFullText()
-        if (original !== null && (!isStrongRun(original) || original.parent === undefined)) withdrawRunBlock(owner)
-        atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
-        return report
-      }
-      // A replay can skip writes only after a board completion reached the cache too.
-      // A new hook event is not a replay even when the block reads the same: its record keeps the event.
-      const repaired = reporterTail(bytes)
-      const named = blockClaimOf(text, owner, agent, session)
-      const namedHost = agent === 'antigravity' ? blockHostOf(text, owner, agent, session) : null
-      const { claim, hostOnly } = agent === 'antigravity'
-        ? resolveAntigravityIdentity(cleanAntigravityIdentity(entry.antigravityIdentity) ?? undefined, named, namedHost)
-        : agent === 'codex'
-          ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
-          : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
-      const namedHostOnly = named === null ? namedHost : null
-      if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
-        if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
-        return report
-      }
-      // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
-      const encoded = (value: string): string => Buffer.from(value, 'utf8').toString('latin1')
-      const next = Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
-        ...report, title: encoded(report.title), project: encoded(report.project), ...(report.context === undefined ? {} : { context: encoded(report.context) }), steps: report.steps.map(encoded),
-      }, owner, mode === '--codex-report' && previous !== null && previous.project !== report.project, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
-      saveFullText()
-      const aside = repaired.fragment === null ? null : saveReporterTail(progress, repaired.fragment)
-      try { atomic(progress, next, checkDeadline) } catch (error) {
-        if (aside !== null) {
-          try { unlinkSync(aside) } catch {}
+        const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
+          ? saveReporterTail(progress, repaired.fragment)
+          : null
+        try {
+          atomic(progress, next, () => {
+            checkDeadline()
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
+          })
+        } catch (error) {
+          if (aside !== null) {
+            try { unlinkSync(aside) } catch {}
+          }
+          if (error === changed) continue
+          throw error
         }
-        throw error
+        if (aside !== null) savedTail = repaired.fragment
+        if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(next)) continue
+        finalReport = report
+        break
       }
       if (entry === current) isBoardWritten = true
       // Once progress.md holds the event the session record follows it even past the
       // deadline: a record left behind would make the next Stop fail as a stale turn.
-      atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, undefined, true)
-      return report
+      atomic(recordFile, `${JSON.stringify(finalReport, null, 2)}\n`, undefined, true)
+      return finalReport
     }
     const pending = join(root, 'pending')
     const pendingFiles = (): string[] => existsSync(pending) ? readdirSync(pending).filter(name => name.endsWith('.json')).sort() : []
@@ -1678,10 +1731,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // a process killed while holding the board lock blocks every hook until the lock goes stale.
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
+    // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
+    // checked once, before the save. A refusal fails the hook with its own code, so the log says why. The one exception: this
+    // copy keeps a reply's closing question, unmasked, as on main, so such an entry keeps main's own line and is saved only while
+    // fewer than 64 files wait; past that the hook worker saves its raw copy, which keeps the status alone (#2622).
+    const hasQuestion = current !== undefined && typeof (current.payload as { question?: unknown }).question === 'string'
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      if (pendingFiles().length >= 64) throw error
+      if (hasQuestion) {
+        if (pendingFiles().length >= 64) throw error
+      } else if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length >= PENDING_LIMIT) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
       queuedFile = file
@@ -1814,9 +1874,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             } catch {}
           }
           // A hook with a backlog to replay saves its own event first: if the replay runs out
-          // of time, the queue write itself would be past the deadline and the event lost.
-          const backlog = pendingFiles().length
-          if (value !== undefined && mode !== '--codex-report' && backlog > 0 && backlog < 64) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
+          // of time, the queue write itself would be past the deadline and the event lost. The folder's listing decides: 300 names
+          // or more are counted in queue() alone, and no queued file is read before the replay.
+          const listed = pendingFiles().length
+          if (value !== undefined && mode !== '--codex-report' && listed > 0 && listed < (hasQuestion ? 64 : PENDING_LIMIT)) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
           // Queued events go first, oldest first, so every session's events land in the order
           // they happened. Invalid or missing entries are dropped; system errors keep them for retry.
           for (const name of pendingFiles()) {
@@ -2051,7 +2112,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]
     const kept = old === undefined ? entries : entries.filter(entry => !isSame(entry, old))
-    foreignGroups[event] = kept.map(entry => hash(JSON.stringify(entry)))
+    // A group with the exact bytes setup writes is adopted below, so it is setup's, not another's: recording it as foreign
+    // too left a record the next run rewrote, and setup read as incomplete until then (#2598).
+    foreignGroups[event] = (remove ? kept : kept.filter(entry => !isSame(entry, group))).map(entry => hash(JSON.stringify(entry)))
     if (isReadable && old !== undefined && !entries.some(entry => isSame(entry, old))) {
       // Remember foreign entries so a removed group cannot be confused with an edited command.
       const foreign = manifest.foreignGroups[event]
@@ -2480,7 +2543,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const isTrustKept = (): boolean => recordedTrust() === true && !changes.some(change => change.file === nativeConfig)
   let trustNow: boolean | 'unknown' | undefined
   // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
-  let codexVersion: string | null | undefined, daemonVersion: string | null | undefined
+  let codexVersion: string | null | undefined, daemon: DaemonFields = {}
   // An update's preview starts no program before the person's yes (#2195): Codex's trust is read only when setup says the yes
   // came (--read-trust), through the one Codex it named (--codex-bin), and is otherwise not known. Hermes's is a file.
   if (isUpdate && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
@@ -2498,7 +2561,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       codexVersion = codexVersionOfError(error)
     }
     // The running daemon, through the same Codex this read reached (#2038).
-    if (codexVersion !== undefined) daemonVersion = await daemonVersionThrough(executable, dirname(configs.codex!))
+    if (codexVersion !== undefined) daemon = await daemonThrough(executable, dirname(configs.codex!))
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2575,7 +2638,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
     ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
     // setup's Codex line names it against the version messages from the board need (#2038).
-    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }),
+    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon,
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }
@@ -2619,8 +2682,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     else if (args.includes('--json')) process.stdout.write(codexTrustOutput(result, s, true, home))
     else {
       // The trust step is where a first setup, which reaches no Codex before it (#1806), first hears the version (#2038).
-      const daemonVersion = result.codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(config))
-      const versions = codexVersionLines({ codexVersion: result.codexVersion, daemonVersion }, s.localSummary)
+      const daemon = result.codexVersion === undefined ? {} : await daemonThrough(executable, dirname(config))
+      const versions = codexVersionLines({ codexVersion: result.codexVersion, ...daemon }, s.localSummary)
       process.stdout.write(codexTrustOutput(result, s, false, home) + versions.map(line => `${line}\n`).join(''))
     }
     return true
@@ -2653,8 +2716,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const executable = agent === 'codex' ? codexProgram(flag('--codex-bin')) : undefined
     const codexHome = dirname(configs.codex!)
     const codexVersion = executable === undefined || !isAbsolute(executable) ? undefined : await readCodexVersion(executable, codexHome)
-    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, codexHome)
-    output({ agent, ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }) })
+    const daemon = codexVersion === undefined ? {} : await daemonThrough(executable, codexHome)
+    output({ agent, ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon })
     return true
   }
   const connectorContext = (connectorProgress: string, codexCommands?: readonly string[]) => {
@@ -2721,7 +2784,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     if (host) codexVersion = host.codexVersion
     // The daemon the receiver delivers through, asked only once this check has reached the Codex program (#2038).
-    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(configs.codex!))
+    const daemon = codexVersion === undefined ? {} : await daemonThrough(executable, dirname(configs.codex!))
     let hooksTrusted: boolean | 'unknown' = 'unknown'
     if (agent === 'hermes' && installed) hooksTrusted = hermesTrust()
     if (host) {
@@ -2748,7 +2811,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const isSkillOnly = reportHook === 'none' && skills.some(file => readLocal(file) !== null)
     const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook,
       // What the Codex this check reached names itself, against the version messages from the board need (#2038).
-      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
+      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon, ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
     if (args.includes('--json')) output(result)
     // Name the Codex this check just reached: on Windows, command -v and where.exe's first line can be an npm shim that cannot start.
     else {

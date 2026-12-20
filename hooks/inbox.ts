@@ -238,6 +238,23 @@ export const withAgentPrompts = (mirror: ProgressMirror | undefined, values: rea
   return result
 }
 
+// Who the log says wrote a user-role message. A newer Codex marks where each part of a message came from
+// (`content_item_metadata[].provenance.type`: `user`, `skills`, `agents_md`, `harness`): a message with a part of the person's
+// own is the person's, one with none is the agent's. A log with no marks says nothing, and only then do the words decide
+// (INJECTED_MESSAGE): a person's own message may start like one of those wrappers.
+const markedWriter = (message: Record<string, unknown>): 'person' | 'agent' | undefined => {
+  const marks = (message.internal_chat_message_metadata_passthrough as Record<string, unknown> | undefined)?.content_item_metadata
+  if (!Array.isArray(marks) || marks.length === 0) return undefined
+
+  return marks.some(mark => (mark as { provenance?: { type?: unknown } } | null)?.provenance?.type === 'user') ? 'person' : 'agent'
+}
+
+// What the agents that write no marks put in a user-role message on their own: the skill selected with `$name`, the
+// instructions file, the environment, a turn cut short. The whole message is such a wrapper (one or several, such as the
+// instructions file followed by the environment): it opens with one and ends with a wrapper's closing tag, so a person's
+// own sentence that only starts like one (`<skill> in my notes: what is it?`) stays the request.
+const INJECTED_MESSAGE = /^\s*(?:<(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt)[\s>]|# AGENTS\.md instructions\b)[\s\S]*<\/(?:skill|environment_context|user_instructions|turn_aborted|subagent_notification|hook_prompt|INSTRUCTIONS)>\s*$/i
+
 // One line of a session log as a speaker and their words. Grok Build's log is ACP updates,
 // which stream a message in chunks.
 type LogEntry = { role: string; words: string; isChunk: boolean }
@@ -260,8 +277,15 @@ const logEntry = (line: string): LogEntry | null => {
   }
   const inner = (record.message ?? record.payload ?? record) as Record<string, unknown>
   const role = String(inner.role ?? record.role ?? record.type ?? '')
+  const words = text(inner.content ?? inner.text ?? record.content ?? record.text)
+  // A user-role message the agent put there itself is no request: Codex writes the selected skill's whole text, its
+  // AGENTS.md and the folder it runs in into the log as user messages, and the last of them would read as the request.
+  if (/^user$/i.test(role)) {
+    const writer = markedWriter(inner)
+    if (writer === 'agent' || (writer === undefined && INJECTED_MESSAGE.test(words))) return null
+  }
 
-  return { role, words: text(inner.content ?? inner.text ?? record.content ?? record.text), isChunk: false }
+  return { role, words, isChunk: false }
 }
 
 // The end of a session log, as text the model can read: the last assistant and user words

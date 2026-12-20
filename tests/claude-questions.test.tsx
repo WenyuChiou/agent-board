@@ -29,6 +29,146 @@ test('a Claude Code turn that ends on a question shows it in Needs you without T
   expect(world.messageReads ?? 0).toBe(0)
 })
 
+// Claude Code's mod worker has no `process` object, so a session names its process from Claude Code's own
+// record of it, `sessions/<pid>.json` in the config folder (#2550): without it the board never sees a closed window.
+const RECORD = '/home/me/.claude/sessions/4242.json'
+const recordOf = (over: Record<string, unknown> = {}): string => JSON.stringify({ pid: 4242, sessionId: SESSION, startedAt: 1797492698803, procStart: '134419662973748432', kind: 'interactive', entrypoint: 'cli', pidDomain: 'win32:synthetic-pc', ...over })
+
+test('a Claude Code session whose own record names its process writes that process into its block (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf())
+  world.files.set('/home/me/.claude/sessions/9999.json', recordOf({ pid: 9999, sessionId: 'ffffffff-6193-5040-aacc-e0546d6784f1' }))
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+  await $.turn.complete({ answer: 'Checked the palette. Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  const written = world.files.get(FILE) ?? ''
+  expect(written).toContain('agentpid=4242')
+  expect(written).toContain('agentstarted=')
+  expect(written).toMatch(/host=[0-9a-f]{64}/)
+  expect(written).not.toContain('agentpid=9999')
+})
+
+test('a session whose record appears after it loaded gets its process at the next turn (#2550)', async ($, on) => {
+  const world = worldOf()
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  world.files.set(RECORD, recordOf())
+  await $.turn.complete({ answer: 'Checked the palette.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await $.turn.start({ text: 'Now ask me something', turnId: 't2' })
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+  await $.turn.complete({ answer: 'Done. Blue or green?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+})
+
+// A turn that edits and ends on a question writes the session's block.
+const askTurn = async ($: Engine, turnId: string, begins: boolean): Promise<void> => {
+  if (begins) await $.turn.start({ text: 'Go on', turnId })
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+  await $.turn.complete({ answer: 'Checked the palette. Blue or green?', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+}
+
+test('a resumed session whose old process record was there at load and whose new record came later moves to the new process (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf({ startedAt: 1000 }))
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await askTurn($, 't1', false)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+  // The resumed process writes its own record beside the old one; the next turn takes it.
+  world.files.set('/home/me/.claude/sessions/5252.json', recordOf({ pid: 5252, startedAt: 2000 }))
+  await askTurn($, 't2', true)
+  await clock.advance(10)
+  const written = world.files.get(FILE) ?? ''
+  expect(written).toContain('agentpid=5252')
+  expect(written).not.toContain('agentpid=4242')
+})
+
+test('a session whose own process record is gone at the next turn takes the record that is left (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf({ startedAt: 1000 }))
+  world.files.set('/home/me/.claude/sessions/5252.json', recordOf({ pid: 5252, startedAt: 2000 }))
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await askTurn($, 't1', false)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=5252')
+  world.files.delete('/home/me/.claude/sessions/5252.json')
+  await askTurn($, 't2', true)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+})
+
+// A record that cannot be read at a later turn is no reason to put anything else in its place (#2550). The kit's worker has no
+// `process`, like Claude Code's, so this guards the wiring; the rule for a worker that has one is turnClaim's Node test.
+test('a session whose record cannot be read at a later turn keeps the process its block names (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf())
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await askTurn($, 't1', false)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+  world.files.delete(RECORD)
+  await askTurn($, 't2', true)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+})
+
+// Claude Code keeps one process after /clear and names the new session id in the same record.
+test('the same process after /clear under a new session id keeps its process, and another session\'s record is not taken (#2550)', async ($, on) => {
+  const world = worldOf()
+  world.files.set(RECORD, recordOf())
+  const cleared = 'aaaaaaaa-6193-5040-aacc-e0546d6784f1'
+  const current = { id: SESSION }
+  const clock = engineBeneath(((...args: Parameters<On>) => args[0] === 'session.id' ? on('session.id', () => ({ value: current.id })) : Reflect.apply(on, undefined, args)) as On, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  await start($, 'Check the palette and update colors')
+  await askTurn($, 't1', false)
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toContain('agentpid=4242')
+  current.id = cleared
+  await $.session.end({ reason: 'clear', sessionId: SESSION, resume: { sessionId: cleared } as never })
+  world.files.set(RECORD, recordOf({ sessionId: cleared }))
+  world.files.set('/home/me/.claude/sessions/9999.json', recordOf({ pid: 9999, sessionId: 'ffffffff-6193-5040-aacc-e0546d6784f1', startedAt: 1797492698999 }))
+  await askTurn($, 't2', true)
+  await clock.advance(10)
+  const written = world.files.get(FILE) ?? ''
+  expect(written).toContain('agentpid=4242')
+  expect(written).not.toContain('agentpid=9999')
+})
+
+// Regression guards: these pass without the record reading, as no process is written from a record that is not read.
+const SIZE_LIMIT_TEXT = (): string => recordOf({ pid: 7777, note: 'x'.repeat(17000) })
+for (const [name, arrange] of [
+  ['the sessions folder is missing', (_world: World) => undefined],
+  ['the sessions folder cannot be listed', (world: World) => { world.files.set(RECORD, recordOf({ pid: 7777 })); world.unlistable = new Set(['/home/me/.claude/sessions']) }],
+  ['its record is over 16 KB', (world: World) => { world.files.set('/home/me/.claude/sessions/7777.json', SIZE_LIMIT_TEXT()) }],
+  ['its record is a link', (world: World) => { world.files.set('/home/me/.claude/sessions/7777.json', recordOf({ pid: 7777 })); world.linkFiles = new Set(['/home/me/.claude/sessions/7777.json']) }],
+] as const) {
+  test(`a session writes no process from a record it cannot use, and its question still shows: ${name} (#2550)`, async ($, on) => {
+    const world = worldOf()
+    arrange(world)
+    const clock = engineBeneath(on, world)
+    on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+    await start($, 'Check the palette and update colors')
+    await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+    await $.turn.complete({ answer: 'Checked the palette. Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+    await $.turn.start({ text: 'Again', turnId: 't2' })
+    await clock.advance(10)
+    expect(world.files.get(FILE) ?? '').not.toContain('agentpid=7777')
+    visibleQuestion(world, 'Blue or green?')
+  })
+}
+
 // The Claude desktop app's Code tab starts its sessions with isInteractive: false, as a `claude -p` run does,
 // and its plan tool is the app's own task list, not TaskCreate (#1833, found in the 0.25.1 sitting).
 const CODE_TAB_PLAN = 'mcp__ccd_turn__update_plan'

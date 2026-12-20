@@ -5,7 +5,7 @@ import type { BoardAddress, Receiver } from './receiver'
 import { sha256 } from './sha256'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE, workerRequest, workerStage } from './connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from './settings-script'
-import { LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
+import { FLUSH_DONE, LEDGER_FLUSH, LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
 import type { PendingStage } from './ledger-move'
 import type { LegacyConnectRequest, ConnectState } from '../scripts/connect-transaction'
 import { atom, read, update } from 'claude-code'
@@ -40,6 +40,8 @@ import {
   cutEntries,
 } from './blocks'
 import type { ConfirmedTask, ConfirmRef } from './blocks'
+import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, dropOwnNotes, hasNote } from './archived-block'
+import type { NoteKey } from './archived-block'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
 import { isSharedLockStuck, lockOwnerOf } from './lock-state'
 import type { LockOwnerState } from './lock-state'
@@ -94,7 +96,7 @@ import type { ListedTask } from './mirror'
 import { baseName, doneKey, isTaskComplete, parseProgress, progressTail, STALE_MS } from './parse'
 import { othersNote, sessionPushNote } from './others'
 import type { AgentClaim } from './session-liveness'
-import { goneBlocks, hostHashOf, withoutProcessIdentity } from './session-liveness'
+import { claimOfSessionRecords, goneBlocks, hostHashOf, turnClaim, withoutProcessIdentity } from './session-liveness'
 import type { ProgressProject, ProgressTask } from '../types'
 import { boardRun } from './board-commands'
 import { guardViewStep, peekInbox, redact, turnsFor } from './board'
@@ -454,6 +456,22 @@ const placeFile = async ($: EngineInterface, from: string, to: string, isWin: bo
   return ran !== null && ran.exitCode === 0 && !(await $.fs.exists(from))
 }
 
+// The completed temp file goes to disk before it replaces the ledger (#2628): the engine has no flush call, so a Node child
+// makes it. True when the child said it flushed. Anything else is a flush that did not happen and the old ledger stays: a child
+// that started and did not finish (a timeout, a kill), one that failed, or a Node that could not be launched (EACCES, EAGAIN).
+// Only positive proof of no Node moves the file unflushed, as before: a run rejected with ENOENT or "command not found", or the
+// shell's 127 with no output and that same text on stderr.
+const NO_PROGRAM = /\bENOENT\b|command not found|is not recognized/i
+const flushFile = async ($: EngineInterface, file: string): Promise<boolean> => {
+  let isAbsent = false
+  const ran = await $.process.run(['node', '-e', LEDGER_FLUSH, '--', file], { timeoutMs: 10000 }).catch((error: unknown) => {
+    isAbsent = NO_PROGRAM.test(messageOf(error))
+    return null
+  })
+  if (ran === null) return isAbsent
+  return ran.exitCode === 0 && ran.stdout === FLUSH_DONE || ran.exitCode === 127 && ran.stdout === '' && NO_PROGRAM.test(ran.stderr)
+}
+
 // The temp file is complete before it replaces the ledger, so readers never see half a write. On
 // Windows a reader can still find no ledger for a moment while the replace runs.
 const replaceFile = async ($: EngineInterface, from: string, to: string, isWin: boolean): Promise<boolean> => {
@@ -640,7 +658,8 @@ const keepQuestionProof = async ($: EngineInterface, path: string, kind: keyof Q
   pendingQuestionProofs.set(file, { path, kind, hash })
   const text = questionProofJson(kind, hash)
   if (await $.fs.exists(file)) {
-    if (!isQuestionProof(await $.fs.read(file), kind, hash)) throw new Error('QUESTION_PROOF_UNREADABLE')
+    // A copy a crash cut short is written again whole; the name already says what the proof proves (#2625).
+    if (!isQuestionProof(await $.fs.read(file), kind, hash)) await $.fs.write(file, text)
   } else {
     await $.fs.write(file, text)
   }
@@ -845,9 +864,20 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
       await breathe($)
       expected = questionsJson(observed)
       return questionsJson(observed) === questionsJson(parsed) ? null : questionsJson(observed)
-    }, undefined, async (target, text) => {
+    }, undefined, async (target, text, before) => {
       const temporary = `${target}.tmp-${session}-${questionWrite++}`
       await $.fs.write(temporary, text)
+      if (!(await flushFile($, temporary))) {
+        // The old ledger stays; the temp file only holds bytes that never reached the disk.
+        await removeFiles($, [temporary], isWin)
+        throw new Error('QUESTION_LEDGER_FLUSH_FAILED')
+      }
+      // The flush gave another session time to write the ledger: a temp file made from the old one never replaces theirs.
+      // The read-back then finds the ledger without this change, and the change is made again on top of it.
+      if (!wasMissing && await readText($, target) !== before) {
+        await removeFiles($, [temporary], isWin)
+        return
+      }
       // A ledger rebuilt because none was there never replaces one another session put in place
       // meanwhile (on Windows the ledger is also missing for a moment while a replace runs): the
       // read back then sees theirs, and the change is made again on top of it.
@@ -1873,7 +1903,7 @@ const rewrite = async (
   path: string,
   change: (before: string, isLast: boolean) => Promise<string | null | typeof AGAIN> | string | null | typeof AGAIN,
   isKept: (check: string, after: string) => boolean = (check, after) => check === after,
-  writer: (path: string, text: string) => Promise<void> = (path, text) => $.fs.write(path, text),
+  writer: (path: string, text: string, before: string) => Promise<void> = (path, text) => $.fs.write(path, text),
 ): Promise<string | null> => {
   let wrote: string | null = null
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
@@ -1886,12 +1916,54 @@ const rewrite = async (
     if (after === null || after === before) break
     wrote = null
     if (await readText($, path) !== before) continue
-    await writer(path, after)
+    await writer(path, after, before)
     wrote = after
     if (isKept(await readText($, path), after)) break
   }
 
   return wrote
+}
+
+// Whether the board archived this very block for this session (#2548), by the note it keeps beside progress.md. A note that
+// cannot be read says nothing, and the block is written.
+const isArchivedBlock = async ($: EngineInterface, path: string, mirror: ProgressMirror, s: Strings): Promise<boolean> => {
+  try {
+    return hasNote(await readText($, archivedNotesPath(path)), mirror, s)
+  } catch {
+    return false
+  }
+}
+
+// A change to the note file, read again just before it is written and made again over the new text when the board's own script
+// (or another session) wrote it meanwhile, so neither one's note is lost. The file has no lock the pane can take (the board's
+// lock covers progress.md and its journals only): what is left is a write landing between the last read and the write itself.
+// A file that cannot be read, or that `change` leaves as it is (null), is not written, and a failure here is never an error:
+// the block only comes back, as it did before this fix.
+const changeNotes = async ($: EngineInterface, path: string, change: (text: string) => string | null): Promise<void> => {
+  try {
+    await rewrite($, archivedNotesPath(path), before => change(before))
+  } catch {}
+}
+
+// The note of each session block an archive write is about to take out, saved where the archive entry is appended and before
+// progress.md is replaced: the session's write in between finds the block still there and its note already made (#2548).
+const noteArchivedBlocks = (added: readonly NoteKey[], $: EngineInterface, path: string, at: number): Promise<void> =>
+  added.length === 0 ? Promise.resolve() : changeNotes($, path, text => addNotes(text, added, at))
+
+// The replace did not happen: the blocks are still on the board, so their notes go again.
+const dropArchivedNotes = (added: readonly NoteKey[], $: EngineInterface, path: string): Promise<void> =>
+  added.length === 0 ? Promise.resolve() : changeNotes($, path, text => dropNotes(text, added))
+
+// The archive entry is made, the note is made, then progress.md is replaced (what `write` does); a write that fails takes the note back.
+const replaceNoted = async ($: EngineInterface, path: string, before: string, after: string, at: number, write: () => Promise<void>): Promise<void> => {
+  const added = archivedNotesOf(before, after)
+  await noteArchivedBlocks(added, $, path, at)
+  try {
+    await write()
+  } catch (error) {
+    await dropArchivedNotes(added, $, path)
+    throw error
+  }
 }
 
 // This session's block, written over whatever is there now, and kept when another session
@@ -1900,9 +1972,10 @@ const writeMine = async ($: EngineInterface): Promise<void> => {
   const mirror = await read($, mine)
   if (mirror === null || mirror.isRun === true) return
   const s = await wordsOf($)
-  await rewrite(
+  const path = await progressPath($)
+  const wrote = await rewrite(
     $,
-    await progressPath($),
+    path,
     async before => {
       // Zero bytes from a file the last poll saw with content is most likely another write
       // caught half-way: look again rather than write a file holding only this block.
@@ -1910,10 +1983,16 @@ const writeMine = async ($: EngineInterface): Promise<void> => {
         await poll($)
         return AGAIN
       }
-      return mirror.tasks.length === 0 ? removeAutoBlock(before, mirror) : upsertAutoBlock(before, mirror, s)
+      if (mirror.tasks.length === 0) return removeAutoBlock(before, mirror)
+      // The board archived this finished block while the session was open (#2548): what is written now is that very block
+      // with a newer updated time, so it stays archived. Any changed line is a new block and is written as before.
+      if (extractAutoBlock(before, mirror) === null && await isArchivedBlock($, path, mirror, s)) return null
+      return upsertAutoBlock(before, mirror, s)
     },
     (check, after) => extractAutoBlock(check, mirror) === extractAutoBlock(after, mirror),
   )
+  // The session wrote a block that differs from the one the board archived: that note has done its work (#2548).
+  if (wrote !== null && await $.fs.exists(archivedNotesPath(path)).catch(() => false)) await changeNotes($, path, text => dropOwnNotes(text, mirror, s))
   await poll($)
 }
 
@@ -2242,11 +2321,34 @@ const readingHostHash = async ($: EngineInterface): Promise<string | null> => {
   return hostHashOf(platform, platform === 'win32' ? computer : hostnameEnv)
 }
 
-// The agent process identity for liveness (#1092): the plugin runs in-process, so
-// `process.pid` is Claude Code's own pid and `performance.timeOrigin` is when it
-// started. A missing global or name leaves the session without an identity, so it
-// keeps the 12 h backstop; nothing here throws.
-const agentIdentity = async ($: EngineInterface): Promise<AgentClaim | null> => {
+// The worker Claude Code runs a mod in has no `process` object (a plugin test shows it), so the
+// pid comes from Claude Code's own record of the session, `sessions/<pid>.json` in its config
+// folder, when one names this session (#2550).
+const sessionRecordClaim = async ($: EngineInterface): Promise<AgentClaim | null> => {
+  const config = (await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined))?.replace(/[\\/]+$/, '')
+  const home = ((await $.env.get('USERPROFILE').catch(() => undefined)) ?? (await $.env.get('HOME').catch(() => undefined)) ?? '').replace(/[\\/]+$/, '')
+  const root = config !== undefined && config !== '' ? config : home === '' ? '' : [home, '.claude'].join(sepOf(home))
+  if (root === '') return null
+  const dir = [root, 'sessions'].join(sepOf(root))
+  const entries = await $.fs.list(dir).catch(() => [])
+  const texts: string[] = []
+  for (const entry of entries) {
+    if (entry.kind !== 'file' || entry.isLink || !/^\d+\.json$/.test(entry.name) || entry.size > 16384) continue
+    const text = await $.fs.read([dir, entry.name].join(sepOf(dir))).catch(() => null)
+    if (text !== null) texts.push(text)
+  }
+  return claimOfSessionRecords(texts, await $.session.id())
+}
+
+// The agent process identity for liveness (#1092): Claude Code's own record of the session first
+// (above), else, where a worker does have a `process`, its pid and `performance.timeOrigin`. A
+// missing global, record or name leaves the session without an identity, so it keeps the 12 h
+// backstop; nothing here throws.
+const agentIdentity = async ($: EngineInterface): Promise<AgentClaim | null> =>
+  (await sessionRecordClaim($).catch(() => null)) ?? workerClaim($)
+
+// The worker's own process, where the worker has a `process` (Claude Code's has none).
+const workerClaim = async ($: EngineInterface): Promise<AgentClaim | null> => {
   const pid = typeof process !== 'undefined' && typeof process.pid === 'number' && Number.isSafeInteger(process.pid) && process.pid > 0 ? process.pid : null
   if (pid === null) return null
   const host = await readingHostHash($)
@@ -2426,7 +2528,7 @@ const summarize = async (
     if (onSilence === 'retry') throw new Error(NO_SUMMARY)
     if (onSilence === 'keep') return null
   }
-  const parsed = asked?.isAnswered === true ? parseDigest(asked.text) : null
+  const parsed = asked?.isAnswered === true ? parseDigest(asked.text, answer) : null
   const empty: Digest = { title: '', context: '', done: '', next: '', ask: '', why: '' }
   const digest: Digest = { ...empty, ...parsed }
   if (isQuestionDropped) {
@@ -3488,6 +3590,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
   const removed = new Map<string, number>()
   const keys = new Set<string>()
   let pendingEntries: string[] = []
+  let pendingBefore = ''
   let pendingKeys: string[] = []
   let pendingMoved: Array<{ session: string, text: string }> = []
   let currentBoardHash = ''
@@ -3527,6 +3630,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
     const entries = [...blocks.entries, ...manual.entries, ...(history?.entries ?? [])]
     if (entries.length === 0 && (history === null || history.text === manual.text)) return null
     pendingEntries = entries
+    pendingBefore = text
     pendingKeys = manual.keys
     pendingMoved = asking.filter(({ span }) => kept.has(span.start)).map(({ span, text }) => ({ session: span.session, text }))
     return history?.text ?? manual.text
@@ -3536,7 +3640,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
     await appendArchive($, path, archivePath(path, at), fresh, s, archived, currentBoardHash)
     for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     for (const entry of pendingMoved) moved.set(entry.session, entry.text)
-    await $.fs.write(path, text)
+    await replaceNoted($, path, pendingBefore, text, at, () => $.fs.write(path, text))
     // Another session's stale write can put the blocks back and the next try remove them again:
     // an entry counts the most copies one write removed, not the sum over the tries.
     const going = new Map<string, number>()
@@ -3688,6 +3792,7 @@ const archiveOne = async ($: EngineInterface, ref: TaskRef, asked?: { text: stri
   const archived = new Map<string, number>()
   const observed = await read($, firstSeen)
   let pendingEntries: string[] = []
+  let pendingBefore = ''
   let currentBoardHash = ''
   const wrote = await rewrite($, path, async text => {
     currentBoardHash = sha256(text)
@@ -3705,12 +3810,13 @@ const archiveOne = async ($: EngineInterface, ref: TaskRef, asked?: { text: stri
     const taken = takeTask(text, ref, at, s, observed, undefined, gone)
     if (taken === null) return null
     pendingEntries = taken.entries
+    pendingBefore = text
     return taken.text
   }, undefined, async (path, text) => {
     const fresh = unwrittenEntries(pendingEntries, archived)
     await appendArchive($, path, archivePath(path, at), fresh, s, archived, currentBoardHash)
     for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
-    await $.fs.write(path, text)
+    await replaceNoted($, path, pendingBefore, text, at, () => $.fs.write(path, text))
   })
   if (wrote === null) return false
   await removePendingArchiveNote($, path, s)
@@ -4818,6 +4924,19 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     if (!isInteractiveSession) await checkDesktopSurface($)
     let mirror = await read($, mine)
+    // A session finds its process at each turn: a record that was not there at load, or a newer one for
+    // this session (a resume leaves the old process's record beside the new one's), replaces what the
+    // block names, and a record that is gone leaves the newest one that is left (#2550). Once the block
+    // names a process, only a record changes it: no readable record keeps what the block names, rather
+    // than the worker's own process standing in for it until a record reads again.
+    if (mirror !== null && (mirror.agent || 'claude') === 'claude') {
+      const recorded = await sessionRecordClaim($).catch(() => null)
+      const identity = turnClaim(mirror.agentPid, recorded, recorded === null && mirror.agentPid === undefined ? await workerClaim($).catch(() => null) : null)
+      if (identity !== null && (identity.pid !== mirror.agentPid || identity.started !== mirror.agentStarted || identity.host !== mirror.host)) {
+        await saveMine($, one => withAgentIdentity(one, identity), true).catch(() => undefined)
+        mirror = await read($, mine)
+      }
+    }
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
       mirror = await read($, mine)

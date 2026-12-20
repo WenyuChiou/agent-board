@@ -1,6 +1,7 @@
 // #2195, #2209: npx puts the node_modules/.bin of the project it is started in first on PATH. Setup starts no program but
 // its own Node scripts before the person's yes; after it, only one Codex, from the data folder, with a PATH built for it.
 // Nothing of the project may run, whatever the answer. Each test is one row of the pull request's case table.
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -49,7 +50,7 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
   // Some hosts already turn this on; without it cmd.exe looks in the working folder first, as it does on a person's computer.
   delete f.env.NoDefaultCurrentDirectoryInExePath
   // The launcher updates only a Codex whose folder is the one setup picks, inside this home.
-  f.env.CODEX_HOME = join(f.env.HOME, '.codex')
+  Object.assign(f.env, codexHomes(join(f.env.HOME, '.codex')))
   mkdirSync(f.env.CODEX_HOME, { recursive: true })
   const commands = setupPrograms(f.root, f.env, isBare ? (claude ? ['claude'] : []) : claude ? ['codex', 'claude'] : ['codex'])
   const pkg = join(f.root, 'package')
@@ -123,7 +124,6 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
       writeFileSync(script, text)
       const owned = JSON.parse(readFileSync(record, 'utf8'))
       for (const file of Object.keys(owned.files)) if (resolve(file) === resolve(script)) owned.files[file] = createHash('sha256').update(text).digest('hex')
-      delete owned.version
       if (!keeps) delete owned.codexTrust
       writeFileSync(record, `${JSON.stringify(owned, null, 2)}\n`)
       writeFileSync(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.0.1', board: ['${createHash('sha256').update(text.slice(text.indexOf('\n') + 1)).digest('hex')}'] }]\n`)

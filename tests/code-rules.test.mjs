@@ -16,6 +16,17 @@ const added = (path, text) => [{ path, line: 7, text }]
 // Lines are read whole, so this file builds the word from parts and passes its own rule.
 const ONLY = '.only'
 
+test('test children isolate the Codex database with the Codex home', () => {
+  const failures = text => check(added('tests/helpers/example.mjs', text))
+  assert.deepEqual(failures("{ ...process.env, CODEX_HOME: join(home, '.codex') }").map(item => item.rule), ['codex-sqlite-home'])
+  assert.deepEqual(failures("{ ...process.env, ...codexHomes(join(home, '.codex')) }"), [])
+  assert.deepEqual(failures('{ CODEX_HOME: home, CODEX_SQLITE_HOME: home }'), [])
+  assert.deepEqual(failures("env.CODEX_HOME = join(home, '.codex')").map(item => item.rule), ['codex-sqlite-home'])
+  assert.deepEqual(failures("f.env.CODEX_HOME = home; f.env.CODEX_SQLITE_HOME = home"), [])
+  assert.deepEqual(failures("if (env.CODEX_HOME === home) return"), [])
+  assert.deepEqual(failures("const env = { ...process.env, CODEX_HOME: home }; console.log(env.CODEX_SQLITE_HOME)").map(item => item.rule), ['codex-sqlite-home'])
+})
+
 test('a new setTimeout in a hooks file outside the allow-list fails with its cause and fix', () => {
   const [failure, ...rest] = check(added('hooks/new-thing.ts', '  const t = setTimeout(() => done(), 500)'))
   assert.equal(rest.length, 0)

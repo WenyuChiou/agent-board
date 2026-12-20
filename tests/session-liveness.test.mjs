@@ -264,10 +264,12 @@ test('source-scan pins every buildView, views.view, takeTask and confirmTask cal
   assert.equal(countMatches(boardCli, /\bbuildView\(/g), 1)
   assert.equal(countMatches(boardCli, /\bviews\.view\(/g), 0)
   assert.equal(countMatches(boardCli, /\bconfirmTask\(/g), 1)
-  assert.equal(countMatches(boardCli, /\btakeTask\(/g), 2)
+  // A single Archive takes the row as the page drew it (#2499), through takeRow, which calls takeTask with the same guards.
+  assert.equal(countMatches(boardCli, /\btakeTask\(/g), 1)
+  assert.equal(countMatches(boardCli, /\btakeRow\(/g), 1)
   assert.match(boardCli, /\): View => buildView\([^;]+, gone\)/)
   assert.match(boardCli, /confirmTask\(text, action\.ref, now, s, lastSeen, staleTimeoutMs\(\), gone\)/)
-  assert.match(boardCli, /takeTask\(text, action\.ref, now, s, lastSeen, staleTimeoutMs\(\), gone\)/)
+  assert.match(boardCli, /takeRow\(text, action\.ref, drawn, now, s, lastSeen, staleTimeoutMs\(\), gone\)/)
   assert.match(boardCli, /takeTask\(text, fresh\.ref, now, s, \{\}, staleMs, gone, false\)/)
 })
 
@@ -964,4 +966,149 @@ test('queued Antigravity Desktop and Windows CLI hooks preserve their liveness i
   } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
+})
+
+// Claude Code's own record of a running session (#2550): the plugin's worker has no `process`,
+// so the session's block names no process, its closed window is never seen, and a question
+// from it reads "Paste needed" for 12 hours. The record names the process.
+const SESSION_ID = '0d1e2f3a-4b5c-4d6e-8f70-112233445566'
+const sessionRecord = (over = {}) => JSON.stringify({
+  pid: 4242, sessionId: SESSION_ID, cwd: 'C:\\synthetic', startedAt: 1797492698803, procStart: '134419662973748432',
+  version: '2.1.348', kind: 'interactive', entrypoint: 'cli', pidDomain: 'win32:synthetic-pc', ...over,
+})
+
+test('a Claude Code session record names the session\'s process with its start time and host (#2550)', async () => {
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const claim = claimOfSessionRecords([sessionRecord()], SESSION_ID)
+  assert.deepEqual(claim, { pid: 4242, started: Number(BigInt('134419662973748432') / 10000n - 11644473600000n), host: createHash('sha256').update('win32:synthetic-pc').digest('hex') })
+  // Off Windows the start time is not a form the board reads the same way, so a live pid alone keeps the card.
+  const linux = claimOfSessionRecords([sessionRecord({ pidDomain: 'linux:synthetic-pc', procStart: '9999' })], SESSION_ID)
+  assert.equal(linux?.started, undefined)
+  assert.equal(linux?.pid, 4242)
+})
+
+test('a block that names a process keeps it at a turn whose record cannot be read, and only a block that names none takes the worker\'s own process (#2550)', async () => {
+  const { turnClaim } = await import('../hooks/session-liveness.ts')
+  const host = createHash('sha256').update('win32:synthetic-pc').digest('hex')
+  const recorded = { pid: 5252, started: 1797492698803, host }
+  const own = { pid: 31337, started: 1797492699000, host }
+  assert.deepEqual(turnClaim(4242, recorded, own), recorded)
+  assert.equal(turnClaim(4242, null, own), null)
+  assert.deepEqual(turnClaim(undefined, recorded, own), recorded)
+  assert.deepEqual(turnClaim(undefined, null, own), own)
+  assert.equal(turnClaim(undefined, null, null), null)
+})
+
+test('a Claude Code session record is no claim for another session, the desktop app, or a bad pid (#2550)', async () => {
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  for (const text of [
+    sessionRecord({ sessionId: 'ffffffff-4b5c-4d6e-8f70-112233445566' }),
+    sessionRecord({ entrypoint: 'claude-desktop' }),
+    sessionRecord({ pid: 0 }),
+    sessionRecord({ pid: 1.5 }),
+    sessionRecord({ pid: '4242' }),
+    sessionRecord({ pidDomain: 'not a domain' }),
+    sessionRecord({ pidDomain: undefined }),
+    '{"pid":',
+    'null',
+  ]) assert.equal(claimOfSessionRecords([text], SESSION_ID), null, text)
+  assert.equal(claimOfSessionRecords([], SESSION_ID), null)
+})
+
+test('a resumed Claude Code session takes the newest of its records (#2550)', async () => {
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const claim = claimOfSessionRecords([
+    sessionRecord({ pid: 111, startedAt: 2000 }),
+    sessionRecord({ pid: 222, startedAt: 3000 }),
+    sessionRecord({ pid: 333, startedAt: 1000 }),
+  ], SESSION_ID)
+  assert.equal(claim?.pid, 222)
+})
+
+test('a Claude Code card whose recorded process is gone leaves Needs you instead of reading Paste needed, and a live one stays (#2550)', async () => {
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { buildView } = await import('../hooks/view.ts')
+  const { STRINGS } = await import('../hooks/strings.ts')
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const { goneBlocksOf, readingHostHash } = await import('../scripts/session-liveness.ts')
+  const domain = `${process.platform}:${(process.platform === 'win32' ? process.env.COMPUTERNAME : process.env.HOSTNAME) ?? ''}`.toLowerCase()
+  if (readingHostHash() === null || domain.endsWith(':')) return
+  const stateOf = pid => {
+    const claim = claimOfSessionRecords([sessionRecord({ pid, pidDomain: domain, procStart: '0' })], SESSION_ID)
+    assert.equal(claim?.host, readingHostHash(), 'the record names this machine')
+    const text = file(block(SESSION_ID.slice(0, 8), 'claude', 'waiting', '- [?] Pink or grey?', { pid: claim.pid, host: claim.host }, 2, SESSION_ID))
+    const projects = parseProgress(text)
+    const gone = goneBlocksOf(projects)
+    const view = buildView(projects, [], null, NOW, 0, {}, STRINGS.en, [], {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, gone)
+    return { gone: gone.size, waiting: view.waiting.length }
+  }
+  assert.deepEqual(stateOf(deadPid()), { gone: 1, waiting: 0 })
+  assert.deepEqual(stateOf(alivePid), { gone: 0, waiting: 1 })
+})
+
+test('a Claude Code row left Working by a closed window stops reading Working once its recorded process is gone (#2547, #2550)', async () => {
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { buildView } = await import('../hooks/view.ts')
+  const { STRINGS } = await import('../hooks/strings.ts')
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const { goneBlocksOf, readingHostHash } = await import('../scripts/session-liveness.ts')
+  const domain = `${process.platform}:${(process.platform === 'win32' ? process.env.COMPUTERNAME : process.env.HOSTNAME) ?? ''}`.toLowerCase()
+  if (readingHostHash() === null || domain.endsWith(':')) return
+  const workingOf = pid => {
+    const claim = claimOfSessionRecords([sessionRecord({ pid, pidDomain: domain, procStart: '0' })], SESSION_ID)
+    const projects = parseProgress(file(block(SESSION_ID.slice(0, 8), 'claude', 'working', '- [x] Read sample.txt\n- [~] Run echo probe', { pid: claim.pid, host: claim.host }, 2, SESSION_ID)))
+    const view = buildView(projects, [], null, NOW, 0, {}, STRINGS.en, [], {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, goneBlocksOf(projects))
+    return view.overview.active
+  }
+  assert.equal(workingOf(deadPid()), 0)
+  assert.equal(workingOf(alivePid), 1)
+})
+
+// What a card shows for a Claude Code block, from the process check's answer (#2550). `probe` answers for
+// every claimed block; `hostHash` is the computer reading the board.
+const cardOf = async (claim, hostHash, probe, minutes = 5) => {
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { buildView } = await import('../hooks/view.ts')
+  const { STRINGS } = await import('../hooks/strings.ts')
+  const { goneBlocks } = await import('../hooks/session-liveness.ts')
+  const projects = parseProgress(file(block(SESSION_ID.slice(0, 8), 'claude', 'waiting', '- [?] Pink or grey?', claim, minutes, SESSION_ID)))
+  const gone = goneBlocks(projects, probe, hostHash)
+  const view = buildView(projects, [], null, NOW, 0, {}, STRINGS.en, [], {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, gone)
+  return { gone: gone.size, waiting: view.waiting.map(one => ({ text: one.text, when: one.when })), stopped: view.stopped.map(one => one.status) }
+}
+
+test('a pid another program reused leaves Needs you where the record has a start time, and stays where it has none (#2550)', async () => {
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const windows = claimOfSessionRecords([sessionRecord()], SESSION_ID)
+  const host = windows.host
+  // The pid is alive, but the program on it started a minute after the recorded one.
+  assert.deepEqual(await cardOf(windows, host, () => ({ alive: true, actual: windows.started + 60_000 })), { gone: 1, waiting: [], stopped: ['session stopped, last active 5 min ago'] })
+  // The same program (start time within the drift) keeps its card.
+  assert.deepEqual((await cardOf(windows, host, () => ({ alive: true, actual: windows.started + 500 }))).waiting, [{ text: 'Pink or grey?', when: '5 min ago' }])
+  // Elsewhere the record has no start time, so a live pid alone keeps the card, whatever its start reads.
+  const linux = claimOfSessionRecords([sessionRecord({ pidDomain: 'linux:synthetic-pc', procStart: '9999' })], SESSION_ID)
+  assert.equal(linux.started, undefined)
+  assert.deepEqual((await cardOf(linux, linux.host, () => ({ alive: true, actual: 123 }))).waiting, [{ text: 'Pink or grey?', when: '5 min ago' }])
+})
+
+test('a pid written on another computer is not judged closed here, and the card keeps what it reads without a check (#2550)', async () => {
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const other = claimOfSessionRecords([sessionRecord({ pidDomain: 'win32:other-pc' })], SESSION_ID)
+  const here = claimOfSessionRecords([sessionRecord()], SESSION_ID).host
+  assert.notEqual(other.host, here)
+  let probes = 0
+  const seen = await cardOf(other, here, () => { probes += 1; return { alive: false, actual: null } })
+  assert.equal(probes, 0, 'the process of another computer is never looked up here')
+  assert.deepEqual(seen, { gone: 0, waiting: [{ text: 'Pink or grey?', when: '5 min ago' }], stopped: [] })
+})
+
+test('a card whose process cannot be checked reads as it did before: in Needs you with its age, then stopped after 12 h (#2550)', async () => {
+  // No claim at all (an older Claude Code, or a record that could not be read): the 12 h rule alone.
+  const probe = () => { throw new Error('nothing to look up') }
+  assert.deepEqual(await cardOf(null, null, probe), { gone: 0, waiting: [{ text: 'Pink or grey?', when: '5 min ago' }], stopped: [] })
+  assert.deepEqual(await cardOf(null, null, probe, 13 * 60), { gone: 0, waiting: [], stopped: ['session stopped, last active 13 h ago'] })
+  // A proven-gone process is stronger than that guess: it leaves Needs you at once, with the same stopped words.
+  const { claimOfSessionRecords } = await import('../hooks/session-liveness.ts')
+  const claim = claimOfSessionRecords([sessionRecord()], SESSION_ID)
+  assert.deepEqual(await cardOf(claim, claim.host, () => ({ alive: false, actual: null })), { gone: 1, waiting: [], stopped: ['session stopped, last active 5 min ago'] })
 })

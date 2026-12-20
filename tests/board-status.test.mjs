@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { spawnSync } from 'node:child_process'
@@ -140,7 +141,7 @@ const run = (args = [], { file = FILE, answered = null, questions = null, lang =
     const command = launcher ? [fileURLToPath(new URL('../bin/agent-board.mjs', import.meta.url)), '--progress-file', path] : [script]
     const result = spawnSync(process.execPath, [...command, '--status', ...args], {
       cwd: root, encoding: 'utf8', timeout: 10_000,
-      env: { ...process.env, HOME: root, USERPROFILE: root, CODEX_HOME: join(root, 'codex'), CLAUDE_CONFIG_DIR: root, CLAUDE_PROGRESS_FILE: '', XDG_CONFIG_HOME: root, XDG_RUNTIME_DIR: root, LOCALAPPDATA: root, APPDATA: root, HERMES_HOME: root, OPENCLAW_STATE_DIR: root, OPENCODE_CONFIG_DIR: root, DSH_HOME: root, GROK_HOME: root, STATUS_PROGRESS: path, STATUS_MESSAGES: messagesPath, STATUS_DENIED: denied ? '1' : '', STATUS_DENIED_SIDECAR: deniedSidecar ?? '', NO_COLOR: undefined, FORCE_COLOR: '3' },
+      env: { ...process.env, HOME: root, USERPROFILE: root, ...codexHomes(join(root, 'codex')), CLAUDE_CONFIG_DIR: root, CLAUDE_PROGRESS_FILE: '', XDG_CONFIG_HOME: root, XDG_RUNTIME_DIR: root, LOCALAPPDATA: root, APPDATA: root, HERMES_HOME: root, OPENCLAW_STATE_DIR: root, OPENCODE_CONFIG_DIR: root, DSH_HOME: root, GROK_HOME: root, STATUS_PROGRESS: path, STATUS_MESSAGES: messagesPath, STATUS_DENIED: denied ? '1' : '', STATUS_DENIED_SIDECAR: deniedSidecar ?? '', NO_COLOR: undefined, FORCE_COLOR: '3' },
     })
     assert.equal(result.error, undefined)
     assert.deepEqual(readdirSync(root).sort(), before)
