@@ -5769,9 +5769,7 @@ const PAGE_SCRIPT = String.raw`
     fresh.forEach(function (one) { drawnSent[one.id] = true; });
     call('/api/approvals/drawn', { items: fresh }).then(function () { refresh(); }, function () {});
   }
-  // pressedAt: when a reason was pressed, by the reply boxes' typing count; the press the board's question asks again keeps
-  // it, so words typed after the first press are still newer than the press (#2146, #2484).
-  function pressApproval(card, behavior, reason, go, isConfirmed, pressedAt) {
+  function pressApproval(card, behavior, reason, go, isConfirmed) {
     if (isUnreachable) return;
     busyOn(go);
     say(w('pressPending'));
@@ -5780,15 +5778,8 @@ const PAGE_SCRIPT = String.raw`
       // The first press for a session asks once, here, before anything reaches the agent.
       if (data.needsConfirm) {
         say('');
-        if (window.confirm(data.note || '')) pressApproval(card, behavior, reason, go, true, pressedAt);
+        if (window.confirm(data.note || '')) pressApproval(card, behavior, reason, go, true);
         return;
-      }
-      // The reason that was sent is no longer a draft; words that were not, typed before or since, stay, and so do the same
-      // words typed again after the press (#2146, #2484).
-      if (data.ok && reason) {
-        var draftKey = 'approval:' + card.id;
-        if (!draftPressed[draftKey] || draftPressed[draftKey].at < pressedAt) draftPressed[draftKey] = { at: pressedAt, text: reason };
-        clearDraft(draftKey, reason, pressedAt);
       }
       say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert');
       // Answered from this page: its reason, if any, has nothing left to keep (#2496).
@@ -5858,12 +5849,11 @@ const PAGE_SCRIPT = String.raw`
           area.setAttribute('data-key', 'approval:' + card.id);
           area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
           area.setAttribute('aria-label', w('approvalDenyWhy'));
-          area.addEventListener('input', function () { draftTyped['approval:' + card.id] = { at: ++typedCount, text: area.value }; });
           // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).
           var sendDeny = button(w('approvalSendDeny'), function () {
             var reason = area.value.trim();
             if (reason.length > ${REASON_MAX}) { say(w('approvalReasonTooLong', reason.length, ${REASON_MAX}), 'alert'); return; }
-            pressApproval(card, 'deny', reason, sendDeny, false, ++typedCount);
+            pressApproval(card, 'deny', reason, sendDeny);
           });
           add(why, area, add(el('div', 'answers'), sendDeny));
           add(acts, navButton(w('approvalDenyWhy'), function () { reasonOpen[card.id] = true; why.hidden = false; area.focus(); }));
