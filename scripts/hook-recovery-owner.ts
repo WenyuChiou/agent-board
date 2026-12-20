@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readSync, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 export type HookRecoveryOwner = { token: string; previous: string; pid: number; created: number }
@@ -13,11 +13,11 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
     || request.created < 0 || request.created > now + 1000 || now - request.created > 8000) throw new Error('INVALID_RECOVERY_OWNER')
   const selected = resolve(progress)
   const file = join(root, `hook-recovery-${createHash('sha256').update(process.platform === 'win32' ? selected.toLowerCase() : selected).digest('hex')}.json`)
-  let fd: number | undefined
+  let fd: number | undefined, temporary: string | undefined
   try {
     const before = lstatSync(file)
     if (!before.isFile() || before.nlink !== 1 || before.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
-    fd = openSync(file, constants.O_RDWR | (constants.O_NOFOLLOW || 0))
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
     const actual = fstatSync(fd)
     if (!actual.isFile() || actual.nlink !== 1 || actual.dev !== before.dev || actual.ino !== before.ino || actual.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
     const bytes = Buffer.alloc(2049)
@@ -48,17 +48,18 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
     const checkedCount = readSync(fd, checked, 0, checked.length, 0)
     if (!current.isFile() || current.nlink !== 1 || current.dev !== actual.dev || current.ino !== actual.ino
       || checkedCount !== count || !checked.subarray(0, checkedCount).equals(bytes.subarray(0, count))) throw new Error('RECOVERY_CLAIM_CHANGED')
-    // Replace it through the handle that was checked: if its holder removed it and a new claim took the name since, this write
-    // lands in the removed file and the new claim is untouched.
-    const next = Buffer.from(JSON.stringify({ version: 1, pid: request.pid, token: request.token, created: request.created }))
-    writeSync(fd, next, 0, next.length, 0)
-    ftruncateSync(fd, next.length)
-    const named = lstatSync(file)
-    return fstatSync(fd).nlink === 1 && named.dev === actual.dev && named.ino === actual.ino
+    closeSync(fd)
+    fd = undefined
+    temporary = `${file}.${process.pid}.${request.token}.tmp`
+    writeFileSync(temporary, JSON.stringify({ version: 1, pid: request.pid, token: request.token, created: request.created }), { flag: 'wx', mode: 0o600 })
+    renameSync(temporary, file)
+    temporary = undefined
+    return true
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
     throw error
   } finally {
     if (fd !== undefined) closeSync(fd)
+    if (temporary !== undefined) { try { unlinkSync(temporary) } catch {} }
   }
 }

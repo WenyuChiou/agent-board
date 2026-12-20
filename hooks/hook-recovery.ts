@@ -120,7 +120,7 @@ const requestRecovery = () => {
   }
 }
 const recoverPending = () => {
-  let file, token = recoveryToken, previous = recoveryPrevious, replayed = 0, look, isOver = false, isFailed = false
+  let file, token = recoveryToken, previous = recoveryPrevious, look, isOver = false, isFailed = false
   try {
     file = recoveryName()
     if (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) || typeof previous !== 'string' || !/^[a-f0-9]{32}$/.test(previous)) throw Error('RECOVERY_OWNERSHIP')
@@ -169,16 +169,12 @@ const recoverPending = () => {
       })
       let outcome
       try { if (!result.error && result.status === 0 && !result.signal) outcome = JSON.parse(result.stdout) } catch {}
-      // A board script from before #2646 has no replayed: its processed stands in.
-      const count = outcome?.replayed ?? outcome?.processed
-      if (outcome?.recoveryVersion !== 1 || !Number.isSafeInteger(count) || count < 0) throw Error('RECOVERY_FAILED')
-      replayed += count
-      if (outcome.failed === true || !Number.isSafeInteger(outcome.pending) || outcome.pending < 0) throw Error('RECOVERY_FAILED')
+      if (outcome?.recoveryVersion !== 1 || !Number.isSafeInteger(outcome.processed) || outcome.processed < 0 || !Number.isSafeInteger(outcome.pending) || outcome.pending < 0) throw Error('RECOVERY_FAILED')
       // Another helper holds the claim and owes the queue.
       if (outcome.owner === 'coalesced') { isOver = true; return }
       if (outcome.owner !== 'busy' && outcome.owner !== 'owned') throw Error('RECOVERY_OWNERSHIP')
       if (outcome.owner === 'owned') previous = token
-      if (outcome.owner === 'busy' || count === 0 && outcome.pending > 0) {
+      if (outcome.owner === 'busy' || outcome.processed === 0 && outcome.pending > 0) {
         stuck += 1
         if (stuck >= 3) break
         pauseFor(pause)
@@ -200,15 +196,15 @@ const recoverPending = () => {
   } catch { isFailed = true }
   finally {
     // The one way out: release the claim this helper holds, then look at the queue. A hook that met the claim queued first, so the look sees its event.
-    let isLeft = isFailed, isHeir = false
+    let isLeft = isFailed
     if (!isOver) {
       try {
         if (file && token) releaseRecovery(file, token)
-        if (look && look()) { isLeft = true; isHeir = replayed > 0 }
+        if (look && look()) isLeft = true
       } catch { isLeft = true }
     }
-    // A helper that replayed something starts one new job, paid for by that event; one that replayed nothing only logs.
-    if (isHeir) requestRecovery(); else if (isLeft) hookError('HOOK_RECOVERY_NEEDED')
+    // No successor job: work left over, or a failed job, waits for the next hook or a manual recovery.
+    if (isLeft) hookError('HOOK_RECOVERY_NEEDED')
   }
 }
 `
