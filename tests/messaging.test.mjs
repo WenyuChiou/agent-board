@@ -4169,12 +4169,14 @@ const owedWorld = async (fn, routes = testUnitRoutes) => {
     const board = await start(dir, owedClock, ['--messages-dir', messagesDir, '--idle-minutes', idle, ...extra], routes)
     board.isGone = false
     board.exited.then(() => { board.isGone = true })
+    // What keeps polling for this board (owedHold), stopped first at the end even when the test failed before its release.
+    board.holds = []
     boards.push(board)
     return board
   }
   const stored = id => JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).messages.find(one => one.id === id)
   try { await fn({ dir, open, stored }) } finally {
-    for (const board of boards) await board.close().catch(() => undefined)
+    for (const board of boards) { for (const stop of board.holds) await stop(); await board.close().catch(() => undefined) }
     await removeKilledPageFolder(dir)
   }
 }
@@ -4207,6 +4209,7 @@ const owedHold = async (board, dir) => {
   assert.equal((await owedSend(board, one, 'AB-2624-HOLD')).status, 200)
   let isHolding = true
   const polls = (async () => { while (isHolding) { await board.call('/api/messages/poll', { ...connectionOf(one), receive: false }).catch(() => undefined); await pause(200) } })()
+  board.holds.push(() => { isHolding = false; return polls })
   return async () => {
     isHolding = false
     await polls
