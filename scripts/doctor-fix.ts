@@ -58,7 +58,8 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
   const shared = code === 'LOCK_STUCK'
   // The board's reclaimer uses the same gate. Other doctor moves take a per-file
   // lock so a second doctor cannot rename a replacement acquired after the first move.
-  // A proof moves under the question files lock, the one every board writer and pruner of those files holds (#2625).
+  // A proof moves under the question files lock, which the command line writers and pruners of those files hold; the pane
+  // does not, and may write the same whole proof meanwhile, which loses nothing (#2625).
   const isProof = code === 'QUESTION_PROOF_TORN'
   const guard = shared ? `${file}.recover` : isProof ? questionFilesLockPath(c.progress) : join(dirname(file), `.${basename(file)}.doctor-lock`)
   let moved: string | undefined

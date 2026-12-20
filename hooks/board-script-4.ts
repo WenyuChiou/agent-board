@@ -8165,7 +8165,7 @@ export const LINES = [
 "    } catch (error) {",
 "      const code = error?.code;",
 "      if (code !== \"EEXIST\") {",
-"        if (code !== \"ENOTSUP\" && code !== \"ENOSYS\" && code !== \"EOPNOTSUPP\")",
+"        if (code !== \"ENOTSUP\" && code !== \"ENOSYS\" && code !== \"EOPNOTSUPP\" && code !== \"EPERM\")",
 "          throw error;",
 "        if (lstatSync15(file, { throwIfNoEntry: false }) === undefined) {",
 "          renameSync9(temp, file);",

@@ -874,8 +874,8 @@ const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
     } catch (error) {
       const code = (error as { code?: string } | null)?.code
       if (code !== 'EEXIST') {
-        // A volume without hard links cannot link at all; there a free name takes the temp file by rename.
-        if (code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP') throw error
+        // A volume without hard links cannot link at all (Windows reports EPERM); there a free name takes the temp file by rename. A folder that refuses changes refuses the rename too, and the proof stays pending.
+        if (code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EPERM') throw error
         if (lstatSync(file, { throwIfNoEntry: false }) === undefined) { renameSync(temp, file); isWritten = true }
       }
       if (!isWritten && !isQuestionProof(read(file), kind, hash)) { renameSync(temp, file); isWritten = true }
