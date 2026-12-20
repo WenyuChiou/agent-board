@@ -31,11 +31,11 @@ const removeFixture = dir => {
   rmdirSync(dir)
 }
 
-const fixture = (t, { timeout = 4000, testEnv = {}, testSource = '' } = {}) => {
+const fixture = (t, { timeout = 4000, testEnv = {}, testSource = '', name = 'progress.md' } = {}) => {
   const home = mkdtempSync(join(tmpdir(), 'ab-doctor-'))
   t.after(() => removeFixture(home))
   const data = join(home, '.agent-board')
-  const progress = join(data, 'progress.md')
+  const progress = join(data, name)
   const lock = `${progress}.agent-board-lock`
   const script = join(data, 'agent-board.mjs')
   const codex = join(home, '.codex')
@@ -1190,6 +1190,37 @@ test('two --fix runs move an abandoned question gate aside once (#2625)', { time
       return exited
     }))
   }
+})
+
+// #2648: a progress file whose stem holds `.tmp` names its proofs and ledger `<stem>-questions-...`, which read as a temporary
+// file's `.tmp-`. Only the part of a name after the stem says whether it is a leftover.
+test('a question proof of a progress file named with .tmp is not taken for a temporary leftover (#2648)', t => {
+  const f = fixture(t, { name: 'board.tmp.md' })
+  const proof = join(f.data, `board.tmp-questions-retired-${proofHash}.json`)
+  expired(proof, proofText('retired'))
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  assert.equal(readFileSync(proof, 'utf8'), proofText('retired'), 'the proof stays where the question reads it')
+  assert.deepEqual(asides(proof), [])
+})
+
+test('the question ledger of a progress file named with .tmp is not taken for a temporary leftover, and a crashed write beside it still is (#2648)', t => {
+  const f = fixture(t, { name: 'board.tmp.md' })
+  writeFileSync(f.progress, `## Synthetic\n<!-- auto session=a1b2c3d4 agent=codex state=waiting updated=${new Date(Date.now() - 3600000).toISOString()} -->\n### Ship the draft\n- [?] Publish the draft, OK?\n<!-- /auto session=a1b2c3d4 -->\n`)
+  const seeded = f.cli(['--keys', ''])
+  assert.equal(seeded.status, 0, seeded.stderr)
+  const ledger = join(f.data, 'board.tmp-questions.json')
+  const kept = readFileSync(ledger)
+  assert.ok(JSON.parse(kept.toString('utf8')).records.some(record => record.words === 'Publish the draft, OK?'), 'the board wrote the question to its ledger')
+  utimesSync(ledger, old, old)
+  const leftover = join(f.data, `board.tmp-questions.json.${DEAD_PID}.tmp`)
+  expired(leftover, '{"version":1')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
+  assert.deepEqual(readFileSync(ledger), kept, 'the ledger stays as the board wrote it')
+  assert.deepEqual(asides(ledger), [])
+  assert.equal(existsSync(leftover), false)
 })
 
 test('a torn question proof is named and repaired by --fix (#2625)', t => {
