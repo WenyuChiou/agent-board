@@ -85,7 +85,7 @@ import type { TaskRef, View } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
 import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, resolvedQuestionsToRetire, runQuestionsClosed } from '../hooks/questions'
 import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from '../hooks/questions'
-import { sha256 } from '../hooks/sha256'
+import { sha256, useSha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
 import { runMarked } from '../hooks/codex'
@@ -102,6 +102,9 @@ import { fixDoctor, repairSharedLock } from './doctor-fix'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
 import type { DoctorTest, LockRepairContext } from './doctor-fix'
+
+// Node's own SHA-256 gives the same hashes as the module's loop, faster on a task's long notes (#2656).
+useSha256(text => createHash('sha256').update(text, 'utf8').digest('hex'))
 
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}

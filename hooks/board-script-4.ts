@@ -7354,6 +7354,7 @@ export const LINES = [
 "};",
 "",
 "// scripts/board-cli.ts",
+"useSha256((text) => createHash9(\"sha256\").update(text, \"utf8\").digest(\"hex\"));",
 "var BAKED = globalThis.AGENT_BOARD ?? {};",
 "var args = process.argv.slice(2);",
 "var BOOL_FLAGS = new Set([",
