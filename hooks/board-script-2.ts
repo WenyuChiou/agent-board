@@ -8146,7 +8146,7 @@ export const LINES = [
 "      if (request.previous === request.token) {",
 "        if (held.created !== request.created)",
 "          return false;",
-"      } else if (held.created <= now && now - held.created <= 1e4)",
+"      } else if (held.created <= request.created && request.created - held.created <= 1e4)",
 "        return false;",
 "    }",
 "    const current = lstatSync3(file);",

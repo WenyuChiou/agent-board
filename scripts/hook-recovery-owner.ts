@@ -40,8 +40,8 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
       if (held.token !== request.previous) return false
       if (request.previous === request.token) {
         if (held.created !== request.created) return false
-      // Stale: dated ahead of now or older than 10 s (the 8 s job plus 2 s). The holder's pid is never read.
-      } else if (held.created <= now && now - held.created <= 10000) return false
+      // Stale as the hook read it: the takeover carries the hook's clock, so the pass and the hook agree on the same claim.
+      } else if (held.created <= request.created && request.created - held.created <= 10000) return false
     }
     const current = lstatSync(file)
     const checked = Buffer.alloc(2049)
