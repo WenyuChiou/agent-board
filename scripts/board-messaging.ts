@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { type BigIntStats, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
@@ -118,6 +118,22 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // On Windows a virus scanner or indexer can hold a file just written, and a rename onto it then
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
+// The question ledger's temp file is flushed to disk before it is placed, so a power loss cannot leave an empty or partial file
+// under the ledger's name (#2628). A flush that fails throws, and the caller's placing never runs: the old ledger stays. The open
+// waits out the same short holds the rename does (a scanner on Windows), so the ledger is called busy only if it stays busy.
+export const flushFile = (file: string): void => {
+  let fd = -1
+  for (let attempt = 0; fd < 0; attempt++) {
+    try {
+      fd = openSync(file, 'r+')
+    } catch (error) {
+      const wait = RENAME_WAITS_MS[attempt]
+      if (wait === undefined || !['EPERM', 'EBUSY', 'EAGAIN', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+    }
+  }
+  try { fsyncSync(fd) } finally { closeSync(fd) }
+}
 const replaceFile = (from: string, to: string): void => {
   for (let attempt = 0; ; attempt++) {
     try {
