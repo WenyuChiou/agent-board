@@ -664,9 +664,12 @@ test('a proof left pending after a failed write is written whole over the torn c
   world.files.set(FILE, board)
   world.mtime += 1
   await clock.advance(2100)
-  expect(storedQuestion(world, 'Ship it, OK?')).not.toBe(id)
+  const renewed = storedQuestion(world, 'Ship it, OK?')
+  expect(renewed).not.toBe('')
+  expect(renewed).not.toBe(id)
   await ui.press({ key: `${key}::hide` })
-  expect(besideButton(await ui.findAll({ type: 'Box' }), `${key}::hide`)).not.toContain(ZH_TW.pressLedgerFailed)
+  expect(JSON.parse(world.files.get(ANSWERED) ?? '{}').answered).toEqual([renewed])
+  expect(await ui.find({ type: 'Button', key: `${key}::unhide` })).toBeDefined()
   await ui.unmount()
 })
 
