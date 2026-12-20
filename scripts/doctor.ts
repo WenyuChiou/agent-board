@@ -265,9 +265,11 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     }
     const dir = dirname(progress)
     const prefix = basename(progress).replace(/\.md$/i, '')
+    // Only what follows the stem says whether a name is a temporary file: a stem that holds `.tmp` (board.tmp.md) would
+    // otherwise make its ledger and question proofs, `board.tmp-questions-...`, read as leftovers to move away (#2648).
     const temps = [
       ...fs.list(dir).filter(name => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`))
-        .filter(name => /\.(?:board-tmp$|tmp(?:$|-))/.test(name)).map(name => join(dir, name)),
+        .filter(name => /\.(?:board-tmp$|tmp(?:$|-))/.test(name.slice(prefix.length))).map(name => join(dir, name)),
       ...fs.list(join(c.home, '.agent-board')).filter(name => /^hook-errors\.log\.\d+\.tmp$/.test(name)).map(name => join(c.home, '.agent-board', name)),
       ...fs.list(join(dir, 'progress-inbox')).filter(name => name.endsWith('.tmp')).map(name => join(dir, 'progress-inbox', name)),
     ]
