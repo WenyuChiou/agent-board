@@ -14699,10 +14699,59 @@ test('a reply that is a JSON array keeps nothing in the raw fallback and still r
   r2622SameQuestion(f, { ...r2622CodexCase(f), expected: undefined, reply: '["SYNTHETIC-PRIVATE-ITEM","Which one?"]', hidden: ['SYNTHETIC-PRIVATE-ITEM'] })
 }))
 
-test('a question over choices is saved with the line above it and replays the same as the direct path (#2622)', () => fixture(f => {
+const r2622Choices = Array.from({ length: 30 }, (_, index) => `- Option ${String(index).padStart(2, '0')} ${'alpha beta gamma delta epsilon zeta'.repeat(2)}`.slice(0, 52).trimEnd()).join('\n')
+test('a question over choices is saved as the question alone and replays the same as the direct path (#2622)', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
-  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: '- [?] Which one do you want?', reply: 'SYNTHETIC-EARLIER-TEXT\n\nSYNTHETIC-CAPTION line.\nWhich one do you want?\n- red\n- blue', hidden: ['SYNTHETIC-EARLIER-TEXT'], shown: ['SYNTHETIC-CAPTION line.'] })
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: '- [?] Which one do you want?', reply: 'SYNTHETIC-EARLIER-TEXT\n\nSYNTHETIC-CAPTION line.\nWhich one do you want?\n- red\n- blue', hidden: ['SYNTHETIC-EARLIER-TEXT', 'SYNTHETIC-CAPTION', '- red', '- blue'], shown: ['Which one do you want?'] })
 }))
+
+// What the direct reader says for a reply decides what the raw copy keeps: nothing when it asks nothing, and the question alone when it does.
+test('a reply whose only question mark is inside a link keeps nothing in the raw fallback and replays as the direct path does (#2622)', async () => {
+  for (const reply of ['{"text":"See https://example.com/?q=1."}', 'See https://example.com/?q=1.']) await fixture(f => {
+    assert.equal(f.install('--apply').status, 0)
+    r2622SameQuestion(f, { ...r2622CodexCase(f), expected: undefined, reply, hidden: ['example.com', 'See '] })
+  })
+})
+
+test('a reply that ends on a quoted JSON record keeps nothing in the raw fallback and its replay asks nothing (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: undefined, reply: '[WIP] SYNTHETIC-EARLIER-TEXT\n{"summary":"SYNTHETIC-PRIVATE-SUMMARY","question":"Deploy?"}', hidden: ['SYNTHETIC-PRIVATE-SUMMARY', 'SYNTHETIC-EARLIER-TEXT', 'Deploy'] })
+}))
+
+test('a question over a list of choices longer than 1,500 characters replays the same question as the direct path (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const reply = JSON.stringify({ question: `Which one do you want?\n${r2622Choices}` })
+  assert.ok(reply.length > 1500, String(reply.length))
+  r2622SameQuestion(f, { ...r2622CodexCase(f), expected: '- [?] Which one do you want?', reply, hidden: ['Option 07'] })
+}))
+
+// The worker reads the question with the direct reader's own code: its text holds the reader (questionKit) and answers as lastQuestion does.
+test('the worker reads a closing question with the direct reader\'s own code and gives the same answer for every listed reply (#2622)', async () => {
+  const loader = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.startsWith(new URL('../', import.meta.url).href) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) return nextResolve(`${specifier}.ts`, context)
+      return nextResolve(specifier, context)
+    },
+  })
+  const [{ lastQuestion }, { clip }] = await Promise.all([import('../hooks/digest.ts'), import('../hooks/mirror.ts')]).finally(() => loader.deregister())
+  const source = hookWorker('synthetic-home', 'synthetic-script', '')
+  assert.ok(source.includes('questionKit'), 'the worker text embeds the reader')
+  const start = source.indexOf('const questionKit = ') + 'const questionKit = '.length
+  assert.ok(start > 'const questionKit = '.length, 'the worker text names the reader as a constant')
+  let kit
+  for (let end = source.indexOf('\n', start); end !== -1 && kit === undefined; end = source.indexOf('\n', end + 1)) {
+    try { kit = new Function(`return (${source.slice(start, end)})`)() } catch {}
+  }
+  assert.equal(typeof kit, 'function', 'the reader text in the worker is a function')
+  const reader = kit(clip)
+  const replies = [
+    '{"text":"See https://example.com/?q=1."}', 'See https://example.com/?q=1.',
+    '[WIP] earlier words\n{"summary":"x","question":"Deploy?"}', JSON.stringify({ question: `Which one do you want?\n${r2622Choices}` }),
+    'Earlier words.\n\nWhich one do you want?\n- red\n- blue', JSON.stringify({ summary: 'private', question: 'Keep this choice?' }),
+    '["private","Which one?"]', `[WIP] ${'filler words '.repeat(200)}\n\nKeep this choice?`, 'Earlier words.\n\nKeep this choice?', 'All done.',
+  ]
+  for (const reply of replies) assert.equal(reader.lastQuestion(reply), lastQuestion(reply), reply.slice(0, 60))
+})
 
 // The board script's own queued copy is stopped mid-write, so only its .tmp is left under the queue id: the worker, which
 // finds no copy under that id, saves one raw copy, and it keeps the question.
@@ -15517,6 +15566,66 @@ require('node:module').syncBuiltinESMExports()
     }
   })
 })
+
+// A hook counts the board's queue by reading entries only when the folder lists enough of them to be full; the count never runs before
+// the hook's own event is saved or before replay (#2622).
+test('a hook with another board\'s backlog saves its own event before it reads any queued file (#2622)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  const other = join(f.home, 'other-board', 'progress.md')
+  const queued = JSON.stringify({ version: 1, progress: other, mode: '--codex-event', agent: 'codex', session: 'r2622-other-board-session', now: new Date().toISOString(), isBoardPrompt: false, isPrompt: false, payload: { session_id: 'r2622-other-board-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
+  f.save(join(f.root, 'pending', '001.json'), queued)
+  f.save(join(f.root, 'pending', '002.json'), queued)
+  const seen = join(f.home, 'r2622-read-order')
+  const preload = join(f.home, 'r2622-read-order.cjs')
+  f.save(preload, `const fs = require('node:fs')
+const path = require('node:path')
+const { performance } = require('node:perf_hooks')
+let now = 0
+Object.defineProperty(performance, 'now', { value: () => now })
+const read = fs.readFileSync
+const pending = ${JSON.stringify(join(f.root, 'pending'))}
+fs.readFileSync = (file, ...args) => {
+  if (typeof file === 'string' && path.dirname(file) === pending && file.endsWith('.json')) {
+    now = 2500
+    if (!fs.existsSync(${JSON.stringify(seen)})) fs.writeFileSync(${JSON.stringify(seen)}, fs.readdirSync(pending).some(name => !['001.json', '002.json'].includes(name) && name.endsWith('.json')) ? 'saved first' : 'read first')
+  }
+  return read(file, ...args)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = f.command(['--codex-event'], { session_id: 'r2622-own-session', hook_event_name: 'SessionStart' }, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(existsSync(seen) ? readFileSync(seen, 'utf8') : 'no pending file was read', 'saved first')
+  assert.ok(pendingFiles(f).includes('001.json') && pendingFiles(f).includes('002.json'), 'the other board\'s entries are untouched')
+}))
+
+test('a hook reads no queued file to clear a full-queue mark that is not there (#2622)', { timeout: 40000 }, () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: 'r2622-own-session' }).status, 0)
+  const other = join(f.home, 'other-board', 'progress.md')
+  r2622Seed(f, 300, { progress: other, id: 'r2622-other-board-session' })
+  assert.equal(pendingFiles(f).length, 300)
+  const reads = join(f.home, 'r2622-reads.json')
+  const preload = join(f.home, 'r2622-count-reads.cjs')
+  f.save(preload, `const fs = require('node:fs')
+const path = require('node:path')
+const read = fs.readFileSync
+const pending = ${JSON.stringify(join(f.root, 'pending'))}
+const counts = {}
+fs.readFileSync = (file, ...args) => {
+  if (typeof file === 'string' && path.dirname(file) === pending && file.endsWith('.json')) counts[path.basename(file)] = (counts[path.basename(file)] ?? 0) + 1
+  return read(file, ...args)
+}
+process.on('exit', () => fs.writeFileSync(${JSON.stringify(reads)}, JSON.stringify(counts)))
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = f.command(['--codex-event'], { session_id: 'r2622-own-session', hook_event_name: 'Stop', turn_id: 'turn-1' }, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+  assert.equal(result.status, 0, result.stderr)
+  const counts = JSON.parse(readFileSync(reads, 'utf8'))
+  assert.ok(Math.max(0, ...Object.values(counts)) <= 1, `a queued file was read more than once: ${JSON.stringify(Object.entries(counts).filter(([, count]) => count > 1).slice(0, 3))}`)
+  assert.ok(r2622Record(f, 'codex', 'r2622-own-session').events.includes('Stop:turn-1'), 'the own event is applied')
+}))
 
 test('queued status events use their start time and reject invalid timestamps', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
