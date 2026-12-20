@@ -1853,8 +1853,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             if (ownership === 'coalesced') return
           }
           // Interrupted queue writes are disposable only after active writers have had time to finish.
-          // A replayed entry's tombstone (.done) is the reporter that queued it learning the event was applied; one older than a minute has no reporter left (#2623).
-          if (existsSync(pending)) for (const name of readdirSync(pending).filter(name => name.endsWith('.tmp') || name.endsWith('.done'))) {
+          if (existsSync(pending)) for (const name of readdirSync(pending).filter(name => name.endsWith('.tmp'))) {
             checkDeadline()
             const file = join(pending, name)
             // Best effort: a temporary file a scanner holds open must not fail the hook and lose its event.
@@ -1897,8 +1896,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             // Two boards sharing one data folder can both drop the same entry.
             let isRemoved = false
             try {
-              if (name.endsWith('.raw.json')) unlinkSync(file)
-              else renameSync(file, file.replace(/\.json$/, '.done'))
+              unlinkSync(file)
               isRemoved = true
             } catch (error) {
               if ((error as { code?: string }).code !== 'ENOENT') throw error

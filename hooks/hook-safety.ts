@@ -391,15 +391,8 @@ const run = async () => {
       if (isReport || isPlan || isWait) return fail('REPORTER_TIMEOUT')
       const pending = path.join(${dataRoot === undefined ? `path.dirname(${JSON.stringify(script)})` : JSON.stringify(dataRoot)}, 'pending')
       fs.mkdirSync(pending, { recursive: true, mode: 0o700 })
-      const ownCopy = queueId === undefined ? undefined : path.join(pending, String(started).padStart(15, '0') + '-' + queueId)
-      if (ownCopy !== undefined && fs.existsSync(ownCopy + '.json')) {
+      if (queueId !== undefined && fs.existsSync(path.join(pending, String(started).padStart(15, '0') + '-' + queueId + '.json'))) {
         requestRecovery()
-        if (failure) hookError(failure)
-        return fail('REPORTER_QUEUED')
-      }
-      // A pass that replayed the reporter's copy left its tombstone: the event is applied, so this worker saves nothing (#2623).
-      if (ownCopy !== undefined && fs.existsSync(ownCopy + '.done')) {
-        try { fs.unlinkSync(ownCopy + '.done') } catch {}
         if (failure) hookError(failure)
         return fail('REPORTER_QUEUED')
       }

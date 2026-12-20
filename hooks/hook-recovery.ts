@@ -11,15 +11,10 @@ const recoveryName = () => {
   return path.join(recoveryRoot, 'hook-recovery-' + createHash('sha256').update(process.platform === 'win32' ? normalized.toLowerCase() : normalized).digest('hex') + '.json')
 }
 const isRecoveryOwner = owner => owner !== null && typeof owner === 'object' && owner.version === 1 && Number.isSafeInteger(owner.pid) && owner.pid > 0 && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token) && Number.isSafeInteger(owner.created) && owner.created >= 0
-// The one rule (#2623): a hook skips a launch only for a live holder, one that is alive, made no later than now and at most 10 s ago
-// (the 8 s job plus 2 s). Torn, invalid, dead, older or dated ahead: stale, and taken over. scripts/hook-recovery-owner.ts has the same rule.
-const isLiveHolder = (pid, created, now) => {
-  if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(created) || created > now || now - created > 10000) return false
-  try { process.kill(pid, 0); return true } catch (error) {
-    if (error.code === 'ESRCH') return false
-    throw Error('RECOVERY_OWNER_UNVERIFIED')
-  }
-}
+// The one rule (#2623): outside the board lock a claim is only created or removed by its own token. A hook starts no helper while
+// it reads a claim that parses, is not dated ahead and is at most 10 s old (the 8 s job plus 2 s). The holder's pid is never read.
+// Torn, invalid, dated ahead or older: stale, and replaced only by a helper's pass under the board lock (scripts/hook-recovery-owner.ts).
+const isYoung = (created, now) => created <= now && now - created <= 10000
 // A claim that is cut short or fails its field checks is not read as a claim: it comes back as unreadable with a fingerprint of its
 // bytes, which names exactly this file to the takeover that replaces it. A claim with a second name is refused, unless that name is
 // the one its own writer made and left behind.
@@ -84,64 +79,41 @@ const publishRecord = (file, text, tag) => {
   }
 }
 const newToken = () => randomUUID().replaceAll('-', '')
-const replaceRecord = (file, text) => {
-  const temporary = file + '.' + process.pid + '.' + newToken() + '.tmp'
-  try { fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, file) }
-  finally { try { fs.unlinkSync(temporary) } catch {} }
-}
-const readStamp = file => { try { const stamp = JSON.parse(fs.readFileSync(file, 'utf8')); return stamp !== null && typeof stamp === 'object' ? stamp : null } catch { return null } }
-// Starts the helper, then makes the record it holds name the helper: until then the record names a worker that is about to end.
-// A helper that cannot start leaves no claim and no stamp, whether spawn throws at once or reports the failure later.
-const launchRecovery = (file, token, previous, created, idle, stamp) => {
+// Starts the helper. A helper that cannot start leaves no claim behind, whether spawn throws at once or reports the failure later.
+const launchRecovery = (file, token, previous, created) => {
   const failed = () => {
-    if (stamp) { try { fs.unlinkSync(stamp) } catch {} }
     try { releaseRecovery(file, token) } catch {}
     hookError('HOOK_RECOVERY_NEEDED')
   }
   let child
-  try { child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--recover-pending', '--recovery-token', token, '--recovery-previous', previous, '--recovery-created', String(created), '--recovery-idle', String(idle), '--progress-file', recoveryProgress, '--agent', safeAgent], { detached: true, stdio: 'ignore', windowsHide: true }) } catch { return failed() }
+  try { child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--recover-pending', '--recovery-token', token, '--recovery-previous', previous, '--recovery-created', String(created), '--progress-file', recoveryProgress, '--agent', safeAgent], { detached: true, stdio: 'ignore', windowsHide: true }) } catch { return failed() }
   child.once('error', failed)
   if (!Number.isSafeInteger(child.pid)) return failed()
   child.unref()
-  try {
-    if (stamp) replaceRecord(stamp, JSON.stringify({ pid: child.pid, created }))
-    const owner = readRecoveryClaim(file)
-    if (owner?.token === token) replaceRecord(file, claimText(child.pid, token, owner.created))
-  } catch {}
 }
 const requestRecovery = () => {
-  let file, token, stamp
+  let file, token
   try {
     file = recoveryName()
     fs.mkdirSync(recoveryRoot, { recursive: true, mode: 0o700 })
     const created = Date.now()
     token = newToken()
-    if (publishRecord(file, claimText(process.pid, token, created), token)) return launchRecovery(file, token, token, created, 0)
+    if (publishRecord(file, claimText(process.pid, token, created), token)) return launchRecovery(file, token, token, created)
     token = undefined
     let owner = readRecoveryClaim(file)
     if (owner === null) {
       token = newToken()
-      if (publishRecord(file, claimText(process.pid, token, created), token)) return launchRecovery(file, token, token, created, 0)
+      if (publishRecord(file, claimText(process.pid, token, created), token)) return launchRecovery(file, token, token, created)
       token = undefined
       owner = readRecoveryClaim(file)
       if (owner === null) return
     }
-    if (!owner.unreadable && isLiveHolder(owner.pid, owner.created, created)) return
-    // Hooks that find the same stale claim each want to replace it: the one that creates the stamp for it starts the takeover.
-    const previous = owner.unreadable ? owner.fingerprint : owner.token
-    stamp = file + '.over.' + previous
-    if (!publishRecord(stamp, JSON.stringify({ pid: process.pid, created }), newToken())) {
-      const held = readStamp(stamp)
-      stamp = undefined
-      if (held !== null && isLiveHolder(held.pid, held.created, created)) return
-    }
-    const successor = newToken()
-    const ownStamp = stamp
-    stamp = undefined
-    launchRecovery(file, successor, previous, created, 0, ownStamp)
+    // The clock is read after the file, so a claim made a moment ago is never read as dated ahead.
+    if (!owner.unreadable && isYoung(owner.created, Date.now())) return
+    // A stale claim: start a helper that asks for it under the board lock. Several hooks may each start one; one is told it owns the claim.
+    launchRecovery(file, newToken(), owner.unreadable ? owner.fingerprint : owner.token, created)
   } catch {
     if (file && token) { try { releaseRecovery(file, token) } catch {} }
-    if (stamp) { try { fs.unlinkSync(stamp) } catch {} }
     hookError('HOOK_RECOVERY_NEEDED')
   }
 }
@@ -181,61 +153,41 @@ const recoverPending = () => {
     }
     // A pause never runs the job past its end: a pass needs 0.4 s.
     const pauseFor = ms => { const left = Math.min(ms, deadline - Date.now() - 400); if (left > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left) }
-    let replayed = 0, busy = 0, pause = 50
-    // Jobs in a row that replayed nothing: a queue that cannot be replayed ends the chain at three.
-    const idle = Number(value('--recovery-idle') ?? 0)
-    const nextIdle = () => replayed === 0 ? (Number.isSafeInteger(idle) ? idle : 0) + 1 : 0
-    // With under 400 ms left and an event waiting, the claim goes to a successor without being released.
-    const handOver = () => {
-      const at = Date.now(), successor = newToken(), after = nextIdle()
-      if (after >= 3) return false
-      replaceRecord(file, claimText(process.pid, successor, at))
-      token = undefined
-      launchRecovery(file, successor, successor, at, after)
-      return true
-    }
+    // A pass that replays nothing while work is left (the board is held, or progress.md cannot be written) counts toward three in a row.
+    let stuck = 0, pause = 50
     for (;;) {
-      if (deadline - Date.now() < 400) {
-        if (hasQueued() && handOver()) return
-        break
-      }
+      const available = deadline - Date.now()
+      if (available < 400) break
       // A pass bounds its own work to 1.8 s from when it starts (scripts/codex-local.ts), so it gets the job's
       // deadline, not a time counted from this spawn: on a loaded computer the start alone can take longer
       // than that, and the pass then timed out before it read the queue (#626).
       const result = spawnSync(process.execPath, [${JSON.stringify(script)}, '--recover-hooks', '--home', ${JSON.stringify(home)}, '--data-dir', recoveryRoot, '--progress-file', recoveryProgress, '--hook-deadline', String(deadline - 200), '--recovery-owner-token', token, '--recovery-previous-token', previous, '--recovery-owner-pid', String(process.pid), '--recovery-owner-created', String(created)], {
-        input: '', encoding: 'utf8', windowsHide: true, timeout: deadline - Date.now(), killSignal: 'SIGKILL', maxBuffer: 65536,
+        input: '', encoding: 'utf8', windowsHide: true, timeout: available, killSignal: 'SIGKILL', maxBuffer: 65536,
       })
       let outcome
       try { if (!result.error && result.status === 0 && !result.signal) outcome = JSON.parse(result.stdout) } catch {}
       if (outcome?.recoveryVersion !== 1 || !Number.isSafeInteger(outcome.processed) || outcome.processed < 0 || !Number.isSafeInteger(outcome.pending) || outcome.pending < 0) throw Error('RECOVERY_FAILED')
       if (outcome.owner === 'coalesced') return
-      if (outcome.owner === 'busy') {
-        // Another writer holds the board: three busy passes in a row end the job, with a growing pause between them.
-        busy += 1
-        if (busy >= 3) break
+      if (outcome.owner !== 'busy' && outcome.owner !== 'owned') throw Error('RECOVERY_OWNERSHIP')
+      if (outcome.owner === 'owned') previous = token
+      if (outcome.owner === 'busy' || outcome.processed === 0 && outcome.pending > 0) {
+        stuck += 1
+        if (stuck >= 3) break
         pauseFor(pause)
         pause *= 2
         continue
       }
-      if (outcome.owner !== 'owned') throw Error('RECOVERY_OWNERSHIP')
-      busy = 0
-      previous = token
-      replayed += outcome.processed
+      stuck = 0
       if (outcome.pending > 0) continue
-      // Drained: stay a moment with the claim held, so a hook that comes in it starts nothing and its event is read next.
-      pauseFor(1000)
-      if (hasQueued()) continue
       releaseRecovery(file, token)
       token = undefined
+      // An arrival while the claim was held must not wait for another prompt.
       if (!hasQueued()) return
-      // An event came in as the claim went: take the claim again if a pass still fits, else pass it on at once.
-      const at = Date.now(), again = newToken(), isRoomy = deadline - at >= 400
-      if (!publishRecord(file, claimText(process.pid, again, isRoomy ? created : at), again)) return
-      if (isRoomy) { token = again; previous = again; continue }
-      const after = nextIdle()
-      if (after >= 3) { try { releaseRecovery(file, again) } catch {} ; break }
-      launchRecovery(file, again, again, at, after)
-      return
+      // With 400 ms or more left the claim is taken again; with less, the event starts a new job as any hook's would.
+      if (deadline - Date.now() < 400) return requestRecovery()
+      token = newToken()
+      if (!publishRecord(file, claimText(process.pid, token, created), token)) { token = undefined; return }
+      previous = token
     }
     hookError('HOOK_RECOVERY_NEEDED')
   } catch { hookError('HOOK_RECOVERY_NEEDED') }
