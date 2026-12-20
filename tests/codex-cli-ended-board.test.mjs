@@ -252,3 +252,75 @@ test('codex-cli-ended: a thread archived or deleted after its connection registe
     if (status === 200) await isStopped
   }
 }))
+
+// One snapshot, one listing (#2626): each connection used to ask the listing again, which reads the progress file and the
+// session files, so a board holding its limit of resume connections did that work once per connection at every request.
+const MANY = Array.from({ length: 100 }, (_, n) => `00000000-0000-4000-8000-${String(n + 1).padStart(12, '0')}`)
+const manyBoard = async world => {
+  for (const id of MANY) { world.row(id, 'idle', { mark: false }); world.history(id) }
+  const d = mockDaemon(world.dir, 'many')
+  const file = `${d.file}.program.mjs`
+  const helper = name => JSON.stringify(new URL(`./helpers/${name}`, import.meta.url).href)
+  writeFileSync(file, `process.env.CODEX_MOCK_CONFIG = ${JSON.stringify(d.file)}\nawait import(process.argv[2] === 'exec' ? ${helper('codex-exec-stub.mjs')} : ${helper('codex-daemon-mock.mjs')})\n`)
+  const lists = world.lists()
+  const messages = mkdtempSync(join(world.dir, 'messages-'))
+  let stopped, counted = 0, isListed = false
+  const isStopped = new Promise(ok => { stopped = ok })
+  const address = await new Promise((resolve, reject) => startServer({
+    port: 0, messagesDirectory: messages, routes: ROUTES, s: EN, ping: {}, addressFile: join(messages, 'address.json'),
+    view: () => world.view(), pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+    paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0, open: async () => true, journal: () => undefined,
+    // The receiver's own look every few seconds reads nothing until the test lets it.
+    codex: { threads: () => [], executable: file, unloadMs: 400, clients: async () => [], appSessions: () => [], cliSessions: withEnded => { counted += 1; return isListed ? lists.cli(withEnded) : [] } },
+    onReady: url => { resolve(url); return true }, onListenError: reject, onStop: () => stopped(),
+  }))
+  const url = new URL(address)
+  const call = async (path, body) => {
+    const response = await fetch(new URL(path, url.origin), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) })
+    return { status: response.status, body: await response.json() }
+  }
+  const close = async () => { const { status } = await call('/api/close', {}).catch(() => ({ status: 0 })); if (status === 200) await isStopped }
+  return { call, close, lists: () => counted, list: on => { isListed = on } }
+}
+const register = (call, session) => call('/api/messages/register', { agent: 'codex', session, surface: CLI, turn: 'session', scope: 'session' })
+
+test('codex-cli-ended: the board lists the resumable sessions once for a snapshot of 100 resume connections (#2626)', { timeout: 60_000 }, () => withWorld(async world => {
+  const board = await manyBoard(world)
+  try {
+    for (const id of MANY) assert.equal((await register(board.call, id)).status, 200, id)
+    board.list(true)
+    // The receiver's own look can fall inside one request, so the smallest of three requests is the one that counts.
+    const targets = [], snapshots = []
+    for (let n = 0; n < 3; n += 1) {
+      const before = board.lists()
+      const { body } = await board.call('/api/messages/targets', {})
+      targets.push(board.lists() - before)
+      assert.equal(body.connections.length, 100, 'every connection is still offered')
+    }
+    for (let n = 0; n < 3; n += 1) {
+      const before = board.lists()
+      const { body } = await board.call('/api/board')
+      snapshots.push(board.lists() - before)
+      assert.equal(body.messaging.connections.length, 100, 'the snapshot offers every connection')
+    }
+    assert.equal(Math.min(...targets), 1, `the send view's listings per request: ${targets}`)
+    assert.equal(Math.min(...snapshots), 1, `the board snapshot's listings per request: ${snapshots}`)
+  } finally { await board.close() }
+}))
+
+// What a person saw when the page was drawn does not decide the send: the send looks at the listing again (#2626).
+test('codex-cli-ended: a session archived after the page showed its connection is refused by the send (#2626)', { timeout: 60_000 }, () => withWorld(async world => {
+  const board = await manyBoard(world)
+  try {
+    const [first] = MANY
+    const { body: conn } = await register(board.call, first)
+    board.list(true)
+    const shown = (await board.call('/api/messages/targets', {})).body.connections
+    assert.equal(shown.some(one => one.id === conn.id), true, 'shown before the archive')
+    world.archive(first)
+    const sent = await board.call('/api/messages/send', { id: 'AB-2626-GONE', target: conn.id, turn: 'session', text: 'Never queued.' })
+    assert.notEqual(sent.status, 200)
+    assert.equal((await board.call('/api/messages/targets', {})).body.connections.some(one => one.id === conn.id), false, 'no longer offered')
+    assert.equal((await board.call('/api/board')).body.messaging.messages.some(one => one.id === 'AB-2626-GONE'), false, 'nothing queued')
+  } finally { await board.close() }
+}))

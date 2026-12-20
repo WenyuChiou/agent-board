@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { type BigIntStats, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
@@ -118,6 +118,22 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // On Windows a virus scanner or indexer can hold a file just written, and a rename onto it then
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
+// The question ledger's temp file is flushed to disk before it is placed, so a power loss cannot leave an empty or partial file
+// under the ledger's name (#2628). A flush that fails throws, and the caller's placing never runs: the old ledger stays. The open
+// waits out the same short holds the rename does (a scanner on Windows), so the ledger is called busy only if it stays busy.
+export const flushFile = (file: string): void => {
+  let fd = -1
+  for (let attempt = 0; fd < 0; attempt++) {
+    try {
+      fd = openSync(file, 'r+')
+    } catch (error) {
+      const wait = RENAME_WAITS_MS[attempt]
+      if (wait === undefined || !['EPERM', 'EBUSY', 'EAGAIN', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+    }
+  }
+  try { fsyncSync(fd) } finally { closeSync(fd) }
+}
 const replaceFile = (from: string, to: string): void => {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -155,10 +171,11 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // turnsOfSession: an Antigravity conversation's turn log, read fresh at each wake call; none holds every wake.
 // clock: the monotonic milliseconds the wake's idle wait runs on (#1890), this process's own unless a test passes one.
 // reportedAt: when the session last reported, -1 for never (one answer per question, #1843).
-// isOffered: whether the receiver behind a connection can still take a message now, looked up at the moment of asking (#2037: a
-// closed Codex terminal window archived or deleted since its receiver last looked). A connection it says no to is not offered to
-// a card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; isOffered?: (connection: { agent: string; session: string; surface: string }) => boolean }
+// offering: starts one look at which receivers can still take a message, at the moment of asking (#2037: a closed Codex terminal
+// window archived or deleted since its receiver last looked), and returns the answer for each connection. One look serves one
+// snapshot, send view or send, and is not kept: the next asks again (#2626). A connection it says no to is not offered to a
+// card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; offering?: () => (connection: { agent: string; session: string; surface: string }) => boolean }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -277,7 +294,19 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
   let state: MessageState = { messages: [] }
   const connections = new Map<string, Live>()
-  const offered = (): Live[] => [...connections.values()].filter(one => gate?.isOffered === undefined || gate.isOffered(one))
+  const offered = (): Live[] => {
+    const isOffered = gate?.offering?.()
+    return [...connections.values()].filter(one => isOffered === undefined || isOffered(one))
+  }
+  // The store's list of live automatic receivers (#2634): an id goes on with the save that rebinds its messages, and off with the save
+  // that settles them, so a start after any end of the board keeps what they left. An empty list is not stored.
+  const withReceiver = (from: MessageState, id: string, isOn: boolean): MessageState => {
+    const listed = from.receivers ?? []
+    if (listed.includes(id) === isOn) return from
+    const { receivers: _receivers, ...rest } = from
+    const next = isOn ? [...listed, id] : listed.filter(one => one !== id)
+    return next.length === 0 ? rest : { ...rest, receivers: next }
+  }
   // Whether what this connection leaves queued stays queued: only an automatic receiver's, unless its session ended.
   const keepsLeft = (one: Live, isEnded = false): boolean => one.keepsQueued === true && !isEnded
   const expectations = new Map<string, SessionExpectation>()
@@ -360,10 +389,15 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       state = expireMailboxes(state, Date.now())
       // A message an automatic receiver left queued keeps its stamp across a restart of the hub; expire() refuses it on time.
       // A lapsed mailbox's queued message stays queued for its session's return, with no time limit (#1432).
+      // The ids the store recorded as live automatic receivers were cut off with the board: what they left is kept like a goodbye's: a queued
+      // message with no stamp is stamped with this start, and one that has a stamp keeps it, so a restart never restarts its 10 minutes (#2634).
+      const recorded = state.receivers ?? []
       for (const id of new Set(state.messages.map(one => one.target))) {
         const isLapsed = isMailboxTarget(id) && state.messages.some(one => one.target === id && one.status === 'queued' && one.lapsedAt !== undefined)
-        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), isLapsed ? 'lapsed' : state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
+        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), isLapsed ? 'lapsed' : recorded.includes(id) || state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
       }
+      const { receivers: _recorded, ...cleared } = state
+      state = cleared
       // Persist reconciliation even if a server closes before a browser polls it again.
       const next = state
       state = { messages: [] }
@@ -376,7 +410,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   // A connection goes only once its messages' new states are on disk.
   const expire = (now: number): void => {
     const gone = [...connections.values()].filter(one => one.expires <= now)
-    let next = gone.reduce((sum, one) => disconnectMessages(sum, one.id, now, keepsLeft(one)), state)
+    let next = gone.reduce((sum, one) => withReceiver(disconnectMessages(sum, one.id, now, keepsLeft(one)), one.id, false), state)
     // A message left queued is refused LEFT_MS after the stamp it carries. A later automatic receiver took over (and
     // unstamped) what it could; a save that failed here is tried again at the next request, which comes through here.
     for (const id of new Set(next.messages.filter(one => one.status === 'queued' && one.leftAt !== undefined && now - one.leftAt >= LEFT_MS).map(one => one.target))) next = disconnectMessages(next, id, now)
@@ -570,7 +604,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         if (previous) {
           if (typeof body.secret !== 'string' || !same(previous.secret, body.secret)) throw new Error('CONNECTOR_NOT_CONNECTED')
           if (previous.agent !== agent || previous.session !== session) throw new Error('REPLACE_MISMATCH')
-          save(disconnectMessages(state, previous.id, now, keepsLeft(previous)), now)
+          save(withReceiver(disconnectMessages(state, previous.id, now, keepsLeft(previous)), previous.id, false), now)
           connections.delete(previous.id)
         }
         if (connections.size >= 100) throw new Error('CONNECTION_LIMIT')
@@ -582,7 +616,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         for (const live of matches) connections.set(live.id, { ...live, contested: true })
         const one: Live = { id: randomBytes(16).toString('hex'), secret: randomBytes(24).toString('base64url'), agent, session, surface, turn, scope, origin, expires: now + LEASE_MS, contested: matches.length > 0, ...(body.unclaimed === true ? { keepsQueued: true } : {}), ...(body.marksStart === true ? { marksStart: true } : {}) }
         // It takes over what an earlier automatic receiver of this session left queued, before it can be polled.
-        if (one.keepsQueued === true) save(rebindMessages(state, one, id => connections.has(id)), now)
+        // Its id goes on the list in this save, before the connection exists: a save that fails leaves no connection (#2634).
+        if (one.keepsQueued === true) save(withReceiver(rebindMessages(state, one, id => connections.has(id)), one.id, true), now)
         connections.set(one.id, one)
         return { ...one, leaseMs: LEASE_MS }
       }
@@ -669,7 +704,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       if (action === 'disconnect') {
         // ended: the receiver read its session as ended, so what it leaves queued is refused as before.
         if (body.ended !== undefined && typeof body.ended !== 'boolean') throw new Error('INVALID_CONNECTION_REQUEST')
-        save(disconnectMessages(state, one.id, now, keepsLeft(one, body.ended === true)), now)
+        save(withReceiver(disconnectMessages(state, one.id, now, keepsLeft(one, body.ended === true)), one.id, false), now)
         connections.delete(one.id)
         return { ok: true }
       }

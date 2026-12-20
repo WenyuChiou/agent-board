@@ -3441,6 +3441,22 @@ test('the local page renders the approvals switch toggle with role switch and wi
   assert.equal(toggle.getAttribute('aria-checked'), 'false')
 })
 
+test('a version-check switch answer that is cut off shows the failure and leaves the switch as it was (#1819)', async () => {
+  const dom = await approvalPageDom({
+    html: servePage(EN, 'synthetic', false),
+    approvals: undefined,
+    // The board answered 200 and the page could not read the body: it has no way to know what was switched.
+    post: req => req.path === '/api/version-check/switch' ? { ok: true, status: 200, json: async () => { throw new Error('cut off') } } : { ok: true, status: 200, json: async () => ({}) },
+  })
+  const toggle = dom.node('settings-version-check-toggle')
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  toggle.click()
+  await dom.redraw(undefined)
+  assert.equal(dom.requests.some(req => req.path === '/api/version-check/switch' && req.body.enabled === false), true, 'the press reached the switch route')
+  assert.equal(toggle.getAttribute('aria-checked'), 'true', 'the switch still shows what it showed')
+  assert.equal(dom.node('settings-result').textContent, EN.versionSwitchFailed)
+})
+
 test('the network page omits the approvals switch setting while the local page renders it', () => {
   const localHtml = servePage(EN, 'synthetic', false)
   const lanHtml = servePage(EN, 'synthetic', true)

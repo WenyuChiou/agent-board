@@ -33,8 +33,9 @@ import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, und
 import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
-import { boardVersion, startServer } from './board-serve'
-import { moveLockAside, readQueuedMessaging } from './board-messaging'
+import { boardVersion, startServer, updateLineFor } from './board-serve'
+import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
+import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
@@ -110,7 +111,7 @@ const BOOL_FLAGS = new Set([
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '--version-check', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -751,6 +752,11 @@ const pendingQuestionCaptures = new Map<string, QuestionCapture>()
 // ~2 ms here and ~50 ms there.
 const QUESTION_CAPTURE_FLUSH_PER_TICK = 5
 const QUESTION_CAPTURE_LOCK_RETRY_MS = 100
+// A lock that stays busy is asked again after twice the last wait, up to this one, so a page whose lock is stuck does
+// not wake ten times a second for as long as it lives (#2625). Kept small: a queued capture can be the only copy of a
+// record a stale replay dropped (#921). A tick that lands a file, or an empty queue, starts the wait over.
+const QUESTION_CAPTURE_LOCK_RETRY_MAX_MS = 2000
+let questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
 let questionCaptureFlushScheduled = false
 let questionCaptureRetryTimer: ReturnType<typeof setTimeout> | null = null
 let loggedCaptureLockBusy = false
@@ -761,10 +767,12 @@ const clearQuestionCaptureRetry = (): void => {
 }
 const scheduleQuestionCaptureRetry = (): void => {
   if (questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
+  const wait = questionCaptureRetryMs
+  questionCaptureRetryMs = Math.min(wait * 2, QUESTION_CAPTURE_LOCK_RETRY_MAX_MS)
   const timer = setTimeout(() => {
     questionCaptureRetryTimer = null
     flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
-  }, QUESTION_CAPTURE_LOCK_RETRY_MS)
+  }, wait)
   timer.unref()
   questionCaptureRetryTimer = timer
 }
@@ -803,7 +811,8 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let landed = 0
   let hitLockBusy = false
   const bounds = isBackground ? { waitMs: 0 } : {}
-  for (const [key, capture] of [...pendingQuestionCaptures]) {
+  // The queue is walked in place: a blocked tick reads its first entry and stops, so it never copies a queue of hundreds (#2625).
+  for (const [key, capture] of pendingQuestionCaptures) {
     if (attempted >= budget) break
     attempted += 1
     try {
@@ -824,6 +833,7 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
     pendingQuestionCaptures.delete(key)
     landed += 1
   }
+  if (landed > 0 || pendingQuestionCaptures.size === 0) questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
   if (pendingQuestionCaptures.size === 0) {
     clearQuestionCaptureRetry()
     loggedCaptureLockBusy = false
@@ -848,16 +858,34 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
 const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
-  const text = questionProofJson(kind, hash)
+  // The proof is finished in a temporary file and linked onto its name, which never replaces a file already there, so
+  // no reader sees half a proof. A name that is taken holds a whole proof, which stays as it is, or a copy a crash cut
+  // short, which the finished one replaces (#2625). The caller holds the question files lock. A refused link is not
+  // sent to the move program: the proof stays pending and the next view tries again. The temp name ends in .tmp and
+  // is shorter than the proof's, so no proof or capture reader takes it for a file of its own.
   let isWritten = false
+  const temp = `${path.replace(/\.md$/i, '')}-questions-proof.${process.pid}-${randomUUID()}.tmp`
   try {
-    const fd = openSync(file, 'wx', 0o600)
-    try { writeFileSync(fd, text) } finally { closeSync(fd) }
-    writes += 1
-    isWritten = true
+    const fd = openSync(temp, 'wx', 0o600)
+    try { writeFileSync(fd, questionProofJson(kind, hash)) } finally { closeSync(fd) }
+    try {
+      linkSync(temp, file)
+      isWritten = true
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code
+      if (code !== 'EEXIST') {
+        // A volume without hard links cannot link at all (Windows reports EPERM); there a free name takes the temp file by rename. A folder that refuses changes refuses the rename too, and the proof stays pending.
+        if (code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EPERM') throw error
+        if (lstatSync(file, { throwIfNoEntry: false }) === undefined) { renameSync(temp, file); isWritten = true }
+      }
+      if (!isWritten && !isQuestionProof(read(file), kind, hash)) { renameSync(temp, file); isWritten = true }
+    }
+    if (isWritten) writes += 1
   } catch (error) {
-    if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
+    try { unlinkSync(temp) } catch {}
+    throw fileError(file, error)
   }
+  try { unlinkSync(temp) } catch {}
   const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })
   rememberOwnWrite(file, stamp)
@@ -1157,12 +1185,12 @@ const barStyleNow = (): BarStyle => barStyleOf(settingsNow())
 // file exists but does not read as a JSON object, 'unsafe' when it is a link or a non-regular file: it is
 // left as it is either way. A read or write error throws.
 type SaveResult = ReturnType<typeof updateSettings>
-const saveSettings = (patch: Record<string, unknown>): SaveResult => {
+const saveSettings = (patch: Record<string, unknown>, isBlankRefused = false): SaveResult => {
   const file = settingsPath(path)
   // The change is worked out from the file as it is when written, so a save made meanwhile is kept (#1276).
   // A failed read or write names the file on the page.
   let saved: ReturnType<typeof updateSettings>
-  try { saved = updateSettings(file, text => withBoardSettings(text, patch)) } catch (error) { throw fileError(file, error) }
+  try { saved = updateSettings(file, text => withBoardSettings(text, patch, isBlankRefused)) } catch (error) { throw fileError(file, error) }
   if (saved.result === 'ok') settingsKept = { text: saved.text ?? null, at: Date.now() }
   return saved
 }
@@ -1354,6 +1382,12 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       isOwned = true
       closeSync(fd)
       writeFileSync(temp, after)
+      // The ledger is flushed before it is placed, so a power loss cannot leave an empty or partial file under its name;
+      // a flush that fails leaves the old ledger as it is (#2628). progress.md is not flushed. It comes before the
+      // chmod, since a read-only mode would refuse the flush's own open. Not in the page server (`--serve-child`, the
+      // only process that runs startServer): it answers every message on this event loop, and a flush there would hold
+      // them all while the disk answers; its ledger write stays as main's until #2628 flushes it off the loop.
+      if (isLedger && !args.includes('--serve-child')) flushFile(temp)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
@@ -2603,6 +2637,14 @@ const runtimeAddressFolder = (): string => {
   return runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
 }
 
+// The one line the daily check leaves for the terminal board (#1819): it only reads what the page server kept and never asks npm.
+const updateLine = (): string => {
+  try {
+    const latest = pendingUpdate(join(runtimeAddressFolder(), addressFileName(board(path))), [boardVersion, process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''].reduce((newest, one) => /^\d+\.\d+\.\d+$/.test(one) && isNewerVersion(one, newest) ? one : newest), () => versionCheckOffAt(settingsPath(path)))
+    return latest === undefined ? '' : `\n${updateLineFor(latest, s)}\n`
+  } catch { return '' }
+}
+
 // The running page, found without making its folder: the terminal board only looks for one.
 const runningAddress = async (): Promise<Running | null> => {
   const folder = runtimeAddressFolder()
@@ -3074,6 +3116,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
+      versionCheck: hasFlag('--version-check') && process.env.AGENT_BOARD_TEST_PID === undefined,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
@@ -3121,6 +3164,9 @@ const serveChild = (): void => {
       // With no pick saved, the panel shows the setup language the board uses, not Automatic.
       language: () => settingsLangOf(settingsNow()) ?? langOf(BAKED.lang) ?? 'auto',
       setLanguage: saveLanguage,
+      // Read from the settings file each time it is asked, not from the copy the page's idle poll keeps (#1819).
+      isVersionCheckOff: () => versionCheckOffAt(settingsPath(path)),
+      setVersionCheck: isOn => saveSettings({ versionCheck: isOn }, true),
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
@@ -3511,7 +3557,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
       let url: string | null = null
       try {
         for (const name of [ready, err]) writeFileSync(name, '', { flag: 'wx', mode: 0o600 })
-        child = windowsStart(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', ...rest, ...codexSwitch(), '--ready-file', ready], { isHidden: true, env: childEnv, isPiped: true })
+        child = windowsStart(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', '--version-check', ...rest, ...codexSwitch(), '--ready-file', ready], { isHidden: true, env: childEnv, isPiped: true })
         child.stdout?.on('data', (chunk: Buffer) => {
           launcherOutput += chunk.toString('utf8')
           const found = /(?:^|\r?\n)([1-9][0-9]*)\r?\n/.exec(launcherOutput)
@@ -3550,7 +3596,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         for (const name of [ready, err]) { try { unlinkSync(name) } catch {} }
       }
     }
-    const child = startOwnAsync(script, ['--serve-child', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
+    const child = startOwnAsync(script, ['--serve-child', '--version-check', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-16_384) })
     // The child prints its address once it listens; it exits at once when it cannot.
@@ -4782,7 +4828,7 @@ const run = async (): Promise<void> => {
     // may settle an answer a turn ended without taking (#2431); it writes nothing else.
     await settleOnRead()
     const at = Date.now()
-    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)))
+    process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)) + updateLine())
   } else if (flag('--keys') !== undefined) {
     await settleOnRead()
     let state = emptyBoardState
@@ -4809,7 +4855,7 @@ const run = async (): Promise<void> => {
     // still paints it, for `| less -R`).
     await settleOnRead()
     try {
-      process.stdout.write(boardText(view(), pending(), s, options()))
+      process.stdout.write(boardText(view(), pending(), s, options()) + updateLine())
     } catch (error) {
       process.stdout.write(`${failureNote(error)}\n`)
     }
@@ -4847,7 +4893,7 @@ const run = async (): Promise<void> => {
       await runWatchTerminal()
     } else {
       await settleOnRead()
-      process.stdout.write(boardText(view(), pending(), s, options()))
+      process.stdout.write(boardText(view(), pending(), s, options()) + updateLine())
     }
   }
 }

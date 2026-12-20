@@ -19468,3 +19468,240 @@ test('a marked line just under a day old is applied (#1384)', { skip: noDeny1384
   assert.match(a.text(), /Synthetic nearly a day step/)
   assert.equal(a.reportedAt(), at)
 }))
+
+const progressRace2627 = (f, spec) => {
+  const preload = join(f.home, 'progress-race-2627.cjs')
+  const specFile = join(f.home, 'progress-race-2627.json')
+  const stateFile = join(f.home, 'progress-race-2627-state.json')
+  f.save(specFile, JSON.stringify({ target: resolve(f.progress), ...spec }))
+  f.save(stateFile, JSON.stringify({ beforeCount: 0, afterCount: 0 }))
+  f.save(preload, [
+    "const fs = require('node:fs');",
+    "const { resolve } = require('node:path');",
+    "const { syncBuiltinESMExports } = require('node:module');",
+    'const specPath = process.env.AGENT_BOARD_TEST_RACE_2627_SPEC;',
+    'const statePath = process.env.AGENT_BOARD_TEST_RACE_2627_STATE;',
+    'if (specPath && statePath) {',
+    "  const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));",
+    '  const norm = p => process.platform === "win32" ? resolve(String(p)).toLowerCase() : resolve(String(p));',
+    '  const target = norm(spec.target);',
+    '  const origOpenSync = fs.openSync;',
+    '  const origCloseSync = fs.closeSync;',
+    '  const origRenameSync = fs.renameSync;',
+    '  const origReadFileSync = fs.readFileSync;',
+    '  const origWriteFileSync = fs.writeFileSync;',
+    '  const tempFds = new Set();',
+    '  const readState = () => JSON.parse(origReadFileSync(statePath, "utf8"));',
+    '  const writeState = next => origWriteFileSync(statePath, JSON.stringify(next));',
+    '  const applyAction = (action, index) => {',
+    '    if (!action) return;',
+    '    if (action.kind === "appendUtf8") {',
+    '      let cur = Buffer.alloc(0);',
+    '      try { cur = origReadFileSync(spec.target); } catch {}',
+    '      origWriteFileSync(spec.target, Buffer.concat([cur, Buffer.from(action.text, "utf8")]));',
+    '    } else if (action.kind === "writeUtf8") {',
+    '      origWriteFileSync(spec.target, Buffer.from(action.text.replaceAll("{attempt}", String(index)), "utf8"));',
+    '    }',
+    '    if (action.sleepMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, action.sleepMs);',
+    '  };',
+    '  fs.openSync = function (file, ...rest) {',
+    '    const fd = origOpenSync.call(this, file, ...rest);',
+    '    const raw = String(file);',
+    '    if (raw.endsWith(".tmp") && norm(raw).startsWith(target + ".")) tempFds.add(fd);',
+    '    return fd;',
+    '  };',
+    '  fs.closeSync = function (fd, ...rest) {',
+    '    const isTemp = tempFds.delete(fd);',
+    '    const res = origCloseSync.call(this, fd, ...rest);',
+    '    if (isTemp) {',
+    '      const st = readState();',
+    '      const idx = st.beforeCount;',
+    '      st.beforeCount += 1;',
+    '      writeState(st);',
+    '      const act = spec.continuousBefore || (Array.isArray(spec.before) ? spec.before[idx] : null);',
+    '      applyAction(act, idx + 1);',
+    '    }',
+    '    return res;',
+    '  };',
+    '  fs.renameSync = function (src, dest, ...rest) {',
+    '    const res = origRenameSync.call(this, src, dest, ...rest);',
+    '    if (norm(dest) === target) {',
+    '      const st = readState();',
+    '      const idx = st.afterCount;',
+    '      st.afterCount += 1;',
+    '      writeState(st);',
+    '      const act = Array.isArray(spec.after) ? spec.after[idx] : null;',
+    '      applyAction(act, idx + 1);',
+    '    }',
+    '    return res;',
+    '  };',
+    '  syncBuiltinESMExports();',
+    '}',
+    '',
+  ].join('\n'))
+  return {
+    NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+    AGENT_BOARD_TEST_RACE_2627_SPEC: specFile,
+    AGENT_BOARD_TEST_RACE_2627_STATE: stateFile,
+  }
+}
+
+test('a native progress write keeps a block another writer wrote or created between its read and its replace, across retries (#2627)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const rawPrefix = Buffer.concat([Buffer.from('## Legacy raw ', 'utf8'), Buffer.from([0xff]), Buffer.from('\n- [ ] Keep raw byte\n', 'utf8')])
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, rawPrefix)
+
+  const claudeBlock1 = '\n## Alpha project\n<!-- auto session=c1111111 agent=claude state=working updated=2026-10-30T00:00:01.000Z -->\n### First concurrent task\n- [~] Step from first writer\n<!-- /auto session=c1111111 -->\n'
+  const claudeBlock2 = '\n## Beta project\n<!-- auto session=c2222222 agent=claude state=waiting updated=2026-10-30T00:00:02.000Z -->\n### Second concurrent task\n- [?] Option A or B?\n<!-- /auto session=c2222222 -->\n'
+  const raceEnv = progressRace2627(f, {
+    before: [
+      { kind: 'appendUtf8', text: claudeBlock1 },
+      { kind: 'appendUtf8', text: claudeBlock2 },
+    ],
+  })
+  const longStep = `Overflow detail ${'x'.repeat(260)}`
+  const res = f.command(['--codex-report'], {
+    title: 'Native report across retries',
+    project: 'Native project',
+    state: 'working',
+    steps: [`- [~] ${longStep}`],
+  }, raceEnv)
+  assert.equal(res.status, 0, res.stderr)
+
+  const finalBytes = readFileSync(f.progress)
+  assert.ok(finalBytes.includes(Buffer.from([0xff])), 'untouched non-UTF-8 byte survives retries')
+  const finalText = finalBytes.toString('latin1')
+  assert.match(finalText, /First concurrent task/)
+  assert.match(finalText, /Second concurrent task/)
+  assert.match(finalText, /Native report across retries/)
+  const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
+  const rec = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
+  assert.equal(rec.title, 'Native report across retries')
+
+  const journals = readdirSync(f.root).filter(name => name.startsWith('progress-journal-'))
+  assert.equal(journals.length, 1)
+  const journalText = readFileSync(join(f.root, journals[0]), 'utf8')
+  const matches = journalText.split(/\r?\n/).filter(line => line.includes('Overflow detail '))
+  assert.equal(matches.length, 1, 'shortened field is journaled exactly once across retries')
+
+  // Row 2: progress.md does not exist on initial read and another writer creates it before replace.
+  unlinkSync(f.progress)
+  const createdBlock = '## Created while absent\n<!-- auto session=c3333333 agent=claude state=working updated=2026-10-30T00:00:03.000Z -->\n### Created first\n- [~] Freshly created block\n<!-- /auto session=c3333333 -->\n'
+  const createRaceEnv = progressRace2627(f, {
+    before: [{ kind: 'writeUtf8', text: createdBlock }],
+  })
+  const ev = f.event('UserPromptSubmit', 'turn-created-2627', { cwd: join(f.home, 'created-proj') }, createRaceEnv)
+  assert.equal(ev.status, 0, ev.stderr)
+  const createdFinal = readFileSync(f.progress, 'utf8')
+  assert.match(createdFinal, /Created first/)
+  assert.match(createdFinal, new RegExp(`owner=${owner}`))
+  const recAfterEvent = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
+  assert.equal(recAfterEvent.turn, 'turn-created-2627')
+}))
+
+test('a native progress write retries when another writer overwrites progress.md right after its replace (#2627)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const seeded = '## Seeded project\n- [ ] Keep seeded item\n'
+  f.save(f.progress, seeded)
+  const clobberText = `${seeded}\n## Clobbering project\n<!-- auto session=c4444444 agent=claude state=working updated=2026-10-30T00:00:04.000Z -->\n### Late clobber task\n- [~] Landed right after rename\n<!-- /auto session=c4444444 -->\n`
+  const raceEnv = progressRace2627(f, {
+    after: [{ kind: 'writeUtf8', text: clobberText }],
+  })
+  const res = f.command(['--codex-report'], {
+    title: 'Recovered after clobber',
+    project: 'Native project',
+    state: 'working',
+    steps: ['- [~] Survived post-rename overwrite'],
+  }, raceEnv)
+  assert.equal(res.status, 0, res.stderr)
+  const text = readFileSync(f.progress, 'utf8')
+  assert.match(text, /Keep seeded item/)
+  assert.match(text, /Late clobber task/)
+  assert.match(text, /Recovered after clobber/)
+  const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
+  const rec = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
+  assert.equal(rec.title, 'Recovered after clobber')
+}))
+
+test('a native progress retry re-reads same-session board completion and leaves no orphan torn-tail aside file (#2627)', () => fixture(f => {
+  mkdirSync(join(f.home, '.grok'), { recursive: true })
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const grSession = 'grok-session-2627'
+  const grOwner = createHash('sha256').update(`grok:${grSession}`).digest('hex')
+  const seeded = f.command(['--codex-report', '--agent', 'grok', '--session', grSession], {
+    title: 'Board completion race',
+    project: 'Demo project',
+    state: 'working',
+    steps: ['- [~] Finish me on board'],
+  })
+  assert.equal(seeded.status, 0, seeded.stderr)
+  const boardDoneText = readFileSync(f.progress, 'utf8')
+    .replace('state=working', 'state=done')
+    .replace('- [~] Finish me on board', '- [x] Finish me on board')
+
+  const doneRaceEnv = progressRace2627(f, {
+    before: [{ kind: 'writeUtf8', text: boardDoneText }],
+  })
+  const statusRes = f.command(['--agent-status', '--agent', 'grok', '--state', 'waiting'], { session_id: grSession }, doneRaceEnv)
+  assert.equal(statusRes.status, 0, statusRes.stderr)
+  const afterDoneText = readFileSync(f.progress, 'utf8')
+  assert.match(afterDoneText, /state=done/)
+  assert.match(afterDoneText, /- \[x\] Finish me on board/)
+  const grRec = JSON.parse(readFileSync(join(f.root, 'sessions', `${grOwner}.json`), 'utf8'))
+  assert.equal(grRec.state, 'done')
+  assert.deepEqual(grRec.steps, ['- [x] Finish me on board'])
+
+  // Row 6: torn tail present on initial read, replaced by a clean write before replace -> no orphan .torn-* file remains.
+  writeFileSync(f.progress, `${afterDoneText}\n<!-- auto session=deadbeef agent=codex`)
+  const cleanReplacement = `${afterDoneText}\n## Clean replacement\n<!-- auto session=c5555555 agent=claude state=working updated=2026-10-30T00:00:05.000Z -->\n### Clean writer\n- [~] Replaced torn tail cleanly\n<!-- /auto session=c5555555 -->\n`
+  const tornRaceEnv = progressRace2627(f, {
+    before: [{ kind: 'writeUtf8', text: cleanReplacement }],
+  })
+  const afterTorn = f.command(['--codex-report'], {
+    title: 'After clean replacement',
+    project: 'Native project',
+    state: 'working',
+    steps: ['- [~] Native block after torn race'],
+  }, tornRaceEnv)
+  assert.equal(afterTorn.status, 0, afterTorn.stderr)
+  const finalTornText = readFileSync(f.progress, 'utf8')
+  assert.match(finalTornText, /Clean writer/)
+  assert.match(finalTornText, /After clean replacement/)
+  const tornAsides = readdirSync(dirname(f.progress)).filter(name => name.includes('.torn-'))
+  assert.deepEqual(tornAsides, [], 'superseded torn-tail aside file is unlinked on retry')
+}))
+
+test('a native progress write stops at its deadline under continuous interference without overwriting the other writer or advancing the session record (#2627)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
+  const recordPath = join(f.root, 'sessions', `${owner}.json`)
+  assert.equal(f.command(['--codex-report'], {
+    title: 'Committed baseline title',
+    project: 'Native project',
+    state: 'working',
+    steps: ['- [~] Baseline step'],
+  }).status, 0)
+  const beforeRecord = readFileSync(recordPath, 'utf8')
+
+  const continuousEnv = progressRace2627(f, {
+    continuousBefore: {
+      kind: 'writeUtf8',
+      text: '## Continuous writer\n<!-- auto session=c6666666 agent=claude state=working updated=2026-10-30T00:00:06.000Z -->\n### Foreign attempt {attempt}\n- [~] Foreign step {attempt}\n<!-- /auto session=c6666666 -->\n',
+      sleepMs: 250,
+    },
+  })
+  const timedOut = f.command(['--codex-report', '--hook-deadline', String(Date.now() + 1800)], {
+    title: 'Uncommitted racing title',
+    project: 'Native project',
+    state: 'working',
+    steps: ['- [~] Must not overwrite foreign state'],
+  }, continuousEnv)
+  assert.notEqual(timedOut.status, 0)
+  assert.match(timedOut.stderr, /HOOK_TIMEOUT/)
+  const diskText = readFileSync(f.progress, 'utf8')
+  assert.match(diskText, /Foreign attempt /)
+  assert.doesNotMatch(diskText, /Uncommitted racing title/)
+  assert.equal(readFileSync(recordPath, 'utf8'), beforeRecord)
+}))

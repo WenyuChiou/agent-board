@@ -123,7 +123,6 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
       writeFileSync(script, text)
       const owned = JSON.parse(readFileSync(record, 'utf8'))
       for (const file of Object.keys(owned.files)) if (resolve(file) === resolve(script)) owned.files[file] = createHash('sha256').update(text).digest('hex')
-      delete owned.version
       if (!keeps) delete owned.codexTrust
       writeFileSync(record, `${JSON.stringify(owned, null, 2)}\n`)
       writeFileSync(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.0.1', board: ['${createHash('sha256').update(text.slice(text.indexOf('\n') + 1)).digest('hex')}'] }]\n`)

@@ -1503,170 +1503,191 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // A run another session started writes no block: its parent's row counts it. A run that names
       // no parent writes one, marked as a run, and shows in the Background runs line (#2272).
       const isRun = isStrongRun(origin) && origin.parent !== undefined
-      const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
-      const text = bytes.toString('utf8')
-      const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
-      const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
       const isGenericTitle = (title: string): boolean => isGenericTitleOf(agent, title)
-      const given = reportPlan(payload, previous, agent)
-      // A reply that ends on a question waits for the person, even after the agent reported its own steps done.
-      const state = isBoardPrompt && previous ? previous.state : status === 'working' ? 'working' : previous?.state === 'done' && !(typeof payload.question === 'string' && payload.question.trim() !== '') ? 'done' : status
-      const placeholder = localAgentLifecycleStep(state, s)
-      const held = !Array.isArray(previous?.steps)
-        ? [placeholder]
-        : previous.steps.map((step, index) =>
-            index === 0 && isLifecycleStep(step)
-              ? state === 'done' && /^- \[[x\-]\]/.test(step)
-                ? step
-                : placeholder
-              : step
-          )
-      const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
-      // Keep the recovery format. Causality uses the host event's milliseconds,
-      // which the display clock can round or carry forward.
-      const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
-        : mode === '--agent-status' ? validateCodexReport({
-          // These are already validated stored steps, including up to two owned lines beyond
-          // the explicit report's forty user steps. A status is not a fresh task report.
-          ...(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
-          state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
-          ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
-          askedOptions: question.askedOptions,
-        }, session) : codexReport(previous, session, given, clock, s)
       // A queued folder is cleaned again: the queue file is not trusted to hold a clean name.
       const name = folderProject(folder)
-      // Antigravity hooks carry no folder or title (#814, #1401): name each row by the client's
-      // conversation summary title, else the clipped first line of its first prompt, else the
-      // fallback name, and keep its millisecond start time as secondary context text.
-      const antigravityState = (() => {
-        if (mode !== '--agent-status' || agent !== 'antigravity') return null
-        const startedAt = previous === null
-          ? sourceAt
-          : previous.startedAt ?? legacyStartedAt(previous.title, agent) ?? (Number.isFinite(Date.parse(previous.updated)) ? Date.parse(previous.updated) : undefined) ?? sourceAt
-        const isGeneric = previous !== null && isGenericTitle(previous.title)
-        const isExplicit = previous !== null && !isGeneric && previous.titleSource !== 'fallback' && previous.titleSource !== 'prompt' && previous.titleSource !== 'summary'
-        const context = isExplicit && previous.context ? previous.context : s.localAgentStarted(distinctStarted(startedAt))
-        const incoming = typeof payload.title === 'string' && (payload.titleSource === 'summary' || payload.titleSource === 'prompt') ? { title: payload.title, source: payload.titleSource } : null
-        const picked: { title: string; titleSource: CodexReport['titleSource'] } = isExplicit
-          ? { title: previous.title, titleSource: previous.titleSource }
-          : incoming?.source === 'summary'
-            ? { title: incoming.title, titleSource: 'summary' }
-            : previous?.titleSource === 'summary' && !isGeneric
-              ? { title: previous.title, titleSource: 'summary' }
-              : incoming?.source === 'prompt'
-                ? { title: incoming.title, titleSource: 'prompt' }
-                : previous?.titleSource === 'prompt' && !isGeneric
-                  ? { title: previous.title, titleSource: 'prompt' }
-                  : { title: sessionTitle(name, s.localAgentTask(agent)), titleSource: 'fallback' }
-        return { ...picked, startedAt, context }
-      })()
-      const initial = antigravityState !== null ? validateCodexReport({
-        ...base, ...antigravityState, project: previous?.project ?? (name || agent),
-      }, session) : filesByFolder(mode, agent) && !previous ? validateCodexReport({
-        ...base, title: sessionTitle(name, s.localAgentTask(agent)), project: previous?.project ?? (name || agent),
-      }, session) : mode === '--codex-report' ? {
-        ...base, titleSource: typeof payload.planTitle === 'string'
-          ? (previous !== null && !isGenericTitle(previous.title) && previous.titleSource !== 'fallback' && previous.titleSource !== undefined ? previous.titleSource : 'plan' as const)
-          : 'report' as const,
-      } : base
-      const priorActivity = previous?.activity ?? []
-      // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
-      const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
-      const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
-      const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
       const directory = agent === 'codex' && mode === '--codex-event' && name !== ''
         ? { folder: name, folderDigest, folderCanonicalDigest }
         : { folder: original?.folder, folderDigest: folderDigest ?? original?.folderDigest,
           folderCanonicalDigest: folderDigest === undefined ? original?.folderCanonicalDigest : folderCanonicalDigest }
-      const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
-      const { report, entries, cut } = limitReport(full)
-      if (entry === current) {
-        reportCut = cut
-        reportDropped = mode === '--codex-report' && Array.isArray(given.steps) ? Math.max(0, given.steps.length - 40) : 0
-      }
-      const saveFullText = (): void => {
-        if (entries.length === 0) return
-        const now = Date.parse(clock)
-        const journal = currentPart(journalPath(progress, now), file => {
-          try { return statSync(file).size } catch (error) {
-            if ((error as { code?: string }).code === 'ENOENT') return null
-            throw error
-          }
-        })
-        // Everything after the minute stamp: the same overflow reported again is not new.
-        const tail = (line: string): string => line.replace(/^(?:> )?- \d{4}-\d{2}-\d{2} \d{2}:\d{2} · /, '')
-        const changed = new Error('JOURNAL_CHANGED')
-        let hasRaced = false
-        // The board's own writers (a done or tick press) share this file. Read it again just
-        // before the replace and again after it; when it moved, work from the new text so a
-        // line another writer added survives. checkDeadline bounds the retries.
-        for (;;) {
-          checkDeadline()
-          const past = readLocal(journal) ?? ''
-          // Test-only seam: lands one line from another writer between this read and the replace.
-          const racing = process.env.AGENT_BOARD_TEST_JOURNAL_RACE
-          if (racing !== undefined && !hasRaced) {
-            hasRaced = true
-            writeFileSync(journal, appendJournal(past, [racing], s))
-          }
-          const seen = new Set(past.split(/\r?\n/).map(tail))
-          // Overflow is evidence of the report, not a newly completed step.
-          const lines = entries.map(entry => `> ${journalLine(entry, now, s)}`).filter(line => !seen.has(tail(line)))
-          const next = appendJournal(past, lines, s)
-          if (next === past) return
-          try {
-            atomic(journal, next, () => {
-              checkDeadline()
-              if ((readLocal(journal) ?? '') !== past) throw changed
-            })
-          } catch (error) {
-            if (error === changed) continue
-            throw error
-          }
-          if (readLocal(journal) === next) return
+      const changed = new Error('PROGRESS_CHANGED')
+      let savedTail: Buffer | null = null
+      let finalReport: CodexReport
+      // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock:
+      // check the bytes read at the start right before the replace and verify the written snapshot right
+      // after it, re-reading and reapplying over fresh bytes within checkDeadline when progress.md moved (#2627).
+      for (;;) {
+        checkDeadline()
+        const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
+        const text = bytes.toString('utf8')
+        const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
+        const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
+        const given = reportPlan(payload, previous, agent)
+        // A reply that ends on a question waits for the person, even after the agent reported its own steps done.
+        const state = isBoardPrompt && previous ? previous.state : status === 'working' ? 'working' : previous?.state === 'done' && !(typeof payload.question === 'string' && payload.question.trim() !== '') ? 'done' : status
+        const placeholder = localAgentLifecycleStep(state, s)
+        const held = !Array.isArray(previous?.steps)
+          ? [placeholder]
+          : previous.steps.map((step, index) =>
+              index === 0 && isLifecycleStep(step)
+                ? state === 'done' && /^- \[[x\-]\]/.test(step)
+                  ? step
+                  : placeholder
+                : step
+            )
+        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
+        // Keep the recovery format. Causality uses the host event's milliseconds,
+        // which the display clock can round or carry forward.
+        const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
+          : mode === '--agent-status' ? validateCodexReport({
+            // These are already validated stored steps, including up to two owned lines beyond
+            // the explicit report's forty user steps. A status is not a fresh task report.
+            ...(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
+            state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
+            ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
+            askedOptions: question.askedOptions,
+          }, session) : codexReport(previous, session, given, clock, s)
+        // Antigravity hooks carry no folder or title (#814, #1401): name each row by the client's
+        // conversation summary title, else the clipped first line of its first prompt, else the
+        // fallback name, and keep its millisecond start time as secondary context text.
+        const antigravityState = (() => {
+          if (mode !== '--agent-status' || agent !== 'antigravity') return null
+          const startedAt = previous === null
+            ? sourceAt
+            : previous.startedAt ?? legacyStartedAt(previous.title, agent) ?? (Number.isFinite(Date.parse(previous.updated)) ? Date.parse(previous.updated) : undefined) ?? sourceAt
+          const isGeneric = previous !== null && isGenericTitle(previous.title)
+          const isExplicit = previous !== null && !isGeneric && previous.titleSource !== 'fallback' && previous.titleSource !== 'prompt' && previous.titleSource !== 'summary'
+          const context = isExplicit && previous.context ? previous.context : s.localAgentStarted(distinctStarted(startedAt))
+          const incoming = typeof payload.title === 'string' && (payload.titleSource === 'summary' || payload.titleSource === 'prompt') ? { title: payload.title, source: payload.titleSource } : null
+          const picked: { title: string; titleSource: CodexReport['titleSource'] } = isExplicit
+            ? { title: previous.title, titleSource: previous.titleSource }
+            : incoming?.source === 'summary'
+              ? { title: incoming.title, titleSource: 'summary' }
+              : previous?.titleSource === 'summary' && !isGeneric
+                ? { title: previous.title, titleSource: 'summary' }
+                : incoming?.source === 'prompt'
+                  ? { title: incoming.title, titleSource: 'prompt' }
+                  : previous?.titleSource === 'prompt' && !isGeneric
+                    ? { title: previous.title, titleSource: 'prompt' }
+                    : { title: sessionTitle(name, s.localAgentTask(agent)), titleSource: 'fallback' }
+          return { ...picked, startedAt, context }
+        })()
+        const initial = antigravityState !== null ? validateCodexReport({
+          ...base, ...antigravityState, project: previous?.project ?? (name || agent),
+        }, session) : filesByFolder(mode, agent) && !previous ? validateCodexReport({
+          ...base, title: sessionTitle(name, s.localAgentTask(agent)), project: previous?.project ?? (name || agent),
+        }, session) : mode === '--codex-report' ? {
+          ...base, titleSource: typeof payload.planTitle === 'string'
+            ? (previous !== null && !isGenericTitle(previous.title) && previous.titleSource !== 'fallback' && previous.titleSource !== undefined ? previous.titleSource : 'plan' as const)
+            : 'report' as const,
+        } : base
+        const priorActivity = previous?.activity ?? []
+        // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
+        const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const { report, entries, cut } = limitReport(full)
+        if (entry === current) {
+          reportCut = cut
+          reportDropped = mode === '--codex-report' && Array.isArray(given.steps) ? Math.max(0, given.steps.length - 40) : 0
         }
-      }
-      if (isRun) {
-        // A lazy history file can prove that a block written from a hint is a run.
-        // Once the record is strong, later reports still never read the board.
+        const saveFullText = (): void => {
+          if (entries.length === 0) return
+          const now = Date.parse(clock)
+          const journal = currentPart(journalPath(progress, now), file => {
+            try { return statSync(file).size } catch (error) {
+              if ((error as { code?: string }).code === 'ENOENT') return null
+              throw error
+            }
+          })
+          // Everything after the minute stamp: the same overflow reported again is not new.
+          const tail = (line: string): string => line.replace(/^(?:> )?- \d{4}-\d{2}-\d{2} \d{2}:\d{2} · /, '')
+          const changed = new Error('JOURNAL_CHANGED')
+          let hasRaced = false
+          // The board's own writers (a done or tick press) share this file. Read it again just
+          // before the replace and again after it; when it moved, work from the new text so a
+          // line another writer added survives. checkDeadline bounds the retries.
+          for (;;) {
+            checkDeadline()
+            const past = readLocal(journal) ?? ''
+            // Test-only seam: lands one line from another writer between this read and the replace.
+            const racing = process.env.AGENT_BOARD_TEST_JOURNAL_RACE
+            if (racing !== undefined && !hasRaced) {
+              hasRaced = true
+              writeFileSync(journal, appendJournal(past, [racing], s))
+            }
+            const seen = new Set(past.split(/\r?\n/).map(tail))
+            // Overflow is evidence of the report, not a newly completed step.
+            const lines = entries.map(entry => `> ${journalLine(entry, now, s)}`).filter(line => !seen.has(tail(line)))
+            const next = appendJournal(past, lines, s)
+            if (next === past) return
+            try {
+              atomic(journal, next, () => {
+                checkDeadline()
+                if ((readLocal(journal) ?? '') !== past) throw changed
+              })
+            } catch (error) {
+              if (error === changed) continue
+              throw error
+            }
+            if (readLocal(journal) === next) return
+          }
+        }
+        if (isRun) {
+          // A lazy history file can prove that a block written from a hint is a run.
+          // Once the record is strong, later reports still never read the board.
+          saveFullText()
+          if (original !== null && (!isStrongRun(original) || original.parent === undefined)) withdrawRunBlock(owner)
+          atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
+          return report
+        }
+        // A replay can skip writes only after a board completion reached the cache too.
+        // A new hook event is not a replay even when the block reads the same: its record keeps the event.
+        const repaired = reporterTail(bytes)
+        const named = blockClaimOf(text, owner, agent, session)
+        const namedHost = agent === 'antigravity' ? blockHostOf(text, owner, agent, session) : null
+        const { claim, hostOnly } = agent === 'antigravity'
+          ? resolveAntigravityIdentity(cleanAntigravityIdentity(entry.antigravityIdentity) ?? undefined, named, namedHost)
+          : agent === 'codex'
+            ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
+            : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
+        const namedHostOnly = named === null ? namedHost : null
+        if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
+          if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
+          return report
+        }
+        // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
+        const encoded = (value: string): string => Buffer.from(value, 'utf8').toString('latin1')
+        const next = Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
+          ...report, title: encoded(report.title), project: encoded(report.project), ...(report.context === undefined ? {} : { context: encoded(report.context) }), steps: report.steps.map(encoded),
+        }, owner, mode === '--codex-report' && previous !== null && previous.project !== report.project, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
         saveFullText()
-        if (original !== null && (!isStrongRun(original) || original.parent === undefined)) withdrawRunBlock(owner)
-        atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
-        return report
-      }
-      // A replay can skip writes only after a board completion reached the cache too.
-      // A new hook event is not a replay even when the block reads the same: its record keeps the event.
-      const repaired = reporterTail(bytes)
-      const named = blockClaimOf(text, owner, agent, session)
-      const namedHost = agent === 'antigravity' ? blockHostOf(text, owner, agent, session) : null
-      const { claim, hostOnly } = agent === 'antigravity'
-        ? resolveAntigravityIdentity(cleanAntigravityIdentity(entry.antigravityIdentity) ?? undefined, named, namedHost)
-        : agent === 'codex'
-          ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
-          : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
-      const namedHostOnly = named === null ? namedHost : null
-      if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
-        if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
-        return report
-      }
-      // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
-      const encoded = (value: string): string => Buffer.from(value, 'utf8').toString('latin1')
-      const next = Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
-        ...report, title: encoded(report.title), project: encoded(report.project), ...(report.context === undefined ? {} : { context: encoded(report.context) }), steps: report.steps.map(encoded),
-      }, owner, mode === '--codex-report' && previous !== null && previous.project !== report.project, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
-      saveFullText()
-      const aside = repaired.fragment === null ? null : saveReporterTail(progress, repaired.fragment)
-      try { atomic(progress, next, checkDeadline) } catch (error) {
-        if (aside !== null) {
-          try { unlinkSync(aside) } catch {}
+        const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
+          ? saveReporterTail(progress, repaired.fragment)
+          : null
+        try {
+          atomic(progress, next, () => {
+            checkDeadline()
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
+          })
+        } catch (error) {
+          if (aside !== null) {
+            try { unlinkSync(aside) } catch {}
+          }
+          if (error === changed) continue
+          throw error
         }
-        throw error
+        if (aside !== null) savedTail = repaired.fragment
+        if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(next)) continue
+        finalReport = report
+        break
       }
       if (entry === current) isBoardWritten = true
       // Once progress.md holds the event the session record follows it even past the
       // deadline: a record left behind would make the next Stop fail as a stale turn.
-      atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, undefined, true)
-      return report
+      atomic(recordFile, `${JSON.stringify(finalReport, null, 2)}\n`, undefined, true)
+      return finalReport
     }
     const pending = join(root, 'pending')
     const pendingFiles = (): string[] => existsSync(pending) ? readdirSync(pending).filter(name => name.endsWith('.json')).sort() : []
