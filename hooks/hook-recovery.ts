@@ -81,7 +81,11 @@ const publishRecord = (file, text, tag) => {
 const newToken = () => randomUUID().replaceAll('-', '')
 // Starts the helper. A helper that cannot start leaves no claim behind, whether spawn throws at once or reports the failure later.
 const launchRecovery = (file, token, previous, created) => {
+  // A spawn with no pid fails here and may still report its error later: one failure, one log line.
+  let isLaunchFailed = false
   const failed = () => {
+    if (isLaunchFailed) return
+    isLaunchFailed = true
     try { releaseRecovery(file, token) } catch {}
     hookError('HOOK_RECOVERY_NEEDED')
   }
