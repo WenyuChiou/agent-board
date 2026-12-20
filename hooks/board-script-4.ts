@@ -6856,7 +6856,7 @@ export const LINES = [
 "    const dir = dirname16(progress);",
 "    const prefix = basename12(progress).replace(/\\.md$/i, \"\");",
 "    const temps = [",
-"      ...fs.list(dir).filter((name) => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`)).filter((name) => /\\.(?:board-tmp$|tmp(?:$|-))/.test(name.slice(prefix.length))).map((name) => join29(dir, name)),",
+"      ...fs.list(dir).filter((name) => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`)).filter((name) => /\\.(?:board-tmp|tmp)$|\\.tmp-[^.]+-\\d+$/.test(name.slice(prefix.length))).map((name) => join29(dir, name)),",
 "      ...fs.list(join29(c.home, \".agent-board\")).filter((name) => /^hook-errors\\.log\\.\\d+\\.tmp$/.test(name)).map((name) => join29(c.home, \".agent-board\", name)),",
 "      ...fs.list(join29(dir, \"progress-inbox\")).filter((name) => name.endsWith(\".tmp\")).map((name) => join29(dir, \"progress-inbox\", name))",
 "    ];",
