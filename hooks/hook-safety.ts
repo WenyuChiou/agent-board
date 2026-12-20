@@ -1,6 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
-import { questionKit } from './question-kit.ts'
-import { PENDING_LIMIT, fullMarkName, queuedNames, replyOf } from './pending-queue.ts'
+import { PENDING_LIMIT, queuedNames } from './pending-queue.ts'
 import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
@@ -261,11 +260,8 @@ const isPlan = args.includes('--plan-event')
 const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.includes('--deliver-only')
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
-// The queue's count and closing-words helpers, shared with the board script (hooks/pending-queue.ts, #2622).
+// The queue's count, shared with the board script (hooks/pending-queue.ts, #2622).
 const queuedNames = ${queuedNames}
-const fullMarkName = ${fullMarkName}
-const replyOf = ${replyOf}
-const questionKit = ${questionKit}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
@@ -407,12 +403,8 @@ const run = async () => {
       // One policy for this worker and the board script (hooks/pending-queue.ts): a board's queue takes events while it holds fewer
       // than ${PENDING_LIMIT}; a saved event is never taken back, so workers checking together can pass it by a few.
       const board = String(value('--progress-file') ?? ''), isWindows = process.platform === 'win32'
-      // A refused event is told apart from a timeout in the log, and leaves the mark the board reads the reason from.
-      const refuse = () => {
-        try { fs.writeFileSync(path.join(path.dirname(pending), fullMarkName(path, board, isWindows)), '') } catch {}
-        return fail('REPORTER_QUEUE_FULL')
-      }
-      if (queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}).length >= ${PENDING_LIMIT}) return refuse()
+      // A refused event is told apart from a timeout in the log.
+      if (queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}).length >= ${PENDING_LIMIT}) return fail('REPORTER_QUEUE_FULL')
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
@@ -428,30 +420,15 @@ const run = async () => {
       if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
-      // What marks a question or an approval, bounded and masked here, as the board script reads it from a direct event (#2622):
-      // the reply's closing question, found with the code the board reads a direct event with and cut at 121 characters (the
-      // replay cuts it as the direct path does), and an approval's command and description with secrets masked. Nothing else
-      // of a reply, a prompt or a tool's input is kept.
-      // Reading them fails open: a reply or an input this cannot read leaves them out, and the event is still saved with its
-      // status, as it was before they were read.
-      const hookName = payload.hook_event_name ?? payload.hookEventName
+      // An approval keeps its command and description, bounded and masked here with the code the board script masks with, as a direct
+      // event shows them (#2622). Nothing read from a reply is kept: no question and no flag that a reply was there. Reading the
+      // approval fails open: an input this cannot read leaves it out, and the event is still saved with its status.
       try {
-        const words = {}
-        const isCodexEvent = args.includes('--codex-event')
-        const reply = replyOf(isCodexEvent ? '--codex-event' : args.includes('--agent-status') ? '--agent-status' : '', agent, value('--state') ?? payload.state, payload)
-        if (reply !== undefined) {
-          const question = questionKit(text => text).lastQuestion(reply, true)
-          if (question !== null) words.question = [...question].slice(0, 121).join('')
-        }
-        if (isCodexEvent && (agent === 'codex' && hookName === 'Stop' || agent === 'cursor' && hookName === 'afterAgentResponse')) {
-          if ([payload.last_assistant_message, payload.lastAssistantMessage, agent === 'cursor' ? payload.text : undefined].some(text => typeof text === 'string' && text.trim() !== '')) words.has_response = true
-        }
         const tool = payload.tool_input
-        if (agent === 'codex' && hookName === 'PermissionRequest' && tool !== null && typeof tool === 'object' && !Array.isArray(tool) && typeof tool.command === 'string') {
+        if (args.includes('--codex-event') && agent === 'codex' && (payload.hook_event_name ?? payload.hookEventName) === 'PermissionRequest' && tool !== null && typeof tool === 'object' && !Array.isArray(tool) && typeof tool.command === 'string') {
           const mask = (text, max) => (${redactionKit})().approvalWords(text, ${JSON.stringify(home)}, isWindows, max)
-          words.tool_input = { command: mask(tool.command, 2000), ...(typeof tool.description === 'string' ? { description: mask(tool.description, 500) } : {}) }
+          kept.tool_input = { command: mask(tool.command, 2000), ...(typeof tool.description === 'string' ? { description: mask(tool.description, 500) } : {}) }
         }
-        Object.assign(kept, words)
       } catch {}
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
       temporary = file + '.tmp'

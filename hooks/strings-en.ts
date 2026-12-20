@@ -1070,7 +1070,7 @@ export const EN: Strings = {
       mailbox: (agent: string, times: string, ago: string): string => `${agent} could not open or read its mailbox through the board script ${times}, last ${ago}`,
       queueFull: (agent: string, times: string, ago: string): string => `${agent}'s hook queue was full ${times}, last ${ago}: those events were dropped`,
       queueFilling: (count: number, limit: number): string => count >= limit ? `The hook queue is full: ${count} events are waiting (the limit is ${limit})` : `The hook queue is filling: ${count} of ${limit} events are waiting`,
-      queueRefused: 'Events that came in while it was full were dropped',
+      queueRefused: 'An event that comes in while it is full is dropped',
       reportsMissing: 'Some reports did not reach the board',
       nothingLost: 'Nothing was lost',
       unknownHook: 'a hook ran for an agent the board does not know',

@@ -6,7 +6,7 @@ import { progressTail, readable } from '../hooks/parse'
 import { isTornLedger, questionsPath } from '../hooks/questions'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
-import { PENDING_LIMIT, PENDING_WARN, fullMarkName, queuedNames } from '../hooks/pending-queue'
+import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
@@ -134,9 +134,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     }
     // This board's events waiting to be applied (hooks/pending-queue.ts, #2622): from the filling mark up, the queue is named.
     const waiting = queuedNames({ readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN).length
-    // A refusal shows in the log line, which another hook's write can overwrite, and in the mark the refusing writer leaves.
-    const isRefused = fs.read(join(c.data, fullMarkName({ resolve: (text: string) => text }, c.progress, process.platform === 'win32'))) !== null
-    if (waiting >= PENDING_WARN) add({ count: waiting, isRefused }, d.hooks, 'QUEUE_FILLING', `${waiting} / ${PENDING_LIMIT}`)
+    if (waiting >= PENDING_WARN) add({ count: waiting }, d.hooks, 'QUEUE_FILLING', `${waiting} / ${PENDING_LIMIT}`)
   })
   await group('saves', add => {
     if (!isLogRead) { add({}, d.unavailable, 'CHECK_UNAVAILABLE'); return }
@@ -410,9 +408,10 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
     // A launcher reuses a running board, so an older one has to be stopped first.
     else if (code === 'QUEUE_FILLING') {
-      // A count cannot show that nothing was lost, so this line never says it; only this board's own mark says events were dropped.
-      add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait, check.isRefused === true ? p.reportsMissing : undefined)
-      if (check.isRefused === true) add(p.queueRefused, p.steps.wait, p.reportsMissing)
+      // A full queue (the writers' own rule: 300 or more) drops an event that comes in, so no refusal has to have been seen; a count
+      // short of that cannot show that anything was lost, and says nothing of it.
+      add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait)
+      if (Number(check.count) >= PENDING_LIMIT) add(p.queueRefused, p.steps.wait, p.reportsMissing)
     }
     else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
     else if (check.check === 'hooks' && hookKind(code) === 'older') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)

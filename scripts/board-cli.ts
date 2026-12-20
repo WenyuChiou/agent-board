@@ -63,7 +63,7 @@ import { doneSettle, idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
-import { PENDING_LIMIT, PENDING_WARN, fullMarkName, queuedNames } from '../hooks/pending-queue'
+import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 import * as nodeFs from 'node:fs'
 import * as nodePath from 'node:path'
 import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
@@ -2759,15 +2759,14 @@ const serveFile = (): string => {
   const name = addressFileName(board(path))
   return (served = join(runFolder(name), name))
 }
-// The terminal board's own words when this board's queue of waiting hook events is filling or full, and, when a hook refused an
-// event, why (hooks/pending-queue.ts, #2622). Empty while the queue is short. The page does not show it yet.
+// The terminal board's own words when this board's queue of waiting hook events is filling or full (hooks/pending-queue.ts, #2622),
+// from the count alone: a full queue drops an event that comes in. Empty while the queue is short. The page does not show it yet.
 const queueLine = (): string => {
   try {
     const folder = nodePath.join(settingsDataDir(), 'pending'), isWindows = process.platform === 'win32'
     const waiting = queuedNames(nodeFs, nodePath, folder, path, isWindows, PENDING_WARN).length
     if (waiting < PENDING_WARN) return ''
-    const refused = existsSync(nodePath.join(settingsDataDir(), fullMarkName(nodePath, path, isWindows)))
-    return `\n${s.doctor.plain.queueFilling(waiting, PENDING_LIMIT)}${refused ? `: ${s.doctor.plain.queueRefused}` : ''}\n`
+    return `\n${s.doctor.plain.queueFilling(waiting, PENDING_LIMIT)}${waiting >= PENDING_LIMIT ? `: ${s.doctor.plain.queueRefused}` : ''}\n`
   } catch { return '' }
 }
 const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (hasAnyFlag(['--mcp', '--send']) ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))

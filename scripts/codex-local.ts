@@ -28,7 +28,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { PENDING_LIMIT, fullMarkName, queuedNames, replyOf } from '../hooks/pending-queue'
+import { PENDING_LIMIT, queuedNames } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
@@ -51,7 +51,6 @@ import { folderIdentity, matchesFolderIdentity } from './folder-identity'
 import { appendJournal, journalLine, journalPath } from '../hooks/journal'
 import { currentPart } from '../hooks/retention'
 import { lastQuestion } from '../hooks/digest'
-import { clip } from '../hooks/mirror'
 import { antigravityMarkedLines, antigravityProcessClaim, isSessionAntigravityTranscript, MARK_PREFIX, resolveAntigravityTitle } from './antigravity-meta'
 
 type Json = Record<string, unknown>
@@ -1311,9 +1310,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const message = typeof raw.last_assistant_message === 'string' ? raw.last_assistant_message : typeof raw.lastAssistantMessage === 'string' ? raw.lastAssistantMessage : typeof hermesReply === 'string' ? hermesReply : ''
       const hasResponse = agent === 'codex' && raw.hook_event_name === 'Stop' && message.trim() !== ''
         || agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' && typeof raw.text === 'string' && raw.text.trim() !== ''
-      const reply = replyOf(mode, agent, status, raw)
-      const question = reply !== undefined ? lastQuestion(reply)
-        : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
+      const question = mode === '--codex-event' && (agent === 'codex' || agent === 'openclaw') && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
+        : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
+          : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
+            : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
       // The one tool input a Codex approval keeps (#1798): the command and its description, with secrets and the home folder
       // masked before they are queued or written. Any other field of the tool input is dropped, as before.
       const toolInput = typeof raw.tool_input === 'object' && raw.tool_input !== null && !Array.isArray(raw.tool_input) ? raw.tool_input as Json : {}
@@ -1408,13 +1408,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (Object.entries(env).some(([name, value]) => !(HOOK_SESSION_ENV[entryAgent] ?? []).includes(name) || typeof value !== 'string')) throw new Error('INVALID_RAW_ENV')
       const payload = object(raw.payload)
       const entry = buildEntry(entryMode, entryAgent, payload, name => flags.get(name), env as NodeJS.ProcessEnv, resolve(flags.get('--progress-file')!), Number(raw.at))
-      // The hook worker keeps the reply's closing question alone (cut at 121 characters, one line), found with the direct reader's own code, and
-      // only on an event the direct path reads a reply for: the same cut the direct path makes gives the same question (#2622).
-      const saved = payload.question
-      const reads = replyOf(entryMode, entryAgent, flags.get('--state') ?? payload.state, { ...payload, last_assistant_message: '', lastAssistantMessage: '', text: '', extra: { assistant_response: '' } }) !== undefined
-      if (reads && typeof saved === 'string' && saved !== '' && !/[\r\n]/.test(saved) && [...saved].length <= 121) entry.payload.question = clip(saved, 120)
-      // That a Stop or response carried a reply at all is kept apart from its question (#2622).
-      if (payload.has_response === true && (entryAgent === 'codex' && payload.hook_event_name === 'Stop' || entryAgent === 'cursor' && payload.hook_event_name === 'afterAgentResponse')) entry.payload.has_response = true
       const agyId = antigravityDecision(entry, payload, false)
       if (agyId !== undefined) entry.antigravityIdentity = agyId
       return entry
@@ -1738,18 +1731,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
     // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
-    // checked once, before the save. A refusal fails the hook with its own code, so the log says why, and leaves a
-    // mark for the board's own words about it.
-    const fullMark = join(dirname(pending), fullMarkName(nodePath, progress, process.platform === 'win32'))
+    // checked once, before the save. A refusal fails the hook with its own code, so the log says why.
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      const names = (): string[] => queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT)
-      const refuse = (): never => {
-        try { writeFileSync(fullMark, '') } catch {}
-        throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
-      }
-      if (names().length >= PENDING_LIMIT) refuse()
+      if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length >= PENDING_LIMIT) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
       queuedFile = file
@@ -1924,11 +1910,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             if (isRemoved && dropped !== undefined) logPendingDrop(home, stored, dropped)
             processed += 1
           }
-          // A queue that has room again no longer shows why it refused an event: counted only when the mark is there, once this hook's own event is in.
-          const clearMark = (): void => {
-            if (existsSync(fullMark) && queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length < PENDING_LIMIT) try { unlinkSync(fullMark) } catch {}
-          }
-          if (current === undefined) return clearMark()
+          if (current === undefined) return
           if (isInferredReport && reportSession() !== current.session) throw new Error('UNBOUND_REPORT')
           const applied = apply(current)
           if (queuedFile !== undefined) {
@@ -1936,7 +1918,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
               if ((error as { code?: string }).code !== 'ENOENT') throw error
             }
           }
-          clearMark()
           return applied
         }, { waitMs: value !== undefined && mode !== '--codex-report' && queuedFile === undefined ? 0 : Math.max(0, deadline - performance.now()) })
         break

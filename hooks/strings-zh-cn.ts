@@ -1062,7 +1062,7 @@ export const ZH_CN: Strings = {
       mailbox: (agent: string, times: string, ago: string): string => `${agent} 无法通过看板程序打开或读取自己的信箱 ${times}，最近一次是 ${ago}`,
       queueFull: (agent: string, times: string, ago: string): string => `${agent} 的 hook 队列已满 ${times}，最近一次是 ${ago}，那些事件已被丢弃`,
       queueFilling: (count: number, limit: number): string => count >= limit ? `hook 队列已满：有 ${count} 个事件在等（上限 ${limit}）` : `hook 队列快满了：有 ${count} 个事件在等（上限 ${limit}）`,
-      queueRefused: '队列满时进来的事件已被丢弃',
+      queueRefused: '队列已满时进来的事件会被丢弃',
       reportsMissing: '有些报告没有送到看板',
       nothingLost: '没有丢失任何东西',
       unknownHook: '有 hook 替看板不认识的代理程序运行',
