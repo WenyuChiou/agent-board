@@ -4493,8 +4493,9 @@ test('a claim whose store flush fails hands out nothing and is delivered once la
   // One failure only: the claim is made again by the next poll.
   writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"uncertain"')
   const failed = await board.call('/api/messages/poll', { ...credentials, receive: true })
-  assert.notEqual(failed.status, 200)
-  assert.equal(failed.body.error, 'synthetic message flush failure')
+  // A store flush that fails saved nothing: the one answer every client reads that way (#2628).
+  assert.equal(failed.status, 503)
+  assert.equal(failed.body.error, 'MESSAGE_STORE_BUSY')
   assert.equal(failed.body.messages, undefined)
   assert.ok(!JSON.stringify(failed.body).includes(input.text), 'no text was handed out')
   assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
@@ -4533,8 +4534,9 @@ test('a send whose store flush fails is not reported as queued (#2628)', async (
   const file = join(dir, 'messages', 'messages.json')
   writeFileSync(join(dir, 'fail-message-flush'), 'EIO 1 "status":"queued"')
   const failed = await board.call('/api/messages/send', { ...input, target: registered.id })
-  assert.notEqual(failed.status, 200)
-  assert.equal(failed.body.error, 'synthetic message flush failure')
+  // A store flush that fails saved nothing: the one answer every client reads that way (#2628).
+  assert.equal(failed.status, 503)
+  assert.equal(failed.body.error, 'MESSAGE_STORE_BUSY')
   assert.notEqual(failed.body.status, 'queued')
   assert.equal(existsSync(join(dir, 'fail-message-flush')), false, 'the flush was tried and failed')
   assert.ok(!existsSync(file) || !readFileSync(file, 'utf8').includes(input.id), 'the message is not in the file')
