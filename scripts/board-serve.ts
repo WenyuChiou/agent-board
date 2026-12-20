@@ -1690,7 +1690,7 @@ export const startServer = (o: ServeOptions): void => {
             const receipt = messaging.act('send', input, Date.now(), undefined, isStopping)
             return json(res, 200, { note: statusNote(receipt), receipt })
           } catch (error) {
-            if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING' })
+            if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING', note: o.s.messagesStopping })
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
@@ -1723,7 +1723,7 @@ export const startServer = (o: ServeOptions): void => {
           if (tooLong !== '') return json(res, 409, { note: tooLong })
           return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
-        if (!isLan && isStopping && text(body.type) === 'message') return json(res, 503, { error: 'BOARD_STOPPING' })
+        if (!isLan && isStopping && text(body.type) === 'message') return json(res, 503, { error: 'BOARD_STOPPING', note: o.s.messagesStopping })
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
         const targets = deliveryTargets(state?.connections ?? [], state?.mailboxes, live => isRecordedRoute(live, (agent, session) => sessionState(view, agent, session), o.routes ?? RECEIVER_ROUTES))
