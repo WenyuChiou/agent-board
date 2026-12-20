@@ -3097,7 +3097,7 @@ test('a phone page that waits on a board as it moves hears that it moved, and no
   assert.deepEqual((await board.call('/api/board', undefined, { 'x-board-page': 'open-before-update' })).body, { moved: true, messaging: { messages: [{ id: 'AB-WAITING', status: 'queued' }] } }, 'the tab hears of it')
 })
 
-test('a reason sent with a denial is no longer unsent words, and one that was not sent is (#2146)', { timeout: 60_000 }, async () => {
+test('a reason typed for a denial keeps the tab, sent or not, and words typed after the press stay (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
   try {
     const shown = (await board.call('/api/board')).body
@@ -3106,7 +3106,9 @@ test('a reason sent with a denial is no longer unsent words, and one that was no
     // As the board answers a press: done, its one question before the first press of a session, and a request that changed.
     const ok = [200, { note: 'Synthetic note' }], asks = [428, { needsConfirm: true, note: 'Synthetic question' }], refused = [409, { note: 'Synthetic note' }]
     for (const [what, button, typedAfter, answers, kept] of [
-      ['denied with the reason', 'reason', '', [ok], []],
+      // No answer to a press empties the box or fills it, so a reason sent and taken still counts as words only this page
+      // has (#2146; the clearing was taken out at the round cap).
+      ['denied with the reason', 'reason', '', [ok], [reason]],
       ['denied with the reason, and typed again', 'reason', newer, [ok], [newer]],
       ['denied with the reason after a question, and typed again before it', 'reason', newer, [asks, ok], [newer]],
       // Emptied and the same words typed again before the answer: newer words, which the answer must not take (#2146).
@@ -3147,6 +3149,46 @@ test('a reason sent with a denial is no longer unsent words, and one that was no
       assert.deepEqual(page.mainBoxes(), kept, what)
       assert.deepEqual(page.replacements(), kept.length === 0 ? [syntheticHandoff] : [], what)
     }
+  } finally { await board.close() }
+})
+
+test('a reason closed under Needs does not come back when the answer to its press arrives late (#2146)', { timeout: 60_000 }, async () => {
+  const board = await startDirectBoard()
+  try {
+    const shown = (await board.call('/api/board')).body
+    const approvals = { cards: [{ id: 'synthetic-approval', turn: 1, state: 'waiting', agent: 'codex', title: 'Synthetic task', tool: 'Bash', command: 'synthetic command', canPress: true, canMessage: true }], waiting: 1 }
+    const reason = 'Not this route'
+    let answerBoard = { ...shown, approvals }
+    const presses = []
+    const link = (await board.call('/api/open-link', {})).body.url
+    const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map(), {
+      boardAnswer: () => answerBoard,
+      answer: (path, init) => path === '/api/approvals/press' ? new Promise(done => { presses.push({ body: JSON.parse(init.body), done }) }) : undefined,
+    })
+    await waitUntil(() => page.replyBoxes().length === 1, 'the board draws the request')
+    page.replyBoxes()[0].value = reason
+    page.click(page.findByClass('approval-why')[0].childNodes[1].childNodes[0])
+    await waitUntil(() => presses.length === 1, 'the denial is sent')
+    assert.equal(presses[0].body.reason, reason)
+    // Emptied and the same words typed again before the answer, as a person's keys type them.
+    for (const value of ['', reason]) {
+      const box = page.replyBoxes()[0]
+      box.value = value
+      for (const fn of box.listeners.input ?? []) fn({})
+    }
+    // The board settled the press and draws no request: the reason stays under Needs, read-only, and the person closes it.
+    answerBoard = { ...shown, approvals: { cards: [], waiting: 0 } }
+    await waitUntil(() => { page.runTimers(); return page.findByClass('approval-kept').length === 1 }, 'the reason stays, read-only')
+    page.click(buttonIn(page.findByClass('approval-kept')[0], EN.awayDismiss))
+    assert.equal(page.findByClass('approval-kept').length, 0, 'closed')
+    // The answer to the press comes back only now, and then the board moves.
+    const polls = page.pollCount()
+    answerBoard = { moved: true, next: syntheticHandoff }
+    presses[0].done(Response.json({ note: 'Synthetic note' }, { status: 200 }))
+    await waitUntil(() => page.pollCount() > polls, 'the page has its answer and reads the board')
+    await waitUntil(() => { page.runTimers(); return page.replacements().length > 0 || page.mainText().includes(EN.serveMoved) }, 'the page handles the moved reply')
+    assert.deepEqual(page.mainBoxes(), [], 'the closed words do not come back')
+    assert.deepEqual(page.replacements(), [syntheticHandoff])
   } finally { await board.close() }
 })
 
