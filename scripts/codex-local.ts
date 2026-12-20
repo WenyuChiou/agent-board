@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import * as nodeFs from 'node:fs'
+import * as nodePath from 'node:path'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -26,6 +28,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
+import { PENDING_LIMIT, queuedNames } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
@@ -1727,10 +1730,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // a process killed while holding the board lock blocks every hook until the lock goes stale.
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
+    // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
+    // checked once, before the save. A refusal fails the hook with its own code, so the log says why. The one exception: this
+    // copy keeps a reply's closing question, unmasked, as on main, so such an entry keeps main's own line and is saved only while
+    // fewer than 64 files wait; past that the hook worker saves its raw copy, which keeps the status alone (#2622).
+    const hasQuestion = current !== undefined && typeof (current.payload as { question?: unknown }).question === 'string'
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      if (pendingFiles().length >= 64) throw error
+      if (hasQuestion) {
+        if (pendingFiles().length >= 64) throw error
+      } else if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length >= PENDING_LIMIT) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
       queuedFile = file
@@ -1863,9 +1873,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             } catch {}
           }
           // A hook with a backlog to replay saves its own event first: if the replay runs out
-          // of time, the queue write itself would be past the deadline and the event lost.
-          const backlog = pendingFiles().length
-          if (value !== undefined && mode !== '--codex-report' && backlog > 0 && backlog < 64) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
+          // of time, the queue write itself would be past the deadline and the event lost. The folder's listing decides: 300 names
+          // or more are counted in queue() alone, and no queued file is read before the replay.
+          const listed = pendingFiles().length
+          if (value !== undefined && mode !== '--codex-report' && listed > 0 && listed < (hasQuestion ? 64 : PENDING_LIMIT)) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
           // Queued events go first, oldest first, so every session's events land in the order
           // they happened. Invalid or missing entries are dropped; system errors keep them for retry.
           for (const name of pendingFiles()) {

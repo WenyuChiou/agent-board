@@ -1682,7 +1682,8 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
   assert.match(line, /Codex setup is incomplete/)
   assert.match(line, /agent-board setup --agent codex/)
   assert.match(line, /Cursor's hooks hit a snag 2 times, last 20 minutes ago/)
-  assert.match(line, /Nothing was lost/)
+  // The line also says a report did not reach the board, so it no longer says nothing was lost.
+  assert.doesNotMatch(line, /Nothing was lost/)
   assert.match(line, /nothing to do/)
   assert.match(line, /Grok Build found no board running once, last 20 minutes ago/)
   assert.match(line, /run agent-board to open the board again/)
@@ -1742,6 +1743,70 @@ test('plain doctor reads a timed-out wait, hold or hand-over hook as a message t
   assert.doesNotMatch(line, /(?:Grok Build|Codex) could not report/)
   assert.match(line, /send again any message the board shows as not delivered: agent-board/)
   assert.match(text, /agent-board setup --agent cursor/)
+})
+
+// A board's events saved for replay are held to 300. Doctor counts them from the pending folder through its own reader, names the
+// board's queue when it is filling, and says from the count alone that an event that comes in while it is full is dropped; only a logged refusal says reports were
+// lost (#2622).
+const queueEntry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
+const queueFiles = (count, extra = {}) => {
+  const queued = Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, queueEntry(index)]))
+  return { queued, files: { ...queued, ...extra } }
+}
+const queueDoctor = async (count, extra) => {
+  const { queued, files } = queueFiles(count, extra)
+  const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
+  noInternals(text)
+  return text
+}
+test('doctor reports a filling queue and a full queue with its reason (#2622)', async () => {
+  // A few queued events are an ordinary busy moment: nothing to say.
+  assert.doesNotMatch(await queueDoctor(3), /queue/i)
+  // From 240 the queue is filling, and doctor names it and its depth.
+  const filling = await queueDoctor(240)
+  assert.match(filling, /filling: 240 of 300/)
+  assert.doesNotMatch(filling, /is dropped/)
+  // At 300 it is full, and an event that comes in is dropped: no refusal has to have been seen.
+  const full = await queueDoctor(300)
+  assert.match(full, /queue/i)
+  assert.match(full, /full/i)
+  assert.match(full, /is dropped/)
+  // The count alone cannot show that a report was lost: only a logged refusal says so.
+  assert.doesNotMatch(full, /did not reach the board/)
+  assert.notEqual(full, filling)
+})
+
+test('doctor says a full queue drops new events, and never that nothing was lost (#2622)', async () => {
+  const text = await queueDoctor(300, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUED\n` })
+  assert.match(text, /is dropped/)
+  assert.doesNotMatch(text, /nothing was lost/i)
+  assert.doesNotMatch(text, /did not reach the board/)
+})
+
+test('doctor does not say this board dropped events when only the account\'s log holds a refusal (#2622)', async () => {
+  // Another board's writer refused an event: the log says so for the account, and this board holds 240.
+  const text = await queueDoctor(240, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUE_FULL\n` })
+  assert.match(text, /filling: 240 of 300/)
+  assert.doesNotMatch(text, /is dropped/)
+  assert.match(text, /hook queue was full/, 'the per-agent history line is still shown')
+  assert.match(text, /did not reach the board/, 'a logged refusal is what says reports were lost')
+})
+
+// A queue entry another process removed, or one that cannot be read at that moment, is not this board's entry to count: a
+// writer that counted it would refuse an event while a place was free (#2622).
+test('a queued entry that vanished or cannot be read is not counted against the board (#2622)', async () => {
+  const [{ queuedNames }] = await loadSources('../hooks/pending-queue.ts')
+  const path = { resolve: text => text, join: (...parts) => parts.join('/') }
+  const entry = progress => JSON.stringify({ version: 1, progress })
+  for (const code of ['ENOENT', 'EPERM', 'EBUSY']) {
+    const own = Array.from({ length: 299 }, (_, index) => `${String(index).padStart(15, '0')}-own-${index}.json`)
+    const names = [...own, `${String(999).padStart(15, '0')}-gone.json`]
+    const fs = {
+      readdirSync: () => names,
+      readFileSync: file => { if (file.endsWith('-gone.json')) throw Object.assign(new Error(code), { code }); return entry('/board/a.md') },
+    }
+    assert.equal(queuedNames(fs, path, '/pending', '/board/a.md', false, 300).length, 299, code)
+  }
 })
 
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
