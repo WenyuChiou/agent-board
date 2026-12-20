@@ -10988,9 +10988,9 @@ syncFault2067()
   const end = BOARD_SCRIPT.indexOf('var isCutSettledAt =', start)
   assert.ok(start >= 0 && end > start, 'the mutation targets the bundled proof writer')
   const writer = BOARD_SCRIPT.slice(start, end)
-  const needle = 'throw fileError(file, error);\n    }\n  }\n  const stamp = isWritten'
+  const needle = 'throw fileError(file, error);\n  }\n  try {'
   assert.ok(writer.includes(needle), 'the mutation found the proof error propagation')
-  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'pendingQuestionProofs.delete(file); return;\n    }\n  }\n  const stamp = isWritten') + BOARD_SCRIPT.slice(end)
+  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'pendingQuestionProofs.delete(file); return;\n  }\n  try {') + BOARD_SCRIPT.slice(end)
   await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
 })
 

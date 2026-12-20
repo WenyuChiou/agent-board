@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { closeSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { redact } from '../hooks/redact'
 import { sharedLock } from '../hooks/history'
 import { isSharedLockStuck, LOCAL_LOCK_STALE_MS } from '../hooks/lock-state'
 import { withLocalLock } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
-import { isQuestionProof, questionProofOf } from '../hooks/questions'
+import { isQuestionProof, questionProofJson, questionProofOf } from '../hooks/questions'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import type { Context, RepairTarget } from './doctor'
 
@@ -37,6 +37,8 @@ const repairState = (c: LockRepairContext, { code, file }: RepairTarget): Result
     if (code === 'QUESTION_PROOF_TORN') {
       // Read again where the move happens: a board may have written a whole proof since doctor looked (#2625).
       const proof = questionProofOf(c.progress, basename(file))
+      // A folder, link or other non-regular entry is not read: mtime refuses it.
+      if (c.fs.mtime(file) === null) return 'gone'
       const text = c.fs.read(file)
       if (text === null || proof === null || isQuestionProof(text, proof.kind, proof.hash)) return 'gone'
       return null
@@ -83,9 +85,24 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
           test?.('move', file)
           const latest = check()
           if (latest !== null) return { status: latest }
-          try { renameSync(file, aside) } catch (error) {
-            if (errorCode(error) === 'ENOENT' && statIfPresent(file) === undefined) return { status: 'gone' }
-            throw error
+          if (isProof) {
+            // The name says what the proof proves, so the damaged copy is kept beside it and the proof is written whole:
+            // a retired question must not come back as waiting, nor an answered key migrate again (#2625).
+            const proof = questionProofOf(c.progress, basename(file))
+            const temp = join(dirname(file), `${basename(c.progress).replace(/\.md$/i, '')}-questions-proof.${process.pid}-${randomUUID()}.tmp`)
+            try {
+              copyFileSync(file, aside)
+              writeFileSync(temp, questionProofJson(proof?.kind ?? 'retired', proof?.hash ?? ''), { flag: 'wx', mode: 0o600 })
+              renameSync(temp, file)
+            } catch (error) {
+              try { unlinkSync(temp) } catch {}
+              throw error
+            }
+          } else {
+            try { renameSync(file, aside) } catch (error) {
+              if (errorCode(error) === 'ENOENT' && statIfPresent(file) === undefined) return { status: 'gone' }
+              throw error
+            }
           }
           moved = aside
           return { status: 'moved', aside }

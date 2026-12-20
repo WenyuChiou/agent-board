@@ -1244,6 +1244,18 @@ test('--fix leaves a torn retirement proof whole, so --tidy keeps the block that
   assert.deepEqual(readdirSync(f.data).filter(name => name.startsWith('progress-archive-')), [])
 })
 
+test('--fix moves an old proof temp file whose writer is gone aside, and leaves one whose writer is alive (#2625, guard)', t => {
+  const f = fixture(t)
+  const dead = join(f.data, `progress-questions-proof.${DEAD_PID}-00000000-0000-4000-8000-000000000000.tmp`)
+  const live = join(f.data, `progress-questions-proof.${process.pid}-00000000-0000-4000-8000-000000000001.tmp`)
+  expired(dead, 'cut short')
+  expired(live, 'writer alive')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => entry.status).sort(), ['inUse', 'moved'])
+  assert.deepEqual(asideBytes(dead), [Buffer.from('cut short')])
+  assert.equal(readFileSync(live, 'utf8'), 'writer alive')
+})
+
 test('--fix leaves a valid question proof alone (#2625, guard)', t => {
   const f = fixture(t)
   expired(proofFileOf(f, 'retired'), proofText('retired'))

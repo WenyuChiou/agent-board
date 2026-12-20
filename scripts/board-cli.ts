@@ -858,24 +858,34 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
 const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
-  // A whole proof is left as it is. Anything else at its name (nothing, or a copy a crash cut short) is replaced by a
-  // finished temporary file renamed over it, so no reader sees half a proof and a torn one cannot stay (#2625). The
-  // caller holds the question files lock, so no other writer is in this step. The temp name ends in .tmp, so no proof or
-  // capture reader takes it for a file of its own.
+  // The proof is finished in a temporary file and linked onto its name, which never replaces a file already there, so
+  // no reader sees half a proof. A name that is taken holds a whole proof, which stays as it is, or a copy a crash cut
+  // short, which the finished one replaces (#2625). The caller holds the question files lock. A refused link is not
+  // sent to the move program: the proof stays pending and the next view tries again. The temp name ends in .tmp and
+  // is shorter than the proof's, so no proof or capture reader takes it for a file of its own.
   let isWritten = false
-  if (!isQuestionProof(read(file), kind, hash)) {
-    const temp = `${file}.${process.pid}-${randomUUID()}.tmp`
+  const temp = `${path.replace(/\.md$/i, '')}-questions-proof.${process.pid}-${randomUUID()}.tmp`
+  try {
+    const fd = openSync(temp, 'wx', 0o600)
+    try { writeFileSync(fd, questionProofJson(kind, hash)) } finally { closeSync(fd) }
     try {
-      const fd = openSync(temp, 'wx', 0o600)
-      try { writeFileSync(fd, questionProofJson(kind, hash)) } finally { closeSync(fd) }
-      renameSync(temp, file)
-      writes += 1
+      linkSync(temp, file)
       isWritten = true
     } catch (error) {
-      try { unlinkSync(temp) } catch {}
-      throw fileError(file, error)
+      const code = (error as { code?: string } | null)?.code
+      if (code !== 'EEXIST') {
+        // A volume without hard links cannot link at all; there a free name takes the temp file by rename.
+        if (code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP') throw error
+        if (lstatSync(file, { throwIfNoEntry: false }) === undefined) { renameSync(temp, file); isWritten = true }
+      }
+      if (!isWritten && !isQuestionProof(read(file), kind, hash)) { renameSync(temp, file); isWritten = true }
     }
+    if (isWritten) writes += 1
+  } catch (error) {
+    try { unlinkSync(temp) } catch {}
+    throw fileError(file, error)
   }
+  try { unlinkSync(temp) } catch {}
   const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })
   rememberOwnWrite(file, stamp)

@@ -288,11 +288,11 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   // The question files have a lock and recovery gate of their own, beside the ledger (#2625).
   const questionGate = `${questionFilesLockPath(progress)}.recover`
   await group('gate', add => {
-    for (const file of [gate, questionGate]) {
-      const state = lockState(c, file)
-      if (file !== gate && !state.exists) continue
+    for (const [file, scope] of [[gate, 'shared'], [questionGate, 'questions']] as const) {
+      const state = { ...lockState(c, file), scope }
+      if (scope === 'questions' && !state.exists) continue
       if (state.exists && (state.owner === 'dead' || state.owner === 'unreadable' && state.ageMs >= LOCAL_LOCK_STALE_MS)) {
-        add(state, d.gate, 'RECOVERY_GATE_STUCK')
+        add(state, scope === 'questions' ? d.questionGate : d.gate, 'RECOVERY_GATE_STUCK')
         targets?.push({ code: 'RECOVERY_GATE_STUCK', file })
       } else if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
       else add(state, undefined, undefined, state.exists ? d.owners[state.owner] : undefined)
@@ -411,7 +411,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'CLAUDE_RUN') add(p.claudeRun(Number(check.count)), p.steps.updatePlugin)
     else if (code === 'NUL_BYTES' || code === 'TORN_FILE') add(p.torn(String(check.file)), p.steps.restoreFile(String(check.file)))
     else if (code === 'TEMP_LEFTOVER') add(p.temps(Number(check.count)), fixStep)
-    else if (code === 'RECOVERY_GATE_STUCK') add(p.gate, fixStep)
+    else if (code === 'RECOVERY_GATE_STUCK') add(p.gate(check.scope === 'questions' ? 'questions' : 'shared'), fixStep)
     else if (code === 'QUESTION_PROOF_TORN') add(p.proof, fixStep)
     else if (code === 'SETTINGS_LOCK_STALE') add(p.settingsLock, fixStep)
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
