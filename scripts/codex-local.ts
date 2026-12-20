@@ -1731,11 +1731,16 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
     // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
-    // checked once, before the save. A refusal fails the hook with its own code, so the log says why.
+    // checked once, before the save. A refusal fails the hook with its own code, so the log says why. The one exception: this
+    // copy keeps a reply's closing question, unmasked, as on main, so such an entry keeps main's own line and is saved only while
+    // fewer than 64 files wait; past that the hook worker saves its raw copy, which keeps the status alone (#2622).
+    const hasQuestion = current !== undefined && typeof (current.payload as { question?: unknown }).question === 'string'
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length >= PENDING_LIMIT) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
+      if (hasQuestion) {
+        if (pendingFiles().length >= 64) throw error
+      } else if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length >= PENDING_LIMIT) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
       queuedFile = file
@@ -1871,7 +1876,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           // of time, the queue write itself would be past the deadline and the event lost. The folder's listing decides: 300 names
           // or more are counted in queue() alone, and no queued file is read before the replay.
           const listed = pendingFiles().length
-          if (value !== undefined && mode !== '--codex-report' && listed > 0 && listed < PENDING_LIMIT) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
+          if (value !== undefined && mode !== '--codex-report' && listed > 0 && listed < (hasQuestion ? 64 : PENDING_LIMIT)) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
           // Queued events go first, oldest first, so every session's events land in the order
           // they happened. Invalid or missing entries are dropped; system errors keep them for retry.
           for (const name of pendingFiles()) {

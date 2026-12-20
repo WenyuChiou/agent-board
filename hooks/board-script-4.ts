@@ -7015,7 +7015,7 @@ export const LINES = [
 "    else if (code === \"QUEUE_FILLING\") {",
 "      add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait);",
 "      if (Number(check.count) >= PENDING_LIMIT)",
-"        add(p.queueRefused, p.steps.wait, p.reportsMissing);",
+"        add(p.queueRefused, p.steps.wait);",
 "    } else if (code === \"SERVER_OLDER\")",
 "      add(p.serverOlder, p.steps.restart);",
 "    else if (check.check === \"hooks\" && hookKind(code) === \"older\")",

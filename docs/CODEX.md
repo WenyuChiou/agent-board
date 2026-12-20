@@ -155,7 +155,9 @@ A board takes saved events until 300 of its own are waiting (other boards sharin
 the same moment can leave a few more, and an event that was saved is never dropped to get back under 300. A hook that finds 300
 waiting drops its event and writes `REPORTER_QUEUE_FULL` to `hook-errors.log`; `agent-board --print` and `agent-board doctor` name
 the queue from 240 on, and at 300 say that an event that comes in is dropped. A saved event keeps, besides its metadata, an approval's
-command and description with secrets masked, and nothing read from a reply: no question, no prompt and no other tool input.
+command and description with secrets masked. The board script's own copy also keeps a reply's closing question, unmasked, as
+before, and only while fewer than 64 files wait; from 64 on such an event is left to the hook worker's copy, which keeps the
+status alone. Neither keeps a prompt or any other tool input.
 The page does not show the queue yet.
 
 This feature does not send replies to an active desktop thread. A file, mock or accepted

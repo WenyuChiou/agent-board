@@ -408,10 +408,10 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
     // A launcher reuses a running board, so an older one has to be stopped first.
     else if (code === 'QUEUE_FILLING') {
-      // A full queue (the writers' own rule: 300 or more) drops an event that comes in, so no refusal has to have been seen; a count
-      // short of that cannot show that anything was lost, and says nothing of it.
+      // A full queue (the writers' own rule: 300 or more) drops an event that comes in, so no refusal has to have been seen. The
+      // count alone cannot show that a report was lost: only a logged refusal (the 'full' kind below) says so.
       add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait)
-      if (Number(check.count) >= PENDING_LIMIT) add(p.queueRefused, p.steps.wait, p.reportsMissing)
+      if (Number(check.count) >= PENDING_LIMIT) add(p.queueRefused, p.steps.wait)
     }
     else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
     else if (check.check === 'hooks' && hookKind(code) === 'older') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
