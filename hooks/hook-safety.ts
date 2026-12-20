@@ -1,5 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
-import { CLOSING_MAX, PENDING_LIMIT, closingWords, fullMarkName, queuedNames, settleQueued } from './pending-queue.ts'
+import { CLOSING_MAX, PENDING_LIMIT, closingWords, fullMarkName, queuedNames } from './pending-queue.ts'
 import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
@@ -262,7 +262,6 @@ const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if 
 ${hookRecoverySource(home, script, dataRoot)}
 // The queue's count and closing-words helpers, shared with the board script (hooks/pending-queue.ts, #2622).
 const queuedNames = ${queuedNames}
-const settleQueued = ${settleQueued}
 const fullMarkName = ${fullMarkName}
 const closingWords = ${closingWords}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
@@ -403,8 +402,8 @@ const run = async () => {
         if (failure) hookError(failure)
         return fail('REPORTER_QUEUED')
       }
-      // One policy for this worker and the board script (hooks/pending-queue.ts): a board has room for ${PENDING_LIMIT}; the entry is
-      // saved first and counted after, so concurrent workers cannot pass the limit together.
+      // One policy for this worker and the board script (hooks/pending-queue.ts): a board's queue takes events while it holds fewer
+      // than ${PENDING_LIMIT}; a saved event is never taken back, so workers checking together can pass it by a few.
       const board = String(value('--progress-file') ?? ''), isWindows = process.platform === 'win32'
       // A refused event is told apart from a timeout in the log, and leaves the mark the board reads the reason from.
       const refuse = () => {
@@ -436,7 +435,7 @@ const run = async () => {
       try {
         const words = {}
         const isCodexEvent = args.includes('--codex-event')
-        const isAsked = isCodexEvent ? hookName === 'Stop' || agent === 'cursor' && hookName === 'afterAgentResponse' : args.includes('--agent-status') && value('--state') === 'waiting'
+        const isAsked = isCodexEvent ? hookName === 'Stop' || agent === 'cursor' && hookName === 'afterAgentResponse' : args.includes('--agent-status') && (value('--state') ?? payload.state) === 'waiting'
         if (isAsked) {
           const extra = payload.extra !== null && typeof payload.extra === 'object' && !Array.isArray(payload.extra) ? payload.extra : {}
           const replies = [['last_assistant_message', payload.last_assistant_message], ['lastAssistantMessage', payload.lastAssistantMessage], ...(agent === 'cursor' ? [['text', payload.text]] : []),
@@ -463,7 +462,6 @@ const run = async () => {
       fs.writeFileSync(temporary, JSON.stringify({ version: 1, kind: 'raw', at: started, now, argv: reporterArgs, env, payload: kept }), { flag: 'wx', mode: 0o600 })
       fs.renameSync(temporary, file)
       temporary = undefined
-      if (settleQueued(fs, file, queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}), ${PENDING_LIMIT}) === 'full') return refuse()
       requestRecovery()
       if (failure) hookError(failure)
       return fail('REPORTER_QUEUED')

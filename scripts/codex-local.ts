@@ -28,7 +28,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { PENDING_LIMIT, fullMarkName, queuedNames, settleQueued } from '../hooks/pending-queue'
+import { PENDING_LIMIT, fullMarkName, queuedNames } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
@@ -1733,7 +1733,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
     // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
-    // counted after the save as well as before it. A refusal fails the hook with its own code, so the log says why, and leaves a
+    // checked once, before the save. A refusal fails the hook with its own code, so the log says why, and leaves a
     // mark for the board's own words about it.
     const fullMark = join(dirname(pending), fullMarkName(nodePath, progress, process.platform === 'win32'))
     const queue = (error: unknown): void => {
@@ -1747,7 +1747,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (names().length >= PENDING_LIMIT) refuse()
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
-      if (settleQueued(nodeFs, file, names(), PENDING_LIMIT) === 'full') refuse()
       queuedFile = file
     }
     // Antigravity's turn log (#1396, D2): appended to before the lock below and before any board call, so a lock that stays
@@ -1879,7 +1878,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           }
           // A hook with a backlog to replay saves its own event first: if the replay runs out
           // of time, the queue write itself would be past the deadline and the event lost.
-          const backlog = pendingFiles().length
+          const backlog = queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', 0).length
           if (value !== undefined && mode !== '--codex-report' && backlog > 0 && backlog < PENDING_LIMIT) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
           // Queued events go first, oldest first, so every session's events land in the order
           // they happened. Invalid or missing entries are dropped; system errors keep them for retry.
