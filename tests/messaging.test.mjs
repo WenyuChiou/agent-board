@@ -6308,6 +6308,9 @@ const codexKnown = (dir, ...threads) => writeFileSync(join(dir, 'progress.md'), 
 const codexId = id => id + codexSuffix
 let sharedCodex = null
 after(async () => { if (sharedCodex) { await sharedCodex.board.close().catch(() => undefined); rmSync(sharedCodex.dir, { recursive: true, force: true }) } })
+// A thread id of its own for the nth Codex fixture of one run: 36 characters for any n, as the receiver takes only those
+// (THREAD in scripts/codex-receiver.mjs), and never codexThread. The hundredth used to get 37 and the fifty-fifth codexThread (#2670).
+const codexFixtureThread = n => '11111111-2222-4333-8444-' + String(n).padStart(12, '0')
 const codexFixture = async fn => {
   if (!sharedCodex) {
     const dir = mkdtempSync(join(tmpdir(), 'board-codex-shared-'))
@@ -6316,10 +6319,15 @@ const codexFixture = async fn => {
   const n = ++sharedCodex.count
   const sub = join(sharedCodex.dir, 't' + n)
   mkdirSync(sub, { recursive: true })
-  codexCurrent = '11111111-2222-4333-8444-5555555555' + String(n).padStart(2, '0'); codexSuffix = '-' + n
+  codexCurrent = codexFixtureThread(n); codexSuffix = '-' + n
   sharedCodex.threads.push(codexCurrent); codexKnown(sharedCodex.dir, ...sharedCodex.threads)
   try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = '' }
 }
+test('every Codex fixture of one run, the thousandth too, gets a thread id of its own that the Codex receiver takes (#2670)', () => {
+  const ids = Array.from({ length: 1000 }, (_, i) => codexFixtureThread(i + 1))
+  for (const id of ids) assert.match(id, /^[a-f0-9-]{36}$/i)
+  assert.equal(new Set([codexThread, ...ids]).size, ids.length + 1)
+})
 const codexMock = new URL('./helpers/codex-daemon-mock.mjs', import.meta.url)
 // Skip an incomplete trailing line while the mock proxy appends to its log so waitFor keeps polling; earlier lines still throw.
 const parseCodexLogCalls = text => {
