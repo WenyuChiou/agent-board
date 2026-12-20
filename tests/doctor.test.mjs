@@ -1504,66 +1504,44 @@ test('plain doctor reads a timed-out wait, hold or hand-over hook as a message t
 })
 
 // A board's events saved for replay are held to 300. Doctor counts them from the pending folder through its own reader, names the
-// board's queue when it is filling, and, when events were refused, says so and why, instead of reading the log's line as quiet (#2622).
-// The proposed code for that line is REPORTER_QUEUE_FULL (beside REPORTER_QUEUED, which stays quiet).
+// board's queue when it is filling, and says from the count alone that an event that comes in while it is full is dropped (#2622).
+const queueEntry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
+const queueFiles = (count, extra = {}) => {
+  const queued = Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, queueEntry(index)]))
+  return { queued, files: { ...queued, ...extra } }
+}
+const queueDoctor = async (count, extra) => {
+  const { queued, files } = queueFiles(count, extra)
+  const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
+  noInternals(text)
+  return text
+}
 test('doctor reports a filling queue and a full queue with its reason (#2622)', async () => {
-  const entry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
-  const queue = count => Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, entry(index)]))
-  const [{ fullMarkName }] = await loadSources('../hooks/pending-queue.ts')
-  const mark = fullMarkName({ resolve: text => text }, '/synthetic/progress.md', false)
-  const doctor = async (count, isRefused) => {
-    const queued = queue(count)
-    const files = { ...queued, ...(isRefused ? { [mark]: '' } : {}) }
-    const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
-    noInternals(text)
-    return text
-  }
   // A few queued events are an ordinary busy moment: nothing to say.
-  assert.doesNotMatch(await doctor(3), /queue/i)
-  // The 300th is admitted: the queue is filling, and doctor names it and its depth.
-  const filling = await doctor(300)
-  assert.match(filling, /queue/i)
-  assert.match(filling, /300/)
-  // An event was refused: doctor says the queue is full and that events were not saved, not that nothing was lost.
-  const full = await doctor(300, true)
+  assert.doesNotMatch(await queueDoctor(3), /queue/i)
+  // From 240 the queue is filling, and doctor names it and its depth.
+  const filling = await queueDoctor(240)
+  assert.match(filling, /filling: 240 of 300/)
+  assert.doesNotMatch(filling, /is dropped/)
+  // At 300 it is full, and an event that comes in is dropped: no refusal has to have been seen.
+  const full = await queueDoctor(300)
   assert.match(full, /queue/i)
   assert.match(full, /full/i)
+  assert.match(full, /is dropped/)
   assert.notEqual(full, filling)
 })
 
-// This board's refusal is its mark: the log is the account's, with no board in a line, so it never decides what this board dropped (#2622).
-test('doctor says events were dropped, and never that nothing was lost, when a full queue has its refusal mark (#2622)', async () => {
-  const [{ fullMarkName }] = await loadSources('../hooks/pending-queue.ts')
-  const entry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
-  const queued = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, entry(index)]))
-  const mark = fullMarkName({ resolve: text => text }, '/synthetic/progress.md', false)
-  const files = { ...queued, [mark]: '' }
-  const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
-  assert.match(text, /dropped/i)
-  assert.doesNotMatch(text, /nothing was lost/i)
-})
-
-test('doctor never says nothing was lost on a line that says reports did not reach the board (#2622)', async () => {
-  const [{ fullMarkName }] = await loadSources('../hooks/pending-queue.ts')
-  const entry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
-  const queued = Object.fromEntries(Array.from({ length: 300 }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, entry(index)]))
-  const mark = fullMarkName({ resolve: text => text }, '/synthetic/progress.md', false)
-  // The log line of the refusal was overwritten by a later write: only a queued line is left, beside the mark.
-  const files = { ...queued, [mark]: '', 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUED\n` }
-  const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
-  assert.match(text, /dropped/i)
-  assert.match(text, /did not reach the board/i)
+test('doctor says a full queue drops new events, and never that nothing was lost (#2622)', async () => {
+  const text = await queueDoctor(300, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUED\n` })
+  assert.match(text, /is dropped/)
   assert.doesNotMatch(text, /nothing was lost/i)
 })
 
 test('doctor does not say this board dropped events when only the account\'s log holds a refusal (#2622)', async () => {
-  const entry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
-  const queued = Object.fromEntries(Array.from({ length: 240 }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, entry(index)]))
-  // Another board's writer refused an event: the log says so for the account, and this board has no mark.
-  const files = { ...queued, 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUE_FULL\n` }
-  const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
+  // Another board's writer refused an event: the log says so for the account, and this board holds 240.
+  const text = await queueDoctor(240, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUE_FULL\n` })
   assert.match(text, /filling: 240 of 300/)
-  assert.doesNotMatch(text, /Events that came in while it was full were dropped/)
+  assert.doesNotMatch(text, /is dropped/)
   assert.match(text, /hook queue was full/, 'the per-agent history line is still shown')
 })
 
