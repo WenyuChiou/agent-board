@@ -1840,6 +1840,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)
     let delay = 50
     let processed = 0
+    let replayed = 0
     let report: CodexReport | undefined
     for (;;) {
       // Delivery reads the mailbox and the ACK only (deliverTurnEvent): no block is written, so no board file is held here.
@@ -1903,6 +1904,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             }
             if (isRemoved && dropped !== undefined) logPendingDrop(home, stored, dropped)
             processed += 1
+            if (dropped === undefined) replayed += 1
           }
           if (current === undefined) return
           if (isInferredReport && reportSession() !== current.session) throw new Error('UNBOUND_REPORT')
@@ -1917,7 +1919,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         break
       } catch (error) {
         if (isDenied(error) && markReport(error)) return true
-        if (!isBusy(error) && !(error instanceof Error && error.message === 'HOOK_TIMEOUT')) throw error
+        if (!isBusy(error) && !(error instanceof Error && error.message === 'HOOK_TIMEOUT')) {
+          // A helper's pass that fails partway still says what it replayed before the failure (#2646). A manual pass fails as before.
+          if (recoveryOwner !== undefined && ownership === 'owned') { output({ recoveryVersion: 1, processed, replayed, failed: true, owner: ownership }); return true }
+          throw error
+        }
         // Save before a bounded wait: Windows lock recovery and timer scheduling
         // can consume the remaining budget, after which the write guard must close.
         // A full queue does not fail yet: like a hook without a deadline, it waits and retries.
@@ -1943,7 +1949,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           return entry.version === 1 && isHookEntry(entry) && entry.progress === progress
         } catch (error) { return (error as { code?: string }).code !== 'ENOENT' }
       }).length
-      output({ recoveryVersion: 1, processed, pending: remaining, ...(recoveryOwner === undefined ? {} : { owner: ownership }) })
+      output({ recoveryVersion: 1, processed, pending: remaining, ...(recoveryOwner === undefined ? {} : { replayed, owner: ownership }) })
       return true
     }
     const { session } = current

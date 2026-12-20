@@ -169,13 +169,16 @@ const recoverPending = () => {
       })
       let outcome
       try { if (!result.error && result.status === 0 && !result.signal) outcome = JSON.parse(result.stdout) } catch {}
-      if (outcome?.recoveryVersion !== 1 || !Number.isSafeInteger(outcome.processed) || outcome.processed < 0 || !Number.isSafeInteger(outcome.pending) || outcome.pending < 0) throw Error('RECOVERY_FAILED')
-      replayed += outcome.processed
+      // A board script from before #2646 has no replayed: its processed stands in.
+      const count = outcome?.replayed ?? outcome?.processed
+      if (outcome?.recoveryVersion !== 1 || !Number.isSafeInteger(count) || count < 0) throw Error('RECOVERY_FAILED')
+      replayed += count
+      if (outcome.failed === true || !Number.isSafeInteger(outcome.pending) || outcome.pending < 0) throw Error('RECOVERY_FAILED')
       // Another helper holds the claim and owes the queue.
       if (outcome.owner === 'coalesced') { isOver = true; return }
       if (outcome.owner !== 'busy' && outcome.owner !== 'owned') throw Error('RECOVERY_OWNERSHIP')
       if (outcome.owner === 'owned') previous = token
-      if (outcome.owner === 'busy' || outcome.processed === 0 && outcome.pending > 0) {
+      if (outcome.owner === 'busy' || count === 0 && outcome.pending > 0) {
         stuck += 1
         if (stuck >= 3) break
         pauseFor(pause)
