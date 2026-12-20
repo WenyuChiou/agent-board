@@ -17424,6 +17424,7 @@ test('automatic hook recovery starts one helper when two hooks find no claim at 
     assert.equal(run.starts, 1, recoveryWitness(f, recovery, probe)())
     unlinkSync(locked.marker)
     await waitForAutomaticRecovery(() => isRecoveryApplied(f, 'first-claimer') && isRecoveryApplied(f, 'second-claimer') && !existsSync(recovery.lease), () => recoveryWitness(f, recovery, probe)(), 12000)
+    await waitHelpersEnded(probe)
   } finally {
     if (locked) rmSync(locked.marker, { force: true })
     await stopRecoveryHelpers(probe)
@@ -17442,6 +17443,7 @@ test('automatic hook recovery takes over an old claim that still has its writer\
   linkSync(recovery.lease, own)
   try {
     await expectOneRecovery(f, recovery, probe, 'two-names')
+    await waitHelpersEnded(probe)
     assert.equal(existsSync(own), false, 'the writer\'s own second name is removed')
   } finally { await stopRecoveryHelpers(probe) }
 }))
@@ -17527,6 +17529,9 @@ require('node:module').syncBuiltinESMExports()
     // A spawn with no pid that also reports its error later is still one failed start.
     assert.equal(needed(), before + 1, 'one failed start, one log line: ' + JSON.stringify(hookLog(f).split(/\r?\n/).filter(Boolean).slice(-3)))
     await expectOneRecovery(f, recovery, probe, 'after-error')
+    // The helper's watcher writes its end into the fixture's folder after the helper exits: wait for it, or the folder can
+    // still be written to as it is removed (#2666).
+    await waitHelpersEnded(probe)
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
