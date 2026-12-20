@@ -15871,7 +15871,7 @@ require('node:module').syncBuiltinESMExports()
 const overStamps = f => readdirSync(f.root).filter(name => name.includes('.json.over.')).sort()
 const sumProcessed = probe => probe.passes().reduce((total, pass) => total + (pass.processed ?? 0), 0)
 const waitHelpersEnded = (probe, limit = 8000) => waitForAutomaticRecovery(() => probe.starts().every(({ pid }) => !isReporterAlive(pid)), 'the recovery helpers must end', limit)
-const resetProbe = f => { rmSync(join(f.home, 'probe-helper-starts'), { force: true }); rmSync(join(f.home, 'probe-recovery-passes'), { force: true }) }
+const resetProbe = f => { for (const name of ['probe-helper-starts', 'probe-recovery-passes', 'probe-helper-ends']) rmSync(join(f.home, name), { force: true }) }
 const tornFingerprint = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 32)
 // A recovery pass asks for the claim, as a helper's pass does, under the board lock; the answer is whether it owns the claim now.
 const passAskScript = f => {
@@ -16039,9 +16039,12 @@ const holdSource = `const hold = (what, isOpen, ms) => {
 const recoveryProbe = (f, pass = '(n, real) => real()') => {
   const spawnsFile = join(f.home, 'probe-helper-starts')
   const passesFile = join(f.home, 'probe-recovery-passes')
+  const endsFile = join(f.home, 'probe-helper-ends')
   const preload = join(f.home, 'probe-recovery.cjs')
   f.save(preload, `const child = require('node:child_process')
 const fs = require('node:fs')
+// A helper records its own end: a helper that is killed leaves no line, so a missing line is a helper that did not end on its own.
+if (process.argv.includes('--recover-pending')) process.on('exit', code => fs.appendFileSync(${JSON.stringify(endsFile)}, process.pid + ' ' + code + '\\n'))
 ${holdSource}const spawn = child.spawn
 const spawnSync = child.spawnSync
 child.spawn = (executable, args, options) => {
@@ -16059,7 +16062,7 @@ child.spawnSync = (executable, args, options) => {
   const result = answer(n, () => spawnSync(executable, args, options), spawnSync, extra => spawnSync(executable, args, { ...options, ...extra }))
   // What the pass answered, so a test can add up the events the passes replayed.
   let outcome = { ok: false }
-  try { const parsed = JSON.parse(result.stdout); outcome = { ok: result.status === 0 && !result.signal, processed: parsed.processed, pending: parsed.pending, owner: parsed.owner, by: process.pid } } catch {}
+  try { const parsed = JSON.parse(result.stdout); outcome = { ok: result.status === 0 && !result.signal && !result.error, processed: parsed.processed, pending: parsed.pending, owner: parsed.owner, by: process.pid } } catch {}
   const named = flag => { const at = args.indexOf(flag); return at >= 0 ? args[at + 1] : undefined }
   // A takeover: the pass names a claim other than the one it would make (its previous token is not its own).
   const takeover = named('--recovery-previous-token') !== named('--recovery-owner-token')
@@ -16076,10 +16079,21 @@ require('node:module').syncBuiltinESMExports()
     env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
     starts: () => lines(spawnsFile).map(line => { const [at, pid, by, token, previous] = line.split(' '); return { at: Number(at), pid: Number(pid), by: Number(by), token, previous } }),
     passes: () => lines(passesFile).map(line => JSON.parse(line)),
+    ends: () => new Map(lines(endsFile).map(line => line.split(' ').map(Number))),
   }
+}
+// What the helpers recorded themselves, checked before any table of their passes: every pass succeeded, every pass was made by
+// a helper a hook started, and every helper ended on its own with code 0. A record that is missing fails.
+const expectHelpersClean = probe => {
+  const starts = probe.starts(), passes = probe.passes(), ends = probe.ends()
+  const started = new Set(starts.map(({ pid }) => pid))
+  assert.ok(passes.every(pass => pass.ok === true), 'every pass succeeded: ' + JSON.stringify(passes))
+  assert.ok(passes.every(pass => started.has(pass.by)), 'every pass was made by a helper a hook started: ' + JSON.stringify({ starts, passes }))
+  assert.deepEqual(starts.map(({ pid }) => ends.get(pid)), starts.map(() => 0), 'every helper ended on its own with code 0: ' + JSON.stringify({ starts, ends: [...ends] }))
 }
 // Each helper's passes, in the order the helpers started: [owned, owner, processed, pending] for each pass.
 const passTable = probe => {
+  expectHelpersClean(probe)
   const passes = probe.passes().sort((one, other) => one.start - other.start)
   return probe.starts().map(({ pid }) => passes.filter(pass => pass.by === pid).map(pass => [pass.owned, pass.owner, pass.processed, pass.pending]))
 }
@@ -16219,6 +16233,11 @@ require('node:module').syncBuiltinESMExports()
       const [start] = probe.starts()
       assert.equal(start.previous, isLinked ? start.token : EMPTY_CLAIM, `round ${round}: the helper names ${isLinked ? 'its own claim' : 'the empty claim'}: ` + JSON.stringify(start))
       await waitHelpersEnded(probe)
+      // The helper's own record: one clean pass under the claim replayed both events (the stopped worker had queued its own before
+      // its claim write), a takeover only where it named the empty claim.
+      assert.deepEqual(passTable(probe), [[[true, 'owned', 2, 0]]], `round ${round}: one clean pass replayed both events: ` + JSON.stringify(probe.passes()))
+      assert.ok(isRecoveryApplied(f, `stopped-worker-${round}`), `round ${round}: the stopped worker's own event was replayed too`)
+      assert.equal(probe.passes()[0].takeover, !isLinked, `round ${round}: the pass took the empty claim over only without hard links: ` + JSON.stringify(probe.passes()))
     }
   } finally { await stopRecoveryHelpers(probe) }
 }))
@@ -16483,7 +16502,6 @@ test('an event queued during a recovery helper\'s first pass, before or after th
       // Before the count the first pass reports the late event waiting; after it, the first pass reports nothing left.
       const answered = passTable(probe)[0].map(([, , processed, pending]) => [processed, pending])
       assert.deepEqual(answered, order === 'before' ? [[1, 1], [1, 0]] : [[1, 0], [1, 0]], `${order}: what each pass replayed and left: ` + JSON.stringify(probe.passes()))
-      assert.ok(probe.passes().every(pass => pass.ok), `${order}: every pass answered: ` + JSON.stringify(probe.passes()))
       assert.equal(sumProcessed(probe), 2, `${order}: each event replayed once: ` + JSON.stringify(probe.passes()))
     }
   } finally { await stopRecoveryHelpers(probe) }
@@ -16649,6 +16667,7 @@ if (process.argv.includes('--recover-pending') && !isLate) {
     assert.equal(existsSync(gates.AB_PUBLISHED), false, 'the helper published no claim after its release')
     assert.equal(starts.length, 2, 'the late event\'s hook found no claim and started a job: ' + seen())
     assert.equal(starts[1].by, lateHook.pid, 'the late hook started the second job: ' + JSON.stringify(starts))
+    expectHelpersClean(probe)
     assert.equal(sumProcessed(probe), 2, 'each event replayed once: ' + JSON.stringify(probe.passes()))
   } finally { await stopRecoveryHelpers(probe) }
 }))
@@ -16692,6 +16711,7 @@ test('a hook that queues an event while a recovery helper works after its releas
     const own = probe.passes().filter(pass => pass.by === starts[0].pid).sort((one, other) => one.start - other.start)
     assert.deepEqual([own[0]?.owned, own[0]?.owner, own[0]?.processed, own[0]?.pending], [true, 'owned', 1, 0], 'the first pass replayed the first event under the claim and left nothing: ' + JSON.stringify(own))
     assert.ok(own.length >= 2 && own[0].owned && own.slice(1).every(pass => !pass.owned), `the helper's passes after its release asked for no claim: ${JSON.stringify(own)}`)
+    expectHelpersClean(probe)
     assert.equal(sumProcessed(probe), 3, 'each event replayed once: ' + JSON.stringify(probe.passes()))
   } finally { await stopRecoveryHelpers(probe) }
 }))
@@ -16940,7 +16960,13 @@ require('node:module').syncBuiltinESMExports()
 test('without hard links, a hook that reads a claim created but not yet written starts a second helper, which stops once the claim is written, and each queued event is replayed once (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
-  const probe = recoveryProbe(f)
+  // A helper's pass waits until the second helper has read the claim, and marks when it then goes on, so the first hook's
+  // helper cannot replay the events before the second helper has looked.
+  const probe = recoveryProbe(f, `(n, real) => {
+    hold('second helper read', () => { try { return fs.statSync(process.env.AB_B_READS).size > 0 } catch { return false } }, 6000)
+    if (!fs.existsSync(process.env.AB_A_GOES_ON)) fs.writeFileSync(process.env.AB_A_GOES_ON, String(Date.now()))
+    return real()
+  }`)
   const linkless = join(f.home, 'no-hard-links.cjs')
   f.save(linkless, `const fs = require('node:fs')
 fs.linkSync = () => { throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' }) }
@@ -16962,17 +16988,32 @@ ${holdSource}if (process.argv.includes('--hook-version')) {
   require('node:module').syncBuiltinESMExports()
 }
 `)
-  // The second hook's helper looks at the claim only once the first hook has written it.
+  // The second hook's helper looks at the claim only once the first hook has written it, and records each read of the claim it
+  // makes: its pid, when, and the bytes it read.
   const holdHelper = join(f.home, 'hold-helper-until-written.cjs')
   f.save(holdHelper, `const fs = require('node:fs')
-${holdSource}if (process.argv.includes('--recover-pending')) hold('claim written', () => { try { return fs.statSync(process.env.AB_CLAIM).size > 0 } catch { return false } }, 6000)
+${holdSource}if (process.argv.includes('--recover-pending')) {
+  hold('claim written', () => { try { return fs.statSync(process.env.AB_CLAIM).size > 0 } catch { return false } }, 6000)
+  const claims = new Set()
+  const openSync = fs.openSync
+  fs.openSync = (target, ...rest) => { const fd = openSync(target, ...rest); if (/hook-recovery-[0-9a-f]{64}\\.json$/.test(String(target))) claims.add(fd); return fd }
+  const readSync = fs.readSync
+  fs.readSync = (fd, buffer, ...rest) => {
+    const count = readSync(fd, buffer, ...rest)
+    if (claims.has(fd)) { const from = typeof rest[0] === 'number' ? rest[0] : 0; fs.appendFileSync(process.env.AB_B_READS, JSON.stringify({ pid: process.pid, at: Date.now(), text: Buffer.from(buffer).subarray(from, from + count).toString('utf8') }) + '\\n') }
+    return count
+  }
+  require('node:module').syncBuiltinESMExports()
+}
 `)
   const opened = join(f.home, 'first-claim-created'), done = join(f.home, 'second-hook-ended'), timeouts = join(f.home, 'timeouts')
+  const reads = join(f.home, 'second-helper-reads'), goesOn = join(f.home, 'first-helper-goes-on')
   const options = `${probe.env.NODE_OPTIONS} --require ${JSON.stringify(linkless)}`
+  const marks = { AB_B_READS: reads, AB_A_GOES_ON: goesOn, AB_TIMEOUTS: timeouts }
   try {
-    const first = fireStopWorker(f, { ...probe.env, NODE_OPTIONS: `${options} --require ${JSON.stringify(holdOpen)}`, AB_A_OPEN: opened, AB_B_DONE: done, AB_TIMEOUTS: timeouts }, 'linkless-first')
+    const first = fireStopWorker(f, { ...probe.env, ...marks, NODE_OPTIONS: `${options} --require ${JSON.stringify(holdOpen)}`, AB_A_OPEN: opened, AB_B_DONE: done }, 'linkless-first')
     await waitForAutomaticRecovery(() => existsSync(opened), () => 'the first hook must create its claim', 8000)
-    const second = await fireStopWorker(f, { ...probe.env, NODE_OPTIONS: `${options} --require ${JSON.stringify(holdHelper)}`, AB_CLAIM: recovery.lease, AB_TIMEOUTS: timeouts }, 'linkless-second')
+    const second = await fireStopWorker(f, { ...probe.env, ...marks, NODE_OPTIONS: `${options} --require ${JSON.stringify(holdHelper)}`, AB_CLAIM: recovery.lease }, 'linkless-second')
     // The route, before the first hook goes on: the second hook ended cleanly, the claim is still empty, and the one helper started
     // so far is the second hook's, naming the empty claim and not its own.
     try {
@@ -16992,8 +17033,14 @@ ${holdSource}if (process.argv.includes('--recover-pending')) hold('claim written
     const starts = probe.starts()
     assert.equal(starts.length, 2, 'the second hook\'s helper and the first hook\'s own: ' + seen())
     assert.deepEqual([starts[1].by, starts[1].previous], [held.pid, starts[1].token], 'the first hook wrote its claim and started a helper that holds it: ' + JSON.stringify(starts))
+    // The second helper's own read: it saw the first hook's written claim, before the first hook's helper went on.
+    const [read] = existsSync(reads) ? readFileSync(reads, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+    assert.equal(read?.pid, starts[0].pid, 'the second helper read the claim itself: ' + JSON.stringify({ read, starts }))
+    let seenToken
+    try { seenToken = JSON.parse(read.text).token } catch {}
+    assert.equal(seenToken, starts[1].token, 'the second helper read the first hook\'s claim, not an empty one nor its own: ' + JSON.stringify(read))
+    assert.ok(read.at <= Number(readFileSync(goesOn, 'utf8')), 'the second helper read the claim before the first hook\'s helper went on: ' + JSON.stringify({ read, goesOn: readFileSync(goesOn, 'utf8') }))
     assert.deepEqual(passTable(probe), [[], [[true, 'owned', 2, 0]]], 'the second helper found the claim written and stopped; the first replayed both events under its claim: ' + JSON.stringify(probe.passes()))
-    assert.ok(probe.passes().every(pass => pass.ok), 'every pass answered: ' + JSON.stringify(probe.passes()))
     assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
   } finally {
     f.save(done, '')
