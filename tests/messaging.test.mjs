@@ -6308,9 +6308,10 @@ const codexKnown = (dir, ...threads) => writeFileSync(join(dir, 'progress.md'), 
 const codexId = id => id + codexSuffix
 let sharedCodex = null
 after(async () => { if (sharedCodex) { await sharedCodex.board.close().catch(() => undefined); rmSync(sharedCodex.dir, { recursive: true, force: true }) } })
-// A thread id of its own for the nth Codex fixture of one run: 36 characters for any n, as the receiver takes only those
-// (THREAD in scripts/codex-receiver.mjs), and never codexThread. The hundredth used to get 37 and the fifty-fifth codexThread (#2670).
-const codexFixtureThread = n => '11111111-2222-4333-8444-' + String(n).padStart(12, '0')
+// A thread id of its own for the nth Codex fixture of one run: 36 characters for any n below 10^12, far more than a run makes,
+// as the receiver takes only those (THREAD in scripts/codex-receiver.mjs), and a prefix of its own, so never codexThread nor
+// another fixed id. The hundredth used to get 37 characters and the fifty-fifth codexThread (#2670).
+const codexFixtureThread = n => 'c0dec0de-2222-4333-8444-' + String(n).padStart(12, '0')
 const codexFixture = async fn => {
   if (!sharedCodex) {
     const dir = mkdtempSync(join(tmpdir(), 'board-codex-shared-'))
