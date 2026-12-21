@@ -187,6 +187,39 @@ test('route H: the measured Codex app build and every later one wait; an earlier
   await appWaitCase(c => assert.equal(c.waiter, null), { build: '26.1209.2770.0', originator: 'codex-tui' })
 })
 
+// Measured on the owner's computer with every CPU thread busy: the lookup took 0.6 to 4.8 s, and the 2 s it had then cut it off,
+// so a question with its card in view opened no wait (#1840's live check).
+test('route H: the app is still found when a busy computer takes 5 s to look up the program that started the hook', async () => {
+  const { codexAppBuild } = await import('../scripts/hook-delivery.ts')
+  const lookup = took => (_shell, _args, { timeout }) => {
+    if (timeout <= took) throw Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' })
+    return 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1215.8310.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe\r\n'
+  }
+  assert.equal(codexAppBuild(lookup(5000), 'win32'), '26.1215.8310.0')
+  // One that never answers is still cut off, and then no wait starts.
+  assert.equal(codexAppBuild(lookup(Infinity), 'win32'), undefined)
+  assert.equal(codexAppBuild(lookup(0), 'linux'), undefined)
+})
+
+test('route H: a Stop whose time limit cannot hold the whole wait does not spend it on the lookup', async () => {
+  const { isCodexAppStop } = await import('../scripts/hook-delivery.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'codex-app-lookup-')), session = '11111111-2222-4333-8444-100000000002'
+  const transcript = join(dir, `rollout-2026-12-02T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { originator: 'Codex Desktop', source: 'vscode' } }) + '\n')
+  const raw = { session_id: session, hook_event_name: 'Stop', turn_id: 'lookup-turn', stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Blue or green?' }
+  const marks = Object.entries(process.env).filter(([key]) => ['CODEX_DAEMON_SHUTDOWN_SOCKET', 'AGENT_BOARD_BACKGROUND_TURN'].includes(key.toUpperCase()))
+  for (const [key] of marks) delete process.env[key]
+  let lookups = 0
+  const build = () => { lookups++; return '26.1215.8310.0' }
+  try {
+    assert.deepEqual([isCodexAppStop(raw, session, false, build), lookups], [false, 0])
+    assert.deepEqual([isCodexAppStop(raw, session, true, build), lookups], [true, 1])
+  } finally {
+    for (const [key, value] of marks) process.env[key] = value
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('route H: the card line is 40 characters or less and shows the countdown and release control', () => appWaitCase(async c => {
   assert.ok(c.waiter)
   const { codexWaitLine } = await import('../hooks/serve.ts')
