@@ -44,7 +44,7 @@ import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
 import { CODEX_LEAST_VERSION, deliveryText, SURFACE_IDS } from '../hooks/messaging'
-import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent, isCodexAppStop } from './hook-delivery'
+import { antigravitySurface, canHoldAppWait, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent, isCodexAppStop } from './hook-delivery'
 import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
@@ -1355,7 +1355,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // The connector's Codex worker (#1838) only delivers: the reporter beside it writes the session's block, so this run
     // takes no lock, applies no event and walks to no terminal. A run with no deadline is never a live hook, so it is no delivery.
     // The app must publish its question before the page can draw it, while this Stop worker is still running.
-    const isAppStop = isLiveHook && workerAccepts && agent === 'codex' && mode === '--codex-event' && isCodexAppStop(raw, current.session)
+    const isAppStop = isLiveHook && workerAccepts && agent === 'codex' && mode === '--codex-event' && isCodexAppStop(raw, current.session, canHoldAppWait(hookDeadline, started))
     const isDeliverOnly = agent === 'codex' && mode === '--codex-event' && args.includes('--deliver-only') && isLiveHook && !isAppStop
     const codexEventName = agent === 'codex' && mode === '--codex-event' ? String(current?.payload.hook_event_name ?? '') : undefined
     const liveClaim = !isLiveHook || isDeliverOnly ? null

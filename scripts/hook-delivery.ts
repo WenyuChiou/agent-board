@@ -114,22 +114,29 @@ export const codexAppStopSurface = (path: unknown, session: string, build: strin
     && (meta.thread_source === undefined || meta.thread_source === 'user') ? SURFACE_IDS.codexApp : SURFACE_IDS.unknown
 }
 
-const codexAppBuild = (): string | undefined => {
-  if (process.platform !== 'win32') return undefined
+// Starting PowerShell and asking for a few processes took 0.6 to 4.8 s with every CPU thread busy (#1840's live check).
+const CODEX_APP_LOOKUP_MS = 8000
+export const codexAppBuild = (run: (file: string, args: string[], options: { encoding: 'utf8'; timeout: number; windowsHide: boolean; maxBuffer: number }) => string = execFileSync, platform: string = process.platform): string | undefined => {
+  if (platform !== 'win32') return undefined
   const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   try {
-    const exe = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+    const exe = run(shell, ['-NoProfile', '-NonInteractive', '-Command',
       `$idToRead=${process.ppid}; for($i=0; $i -lt 5 -and $idToRead -gt 1; $i++) { $p=Get-CimInstance Win32_Process -Filter "ProcessId=$idToRead" -ErrorAction Stop; if(!$p) { break }; if($p.Name -ieq 'codex.exe') { if(($p.CommandLine -split ' ') -contains 'app-server') { $p.ExecutablePath }; break }; $idToRead=$p.ParentProcessId }`,
-    ], { encoding: 'utf8', timeout: 2000, windowsHide: true, maxBuffer: 4096 }).trim()
+    ], { encoding: 'utf8', timeout: CODEX_APP_LOOKUP_MS, windowsHide: true, maxBuffer: 4096 }).trim()
     return /\\WindowsApps\\OpenAI\.Codex_([\d.]+)_[^\\]+\\(?:[^\\]+\\)*codex\.exe$/i.exec(exe)?.[1]
   } catch { return undefined }
 }
 
-export const isCodexAppStop = (raw: Json, session: string): boolean =>
-  isStepEnd('codex', String(raw.hook_event_name), raw) && isHostTurn(raw.turn_id) && process.env[BACKGROUND_TURN_ENV] !== '1'
+// The worker decides how long this Stop may take, and the wait opens only when that holds all of it, so the card's
+// countdown is true. Any shorter limit, as when the worker's one read of the history file failed, opens none: the card's
+// one wait is not spent and its answer takes the app-quit route. Such a Stop does not look the app up either.
+export const canHoldAppWait = (hookDeadline: number, started: number): boolean => hookDeadline - 2000 >= started + CODEX_APP_WAIT_MS
+
+export const isCodexAppStop = (raw: Json, session: string, canHoldWait: boolean, build: () => string | undefined = codexAppBuild): boolean =>
+  canHoldWait && isStepEnd('codex', String(raw.hook_event_name), raw) && isHostTurn(raw.turn_id) && process.env[BACKGROUND_TURN_ENV] !== '1'
   && process.env[CODEX_DAEMON_VARIABLE] === undefined && typeof raw.last_assistant_message === 'string' && lastQuestion(raw.last_assistant_message) !== null
   && typeof raw.transcript_path === 'string' && readSessionMeta(raw.transcript_path, session)?.originator === CODEX_APP_ORIGINATOR
-  && codexAppStopSurface(raw.transcript_path, session, codexAppBuild()) === SURFACE_IDS.codexApp
+  && codexAppStopSurface(raw.transcript_path, session, build()) === SURFACE_IDS.codexApp
 
 // The board saves the printed mark before it answers, so a lost answer may hide a saved mark: a mark is asked again while
 // there is time, and the same live claim answers the repeat as it answered the first (#1840). A mark never seen confirmed
@@ -369,11 +376,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       const turnId = raw.turn_id
       const owner = hash(`${agent}:${session}`)
       const started = hookStarted ?? Date.now()
-      // The worker decides how long this Stop may take, and the wait opens only when that holds all of it, so the card's
-      // countdown is true. Any shorter limit, as when the worker's one read of the history file failed, opens none: the card's
-      // one wait is not spent and its answer takes the app-quit route.
-      const canHoldWait = hookDeadline - 2000 >= started + CODEX_APP_WAIT_MS
-      const waited = canHoldWait && isAppQuestionWritten && workerAccepts && isHostTurn(turnId) && report?.askedRevision !== undefined
+      const waited = canHoldAppWait(hookDeadline, started) && isAppQuestionWritten && workerAccepts && isHostTurn(turnId) && report?.askedRevision !== undefined
         ? await waitForCodexAnswer(messages, { session, hostTurn: turnId, started, questionToken: `${hash(`${owner}:asked`)}:${report.askedRevision}` }, started + CODEX_APP_WAIT_MS) : null
       if (surface !== SURFACE_IDS.cli && waited === null) return false
       const message = waited?.message ?? await mailbox.turn(agent, session, surface, Date.now(), undefined, { ...(isHostTurn(turnId) ? { hostTurn: turnId } : {}), isStepEnd: true })

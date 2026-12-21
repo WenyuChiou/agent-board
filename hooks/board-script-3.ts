@@ -1304,7 +1304,7 @@ export const LINES = [
 "    };",
 "    const current = isRecovery ? undefined : buildEntry(mode, agent, raw, flag, process.env, progress, started);",
 "    const isLiveHook = current !== undefined && flag(\"--hook-deadline\") !== undefined;",
-"    const isAppStop = isLiveHook && workerAccepts && agent === \"codex\" && mode === \"--codex-event\" && isCodexAppStop(raw, current.session);",
+"    const isAppStop = isLiveHook && workerAccepts && agent === \"codex\" && mode === \"--codex-event\" && isCodexAppStop(raw, current.session, canHoldAppWait(hookDeadline, started));",
 "    const isDeliverOnly = agent === \"codex\" && mode === \"--codex-event\" && args.includes(\"--deliver-only\") && isLiveHook && !isAppStop;",
 "    const codexEventName = agent === \"codex\" && mode === \"--codex-event\" ? String(current?.payload.hook_event_name ?? \"\") : undefined;",
 "    const liveClaim = !isLiveHook || isDeliverOnly ? null : agent === \"opencode\" ? hookParentClaim(process.env.AGENT_BOARD_HOOK_PARENT, readingHostHash()) : codexEventName === \"SessionStart\" || codexEventName === \"UserPromptSubmit\" ? codexProcessClaim() : null;",
