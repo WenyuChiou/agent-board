@@ -545,6 +545,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
       }
     },
+    // For the last answer of a board that moves (#2146): from memory, so also once closed.
+    shown: () => shownMessages(state),
     // done: what the board reads of its Done tasks (doneSettle in hooks/serve.ts), given by a caller that has just read the
     // board, so a hook's take never waits on a read of the board file (#2431). An answer a finished task's last turn did not
     // take is refused here, saved as every other change is.

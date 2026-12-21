@@ -10637,6 +10637,7 @@ export const LINES = [
 "        }",
 "      }",
 "    },",
+"    shown: () => shownMessages(state),",
 "    snapshot: (now, reports = [], done) => {",
 "      expire(now);",
 "      if (done !== undefined)",

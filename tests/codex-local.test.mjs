@@ -410,10 +410,34 @@ const fixture = async fn => {
   const save = (file, text) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text) }
   const report = (state = 'working', steps = ['- [~] Real task']) => command(['--codex-report'], { title: 'Task', state, steps })
   const event = (name, turn = 'turn-1', extra = {}, extraEnv = {}) => command(['--codex-event'], { session_id: session, hook_event_name: name, turn_id: turn, ...extra }, extraEnv)
+  // What a test asks to run once its body has ended, passed or failed, before the folder is removed, so no test can leave it out:
+  // last asked, first run, so a hook worker started after a probe has ended before the probe settles. One that fails keeps the
+  // folder; a body's own error stays the one thrown, with the cleanup's message added to it (#2666).
+  const atEndRuns = []
+  const atEnd = run => { atEndRuns.push(run) }
+  const runAtEnd = async error => {
+    for (const run of atEndRuns.splice(0).reverse()) {
+      try { await run() }
+      catch (failure) {
+        const message = failure?.message ?? String(failure)
+        if (error === undefined) error = failure instanceof Error ? failure : new Error(message)
+        else if (error instanceof Error) error.message += `; the cleanup after it failed too: ${message}`
+        else error = new Error(`${String(error)}; the cleanup after it failed too: ${message}`)
+        error.keepFixture = true
+      }
+    }
+    return error
+  }
   let isSafeToRemove = true
-  try { return await fn({ home, root, script, progress, hooks, skill, env, install, command, save, report, event }) }
-  catch (error) {
-    if (error.keepFixture) {
+  try {
+    const result = await fn({ home, root, script, progress, hooks, skill, env, install, command, save, report, event, atEnd })
+    const failure = await runAtEnd(undefined)
+    if (failure !== undefined) throw failure
+    return result
+  }
+  catch (caught) {
+    const error = await runAtEnd(caught)
+    if (error?.keepFixture) {
       isSafeToRemove = false
       error.message += ` (${home})`
       process.stderr.write(`${error.message}\n`)
@@ -16639,16 +16663,21 @@ const recoveryProbe = (f, pass = '(n, real) => real()') => {
   const triesFile = join(f.home, 'probe-recovery-tries')
   const endsFile = join(f.home, 'probe-helper-ends')
   const mapFile = join(f.home, 'probe-helper-map')
+  // Every watcher launch: 'open <id>' before the watcher exists and 'close <id>' as the watcher's last write, or the hook's when no
+  // watcher started. resetProbe leaves it, so no launch is ever lost from it, and the fixture removes its folder only once every
+  // launch is closed (settleProbe, #2666).
+  const launchesFile = join(f.home, 'probe-launches')
   const preload = join(f.home, 'probe-recovery.cjs')
   // The helper runs under a watcher, its parent, which records the helper's pid and, once it ends, its exit code and signal: a
   // process cannot record its own end, and a kill after its exit event would leave a record of its own standing.
   const watcher = join(f.home, 'probe-watcher.cjs')
   f.save(watcher, `const fs = require('node:fs')
-const { executable, args } = JSON.parse(process.argv[2])
+const { executable, args, id } = JSON.parse(process.argv[2])
+const close = () => fs.appendFileSync(${JSON.stringify(launchesFile)}, 'close ' + id + '\\n')
 const helper = globalThis.abProbeSpawn(executable, args, { stdio: 'ignore', windowsHide: true })
-helper.on('error', () => {})
-fs.appendFileSync(${JSON.stringify(mapFile)}, process.pid + ' ' + helper.pid + '\\n')
-helper.on('exit', (code, signal) => fs.appendFileSync(${JSON.stringify(endsFile)}, helper.pid + ' ' + code + ' ' + signal + '\\n'))
+helper.on('error', () => { if (!Number.isSafeInteger(helper.pid)) close() })
+fs.appendFileSync(${JSON.stringify(mapFile)}, process.pid + ' ' + helper.pid + ' ' + id + '\\n')
+helper.on('exit', (code, signal) => { fs.appendFileSync(${JSON.stringify(endsFile)}, helper.pid + ' ' + code + ' ' + signal + '\\n'); close() })
 `)
   f.save(preload, `const child = require('node:child_process')
 const fs = require('node:fs')
@@ -16659,7 +16688,13 @@ const spawnSync = child.spawnSync
 const record = (file, line) => { try { fs.appendFileSync(file, line + '\\n') } catch { process.exit(97) } }
 child.spawn = (executable, args, options) => {
   if (!(Array.isArray(args) && args.includes('--recover-pending'))) return spawn(executable, args, options)
-  const result = spawn(process.execPath, [${JSON.stringify(watcher)}, JSON.stringify({ executable, args })], options)
+  // Written down before the watcher exists; closed here only when no watcher started.
+  const id = require('node:crypto').randomUUID()
+  record(${JSON.stringify(launchesFile)}, 'open ' + id)
+  let result
+  try { result = spawn(process.execPath, [${JSON.stringify(watcher)}, JSON.stringify({ executable, args, id })], options) }
+  catch (error) { record(${JSON.stringify(launchesFile)}, 'close ' + id); throw error }
+  if (!Number.isSafeInteger(result.pid)) record(${JSON.stringify(launchesFile)}, 'close ' + id)
   // The start is recorded with the helper's own pid, once its watcher has named it.
   let pid = '-'
   if (Number.isSafeInteger(result.pid)) hold('helper pid', () => {
@@ -16699,16 +16734,26 @@ child.spawnSync = (executable, args, options) => {
 }
 require('node:module').syncBuiltinESMExports()
 `)
-  const lines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []
-  return {
+  // A record file that is not there has no lines; one that cannot be read fails, and never reads as empty (#2666).
+  const lines = file => { try { return readFileSync(file, 'utf8').split('\n').filter(Boolean) } catch (error) { if (error.code === 'ENOENT') return []; throw error } }
+  const probe = {
     preload,
     env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
     starts: () => lines(spawnsFile).map(line => { const [at, pid, by, token, previous] = line.split(' '); return { at: Number(at), pid: Number(pid), by: Number(by), token, previous } }),
+    // Each watcher's pid, the pid of the helper it started and its launch, as the watcher wrote them.
+    watchers: () => lines(mapFile).map(line => { const [watcher, pid, id] = line.split(' '); return { watcher: Number(watcher), pid: Number(pid), id } }),
+    // The launches written down, and those closed.
+    launches: () => {
+      const records = lines(launchesFile).map(line => line.split(' '))
+      return { opened: records.filter(([what]) => what === 'open').map(([, id]) => id), closed: new Set(records.filter(([what]) => what === 'close').map(([, id]) => id)) }
+    },
     passes: () => lines(passesFile).map(line => JSON.parse(line)),
     tries: () => lines(triesFile).map(line => JSON.parse(line)),
     // How each helper ended, as its watcher saw it: its exit code, or the signal that stopped it.
     ends: () => new Map(lines(endsFile).map(line => { const [pid, code, signal] = line.split(' '); return [Number(pid), { code: code === 'null' ? null : Number(code), signal: signal === 'null' ? null : signal }] })),
   }
+  f.atEnd?.(() => settleProbe(probe))
+  return probe
 }
 // What the helpers did, checked before any table of their passes: every pass succeeded by the helper's own check, every attempt
 // has its answer recorded, every pass was made by a helper a hook started, and every helper ended with code 0 and no signal, as
@@ -16730,28 +16775,46 @@ const passTable = probe => {
 // What a takeover names for a claim that was created and never written: the fingerprint of no bytes.
 const EMPTY_CLAIM = createHash('sha256').update(Buffer.alloc(0)).digest('hex').slice(0, 32)
 const timeoutsOf = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
-// A helper whose end its watcher recorded is never stopped by its number again: Windows soon hands that pid to another process.
-const stopRecoveryHelpers = async probe => {
-  const ends = probe.ends()
-  for (const { pid } of probe.starts()) {
-    if (ends.has(pid)) exitedPids.add(pid)
-    await stopReporter(pid)
-  }
+// Before the fixture's folder goes, every launch the probe wrote down must be closed, by its watcher's last write: a helper still
+// running for an open launch is stopped by the pid its own watcher wrote, then every open launch must close within the limit.
+// Anything else (a launch that never closes, a record that cannot be read) keeps the fixture (#2666). A helper whose end its
+// watcher recorded is never stopped by its number again: Windows soon hands that pid to another process.
+const settleProbe = async (probe, limit = 5000) => {
+  try {
+    // Each launch is read again before its helper is stopped: an earlier stop takes time, in which another helper can end and
+    // Windows can hand its pid to another process.
+    for (const id of probe.launches().opened) {
+      if (probe.launches().closed.has(id)) continue
+      const pid = new Map(probe.watchers().map(one => [one.id, one.pid])).get(id)
+      if (!Number.isSafeInteger(pid)) continue
+      if (probe.ends().has(pid)) { exitedPids.add(pid); continue }
+      await stopReporter(pid)
+    }
+    await waitForAutomaticRecovery(() => { const now = probe.launches(); return now.opened.every(id => now.closed.has(id)) }, () => { const now = probe.launches(); return 'every recovery helper launch must close: ' + JSON.stringify({ open: now.opened.filter(id => !now.closed.has(id)), watchers: probe.watchers(), ends: [...probe.ends()] }) }, limit)
+  } catch (error) { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { keepFixture: true }) }
 }
+// A test's own early stop, where it must come before the test's other cleanup: the fixture settles the probe again after the
+// test and fails then, so a failure here is not thrown over the test's own error.
+const stopRecoveryHelpers = probe => settleProbe(probe).catch(() => {})
 const recoverySession = (f, id) => ({
   payload: JSON.stringify({ conversationId: id, invocationNum: 0, prompt: 'PRIVATE_PROMPT', approval: 'PRIVATE_APPROVAL' }),
   record: join(f.root, 'sessions', createHash('sha256').update(`antigravity:${id}`).digest('hex') + '.json'),
 })
 const isRecoveryApplied = (f, id) => { const { record } = recoverySession(f, id); return existsSync(record) && JSON.parse(readFileSync(record, 'utf8')).state === 'waiting' }
 // The installed hook's worker, run by hand: it started 3 s ago, so it is past its deadline, queues its Stop and asks for recovery.
-const fireStopWorker = (f, env, id) => new Promise(done => {
-  const child = spawn(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-  let stderr = ''
-  child.stderr.on('data', chunk => { stderr += chunk })
-  const limit = setTimeout(() => child.kill('SIGKILL'), 8000)
-  child.on('close', status => { clearTimeout(limit); done({ status, stderr, pid: child.pid }) })
-  child.stdin.end(recoverySession(f, id).payload)
-})
+// The fixture also waits for it after the test, before a probe settles: a worker still running can still start a helper (#2666).
+const fireStopWorker = (f, env, id) => {
+  const ended = new Promise(done => {
+    const child = spawn(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(Date.now() - 3000)], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr += chunk })
+    const limit = setTimeout(() => child.kill('SIGKILL'), 8000)
+    child.on('close', status => { clearTimeout(limit); done({ status, stderr, pid: child.pid }) })
+    child.stdin.end(recoverySession(f, id).payload)
+  })
+  f.atEnd?.(() => ended)
+  return ended
+}
 const ageFile = (file, ms) => { const when = new Date(Date.now() - ms); utimesSync(file, when, when) }
 const exitedProcessPid = f => {
   const exited = spawnSync(process.execPath, ['-e', ''], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 5000 })
@@ -16773,13 +16836,37 @@ const claimBytes = (pid, token, created) => JSON.stringify({ version: 1, pid, to
 
 // Row 1: a torn claim, or one that fails its field checks, is stale at any age.
 // The pid of a helper whose end its watcher recorded may already be another process's: the cleanup leaves that process running.
+// Its launch never closes here, so the cleanup keeps the fixture rather than remove a folder a watcher may still write to (#2666).
 test('the cleanup after a recovery test never stops a process by the pid of a helper whose end its watcher recorded (#2623)', { timeout: 20000 }, async () => {
   const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
   try {
-    await stopRecoveryHelpers({ starts: () => [{ pid: other.pid }], ends: () => new Map([[other.pid, { code: 0, signal: null }]]) })
+    const probe = { launches: () => ({ opened: ['open-launch'], closed: new Set() }), watchers: () => [{ watcher: 1, pid: other.pid, id: 'open-launch' }], ends: () => new Map([[other.pid, { code: 0, signal: null }]]) }
+    await assert.rejects(settleProbe(probe, 200), error => error.keepFixture === true && /every recovery helper launch must close/.test(error.message))
     assert.equal(isReporterAlive(other.pid), true, 'a process that holds the pid of a helper that ended must be left running')
   } finally { other.kill('SIGKILL') }
 })
+
+// A hook that cannot write its start record ends with 97 after its watcher has started a helper: no start names that helper, and
+// the cleanup still stops it and waits for its watcher's last write (#2666).
+test('the cleanup after a recovery test stops a helper that no start record names and waits for its watcher to close its launch (#2666)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  automaticRecoveryFixture(f)
+  // The helper's first pass waits until the cleanup stops the helper, so the helper is still running when the cleanup comes.
+  const probe = recoveryProbe(f, `(n, real) => { hold('the cleanup to stop the helper', () => false, 20000); return real() }`)
+  mkdirSync(join(f.home, 'probe-helper-starts'))
+  const hook = await fireStopWorker(f, probe.env, 'unnamed-helper')
+  assert.equal(hook.status, 97, 'the hook could not write its start record: ' + hook.stderr)
+  const watchers = probe.watchers()
+  assert.equal(watchers.length, 1, 'one watcher named its helper: ' + JSON.stringify(watchers))
+  const [{ pid, id }] = watchers
+  await waitForAutomaticRecovery(() => probe.tries().some(one => one.by === pid), () => 'the helper must be in its first pass: ' + JSON.stringify(probe.tries()), 6000)
+  assert.equal(isReporterAlive(pid), true, 'the helper is still running')
+  await settleProbe(probe)
+  assert.equal(isReporterAlive(pid), false, 'the cleanup stopped the helper')
+  assert.ok(probe.ends().has(pid), 'its watcher recorded its end: ' + JSON.stringify([...probe.ends()]))
+  const { opened, closed } = probe.launches()
+  assert.deepEqual([opened, [...closed]], [[id], [id]], 'its launch was opened and closed')
+}))
 
 test('a recovery claim that is torn or fails its field checks is replaced at any age, by one helper that replays the queued event (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
@@ -17496,6 +17583,7 @@ test('automatic hook recovery starts one helper when two hooks find no claim at 
     assert.equal(run.starts, 1, recoveryWitness(f, recovery, probe)())
     unlinkSync(locked.marker)
     await waitForAutomaticRecovery(() => isRecoveryApplied(f, 'first-claimer') && isRecoveryApplied(f, 'second-claimer') && !existsSync(recovery.lease), () => recoveryWitness(f, recovery, probe)(), 12000)
+    await waitHelpersEnded(probe)
   } finally {
     if (locked) rmSync(locked.marker, { force: true })
     await stopRecoveryHelpers(probe)
@@ -17514,6 +17602,7 @@ test('automatic hook recovery takes over an old claim that still has its writer\
   linkSync(recovery.lease, own)
   try {
     await expectOneRecovery(f, recovery, probe, 'two-names')
+    await waitHelpersEnded(probe)
     assert.equal(existsSync(own), false, 'the writer\'s own second name is removed')
   } finally { await stopRecoveryHelpers(probe) }
 }))
@@ -17599,6 +17688,9 @@ require('node:module').syncBuiltinESMExports()
     // A spawn with no pid that also reports its error later is still one failed start.
     assert.equal(needed(), before + 1, 'one failed start, one log line: ' + JSON.stringify(hookLog(f).split(/\r?\n/).filter(Boolean).slice(-3)))
     await expectOneRecovery(f, recovery, probe, 'after-error')
+    // The helper's watcher writes its end into the fixture's folder after the helper exits: wait for it, or the folder can
+    // still be written to as it is removed (#2666).
+    await waitHelpersEnded(probe)
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
