@@ -152,6 +152,12 @@ if (options.writeReached) {
   }
   syncBuiltinESMExports()
 }
+let clock = 0, refusals = 0
+if (options.clockReport) {
+  // Time passes only while the writer pauses, so each try has its exact moment, however busy the computer is.
+  performance.now = () => clock
+  Atomics.wait = (cells, index, value, ms) => { clock += ms; return 'timed-out' }
+}
 for (const { file: refused, code, call, skip = 0, times = Infinity } of options.refuse ?? []) {
   // One file refuses a create, a stat, a read or a delete: after the first \`skip\` calls, for good or only so many times.
   const original = fs[call]
@@ -159,7 +165,10 @@ for (const { file: refused, code, call, skip = 0, times = Infinity } of options.
   fs[call] = (file, ...args) => {
     if (file === refused && (call !== 'openSync' || args[0] === 'wx')) {
       count += 1
-      if (count > skip && count <= skip + times) throw Object.assign(new Error(code + ': synthetic ' + call), { code })
+      if (count > skip && count <= skip + times) {
+        refusals += 1
+        throw Object.assign(new Error(code + ': synthetic ' + call), { code })
+      }
     }
     return original(file, ...args)
   }
@@ -214,6 +223,7 @@ try {
   process.stderr.write(error.message)
   process.exitCode = 1
 } finally {
+  if (options.clockReport) writeFileSync(options.clockReport, JSON.stringify({ clock, refusals }))
   if (options.initialReport) writeFileSync(options.initialReport, JSON.stringify({ closed, open: opened.size }))
 }
 `
@@ -789,13 +799,16 @@ test('a writer stopped while it takes the guard leaves the gate to the doctor th
 }))
 
 // A dead lock behind an abandoned gate, and one writer that meets the given refusals.
-const refusedAtGate = async ({ root, lock, start }, { waitMs = 100, ...refusal }) => {
+const refusedAtGate = async ({ root, lock, start }, { waitMs = 100, isClocked = false, ...refusal }) => {
   const gate = `${lock}.recover`, result = join(root, 'result')
   const record = deadLock(lock), abandoned = goneRecord()
   writeFileSync(gate, abandoned)
   aged(gate, 3_600_000)
   const refuse = refusal.refuse(gate, gateGuardOf(gate))
-  const { code, stderr } = await start({ lock, result, waitMs, staleMs: 30_000, refuse }).done
+  const clockReport = isClocked ? join(root, 'clock.json') : undefined
+  const { code, stderr } = await start({ lock, result, waitMs, staleMs: 30_000, refuse, clockReport }).done
+  const clocked = isClocked ? JSON.parse(readFileSync(clockReport, 'utf8')) : null
+  if (isClocked) unlinkSync(clockReport)
   const isWritten = existsSync(result)
   if (isWritten) {
     assert.equal(readFileSync(result, 'utf8'), 'written', 'written once')
@@ -808,7 +821,7 @@ const refusedAtGate = async ({ root, lock, start }, { waitMs = 100, ...refusal }
     for (const file of [gate, lock]) unlinkSync(file)
   }
   assert.equal(code, isWritten ? 0 : 1)
-  return stderr
+  return clocked === null ? stderr : { stderr, ...clocked }
 }
 
 test('a guard that cannot be taken, or a gate that cannot be removed, is reported as it is once the wait is over, not as busy (#2256)', async () => fixture(async tools => {
@@ -822,6 +835,24 @@ test('a guard that Windows keeps refusing is reported as denied, or as the refus
   const create = guard => ({ file: guard, code: 'EPERM', call: 'openSync' })
   assert.equal(await refusedAtGate(tools, { refuse: (_, guard) => [create(guard)] }), 'LOCK_DENIED')
   assert.equal(await refusedAtGate(tools, { refuse: (_, guard) => [create(guard), { file: guard, code: 'EPERM', call: 'lstatSync' }] }), 'EPERM: synthetic lstatSync')
+}))
+
+test('a folder that lets no file be removed is reported as it is, also once the guard of this writer stays behind (#2256)', async () => fixture(async ({ root, lock, start }) => {
+  const gate = `${lock}.recover`, guard = gateGuardOf(gate), result = join(root, 'result')
+  deadLock(lock)
+  writeFileSync(gate, goneRecord())
+  aged(gate, 3_600_000)
+  const refuse = [gate, guard].map(file => ({ file, code: 'EACCES', call: 'unlinkSync' }))
+  const { code, stderr } = await start({ lock, result, waitMs: 100, staleMs: 30_000, refuse }).done
+  assert.deepEqual([code, stderr], [1, 'EACCES: synthetic unlinkSync'])
+  assert.deepEqual(readdirSync(root).sort(), [basename(guard), 'install.lock', 'install.lock.recover'])
+}))
+
+test('a writer that meets a failure at an abandoned gate tries again until its wait is over, and writes when the last try works (#2256)', async () => fixture(async tools => {
+  const triedUntil = times => refusedAtGate(tools, { isClocked: true, refuse: (_, guard) => [{ file: guard, code: 'ENOSPC', call: 'openSync', times }] })
+  // A try at 0 ms and one after each pause of 10 ms: eleven in a wait of 100 ms.
+  assert.deepEqual(await triedUntil(undefined), { stderr: 'ENOSPC: synthetic openSync', clock: 100, refusals: 11 })
+  assert.deepEqual(await triedUntil(10), { stderr: '', clock: 100, refusals: 10 })
 }))
 
 test('a failure that passes while an abandoned gate is cleared does not stop the write (#2256)', async () => fixture(async tools => {
