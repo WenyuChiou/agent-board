@@ -1256,6 +1256,49 @@ test('a list of options before or / 還是 offers every option, and a clause bef
   }
 })
 
+test('after a colon, three one-word options are all offered, with no comma before or / 還是 (#2676)', () => {
+  for (const [question, options] of [
+    ['Pick a layout: A, B or C?', ['A', 'B', 'C']],
+    ['Layout: A, B or C?', ['A', 'B', 'C']],
+    ['Pick option 2: A, B or C?', ['A', 'B', 'C']],
+    ['Which layout: red, blue or green?', ['red', 'blue', 'green']],
+    ['Pick a count: 3, 5 or 7?', ['3', '5', '7']],
+    ['Pick a count:3, 5 or 7?', ['3', '5', '7']],
+    ['選一個版面：A, B 還是 C？', ['A', 'B', 'C']],
+    ['Proceed: yes, no or later?', ['yes', 'no', 'later']],
+  ] as const) {
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
+  }
+})
+
+test('after a colon, a lead-in before the comma is still not an option, and an unclear amount still offers none (#2676)', () => {
+  for (const [question, options] of [
+    // Only a first part of one word is an option: more words can be a lead-in.
+    ['Status: tests pass, merge or wait?', ['merge', 'wait']],
+    ['Option A failed: tests pass, merge or wait?', ['merge', 'wait']],
+    ['Next: A, merge now or wait?', ['merge now', 'wait']],
+    // A word that only reports a state or answers is a lead-in too.
+    ['Status: done, merge or wait?', ['merge', 'wait']],
+    ['Tests: passed, merge or wait?', ['merge', 'wait']],
+    ['狀態：OK, merge 還是 wait？', ['merge', 'wait']],
+    // The colon inside a time, a link, a folder or a name with a tag opens no list.
+    ['Pick a slot after 10:30, noon or night?', ['noon', 'night']],
+    ['Which one, https://example.com, staging or prod?', ['staging', 'prod']],
+    ['Use C:\\app, staging or prod?', ['staging', 'prod']],
+    ['Use node:20, main or dev?', ['main', 'dev']],
+    // Chinese words have no spaces, so one of them can be a whole clause.
+    ['進度：v2, merge 還是先等一下？', ['merge', '先等一下']],
+    // With no colon nothing changes.
+    ['Great, ship or hold?', ['ship', 'hold']],
+  ] as const) {
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+  }
+  for (const question of ['Choose a size: 1,000 or 2,000?', 'Pick a wait: 1 day, 12 hours or 2 days?']) {
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'reply', options: [] })
+  }
+})
+
 test('an English "Should X be A or B?" question offers A and B as the answers, without the question words', () => {
   expect(askOf('Should the retry limit be 3 or 5?', '', { guessed: guessBinding('', 'Should the retry limit be 3 or 5?', '') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
   expect(askOf('Retry limit', 'Should the retry limit be 3 or 5?', { guessed: guessBinding('', 'Retry limit', 'Should the retry limit be 3 or 5?') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
