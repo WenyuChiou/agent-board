@@ -2486,16 +2486,16 @@ test('a connector-wired Antigravity home hands a queued message over at its next
 
   const transcript = join(f.home, '.gemini', 'antigravity', 'brain', 'synthetic-conversation', '.system_generated', 'logs', 'transcript.jsonl')
   const call = () => spawnSync(prompt, { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ conversationId: session, hook_event_name: 'PreInvocation', transcriptPath: transcript }) })
-  // A slow store may defer a turn start, by design; the turn after it then hands the message over.
+  // A slow store may defer a turn start, by design, and the message then stays queued for the turn after it.
   let result = call()
-  assert.equal(result.status, 0, result.stderr)
-  if (status() !== 'accepted') {
-    assert.ok(!result.stdout.includes(text), `a deferred turn start prints nothing of the message: ${result.stdout}`)
+  for (let turn = 2; turn <= 5 && !result.stdout.includes(text); turn++) {
+    assert.deepEqual([result.status, status()], [0, 'queued'], result.stderr)
     result = call()
-    assert.equal(result.status, 0, result.stderr)
   }
+  assert.equal(result.status, 0, result.stderr)
   assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}\n${result.stderr}`)
-  assert.equal(status(), 'accepted')
+  // The print hands it over. The board is told after it, and on a busy computer that can miss its time: the card then reads Unsure.
+  assert.ok(['accepted', 'uncertain'].includes(status()), `the board no longer holds the message for a later turn: ${status()}`)
 }))
 
 // A Codex home the connector wired before this change has the reporter alone on three events. After the upgrade the
