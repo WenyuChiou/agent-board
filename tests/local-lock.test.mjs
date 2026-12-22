@@ -839,6 +839,26 @@ test('a failure that passes while an abandoned gate is cleared does not stop the
   }
 }))
 
+test('a guard that could not be let go does not stop the write, and the next abandoned gate is cleared all the same (#2256)', async () => fixture(async ({ root, lock, start }) => {
+  const gate = `${lock}.recover`, guard = gateGuardOf(gate), result = join(root, 'result')
+  const abandon = () => {
+    deadLock(lock)
+    writeFileSync(gate, goneRecord())
+    aged(gate, 3_600_000)
+  }
+  abandon()
+  const { code, stderr } = await start({ lock, result, waitMs: 0, staleMs: 30_000, refuse: [{ file: guard, code: 'EIO', call: 'unlinkSync' }] }).done
+  assert.deepEqual([code, stderr], [0, ''])
+  assert.equal(readFileSync(result, 'utf8'), 'written')
+  assert.deepEqual(readdirSync(root).sort(), [basename(guard), 'result'], 'only the guard is left, as after a crash')
+  abandon()
+  aged(guard, 60_000)
+  let calls = 0
+  withLocalLock(lock, () => { calls += 1 }, { waitMs: 0, staleMs: 30_000 })
+  assert.equal(calls, 1)
+  assert.deepEqual(readdirSync(root), ['result'])
+}))
+
 test('an unreadable lock replaced before recovery takes its gate is judged again and kept when it is fresh or names a live owner (#2134)', async () => fixture(async ({ lock, start }) => {
   const live = JSON.stringify({ version: 1, pid: process.pid, token: 'c'.repeat(32) })
   for (const swapAtGate of [live, '']) {
