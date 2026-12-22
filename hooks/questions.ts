@@ -821,6 +821,17 @@ export const resolvedQuestionsToRetire = (ledger: QuestionLedger, projects: read
   return ledger.records.filter(record => record.resolvedAt !== undefined && scopes.has(record.scope) && !isFrozenQuestion(record, frozen) && !seen.some(row => row.scope === record.scope && row.isWaiting && row.words === record.words)).map(record => record.id)
 }
 
+// Askings of the same words share one record, and its source is the one the board heard of last, not the newest one: a
+// report can arrive late. An answer given before the newest asking does not answer it, so the time is read from all of them.
+const newestAskingOf = (source: QuestionSource, askings: readonly string[] = []): number | null => {
+  const times = [source.data, ...askings].flatMap(data => {
+    const turn = parsedJson(data) as PendingTurn | null
+    const at = turn?.sourceAt ?? turn?.at
+    return typeof at === 'number' && Number.isFinite(at) ? [at] : []
+  })
+  return times.length === 0 ? null : Math.max(...times)
+}
+
 // Words identify candidates, not questions. A durable sequence identifies each incarnation;
 // observed resolution or absence starts a new one. Equal-word steps retain separate slots
 // across unrelated edits; changing their multiplicity is ambiguous and retires their hides.
@@ -839,14 +850,15 @@ export const observeQuestions = (
 ): { ledger: QuestionLedger; keys: Record<string, string>; marked: string[] } => {
   const { scopeOf, owners } = scopeTables(projects, mine, ledger)
   const records = ledger.records.map(row => ({ ...row }))
+  const continued = answeredTurns.filter(isContinuationTurn)
   for (const record of records) {
     if (record.source?.kind !== 'inbox' || !record.isUnresolved) continue
-    let source: PendingTurn
-    try { source = JSON.parse(record.source.data) as PendingTurn } catch { continue }
-    const at = source?.sourceAt ?? source?.at
+    const answers = continued.filter(turn => isAnsweredBy(record, turn))
+    if (answers.length === 0) continue
     // Cursor and Grok emit an empty stop for the asking turn. Only a later text-bearing
     // response proves continuation, even if the session moved folders.
-    if (!Number.isFinite(at) || !answeredTurns.some(turn => isContinuationTurn(turn) && turn.at > at && isAnsweredBy(record, turn))) continue
+    const at = newestAskingOf(record.source, record.producerSources)
+    if (at === null || !answers.some(turn => turn.at > at)) continue
     record.isUnresolved = false
     record.isWaiting = false
     record.isPresent = false
