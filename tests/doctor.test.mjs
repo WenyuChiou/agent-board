@@ -1046,6 +1046,30 @@ test('a crashed recovery gate whose owner is dead is named and moved aside by --
   assert.equal(result.probe.status, 'passed')
 })
 
+// #2256: a writer clears an abandoned gate itself, so doctor and a writer can meet at the same gate.
+test('--fix and a writer that meet at an abandoned recovery gate: the writer clears it before the move, and leaves it alone during the move (#2256)', t => {
+  const meetAt = stage => {
+    const f = fixFixture(t, `if (stage === '${stage}' && file === lock + '.recover') {
+      process.getBuiltinModule('node:child_process').spawnSync(process.execPath, [file + '.writer.mjs', lock], { windowsHide: true })
+    }`)
+    const gate = f.lock + '.recover'
+    writeFileSync(gate + '.writer.mjs', `
+      import { writeFileSync } from 'node:fs'
+      import { withLocalLock } from ${JSON.stringify(new URL('../scripts/local-lock.ts', import.meta.url).href)}
+      let said = 'wrote'
+      try { withLocalLock(process.argv[2], () => undefined, { waitMs: 50 }) } catch (error) { said = error.message }
+      writeFileSync(process.argv[1] + '.said', said)
+    `)
+    expired(gate, owner(DEAD_PID))
+    expired(f.lock, owner(DEAD_PID))
+    const { repairs } = fixJson(f.doctor('--fix', '--json'), 0)
+    const statuses = repairs.results.map(entry => `${entry.code} ${entry.status}`).sort()
+    return { said: readFileSync(gate + '.writer.mjs.said', 'utf8'), statuses, moved: [asides(gate).length, asides(f.lock).length], left: [gate, f.lock].filter(existsSync) }
+  }
+  assert.deepEqual(meetAt('before-move'), { said: 'wrote', statuses: ['LOCK_STUCK gone', 'RECOVERY_GATE_STUCK gone'], moved: [0, 0], left: [] })
+  assert.deepEqual(meetAt('move'), { said: 'LOCK_BUSY', statuses: ['LOCK_STUCK moved', 'RECOVERY_GATE_STUCK moved'], moved: [1, 1], left: [] })
+})
+
 test('--fix leaves a recovery gate whose owner is alive', t => {
   const f = fixture(t)
   expired(f.lock + '.recover', owner(process.pid))

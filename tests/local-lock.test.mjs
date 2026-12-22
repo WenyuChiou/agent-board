@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -76,6 +76,39 @@ if (options.epermCreates || options.epermStat) {
     return lstat(file, ...args)
   }
   process.on('exit', () => { if (options.attempts) writeFileSync(options.attempts, String(creates)) })
+  syncBuiltinESMExports()
+}
+if (options.gateReached) {
+  // A process paused just before it removes an abandoned recovery gate.
+  const original = fs.unlinkSync
+  let held = false
+  fs.unlinkSync = file => {
+    if (file === options.lock + '.recover' && !held) {
+      held = true
+      writeFileSync(options.gateReached, '')
+      const until = Date.now() + 10000
+      while (!existsSync(options.gateRelease)) {
+        if (Date.now() > until) throw new Error('FIXTURE_GATE_TIMEOUT')
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      }
+    }
+    return original(file)
+  }
+  syncBuiltinESMExports()
+}
+if (options.swapGate !== undefined) {
+  // Another process clears the abandoned gate and takes a new one after this process judged the old one and before
+  // this process creates its next file beside it.
+  const open = fs.openSync
+  let swapped = false
+  fs.openSync = (file, ...args) => {
+    if (String(file).startsWith(options.lock + '.recover.') && args[0] === 'wx' && !swapped) {
+      swapped = true
+      fs.unlinkSync(options.lock + '.recover')
+      fs.writeFileSync(options.lock + '.recover', options.swapGate)
+    }
+    return open(file, ...args)
+  }
   syncBuiltinESMExports()
 }
 if (options.recoverReached) {
@@ -435,7 +468,7 @@ test('two simultaneous reclaimers cannot replace the successor of a young lock w
   await twoReclaimers(context, { reclaimGone: true, staleMs: 30000 })
 }))
 
-test('an abandoned recovery gate also blocks reclaimGone until it is removed (#2251)', async () => fixture(async ({ lock }) => {
+test('an unreadable recovery gate also blocks reclaimGone until it is removed (#2251)', async () => fixture(async ({ lock }) => {
   const record = goneRecord()
   writeFileSync(lock, record)
   writeFileSync(`${lock}.recover`, 'abandoned')
@@ -449,10 +482,11 @@ test('an abandoned recovery gate also blocks reclaimGone until it is removed (#2
   assert.equal(existsSync(lock), false)
 }))
 
-test('an abandoned recovery gate is kept and blocks recovery of a dead or an unreadable lock until it is removed', async () => fixture(async ({ lock }) => {
+test('an unreadable recovery gate is kept, whatever its age, and blocks recovery of a dead or an unreadable lock until it is removed', async () => fixture(async ({ lock }) => {
   for (const seed of [deadLock, nulLock]) {
     const record = seed(lock)
     writeFileSync(`${lock}.recover`, 'abandoned')
+    aged(`${lock}.recover`, 3_600_000)
     assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs: 0 }), /LOCK_BUSY/)
     assert.equal(readFileSync(lock, 'utf8'), record)
     assert.equal(readFileSync(`${lock}.recover`, 'utf8'), 'abandoned')
@@ -462,6 +496,65 @@ test('an abandoned recovery gate is kept and blocks recovery of a dead or an unr
     assert.equal(called, true)
     assert.equal(existsSync(lock), false)
   }
+}))
+
+// #2256: a gate is judged by the lock's own rule. Only a complete record of a process that is gone is cleared.
+test('a recovery gate left by an exited process is cleared with the dead lock behind it, and the write lands (#2256)', async () => fixture(async ({ root, lock }) => {
+  const gate = `${lock}.recover`
+  const old = () => { deadLock(lock); writeFileSync(gate, goneRecord()); aged(gate, 60_000) }
+  const young = () => { writeFileSync(lock, goneRecord()); writeFileSync(gate, goneRecord()) }
+  for (const [seed, bounds] of [[old, { staleMs: 30_000 }], [young, { staleMs: 30_000, reclaimGone: true }]]) {
+    seed()
+    let calls = 0
+    withLocalLock(lock, () => { calls += 1 }, { waitMs: 0, ...bounds })
+    assert.equal(calls, 1)
+    assert.deepEqual(readdirSync(root), [], 'the lock, the gate and whatever cleared them are gone')
+  }
+}))
+
+test('a recovery gate whose process runs, or that is young, stays with its lock (#2256)', async () => fixture(async ({ root, lock }) => {
+  const gate = `${lock}.recover`
+  const record = deadLock(lock)
+  for (const [text, ageMs] of [[successorRecord(), 3_600_000], [goneRecord(), 1000]]) {
+    writeFileSync(gate, text)
+    aged(gate, ageMs)
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30_000 }), /LOCK_BUSY/)
+    assert.equal(readFileSync(gate, 'utf8'), text)
+    assert.equal(readFileSync(lock, 'utf8'), record)
+    assert.deepEqual(readdirSync(root).sort(), ['install.lock', 'install.lock.recover'])
+  }
+}))
+
+test('a new recovery gate taken after the abandoned one was judged is kept (#2256)', async () => fixture(async ({ root, lock, start }) => {
+  const gate = `${lock}.recover`
+  const record = deadLock(lock)
+  writeFileSync(gate, goneRecord())
+  const swapGate = successorRecord()
+  const skipped = await start({ lock, swapGate, waitMs: 100 }).done
+  assert.equal(skipped.code, 1)
+  assert.match(skipped.stderr, /LOCK_BUSY/)
+  assert.equal(readFileSync(gate, 'utf8'), swapGate)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+  assert.deepEqual(readdirSync(root).sort(), ['install.lock', 'install.lock.recover'])
+}))
+
+test('one process at a time clears an abandoned recovery gate, and one killed while it does leaves nothing that blocks the next writer (#2256)', async () => fixture(async ({ root, lock, start }) => {
+  const gate = `${lock}.recover`
+  const gateReached = join(root, 'gate-reached'), gateRelease = join(root, 'gate-release')
+  const record = deadLock(lock), abandoned = goneRecord()
+  writeFileSync(gate, abandoned)
+  const first = start({ lock, gateReached, gateRelease })
+  await until(() => existsSync(gateReached))
+  // The first process is about to remove the gate. A second one sees the same abandoned gate and must leave it to the first.
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 0 }), /LOCK_BUSY/)
+  assert.equal(readFileSync(gate, 'utf8'), abandoned)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+  first.running.kill()
+  await first.done
+  let calls = 0
+  withLocalLock(lock, () => { calls += 1 }, { waitMs: 100, staleMs: 0 })
+  assert.equal(calls, 1)
+  assert.deepEqual(readdirSync(root), ['gate-reached'])
 }))
 
 test('a lock left as NUL bytes by a machine reset is recovered once it is older than the stale bound (#2134)', async () => fixture(async ({ lock }) => {
