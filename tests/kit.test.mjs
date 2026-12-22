@@ -16,7 +16,8 @@ import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
 import { block } from './e2e/lib/writers.mjs'
 import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
-import { heavyProgress } from './kit/heavy-progress.mjs'
+import { companionPlan, DAY, heavyCompanions, HOME, PLAIN_BOARD, readCompanions, writeCompanions } from './kit/heavy-companions.mjs'
+import { heavyProgress, KIT_NOW } from './kit/heavy-progress.mjs'
 import { hidePage } from './kit/hidden-page.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
@@ -338,4 +339,68 @@ test('the probe for the browser page treats a refused /json/list request as no a
   const { port } = closed.address()
   await new Promise(done => closed.close(done))
   assert.equal(await kit.pageTarget(port, 500), undefined, 'a refused request is no answer yet')
+})
+
+// The companion files of a used home (#417), on a small count: the time of the 14,000-file home is measured by
+// tests/kit/open-time.mjs --companions, and no limit on it is asserted here (a limit comes with the storage change).
+describe('companion files of a heavy home', () => {
+  const SMALL = 420
+  const made = (options = {}) => heavyCompanions('heavy', { files: SMALL, board: PLAIN_BOARD, ...options })
+
+  test('the mix of the measured home is the plan at 14,000 files, and a smaller count keeps its shape', () => {
+    assert.deepEqual(companionPlan(), { files: 14_000, records: 4795, asked: 247, answeredOld: 850, archivedOld: 1259, goneOld: 1122, young: 1317, youngResolved: 439, youngArchived: 439, youngGone: 439, retired: 1289, consumed: 70, receipts: 2100, copies: 10_541, extraCopies: 2759 })
+    const small = companionPlan(SMALL)
+    assert.equal(small.files, SMALL)
+    assert.equal(small.records, small.asked + small.answeredOld + small.archivedOld + small.goneOld + small.young)
+    assert.equal(small.retired + small.consumed + small.receipts + small.copies, SMALL)
+    assert.throws(() => companionPlan(50), /at least 120/)
+  })
+
+  test('two runs give the same bytes, and another seed does not', () => {
+    const first = made(), second = made()
+    assert.equal(first.board, second.board)
+    assert.equal(first.ledger, second.ledger)
+    assert.deepEqual([...first.files], [...second.files])
+    assert.notEqual(made({ seed: 418 }).ledger, first.ledger)
+  })
+
+  test('the real readers accept every file, and each kind has the count that was asked for', () => {
+    const home = made()
+    const read = readCompanions(home)
+    const { plan } = home
+    assert.deepEqual(read.refused, [])
+    assert.equal(home.files.size, SMALL)
+    assert.deepEqual({ records: read.records, captures: read.captures, retired: read.retired, consumed: read.consumed, receipts: read.receipts }, { records: plan.records, captures: plan.copies, retired: plan.retired, consumed: plan.consumed, receipts: plan.receipts })
+    // The ledger's own flags: asked now, and the closed ones by how they ended and how old they are.
+    const old = record => KIT_NOW - record.firstObserved > 30 * DAY
+    const closed = read.ledger.records.filter(record => !(record.isWaiting && record.isPresent))
+    assert.equal(read.ledger.records.length - closed.length, plan.asked)
+    assert.equal(closed.filter(record => record.isUnresolved === false && old(record)).length, plan.answeredOld)
+    assert.equal(closed.filter(record => record.isUnresolved && record.isArchived && old(record)).length, plan.archivedOld)
+    assert.equal(closed.filter(record => record.isUnresolved && !record.isArchived && old(record)).length, plan.goneOld)
+    assert.equal(closed.filter(record => !old(record)).length, plan.young)
+    // Every file name is a plain name beside the ledger, none is the ledger.
+    assert.ok([...home.files.keys()].every(name => /^progress-(questions-(source|retired|consumed)|page-state-done)-[0-9a-f]{64}\.json$/.test(name)))
+    assert.equal(home.ledgerName, 'progress-questions.json')
+  })
+
+  test('the board lists as open questions the ones its ledger says are asked, and reads every file', async () => {
+    const world = makeWorld()
+    try {
+      const counts = await writeCompanions(world, 'heavy', { files: SMALL, board: PLAIN_BOARD })
+      const before = world.files()
+      assert.equal(before.filter(name => name.startsWith('progress-questions-') || name.startsWith('progress-page-state-done-')).length, SMALL)
+      const result = await run(world, ['--json'])
+      assert.equal(result.status, 0, result.stderr)
+      const document = JSON.parse(result.stdout)
+      assert.deepEqual(document.notices, [])
+      const ledger = JSON.parse(world.read('progress-questions.json'))
+      const asked = ledger.records.filter(record => record.isWaiting && record.isPresent).map(record => record.source.text).sort()
+      assert.equal(asked.length, counts.plan.asked)
+      assert.deepEqual(document.needs.filter(one => one.kind === 'question').map(one => one.text).sort(), asked)
+      assert.equal(document.counts.questions, counts.plan.asked)
+      // The plain read removed and wrote none of the files.
+      assert.deepEqual(world.files(), before)
+    } finally { await world.close() }
+  })
 })
