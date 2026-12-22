@@ -3,6 +3,7 @@ import { connectRecordPath, hasOwnConnectData, recoveryUnreadableCode } from './
 import { addressFileName, addressFolder, addressKey, createReceiver, emptyReceiver, parseAddress, RECEIVER_MS } from './receiver'
 import type { BoardAddress, Receiver } from './receiver'
 import { sha256 } from './sha256'
+import { pagePortOf, sshTargetOf } from './surface'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE, workerRequest, workerStage } from './connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from './settings-script'
 import { FLUSH_DONE, LEDGER_FLUSH, LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
@@ -111,7 +112,7 @@ import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
 import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
-import { isNodeSupported, isOwnBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
+import { isNodeSupported, isOwnBoard, isSameBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
 import { liveBoardArgv, liveBoardNote, liveBoardPage, liveBoardRefusal, liveBoardScript, pageDoneHash, pageDonePath, pageStatePath, readPageDone, readPageState } from './live-page'
 import {
@@ -1633,12 +1634,80 @@ let isShellChild = false
 // isInteractive: false too, but a person types into it, so its desktop surface makes it the person's session (#1833).
 let isRunSession = false
 
-const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<{ page: { url: string; isKept: boolean; opened?: 'window'; note?: string } | null; needsInstall: boolean; reason?: string; refusal?: string }> => {
+type LiveResult = { page: { url: string; isKept: boolean; opened?: 'window'; note?: string } | null; needsInstall: boolean; reason?: string; refusal?: string }
+
+// One loopback request to a board that proved itself: null when it gave no answer in `ms` or the request failed.
+const askRunning = ($: EngineInterface, address: BoardAddress, route: string, ms: number, body?: unknown): Promise<{ status: number; text: string } | null> => {
+  const asked = $.http.fetch(`${address.origin}${route}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'x-board-token': address.token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }).then(({ status, text }) => ({ status, text }), () => null)
+  return Promise.race([asked, $.clock.sleep(ms).then(() => null)])
+}
+
+const isJson = (text: string): boolean => {
+  try { JSON.parse(text); return true } catch { return false }
+}
+
+const objectOf = (text: string): Record<string, unknown> | null => {
+  try {
+    const value: unknown = JSON.parse(text)
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
+  } catch { return null }
+}
+
+// The board's ping when it answers 200 within 1.5 s with JSON whose path is this progress file's; else null.
+const pingBoard = async ($: EngineInterface, address: BoardAddress, path: string): Promise<Record<string, unknown> | null> => {
+  const answer = await askRunning($, address, '/api/ping', 1500)
+  const body = answer?.status === 200 ? objectOf(answer.text) : null
+  return body !== null && isSameBoard(body.path, path) ? body : null
+}
+
+// A running board opened without the script on disk (#2154), for a window whose copy of the plugin file is not that
+// one. The address file and the board's own ping must both name this progress file; any failure is the install, as
+// before, and nothing more is sent. It starts no browser of its own.
+const openRunningBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<LiveResult> => {
+  const install: LiveResult = { page: null, needsInstall: true }
+  const address = await readAddress($, path).catch(() => null)
+  const ping = address === null ? null : await pingBoard($, address, path)
+  if (address === null || ping === null) return install
+  const refuse = (text: string): LiveResult => ({ page: null, needsInstall: false, reason: text, refusal: text })
+  const stopped = async (): Promise<boolean> => (await pingBoard($, address, path)) === null
+  const link = await askRunning($, address, '/api/open-link', 5000, {})
+  if (link === null) return (await stopped()) ? install : refuse(s.serveBusy)
+  if (link.status === 404) return refuse(s.serveKeptNoLink)
+  const url = link.status === 200 ? objectOf(link.text)?.url : undefined
+  if (typeof url !== 'string' || !url.startsWith(`${address.origin}/open/`) || !/^[\w-]+$/.test(url.slice(address.origin.length + 6))) return refuse(s.serveBusy)
+  const shown = (note?: string): LiveResult => ({ page: { url, isKept: false, ...(note === undefined ? {} : { note }) }, needsInstall: false })
+  const sshConnection = await $.env.get('SSH_CONNECTION')
+  const isRemote = Boolean(sshConnection) || Boolean(await $.env.get('SSH_TTY'))
+  // Over SSH the bare link opens the person's own loopback, so the line that forwards the port goes with it (#2154).
+  if (isRemote) return shown(s.serveSshHint(pagePortOf(url), sshTargetOf({ SSH_CONNECTION: sshConnection, HOSTNAME: await $.env.get('HOSTNAME') }), url))
+  if (!isInteractive) return shown()
+  // A page already open, as the board command reads it (openPageState).
+  const { pageHeardAgo, pageAgo, wantsKeyedPage } = ping
+  const ago = typeof pageHeardAgo === 'number' ? pageHeardAgo : pageAgo
+  const isOpen = typeof ago === 'number' && ago >= 0 && ago < (typeof pageHeardAgo === 'number' ? 150_000 : 10_000)
+  const isUnkeyed = isOpen && wantsKeyedPage === true
+  if (isOpen && !isUnkeyed) return shown(s.boardPageAlreadyOpenLink(url))
+  const open = await askRunning($, address, '/api/open', 20_000, { asApp: true, waitRedeem: true, skipIfLaunching: true })
+  const reply = open?.status === 200 ? objectOf(open.text) : null
+  // Only no answer, or a body that does not parse, is a failed request; valid JSON with no known fields is an answer.
+  if (open === null || (open.status === 200 && reply === null && !isJson(open.text))) return (await stopped()) ? install : shown(s.boardPageLaunchedLink(url))
+  if (reply?.isRedeemed === true) return { page: { url: '', isKept: false, opened: 'window' }, needsInstall: false }
+  if (reply?.isOpen === true) return shown(s.boardPageLaunchedLink(url))
+  if (open.status === 503 && objectOf(open.text)?.error === 'busy') return refuse(s.serveBusy)
+  if (isUnkeyed) return shown(s.boardPageAlreadyOpenLink(url))
+  return reply?.hasTried === true ? shown(s.serveBrowserNone(url)) : shown()
+}
+
+const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<LiveResult> => {
   // Use the connector's installed file so sessions and agents share the same script
   // and the CLI's existing running-page check.
   const script = liveBoardScript(path)
   const installed = await readText($, script).catch(() => '')
-  if (!isOwnBoard(installed, path)) return { page: null, needsInstall: true }
+  if (!isOwnBoard(installed, path)) return openRunningBoard($, path, s, isInteractive)
   try {
     // Worst case: 2 s for the 0.19.0 address check + 8.5 s of checks + 10 s child
     // wait + 8.5 s of checks = 29 s, plus Node start. Going over is safe: the
@@ -4503,8 +4572,8 @@ const isOwnAddress = async ($: EngineInterface, ...paths: string[]): Promise<boo
   (await $.process.run(['node', '-e', OWN_ADDRESS, '--', ...paths], { timeoutMs: 5000 }).catch(() => null))?.exitCode === 0
 
 // Where the running page left its address, or null: no page, or nothing this account can trust.
-const readAddress = async ($: EngineInterface): Promise<BoardAddress | null> => {
-  const path = await progressPath($)
+const readAddress = async ($: EngineInterface, progress?: string): Promise<BoardAddress | null> => {
+  const path = progress ?? await progressPath($)
   const key = addressKey(path)
   if (key === null) return null
   const isWin = await isWindows($, path)

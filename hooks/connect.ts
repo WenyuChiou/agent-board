@@ -2,6 +2,7 @@ import { BOARD_SCRIPT } from './board-script'
 import { boardScriptFor } from './connect-pure'
 import { HOOK_VERSION } from './hook-safety'
 import { LANGS } from './i18n'
+import { addressKey } from './receiver'
 export * from './connect-pure'
 
 export const boardScript = (path: string, lang: string): string => boardScriptFor(path, lang, BOARD_SCRIPT)
@@ -20,4 +21,11 @@ export const isOwnBoard = (installed: string, path: string): boolean => {
     const { hookVersion, path: file, lang, codexRoot, ...rest } = value as Record<string, unknown>
     return Object.keys(rest).length === 0 && hookVersion === HOOK_VERSION && file === path && LANGS.some(one => one === lang) && (codexRoot === undefined || typeof codexRoot === 'string')
   } catch { return false }
+}
+
+// Two `path` values name one board when both are absolute and give the same address key. A value that
+// is missing, not a string, empty or relative is unknown: it matches nothing, itself included.
+export const isSameBoard = (a: unknown, b: unknown): boolean => {
+  const first = typeof a === 'string' ? addressKey(a) : null
+  return first !== null && first === (typeof b === 'string' ? addressKey(b) : null)
 }
