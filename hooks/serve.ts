@@ -7,6 +7,7 @@ import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
+import { startCss, startScript } from './page-start'
 import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
@@ -1458,7 +1459,7 @@ const PAGE_WORDS = [
   'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
-  'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
+  'pgConnectHere', 'pgNoAgents', 'pgConnectFailed', 'pgConnectWhy', 'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
@@ -2025,6 +2026,7 @@ ${agentMarkCss()}
 ${statusMarkCss}
 ${PAGE_CSS}
 ${settingsCss}
+${startCss}
 </style>
 </head>
 <body>
@@ -2495,6 +2497,7 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   ${settingsScript}
+  ${startScript}
   ${dockScript}
   // The progress bar's style (#1085): the root's data-bar picks the colours, so a pick shows on every
   // bar at once. A pick in Settings goes to the board, which keeps it for the pane and the
@@ -5690,7 +5693,10 @@ const PAGE_SCRIPT = String.raw`
   }
   function freshPage(view) {
     var ids = connectedIds(view);
-    return add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')), el('p', '', ids.length ? w('pgStartIn', ids.map(agentName).join(' / ')) : w('pgStartAny')));
+    var start = add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')));
+    if (isLan || ids.length) return add(start, el('p', '', ids.length ? w('pgStartIn', ids.map(agentName).join(' / ')) : w('pgStartAny')));
+    askStartAgents();
+    return add(start, startLine, startList);
   }
   function sectionBlock(section, list) {
     var block = fx(section);
@@ -5981,6 +5987,7 @@ const PAGE_SCRIPT = String.raw`
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
     // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
     var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
+    var startFocus = active && active.getAttribute && active.getAttribute('data-start-agent');
     if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
@@ -6178,6 +6185,7 @@ const PAGE_SCRIPT = String.raw`
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
+    if (startFocus) focusStart(startFocus);
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
       if (shelfHead) shelfHead.focus({ preventScroll: true });

@@ -14182,9 +14182,8 @@ test('the empty page gives two lines about starting a session', async () => {
     assert.deepEqual(markNames(fresh.node('board')), [])
     assert.ok(!drawn.includes(words.pgConnected), drawn)
     assert.ok(!drawn.includes(words.agentNames.claude) && !drawn.includes(words.agentNames.codex), drawn)
-    // One heading line and one instruction line.
-    assert.ok(drawn.includes(words.pgStartAny), drawn)
-    assert.deepEqual(descendants(fresh.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgStartAny])
+    // One heading line and one instruction line. This page's computer has no AI, so the line says so and gives the command (#2681).
+    assert.deepEqual(descendants(fresh.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgNoAgents])
     assert.equal(fresh.node('chips').childNodes.length, 0)
     // An agent with a delivery connection is named in the instruction.
     const joined = await pageDom(html, empty, { messaging: { connections: [{ agent: 'gemini', id: 'gemini-1', session: 'synthetic' }], messages: [] } })
@@ -14192,7 +14191,7 @@ test('the empty page gives two lines about starting a session', async () => {
     const listed = joined.node('board').textContent
     assert.deepEqual(descendants(joined.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgStartIn(words.agentNames.gemini)])
     assert.ok(listed.includes(words.pgStartIn(words.agentNames.gemini)), listed)
-    assert.ok(!listed.includes(words.pgStartAny), listed)
+    assert.ok(!listed.includes(words.pgNoAgents), listed)
   }
 })
 
@@ -16985,8 +16984,8 @@ test('the page of a grouped board draws each question once, copies an answer and
       const fresh = await pageDom(runtime.servePage(words, 'synthetic', false), empty)
       assert.equal(fresh.node('chips').childNodes.length, 0)
       assert.ok(fresh.node('board').textContent.includes(words.pgStartSession))
-      // With nothing connected the empty board names no agent and tells how to start.
-      assert.ok(fresh.node('board').textContent.includes(words.pgStartAny))
+      // With nothing connected and no AI found the empty board names no agent and tells how to start.
+      assert.ok(fresh.node('board').textContent.includes(words.pgNoAgents))
       // (The version label and the project's name on GitHub are the same in every language.)
       // The owner's tags AI, CLI and App stay as written in Chinese too (#1884): the page names no AI and marks CLI or App.
       // The setup command stays as typed in every language (#256).

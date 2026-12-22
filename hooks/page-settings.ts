@@ -129,11 +129,15 @@ export const settingsScript = String.raw`
   var settingsAgentButtons = {};
   var settingsAgentPending = false;
   var settingsAgentRead = 0;
+  // The empty board's own list of the AIs (page-start.ts) hears every answer too; null when they could not be read.
+  var agentsRead = null;
   function refreshSettingsAgents() {
     var read = ++settingsAgentRead;
     return call('/api/agents').then(function (data) {
       if (read !== settingsAgentRead) return;
-      if (!data.ok || !Array.isArray(data.rows)) { settingsSay(data.note || w('settingsAgentsReadFailed'), true); return; }
+      var isRead = data.ok && Array.isArray(data.rows);
+      if (agentsRead) agentsRead(isRead ? data.rows : null);
+      if (!isRead) { if (!settings.hidden) settingsSay(data.note || w('settingsAgentsReadFailed'), true); return; }
       var active = document.activeElement;
       var focusedAgent = active && active.getAttribute('data-settings-agent');
       settingsAgentList.textContent = '';
@@ -156,7 +160,9 @@ export const settingsScript = String.raw`
         settingsAgentList.appendChild(item);
       });
       if (focusedAgent && !settings.hidden) (settingsAgentButtons[focusedAgent] || document.getElementById('settings-close')).focus();
-    }, function () { settingsSay(w('settingsAgentsReadFailed'), true); });
+      // The rows push the switches below them down: the one the keyboard is on stays in view.
+      else if (!settings.hidden && active && active.closest && active.closest('#settings')) active.scrollIntoView({ block: 'nearest' });
+    }, function () { if (agentsRead) agentsRead(null); if (!settings.hidden) settingsSay(w('settingsAgentsReadFailed'), true); });
   }
   function previewSettingsAgent(row) {
     if (settingsAgentPending) { settingsSay(w('settingsAgentsBusy'), true); return; }
