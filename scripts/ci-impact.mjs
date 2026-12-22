@@ -237,9 +237,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // 50230492817, #2572). By the rule of #1715: 145.0 x 1.3 / 0.7, rounded up to five seconds. Since #2572 every part runs a
   // share of this file (selfPartedTests); as for legacy-connect, the budget stays the whole file's until main's runs give share times.
   'tests/archive-scope.test.mjs': 270_000, // slowest 145.0 s
-  // 42.3 s (#2572) and 43.2 s on Windows Node 24 part 13/15 (run 50262543695, #2583), over the 42 s line of the 60 s default.
-  // By the rule of #1715: 43.2 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/doctor.test.mjs': 85_000, // slowest 43.2 s
+  // Grew with #2622's, #2625's, #2648's and #2696's tests: 49.6 s on main (run 50995397514), 60.3 s on Windows Node 24 part
+  // 12/15 (run 51011716887, #2701), over the 59.5 s line of the 85 s before. By the rule of #1715: 60.3 x 1.3 / 0.7, rounded up.
+  'tests/doctor.test.mjs': 115_000, // slowest 60.3 s
   // New with #1819: 24.0 s on Windows Node 24 locally; 36 s (1.5x) until main measures it. By the rule of #1715, rounded up.
   'tests/version-check.test.mjs': 70_000, // slowest 36.0 s (estimated)
   // Grew with #2467's shelf-load tests (#2603) and #2412's two: 45.3 s on Windows Node 24 part 4/15 (run 50470211455,
