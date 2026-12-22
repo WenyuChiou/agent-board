@@ -6607,7 +6607,8 @@ const PAGE_SCRIPT = String.raw`
       main.textContent = '';
       add(main, el('p', '', w('serveClosed')));
       document.getElementById('side').hidden = true;
-      clearClosedDetail();
+      // The panel beside main stays: it may hold an answer that was typed and not sent (#2705).
+      if (!settings.hidden) closeSettings();
     };
     call('/api/close', {}).then(function (data) {
       if (data.ok) shut();

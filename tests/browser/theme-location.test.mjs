@@ -151,9 +151,16 @@ test('a page whose session ended or moved closes Settings, so the sentence that 
         await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true } }))
         step(count)
       }],
+      // Close the board is pressed, and Settings opened before the board answers.
       ['the board was closed', /closed/, async () => {
-        await page.route(/\/api\/close/, route => route.fulfill({ json: { ok: true } }))
-        await page.evaluate(() => { document.getElementById('close').click() })
+        let answer
+        const held = new Promise(resolve => { answer = resolve })
+        await page.route(/\/api\/close/, async route => { await held; await route.fulfill({ json: { ok: true } }) })
+        await page.keyboard.press('Escape')
+        await page.locator('#close:visible').click()
+        await page.locator('[data-settings-toggle]:visible').first().click()
+        await panel.waitFor({ state: 'visible' })
+        answer()
       }],
     ]
     let count = 0
@@ -175,5 +182,23 @@ test('a page whose session ended or moved closes Settings, so the sentence that 
       assert.equal(isOnTop, true, `${name}, ${width}px: nothing covers the sentence`)
       await page.unrouteAll({ behavior: 'ignoreErrors' })
     }
+  })
+})
+
+test('closing the board on a wide window keeps an answer that was typed and not sent (#2705)', { timeout: 60_000 }, async () => {
+  await browserFixture('close-keeps-typed-answer', async ({ page, progress, startServer }) => {
+    writeProgress(progress, `## Synthetic project\n<!-- auto session=48490001 agent=claude state=waiting updated=${new Date().toISOString()} -->\n### Synthetic task\n- [?] Retry the synthetic upload?\n  - Yes\n  - No\n<!-- /auto session=48490001 -->\n`)
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await board.open(await startServer({ language: null }))
+    const panel = await board.openQuestion('Retry the synthetic upload?')
+    await board.question('Retry the synthetic upload?').getByRole('button', { name: 'Write your own', exact: true }).click()
+    const typed = panel.getByRole('textbox')
+    await typed.fill('Synthetic words, not sent')
+    await page.route(/\/api\/close/, route => route.fulfill({ json: { ok: true } }))
+    await page.locator('#close:visible').click()
+    await page.locator('main > p').filter({ hasText: /closed/ }).waitFor({ state: 'visible' })
+    assert.equal(await typed.isVisible(), true)
+    assert.equal(await typed.inputValue(), 'Synthetic words, not sent')
   })
 })
