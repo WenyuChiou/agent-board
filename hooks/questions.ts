@@ -822,14 +822,18 @@ export const resolvedQuestionsToRetire = (ledger: QuestionLedger, projects: read
 }
 
 // Askings of the same words share one record, and its source is the one the board heard of last, not the newest one: a
-// report can arrive late. An answer given before the newest asking does not answer it, so the time is read from all of them.
+// report can arrive late. An answer given before its session's newest asking does not answer that one.
 const newestAskingOf = (source: QuestionSource, askings: readonly string[] = []): number | null => {
-  const times = [source.data, ...askings].flatMap(data => {
+  const last = parsedJson(source.data) as PendingTurn | null
+  let newest = last?.sourceAt ?? last?.at
+  if (newest === undefined || !Number.isFinite(newest)) return null
+  // A running maximum: a record can hold more askings than a call takes arguments.
+  for (const data of askings) {
     const turn = parsedJson(data) as PendingTurn | null
     const at = turn?.sourceAt ?? turn?.at
-    return typeof at === 'number' && Number.isFinite(at) ? [at] : []
-  })
-  return times.length === 0 ? null : Math.max(...times)
+    if (at !== undefined && Number.isFinite(at) && turn?.session === last?.session) newest = Math.max(newest, at)
+  }
+  return newest
 }
 
 // Words identify candidates, not questions. A durable sequence identifies each incarnation;

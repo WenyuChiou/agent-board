@@ -158,3 +158,15 @@ test('rebuilding a view sees ledger edits, never a previous call', () => {
   assert.ok(!third.waiting.some(item => item.text === 'First question?'))
   assert.ok(third.waiting.some(item => item.text === 'Second question?'))
 })
+
+// Node only: the plugin's test runner takes this many arguments in one call.
+test('an answer closes a question that was asked 200,000 times', () => {
+  const now = Date.parse('2026-12-22T06:00:00Z')
+  const asked = { agent: 'codex', project: 'demo', id: 'c0123456', session: 'synthetic-session', isQuestion: true, text: 'Blue or green?', at: now, sourceAt: now }
+  const { ledger } = observeQuestions(emptyQuestions(), [], null, [], now, false, 'asked', undefined, [asked])
+  const producerSources = Array.from({ length: 200_000 }, (_, index) => JSON.stringify({ ...asked, sourceAt: now - index }))
+  const many = { ...ledger, records: ledger.records.map(record => ({ ...record, producerSources })) }
+  const answer = { agent: 'codex', id: asked.id, session: asked.session, event: 'turn', at: now + 60_000 }
+  const answered = observeQuestions(many, [], null, [], now + 60_000, false, 'answered', undefined, [], [answer]).ledger
+  assert.deepEqual(answered.records.map(record => record.isUnresolved), [false])
+})

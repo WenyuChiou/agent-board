@@ -1394,32 +1394,52 @@ test('continuation guard narrows QuestionAnswerEvidence and excludes end events 
   expect(isContinuationTurn({ ...baseTurn, at: NaN })).toBe(false)
 })
 
-test('an answer from between two askings of the same words leaves the question open, whatever order the board hears of them in', () => {
-  const asked = (at: number, name: string): PendingTurn => ({ agent: 'codex', project: 'demo', id: 'c0123456', session: inboxSession, isQuestion: true, text: 'Blue or green?', cwd: '/work/demo', at, sourceAt: at, sourceRevisions: [sha256(name)] } as unknown as PendingTurn)
-  const first = asked(NOW, 'first asking')
-  const second = asked(NOW + 120_000, 'second asking')
-  const answerAt = (at: number): QuestionAnswerEvidence => ({ agent: 'codex', id: 'c0123456', session: inboxSession, event: 'turn', at })
-  // Each entry is one pass and what is new in it. An answer once seen stays with every later pass, as the pane keeps it.
-  const heard = (passes: readonly { asks?: PendingTurn[]; answers?: QuestionAnswerEvidence[] }[]): QuestionLedger => {
-    let ledger = emptyQuestions()
-    const answers: QuestionAnswerEvidence[] = []
-    for (const [index, pass] of passes.entries()) {
-      answers.push(...(pass.answers ?? []))
-      ledger = observeQuestions(ledger, [], null, [], NOW + 180_000 + index, false, `pass-${index}`, undefined, pass.asks ?? [], answers).ledger
-    }
-    return ledger
+const colorAsk = (at: number, name: string, session = inboxSession): PendingTurn => ({ agent: 'codex', project: 'demo', id: 'c0123456', session, isQuestion: true, text: 'Blue or green?', cwd: '/work/demo', at, sourceAt: at, sourceRevisions: [sha256(name)] } as unknown as PendingTurn)
+const colorAnswer = (at: number, session = inboxSession): QuestionAnswerEvidence => ({ agent: 'codex', id: 'c0123456', session, event: 'turn', at })
+type Pass = { asks?: readonly PendingTurn[]; answers?: readonly QuestionAnswerEvidence[] }
+// Each entry is one pass and what is new in it. An answer once seen stays with every later pass, as the pane keeps it.
+const openAfter = (passes: readonly Pass[]): number => {
+  let ledger = emptyQuestions()
+  const answers: QuestionAnswerEvidence[] = []
+  for (const [index, pass] of passes.entries()) {
+    answers.push(...(pass.answers ?? []))
+    ledger = observeQuestions(ledger, [], null, [], NOW + 180_000 + index, false, `pass-${index}`, undefined, pass.asks ?? [], answers).ledger
   }
-  const open = (ledger: QuestionLedger): number => ledger.records.filter(record => record.isUnresolved).length
-  const between = { answers: [answerAt(NOW + 60_000)] }
-  const [one, two] = [{ asks: [first] }, { asks: [second] }]
-  const orders = [
-    [one, two, between], [two, one, between], [one, between, two], [two, between, one], [between, one, two], [between, two, one],
+  return ledger.records.filter(record => record.isUnresolved).length
+}
+
+test('an answer from between two askings of the same words leaves the question open, whatever order the board hears of them in', () => {
+  const first = colorAsk(NOW, 'first asking')
+  const second = colorAsk(NOW + 120_000, 'second asking')
+  const between: Pass = { answers: [colorAnswer(NOW + 60_000)] }
+  const [one, two]: Pass[] = [{ asks: [first] }, { asks: [second] }]
+  const orders: Pass[][] = [
+    [one!, two!, between], [two!, one!, between], [one!, between, two!], [two!, between, one!], [between, one!, two!], [between, two!, one!],
     [{ asks: [first, second] }, between], [{ asks: [second, first] }, between], [{ asks: [first, second], ...between }], [{ asks: [second, first], ...between }],
   ]
   for (const passes of orders) {
-    expect(open(heard([...passes, {}]))).toBe(1)
-    expect(open(heard([...passes, { answers: [answerAt(NOW + 150_000)] }, {}]))).toBe(0)
+    expect(openAfter([...passes, {}])).toBe(1)
+    expect(openAfter([...passes, { answers: [colorAnswer(NOW + 150_000)] }, {}])).toBe(0)
   }
+})
+
+test('two reports of the same words read together keep the time of the newer one, whichever file came last', () => {
+  const report = (asked: number, came: number) => ({ name: `codex-turn-${asked}-1.json`, body: JSON.stringify({ session_id: inboxSession, cwd: '/demo', last_assistant_message: 'Blue or green?' }), at: came })
+  for (const files of [[report(NOW, NOW), report(NOW + 120_000, NOW + 120_000)], [report(NOW, NOW + 130_000), report(NOW + 120_000, NOW + 120_000)]]) {
+    const asks = peekInbox(files)
+    expect(asks.map(turn => turn.sourceAt)).toEqual([NOW + 120_000])
+    const answer = (at: number): Pass => ({ asks, answers: [{ agent: 'codex', id: asks[0]!.id!, session: inboxSession, event: 'turn', at }] })
+    expect(openAfter([answer(NOW + 60_000), {}])).toBe(1)
+    expect(openAfter([{ asks }, answer(NOW + 150_000), {}])).toBe(0)
+  }
+})
+
+test('the newest asking is read from the session that asked, and only when the last report has a time', () => {
+  const between: Pass = { answers: [colorAnswer(NOW + 60_000)] }
+  // Two sessions whose short ids are the same share the record (#2703): one's asking does not hold back the other's answer.
+  expect(openAfter([{ asks: [colorAsk(NOW + 120_000, 'the other session', 'another-session')] }, { asks: [colorAsk(NOW, 'this session')] }, between])).toBe(0)
+  // A last report without a time: nothing shows that the answer came after it.
+  expect(openAfter([{ asks: [colorAsk(NOW, 'first asking')] }, { asks: [colorAsk(Number.NaN, 'second asking')] }, between])).toBe(1)
 })
 
 test('observed questions keep the choices of an options line across block and retained ledger, and an inbox turn offers none (#1277)', () => {
