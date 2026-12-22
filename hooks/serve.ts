@@ -118,11 +118,22 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
     if (held === undefined) bySession.set(id, [one])
     else held.push(one)
   }
+  // A Done row names its session in `doneOf`, not as a live row, and says `doneState: 'idle'` only when its block waits, is alive and
+  // is the only block that names the session (#2504). So a session with live rows reads only them, as before, and a session with
+  // none reads idle only when every Done row of it says so; any other Done row leaves it with no state.
+  const doneIdle = new Map<string, boolean>()
+  for (const one of view.doneRows ?? []) {
+    if (one.doneOf === undefined) continue
+    const key = `${one.agent || 'claude'}\n${one.doneOf}`
+    doneIdle.set(key, (doneIdle.get(key) ?? true) && one.doneState === 'idle')
+  }
   return (agent, session) => {
-    const states = (bySession.get(`${agent || 'claude'}\n${session}`) ?? [])
+    const key = `${agent || 'claude'}\n${session}`
+    const states = (bySession.get(key) ?? [])
       // A task row has steps; a question has only the state its session was in when it asked.
       .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
-    return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+    if (states.length === 0) return doneIdle.get(key) === true ? 'idle' : undefined
+    return states.every(state => state === states[0]) ? states[0] : undefined
   }
 }
 export const sessionState = (view: View, agent: string, session: string): RowState | undefined => sessionStates(view)(agent, session)
@@ -388,7 +399,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; delivery?: Delivery }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -940,8 +951,26 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   model.older = (view.older ?? []).map(extra)
   model.finished = (view.finished ?? []).map(({ sessionId, ...item }) => {
     const doneSurface = item.isOwn ? undefined : surfaceOf(item.agent, sessionId, null)
+    // A Done row stays Done. A live route of the messaging layer to its session, and only that (never the session id
+    // alone), lets the page send it the next instruction, and only while the session's one state is idle (#2504, Claude
+    // sessions only): a session at work or of unknown state gets nothing from a Done row.
+    const doneRow = isLan || item.isOwn ? undefined : view.doneRows?.find(one => one.key === item.key)
+    const doneOf = doneRow?.doneState === 'idle' && (item.agent || 'claude') === 'claude' && doneRow.doneOf !== undefined && stateOfSession(item.agent, doneRow.doneOf) === 'idle' ? doneRow.doneOf : undefined
+    const found = doneRow === undefined || doneOf === undefined ? undefined : reachable(item.agent, doneOf, doneRow.target, targets)
+    const route = found === undefined ? undefined : decisionFor(found)
+    const doneSend = found !== undefined && route?.canSend === true ? {
+      send: found.scope === 'mailbox' ? 'mailbox' as const : 'connected' as const,
+      session: found.session,
+      where: '',
+      line: route.line,
+      canSend: true,
+      lineText: routeText(route.line, true, item.agent, s, 'idle', undefined, found.surface, undefined, messaging?.longHolds?.includes(found.id) === true),
+      isSending: messaging?.messages.some(one => one.to === address(found.agent, found.session) && holdsSession(one)) ?? false,
+      delivery: { id: found.id, turn: found.turn, agent: found.agent, ...(found.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) },
+    } : {}
     return {
       ...item,
+      ...doneSend,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
       // A Done row keeps the status of the last message to its session, as every other row does (#2431): an answer its
@@ -1325,7 +1354,9 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (item.type === 'ask' && item.ask.where === 'manual') return { type: 'refuse', note: s.serveManualReply }
   const mode = target === null ? (agent === '' ? 'claude' : 'none') : sendMode(agent, target)
   const title = item.type === 'ask' ? item.ask.task : item.row.title
-  const native = item.type === 'ask' ? item.ask.nativeSession : item.row.nativeSession
+  // A Done row names its session as doneOf, so it is reached only through a live route, and only a Claude session its block left
+  // idle (#2504); the board's send check then reads the session's one state before anything is sent.
+  const native = item.type === 'ask' ? item.ask.nativeSession : item.row.nativeSession ?? (item.row.doneState === 'idle' && (agent || 'claude') === 'claude' ? item.row.doneOf : undefined)
   const connected = reachable(agent, native, target, connections)
   if (!isLan && !connected && connections.some(one => one.scope !== 'mailbox' && one.agent === (agent || 'claude') && one.session === native)) return { type: 'refuse', note: s.messagesContested }
   if (request.type === 'message') {
@@ -1420,7 +1451,7 @@ const PAGE_WORDS = [
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
-  'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
+  'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'replyTooLong', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
@@ -2044,6 +2075,8 @@ ${pageSession === '' ? '' : `<script type="application/json" id="page-session">$
 </html>
 `
 
+export const MOVED_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}$/
+
 const PAGE_SCRIPT = String.raw`
 (function () {
   'use strict';
@@ -2172,6 +2205,16 @@ const PAGE_SCRIPT = String.raw`
   // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
   // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
   var sentText = {};
+  // Each send of this page, in order, and whether its agent has the words for certain (#2146), which only a read of the board
+  // says: a message by its id, once its agent answered it, and a reply the board ran itself by its press, once the run ended
+  // well. The answers to the sends come late, twice or never, so they do not say it.
+  var ownSends = [];
+  function readSends(data) {
+    var said = {};
+    (data.messaging && data.messaging.messages || []).forEach(function (one) { said[one.id] = one.status === 'acknowledged'; });
+    (data.replies || []).forEach(function (one) { said[one.press] = one.ok; });
+    ownSends.forEach(function (one) { if (one.id in said) one.isTaken = said[one.id]; });
+  }
   // A send that gets no answer is tried again every 2 s for 30 s, the first try included (#1843, B3.1).
   var SEND_RETRY_MS = 2000, SEND_TRIES = 15;
   var latest = null;
@@ -2474,7 +2517,34 @@ const PAGE_SCRIPT = String.raw`
       }, function () { barStyleShown(before); settingsSay(w('pressFailed'), true); }).finally(function () { node.disabled = false; });
     });
   });
+  // Keeps what is typed in each reply box, on the board and in the detail rail, before the page under it changes.
+  function keepDrafts(onText) {
+    [board, document.getElementById('detail-rail')].forEach(function (rootEl) {
+      if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) {
+        pg.drafts[box.getAttribute('data-key')] = box.value;
+        if (onText) onText(box.value);
+      });
+    });
+  }
+  // The person's words that may be only in this page (#2146): typed and not sent, or sent and not known to be taken. The
+  // new board's page would not have them, so when in doubt they count.
+  function unsentWords() {
+    var found = [];
+    // As typed, spaces and line breaks included; the drafts come first, so the same words trimmed for a send add nothing.
+    function keep(value) {
+      var text = String(value || '');
+      if (text.trim() && !found.some(function (one) { return one.trim() === text.trim(); })) found.push(text);
+    }
+    keepDrafts(keep);
+    Object.keys(pg.drafts).forEach(function (key) { keep(pg.drafts[key]); });
+    // The same words from the same card, sent again and taken, stand for the send that failed.
+    ownSends.forEach(function (one, i) {
+      if (!one.isTaken && !ownSends.slice(i + 1).some(function (later) { return later.isTaken && later.key === one.key && later.text === one.text; })) keep(one.text);
+    });
+    return found;
+  }
   function showMoved(isSuperseded) {
+    var unsent = unsentWords();
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
@@ -2483,11 +2553,24 @@ const PAGE_SCRIPT = String.raw`
     var movedMain = document.querySelector('main');
     movedMain.textContent = '';
     add(movedMain, el('p', '', w('serveMoved')));
+    if (unsent.length) {
+      // The note line says whether a copy worked.
+      note.textContent = '';
+      note.className = '';
+      add(movedMain, el('p', '', w('serveMovedUnsent')), note);
+      unsent.forEach(function (text) {
+        var area = el('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        add(movedMain, area, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(text); }, '', true, true)));
+      });
+    }
     document.getElementById('side').hidden = true;
     clearClosedDetail();
     // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
     // A browser that refuses (a tab with history, Firefox) leaves the line above.
-    if (isSuperseded) { try { window.close(); } catch (error) {} }
+    // A tab with words listed stays open, or they would go with it.
+    if (isSuperseded && !unsent.length) { try { window.close(); } catch (error) {} }
   }
   function endSession() {
     token = '';
@@ -2512,6 +2595,8 @@ const PAGE_SCRIPT = String.raw`
     // goes too. Clearing the selection also releases the phone sheet and prevents a resize reopening it.
     selectedKey = '';
     renderDetailRail();
+    // Settings covers the page: open, it would hide the sentence that says what to do now (#2705).
+    if (!settings.hidden) closeSettings();
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
@@ -2610,6 +2695,9 @@ const PAGE_SCRIPT = String.raw`
     // A press that gets no answer says so and reads the board again, so "Working…" never stays with nothing pending (#1830).
     // Its answer, if it comes later, still replaces this line. A send to an agent runs for as long as the agent does.
     var answered = false;
+    // The result of a reply the board runs itself names this press, so the page knows its own.
+    var press = type === 'send' ? newPageId() : undefined;
+    if (press) ownSends.push({ id: press, key: key, text: text, isTaken: false });
     var waitTimer = type === 'send' ? 0 : setTimeout(function actTimedOut() {
       // A hide the draw already showed on the hidden shelf is settled: no warning after it.
       if (answered || (type === 'hide' && unhideKey && !hideWaiting[key])) return;
@@ -2617,7 +2705,7 @@ const PAGE_SCRIPT = String.raw`
       busyOff(go, false);
       refresh(true);
     }, ACT_WAIT_MS);
-    return call('/api/act', { key: key, type: type, text: text || '', session: session || '', asked: asked || '', fp: fp || '', ...(line === undefined ? {} : { line: line }) }).then(function (data) {
+    return call('/api/act', { key: key, type: type, text: text || '', session: session || '', asked: asked || '', fp: fp || '', press: press, ...(line === undefined ? {} : { line: line }) }).then(function (data) {
       answered = true;
       clearTimeout(waitTimer);
       delete hideWaiting[key];
@@ -2703,6 +2791,7 @@ const PAGE_SCRIPT = String.raw`
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
       sentText[attempt.id] = text;
+      ownSends.push({ id: attempt.id, key: key, text: text, isTaken: false });
     }
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
@@ -4156,6 +4245,10 @@ const PAGE_SCRIPT = String.raw`
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has, with the
+      // same line on how it arrives (#2504).
+      if (sends(row.send) && row.lineText) add(inner, el('p', 'context', row.lineText));
+      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, '', row.fp, row.delivery, { line: row.line }));
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
@@ -5624,13 +5717,12 @@ const PAGE_SCRIPT = String.raw`
     var nextOn = !isApprovalsOff && !isApprovalsLocked;
     approvalsToggle.setAttribute('aria-checked', String(nextOn));
     approvalsToggle.textContent = w(nextOn ? 'settingsOn' : 'settingsOff');
-    approvalsToggle.disabled = isApprovalsLocked || isApprovalsSwitching || isUnreachable;
+    approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
   }
   if (approvalsToggle) approvalsToggle.addEventListener('click', function () {
     if (isApprovalsLocked || isApprovalsSwitching) return;
     var nextEnabled = isApprovalsOff;
     isApprovalsSwitching = true;
-    approvalsToggle.disabled = true;
     call('/api/approvals/switch', { enabled: nextEnabled }).then(function (data) {
       if (!data.ok) { settingsSay(data.note || w('approvalSwitchFailed'), true); return; }
       approvalsSwitchShown({ isOff: Boolean(data.isOff), isLockdown: false });
@@ -5638,7 +5730,6 @@ const PAGE_SCRIPT = String.raw`
       refresh(true);
     }, function () { settingsSay(w('approvalSwitchFailed'), true); }).finally(function () {
       isApprovalsSwitching = false;
-      approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
     });
   });
   // The daily check for a new version (#1819): its own switch, drawn from what the board says.
@@ -5650,12 +5741,11 @@ const PAGE_SCRIPT = String.raw`
     if (!versionToggle) return;
     versionToggle.setAttribute('aria-checked', String(!isVersionOff));
     versionToggle.textContent = w(isVersionOff ? 'settingsOff' : 'settingsOn');
-    versionToggle.disabled = isVersionSwitching || isUnreachable;
+    versionToggle.disabled = isUnreachable;
   }
   if (versionToggle) versionToggle.addEventListener('click', function () {
     if (isVersionSwitching) return;
     isVersionSwitching = true;
-    versionToggle.disabled = true;
     call('/api/version-check/switch', { enabled: isVersionOff }).then(function (data) {
       // A 200 whose body could not be read has no isOff: the page does not know what was switched, so it says it failed.
       if (!data.ok || typeof data.isOff !== 'boolean') { settingsSay(data.note || w('versionSwitchFailed'), true); return; }
@@ -5664,7 +5754,6 @@ const PAGE_SCRIPT = String.raw`
       refresh(true);
     }, function () { settingsSay(w('versionSwitchFailed'), true); }).finally(function () {
       isVersionSwitching = false;
-      versionToggle.disabled = isUnreachable;
     });
   });
   function approvalsWaiting(approvals) {
@@ -5845,9 +5934,7 @@ const PAGE_SCRIPT = String.raw`
     syncDetails();
     var view = model.view;
     var detailRailEl = document.getElementById('detail-rail');
-    [board, detailRailEl].forEach(function (rootEl) {
-      if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) { pg.drafts[box.getAttribute('data-key')] = box.value; });
-    });
+    keepDrafts();
     var active = document.activeElement;
     var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
@@ -6207,6 +6294,10 @@ const PAGE_SCRIPT = String.raw`
     boardAbort = typeof AbortController === 'function' ? new AbortController() : null;
     call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true).then(function (data) {
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
+      readSends(data);
+      // Words only this page has keep it here, with the moved notice; the link then expires, and the launcher opens a window.
+      var isNextHere = data.moved && data.superseded !== true && typeof data.next === 'string' && ${MOVED_LINK}.test(data.next);
+      if (isNextHere && !unsentWords().length) { isClosed = true; location.replace(data.next); return; }
       // A newer page took over: this one stops asking and says so, once (#265).
       if (data.moved) { showMoved(data.superseded === true); return; }
       if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
@@ -6516,6 +6607,8 @@ const PAGE_SCRIPT = String.raw`
       main.textContent = '';
       add(main, el('p', '', w('serveClosed')));
       document.getElementById('side').hidden = true;
+      // The panel beside main stays: it may hold an answer that was typed and not sent (#2705).
+      if (!settings.hidden) closeSettings();
     };
     call('/api/close', {}).then(function (data) {
       if (data.ok) shut();

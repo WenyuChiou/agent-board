@@ -6308,6 +6308,10 @@ const codexKnown = (dir, ...threads) => writeFileSync(join(dir, 'progress.md'), 
 const codexId = id => id + codexSuffix
 let sharedCodex = null
 after(async () => { if (sharedCodex) { await sharedCodex.board.close().catch(() => undefined); rmSync(sharedCodex.dir, { recursive: true, force: true }) } })
+// A thread id of its own for the nth Codex fixture of one run: 36 characters for any n below 10^12, far more than a run makes,
+// as the receiver takes only those (THREAD in scripts/codex-receiver.mjs), and a prefix of its own, so never codexThread nor
+// another fixed id. The hundredth used to get 37 characters and the fifty-fifth codexThread (#2670).
+const codexFixtureThread = n => 'c0dec0de-2222-4333-8444-' + String(n).padStart(12, '0')
 const codexFixture = async fn => {
   if (!sharedCodex) {
     const dir = mkdtempSync(join(tmpdir(), 'board-codex-shared-'))
@@ -6316,10 +6320,15 @@ const codexFixture = async fn => {
   const n = ++sharedCodex.count
   const sub = join(sharedCodex.dir, 't' + n)
   mkdirSync(sub, { recursive: true })
-  codexCurrent = '11111111-2222-4333-8444-5555555555' + String(n).padStart(2, '0'); codexSuffix = '-' + n
+  codexCurrent = codexFixtureThread(n); codexSuffix = '-' + n
   sharedCodex.threads.push(codexCurrent); codexKnown(sharedCodex.dir, ...sharedCodex.threads)
   try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = '' }
 }
+test('every Codex fixture of one run, the thousandth too, gets a thread id of its own that the Codex receiver takes (#2670)', () => {
+  const ids = Array.from({ length: 1000 }, (_, i) => codexFixtureThread(i + 1))
+  for (const id of ids) assert.match(id, /^[a-f0-9-]{36}$/i)
+  assert.equal(new Set([codexThread, ...ids]).size, ids.length + 1)
+})
 const codexMock = new URL('./helpers/codex-daemon-mock.mjs', import.meta.url)
 // Skip an incomplete trailing line while the mock proxy appends to its log so waitFor keeps polling; earlier lines still throw.
 const parseCodexLogCalls = text => {
@@ -9489,7 +9498,7 @@ test('a moved server lets codexReceiver disconnect before closing messaging so q
     const tabHeaders = { 'x-board-page': 'tab-1', 'x-board-visible': '1' }
     assert.equal((await board.call('/api/board', undefined, tabHeaders)).status, 200)
     assert.equal((await board.call('/api/close', { moved: true })).status, 200)
-    assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true } })
+    assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), status: 'queued' }] } } })
     await board.exited
     board = undefined
     const persisted = JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).messages.find(one => one.id === codexId('AB-CX-001'))
@@ -9544,7 +9553,10 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
         const tabHeaders = { 'x-board-page': 'tab-1', 'x-board-visible': '1' }
         assert.equal((await board.call('/api/board', undefined, tabHeaders)).status, 200)
         assert.equal((await board.call('/api/close', { moved: true })).status, 200)
-        assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true } })
+        // Codex took the message, but its turn waits on the approval and ends unsure below: the old tab must not read it as answered.
+        const last = (await board.call('/api/board', undefined, tabHeaders)).body
+        assert.equal(last.moved, true)
+        assert.deepEqual(last.messaging.messages.map(one => [one.id, one.status === 'acknowledged']), [[codexId('AB-CX-001'), false]])
       } else if (mode === 'stop') {
         assert.equal((await board.call('/api/close', {})).status, 200)
       }
