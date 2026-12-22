@@ -406,22 +406,26 @@ test('the empty board never waits without a word: a slow look, a failed one, and
 })
 
 test('the list never says the opposite of a setup that has just worked, also when the look after it fails (#2681)', { timeout: 60_000 }, async () => {
-  let status = 200
-  const setup = held()
-  await opened({ found: ['cursor', 'opencode'], look: () => status, setup: () => setup.until }, async ({ s, start, rows, row, press, confirm, close, comeBack }) => {
-    await press('cursor').click()
-    await confirm.press('Enter')
-    await close.click()
-    status = 500
-    setup.release()
-    await start.getByText(s.pgStartAny).waitFor()
-    assert.equal(await rows.count(), 0)
-    status = 200
-    await comeBack()
-    await start.getByText(s.pgStartIn('Cursor')).waitFor()
-    assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.settingsAgentStart}`)
-    assert.equal(await press('opencode').isVisible(), true)
-  })
+  // Without a connected AI the command stands in for the old rows; with one, its name does.
+  for (const live of [[], ['claude']]) {
+    let status = 200
+    const setup = held()
+    await opened({ found: ['cursor', 'opencode'], live, look: () => status, setup: () => setup.until }, async ({ s, start, rows, row, press, confirm, close, comeBack }) => {
+      const names = [...live.map(agent => s.agentNames[agent]), 'Cursor'].join(' / ')
+      await press('cursor').click()
+      await confirm.press('Enter')
+      await close.click()
+      status = 500
+      setup.release()
+      await rows.first().waitFor({ state: 'detached' })
+      await start.getByText(live.length === 0 ? s.pgStartAny : s.pgStartIn(s.agentNames.claude), { exact: true }).waitFor()
+      status = 200
+      await comeBack()
+      await start.getByText(s.pgStartIn(names), { exact: true }).waitFor()
+      assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.settingsAgentStart}`)
+      assert.equal(await press('opencode').isVisible(), true)
+    })
+  }
 })
 
 test('a lost board leaves the buttons of the list on, and Settings says what it cannot do until the board is back (#2681)', { timeout: 60_000 }, async () => {

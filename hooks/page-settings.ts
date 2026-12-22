@@ -111,7 +111,7 @@ export const settingsScript = String.raw`
   settingsButton.addEventListener('click', function () { openSettings(); });
   // A click meant for what stood there a moment ago presses nothing: the second one of a double click on the button that
   // opened Settings, and one on Confirm whose button went down as the question came up, however late it is let go.
-  settings.addEventListener('pointerdown', function () { settingsPressedAt = Date.now(); }, true);
+  settings.addEventListener('pointerdown', function (event) { if (event.target.id === 'settings-agent-yes') settingsPressedAt = Date.now(); }, true);
   settings.addEventListener('click', function (event) {
     if (event.detail > 1 && Date.now() - settingsOpenedAt < 500 || event.detail > 0 && event.target.id === 'settings-agent-yes' && settingsPressedAt - settingsAskedAt < 500) event.stopImmediatePropagation();
   }, true);
