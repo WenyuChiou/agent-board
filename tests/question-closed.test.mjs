@@ -168,7 +168,7 @@ test('a torn ledger rebuilt with month files keeps the short records', async () 
   const m = await load()
   const young = answered(m, 1, 40)
   const old = answered(m, 2, 100)
-  const retired = plain(m, 3, 60)
+  const retired = plain(m, 9, 60)
   const asking = open(m, 4, 2)
   const disk = makeDisk(m, [young, old, retired, asking], copiesOf(m, young, old, retired, asking))
   applySteps(disk, planOf(m, disk, { options: options(m, { retired: retiredOf(m, retired) }) }), 3)
@@ -274,10 +274,74 @@ test('a month file takes each id once, splits before it passes 2 MiB, and a torn
   assert.deepEqual(again.write, [])
   assert.ok(again.skipped.includes(records[4].id))
   assert.ok(name.startsWith('progress-questions-closed-'))
-  for (const text of ['', '{', '[]', '{"version":2,"month":"2026-10","records":[]}', '{"version":1,"month":"2026-10","records":[{"id":"x"}]}', 'a\0b']) {
+  for (const text of ['', '{', '[]', '{"version":2,"month":"2026-10","records":[]}', '{"version":1,"month":"2026-11","records":[]}', '{"version":1,"month":"2026-10","records":[{"id":"x"}]}', 'a\0b']) {
     const read = m.parseClosedFile(PATH, m.closedName(PATH, '2026-10', 1), text)
     assert.equal(read.file, undefined, JSON.stringify(text))
     assert.equal(typeof read.problem, 'string')
   }
   assert.equal(m.parseClosedFile(PATH, 'progress-questions-closed-2026-10-extra.json', '{"version":1,"month":"2026-10","records":[]}').file, undefined)
+})
+
+test('a record shortened earlier that passes 90 days loses its short form and keeps its whole copy in the month file', async () => {
+  const m = await load()
+  const record = answered(m, 1, 40)
+  const disk = makeDisk(m, [record], copiesOf(m, record))
+  applySteps(disk, planOf(m, disk), 3)
+  assert.deepEqual(disk.ledger.records, [m.shortQuestion(record)])
+  const files = new Map(disk.files)
+  const later = planOf(m, disk, { now: NOW + 60 * DAY })
+  assert.deepEqual(later.dropped, [record.id])
+  assert.deepEqual(later.write, [])
+  assert.deepEqual(later.ledger.records, [])
+  applySteps(disk, later, 3)
+  assert.deepEqual([...disk.files], [...files])
+  assert.deepEqual(m.parseClosedFile(PATH, [...files.keys()][0], [...files.values()][0]).file.records, [record])
+})
+
+test('a stop after the month file is written, then a change to the ledger record, leaves the newer whole record in the month file', async () => {
+  const m = await load()
+  const record = plain(m, 1, 60)
+  const disk = makeDisk(m, [record], copiesOf(m, record))
+  const settings = options(m, { retired: retiredOf(m, record) })
+  applySteps(disk, planOf(m, disk, { options: settings }), 1)
+  // Another observation adds a replayed turn to the record before the move goes on.
+  const newer = { ...record, producerSources: ['{"turn":9}'] }
+  disk.ledger = { ...disk.ledger, records: [newer] }
+  for (let round = 0; round < 3; round += 1) applySteps(disk, planOf(m, disk, { options: settings }), 3)
+  const [name, text] = [...disk.files][0]
+  assert.deepEqual(m.parseClosedFile(PATH, name, text).file.records, [newer])
+  assert.equal(disk.files.size, 1)
+  assert.deepEqual(disk.ledger.records, [])
+})
+
+test('a month file that holds another question under the same id never lets the ledger record move, shorten or drop', async () => {
+  const m = await load()
+  const first = plain(m, 1, 60)
+  const disk = makeDisk(m, [first], copiesOf(m, first))
+  const settings = options(m, { retired: retiredOf(m, first) })
+  applySteps(disk, planOf(m, disk, { options: settings }), 3)
+  // An older version rebuilt the ledger and gave the same id to a new question.
+  const other = { ...plain(m, 2, 60), id: first.id }
+  const clash = makeDisk(m, [other], copiesOf(m, other), [...disk.files].map(([name, text]) => ({ name, text })))
+  const plan = planOf(m, clash, { options: settings })
+  assert.equal(plan.problem, null)
+  assert.deepEqual([plan.moved, plan.shortened, plan.dropped, plan.write, plan.remove], [[], [], [], [], []])
+  assert.deepEqual(plan.ledger.records, [other])
+  const kept = answered(m, 3, 100)
+  const taken = { ...answered(m, 4, 100), id: kept.id }
+  const held = [{ name: m.closedName(PATH, m.monthOf(kept.firstObserved), 1), text: m.addToClosedFiles(PATH, [], [kept]).write[0].text }]
+  const second = planOf(m, makeDisk(m, [taken], [], held))
+  assert.deepEqual([second.moved, second.shortened, second.dropped, second.write], [[], [], [], []])
+})
+
+test('a capture and a month file record with one id and two questions never overwrite or hide each other in a rebuild', async () => {
+  const m = await load()
+  const moved = answered(m, 1, 40)
+  const live = { ...open(m, 2, 2), id: moved.id }
+  const files = m.addToClosedFiles(PATH, [], [moved]).write
+  const built = m.rebuildQuestions(PATH, [m.held(live, 'unresolved', NOW).capture], files, NOW)
+  assert.equal(built.problem, undefined)
+  assert.deepEqual(built.conflicts, [moved.id])
+  assert.deepEqual(built.ledger.records, [live])
+  assert.ok(built.ledger.next > 1)
 })
