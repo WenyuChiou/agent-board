@@ -37,7 +37,7 @@ export const settingsCss = `
 .settings-panel .settings-row h3{margin:0;min-width:0;overflow-wrap:anywhere}
 .settings-switch{position:relative;flex:none;display:inline-flex;align-items:center;gap:var(--s2);padding:0;border:0;background:none;color:var(--ink);cursor:pointer}
 .settings-panel .settings-switch{min-width:76px}
-.settings-switch::before{content:"";box-sizing:border-box;width:40px;height:24px;border:1px solid var(--btn-line);border-radius:var(--radius-round);background:var(--surface)}
+button.settings-switch::before{content:"";box-sizing:border-box;width:40px;height:24px;border:1px solid var(--btn-line);border-radius:var(--radius-round);background:var(--surface)}
 .settings-switch::after{content:"";box-sizing:border-box;position:absolute;left:4px;top:50%;width:16px;height:16px;margin-top:-8px;border:8px solid var(--btn-line);border-radius:var(--radius-round)}
 .settings-switch[aria-checked="true"]::before{background:var(--ink);border-color:var(--ink)}
 .settings-switch[aria-checked="true"]::after{left:20px;border-color:var(--surface)}
