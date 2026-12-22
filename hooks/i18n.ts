@@ -59,7 +59,7 @@ export const ZH_TW = {
   messagesBusy: '未送出：給這個對話的另一則訊息還在等待。',
   messagesTextRefused: '未送出：文字裡有 Agent Board 自己的訊息標記。',
   messagesContested: '未送出：有兩個程式同時認領這個對話，請改用複製。',
-  messagesStopping: '未送出：看板正在關閉，文字已保留，重新開啟看板後再傳。',
+  messagesStopping: '未送出：看板正在關閉。請先複製這個頁面上的文字，再重新開啟看板。',
   cliSendMissingTarget: '請提供目標與訊息內容：agent-board --send <target> "<text>"。',
   cliSendOffline: '未送出：找不到符合的進行中代理工作階段。',
   cliSendAmbiguous: (query: string): string => `未送出：有不止一個進行中工作階段符合「${query}」：`,

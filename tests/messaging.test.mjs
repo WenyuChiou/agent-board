@@ -14323,6 +14323,9 @@ test('a stopping server keeps 200 settlements, 403 browser auth and 410 moved re
   assert.equal(polledDuringStop.status, 200)
   const [claimedDuringStop] = polledDuringStop.body.messages
   assert.equal(claimedDuringStop.id, 'AB-2657-PREQUEUED')
+  // The claim is on disk before its receipt arrives: a claim held only in memory would fail here.
+  const savedOf = id => readPersistedMessages2657(messages).find(one => one.id === id)
+  assert.deepEqual([savedOf('AB-2657-PREQUEUED')?.status, savedOf('AB-2657-PREQUEUED')?.nonce], ['uncertain', claimedDuringStop.nonce])
   assert.equal((await call('/api/messages/receipt', {
     connection: connPreQueued.id, secret: connPreQueued.secret, id: 'AB-2657-PREQUEUED', nonce: claimedDuringStop.nonce, status: 'acknowledged', reply: `ACK ${claimedDuringStop.nonce} ok`,
   })).status, 200)
@@ -14332,6 +14335,7 @@ test('a stopping server keeps 200 settlements, 403 browser auth and 410 moved re
   })
   assert.equal(takenDuringStop.status, 200)
   assert.equal(takenDuringStop.body.message?.id, 'AB-2657-BOX-TURN')
+  assert.deepEqual([savedOf('AB-2657-BOX-TURN')?.status, savedOf('AB-2657-BOX-TURN')?.nonce], ['uncertain', takenDuringStop.body.message.nonce])
   assert.equal((await call('/api/messages/mailbox-accept', {
     agent: 'antigravity', session: 'stop-box-turn', id: 'AB-2657-BOX-TURN', nonce: takenDuringStop.body.message.nonce,
   })).status, 200)
@@ -14369,6 +14373,9 @@ test('a stopping server keeps 200 settlements, 403 browser auth and 410 moved re
     assert.equal(persistedDuringStop.has(id), false)
   }
   assert.equal(isStopped(), false)
+  // Every settlement is on disk while the stop is still held open.
+  assert.deepEqual(['AB-2657-PREQUEUED', 'AB-2657-BOX-TURN', 'AB-2657-CLAIM', 'AB-2657-BOX-END', 'AB-2657-BOX-ACK'].map(id => savedOf(id)?.status),
+    ['acknowledged', 'acknowledged', 'acknowledged', 'rejected', 'acknowledged'])
 
   releaseStop()
   await stopped
@@ -14388,3 +14395,36 @@ test('a stopping server keeps 200 settlements, 403 browser auth and 410 moved re
     }
   } finally { reopened.close() }
 }))
+
+test('a page send refused with 503 BOARD_STOPPING shows the copy-first note and keeps the words on a task row and a question card in every language (#2657)', async () => {
+  const { servePage } = await import('../hooks/serve.ts')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const now = Date.now(), connection = { ...target, session: 'session1', expires: now + 120000 }
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const words = 'Words only this page has'
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const sourceOf = (title, step) => `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### ${title}\n- ${step}\n<!-- /auto session=abcdef01 -->\n`
+    const rowView = buildView(parseProgress(sourceOf('Row stopping', '[ ] Next step')), [], null, now, 0, {}, s)
+    const askView = buildView(parseProgress(sourceOf('Ask stopping', '[?] Continue?')), [], null, now, 0, {}, s)
+    const modelOf = view => serveModel(view, [], s, new Set(), false, { connections: [connection], messages: [] }, false, group)
+    const refuse = async () => ({ ok: false, status: 503, json: async () => ({ error: 'BOARD_STOPPING', note: s.messagesStopping }) })
+    assert.ok(s.messagesStopping.length > 0 && s.messagesStopping !== s.messagesFailed)
+
+    for (const kind of ['row', 'ask']) {
+      const view = kind === 'row' ? rowView : askView
+      const page = await pageDom(servePage(s, 'synthetic'), modelOf(view), refuse)
+      if (kind === 'row') openBoardView(page, 'all', s.pgOthers)
+      else page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === s.pgWriteOwn)?.click()
+      const card = page.cards().find(one => page.inputs(one).length)
+      page.inputs(card)[0].value = words
+      page.buttons(card).find(one => one.textContent === s.serveSend('Codex')).click()
+      await page.flush()
+      assert.equal(page.requests.length, 1, `${kind} one POST, no retry`)
+      assert.ok(page.text().includes(s.messagesStopping), `${kind} shows the note: ${page.text()}`)
+      await page.redraw(modelOf(view))
+      assert.ok(page.text().includes(s.messagesStopping), `${kind} keeps the note after a redraw`)
+      assert.equal(page.inputs(page.cards().find(one => page.inputs(one).length))[0].value, words, `${kind} keeps the words`)
+      assert.equal(page.requests.length, 1, `${kind} no retry after the redraw`)
+    }
+  }
+})
