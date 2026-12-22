@@ -160,8 +160,6 @@ export const settingsScript = String.raw`
         settingsAgentList.appendChild(item);
       });
       if (focusedAgent && !settings.hidden) (settingsAgentButtons[focusedAgent] || document.getElementById('settings-close')).focus();
-      // The rows push the switches below them down: the one the keyboard is on stays in view.
-      else if (!settings.hidden && active && active.closest && active.closest('#settings')) active.scrollIntoView({ block: 'nearest' });
     }, function () { if (agentsRead) agentsRead(null); if (!settings.hidden) settingsSay(w('settingsAgentsReadFailed'), true); });
   }
   function previewSettingsAgent(row) {

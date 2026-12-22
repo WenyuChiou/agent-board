@@ -5987,7 +5987,7 @@ const PAGE_SCRIPT = String.raw`
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
     // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
     var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
-    var startFocus = active && active.getAttribute && active.getAttribute('data-start-agent');
+    var startFocus = active && active.getAttribute && active.getAttribute('data-start') ? active : null;
     if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
@@ -6185,7 +6185,7 @@ const PAGE_SCRIPT = String.raw`
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
-    if (startFocus) focusStart(startFocus);
+    if (startFocus) startFocus.focus({ preventScroll: true });
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
       if (shelfHead) shelfHead.focus({ preventScroll: true });
