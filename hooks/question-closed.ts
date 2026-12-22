@@ -72,7 +72,7 @@ export const closedFileOf = (path: string, name: string): { month: string; part:
   const match = name.startsWith(prefix) ? /^(\d{4}-(?:0[1-9]|1[0-2]))(?:-([2-9]|[1-9]\d+))?\.json$/.exec(name.slice(prefix.length)) : null
   return match === null ? null : { month: match[1] ?? '', part: match[2] === undefined ? 1 : Number(match[2]) }
 }
-const monthOf = (at: number): string => new Date(Number.isFinite(at) ? at : 0).toISOString().slice(0, 7)
+export const monthOf = (at: number): string => new Date(Number.isFinite(at) ? at : 0).toISOString().slice(0, 7)
 
 export type ClosedFile = { name: string; month: string; part: number; records: QuestionRecord[] }
 export type ClosedRead = { file: ClosedFile } | { problem: string }
@@ -105,43 +105,68 @@ const readAll = (path: string, files: readonly ClosedText[]): { files: ClosedFil
   return { files: read }
 }
 
+// One id can name two questions: a ledger rebuilt by an older version starts `next` below the moved ids.
+// So a held id counts only when it is the same question (scope, words, producer, first observation).
+const isSameQuestion = (a: QuestionRecord, b: QuestionRecord): boolean =>
+  a.scope === b.scope && a.words === b.words && (a.producer ?? '') === (b.producer ?? '') && a.firstObserved === b.firstObserved
+const canon = (value: unknown): string => JSON.stringify(value, (_, one: unknown) => one !== null && typeof one === 'object' && !Array.isArray(one)
+  ? Object.fromEntries(Object.entries(one as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+  : one)
+
 const encoder = new TextEncoder()
 const bytesOf = (text: string): number => encoder.encode(text).length
 const fileText = (month: string, bodies: readonly string[]): string => `{"version":1,"month":"${month}","records":[${bodies.join(',')}]}\n`
 
-// Adds whole records to the month files, each into the month of its first observation. An id any file
-// holds is skipped, so a repeat of a move writes nothing, and a file takes a record only while it stays
-// within 2 MiB, else the next part does. Only the files that changed come back.
-export const addToClosedFiles = (path: string, files: readonly ClosedText[], records: readonly QuestionRecord[]): { write: ClosedText[]; skipped: string[]; problem?: string } => {
+// Adds whole records to the month files, each into the month of its first observation. An id a file holds
+// for the same question and with the same content is skipped, so a repeat of a move writes nothing; with
+// newer content, the file's record is replaced by the newer whole one (a stop, then a change to the ledger
+// record). An id a file holds for another question is a conflict: it is never written over. A file takes
+// a record only while it stays within 2 MiB, else the next part does. Only the files that changed come back.
+export const addToClosedFiles = (path: string, files: readonly ClosedText[], records: readonly QuestionRecord[]): { write: ClosedText[]; skipped: string[]; conflicts: string[]; problem?: string } => {
   const read = readAll(path, files)
-  if ('problem' in read) return { write: [], skipped: [], problem: read.problem }
-  const known = new Set(read.files.flatMap(file => file.records.map(record => record.id)))
+  if ('problem' in read) return { write: [], skipped: [], conflicts: [], problem: read.problem }
+  type Part = { month: string; part: number; records: QuestionRecord[]; bodies: string[]; bytes: number; isChanged: boolean }
   const skipped: string[] = []
-  const parts = new Map<string, { month: string; part: number; bodies: string[]; bytes: number; isChanged: boolean }[]>()
+  const conflicts: string[] = []
+  const parts = new Map<string, Part[]>()
+  const where = new Map<string, Part>()
   for (const file of read.files) {
     const bodies = file.records.map(record => JSON.stringify(record))
-    parts.set(file.month, [...(parts.get(file.month) ?? []), { month: file.month, part: file.part, bodies, bytes: bytesOf(fileText(file.month, bodies)), isChanged: false }])
+    const part: Part = { month: file.month, part: file.part, records: [...file.records], bodies, bytes: bytesOf(fileText(file.month, bodies)), isChanged: false }
+    parts.set(file.month, [...(parts.get(file.month) ?? []), part])
+    for (const record of file.records) where.set(record.id, part)
   }
   for (const record of records) {
-    if (known.has(record.id)) {
-      skipped.push(record.id)
+    const part = where.get(record.id)
+    const held = part?.records.find(one => one.id === record.id)
+    if (part !== undefined && held !== undefined) {
+      if (!isSameQuestion(held, record)) conflicts.push(record.id)
+      else if (canon(held) === canon(record)) skipped.push(record.id)
+      else {
+        const at = part.records.indexOf(held)
+        part.records[at] = record
+        part.bodies[at] = JSON.stringify(record)
+        part.bytes = bytesOf(fileText(part.month, part.bodies))
+        part.isChanged = true
+      }
       continue
     }
-    known.add(record.id)
     const month = monthOf(record.firstObserved)
     const list = parts.get(month) ?? []
     parts.set(month, list)
     const body = JSON.stringify(record)
     const size = bytesOf(body)
-    const room = list.sort((a, b) => a.part - b.part).find(one => one.bodies.length === 0 || one.bytes + size + 1 <= CLOSED_FILE_BYTES)
-    const target = room ?? { month, part: list.reduce((top, one) => Math.max(top, one.part), 0) + 1, bodies: [], bytes: bytesOf(fileText(month, [])), isChanged: true }
+    const room = list.sort((x, y) => x.part - y.part).find(one => one.bodies.length === 0 || one.bytes + size + 1 <= CLOSED_FILE_BYTES)
+    const target: Part = room ?? { month, part: list.reduce((top, one) => Math.max(top, one.part), 0) + 1, records: [], bodies: [], bytes: bytesOf(fileText(month, [])), isChanged: true }
     if (room === undefined) list.push(target)
     target.bytes += size + (target.bodies.length > 0 ? 1 : 0)
+    target.records.push(record)
     target.bodies.push(body)
     target.isChanged = true
+    where.set(record.id, target)
   }
   const write = [...parts.values()].flat().filter(one => one.isChanged).map(one => ({ name: closedName(path, one.month, one.part), text: fileText(one.month, one.bodies) }))
-  return { write, skipped }
+  return { write, skipped, conflicts }
 }
 
 export type ClosedPlan = {
@@ -159,13 +184,15 @@ export type ClosedPlan = {
 // What a closed record may do at this age, or nothing. A record leaves the ledger whole (`move`), stays as
 // a short record (`shorten`), or its short record goes (`drop`).
 type Step = 'move' | 'shorten' | 'drop'
-const stepOf = (record: QuestionRecord, now: number, options: ClosedOptions, targets: ReadonlySet<string>, isHeld: boolean): Step | null => {
+const stepOf = (record: QuestionRecord, now: number, options: ClosedOptions, targets: ReadonlySet<string>, held: QuestionRecord | undefined): Step | null => {
   const age = now - record.firstObserved
   // An unknown clock or a young record stays; so does a legacy target (the ledger would not read without it).
   if (!(record.firstObserved > 0) || age < CLOSED_MOVE_MS || targets.has(record.id)) return null
   if ((record.isPresent && record.isWaiting) || isFrozenQuestion(record, options.frozen ?? new Set()) || options.asked.has(askedWordsKey(record.scope, record.words)) || (hasToken(record) && options.asked.has(askedTokenKey(record.scope, record.producer ?? '')))) return null
+  // Another question holds this id in a month file: this record stays whole, with its copies.
+  if (held !== undefined && !isSameQuestion(held, record)) return null
   // Whole in a month file or whole in the ledger: either way a whole copy exists before it leaves.
-  if (record.source === undefined && !isHeld) return null
+  if (record.source === undefined && held === undefined) return null
   if (record.isUnresolved !== false) return options.isUnansweredMoved === true && !record.isPresent ? 'move' : null
   if (!hasToken(record)) return options.retired.has(sha256(record.id)) ? 'move' : null
   if (age >= CLOSED_SHORT_MS) return isShortQuestion(record) ? 'drop' : 'move'
@@ -180,7 +207,7 @@ export const planClosedStep = (input: { path: string; ledger: QuestionLedger; ca
   const stopped = (problem: string): ClosedPlan => ({ problem, write: [], remove: [], ledger, moved: [], shortened: [], dropped: [] })
   const read = readAll(input.path, input.files)
   if ('problem' in read) return stopped(read.problem)
-  const held = new Set(read.files.flatMap(file => file.records.map(record => record.id)))
+  const held = new Map(read.files.flatMap(file => file.records.map(record => [record.id, record] as const)))
   const targets = new Set(Object.values(ledger.legacy).filter(id => id !== ''))
   const copies = new Map<string, HeldCapture[]>()
   for (const one of input.captures) copies.set(one.capture.record.id, [...(copies.get(one.capture.record.id) ?? []), one])
@@ -188,13 +215,14 @@ export const planClosedStep = (input: { path: string; ledger: QuestionLedger; ca
   // ledger lacks: the record stays until a pass has put it there.
   const isCovered = (record: QuestionRecord): boolean => record.source === undefined || (copies.get(record.id) ?? []).every(one =>
     JSON.stringify(withCaptures({ ...ledger, records: [record] }, [one.capture]).records) === JSON.stringify([record]))
-  const chosen = ledger.records.map((record, at) => ({ record, at }))
-    .sort((a, b) => a.record.firstObserved - b.record.firstObserved || a.at - b.at)
-    .flatMap(({ record }) => {
-      const step = stepOf(record, now, options, targets, held.has(record.id))
-      return step === null || !isCovered(record) ? [] : [{ record, step }]
-    })
-    .slice(0, input.limit ?? CLOSED_STEP_LIMIT)
+  const limit = input.limit ?? CLOSED_STEP_LIMIT
+  const chosen: { record: QuestionRecord; step: Step }[] = []
+  // Stops at the limit, so the copies of the records beyond it are not compared.
+  for (const { record } of ledger.records.map((one, at) => ({ record: one, at })).sort((a, b) => a.record.firstObserved - b.record.firstObserved || a.at - b.at)) {
+    if (chosen.length >= limit) break
+    const step = stepOf(record, now, options, targets, held.get(record.id))
+    if (step !== null && isCovered(record)) chosen.push({ record, step })
+  }
   const added = addToClosedFiles(input.path, input.files, chosen.filter(one => one.record.source !== undefined).map(one => one.record))
   if (added.problem !== undefined) return stopped(added.problem)
   const ids = (step: Step): string[] => chosen.filter(one => one.step === step).map(one => one.record.id)
@@ -216,11 +244,15 @@ export const planClosedStep = (input: { path: string; ledger: QuestionLedger; ca
 // A ledger lost is rebuilt as before from the copies, and now also from the month files: the short
 // record of every answered question with a token younger than 90 days comes back, so a replayed token
 // is still held. `next` passes every id any file holds, so no id of a moved record is given out again.
-export const rebuildQuestions = (path: string, captures: readonly QuestionCapture[], files: readonly ClosedText[], now: number): { ledger: QuestionLedger; problem?: undefined } | { problem: string } => {
+export const rebuildQuestions = (path: string, captures: readonly QuestionCapture[], files: readonly ClosedText[], now: number): { ledger: QuestionLedger; conflicts: string[]; problem?: undefined } | { problem: string } => {
   const read = readAll(path, files)
   if ('problem' in read) return read
   const records = read.files.flatMap(file => file.records)
-  const short = records.filter(record => hasToken(record) && record.isUnresolved === false && record.firstObserved > 0 && now - record.firstObserved < CLOSED_SHORT_MS).map(shortQuestion)
+  // A capture and a month file record of one id and two questions: the capture's question keeps the id, the
+  // month file keeps the other whole, and the short record of the other is not brought back.
+  const live = new Map(captures.map(capture => [capture.record.id, capture.record]))
+  const conflicts = records.filter(record => { const one = live.get(record.id); return one !== undefined && !isSameQuestion(one, record) }).map(record => record.id)
+  const short = records.filter(record => !conflicts.includes(record.id) && hasToken(record) && record.isUnresolved === false && record.firstObserved > 0 && now - record.firstObserved < CLOSED_SHORT_MS).map(shortQuestion)
   const next = records.reduce((top, record) => Math.max(top, idNumber(record.id) + 1), 1)
-  return { ledger: withCaptures({ version: 1, next, records: short, legacy: {} }, captures) }
+  return { ledger: withCaptures({ version: 1, next, records: short, legacy: {} }, captures), conflicts }
 }
