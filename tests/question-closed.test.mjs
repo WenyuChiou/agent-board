@@ -322,7 +322,7 @@ test('a month file that holds another question under the same id never lets the 
   applySteps(disk, planOf(m, disk, { options: settings }), 3)
   // An older version rebuilt the ledger and gave the same id to a new question.
   const other = { ...plain(m, 2, 60), id: first.id }
-  const clash = makeDisk(m, [other], copiesOf(m, other), [...disk.files].map(([name, text]) => ({ name, text })))
+  const clash = makeDisk(m, [other], [], [...disk.files].map(([name, text]) => ({ name, text })))
   const plan = planOf(m, clash, { options: settings })
   assert.equal(plan.problem, null)
   assert.deepEqual([plan.moved, plan.shortened, plan.dropped, plan.write, plan.remove], [[], [], [], [], []])
@@ -339,7 +339,7 @@ test('a capture and a month file record with one id and two questions never over
   const moved = answered(m, 1, 40)
   const live = { ...open(m, 2, 2), id: moved.id }
   const files = m.addToClosedFiles(PATH, [], [moved]).write
-  const built = m.rebuildQuestions(PATH, [m.held(live, 'unresolved', NOW).capture], files, NOW)
+  const built = m.rebuildQuestions(PATH, [{ version: 1, disposition: 'unresolved', record: live }], files, NOW)
   assert.equal(built.problem, undefined)
   assert.deepEqual(built.conflicts, [moved.id])
   assert.deepEqual(built.ledger.records, [live])
