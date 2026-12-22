@@ -7,6 +7,7 @@ import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
+import { startCss, startScript } from './page-start'
 import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
@@ -1461,7 +1462,7 @@ const PAGE_WORDS = [
   'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
-  'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
+  'pgConnectHere', 'pgNoAgents', 'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
@@ -2034,6 +2035,7 @@ ${agentMarkCss()}
 ${statusMarkCss}
 ${PAGE_CSS}
 ${settingsCss}
+${startCss}
 </style>
 </head>
 <body>
@@ -2421,12 +2423,12 @@ const PAGE_SCRIPT = String.raw`
   }
   function unreachable() {
     boardEtag = '';
-    if (!isUnreachable) offlineButtons = Array.from(document.querySelectorAll('button:not([data-local])')).filter(function (node) { return !node.disabled; });
     isUnreachable = true;
     paintLight();
     paintFresh();
     if (offline.textContent !== w('serveOffline')) offline.textContent = w('serveOffline');
-    document.querySelectorAll('button:not([data-local])').forEach(function (node) { node.disabled = true; });
+    // Each call adds the buttons made since the last one, so that all of them come back with the board.
+    document.querySelectorAll('button:not([data-local])').forEach(function (node) { if (!node.disabled) { offlineButtons.push(node); node.disabled = true; } });
   }
   function reachable() {
     if (!isUnreachable) return;
@@ -2502,6 +2504,7 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   ${settingsScript}
+  ${startScript}
   ${dockScript}
   // The progress bar's style (#1085): the root's data-bar picks the colours, so a pick shows on every
   // bar at once. A pick in Settings goes to the board, which keeps it for the pane and the
@@ -5723,8 +5726,9 @@ const PAGE_SCRIPT = String.raw`
     return copy;
   }
   function freshPage(view) {
-    var ids = connectedIds(view);
-    return add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')), el('p', '', ids.length ? w('pgStartIn', ids.map(agentName).join(' / ')) : w('pgStartAny')));
+    askStartAgents();
+    drawStart(connectedIds(view));
+    return add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')), startLine, startList);
   }
   function sectionBlock(section, list) {
     var block = fx(section);
@@ -6017,6 +6021,7 @@ const PAGE_SCRIPT = String.raw`
     var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
     // So does one on Archive all; when nothing is left for it to take, the focus goes to the section's header.
     var archiveAllFocus = Boolean(active && active.getAttribute && active.getAttribute('data-archive-all') !== null);
+    var startFocus = active && active.getAttribute && active.getAttribute('data-start') ? active : null;
     if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
@@ -6214,6 +6219,7 @@ const PAGE_SCRIPT = String.raw`
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
     if (archiveAllFocus && pg.nodes.archiveAll && !pg.nodes.archiveAll.hidden) pg.nodes.archiveAll.focus({ preventScroll: true });
     else if (archiveAllFocus) shelfFocus = 'stopped';
+    if (startFocus) startFocus.focus({ preventScroll: true });
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
       // Archive all took the last row the section shows, and the section closed up (it stays in the page, inert): the answer
