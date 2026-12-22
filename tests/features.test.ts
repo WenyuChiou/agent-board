@@ -1256,16 +1256,18 @@ test('a list of options before or / 還是 offers every option, and a clause bef
   }
 })
 
-test('after a colon, three one-word options are all offered, with no comma before or / 還是 (#2676)', () => {
+test('a pick asked for before a colon offers all three one-word options, with no comma before or / 還是 (#2676)', () => {
   for (const [question, options] of [
     ['Pick a layout: A, B or C?', ['A', 'B', 'C']],
     ['Layout: A, B or C?', ['A', 'B', 'C']],
-    ['Pick option 2: A, B or C?', ['A', 'B', 'C']],
+    ['Pick option 2: x, y or z?', ['x', 'y', 'z']],
     ['Which layout: red, blue or green?', ['red', 'blue', 'green']],
+    ['Tests pass. Please choose one: merge, rebase or wait?', ['merge', 'rebase', 'wait']],
     ['Pick a count: 3, 5 or 7?', ['3', '5', '7']],
-    ['Pick a count:3, 5 or 7?', ['3', '5', '7']],
-    ['選一個版面：A, B 還是 C？', ['A', 'B', 'C']],
-    ['Proceed: yes, no or later?', ['yes', 'no', 'later']],
+    // An option may be a word that opens a clause elsewhere.
+    ['Pick a month: April, May or June?', ['April', 'May', 'June']],
+    ['Pick a mode: always, once or never?', ['always', 'once', 'never']],
+    ['選一個版面：red, blue 還是 green？', ['red', 'blue', 'green']],
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
     expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
@@ -1274,19 +1276,22 @@ test('after a colon, three one-word options are all offered, with no comma befor
 
 test('after a colon, a lead-in before the comma is still not an option, and an unclear amount still offers none (#2676)', () => {
   for (const [question, options] of [
-    // Only a first part of one word is an option: more words can be a lead-in.
+    // Only words that ask for a pick make the first part an option, and only one word of it: anything else can be a lead-in.
     ['Status: tests pass, merge or wait?', ['merge', 'wait']],
     ['Option A failed: tests pass, merge or wait?', ['merge', 'wait']],
     ['Next: A, merge now or wait?', ['merge now', 'wait']],
-    // A word that only reports a state or answers is a lead-in too.
     ['Status: done, merge or wait?', ['merge', 'wait']],
-    ['Tests: passed, merge or wait?', ['merge', 'wait']],
+    ['CI: pending, wait or cancel?', ['wait', 'cancel']],
+    ['Pick one soon. Build: blocked, retry or abort?', ['retry', 'abort']],
+    ['Pick a step: tests pass, merge or wait?', ['merge', 'wait']],
     ['狀態：OK, merge 還是 wait？', ['merge', 'wait']],
     // The colon inside a time, a link, a folder or a name with a tag opens no list.
     ['Pick a slot after 10:30, noon or night?', ['noon', 'night']],
     ['Which one, https://example.com, staging or prod?', ['staging', 'prod']],
     ['Use C:\\app, staging or prod?', ['staging', 'prod']],
     ['Use node:20, main or dev?', ['main', 'dev']],
+    ['Retries for https://example.com:8443, 2 or 3?', ['2', '3']],
+    ['Pick the retries for node:20, 2 or 3?', ['2', '3']],
     // Chinese words have no spaces, so one of them can be a whole clause.
     ['進度：v2, merge 還是先等一下？', ['merge', '先等一下']],
     // With no colon nothing changes.
@@ -1294,7 +1299,7 @@ test('after a colon, a lead-in before the comma is still not an option, and an u
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
   }
-  for (const question of ['Choose a size: 1,000 or 2,000?', 'Pick a wait: 1 day, 12 hours or 2 days?']) {
+  for (const question of ['Choose a size: 1,000 or 2,000?', 'Choose a price in euros: 1,50 or 2,50?', 'Pick a wait: 1 day, 12 hours or 2 days?']) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'reply', options: [] })
   }
 })
