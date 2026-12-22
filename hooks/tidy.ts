@@ -89,9 +89,9 @@ export const ownBlocks = (text: string, projects: readonly ProgressProject[]): {
 // The ones that may go now: the session has stopped, and no question of it waits. A question in the inbox whose session no
 // block names (a block without the full id) keeps every block of that agent that has none.
 export const stoppedBlocks = (text: string, found: ReturnType<typeof ownBlocks>, askers: readonly Asker[], now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>): OwnBlock[] => {
-  const asks = askers.map(one => ({ ...one, agent: agentOf(one.agent) }))
-  const isOf = (owner: Owner, ask: Asker): boolean => owner.agent === ask.agent && owner.names.some(name => name !== '' && ask.ids.includes(name))
-  const unnamed = new Set(asks.filter(ask => ask.isInbox && !found.owners.some(owner => isOf(owner, ask))).map(ask => ask.agent))
-  return found.blocks.filter(one => !asks.some(ask => isOf(one, ask)) && (one.hasFullId || !unnamed.has(one.agent)) &&
+  const keysOf = (agent: string, ids: readonly string[]): string[] => ids.filter(id => id !== '').map(id => `${agentOf(agent)}\n${id}`)
+  const asked = new Set(askers.flatMap(ask => keysOf(ask.agent, ask.ids))), named = new Set(found.owners.flatMap(one => keysOf(one.agent, one.names)))
+  const unnamed = new Set(askers.filter(ask => ask.isInbox && !keysOf(ask.agent, ask.ids).some(key => named.has(key))).map(ask => agentOf(ask.agent)))
+  return found.blocks.filter(one => !keysOf(one.agent, one.names).some(key => asked.has(key)) && (one.hasFullId || !unnamed.has(one.agent)) &&
     isBlockArchivable(text, one.span, one.task.line, false, now, observations, staleMs, gone, [one.task]))
 }
