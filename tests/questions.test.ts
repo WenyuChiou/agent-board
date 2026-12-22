@@ -1394,7 +1394,7 @@ test('continuation guard narrows QuestionAnswerEvidence and excludes end events 
   expect(isContinuationTurn({ ...baseTurn, at: NaN })).toBe(false)
 })
 
-const colorAsk = (at: number, name: string, session = inboxSession): PendingTurn => ({ agent: 'codex', project: 'demo', id: 'c0123456', session, isQuestion: true, text: 'Blue or green?', cwd: '/work/demo', at, sourceAt: at, sourceRevisions: [sha256(name)] } as unknown as PendingTurn)
+const colorAsk = (at: number, name: string, session = inboxSession): PendingTurn => ({ agent: 'codex', project: 'demo', id: 'c0123456', session, isQuestion: true, text: 'Blue or green?', cwd: '/work/demo', at, sourceAt: at, sources: [`codex-turn-${at}-1.json`], sourceRevisions: [sha256(name)] } as unknown as PendingTurn)
 const colorAnswer = (at: number, session = inboxSession): QuestionAnswerEvidence => ({ agent: 'codex', id: 'c0123456', session, event: 'turn', at })
 type Pass = { asks?: readonly PendingTurn[]; answers?: readonly QuestionAnswerEvidence[] }
 // Each entry is one pass and what is new in it. An answer once seen stays with every later pass, as the pane keeps it.
@@ -1441,6 +1441,20 @@ test('a report without a time of its own does not count as an asking from when t
   expect(asks.map(turn => turn.sourceAt)).toEqual([NOW + 120_000])
   const answer: Pass = { asks, answers: [{ agent: 'codex', id: asks[0]!.id!, session: inboxSession, event: 'turn', at: NOW + 180_000 }] }
   expect(openAfter([answer, {}])).toBe(0)
+  // The same two reports, each read in a pass of its own. An older board saved the first one without its session.
+  const undated = { ...colorAsk(NOW + 240_000, 'no time in its name'), sources: ['codex-turn-unknown.json'] }
+  for (const saved of [undated, { ...undated, session: undefined }, { ...undated, sources: undefined }]) {
+    expect(openAfter([{ asks: [saved] }, { asks: [colorAsk(NOW + 120_000, 'dated')] }, { answers: [colorAnswer(NOW + 180_000)] }])).toBe(0)
+  }
+})
+
+test('a last report without a time of its own keeps the time of its file', () => {
+  const report = (name: string, came: number) => ({ name, body: JSON.stringify({ session_id: inboxSession, cwd: '/demo', last_assistant_message: 'Blue or green?' }), at: came })
+  const asks = peekInbox([report(`codex-turn-${NOW + 120_000}-1.json`, NOW + 120_000), report('codex-turn-unknown.json', NOW + 240_000)])
+  expect(asks.map(turn => turn.sourceAt)).toEqual([NOW + 240_000])
+  const answer = (at: number): Pass => ({ asks, answers: [{ agent: 'codex', id: asks[0]!.id!, session: inboxSession, event: 'turn', at }] })
+  expect(openAfter([answer(NOW + 180_000), {}])).toBe(1)
+  expect(openAfter([answer(NOW + 300_000), {}])).toBe(0)
 })
 
 test('a question asked again shows the age of its newest asking, also when the older report came last', () => {
@@ -1458,8 +1472,10 @@ test('the newest asking is read from the session that asked, and only when the l
   const between: Pass = { answers: [colorAnswer(NOW + 60_000)] }
   // Two sessions whose short ids are the same share the record (#2703): one's asking does not hold back the other's answer.
   expect(openAfter([{ asks: [colorAsk(NOW + 120_000, 'the other session', 'another-session')] }, { asks: [colorAsk(NOW, 'this session')] }, between])).toBe(0)
-  // A report that names no session is read as the same session's, as it is when an answer closes a question.
-  expect(openAfter([{ asks: [{ ...colorAsk(NOW + 120_000, 'no session'), session: undefined }] }, { asks: [colorAsk(NOW, 'this session')] }, between])).toBe(1)
+  // A report that names no session can be the other session's, so it holds nothing back either.
+  const unnamed = { ...colorAsk(NOW + 120_000, 'no session'), session: undefined }
+  expect(openAfter([{ asks: [unnamed] }, { asks: [colorAsk(NOW, 'this session')] }, between])).toBe(0)
+  expect(openAfter([{ asks: [unnamed] }, { asks: [{ ...colorAsk(NOW, 'no session either'), session: undefined }] }, between])).toBe(0)
   // A last report without a time: nothing shows that the answer came after it.
   expect(openAfter([{ asks: [colorAsk(NOW, 'first asking')] }, { asks: [colorAsk(Number.NaN, 'second asking')] }, between])).toBe(1)
 })

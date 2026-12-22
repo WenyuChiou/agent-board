@@ -1,6 +1,6 @@
 import type { CutBlock, ProgressAuto, ProgressMirror, ProgressProject, ProgressStepStatus, ProgressTask, QuestionLedger, QuestionProofs, QuestionRecord, QuestionSource } from '../types'
 import type { PendingTurn } from './board'
-import type { AgentTurn } from './inbox'
+import { inboxTime, type AgentTurn } from './inbox'
 import { cutOffTest, matchesSpan, scanBlocks, shortId, stepWords } from './blocks'
 import { questionToken, refusesList, waitsOnYou } from './mirror'
 import { guessBinding, offersList } from './ask'
@@ -822,7 +822,9 @@ export const resolvedQuestionsToRetire = (ledger: QuestionLedger, projects: read
 }
 
 // Askings of the same words share one record, and its source is the one the board heard of last, not the newest one: a
-// report can arrive late. An answer given before its session's newest asking does not answer that one.
+// report can arrive late. An answer given before its session's newest asking does not answer that one. An earlier asking
+// counts only by a time in its own file names, and only from exactly the session of the last: any other time a record
+// holds can be the moment a board read the file, which is later than any answer.
 const newestAskingOf = (source: QuestionSource, askings: readonly string[] = []): number | null => {
   const last = parsedJson(source.data) as PendingTurn | null
   let newest = last?.sourceAt ?? last?.at
@@ -830,10 +832,8 @@ const newestAskingOf = (source: QuestionSource, askings: readonly string[] = [])
   // A running maximum: a record can hold more askings than a call takes arguments.
   for (const data of askings) {
     const turn = parsedJson(data) as PendingTurn | null
-    const at = turn?.sourceAt ?? turn?.at
-    // A report without a session is one of the same session, as `isAnsweredBy` reads it.
-    const isSame = turn?.session === undefined || last?.session === undefined || turn.session === last.session
-    if (at !== undefined && Number.isFinite(at) && isSame) newest = Math.max(newest, at)
+    if (typeof turn?.session !== 'string' || turn.session === '' || turn.session !== last?.session || !Array.isArray(turn.sources)) continue
+    for (const name of turn.sources) newest = Math.max(newest, (typeof name === 'string' ? inboxTime(name) : undefined) ?? newest)
   }
   return newest
 }
