@@ -29,9 +29,6 @@ export const cutLine = (text: string): { text: string; isCut: boolean } => {
   return chars.length > 120 ? { text: `${chars.slice(0, 119).join('')}…`, isCut: true } : { text, isCut: false }
 }
 
-// A step and its note as one line of a block, not cut yet.
-export const stepLine = (subject: string, note: string): string => `${oneLine(subject)}${note === '' ? '' : ` — ${oneLine(note)}`}`
-
 // A question the person answered finishes in the words it asked in. A finished step shows no
 // note, and the question ledger knows a question by the words its step showed (questions.ts),
 // so dropping the note would leave its record unresolved and the question listed as waiting.

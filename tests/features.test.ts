@@ -1256,87 +1256,40 @@ test('a list of options before or / 還是 offers every option, and a clause bef
   }
 })
 
-test('a pick asked for before a colon offers all three one-word options, with no comma before or (#2676)', () => {
-  for (const [question, options] of [
-    ['Pick a layout: A, B or C?', ['A', 'B', 'C']],
-    ['Which layout: red, blue or green?', ['red', 'blue', 'green']],
-    ['Which one: x, y or z?', ['x', 'y', 'z']],
-    ['Please choose one: merge, rebase or wait?', ['merge', 'rebase', 'wait']],
-    ['Select the color scheme: light, dark or auto?', ['light', 'dark', 'auto']],
-    ['Choose your plan: Free, Pro or Team?', ['Free', 'Pro', 'Team']],
-    // An option may be a word that opens a clause elsewhere.
-    ['Pick a month: April, May or June?', ['April', 'May', 'June']],
-    ['Pick a mode: always, once or never?', ['always', 'once', 'never']],
-  ] as const) {
-    for (const [subject, note] of [
-      [question, ''],
-      [question, 'the site needs it'],
-      ['Pick the theme', question],
-      // A board that reads the file splits the words at ` — `; the pane can have them whole.
-      [`Pick the theme — ${question}`, ''],
-      [`${question} — the site needs it`, ''],
-      // One line of a block holds no line break, no double space and no `#` in front.
-      [`# ${question}`, ''],
-      [question.replaceAll(' ', '  '), ''],
-      [question.replace(': ', ':\n'), '#'],
-    ] as const) {
-      expect(askOf(subject, note, { guessed: guessBinding('', subject, note) })).toMatchObject({ kind: 'choose', options: [...options] })
+test('a request to pick with a colon and three choices has no buttons, not two of the three (#2676)', () => {
+  for (const question of [
+    'Pick a layout: A, B or C?',
+    'Which layout: red, blue or green?',
+    'Please choose one: merge now, rebase first or wait?',
+    'Tests pass. Select a mode: always, once or never?',
+    'Pick a version: v1.2, v1.3 or v2?',
+    'Pick a\n layout: A, B or C?',
+    // The word before the comma is a lead-in here, and nothing in the words says so.
+    'Which format: ideally, JSON or CSV?',
+  ]) {
+    for (const [subject, note] of [[question, ''], [question, 'the site needs it'], ['Set the look', question], [`Set the look — ${question}`, ''], [`${question} — the site needs it`, '']] as const) {
+      expect(askOf(subject, note, { guessed: guessBinding('', subject, note) })).toMatchObject({ kind: 'reply', options: [] })
     }
   }
-})
-
-test('any other words before a colon keep the options they had: the first part can be a lead-in (#2676)', () => {
   for (const [question, options] of [
-    ['Status: tests pass, merge or wait?', ['merge', 'wait']],
-    ['Next: A, merge now or wait?', ['merge now', 'wait']],
+    ['Pick a layout: A, B, or C?', ['A', 'B', 'C']],
+    ['Pick a layout: A or B?', ['A', 'B']],
+    ['Which one: small, medium, large or huge?', ['small', 'medium', 'large', 'huge']],
+    // No request to pick before the colon, or a clause after it: the first part is a lead-in, as before.
     ['CI: pending, wait or cancel?', ['wait', 'cancel']],
-    ['Pick one soon. Build: blocked, retry or abort?', ['retry', 'abort']],
-    ['Pick a step: tests pass, merge or wait?', ['merge', 'wait']],
-    ['Layout: A, B or C?', ['B', 'C']],
-    ['For iOS or Android: A, B or C?', ['For iOS', 'Android: A, B or C']],
-    // A word that asks for a pick elsewhere, in a sentence that does not: a clause, a quote, a heading.
-    ['I ran “Go!” which returned: timeout, retry or cancel?', ['retry', 'cancel']],
-    ['It said “Go! Pick one: timeout, retry or cancel?”', ['retry', 'cancel']],
-    ['Select failed: timeout, retry or cancel?', ['retry', 'cancel']],
-    ['Which build failed: pending, retry or cancel?', ['retry', 'cancel']],
-    ['Pick option 2: x, y or z?', ['y', 'z']],
-    // A sentence before the request, or words after it.
-    ['Pick one: merge, rebase or wait? I would wait.', ['rebase', 'wait']],
-    ['Tests pass. Pick one: merge, rebase or wait?', ['rebase', 'wait']],
-    // Three words after `the`, a stop inside a name or an option, one option twice, Chinese words: not the one form read here.
-    ['Choose the default color scheme: light, dark or auto?', ['dark', 'auto']],
-    ['Which U.S. state: California, Oregon or Washington?', ['Oregon', 'Washington']],
-    ['Pick a version: v1.2, v1.3 or v2?', ['v1.3', 'v2']],
-    ['Pick one: red, red or blue?', ['red', 'blue']],
-    ['選一個版面：red, blue 還是 green？', ['blue', 'green']],
-    ['请选择一种：merge, rebase 还是 wait？', ['rebase', 'wait']],
-    ['狀態：OK, merge 還是 wait？', ['merge', 'wait']],
-    // The colon inside a time, a link or a name with a tag opens no list.
-    ['Pick a slot after 10:30, noon or night?', ['noon', 'night']],
-    ['Which one, https://example.com, staging or prod?', ['staging', 'prod']],
-    ['Use node:20, main or dev?', ['main', 'dev']],
-    // With no colon nothing changes.
+    ['Status: tests pass, merge or wait?', ['merge', 'wait']],
+    ['Pick one: if it fails, retry or stop?', ['retry', 'stop']],
+    ['Pick the look — CI: pending, wait or cancel?', ['wait', 'cancel']],
+    ['Pick one: A — pending, wait or cancel?', ['wait', 'cancel']],
     ['Great, ship or hold?', ['ship', 'hold']],
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
-    expect(askOf('Next', question, { guessed: guessBinding('', 'Next', question) })).toMatchObject({ kind: 'choose', options: [...options] })
   }
-  for (const question of ['Pick a count: 3, 5 or 7?', 'Choose a size: 1,000 or 2,000?', 'Choose a price in euros: 1,50 or 2,50?', 'Pick a wait: 1 day, 12 hours or 2 days?']) {
-    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'reply', options: [] })
-  }
-})
-
-test('of two questions in one step, the first one keeps its own options, and neither is mixed with the other (#2676)', () => {
-  for (const [first, second, options] of [
-    ['Primary: red, yellow, blue or green?', 'Pick a fallback: white, blue or green?', ['red', 'yellow', 'blue', 'green']],
-    ['Status: red, blue or green?', 'Pick a fallback: white, blue or green?', ['blue', 'green']],
-    ['Pick one: red, blue or green?', 'Ship or hold?', ['blue', 'green']],
-    ['Ship or hold?', 'Pick one: red, blue or green?', ['Ship', 'hold']],
-  ] as const) {
-    for (const [subject, note] of [[first, second], [`${first} — ${second}`, '']] as const) {
-      expect(askOf(subject, note, { guessed: guessBinding('', subject, note) })).toMatchObject({ kind: 'choose', options: [...options] })
-    }
-  }
+  // The refused list never makes room for the choices of another question, and a note with a reading of its own still decides.
+  expect(askOf('Pick a layout: A, B or C?', 'Ship or hold?', { guessed: guessBinding('', 'Pick a layout: A, B or C?', 'Ship or hold?') })).toMatchObject({ kind: 'reply', options: [] })
+  expect(askOf('Pick a layout: A, B or C?', 'Can I use B?', { guessed: guessBinding('', 'Pick a layout: A, B or C?', 'Can I use B?') })).toMatchObject({ kind: 'confirm' })
+  // Choices the agent gives itself are offered whole.
+  expect(askOf('Pick a layout: A, B or C?', '', { options: ['A', 'B', 'C'], guessed: guessBinding('', 'Pick a layout: A, B or C?', '') })).toMatchObject({ kind: 'choose', options: ['A', 'B', 'C'] })
 })
 
 test('an English "Should X be A or B?" question offers A and B as the answers, without the question words', () => {

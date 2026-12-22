@@ -1,5 +1,4 @@
 import type { BoundGuess } from '../types'
-import { cutLine, splitStepText, stepLine } from './step-words'
 
 // What a step that waits on the person actually asks of them, which decides what the pane
 // offers: a yes or no, a pick among options, a line of input, something to go and do, something
@@ -275,6 +274,20 @@ const noteDecides = (note: string, fromNote: string[]): boolean =>
   note !== '' && fromNote.length < 2 &&
   (isYesNo(note) || URL.test(note) || CODE.test(note) || NOTE_LOOK.test(note) || NOTE_ACT.test(note))
 
+// `Pick a layout: A, B or C?` gives B and C, because a comma can also follow a lead-in (`CI: pending, wait or cancel?`) and
+// nothing in the words tells the two apart. After a request to pick and a colon a list is what the person expects, so two
+// of its three choices are worse than none: there are no buttons, only the reply box (#2676).
+const ASKS_TO_PICK = /\b(?:which|pick|choose|select)\b/i
+const isCutList = (text: string): boolean => {
+  // The part after the last dash, with its line breaks read as spaces: all that a board which reads the file sees of it.
+  const asked = (CHOICE.exec(text.replace(/\s+/g, ' '))?.[1] ?? '').split('—').at(-1) ?? ''
+  const colon = asked.lastIndexOf(':')
+  const items = asked.slice(colon + 1).split(',').map(one => one.trim())
+  const first = items[0] ?? ''
+  return colon > 0 && items.length === 2 && first !== '' && first.split(' ').length <= 4 && !CLAUSE_OPENING.test(first) && ASKS_TO_PICK.test(asked.slice(0, colon))
+}
+const wholeOnly = (text: string, options: string[]): string[] => options.length === 2 && isCutList(text) ? UNCLEAR_AMOUNTS : options
+
 // The question is read before the note, and the first of them with two options is used; a lone
 // option reads as before, from the note when there is one, else from the question.
 // A note that asks, points to or tells something of its own decides the kind, so the question's
@@ -282,9 +295,9 @@ const noteDecides = (note: string, fromNote: string[]): boolean =>
 const optionsRead = (subject: string, note: string): string[] => {
   const fromQuestion = optionsOf(subject)
   const fromNote = optionsOf(note)
-  if (fromQuestion.length >= 2 && !noteDecides(note, fromNote)) return fromQuestion
+  if (fromQuestion.length >= 2 && !noteDecides(note, fromNote)) return wholeOnly(subject, fromQuestion)
 
-  return fromNote.length >= 2 || note !== '' ? fromNote : fromQuestion
+  return fromNote.length >= 2 || note !== '' ? wholeOnly(note, fromNote) : fromQuestion
 }
 
 // One list of choices, kept whole or refused whole: the twin of `validOptions` (parse.ts)
@@ -293,28 +306,6 @@ const wholeList = (list: readonly string[]): string[] | null => {
   const normalized = list.map(one => one.replace(/\s+/g, ' ').trim())
   if (normalized.length < 2 || normalized.length > 9 || normalized.some(one => one === '' || [...one].length > 120 || one.includes('<!--') || one.includes('-->'))) return null
   return normalized
-}
-
-// `Pick a layout: A, B or C?` and `Which color: red, blue or green?` (#2676). Before a comma the first part can be a lead-in
-// (`CI: pending, merge or wait?`), and nothing in the words tells it from an option. So the question has to be this one form
-// from its first word to its last: a short request to pick, a colon and three options of one word each, no `say` among them.
-const PICK_LINE =
-  /^(?:(?:Pick|Choose|Select|Please (?:pick|choose|select)) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+): (?!(?:say|like|maybe|perhaps|either|ideally|preferably),)(\p{L}[\p{L}\p{N}]*), (\p{L}[\p{L}\p{N}]*) or (\p{L}[\p{L}\p{N}]*)\?$/u
-// The pane holds the words as the agent wrote them, every other board holds the block's line split at its first ` — `. So
-// that line is read here, whoever asks, and all boards see the same words. Each reading of a block takes more `#` and dashes
-// from the ends of a part, so all of them go. A question carried in a step's note (`stampGuessed`) comes as both parts. Only
-// the one part with options is read, and only when it gives exactly the last two without this: any other text keeps the
-// options it had.
-const pickedOptions = (subject: string, note: string): string[] | null => {
-  if (![subject, note].some(one => one.includes(':') && /which|pick|choose|select/i.test(one))) return null
-  const bare = (text: string): string => text.replace(/^[#\s—]+/, '').replace(/[\s—]+$/, '')
-  const held = splitStepText(bare(cutLine(stepLine(subject, note === subject ? '' : note)).text))
-  const parts = [questionWords(bare(held.text)), questionWords(bare(held.note))] as const
-  const asking = parts.filter(one => optionsOf(one).length > 0)
-  const options = asking.length === 1 ? PICK_LINE.exec(asking[0] ?? '')?.slice(1) : undefined
-  if (options === undefined || new Set(options.map(one => one.toLowerCase())).size < 3) return null
-  const read = optionsRead(...parts)
-  return read.length === 2 && read.every((one, at) => one === options[at + 1]) ? options : null
 }
 
 // Choices read from a question's own shown words, bound to them (#1500). The same word rules
@@ -326,8 +317,6 @@ const pickedOptions = (subject: string, note: string): string[] | null => {
 // options, a bad entry — and binds to the reply box, never to a shorter list or a yes and no.
 // The raw words are stored, as the renderer holds them; the gate strips wrappers to compare.
 export const guessBinding = (producer: string, subject: string, note: string): BoundGuess | undefined => {
-  const picked = pickedOptions(subject, note)
-  if (picked !== null) return { producer, subject, note, options: picked }
   const subjectWords = questionWords(subject)
   const noteWords = questionWords(note)
   const read = optionsRead(subjectWords, noteWords)

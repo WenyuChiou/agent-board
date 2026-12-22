@@ -7,14 +7,13 @@ const loader = registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context)
 } })
 const { askOf, guessBinding } = await import('../hooks/ask.ts')
-const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, markAnswered, questionToken, stampGuessed } = await import('../hooks/mirror.ts')
+const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, markAnswered, questionToken } = await import('../hooks/mirror.ts')
 const { answerTurns, applyDigest, applyLateDigest, clearAsked, lastQuestion, markAsked, parseDigest, withReplyQuestion } = await import('../hooks/digest.ts')
 const { emptyQuestions, observeQuestions, resolveQuestion } = await import('../hooks/questions.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { putCodexBlock } = await import('../hooks/codex.ts')
 const { renderAutoBlock, stepWords } = await import('../hooks/blocks.ts')
-const { splitStepText } = await import('../hooks/step-words.ts')
 const { answersOf, boardItems, fingerprint } = await import('../hooks/board.ts')
 const { serveAction, serveModel } = await import('../hooks/serve.ts')
 const { isSameAskDrawn } = await import('../hooks/ask.ts')
@@ -1061,48 +1060,4 @@ test('a summary that finishes the same step as the last one does not write it tw
   // The same words finished under another task's title are a step of their own.
   const ran = applyDigest(emptyMirror('abcdef01', 'demo', NOW), { title: 'Fix export', context: '', done: 'Ran tests', next: '', ask: '', why: '' }, NOW)
   assert.deepEqual(done(applyDigest(ran, { title: 'Speed up import', context: '', done: 'Ran tests', next: '', ask: '', why: '' }, NOW + 1)), ['Ran tests', 'Ran tests'])
-})
-
-// The pane reads the words the agent wrote; every other board reads the block's line, split at its first ` — `, and may
-// write it into a block again. Marks a person or an agent can leave anywhere in the words must not make them disagree.
-test('a short list after a colon gives the same buttons on every board, wherever a mark stands in it (#2676)', () => {
-  const marks = ['#', '# ', ' ', '  ', '\n', '\t', ' — ', '—', '<!--', '-->', '"', '“', '(', '?', '.', ':', ',', ' or ', '\u00a0', '\u3000', 'x'.repeat(100)]
-  const optionsOf = (subject, note) => guessBinding('', subject, note)?.options ?? []
-  const filed = (subject, note) => splitStepText(stepWords({ subject, why: note, status: 'waiting', blocked: null }).trim())
-  const texts = [['Pick a layout: A, B or C?', ''], ['Pick a layout: A, B or C?', 'the site needs it'], ['Decide the look', 'Which layout: red, blue or green?'], ['Decide the look — Pick one: x, y or z?', '']]
-  let threes = 0
-  for (const [subject, note] of texts) {
-    for (const [words, build] of [[subject, one => [one, note]], [note, one => [subject, one]]]) {
-      for (let at = 0; at <= words.length; at += 1) {
-        for (const mark of ['', ...marks]) {
-          const [s, n] = build(words.slice(0, at) + mark + words.slice(at))
-          const pane = optionsOf(s, n)
-          // Words with no such list keep what they had, and there the boards may already differ.
-          const file = filed(s, n)
-          const read = optionsOf(file.text, file.note)
-          if (pane.length !== 3 && read.length !== 3) continue
-          threes += 1
-          const again = filed(file.text, file.note)
-          assert.deepEqual([read, optionsOf(again.text, again.note)], [pane, pane], JSON.stringify([s, n]))
-        }
-      }
-    }
-  }
-  assert.ok(threes > 1000, String(threes))
-})
-
-test('a short list after a colon keeps its three buttons when it is carried in a note, and a note or a lead-in that says something else still decides (#2676)', () => {
-  const asked = 'Pick a layout: A, B or C?'
-  const step = { id: '1', subject: 'Set layout', status: 'in_progress', activeForm: '', waiting: 'you', why: asked, ask: null, options: [], blocked: null, blockedBy: [], command: null, link: null, questionRevision: '1' }
-  assert.deepEqual(stampGuessed({ ...step, carried: true }).guessed?.options, ['A', 'B', 'C'])
-  // The step's own list is never offered for the question carried in its note.
-  assert.deepEqual(stampGuessed({ ...step, subject: asked, why: 'Anything else?', carried: true }).guessed?.options, [])
-  const read = (subject, note) => { const { kind, options } = askOf(subject, note, { guessed: guessBinding('', subject, note) }); return [kind, options] }
-  for (const note of ['(Can I use B?)', '(Check the preview)']) assert.deepEqual(read(asked, note), read('Set layout', note), note)
-  assert.deepEqual(read('Which color: say, red or blue?', ''), ['choose', ['red', 'blue']])
-  for (const note of ['#', '# # —', '# # # —', '— —']) {
-    const once = splitStepText(stepWords({ subject: asked, why: note, status: 'waiting', blocked: null }).trim())
-    const twice = splitStepText(stepWords({ subject: once.text, why: once.note, status: 'waiting', blocked: null }).trim())
-    assert.deepEqual([read(asked, note), read(once.text, once.note), read(twice.text, twice.note)], Array(3).fill(['choose', ['A', 'B', 'C']]), note)
-  }
 })
