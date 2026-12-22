@@ -60,6 +60,7 @@ fs.openSync = (file, flags, ...rest) => { if (flags === 'wx' && /-questions-sour
   'after the ledger and before the receipt': `fs.renameSync = (from, to) => { if (/receipt\\.json$/.test(String(to))) process.exit(9); return rename(from, to) }`,
 }
 
+const markOf = file => { const { size, mtimeMs } = statSync(file); return { size, mtimeMs } }
 const inHome = async run => {
   const dir = mkdtempSync(join(tmpdir(), 'question-pass-'))
   const children = []
@@ -124,6 +125,7 @@ syncBuiltinESMExports()
     },
     records: words => home.ledger().records.filter(record => record.words === words),
     ack: session => JSON.parse(readFileSync(join(folder, 'receipt.json'), 'utf8')).acks[session],
+    covered: () => JSON.parse(readFileSync(join(folder, 'receipt.json'), 'utf8')).covered,
     copies: () => readdirSync(dir).filter(name => /^progress-questions-source-/.test(name)),
   }
   try {
@@ -165,6 +167,8 @@ test('a pass over a ledger over 5 MiB saves a session\'s own new question and se
   assert.deepEqual(kept.map(copy => [copy.record.id, copy.disposition]).sort(), [[own.id, 'unresolved'], [asked.records[0].id, 'resolved']].sort())
   assert.deepEqual(home.ack(OWN), { seq: 1, outcome: 'ok', resolve: null, recorded: [] })
   assert.ok(existsSync(file), 'the pass leaves the hand-over to its session')
+  // Its session had not seen progress.md hold still, so no question was retired and the file is not done with.
+  assert.deepEqual(home.covered(), { progress: null, ledger: markOf(home.ledgerFile), answered: null })
 }))
 
 for (const [place, fault] of Object.entries(STOP)) {
@@ -330,7 +334,7 @@ test('the pass makes the ledger the pane\'s own order of steps makes from the sa
   const token = step => `- [${step}] Blue or green?\n<!-- question=${sha256('synthetic')}:1 -->`
   const [answered] = turnsOf(report(NOW - 30 * MINUTE, CURSOR, 'Shall I rename the synthetic folder?'))
   const [pressed] = turnsOf(report(NOW - 29 * MINUTE, PEER, 'Shall I keep the synthetic log?'))
-  const [saved] = turnsOf(report(NOW - 28 * MINUTE, CURSOR, 'Which synthetic month?'))
+  const [saved] = turnsOf(report(NOW - 18 * MINUTE, CURSOR, 'Which synthetic month?'))
   const waiting = report(NOW - 5 * MINUTE, PEER, 'Which synthetic week?')
   const asked = parseProgress(block(token('?')))
   const start = q.observeQuestions(q.emptyQuestions(), asked, null, [], NOW - 25 * MINUTE, true, 'seed', undefined, [answered, pressed]).ledger
@@ -366,6 +370,7 @@ test('the pass makes the ledger the pane\'s own order of steps makes from the sa
   assert.deepEqual(made.records.filter(record => !record.isUnresolved).map(record => record.words).sort(), ['Blue or green?', 'Shall I keep the synthetic log?', 'Shall I rename the synthetic folder?'])
   assert.deepEqual(readdirSync(home.dir).filter(name => /-questions-retired-/.test(name)).sort(), retired.map(hash => `progress-questions-retired-${hash}.json`).sort())
   assert.deepEqual(home.ack(OWN).recorded, [sha256(JSON.stringify([saved.id, saved.sourceRevisions]))])
+  assert.deepEqual(home.covered(), { progress: markOf(join(home.dir, 'progress.md')), ledger: markOf(home.ledgerFile), answered: null })
 }))
 
 test('a hand-over or a receipt that is not wholly known is not read', () => {

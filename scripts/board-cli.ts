@@ -43,6 +43,10 @@ import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState 
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
 import { pruneQuestionFiles, questionFilesLockPath } from './question-prune'
+import { runQuestionPass } from './question-pass'
+import type { HandedPass } from './question-pass'
+import { handedTurnKey } from '../hooks/question-handover'
+import type { FileMark, QuestionHandover } from '../hooks/question-handover'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
@@ -83,7 +87,7 @@ import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../ho
 import { answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, manualDoneSeen, parseAnswered, parseSeen, seenJson, seenPath, withAnswered, withSeen } from '../hooks/view'
 import type { TaskRef, View } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
-import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, resolvedQuestionsToRetire, runQuestionsClosed } from '../hooks/questions'
+import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, isTurnRecorded, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, questionWords, resolvedQuestionsToRetire, resolveQuestion, runQuestionsClosed } from '../hooks/questions'
 import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from '../hooks/questions'
 import { sha256, useSha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
@@ -115,9 +119,9 @@ const BOOL_FLAGS = new Set([
   '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
   '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
-  '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
+  '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--question-pass', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '--version-check', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--urgent', '--version', '--version-check', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -972,6 +976,153 @@ const viewFor = (
 
 const observeWriterQuestions = reusableQuestionObservation()
 const observeViewQuestions = reusableQuestionObservation()
+// The hand-over whose press on Resolve is kept: when its pass is made again, that question is closed already.
+let resolvedFor: QuestionHandover | null = null
+// The writer's part of a question pass, for the page and for `--question-pass` (#417): copies and proofs first, the ledger
+// last. `handed` is what a session adds of its own, which the page has none of. `isQueued` leaves the copies of open
+// questions to the page's background writes; a one-shot has no later moment, so it writes each copy before the ledger.
+const saveQuestions = ({ source, projects, now, isSettled, frozen, turns, answered, proofs, handed, isQueued }: {
+  source: string; projects: readonly ProgressProject[]; now: number; isSettled: boolean; frozen: ReadonlySet<string>
+  turns: readonly PendingTurn[]; answered: string[]; proofs: QuestionProofs | null; handed: QuestionHandover | null; isQueued: boolean
+}) => {
+  const file = questionsPath(path)
+  const mine = handed?.mine ?? null
+  let questions: QuestionLedger | null = null
+  const incarnation = `${questionWriter}:${questionWrite++}`
+  // A press closes a question only while it is open and still reads as the person saw it.
+  const pressed = (ledger: QuestionLedger): QuestionLedger => {
+    const asked = ledger.records.find(record => record.id === handed?.resolve?.id)
+    return asked?.isUnresolved && (asked.source?.text ?? asked.words) === handed?.resolve?.text ? resolveQuestion(ledger, asked.id, now) : ledger
+  }
+  // A turn that was saved first and handed over later keeps the time it was asked.
+  const askedAt = new Map((handed?.captured ?? []).map(turn => [JSON.stringify(turn), turn.sourceAt ?? turn.at]))
+  const observe = (ledger: QuestionLedger, held: QuestionProofs | null): QuestionLedger => {
+    const observed = observeWriterQuestions(ledger, projects, mine, answered, now, isSettled, incarnation, held ?? undefined, turns, handed?.answered ?? [], frozen).ledger
+    if (askedAt.size === 0) return observed
+    const firstOf = (record: QuestionRecord): number => Math.min(record.firstObserved, ...(record.producerSources ?? []).map(from => askedAt.get(from) ?? Infinity))
+    return { ...observed, records: observed.records.map(record => ({ ...record, firstObserved: firstOf(record) })) }
+  }
+  const wrote = rewrite(file, before => {
+    const current = readQuestions(file, before)
+    if (current === null) return null
+    lastQuestions = current
+    if (read(path) !== source) return null
+    const baseline = pressed(current)
+    let next = observe(baseline, proofs)
+    let nextText = compactQuestionsJson(next)
+    const captures = readQuestionCaptures()
+    if (captures === null) return null
+    // What a session handed over never becomes a ledger, or a copy, that no board could read back.
+    if (handed !== null && parseQuestions(nextText) === null) return null
+    // Only a completed empty decision is reusable, with the same validated inputs and every
+    // observed field unchanged. Missing or changed companions still force the durable-copy check.
+    if (emptyCopyCache?.current !== current || emptyCopyCache.captures !== captures || emptyCopyCache.observed !== nextText) {
+      // Pending captures count as held: a copy already queued is not queued
+      // again, and the view returns without waiting for the flush (#921).
+      // A resolved copy is written synchronously instead: after a restart
+      // copiesToKeep emits nothing for a record the ledger already holds
+      // resolved, so a queued resolved copy lost to an exit is never
+      // re-derived. Unresolved copies are re-derived, so only they queue.
+      const copies = copiesToKeep(current, next, [...captures, ...pendingQuestionCaptures.values()])
+      for (const copy of copies) if (!isQueued || copy.disposition === 'resolved') keepQuestionCapture(copy.record, copy.disposition)
+      if (isQueued) queueQuestionCaptures(copies.filter(copy => copy.disposition === 'unresolved'))
+      if (copies.length === 0) emptyCopyCache = { current, captures, observed: nextText }
+    }
+    if (baseline !== current) resolvedFor = handed
+    for (const id of identitiesToRetire(current, next, resolvedQuestionsToRetire(baseline, projects, mine, turns, frozen), proofs?.retired)) keepQuestionProof('retired', sha256(id))
+    const latestProofs = readQuestionProofs()
+    if (latestProofs === null) { proofs = null; return null }
+    // The copies just written are read back and count in the second look, as in the pane: a retirement proof must not
+    // outrun the resolution one of them holds. Queued copies are not on disk yet.
+    const keptCaptures = isQueued ? captures : readQuestionCaptures()
+    if (keptCaptures === null) return null
+    // New retirement proofs change the observation; unchanged validated proofs already produced
+    // this result. Repeating it needlessly copies and hashes every retained question (#428).
+    if (latestProofs !== proofs || keptCaptures !== captures) {
+      next = observe(keptCaptures === captures ? baseline : pressed(withCaptures(current, keptCaptures)), latestProofs)
+      nextText = compactQuestionsJson(next)
+    }
+    proofs = latestProofs
+    const raw = parsedQuestions(file, before, !isThere(file))
+    // The parsed ledger is immutable. Keep one canonical form instead of allocating another
+    // complete copy for every unchanged page or terminal poll.
+    if (raw !== null && rawQuestionJsonCache?.ledger !== raw) rawQuestionJsonCache = { ledger: raw, text: compactQuestionsJson(raw) }
+    return raw !== null && nextText === rawQuestionJsonCache?.text ? before : nextText
+  })
+  if (wrote !== null) {
+    lastQuestions = readQuestions(file, wrote) ?? lastQuestions
+    questions = lastQuestions
+    if (isSettled) {
+      const migrated = rewrite(answeredPath(path), before => {
+        const current = parseAnswered(before, answeredAge(answeredPath(path)))
+        if (current === null) return null
+        const latestProofs = readQuestionProofs()
+        if (latestProofs === null) { proofs = null; return null }
+        proofs = latestProofs
+        const next = migratedAnswered(current, lastQuestions, latestProofs.consumed)
+        const consumed = new Set(latestProofs.consumed)
+        let hasNewProof = false
+        for (const key of current) {
+          if (Object.hasOwn(lastQuestions.legacy, key) && !consumed.has(sha256(key))) {
+            keepQuestionProof('consumed', sha256(key))
+            hasNewProof = true
+          }
+        }
+        if (hasNewProof) { proofs = readQuestionProofs(); if (proofs === null) return null }
+        return answeredJson(next) === answeredJson(current) ? before : answeredJson(next)
+      })
+      if (migrated !== null) answered = parseAnswered(migrated) ?? answered
+    }
+  }
+  return { questions, answered, proofs, ledgerText: wrote }
+}
+const fileMark = (file: string): FileMark | null => { try { const { size, mtimeMs } = statSync(file); return { size, mtimeMs } } catch { return null } }
+// One pass of `--question-pass`: what the page does with the ledger, plus what a session handed over (#417).
+const passHanded = (handed: QuestionHandover | null): HandedPass | 'race' | 'fault' => {
+  try {
+    for (const proof of [...pendingQuestionProofs.values()]) keepQuestionProof(proof.kind, proof.hash)
+    // Looked at before they are read, so a write in between shows as a file the receipt does not cover.
+    const progress = fileMark(path)
+    const answeredMark = fileMark(answeredPath(path))
+    const source = read(path)
+    const now = Date.now()
+    const proofs = readQuestionProofs()
+    if (progress === null || proofs === null) return 'race'
+    const isCutSettled = now - progress.mtimeMs >= CUT_SETTLE_MS
+    // A session that saw progress.md hold still gets a pass that did too. A file time ahead of the clock counts as old.
+    const isStill = Math.abs(now - progress.mtimeMs) >= 1000
+    if (!isQuestionSnapshot(source, isCutSettled) || (handed?.isSettled === true && !isStill)) return 'race'
+    const projects = parseProgress(source)
+    const turns = pending(text => redact(text, homeOrNone(), process.platform === 'win32'))
+    const seen = new Set(turns.flatMap(turn => turn.sourceRevisions ?? []))
+    for (const turn of [...(handed?.pending ?? []), ...(handed?.captured ?? [])]) {
+      const revisions = turn.sourceRevisions ?? []
+      if (revisions.length > 0 && revisions.every(revision => seen.has(revision))) continue
+      // As in the pane: a turn whose own block already moved past that question does not open it again.
+      const words = questionWords(turn.text)
+      const own = projects.filter(project => project.name === turn.project).flatMap(project => project.tasks).filter(task => task.auto?.session === turn.id && task.auto?.agent === turn.agent)
+      const steps = own.flatMap(task => task.steps).filter(step => questionWords(step.text) === words || questionWords(step.text).endsWith(` — ${words}`))
+      if (steps.length > 0 && !steps.some(step => step.status === 'waiting')) continue
+      for (const revision of revisions) seen.add(revision)
+      turns.push(turn)
+    }
+    const isSettled = (handed?.isSettled ?? true) && isStill && projects.length > 0
+    const answered = parseAnswered(read(answeredPath(path))) ?? []
+    const frozen = cutOffScopes(projects, cutOffSpans(source, isCutSettled))
+    const { questions, ledgerText } = saveQuestions({ source, projects, now, isSettled, frozen, turns, answered, proofs, handed, isQueued: false })
+    if (questions === null) return read(path) === source ? 'fault' : 'race'
+    const ledger = fileMark(questionsPath(path))
+    return {
+      // Only a settled pass retires a question that left the board, so an unsettled one leaves progress.md to the next.
+      covered: { progress: isSettled || projects.length === 0 ? progress : null, ledger: read(questionsPath(path)) === ledgerText ? ledger : null, answered: answeredMark },
+      resolve: handed === null || handed.resolve === null ? null : { id: handed.resolve.id, kind: resolvedFor === handed ? 'resolved' : 'changed' },
+      recorded: (handed?.captured ?? []).filter(turn => isTurnRecorded(questions, turn)).map(handedTurnKey),
+    }
+  } catch (error) {
+    // Never the error itself: it could name a file of the person's.
+    return error instanceof BoardFileError && (error.code === 'EAGAIN' || error.code === 'EBUSY') ? 'race' : 'fault'
+  }
+}
 const readBoardView = (source: string, now: number) => {
   const pageState = sharedPageState()
   viewPageState = pageState
@@ -1044,71 +1195,7 @@ const readBoardView = (source: string, now: number) => {
   let questions: QuestionLedger | null = null
   // Chat and a one-shot read never write. Interactive readers persist before accepting hides.
   if (proofs !== null && isWritingQuestions) {
-    const incarnation = `${questionWriter}:${questionWrite++}`
-    const wrote = rewrite(file, before => {
-      const current = readQuestions(file, before)
-      if (current === null) return null
-      lastQuestions = current
-      if (read(path) !== source) return null
-      let next = observeWriterQuestions(current, projects, null, answered, now, isSettled, incarnation, proofs ?? undefined, turns, [], frozen).ledger
-      let nextText = compactQuestionsJson(next)
-      const captures = readQuestionCaptures()
-      if (captures === null) return null
-      // Only a completed empty decision is reusable, with the same validated inputs and every
-      // observed field unchanged. Missing or changed companions still force the durable-copy check.
-      if (emptyCopyCache?.current !== current || emptyCopyCache.captures !== captures || emptyCopyCache.observed !== nextText) {
-        // Pending captures count as held: a copy already queued is not queued
-        // again, and the view returns without waiting for the flush (#921).
-        // A resolved copy is written synchronously instead: after a restart
-        // copiesToKeep emits nothing for a record the ledger already holds
-        // resolved, so a queued resolved copy lost to an exit is never
-        // re-derived. Unresolved copies are re-derived, so only they queue.
-        const copies = copiesToKeep(current, next, [...captures, ...pendingQuestionCaptures.values()])
-        for (const copy of copies) if (copy.disposition === 'resolved') keepQuestionCapture(copy.record, copy.disposition)
-        queueQuestionCaptures(copies.filter(copy => copy.disposition === 'unresolved'))
-        if (copies.length === 0) emptyCopyCache = { current, captures, observed: nextText }
-      }
-      for (const id of identitiesToRetire(current, next, resolvedQuestionsToRetire(current, projects, null, turns, frozen), proofs?.retired)) keepQuestionProof('retired', sha256(id))
-      const latestProofs = readQuestionProofs()
-      if (latestProofs === null) { proofs = null; return null }
-      // New retirement proofs change the observation; unchanged validated proofs already produced
-      // this result. Repeating it needlessly copies and hashes every retained question (#428).
-      if (latestProofs !== proofs) {
-        next = observeWriterQuestions(current, projects, null, answered, now, isSettled, incarnation, latestProofs, turns, [], frozen).ledger
-        nextText = compactQuestionsJson(next)
-      }
-      proofs = latestProofs
-      const raw = parsedQuestions(file, before, !isThere(file))
-      // The parsed ledger is immutable. Keep one canonical form instead of allocating another
-      // complete copy for every unchanged page or terminal poll.
-      if (raw !== null && rawQuestionJsonCache?.ledger !== raw) rawQuestionJsonCache = { ledger: raw, text: compactQuestionsJson(raw) }
-      return raw !== null && nextText === rawQuestionJsonCache?.text ? before : nextText
-    })
-    if (wrote !== null) {
-      lastQuestions = readQuestions(file, wrote) ?? lastQuestions
-      questions = lastQuestions
-      if (isSettled) {
-        const migrated = rewrite(answeredPath(path), before => {
-          const current = parseAnswered(before, answeredAge(answeredPath(path)))
-          if (current === null) return null
-          const latestProofs = readQuestionProofs()
-          if (latestProofs === null) { proofs = null; return null }
-          proofs = latestProofs
-          const next = migratedAnswered(current, lastQuestions, latestProofs.consumed)
-          const consumed = new Set(latestProofs.consumed)
-          let hasNewProof = false
-          for (const key of current) {
-            if (Object.hasOwn(lastQuestions.legacy, key) && !consumed.has(sha256(key))) {
-              keepQuestionProof('consumed', sha256(key))
-              hasNewProof = true
-            }
-          }
-          if (hasNewProof) { proofs = readQuestionProofs(); if (proofs === null) return null }
-          return answeredJson(next) === answeredJson(current) ? before : answeredJson(next)
-        })
-        if (migrated !== null) answered = parseAnswered(migrated) ?? answered
-      }
-    }
+    ({ questions, answered, proofs } = saveQuestions({ source, projects, now, isSettled, frozen, turns, answered, proofs, handed: null, isQueued: true }))
   }
   // A writer that kept nothing this time says so: with no page open, the only copy of a question may be a report the next
   // one replaces, so the server reads again rather than count this read as kept (#2529). So does one that read progress.md
@@ -4868,6 +4955,13 @@ const run = async (): Promise<void> => {
     // page's address record itself, so no read of the address folder can hold this reply.
     if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
     process.stdout.write(`${JSON.stringify(done)}\n`)
+    return
+  }
+  // One question pass for the whole computer, started by a session whose ledger is too big for the plugin (#417).
+  if (hasFlag('--question-pass')) {
+    const word = runQuestionPass(path, hasFlag('--urgent'), passHanded)
+    process.stdout.write(`${word}\n`)
+    if (word === 'fault') process.exitCode = 1
     return
   }
   if (hasFlag('--stop-removed-page')) {
