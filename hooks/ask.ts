@@ -195,14 +195,13 @@ const CJK = /[㐀-鿿]/
 // and three options of one word each, with nothing before and nothing after. After any other words the first part can be a
 // lead-in (`CI: pending, merge or wait?`), which nothing tells from an option, so only these few forms are read here, and
 // any other text reads as it did before them. `A, B or C` is a list after any words. Each part between two ` — ` is read
-// alone, with no `#` in front of the text: a board that reads the file has them so (`splitStepText`, `oneLine`), and every
+// alone, with no `#` in front of it: a board that reads the file has them so (`splitStepText`, `oneLine`), and every
 // board gives the same buttons.
 const SHORT_LIST = /^(.*?) ?(?:: |： ?)([^\s,:：;；。]+), ([^\s,:：;；。]+) ?(?:還是|还是|或是|\bor\b) ?([^\s,?？]+?) ?[呢嗎吗吧]? ?[?？]$/iu
 const PICK_REQUEST =
   /^(?:(?:[Pp]lease )?(?:[Pp]ick|[Cc]hoose|[Ss]elect) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+|[請请]?[選选挑][擇择]?一\p{Script=Han}{0,6}|哪\p{Script=Han}{1,6})$/u
 const shortList = (part: string): string[] | null => {
-  const alone = questionWords(part).replace(/\s+/g, ' ')
-  const [, asked = '', ...options] = SHORT_LIST.exec(alone) ?? []
+  const [, asked = '', ...options] = SHORT_LIST.exec(questionWords(part)) ?? []
   const isRead = options.join().toUpperCase() === 'A,B,C' || (PICK_REQUEST.test(asked) && !options.some(one => CJK.test(one)))
   return isRead ? options : null
 }
@@ -263,7 +262,7 @@ const optionsOf = (text: string): string[] => {
   }
   if (match === null) return []
   // Only the choice found first is read as a short list, so an earlier question keeps its own options.
-  const short = text.includes(',') ? text.replace(/^#+\s*/, '').split(/\s—\s/).map(shortList).find(list => list !== null) : undefined
+  const short = text.includes(',') ? text.replace(/\s+/g, ' ').replace(/^#+ ?/, '').split(/ — (?:#+ ?)?/).map(shortList).find(list => list !== null) : undefined
   if (short != null && lastOption(match[2] ?? '') === short[2] && (match[1] ?? '').endsWith(`, ${short[1]}`)) return short
   const listed = listBefore(match[1] ?? '')
   if (listed === UNCLEAR_AMOUNTS) return UNCLEAR_AMOUNTS
