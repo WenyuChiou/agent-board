@@ -3,7 +3,8 @@ import type { Message } from '../hooks/messaging'
 
 export const CODEX_APP_WAIT_MS = 600_000
 const HIDDEN_MS = 30_000
-const DRAW_MS = 2_000
+// As long as an approval card has (APPROVAL_DRAW_MS): a page on a busy computer took about 2 s (#1840's live check).
+const DRAW_MS = 5_000
 const PAGE_MS = 65_000
 const RETAKE_MS = 1_000
 

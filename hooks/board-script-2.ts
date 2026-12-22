@@ -9940,7 +9940,7 @@ export const LINES = [
 "import { randomBytes as randomBytes6 } from \"node:crypto\";",
 "var CODEX_APP_WAIT_MS = 600000;",
 "var HIDDEN_MS = 30000;",
-"var DRAW_MS = 2000;",
+"var DRAW_MS = 5000;",
 "var PAGE_MS = 65000;",
 "var RETAKE_MS = 1000;",
 "var createCodexAppWait = (spend, giveBack, changed = () => {}, take = () => {",
