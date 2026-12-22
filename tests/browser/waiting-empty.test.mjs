@@ -284,8 +284,14 @@ test('opened Needs you cards show every choice and send the same answer as the r
       await send.click()
       assert.equal((await response).ok(), true)
       assert.equal(requests.length, 1)
-      return requests.pop()
+      // Every press has an id of its own (#2146); the answer it sends is the rest.
+      const { body: { press, ...body }, ...request } = requests.pop()
+      assert.match(press, /^p[0-9a-f-]{36}$/)
+      assert.equal(presses.has(press), false, 'no two presses share an id')
+      presses.add(press)
+      return { ...request, body }
     }
+    const presses = new Set()
     await page.setViewportSize({ width: 1280, height: 800 })
     await open()
     const rowRequest = await sendChoice(board.question(historyQuestion).locator('.c-line2'))

@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import * as nodeFs from 'node:fs'
+import * as nodePath from 'node:path'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -7,7 +9,8 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { findProgram, permitStarts, selectCodex, startProgramSync, useDataFolder } from './child-start.mjs'
+import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
+import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
@@ -26,6 +29,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
+import { PENDING_LIMIT, queuedNames } from '../hooks/pending-queue'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
@@ -1727,10 +1731,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // a process killed while holding the board lock blocks every hook until the lock goes stale.
     const deadline = Math.min(retryDeadline, inheritedDeadline - 200)
     let queuedFile: string | undefined
+    // One capacity policy for this and the hook worker (hooks/pending-queue.ts, #2622): a board has room for PENDING_LIMIT,
+    // checked once, before the save. A refusal fails the hook with its own code, so the log says why. The one exception: this
+    // copy keeps a reply's closing question, unmasked, as on main, so such an entry keeps main's own line and is saved only while
+    // fewer than 64 files wait; past that the hook worker saves its raw copy, which keeps the status alone (#2622).
+    const hasQuestion = current !== undefined && typeof (current.payload as { question?: unknown }).question === 'string'
     const queue = (error: unknown): void => {
       if (current === undefined || queuedFile !== undefined) return
       mkdirSync(pending, { recursive: true })
-      if (pendingFiles().length >= 64) throw error
+      if (hasQuestion) {
+        if (pendingFiles().length >= 64) throw error
+      } else if (queuedNames(nodeFs, nodePath, pending, progress, process.platform === 'win32', PENDING_LIMIT).length >= PENDING_LIMIT) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' })
       const file = join(pending, `${String(started).padStart(15, '0')}-${queueId ?? randomUUID()}.json`)
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
       queuedFile = file
@@ -1863,9 +1874,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             } catch {}
           }
           // A hook with a backlog to replay saves its own event first: if the replay runs out
-          // of time, the queue write itself would be past the deadline and the event lost.
-          const backlog = pendingFiles().length
-          if (value !== undefined && mode !== '--codex-report' && backlog > 0 && backlog < 64) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
+          // of time, the queue write itself would be past the deadline and the event lost. The folder's listing decides: 300 names
+          // or more are counted in queue() alone, and no queued file is read before the replay.
+          const listed = pendingFiles().length
+          if (value !== undefined && mode !== '--codex-report' && listed > 0 && listed < (hasQuestion ? 64 : PENDING_LIMIT)) queue(Object.assign(new Error('LOCK_BUSY'), { code: 'EBUSY' }))
           // Queued events go first, oldest first, so every session's events land in the order
           // they happened. Invalid or missing entries are dropped; system errors keep them for retry.
           for (const name of pendingFiles()) {
@@ -2019,7 +2031,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // rewriting a command would drop the approval its host bound to it (#1662). Every path asked
   // about here comes from setup's own records, so it was a working Node by any name when written.
   const keptNodes = new Map<string, boolean>()
-  let needsNodeProbe = false
   const isKeptNode = (path: string): boolean => {
     if (!isAbsolute(path)) return false
     const known = keptNodes.get(path)
@@ -2030,17 +2041,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         if (!kept.isFile()) return false
         if (kept.ino > 0n && kept.dev === running.dev && kept.ino === running.ino) return true
       } catch { return false }
-      if (isInspectOnly) {
-        if (realOf(path) === realOf(process.execPath)) return true
-        needsNodeProbe = true
-        return true
-      }
-      // Another program in that place is not kept. A probe that runs out of time keeps it, so a
-      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM. This is the one start
-      // allowed before the yes (`beforeYes`): its path is setup's own record, and it runs from the data folder with a built PATH (#2215).
-      const probe = startProgramSync(path, ['-p', 'process.release.name'], { beforeYes: 'recorded-node', encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
-      if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return true
-      return probe.error === undefined && probe.status === 0 && probe.stdout.trim() === 'node'
+      return isNodeExecutable(path)
     }
     const isKept = decide()
     keptNodes.set(path, isKept)
@@ -2505,11 +2506,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval, ...(agent === 'codex' && loaded.codexTrust !== undefined ? { codexTrust: loaded.codexTrust } : {}) }, null, 2)}\n`
   // Whether the host trusts the board's hooks now, as an update reads it (#1314): Hermes from its trust file, Codex from
   // Codex itself after the person's yes, or before it from the record an earlier yes left (#2212). Else 'unknown', never trusted.
-  const hermesTrust = (): boolean | 'unknown' => {
+  // `hooks`: the commands asked about, the recorded ones unless said otherwise.
+  const hermesTrust = (hooks: Json = object(manifest.groups.hooks ?? {})): boolean | 'unknown' => {
     const approvals = readAllowlist(initial(allowlistFile), isUnreadable(allowlistFile))
     // An entry the person removed is not asked about, as for Codex; with every entry removed there is nothing left to approve.
-    const recordedHooks = Object.entries(object(manifest.groups.hooks ?? {})), wanted = recordedHooks.filter(([event]) => !removedByPerson.has(event))
-    return approvals === null ? 'unknown' : recordedHooks.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
+    const asked = Object.entries(hooks), wanted = asked.filter(([event]) => !removedByPerson.has(event))
+    return approvals === null ? 'unknown' : asked.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
   }
   // Codex's trust as the files show it, before any program starts (#2212): the hashes Codex reported to the last yes that asked
   // it, recorded with the Codex it asked, the bytes of hooks.json and what that program is (codexIdentity). All still as
@@ -2621,7 +2623,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
   // A plain setup's preview (#1799, #2212): the trust holds after the apply when isTrustKept says so, as for an update.
-  const previewTrust = agent !== 'codex' || remove || isUpdate || mode !== '--codex-setup' ? undefined : isTrustKept() ? 'kept' : 'unknown'
+  // Hermes's is read for a preview only (#2215), for the commands this plan writes: a setup that stopped between config.yaml
+  // and its record leaves the record with older ones. An apply asks the installed board.
+  const isHermesTrustKept = (): boolean => {
+    try { return hermesTrust(object(groups.hooks ?? {})) === true && !changes.some(change => change.file === nativeConfig) } catch { return false }
+  }
+  const isPreviewed = !remove && !isUpdate && mode === '--codex-setup' && (agent === 'codex' || agent === 'hermes' && !args.includes('--apply'))
+  const previewTrust = !isPreviewed ? undefined : (agent === 'codex' ? isTrustKept() : isHermesTrustKept()) ? 'kept' : 'unknown'
   // The Codex the last yes asked, which setup takes after --codex-bin and before PATH (#2212).
   // A record of another shape names no Codex: it only makes the trust unknown (recordedTrust), never stops setup.
   const trustRecord = loaded.codexTrust !== null && typeof loaded.codexTrust === 'object' && !Array.isArray(loaded.codexTrust) ? loaded.codexTrust as Json : {}
@@ -2728,7 +2736,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (local?.inspectSetup !== undefined) {
       const connector = local.connector
       if (connector === undefined) {
-        local.inspectSetup({ installed: installed && needsNodeProbe ? null : installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : {}) })
+        local.inspectSetup({ installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : {}) })
       } else {
         const connectedPath = (agent === 'hermes' ? connector.hermesProgress : undefined) ?? connector.connectedProgress ?? progress
         const ctx = connectorContext(connectedPath, connector.codexCommands?.[configs.codex!])

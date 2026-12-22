@@ -1,4 +1,4 @@
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { isSharedLockAging, isSharedLockHalfWritten, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
@@ -7,6 +7,7 @@ import { isQuestionProof, isTornLedger, questionProofOf, questionsPath } from '.
 import { questionFilesLockPath } from './question-prune'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
+import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
@@ -26,6 +27,41 @@ export type Context = {
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'older' | 'busy' | 'unknown'; version?: string }>
   versions: Versions
 }
+// A temporary write is named after the file it was writing: one of the board's own file names, then the exact tail its
+// writer adds (the board script's shared write, `atomic`, the proof and window writes, settings, the archive move, the
+// pane's ledger and page-state receipts, doctor's own probe), or a write the folder's files get under a fixed name whatever
+// the board is called (the page-state receipt, the connector's reporter and hook, the remote merge's `.progress-` file).
+// Only such a name is the board's leftover. A stem is the start of other boards' names (progress, progress.tmp.md) and a
+// progress file may have any name (progress.tmp-sprint-1), so no pattern on the name alone can tell (#2648). The progress
+// file itself is never a leftover, though its name may read like a folder file's write; names are compared ignoring case,
+// as Windows and macOS read them. A neighbour whose progress file is named exactly like one of these writes is still taken
+// for one, a stated limit.
+const PID = '\\d+'
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+const SHARED = `\\.${PID}\\.[0-9a-z]+\\.board-tmp`
+const PANE = '\\.tmp-[^.]+-\\d+'
+const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+export const ownTemporaryWrite = (progressName: string): ((name: string) => boolean) => {
+  const p = literal(progressName)
+  const s = literal(progressName.replace(/\.md$/i, ''))
+  const month = '\\d{4}-\\d{2}(?:-\\d+)?\\.md'
+  const owners: ReadonlyArray<readonly [string, string]> = [
+    [p, `${SHARED}|\\.${PID}\\.${UUID}\\.tmp|\\.${UUID}\\.board-tmp`],
+    [`${s}-journal-${month}`, `${SHARED}|\\.${PID}\\.${UUID}\\.tmp`],
+    [`${s}-(?:archive-${month}|seen\\.json|answered\\.json|archived-sessions\\.json|run-cursor\\.txt)`, SHARED],
+    [`${s}-questions\\.json`, `${SHARED}|${PANE}`],
+    [`${s}-(?:questions-proof|window\\.json)`, `\\.${PID}-${UUID}\\.tmp`],
+    [`${s}-settings\\.json`, `\\.${PID}\\.[0-9a-z]+\\.tmp`],
+    [`${s}-archive\\.pending`, `${SHARED}|\\.${PID}\\.[0-9a-f]{16}\\.board-tmp|\\.[0-9a-f]{16}\\.tmp`],
+    ['progress-page-state-done-[0-9a-f]{64}\\.json', PANE],
+    ['progress-report\\.(?:ps1|sh)|progress-hook\\.mjs', `\\.${PID}\\.[0-9a-f]{16}\\.tmp`],
+    ['\\.progress-[a-z0-9_]{8}', '\\.tmp'],
+  ]
+  const own = new RegExp(`^(?:${owners.map(([owner, tails]) => `(?:${owner})(?:${tails})`).join('|')})$`)
+  const self = progressName.toLowerCase()
+  return name => name.toLowerCase() !== self && own.test(name)
+}
+
 export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER' | 'QUESTION_PROOF_TORN'
 export type RepairTarget = { code: RepairCode; file: string }
 const agents = [...setupAgents, ...retiredAgents, 'claude']
@@ -132,6 +168,9 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       const recent = isRecent(lastAt)
       add({ agent, count, lastAt, ...(event ? { event } : {}) }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent}${event ? ` ${event}` : ''} ×${count} (${lastAt})`)
     }
+    // This board's events waiting to be applied (hooks/pending-queue.ts, #2622): from the filling mark up, the queue is named.
+    const waiting = queuedNames({ readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN).length
+    if (waiting >= PENDING_WARN) add({ count: waiting }, d.hooks, 'QUEUE_FILLING', `${waiting} / ${PENDING_LIMIT}`)
   })
   await group('saves', add => {
     if (!isLogRead) { add({}, d.unavailable, 'CHECK_UNAVAILABLE'); return }
@@ -260,10 +299,9 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       else if (path === progress ? progressTail(text) !== null : isTornLedger(text)) add({ file }, d.torn, 'TORN_FILE', file)
     }
     const dir = dirname(progress)
-    const prefix = basename(progress).replace(/\.md$/i, '')
+    const isOwnTemp = ownTemporaryWrite(basename(progress))
     const temps = [
-      ...fs.list(dir).filter(name => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`))
-        .filter(name => /\.(?:board-tmp$|tmp(?:$|-))/.test(name)).map(name => join(dir, name)),
+      ...fs.list(dir).filter(isOwnTemp).map(name => join(dir, name)),
       ...fs.list(join(c.home, '.agent-board')).filter(name => /^hook-errors\.log\.\d+\.tmp$/.test(name)).map(name => join(c.home, '.agent-board', name)),
       ...fs.list(join(dir, 'progress-inbox')).filter(name => name.endsWith('.tmp')).map(name => join(dir, 'progress-inbox', name)),
     ]
@@ -334,7 +372,7 @@ const plainAge = (s: Strings, ms: number): string => {
 // Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
 const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
 const fixStep = 'agent-board doctor --fix'
-type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard' | 'mailbox'
+type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard' | 'mailbox' | 'full'
 // What each code a hook writes to hook-errors.log means for the person. A test holds every code a hook can log to this
 // table, so a new code gets its own place; a code that is still missing reads as a failed report.
 export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
@@ -358,6 +396,8 @@ export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
   // that was another session's, or a temporary file it could not remove.
   REPORTER_QUEUED: 'quiet', CLEANUP_FAILED: 'quiet', GROK_NOT_OWNER: 'quiet', GROK_OWNER_UNKNOWN: 'quiet', GROK_GONE_GIVEN_BACK: 'quiet',
   GROK_HOLD_NO_BOARD: 'noBoard',
+  // The board's queue of waiting events was full, so an event was refused (#2622).
+  REPORTER_QUEUE_FULL: 'full',
 }
 // Codes a hook puts together at run time, by their fixed start. A dropped queued entry (PENDING_DROPPED_*) is a report
 // the board refused or found too old, so it is a failed report.
@@ -388,7 +428,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     if (broken !== undefined && !out.breaks.includes(broken)) out.breaks.push(broken)
   }
   // One line part per agent and kind for hook errors and failed saves, whatever their codes.
-  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery' | 'quiet' | 'noBoard' | 'mailbox'; agent: string; count: number; lastAt: number; breaks?: string }>()
+  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery' | 'quiet' | 'noBoard' | 'mailbox' | 'full'; agent: string; count: number; lastAt: number; breaks?: string }>()
   // A person reads the agent's own name; commands keep its id.
   const named = (agent: string): string => agentName(s, agent)
   for (const check of problems) {
@@ -416,6 +456,12 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'SETTINGS_LOCK_STALE') add(p.settingsLock, fixStep)
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
     // A launcher reuses a running board, so an older one has to be stopped first.
+    else if (code === 'QUEUE_FILLING') {
+      // A full queue (the writers' own rule: 300 or more) drops an event that comes in, so no refusal has to have been seen. The
+      // count alone cannot show that a report was lost: only a logged refusal (the 'full' kind below) says so.
+      add(p.queueFilling(Number(check.count), PENDING_LIMIT), p.steps.wait)
+      if (Number(check.count) >= PENDING_LIMIT) add(p.queueRefused, p.steps.wait)
+    }
     else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
     else if (check.check === 'hooks' && hookKind(code) === 'older') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
     else if (check.check === 'hooks' && hookKind(code) === 'setup') add(agent === 'unknown' ? p.unknownHook : p.setup(named(agent)), setupStep(agent))
@@ -437,9 +483,13 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (kind === 'noBoard') add(p.noBoard(named(agent), p.times(count), when), p.steps.reopen, p.deliveryBreaks)
     // Setup writes the board script the receiver calls, so it mends a missing or older one; a slow answer passes by itself.
     else if (kind === 'mailbox') add(p.mailbox(named(agent), p.times(count), when), setupStep(agent), p.deliveryBreaks)
+    // The queue drains once the board answers again; the events it refused are not coming back.
+    else if (kind === 'full') add(p.queueFull(named(agent), p.times(count), when), p.steps.wait, p.reportsMissing)
     // Report failures have many causes and no one repair; --json names each one.
     else add(p.hooks(named(agent), p.times(count), when), p.steps.details, broken)
   }
+  // "Nothing was lost" holds only for a line with no other consequence.
+  if (out.breaks.length > 1) out.breaks = out.breaks.filter(broken => broken !== p.nothingLost)
   return out
 }
 

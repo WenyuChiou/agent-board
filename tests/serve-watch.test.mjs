@@ -42,7 +42,7 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
 // `keepSettleMs` is the keep timer's follow-up wait, `keepPollMs` how long it stands down after a page's poll; `shape` may
 // change or refuse each read's view.
-const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+const startBoard = async ({ fs, addressFile, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -63,6 +63,7 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs,
       view: isPoll => { reads += 1; looks.push(isPoll === true); return shape(buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN)) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
+      ...(addressFile === undefined ? {} : { addressFile: addressFile(root) }),
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
       ...(holdMs === undefined && keepMs === undefined && keepSettleMs === undefined && keepPollMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }), ...(keepSettleMs === undefined ? {} : { keepSettleMs }), ...(keepPollMs === undefined ? {} : { keepPollMs }) } }),
       onReady: url => { resolve(url); return true },
@@ -242,6 +243,29 @@ test('serve: an open board request with no change is answered "no change" after 
   const held = await board.ask(first.etag)
   assert.equal(held.status, 304)
   assert.equal(held.etag, first.etag)
+  await board.close()
+})
+
+test('serve: a connected session that only renews its lease leaves the board unchanged, and a change of the connection does not (#2679)', async () => {
+  const board = await startBoard({ holdMs: 300 })
+  await clearOfMinute(5000)
+  const registered = JSON.parse((await board.post('/api/messages/register', { agent: 'codex', session: 'synthetic-lease', turn: 'turn1', surface: SURFACE_IDS.cli })).text)
+  const poll = reason => board.post('/api/messages/poll', { connection: registered.id, secret: registered.secret, turn: 'turn1', receive: false, reason })
+  assert.equal((await poll('busy')).status, 200)
+  const first = await board.ask()
+  const leaseOf = answer => JSON.parse(answer.text).messaging.connections[0].expires
+  await pause(20)
+  assert.equal((await poll('busy')).status, 200)
+  const again = await board.ask()
+  assert.ok(leaseOf(again) > leaseOf(first), 'the poll renewed the lease')
+  assert.equal((await board.ask(first.etag)).status, 304, 'a renewed lease sent the whole board again')
+  assert.equal((await poll('watching')).status, 200)
+  const reasoned = await board.ask(first.etag)
+  assert.equal(reasoned.status, 200, 'a new reason for not receiving is a change')
+  assert.equal((await board.post('/api/messages/disconnect', { connection: registered.id, secret: registered.secret, turn: 'turn1' })).status, 200)
+  const gone = await board.ask(reasoned.etag)
+  assert.equal(gone.status, 200, 'a connection that ended is a change')
+  assert.deepEqual(JSON.parse(gone.text).messaging.connections, [])
   await board.close()
 })
 
@@ -1037,4 +1061,27 @@ test('serve: with no page open, the board on disk at the start is read after the
       assert.equal(board.reads, settled, `after a good read the ${kind} retries stop`)
     }
   } finally { await board.close() }
+})
+
+test('serve: the watch on the address file folder is closed on its next event once that folder is removed (#2675)', async () => {
+  // An event names no file, or the address file, removed with its folder.
+  for (const name of [null, 'board.json']) {
+    const watchers = []
+    const fs = (path, listener) => {
+      const watcher = Object.assign(new EventEmitter(), { path, listener, isClosed: false, close() { this.isClosed = true } })
+      watchers.push(watcher)
+      return watcher
+    }
+    let folder = ''
+    const board = await startBoard({ fs, holdMs: 60_000, addressFile: root => { folder = join(root, 'address'); mkdirSync(folder); return join(folder, 'board.json') } })
+    try {
+      const watcher = watchers.find(one => one.path === folder)
+      assert.ok(watcher, 'the address file folder is watched')
+      rmSync(folder, { recursive: true, force: true })
+      watcher.listener('rename', name)
+      assert.equal(watcher.isClosed, true, `after an event naming ${name}`)
+    } finally {
+      await board.close()
+    }
+  }
 })

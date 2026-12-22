@@ -31,11 +31,11 @@ const removeFixture = dir => {
   rmdirSync(dir)
 }
 
-const fixture = (t, { timeout = 4000, testEnv = {}, testSource = '' } = {}) => {
+const fixture = (t, { timeout = 4000, testEnv = {}, testSource = '', name = 'progress.md' } = {}) => {
   const home = mkdtempSync(join(tmpdir(), 'ab-doctor-'))
   t.after(() => removeFixture(home))
   const data = join(home, '.agent-board')
-  const progress = join(data, 'progress.md')
+  const progress = join(data, name)
   const lock = `${progress}.agent-board-lock`
   const script = join(data, 'agent-board.mjs')
   const codex = join(home, '.codex')
@@ -1046,6 +1046,57 @@ test('a crashed recovery gate whose owner is dead is named and moved aside by --
   assert.equal(result.probe.status, 'passed')
 })
 
+// #2256: a writer clears an abandoned gate itself, so doctor and a writer can meet at the same gate.
+test('--fix and a writer that meet at an abandoned recovery gate: the writer clears it before the move, and leaves it alone during the move (#2256)', t => {
+  const meetAt = stage => {
+    const f = fixFixture(t, `if (stage === '${stage}' && file === lock + '.recover') {
+      process.getBuiltinModule('node:child_process').spawnSync(process.execPath, [file + '.writer.mjs', lock], { windowsHide: true })
+    }`)
+    const gate = f.lock + '.recover'
+    writeFileSync(gate + '.writer.mjs', `
+      import { writeFileSync } from 'node:fs'
+      import { withLocalLock } from ${JSON.stringify(new URL('../scripts/local-lock.ts', import.meta.url).href)}
+      let said = 'wrote'
+      try { withLocalLock(process.argv[2], () => undefined, { waitMs: 50 }) } catch (error) { said = error.message }
+      writeFileSync(process.argv[1] + '.said', said)
+    `)
+    expired(gate, owner(DEAD_PID))
+    expired(f.lock, owner(DEAD_PID))
+    const { repairs } = fixJson(f.doctor('--fix', '--json'), 0)
+    const statuses = repairs.results.map(entry => `${entry.code} ${entry.status}`).sort()
+    return { said: readFileSync(gate + '.writer.mjs.said', 'utf8'), statuses, moved: [asides(gate).length, asides(f.lock).length], left: [gate, f.lock].filter(existsSync) }
+  }
+  assert.deepEqual(meetAt('before-move'), { said: 'wrote', statuses: ['LOCK_STUCK gone', 'RECOVERY_GATE_STUCK gone'], moved: [0, 0], left: [] })
+  assert.deepEqual(meetAt('move'), { said: 'LOCK_BUSY', statuses: ['LOCK_STUCK moved', 'RECOVERY_GATE_STUCK moved'], moved: [1, 1], left: [] })
+})
+
+// A writer never clears a half-written guard (its owner may only be slow), so doctor must still get past an old one (#2256).
+test('--fix moves an abandoned recovery gate although a crash left the guard for that move half written (#2256)', t => {
+  const f = fixture(t)
+  const gate = f.lock + '.recover'
+  const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
+  for (const [file, text] of [[gate, owner(DEAD_PID)], [f.lock, owner(DEAD_PID)], [guard, '']]) expired(file, text)
+  const { repairs } = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(repairs.results.map(entry => `${entry.code} ${entry.status}`).sort(), ['LOCK_STUCK moved', 'RECOVERY_GATE_STUCK moved'])
+  assert.deepEqual([gate, f.lock, guard].filter(existsSync), [])
+})
+
+// The process that holds the guard runs: its start time reads wrong, as after a clock change, or it belongs to someone else (#2256).
+test('--fix does not take the guard of a recovery gate from a process that still runs (#2256)', t => {
+  const refused = `{ const kill = process.kill.bind(process)
+    process.kill = (pid, signal) => { if (pid === ${process.pid}) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return kill(pid, signal) } }`
+  for (const testSource of ['', refused]) {
+    const f = fixture(t, { timeout: 15_000, testSource })
+    const gate = f.lock + '.recover'
+    const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
+    const held = JSON.stringify({ version: 1, pid: process.pid, started: 1, token })
+    for (const [file, text] of [[gate, owner(DEAD_PID)], [f.lock, owner(DEAD_PID)], [guard, held]]) expired(file, text)
+    const { repairs } = fixJson(f.doctor('--fix', '--json'), 1)
+    assert.equal(repairs.results.find(entry => entry.code === 'RECOVERY_GATE_STUCK')?.status, 'failed')
+    assert.deepEqual([gate, f.lock, guard].map(file => readFileSync(file, 'utf8')), [owner(DEAD_PID), owner(DEAD_PID), held])
+  }
+})
+
 test('--fix leaves a recovery gate whose owner is alive', t => {
   const f = fixture(t)
   expired(f.lock + '.recover', owner(process.pid))
@@ -1189,6 +1240,169 @@ test('two --fix runs move an abandoned question gate aside once (#2625)', { time
       child.kill()
       return exited
     }))
+  }
+})
+
+// #2648: a progress file whose stem holds `.tmp` names its proofs and ledger `<stem>-questions-...`, which read as a temporary
+// file's `.tmp-`. Only the part of a name after the stem says whether it is a leftover.
+test('a question proof of a progress file named with .tmp is not taken for a temporary leftover (#2648)', t => {
+  const f = fixture(t, { name: 'board.tmp.md' })
+  const proof = join(f.data, `board.tmp-questions-retired-${proofHash}.json`)
+  expired(proof, proofText('retired'))
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  assert.equal(readFileSync(proof, 'utf8'), proofText('retired'), 'the proof stays where the question reads it')
+  assert.deepEqual(asides(proof), [])
+})
+
+test('the question ledger of a progress file named with .tmp is not taken for a temporary leftover, and a crashed write beside it still is (#2648)', t => {
+  const f = fixture(t, { name: 'board.tmp.md' })
+  writeFileSync(f.progress, `## Synthetic\n<!-- auto session=a1b2c3d4 agent=codex state=waiting updated=${new Date(Date.now() - 3600000).toISOString()} -->\n### Ship the draft\n- [?] Publish the draft, OK?\n<!-- /auto session=a1b2c3d4 -->\n`)
+  const seeded = f.cli(['--keys', ''])
+  assert.equal(seeded.status, 0, seeded.stderr)
+  const ledger = join(f.data, 'board.tmp-questions.json')
+  const kept = readFileSync(ledger)
+  assert.ok(JSON.parse(kept.toString('utf8')).records.some(record => record.words === 'Publish the draft, OK?'), 'the board wrote the question to its ledger')
+  utimesSync(ledger, old, old)
+  // The form the board's own ledger write uses (board-cli.ts): `<ledger>.<pid>.<time>.board-tmp`.
+  const leftover = join(f.data, `board.tmp-questions.json.${DEAD_PID}.${(Date.now() - 3600000).toString(36)}.board-tmp`)
+  expired(leftover, '{"version":1')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
+  assert.deepEqual(readFileSync(ledger), kept, 'the ledger stays as the board wrote it')
+  assert.deepEqual(asides(ledger), [])
+  assert.equal(existsSync(leftover), false)
+})
+
+// Two boards in one folder: `progress.md` and `progress.tmp.md`. The second board's files start with `progress.tmp-`,
+// so a `.tmp-` anywhere after the first board's stem must not make them leftovers; only a temporary write's ending does.
+test('doctor --fix for progress.md leaves the ledger, proofs and other files of a progress.tmp.md beside it alone (#2648)', t => {
+  const f = fixture(t)
+  const names = ['progress.tmp.md', 'progress.tmp-questions.json', `progress.tmp-questions-retired-${proofHash}.json`, `progress.tmp-questions-source-${proofHash}.json`,
+    'progress.tmp-answered.json', 'progress.tmp-seen.json', 'progress.tmp-settings.json', 'progress.tmp-window.json', 'progress.tmp-archived-sessions.json',
+    'progress.tmp-archive-2026-11.md', `progress.tmp-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`]
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  for (const name of names) {
+    assert.equal(readFileSync(join(f.data, name), 'utf8'), `synthetic ${name}\n`, `${name} stays where its board reads it`)
+    assert.deepEqual(asides(join(f.data, name)), [], name)
+  }
+})
+
+// A temporary write is named after the file it was writing, so doctor knows one only as one of this board's own file
+// names followed by the exact tail its writer adds; a pattern on the name lets another board's files through (#2648).
+const TEMP_UUID = '0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0'
+const TEMP_HEX = '0123456789abcdef'
+const tempTime = () => (Date.now() - 3600000).toString(36)
+const keptAside = (f, names) => {
+  for (const name of names) {
+    assert.equal(readFileSync(join(f.data, name), 'utf8'), `synthetic ${name}\n`, `${name} stays where its board reads it`)
+    assert.deepEqual(asides(join(f.data, name)), [], name)
+  }
+}
+
+test('doctor --fix moves every temporary write a board makes, named after the file it was writing, and keeps the files themselves (#2648)', t => {
+  const f = fixture(t)
+  const time = tempTime()
+  const shared = owner => `${owner}.${DEAD_PID}.${time}.board-tmp`
+  const temps = [
+    shared('progress.md'), `progress.md.${DEAD_PID}.${TEMP_UUID}.tmp`, `progress.md.${TEMP_UUID}.board-tmp`,
+    shared('progress-questions.json'), `progress-questions.json.tmp-${TEMP_UUID}-3`,
+    `progress-questions-proof.${DEAD_PID}-${TEMP_UUID}.tmp`, `progress-window.json.${DEAD_PID}-${TEMP_UUID}.tmp`, `progress-settings.json.${DEAD_PID}.${time}.tmp`,
+    shared('progress-archive.pending'), `progress-archive.pending.${DEAD_PID}.${TEMP_HEX}.board-tmp`, `progress-archive.pending.${TEMP_HEX}.tmp`,
+    shared('progress-journal-2026-12.md'), `progress-journal-2026-12-2.md.${DEAD_PID}.${TEMP_UUID}.tmp`, shared('progress-archive-2026-11.md'),
+    shared('progress-archive-2026-11-2.md'), shared('progress-seen.json'), shared('progress-answered.json'), shared('progress-archived-sessions.json'),
+    shared('progress-run-cursor.txt'), `progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`,
+    // The connector's writes beside the board (connect-transaction.ts): fixed names whatever the board is called.
+    `progress-report.ps1.${DEAD_PID}.${TEMP_HEX}.tmp`, `progress-report.sh.${DEAD_PID}.${TEMP_HEX}.tmp`, `progress-hook.mjs.${DEAD_PID}.${TEMP_HEX}.tmp`,
+  ]
+  const own = [`progress-questions-retired-${proofHash}.json`, 'progress-seen.json', 'progress-window.json', 'progress-archived-sessions.json',
+    'progress-archive-2026-11.md', 'progress-journal-2026-12.md', 'progress-run-cursor.txt', `progress-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`,
+    'progress-report.ps1', 'progress-report.sh', 'progress-hook.mjs', 'progress-page-state.json', `progress-page-state-done-${'d'.repeat(64)}.json`]
+  for (const name of temps) expired(join(f.data, name), 'synthetic crashed write')
+  for (const name of own) expired(join(f.data, name), name.includes('-retired-') ? proofText('retired') : `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), temps.map(() => ['TEMP_LEFTOVER', 'moved']))
+  for (const name of temps) assert.equal(existsSync(join(f.data, name)), false, `${name} is moved aside`)
+  assert.equal(readFileSync(join(f.data, own[0]), 'utf8'), proofText('retired'))
+  keptAside(f, own.slice(1))
+})
+
+test('doctor --fix for progress.md moves nothing of boards beside it named progress.tmp, progress.tmp-sprint-1 or progress.tmp-december.board-tmp, nor a crashed write of a progress.tmp.md (#2648)', t => {
+  const f = fixture(t)
+  const time = tempTime()
+  const names = ['progress.tmp', 'progress.tmp-sprint-1', 'progress.tmp-december.board-tmp', 'progress.tmp-journal-2026-12.md', 'progress.tmp.md.agent-board-lock',
+    'progress.tmp-archive.pending', 'progress.tmp-run-cursor.txt', `progress.tmp-questions.json.${DEAD_PID}.${time}.board-tmp`, `progress.tmp.md.${DEAD_PID}.${TEMP_UUID}.tmp`,
+    'progress-questions.json.tmp-a', 'progress-questions.json.tmp-a-questions.json', `progress-questions.json.tmp-a-questions.json.torn-${Date.now() - 3600000}-${DEAD_PID}`]
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  keptAside(f, names)
+})
+
+test('doctor --fix for a progress file named progress, with no extension, moves its own crashed write and nothing of progress.tmp, progress.tmp-sprint-1, progress.123.tmp or progress.md beside it (#2648)', t => {
+  const f = fixture(t, { name: 'progress' })
+  const names = ['progress.tmp', 'progress.tmp-sprint-1', 'progress.123.tmp', 'progress.md']
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const crashed = join(f.data, `progress.${DEAD_PID}.${TEMP_UUID}.tmp`)
+  expired(crashed, 'synthetic crashed write')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']])
+  assert.equal(existsSync(crashed), false)
+  keptAside(f, names)
+})
+
+test('doctor --fix for board.md moves old temporary writes of the folder\'s files that every board names the same: the page-state receipt, progress-report and progress-hook.mjs (#2648)', t => {
+  const f = fixture(t, { name: 'board.md' })
+  const temps = [`progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`, `progress-report.ps1.${DEAD_PID}.${TEMP_HEX}.tmp`,
+    `progress-report.sh.${DEAD_PID}.${TEMP_HEX}.tmp`, `progress-hook.mjs.${DEAD_PID}.${TEMP_HEX}.tmp`]
+  for (const name of temps) expired(join(f.data, name), 'synthetic crashed write')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), temps.map(() => ['TEMP_LEFTOVER', 'moved']))
+  for (const name of temps) assert.equal(existsSync(join(f.data, name)), false, `${name} is moved aside`)
+})
+
+// The remote merge script writes `.progress-` and 8 random characters `.tmp` in the board's folder, whatever the board is
+// called (remote-reporter/merge.py), so it is the folder's leftover beside a board of any name.
+test('doctor --fix moves an old temporary write of the remote merge script, .progress- and eight characters .tmp, beside a board of any name (#2648)', t => {
+  for (const name of ['.progress.md', 'progress.md', 'board.md']) {
+    const f = fixture(t, { name })
+    const crashed = join(f.data, '.progress-abc12_xy.tmp')
+    expired(crashed, 'synthetic crashed write')
+    const result = fixJson(f.doctor('--fix', '--json'), 0)
+    assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']], name)
+    assert.equal(existsSync(crashed), false, name)
+  }
+})
+
+test('doctor --fix for progress.md moves no file that only looks like a temporary write of a folder file: .progress-abc.tmp, .progress-abc12_xy.tmp.bak, progress-report.sh.tmp, progress-hook.mjs.123.tmp (#2648)', t => {
+  const f = fixture(t)
+  const names = ['.progress-abc.tmp', '.progress-abc12_xy.tmp.bak', 'progress-report.sh.tmp', 'progress-hook.mjs.123.tmp']
+  for (const name of names) expired(join(f.data, name), `synthetic ${name}\n`)
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.ok(result.checks.every(check => check.code !== 'TEMP_LEFTOVER'), JSON.stringify(result.checks.filter(check => check.code === 'TEMP_LEFTOVER')))
+  assert.deepEqual(result.repairs.planned, [])
+  keptAside(f, names)
+})
+
+// A folder file has a fixed name, so the progress file, whose name the person picks, may be spelled like a temporary write of
+// one. The progress file is never a leftover; its own crashed write still is.
+test('doctor --fix never moves the progress file itself when its name reads like a temporary write of a folder file, and still moves its own crashed write (#2648)', t => {
+  for (const name of [`progress-page-state-done-${'c'.repeat(64)}.json.tmp-${TEMP_UUID}-0`, `progress-report.sh.${DEAD_PID}.${TEMP_HEX}.tmp`,
+    `progress-hook.mjs.${DEAD_PID}.${TEMP_HEX}.tmp`, '.progress-abc12_xy.tmp']) {
+    const f = fixture(t, { name })
+    utimesSync(f.progress, old, old)
+    const crashed = `${f.progress}.${DEAD_PID}.${TEMP_UUID}.tmp`
+    expired(crashed, 'synthetic crashed write')
+    const result = fixJson(f.doctor('--fix', '--json'), 0)
+    assert.deepEqual(result.repairs.results.map(entry => [entry.code, entry.status]), [['TEMP_LEFTOVER', 'moved']], name)
+    assert.equal(existsSync(crashed), false, name)
+    assert.equal(readFileSync(f.progress, 'utf8'), '## synthetic\n', name)
+    assert.deepEqual(asides(f.progress), [], name)
   }
 })
 
@@ -1345,7 +1559,7 @@ test('--fix moves old temp leftovers aside and leaves a fresh one', t => {
 
 test('--fix leaves a temp file whose writer is alive, whatever its age', t => {
   const f = fixture(t)
-  const live = `${f.progress}.${process.pid}-00000000-0000-4000-8000-000000000000.tmp`
+  const live = `${f.progress}.${process.pid}.00000000-0000-4000-8000-000000000000.tmp`
   const dead = `${f.progress}.${2 ** 31 - 1}.aaa.board-tmp`
   expired(live, 'live writer')
   expired(dead, 'crashed writer')
@@ -1470,7 +1684,7 @@ test('--fix output holds no home path, token or session id', t => {
       throw Object.assign(new Error('denied ' + file + ' ${session} ${token}'), { code: 'EACCES' })
     }`)
     expired(f.lock, owner(2 ** 31 - 1))
-    const temp = join(f.data, `progress.${session}.${token}.board-tmp`)
+    const temp = join(f.data, `progress-questions.json.tmp-${session}-${token}-1`)
     expired(temp, 'old temporary bytes')
     const result = f.doctor('--fix', ...args)
     assert.equal(result.status, 1, result.stderr)
@@ -1682,7 +1896,8 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
   assert.match(line, /Codex setup is incomplete/)
   assert.match(line, /agent-board setup --agent codex/)
   assert.match(line, /Cursor's hooks hit a snag 2 times, last 20 minutes ago/)
-  assert.match(line, /Nothing was lost/)
+  // The line also says a report did not reach the board, so it no longer says nothing was lost.
+  assert.doesNotMatch(line, /Nothing was lost/)
   assert.match(line, /nothing to do/)
   assert.match(line, /Grok Build found no board running once, last 20 minutes ago/)
   assert.match(line, /run agent-board to open the board again/)
@@ -1742,6 +1957,70 @@ test('plain doctor reads a timed-out wait, hold or hand-over hook as a message t
   assert.doesNotMatch(line, /(?:Grok Build|Codex) could not report/)
   assert.match(line, /send again any message the board shows as not delivered: agent-board/)
   assert.match(text, /agent-board setup --agent cursor/)
+})
+
+// A board's events saved for replay are held to 300. Doctor counts them from the pending folder through its own reader, names the
+// board's queue when it is filling, and says from the count alone that an event that comes in while it is full is dropped; only a logged refusal says reports were
+// lost (#2622).
+const queueEntry = index => JSON.stringify({ version: 1, progress: '/synthetic/progress.md', mode: '--codex-event', agent: 'codex', session: 'synthetic-session', now: '2026-12-01T00:00:00Z', at: 1000 + index, isBoardPrompt: false, isPrompt: false, payload: { session_id: 'synthetic-session', hook_event_name: 'Stop', turn_id: 'turn-1' } })
+const queueFiles = (count, extra = {}) => {
+  const queued = Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(1000 + index).padStart(15, '0')}-queued-${index}.json`, queueEntry(index)]))
+  return { queued, files: { ...queued, ...extra } }
+}
+const queueDoctor = async (count, extra) => {
+  const { queued, files } = queueFiles(count, extra)
+  const { text } = await plainDoctor(files, async () => ({ installed: true }), { fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: dir => basename(dir) === 'pending' ? Object.keys(queued) : [] } })
+  noInternals(text)
+  return text
+}
+test('doctor reports a filling queue and a full queue with its reason (#2622)', async () => {
+  // A few queued events are an ordinary busy moment: nothing to say.
+  assert.doesNotMatch(await queueDoctor(3), /queue/i)
+  // From 240 the queue is filling, and doctor names it and its depth.
+  const filling = await queueDoctor(240)
+  assert.match(filling, /filling: 240 of 300/)
+  assert.doesNotMatch(filling, /is dropped/)
+  // At 300 it is full, and an event that comes in is dropped: no refusal has to have been seen.
+  const full = await queueDoctor(300)
+  assert.match(full, /queue/i)
+  assert.match(full, /full/i)
+  assert.match(full, /is dropped/)
+  // The count alone cannot show that a report was lost: only a logged refusal says so.
+  assert.doesNotMatch(full, /did not reach the board/)
+  assert.notEqual(full, filling)
+})
+
+test('doctor says a full queue drops new events, and never that nothing was lost (#2622)', async () => {
+  const text = await queueDoctor(300, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUED\n` })
+  assert.match(text, /is dropped/)
+  assert.doesNotMatch(text, /nothing was lost/i)
+  assert.doesNotMatch(text, /did not reach the board/)
+})
+
+test('doctor does not say this board dropped events when only the account\'s log holds a refusal (#2622)', async () => {
+  // Another board's writer refused an event: the log says so for the account, and this board holds 240.
+  const text = await queueDoctor(240, { 'hook-errors.log': `${minutesAgo(5)} codex REPORTER_QUEUE_FULL\n` })
+  assert.match(text, /filling: 240 of 300/)
+  assert.doesNotMatch(text, /is dropped/)
+  assert.match(text, /hook queue was full/, 'the per-agent history line is still shown')
+  assert.match(text, /did not reach the board/, 'a logged refusal is what says reports were lost')
+})
+
+// A queue entry another process removed, or one that cannot be read at that moment, is not this board's entry to count: a
+// writer that counted it would refuse an event while a place was free (#2622).
+test('a queued entry that vanished or cannot be read is not counted against the board (#2622)', async () => {
+  const [{ queuedNames }] = await loadSources('../hooks/pending-queue.ts')
+  const path = { resolve: text => text, join: (...parts) => parts.join('/') }
+  const entry = progress => JSON.stringify({ version: 1, progress })
+  for (const code of ['ENOENT', 'EPERM', 'EBUSY']) {
+    const own = Array.from({ length: 299 }, (_, index) => `${String(index).padStart(15, '0')}-own-${index}.json`)
+    const names = [...own, `${String(999).padStart(15, '0')}-gone.json`]
+    const fs = {
+      readdirSync: () => names,
+      readFileSync: file => { if (file.endsWith('-gone.json')) throw Object.assign(new Error(code), { code }); return entry('/board/a.md') },
+    }
+    assert.equal(queuedNames(fs, path, '/pending', '/board/a.md', false, 300).length, 299, code)
+  }
 })
 
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step

@@ -1,6 +1,7 @@
 // What the board page's server sends on the huge preset (#2143): the list carries one line of each item's notes, the whole
 // notes come from /api/item when the item opens, and the answers and --json stay quick. All data is made up (tests/kit).
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 import { performance } from 'node:perf_hooks'
@@ -870,4 +871,28 @@ test('a search says nothing matches once the load of a shelf it covers has faile
     await page.flush()
     assert.ok(page.visible().includes(EN.pgSearchEmpty('Zulu')), 'once its load has failed, the search says nothing matches')
   } finally { await world.close() }
+})
+
+// The board script hashes with Node's own SHA-256 (#2656): a confirm key hashes a task's whole notes on every read, and the
+// module's loop took a fifth of a warm answer on the huge preset. Question ids and confirm keys are kept in files and checked
+// against the plugin's hashes, so Node's must equal the loop's for every string, lone surrogates and long notes included.
+test('the hash the board script hands in gives every string the hash of the module\'s own loop, and short ones still come from the cache (#2656)', async () => {
+  const { sha256, useSha256 } = await import('../hooks/sha256.ts')
+  assert.equal(typeof useSha256, 'function', 'the module takes a hash from the board script')
+  let seed = 2656
+  const unit = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) % 0x10000
+  const random = Array.from({ length: 200 }, (_, n) => String.fromCharCode(...Array.from({ length: (n * 37) % 5000 }, unit)))
+  const texts = ['', 'abc', '長的筆記 · notes', '😀', '\ud800', 'x\udc00y', '😀\ud800', 'n'.repeat(4097), 'Long notes 長的筆記 '.repeat(12000), ...random]
+  const loop = texts.map(sha256)
+  let calls = 0
+  useSha256(text => { calls += 1; return createHash('sha256').update(text, 'utf8').digest('hex') })
+  assert.deepEqual(texts.map(sha256), loop)
+  assert.equal(sha256('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+  calls = 0
+  const long = texts[8]
+  sha256(long)
+  sha256(long)
+  sha256('a short key')
+  sha256('a short key')
+  assert.equal(calls, 3, 'a long text is hashed each time, a short one once')
 })

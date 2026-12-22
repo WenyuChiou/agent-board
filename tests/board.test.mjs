@@ -5136,9 +5136,11 @@ test("a background reply's result on the page appears next to its card", { timeo
       // A stopped session's question waits with its task (#185), so the reply goes from that row's box.
       const ask = snapshot.model.stopped.find(row => row.title === (agent === 'grok' ? 'Pick the cache' : 'Codex card'))
       assert.equal(ask?.send, 'send', agent)
+      let press
       const dom = await pageDom(html, snapshot.model, {
         currentBoard: () => snapshot,
         post: async request => {
+          if (request.path === '/api/act') press = request.body.press
           const response = await board.call('POST', request.path, { body: request.body })
           return { ok: response.status < 400, json: async () => response.json() }
         },
@@ -5158,6 +5160,8 @@ test("a background reply's result on the page appears next to its card", { timeo
       }
       const reply = snapshot.replies.find(one => one.key === ask.key)
       assert.ok(reply, `${agent}: the server keeps the pressed card key`)
+      assert.ok(press, `${agent}: the press has an id`)
+      assert.equal(reply.press, press, `${agent}: the result names the press it answers (#2146)`)
       assert.equal(reply.ok, !isFailing)
       await dom.redraw(snapshot.model)
       // A failure carries Send again and Copy message under its line.
@@ -14222,9 +14226,8 @@ test('the empty page gives two lines about starting a session', async () => {
     assert.deepEqual(markNames(fresh.node('board')), [])
     assert.ok(!drawn.includes(words.pgConnected), drawn)
     assert.ok(!drawn.includes(words.agentNames.claude) && !drawn.includes(words.agentNames.codex), drawn)
-    // One heading line and one instruction line.
-    assert.ok(drawn.includes(words.pgStartAny), drawn)
-    assert.deepEqual(descendants(fresh.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgStartAny])
+    // One heading line and one instruction line. This page's computer has no AI, so the line says so and gives the command (#2681).
+    assert.deepEqual(descendants(fresh.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgNoAgents])
     assert.equal(fresh.node('chips').childNodes.length, 0)
     // An agent with a delivery connection is named in the instruction.
     const joined = await pageDom(html, empty, { messaging: { connections: [{ agent: 'gemini', id: 'gemini-1', session: 'synthetic' }], messages: [] } })
@@ -14232,7 +14235,7 @@ test('the empty page gives two lines about starting a session', async () => {
     const listed = joined.node('board').textContent
     assert.deepEqual(descendants(joined.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgStartIn(words.agentNames.gemini)])
     assert.ok(listed.includes(words.pgStartIn(words.agentNames.gemini)), listed)
-    assert.ok(!listed.includes(words.pgStartAny), listed)
+    assert.ok(!listed.includes(words.pgNoAgents), listed)
   }
 })
 
@@ -17025,8 +17028,8 @@ test('the page of a grouped board draws each question once, copies an answer and
       const fresh = await pageDom(runtime.servePage(words, 'synthetic', false), empty)
       assert.equal(fresh.node('chips').childNodes.length, 0)
       assert.ok(fresh.node('board').textContent.includes(words.pgStartSession))
-      // With nothing connected the empty board names no agent and tells how to start.
-      assert.ok(fresh.node('board').textContent.includes(words.pgStartAny))
+      // With nothing connected and no AI found the empty board names no agent and tells how to start.
+      assert.ok(fresh.node('board').textContent.includes(words.pgNoAgents))
       // (The version label and the project's name on GitHub are the same in every language.)
       // The owner's tags AI, CLI and App stay as written in Chinese too (#1884): the page names no AI and marks CLI or App.
       // The setup command stays as typed in every language (#256).
@@ -18265,6 +18268,27 @@ test('Settings notifications start off, ask permission once, notify each new wai
   assert.equal(notices.length, 2)
   reloaded.node('settings-notify').click()
   assert.equal(storage.get('agent-board.notifications'), 'off')
+})
+
+test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
+  let prompts = 0
+  let grant
+  class Notification {
+    static permission = 'default'
+    static requestPermission() { prompts += 1; return new Promise(resolve => { grant = () => { this.permission = 'granted'; resolve('granted') } }) }
+  }
+  const dom = await pageDom(await sourcePage(), redesignModel(), { storage: new Map(), notification: Notification })
+  const toggle = dom.node('settings-notify')
+  toggle.click()
+  assert.equal(Boolean(toggle.disabled), false, 'a disabled button loses the focus')
+  toggle.click()
+  await dom.flush()
+  assert.equal(dom.node('settings-result').textContent, '', 'a second press says nothing while the browser still asks')
+  grant()
+  await dom.flush()
+  assert.equal(prompts, 1)
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.equal(toggle.textContent, EN.settingsOn)
 })
 
 test('Settings notifications stay off after denial or dismissal without another prompt and unavailable phone notifications are hidden', async () => {
