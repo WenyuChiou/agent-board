@@ -1267,6 +1267,8 @@ test('an English list after a colon keeps all its options, with no comma before 
     ['Pick a count:3, 5 or 7?', ['3', '5', '7']],
     ['Tests pass, pick one: merge, wait or stop?', ['merge', 'wait', 'stop']],
     ['選一個版面：A, B 還是 C？', ['A', 'B', 'C']],
+    ['Choose a layout, please: A, B or C?', ['A', 'B', 'C']],
+    ['Pick a timeout: 5 seconds, 10 seconds, or 30 seconds?', ['5 seconds', '10 seconds', '30 seconds']],
     // A colon with no words asking for a pick before it, a link or a folder keeps the pair it gave before.
     ['Status: tests pass, merge now or wait?', ['merge now', 'wait']],
     ['Status: tests pass, should we ship or wait?', ['should we ship', 'wait']],

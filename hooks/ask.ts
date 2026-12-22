@@ -196,7 +196,7 @@ const ASKS_PICK = /^(?:please\s+)?(?:pick|choose|select|which|options?|choices?)
 const isPickLead = (before: string): boolean => {
   // The colon inside a time (`10:30`), a link (`https://`) or a folder (`C:\app`) opens no list.
   const lead = /^(.*)(?:(?<!\d)[：:]|[：:](?!\d))(?![/\\])[^：:；;。]*$/s.exec(before)?.[1]
-  return lead !== undefined && ASKS_PICK.test((lead.split(/[：:；;。！？，,]|[.!?]\s/).at(-1) ?? '').trim())
+  return lead !== undefined && ASKS_PICK.test((lead.replace(/[，,]\s*please\s*$/i, '').split(/[：:；;。！？，,]|[.!?]\s/).at(-1) ?? '').trim())
 }
 // `Small, medium, large or huge?` and `A、B 還是 C？` list every option before the last one
 // (#1111). The list is the run after the last colon or full stop: items split at `、`, or at
@@ -215,7 +215,9 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
   const isSerial = items.at(-1) === ''
   if (isSerial) items.pop()
   const first = firstOption(items[0] ?? '')
-  const isFramed = first !== items[0] || isPickLead(before)
+  // Three items or a comma before `or` make a list whatever leads it; the pick words count only without them.
+  const isPlainList = isListed || items.length >= 3 || isSerial
+  const isFramed = first !== items[0] || !isPlainList && isPickLead(before)
   const isAsked = isFramed || CLAUSE_OPENING.test(first)
   // `Do you want 1 day, 12 hours or 2 days?`: after a question frame, a comma between an amount
   // with a unit and a number may sit inside one amount, as in `amountBeforeComma`. Bare numbers
@@ -226,7 +228,7 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
     items.shift()
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
-  const isList = isListed || items.length >= 3 || isSerial || isAsked
+  const isList = isPlainList || isAsked
   // A list-shaped run with a bad entry is refused whole: falling through to the pairing
   // below would salvage a shorter list from the valid remainder (#1500).
   if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS
