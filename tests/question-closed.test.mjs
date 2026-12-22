@@ -34,9 +34,12 @@ const viewOf = (m, ledger, text) => m.buildView(m.parseProgress(text), [], null,
 const options = (m, over = {}) => ({ asked: new Set(), retired: new Set(), isUnansweredMoved: false, ...over })
 
 // An answered question with a producer token: whole, with everything a short form drops.
-const answered = (m, n, days) => m.question(n, {
+// Its source names the asking session's full id, which a short form needs to keep its answer apart from a same-prefix peer's.
+const named = (m, n) => ({ ...m.question(n).source, data: JSON.stringify({ auto: { session: `syn${n}`, agent: 'codex', state: 'waiting', updated: NOW, resume: `resume-id-of-session-${n}`, dir: null, pr: null, ci: null }, steps: ['waiting'] }) })
+const answered = (m, n, days, over = {}) => m.question(n, {
   isUnresolved: false, isWaiting: false, isPresent: false, firstObserved: NOW - days * DAY, resolvedAt: NOW - (days - 1) * DAY,
   producer: token(m, n), options: ['yes', 'no'], guessed: { producer: '', subject: 'S', note: '', options: ['yes', 'no'] }, producerSources: ['{"turn":1}'],
+  source: named(m, n), ...over,
 })
 // A resolved question with no token: it leaves only when its retired proof exists.
 const plain = (m, n, days) => m.question(n, { isUnresolved: false, isWaiting: false, isPresent: false, firstObserved: NOW - days * DAY, resolvedAt: NOW - (days - 1) * DAY })
@@ -222,7 +225,7 @@ test('a torn month file stops the plan and changes nothing', async () => {
   assert.deepEqual(plan.ledger, disk.ledger)
 })
 
-test('a record with no retired proof, a copy that holds more, or a young age stays, and an unanswered record leaves only when the owner has said so', async () => {
+test('a record with no retired proof, a copy that holds more, a young age or a source with no full session id stays, and an unanswered record leaves only when the owner has said so', async () => {
   const m = await load()
   const unretired = plain(m, 1, 90)
   const richer = plain(m, 2, 90)
@@ -231,12 +234,15 @@ test('a record with no retired proof, a copy that holds more, or a young age sta
   unknown.firstObserved = 0
   const unanswered = gone(m, 5, 90)
   const kept = gone(m, 6, 90, { isArchived: true })
-  const records = [unretired, richer, young, unknown, unanswered, kept]
+  // An answered token record whose source names no full session id keeps its source until it leaves whole.
+  const unnamed = answered(m, 7, 40, { source: m.question(7).source })
+  const records = [unretired, richer, young, unknown, unanswered, kept, unnamed]
   const extra = m.held({ ...m.reopened(richer), producerSources: ['{"turn":2}'] }, 'unresolved', NOW - 7 * DAY)
   const disk = makeDisk(m, records, [...copiesOf(m, ...records), extra])
   const retired = retiredOf(m, richer, young, unknown)
   const off = planOf(m, disk, { options: options(m, { retired }) })
   assert.deepEqual(off.moved, [])
+  assert.deepEqual(off.shortened, [])
   assert.deepEqual(off.ledger.records, disk.ledger.records)
   const on = planOf(m, disk, { options: options(m, { retired, isUnansweredMoved: true }) })
   assert.deepEqual(on.moved.sort(), [unanswered.id, kept.id].sort())
