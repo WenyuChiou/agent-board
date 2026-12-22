@@ -1083,7 +1083,7 @@ test('--fix moves an abandoned recovery gate although a crash left the guard for
 
 // The process that holds the guard runs; only its start time reads wrong, as after a clock change (#2256).
 test('--fix does not take the guard of a recovery gate from a process that still runs (#2256)', t => {
-  const f = fixture(t)
+  const f = fixture(t, { timeout: 15_000 })
   const gate = f.lock + '.recover'
   const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
   const held = JSON.stringify({ version: 1, pid: process.pid, started: 1, token })

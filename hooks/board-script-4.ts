@@ -7367,7 +7367,7 @@ export const LINES = [
 "            unlinkSync14(aside);",
 "        }",
 "      }",
-"    }, isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared });",
+"    }, isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared, proof: \"gone-or-unread\" });",
 "  } catch (error) {",
 "    const state = moved === undefined ? check() : null;",
 "    if (errorCode2(error) === \"ENOENT\" && state === \"gone\" || error instanceof Error && error.message === \"LOCK_BUSY\" && state !== null)",

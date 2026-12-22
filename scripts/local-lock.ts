@@ -10,8 +10,9 @@ import type { OwnerRecord } from '../hooks/lock-state.ts'
 type Claim = { fd: number; text: string; device: number; inode: number }
 // reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
 // running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251).
-// isGoneOnly: past staleMs too, such a record is the only one a lock is taken back from (#2256).
-type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean; isGoneOnly?: boolean }
+// proof: what a lock past staleMs is taken back on, for the guard of a recovery gate (#2256). 'gone': only such a record.
+// 'gone-or-unread': also a file that holds no whole record and names no running process. Without it, isDeadOwner decides.
+type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean; proof?: 'gone' | 'gone-or-unread' }
 type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 // A process's start time in epoch ms; 'inaccessible' when its start time cannot be
 // read, null when the lookup failed or timed out.
@@ -36,6 +37,19 @@ const DENIED_RETRIES = 5
 
 const pause = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
+// Until its record is in, a new lock is an empty file, which another program may take back once it is old enough: this one
+// may have been stopped that long. A stat only, so no other program that has the file open can make it fail.
+const isStillAt = (file: string, fd: number): boolean => {
+  const own = fstatSync(fd, { bigint: true })
+  try {
+    const current = lstatSync(file, { bigint: true })
+    return current.dev === own.dev && current.ino === own.ino
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return false
+    throw error
+  }
+}
+
 const claim = (file: string, busy?: (code: string) => void): Claim | null => {
   const text = JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex') })
   let fd: number
@@ -50,7 +64,7 @@ const claim = (file: string, busy?: (code: string) => void): Claim | null => {
   try {
     writeFileSync(fd, text)
     identity = fstatSync(fd)
-    return { fd, text, device: identity.dev, inode: identity.ino }
+    if (isStillAt(file, fd)) return { fd, text, device: identity.dev, inode: identity.ino }
   } catch (error) {
     // A failed first write can still identify its descriptor; when fstat itself
     // fails, a complete random ownership token can identify the created file.
@@ -69,6 +83,10 @@ const claim = (file: string, busy?: (code: string) => void): Claim | null => {
     if (isSameFile) unlinkSync(file)
     throw error
   }
+  // Taken back before its record was in (#2256): whatever is at the path now is another program's, or nothing is.
+  closeSync(fd)
+  busy?.('EEXIST')
+  return null
 }
 
 const release = (file: string, owner: Claim): void => {
@@ -207,7 +225,13 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
   return out
 }
 
-// A complete owner record whose pid names no running process. Only ESRCH counts: EPERM is a process that runs.
+// Only ESRCH counts: EPERM is a process that runs.
+const isGonePid = (pid: number): boolean => {
+  try { process.kill(pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
+  return false
+}
+
+// A complete owner record whose pid names no running process.
 const isGoneOwner = (text: string): boolean => {
   const owner = lockRecordOf(text)
   if (
@@ -217,8 +241,13 @@ const isGoneOwner = (text: string): boolean => {
     typeof owner.token !== 'string' ||
     !/^[a-f0-9]{32}$/.test(owner.token)
   ) return false
-  try { process.kill(owner.pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
-  return false
+  return isGonePid(owner.pid)
+}
+
+// A file that holds no whole record and names no running process: its writer was killed before the record was in.
+const isUnreadGone = (text: string): boolean => {
+  const owner = lockRecordOf(text)
+  return !isOwnerRecord(owner) && (!isLockPid(owner?.pid) || isGonePid(owner.pid))
 }
 
 // A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
@@ -295,8 +324,8 @@ export const gateGuardOf = (gate: string): string => join(dirname(gate), `.${bas
 // A process killed while it held the gate leaves it behind, and no writer could then take a dead lock back (#2256).
 // A gate must never be taken from a holder that lives: paused just before it removes the dead lock, it would remove the
 // next owner's. So the proof is stricter than the lock's own: a whole record, older than staleMs, whose pid names no
-// process. Any other gate stays for doctor --fix. A guard left by a crash is cleared by the same proof, under the guard's
-// own gate, so each further file needs one more process killed at this step.
+// process. Any other gate, and one that cannot be read, stays for doctor --fix. A guard left by a crash is cleared by the
+// same proof, under the guard's own gate, so each further file needs one more process killed at this step.
 const clearAbandonedGate = (gate: string, staleMs: number): void => {
   const abandoned = (): { stat: Stats; text: string } | null => {
     try {
@@ -304,10 +333,7 @@ const clearAbandonedGate = (gate: string, staleMs: number): void => {
       if (!stat.isFile() || Date.now() - stat.mtimeMs < staleMs) return null
       const text = readFileSync(gate, 'utf8')
       return isGoneOwner(text) ? { stat, text } : null
-    } catch (error) {
-      if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return null
-      throw error
-    }
+    } catch { return null }
   }
   if (abandoned() === null) return
   let isHeld = false
@@ -316,15 +342,19 @@ const clearAbandonedGate = (gate: string, staleMs: number): void => {
       isHeld = true
       const found = abandoned()
       if (found !== null) unlinkIfUnchanged(gate, found.stat, found.text)
-    }, { waitMs: 0, staleMs, isGoneOnly: true })
+    }, { waitMs: 0, staleMs, proof: 'gone' })
   } catch (error) {
-    // Without the guard the gate stays, and the caller finds it busy.
-    if (isHeld) throw error
+    // Another program has the guard: the gate stays, and the caller finds it busy. A real failure is reported.
+    if (isHeld || !isVanishing(error) && !['LOCK_BUSY', 'LOCK_DENIED'].includes((error as Error).message)) throw error
   }
 }
 
-const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, { reclaimGone = false, isGoneOnly = false }: Bounds): void => {
+const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, { reclaimGone = false, proof }: Bounds): void => {
   const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
+  const isTakeable = (stat: Stats, text: string, timeout: number): boolean => {
+    if (isYoung(stat) || proof !== undefined) return isGoneOwner(text) || !isYoung(stat) && proof === 'gone-or-unread' && isUnreadGone(text)
+    return isDeadOwner(text, stat.mtimeMs, staleMs, startedCache, timeout)
+  }
   // Probe outside the gate so an external timeout or SIGKILL during
   // a process-start lookup never leaves an abandoned .recover file behind.
   let observed
@@ -338,7 +368,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
     if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
     throw error
   }
-  if (isYoung(observed) || isGoneOnly ? !isGoneOwner(observedText) : !isDeadOwner(observedText, observed.mtimeMs, staleMs, startedCache, timeoutMs)) return
+  if (!isTakeable(observed, observedText, timeoutMs)) return
   // A single recovery owner rereads the lock after taking this gate. A reclaimer
   // that waited for another must never act on its earlier observation.
   const gate = `${file}.recover`
@@ -360,7 +390,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
       if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
       throw error
     }
-    if (isYoung(current) || isGoneOnly ? !isGoneOwner(text) : !isDeadOwner(text, current.mtimeMs, staleMs, startedCache, 0)) return
+    if (!isTakeable(current, text, 0)) return
     // Every cooperating reclaimer holds the gate; a dead owner cannot resume its
     // release. Ordinary acquisition cannot replace the still-existing lock.
     unlinkIfUnchanged(file, current, text)
