@@ -1081,6 +1081,18 @@ test('--fix moves an abandoned recovery gate although a crash left the guard for
   assert.deepEqual([gate, f.lock, guard].filter(existsSync), [])
 })
 
+// The process that holds the guard runs; only its start time reads wrong, as after a clock change (#2256).
+test('--fix does not take the guard of a recovery gate from a process that still runs (#2256)', t => {
+  const f = fixture(t)
+  const gate = f.lock + '.recover'
+  const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
+  const held = JSON.stringify({ version: 1, pid: process.pid, started: 1, token })
+  for (const [file, text] of [[gate, owner(DEAD_PID)], [f.lock, owner(DEAD_PID)], [guard, held]]) expired(file, text)
+  const { repairs } = fixJson(f.doctor('--fix', '--json'), 1)
+  assert.equal(repairs.results.find(entry => entry.code === 'RECOVERY_GATE_STUCK')?.status, 'failed')
+  assert.deepEqual([gate, f.lock, guard].map(file => readFileSync(file, 'utf8')), [owner(DEAD_PID), owner(DEAD_PID), held])
+})
+
 test('--fix leaves a recovery gate whose owner is alive', t => {
   const f = fixture(t)
   expired(f.lock + '.recover', owner(process.pid))
