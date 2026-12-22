@@ -21,6 +21,7 @@ export const EN: Strings = {
   messagesBusy: 'Not sent: another message to this session is still waiting.',
   messagesTextRefused: 'Not sent: the text contains Agent Board\'s own message markers.',
   messagesContested: 'Not sent: two programs claim this session. Copy the text instead.',
+  messagesStopping: 'Not sent: the board is closing. Copy your text from this page before you open the board again.',
   cliSendMissingTarget: 'Provide a target agent/task and message text: agent-board --send <target> "<text>".',
   cliSendOffline: 'Not sent: no live agent session matches that target.',
   cliSendAmbiguous: (query: string): string => `Not sent: more than one live session matches "${query}":`,

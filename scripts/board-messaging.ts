@@ -520,7 +520,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         ],
       }
     },
-    act: (action: string, body: Record<string, unknown>, now: number, reports: readonly ProgressBinding[] = []) => {
+    act: (action: string, body: Record<string, unknown>, now: number, reports: readonly ProgressBinding[] = [], isStopping = false) => {
       expire(now)
       if (action === 'peer-pause') {
         messageFields(body, ['isPaused'])
@@ -544,6 +544,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         const named = peerSender(body.from)
         const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
+        // Once a non-moved stop has begun, new sends are refused before storing anything while retained ids keep answering (#2657).
+        if (isStopping && !existing) throw new Error('BOARD_STOPPING')
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
         // A closed Codex terminal window's resume connection: the card's decision (#2037).
         if (!existing && target !== undefined) checkCliResume(target, now)
@@ -620,9 +622,11 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         const sender = source === undefined ? undefined : authenticated(source, secret, now)
         const from = sender === undefined ? 'board' : address(sender.agent, sender.session)
         messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
+        const isKnown = state.messages.some(one => one.id === input.id)
+        if (isStopping && !isKnown) throw new Error('BOARD_STOPPING')
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
         let line: RouteLine | undefined, surface: string | undefined
-        if (from === 'board' && !state.messages.some(one => one.id === input.id)) {
+        if (from === 'board' && !isKnown) {
           const decision = sendDecision(String(input.target), offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
           if (!decision.canSend) {
             const code = decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'
@@ -639,7 +643,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
           }
         }
         // An agent's send made with its own connection meets the same check (#2037).
-        else if (from !== 'board' && target !== undefined && !state.messages.some(one => one.id === input.id)) checkCliResume(target, now)
+        else if (from !== 'board' && target !== undefined && !isKnown) checkCliResume(target, now)
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
         save(queued.state, now)
         // The nonce is the receiver's alone; a retried send never learns it. A message to a closed Codex terminal session says so

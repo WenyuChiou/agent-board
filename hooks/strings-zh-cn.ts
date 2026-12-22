@@ -21,6 +21,7 @@ export const ZH_CN: Strings = {
   messagesBusy: '未发送：给这个对话的另一条消息还在等待。',
   messagesTextRefused: '未发送：文字里有 Agent Board 自己的消息标记。',
   messagesContested: '未发送：有两个程序同时认领这个对话，请改用复制。',
+  messagesStopping: '未发送：看板正在关闭。请先复制这个页面上的文字，再重新打开看板。',
   cliSendMissingTarget: '请提供目标与消息内容：agent-board --send <target> "<text>"。',
   cliSendOffline: '未发送：找不到匹配的进行中代理会话。',
   cliSendAmbiguous: (query: string): string => `未发送：有不止一个进行中会话匹配“${query}”：`,
