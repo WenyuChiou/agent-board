@@ -44,7 +44,7 @@ import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
 import { pruneQuestionFiles, questionFilesLockPath } from './question-prune'
 import { runQuestionPass, type HandedOver, type HandedPass } from './question-pass'
-import { handedTurnKey, type FileMark, type QuestionPress } from '../hooks/question-handover'
+import type { FileMark, QuestionPress } from '../hooks/question-handover'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
@@ -85,7 +85,7 @@ import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../ho
 import { answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, manualDoneSeen, parseAnswered, parseSeen, seenJson, seenPath, withAnswered, withSeen } from '../hooks/view'
 import type { TaskRef, View } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
-import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, isTurnRecorded, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionScope, questionsPath, questionWords, resolvedQuestionsToRetire, resolveQuestion, runQuestionsClosed } from '../hooks/questions'
+import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, resolvedQuestionsToRetire, resolveQuestion, runQuestionsClosed } from '../hooks/questions'
 import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from '../hooks/questions'
 import { sha256, useSha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
@@ -987,14 +987,8 @@ const saveQuestions = ({ source, projects, now, isSettled, frozen, turns, answer
     const asked = current.records.find(record => record.id === resolve?.id)
     return asked?.isUnresolved && (asked.source?.text ?? asked.words) === resolve?.text ? resolveQuestion(current, asked.id, now) : current
   }, ledger)
-  // A turn that was saved first and handed over later keeps the time it was asked.
-  const askedAt = new Map((over?.handed ?? []).flatMap(one => one.captured).map(turn => [JSON.stringify(turn), turn.sourceAt ?? turn.at]))
-  const observe = (ledger: QuestionLedger, held: QuestionProofs | null): QuestionLedger => {
-    const observed = observeWriterQuestions(ledger, projects, null, answered, now, isSettled, incarnation, held ?? undefined, turns, over?.answered ?? [], frozen).ledger
-    if (askedAt.size === 0) return observed
-    const firstOf = (record: QuestionRecord): number => (record.producerSources ?? []).reduce((first, from) => Math.min(first, askedAt.get(from) ?? first), record.firstObserved)
-    return { ...observed, records: observed.records.map(record => ({ ...record, firstObserved: firstOf(record) })) }
-  }
+  const observe = (ledger: QuestionLedger, held: QuestionProofs | null): QuestionLedger =>
+    observeWriterQuestions(ledger, projects, null, answered, now, isSettled, incarnation, held ?? undefined, turns, over?.answered ?? [], frozen).ledger
   const wrote = rewrite(file, before => {
     const current = readQuestions(file, before)
     if (current === null) return null
@@ -1085,25 +1079,7 @@ const passHanded = (over: HandedOver): HandedPass | 'race' | 'fault' => {
     // Only a file that held still for a second shows that a question left the board. A time ahead of the clock counts as old.
     const isSettled = Math.abs(now - progress.mtimeMs) >= 1000 && projects.length > 0
     const turns = pending(text => redact(text, homeOrNone(), process.platform === 'win32'))
-    const seen = new Set(turns.flatMap(turn => turn.sourceRevisions ?? []))
-    const passed = new Set<PendingTurn>()
     const frozen = cutOffScopes(projects, cutOffSpans(source, isCutSettled))
-    for (const turn of over.handed.flatMap(one => one.captured)) {
-      if (over.isNamed(turn)) { passed.add(turn); continue }
-      // A cut-off block says nothing yet about its session's turns: they are handed over again until it is whole.
-      if (frozen.has(questionScope(turn.project, turn.agent, turn.id ?? ''))) continue
-      const revisions = turn.sourceRevisions ?? []
-      if (revisions.length > 0 && revisions.every(revision => seen.has(revision))) continue
-      // As in the pane, a question does not open again when its own block, written after it was asked, has moved past it.
-      const words = questionWords(turn.text)
-      const own = projects.filter(project => project.name === turn.project).flatMap(project => project.tasks).filter(({ auto }) => auto?.session === turn.id && auto?.agent === turn.agent && (auto?.updated ?? Infinity) >= (turn.sourceAt ?? turn.at) && (!auto?.resume || turn.session === undefined || auto.resume === turn.session))
-      const steps = own.flatMap(task => task.steps).filter(step => questionWords(step.text) === words || questionWords(step.text).endsWith(` — ${words}`))
-      if (steps.length > 0 && steps.every(({ status }) => status === 'done' || status === 'cancelled')) { passed.add(turn); continue }
-      for (const revision of revisions) seen.add(revision)
-      turns.push(turn)
-    }
-    // The newest asking of the same words goes first: its time counts, so an answer from before it does not close it.
-    turns.sort((a, b) => (b.sourceAt ?? b.at) - (a.sourceAt ?? a.at))
     const answered = parseAnswered(read(answeredPath(path))) ?? []
     const { questions, ledgerText } = saveQuestions({ source, projects, now, isSettled, frozen, turns, answered, proofs, over })
     if (questions === null) return read(path) === source ? 'fault' : 'race'
@@ -1113,10 +1089,7 @@ const passHanded = (over: HandedOver): HandedPass | 'race' | 'fault' => {
     return {
       // Only a settled pass retires a question that left the board, so an unsettled one leaves progress.md to the next.
       covered: { progress: isSettled || projects.length === 0 ? progress : null, ledger: read(questionsPath(path)) === ledgerText ? ledger : null, answered: answeredMark },
-      acks: over.handed.map(({ captured, resolve }) => ({
-        resolve: resolve === null ? null : { id: resolve.id, kind: isClosed(resolve) ? 'resolved' : 'changed' },
-        recorded: captured.filter(turn => passed.has(turn) || isTurnRecorded(questions, turn)).map(handedTurnKey),
-      })),
+      resolves: over.handed.map(({ resolve }) => (resolve === null ? null : { id: resolve.id, kind: isClosed(resolve) ? 'resolved' : 'changed' })),
     }
   } catch (error) {
     // Never the error itself: it could name a file of the person's.

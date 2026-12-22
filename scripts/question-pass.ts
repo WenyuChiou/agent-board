@@ -1,7 +1,6 @@
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { handedTurnKey, handoverFile, HANDOVER_MAX, parseHandover, parseReceipt, PASS_LOCK, PASS_RECEIPT, questionPassFolder, RECEIPT_SESSIONS, receiptJson, type QuestionAck, type QuestionHandover, type QuestionReceipt } from '../hooks/question-handover'
-import type { PendingTurn } from '../hooks/board'
+import { handoverFile, HANDOVER_MAX, parseHandover, parseReceipt, PASS_LOCK, PASS_RECEIPT, questionPassFolder, RECEIPT_SESSIONS, receiptJson, type QuestionAck, type QuestionHandover, type QuestionReceipt } from '../hooks/question-handover'
 import type { QuestionAnswerEvidence } from '../hooks/questions'
 import { withLocalLock } from './local-lock'
 import { patiently } from './message-store-claim'
@@ -10,15 +9,15 @@ import { patiently } from './message-store-claim'
 const HANDOVER_FRESH_MS = 15 * 60 * 1000
 const URGENT_WAIT_MS = 5000
 
-// `answered` is what every session saw in the last minutes, those served before too: the question an answer belongs to may be
-// handed over later than the answer. `isNamed` is true for a turn the receipt names: its session keeps it no longer, so it is
-// not taken in again, on top of what was asked since, when the rest of its hand-over is.
-export type HandedOver = { handed: QuestionHandover[]; answered: QuestionAnswerEvidence[]; isNamed: (turn: PendingTurn) => boolean }
-export type HandedPass = Pick<QuestionReceipt, 'covered'> & { acks: Pick<QuestionAck, 'resolve' | 'recorded'>[] }
+// `answered` is what every session saw in the last minutes, those served before too: the question an answer belongs to may
+// reach the board later than the answer.
+export type HandedOver = { handed: QuestionHandover[]; answered: QuestionAnswerEvidence[] }
+export type HandedPass = Pick<QuestionReceipt, 'covered'> & { resolves: QuestionAck['resolve'][] }
 
 const receiptAt = (folder: string): QuestionReceipt | null => { try { return parseReceipt(readFileSync(join(folder, PASS_RECEIPT), 'utf8')) } catch { return null } }
-// Only a pass that went through and saved every turn is done with: any other is made again until the hand-over is too old,
-// since its session may be gone by then.
+// Only a hand-over whose pass went through is done with: any other is taken again until it is too old, since its session may be
+// gone by then. One that the receipt no longer names is taken again too, and that changes nothing: a press or an answer acts
+// only on a question that is still open.
 const handedOver = (folder: string, receipt: QuestionReceipt | null): HandedOver => {
   const fresh = readdirSync(folder).flatMap(name => {
     try {
@@ -27,15 +26,8 @@ const handedOver = (folder: string, receipt: QuestionReceipt | null): HandedOver
       return one === null || handoverFile(one.session) !== name || Date.now() - one.at > HANDOVER_FRESH_MS ? [] : [one]
     } catch { return [] }
   }).sort((a, b) => a.at - b.at)
-  const acks = receipt?.acks ?? []
-  const isServed = ({ session, seq, captured }: QuestionHandover): boolean => acks.some(ack =>
-    ack.session === session && ack.seq === seq && ack.outcome === 'ok' && captured.every(turn => ack.recorded.includes(handedTurnKey(turn))))
-  const named = new Set(acks.flatMap(ack => ack.recorded))
-  return {
-    handed: fresh.filter(one => !isServed(one)).slice(0, RECEIPT_SESSIONS), answered: fresh.flatMap(one => one.answered),
-    // Turns of one session that name no report share one key, so for them it proves nothing.
-    isNamed: turn => (turn.sourceRevisions ?? []).length > 0 && named.has(handedTurnKey(turn)),
-  }
+  const isServed = ({ session, seq }: QuestionHandover): boolean => (receipt?.acks ?? []).some(ack => ack.session === session && ack.seq === seq && ack.outcome === 'ok')
+  return { handed: fresh.filter(one => !isServed(one)).slice(0, RECEIPT_SESSIONS), answered: fresh.flatMap(one => one.answered) }
 }
 
 // One run for the whole computer (#417): one `pass` for all that was handed over, then the receipt.
@@ -53,10 +45,9 @@ export const runQuestionPass = (path: string, isUrgent: boolean, pass: (over: Ha
         done = pass(over)
       }
       const outcome: QuestionAck['outcome'] = typeof done === 'string' ? done : 'ok'
-      const { covered, acks: made } = typeof done === 'string' ? { covered: { progress: null, ledger: null, answered: null }, acks: [] } : done
+      const { covered, resolves } = typeof done === 'string' ? { covered: { progress: null, ledger: null, answered: null }, resolves: [] } : done
       const others = (old?.acks ?? []).filter(ack => !over.handed.some(one => one.session === ack.session))
-      const acks = [...others, ...over.handed.map(({ session, seq, captured }, index) =>
-        ({ session, seq, outcome, ...(made[index] ?? { resolve: null, recorded: captured.filter(over.isNamed).map(handedTurnKey) }) }))]
+      const acks = [...others, ...over.handed.map(({ session, seq }, index) => ({ session, seq, outcome, resolve: resolves[index] ?? null }))]
       // One name for the temporary copy: the lock holder alone writes it, and a run killed here leaves one file, not many.
       const temporary = join(folder, `${PASS_RECEIPT}.tmp`)
       writeFileSync(temporary, receiptJson({ v: 1, at: Date.now(), covered, acks }), { mode: 0o600 })
