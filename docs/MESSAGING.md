@@ -435,18 +435,13 @@ issues. Messaging opens no listener beyond the existing loopback board; all LAN
 Setup installs no background receiver, with one exception: the Antigravity sidecar (below), which setup writes only on the person's yes and which Antigravity itself starts only after the person enables it. Reopen with the same command and directory. Closing the board
 disconnects its receivers; they must reconnect explicitly to the new board URL. Closing
 only the browser tab leaves the local service and receivers running. Local idle shutdown
-is 60 minutes with no page asking by default; `--idle-minutes 30` sets another time and
-`--idle-minutes 0` disables it. The board counts as in use, and does not close, while a
-delivery is under way or a message waits for a connected session to take or acknowledge it,
-including one the session took or accepted before its connection dropped and it connected
-again. A message with no error counts while the connection it went to is live (until 15
-seconds after that connection's last poll) and is neither an automatic receiver nor contested,
-so a queue an automatic receiver left behind never counts; a delivery whose connection dropped
-counts while its session has such a connection on the message's surface. A message to a hook
-mailbox or with any other error never counts, and each message counts for at most 24 hours
-from when the board first found it owed. The LAN listener's separate timeout is unchanged. Receiver traffic under
-`/api/messages/*` does not refresh either page's activity timer: polling alone never keeps
-the board open, only while such a message waits for that session.
+is 60 minutes by default: they run from the last page request, or from the last register or
+poll of a connected session if that is later, so a board does not go while a session is
+connected to it. An automatic receiver (one registered `unclaimed`, as the board's own
+are) polls whether or not anyone uses its session, so it does not count. `--idle-minutes 30` sets another time, which runs from the last page request
+only, and `--idle-minutes 0` disables it; either way a delivery under way is waited for. The
+LAN listener's separate timeout is unchanged, and receiver traffic under `/api/messages/*`
+never refreshes it.
 
 ## What the receipts mean
 

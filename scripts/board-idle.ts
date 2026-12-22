@@ -24,17 +24,6 @@ export type IdleWatch = { seen: number; at: number; hops: number }
 // again from a new reading after IDLE_RETRY_MS (setTimeout); stop: the board is idle.
 export type IdleStep = { kind: 'stay' } | { kind: 'hop'; watch: IdleWatch } | { kind: 'retry' } | { kind: 'stop' }
 
-// A message owed to a live session (messaging.owedIds) keeps an idle board at most this long from the first idle check that found
-// it owed (#2624): a session that keeps polling while its message never settles (a turn that never ends, an ACK that never comes)
-// cannot keep the page server up for good, and a new message has its own allowance, whatever an older one used up.
-export const AWAITED_CAP_MS = 24 * 60 * 60 * 1000
-// One idle check: when each message owed now was first found owed, and whether any of them is still within its allowance. The server
-// keeps the map in memory only; an id the check no longer finds owed is dropped, so it starts at zero if it is owed again.
-export const owedAllowance = (first: ReadonlyMap<string, number>, now: number, owed: readonly string[]): { first: Map<string, number>; isOwed: boolean } => {
-  const next = new Map(owed.map(id => [id, first.get(id) ?? now] as const))
-  return { first: next, isOwed: [...next.values()].some(at => now - at < AWAITED_CAP_MS) }
-}
-
 export const idleStep = (watch: IdleWatch | null, now: number, lastSeen: number, isBusy: boolean, idleMs: number): IdleStep => {
   if (idleMs <= 0 || isBusy || now - lastSeen <= idleMs) return { kind: 'stay' }
   // A first stale reading, or one after a request that still left the board stale: a new chain from here.

@@ -425,6 +425,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
     if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
   }
+  // In memory only. An automatic receiver polls whether or not anyone uses its session, so it does not count (#2624).
+  let sessionSeen = 0
+  const noteSession = (one: Live, now: number): void => { if (one.keepsQueued !== true) sessionSeen = now }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
     if (!one || typeof secret !== 'string' || !same(one.secret, secret) || one.expires <= now) throw new Error('CONNECTOR_NOT_CONNECTED')
@@ -480,22 +483,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const to = address(agent, session)
       return state.messages.some(one => one.to === to && !isFinished(one))
     },
-    // The ids of the messages owed to a live session (the page server's idle exit, #2624), read from memory only. A message with no
-    // error (queued, claimed or accepted) can be taken or answered only by its own target connection, so it counts while that
-    // connection is live, uncontested and not an automatic receiver: a queue an automatic receiver left points at a connection that is
-    // gone, and never counts. A delivery whose connection dropped (DISCONNECTED, accepted or uncertain) can still be accepted or
-    // acknowledged by its session's next connection: it counts while the session has a live, uncontested connection that is not an
-    // automatic receiver, on the message's surface (any, when it names none; an automatic receiver's dropped delivery names its own).
-    // Every other error (APPROVAL_TIMEOUT, DELIVERY_UNCERTAIN), a hook mailbox's message (#1432) and a finished one never count.
-    owedIds: (now: number): string[] => {
-      const isServing = (one: Live | undefined): one is Live => one !== undefined && one.expires > now && one.keepsQueued !== true && one.contested !== true
-      const serving = [...connections.values()].filter(isServing)
-      const isOwed = (one: Message): boolean => one.error === ''
-        ? isServing(connections.get(one.target))
-        : one.error === 'DISCONNECTED' && (one.status === 'accepted' || one.status === 'uncertain')
-          && serving.some(live => address(live.agent, live.session) === one.to && (one.surface === undefined || one.surface === live.surface))
-      return state.messages.filter(one => !isMailboxTarget(one.target) && !isFinished(one) && isOwed(one)).map(one => one.id)
-    },
+    // When an ordinary session last registered or polled, 0 before any did (the page server's idle exit, #2624).
+    sessionSeen: (): number => sessionSeen,
     close: (): void => {
       if (isClosed) return
       // Quiesce every store method before releasing the lifetime claim.
@@ -630,6 +619,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // Its id goes on the list in this save, before the connection exists: a save that fails leaves no connection (#2634).
         if (one.keepsQueued === true) save(withReceiver(rebindMessages(state, one, id => connections.has(id)), one.id, true), now)
         connections.set(one.id, one)
+        noteSession(one, now)
         return { ...one, leaseMs: LEASE_MS }
       }
       if (action === 'send') {
@@ -733,6 +723,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
       connections.set(one.id, next)
+      noteSession(one, now)
       return { messages: claimed.messages.map(message => ({ ...message, prompt: deliveryText(message) })), leaseMs: LEASE_MS, contested: one.contested === true }
     },
   }

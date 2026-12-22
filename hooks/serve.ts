@@ -227,7 +227,8 @@ export const sendKey = (target: AgentTarget): string => `${target.agent}:${targe
 // The card whose reply is being sent, kept beside the session's key: a session's other open question is not handed over by it (#1296).
 export const cardSendKey = (cardKey: string): string => `card:${cardKey}`
 
-// A page server given no --idle-minutes closes after this long with no page asking (#2624); `--idle-minutes 0` is the way to never close.
+// A page server given no --idle-minutes closes after this long with no page asking and no session connected (#2624);
+// `--idle-minutes 0` is the way to never close.
 export const DEFAULT_IDLE_MINUTES = 60
 
 export const idleTimeout = (value: string | undefined): number => {
