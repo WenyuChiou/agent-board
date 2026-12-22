@@ -1087,25 +1087,22 @@ const passHanded = (over: HandedOver): HandedPass | 'race' | 'fault' => {
     const turns = pending(text => redact(text, homeOrNone(), process.platform === 'win32'))
     const seen = new Set(turns.flatMap(turn => turn.sourceRevisions ?? []))
     const passed = new Set<PendingTurn>()
-    const askedOf = (turn: PendingTurn): number => turn.sourceAt ?? turn.at
     const frozen = cutOffScopes(projects, cutOffSpans(source, isCutSettled))
     for (const turn of over.handed.flatMap(one => one.captured)) {
       // A cut-off block says nothing yet about its session's turns: they are handed over again until it is whole.
       if (frozen.has(questionScope(turn.project, turn.agent, turn.id ?? ''))) continue
       const revisions = turn.sourceRevisions ?? []
       if (revisions.length > 0 && revisions.every(revision => seen.has(revision))) continue
-      // As in the pane, a turn whose own block already moved past that question does not open it again. A block written before
-      // the question was asked cannot have done that.
+      // As in the pane, a question does not open again when its own block, written after it was asked, has moved past it.
       const words = questionWords(turn.text)
-      const own = projects.filter(project => project.name === turn.project).flatMap(project => project.tasks).filter(({ auto }) => auto?.session === turn.id && auto?.agent === turn.agent && (auto?.updated ?? Infinity) >= askedOf(turn) && (!auto?.resume || turn.session === undefined || auto.resume === turn.session))
+      const own = projects.filter(project => project.name === turn.project).flatMap(project => project.tasks).filter(({ auto }) => auto?.session === turn.id && auto?.agent === turn.agent && (auto?.updated ?? Infinity) >= (turn.sourceAt ?? turn.at) && (!auto?.resume || turn.session === undefined || auto.resume === turn.session))
       const steps = own.flatMap(task => task.steps).filter(step => questionWords(step.text) === words || questionWords(step.text).endsWith(` — ${words}`))
       if (steps.length > 0 && steps.every(({ status }) => status === 'done' || status === 'cancelled')) { passed.add(turn); continue }
       for (const revision of revisions) seen.add(revision)
       turns.push(turn)
     }
-    // Askings of the same words become one question that carries the first one's time: the newest goes first, so an answer
-    // given before it was asked again does not close it. Across passes the last one read counts, as in the pane (#2702).
-    turns.sort((a, b) => askedOf(b) - askedOf(a))
+    // The newest asking of the same words goes first: its time counts, so an answer from before it does not close it.
+    turns.sort((a, b) => (b.sourceAt ?? b.at) - (a.sourceAt ?? a.at))
     const answered = parseAnswered(read(answeredPath(path))) ?? []
     const { questions, ledgerText } = saveQuestions({ source, projects, now, isSettled, frozen, turns, answered, proofs, over })
     if (questions === null) return read(path) === source ? 'fault' : 'race'
