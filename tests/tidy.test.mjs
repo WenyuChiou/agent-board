@@ -959,7 +959,9 @@ test('queued captures land without a restart once --fix moves the abandoned ques
     assert.equal(exited.status, 0)
     const dead = JSON.stringify({ version: 1, pid: exited.pid, started: Date.now() - 120_000, token: '0'.repeat(32) })
     writeAt(lock, dead, Date.now() - 120_000)
-    writeAt(gate, dead, Date.now() - 120_000)
+    // A gate with no readable owner is one a writer never clears by itself (#2256); doctor --fix moves it.
+    const unreadable = '\0'.repeat(92)
+    writeAt(gate, unreadable, Date.now() - 120_000)
     const reply = await server.call('GET', '/api/board')
     assert.equal(reply.status, 200, reply.body)
     await new Promise(done => setTimeout(done, 400))
@@ -977,7 +979,7 @@ test('queued captures land without a restart once --fix moves the abandoned ques
     assert.equal(existsSync(gate), false, 'the gate is moved aside')
     const asides = readdirSync(w.dir).filter(name => name.startsWith(`${basename(gate)}.doctor-`) && name.endsWith('.aside'))
     assert.equal(asides.length, 1)
-    assert.equal(readFileSync(join(w.dir, asides[0]), 'utf8'), dead)
+    assert.equal(readFileSync(join(w.dir, asides[0]), 'utf8'), unreadable)
   } finally {
     await server?.stop().catch(() => undefined)
     w.cleanup()

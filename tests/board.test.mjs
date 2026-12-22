@@ -5095,9 +5095,11 @@ test("a background reply's result on the page appears next to its card", { timeo
       // A stopped session's question waits with its task (#185), so the reply goes from that row's box.
       const ask = snapshot.model.stopped.find(row => row.title === (agent === 'grok' ? 'Pick the cache' : 'Codex card'))
       assert.equal(ask?.send, 'send', agent)
+      let press
       const dom = await pageDom(html, snapshot.model, {
         currentBoard: () => snapshot,
         post: async request => {
+          if (request.path === '/api/act') press = request.body.press
           const response = await board.call('POST', request.path, { body: request.body })
           return { ok: response.status < 400, json: async () => response.json() }
         },
@@ -5117,6 +5119,8 @@ test("a background reply's result on the page appears next to its card", { timeo
       }
       const reply = snapshot.replies.find(one => one.key === ask.key)
       assert.ok(reply, `${agent}: the server keeps the pressed card key`)
+      assert.ok(press, `${agent}: the press has an id`)
+      assert.equal(reply.press, press, `${agent}: the result names the press it answers (#2146)`)
       assert.equal(reply.ok, !isFailing)
       await dom.redraw(snapshot.model)
       // A failure carries Send again and Copy message under its line.
@@ -18221,6 +18225,27 @@ test('Settings notifications start off, ask permission once, notify each new wai
   assert.equal(notices.length, 2)
   reloaded.node('settings-notify').click()
   assert.equal(storage.get('agent-board.notifications'), 'off')
+})
+
+test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
+  let prompts = 0
+  let grant
+  class Notification {
+    static permission = 'default'
+    static requestPermission() { prompts += 1; return new Promise(resolve => { grant = () => { this.permission = 'granted'; resolve('granted') } }) }
+  }
+  const dom = await pageDom(await sourcePage(), redesignModel(), { storage: new Map(), notification: Notification })
+  const toggle = dom.node('settings-notify')
+  toggle.click()
+  assert.equal(Boolean(toggle.disabled), false, 'a disabled button loses the focus')
+  toggle.click()
+  await dom.flush()
+  assert.equal(dom.node('settings-result').textContent, '', 'a second press says nothing while the browser still asks')
+  grant()
+  await dom.flush()
+  assert.equal(prompts, 1)
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.equal(toggle.textContent, EN.settingsOn)
 })
 
 test('Settings notifications stay off after denial or dismissal without another prompt and unavailable phone notifications are hidden', async () => {

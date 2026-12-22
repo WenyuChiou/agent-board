@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { isLockPid, isOwnerRecord, LOCAL_LOCK_STALE_MS, lockRecordOf } from '../hooks/lock-state.ts'
 import type { OwnerRecord } from '../hooks/lock-state.ts'
@@ -10,7 +10,9 @@ import type { OwnerRecord } from '../hooks/lock-state.ts'
 type Claim = { fd: number; text: string; device: number; inode: number }
 // reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
 // running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251).
-type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean }
+// proof: what a lock past staleMs is taken back on, for the guard of a recovery gate (#2256). 'gone': only such a record.
+// 'gone-or-unread': also a file that holds no whole record and names no running process. Without it, isDeadOwner decides.
+type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean; proof?: 'gone' | 'gone-or-unread' }
 type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 // A process's start time in epoch ms; 'inaccessible' when its start time cannot be
 // read, null when the lookup failed or timed out.
@@ -35,6 +37,19 @@ const DENIED_RETRIES = 5
 
 const pause = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
+// Until its record is in, a new lock is an empty file, which another program may take back once it is old enough: this one
+// may have been stopped that long. A stat only, so no other program that has the file open can make it fail.
+const isStillAt = (file: string, fd: number): boolean => {
+  const own = fstatSync(fd, { bigint: true })
+  try {
+    const current = lstatSync(file, { bigint: true })
+    return current.dev === own.dev && current.ino === own.ino
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return false
+    throw error
+  }
+}
+
 const claim = (file: string, busy?: (code: string) => void): Claim | null => {
   const text = JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex') })
   let fd: number
@@ -49,7 +64,7 @@ const claim = (file: string, busy?: (code: string) => void): Claim | null => {
   try {
     writeFileSync(fd, text)
     identity = fstatSync(fd)
-    return { fd, text, device: identity.dev, inode: identity.ino }
+    if (isStillAt(file, fd)) return { fd, text, device: identity.dev, inode: identity.ino }
   } catch (error) {
     // A failed first write can still identify its descriptor; when fstat itself
     // fails, a complete random ownership token can identify the created file.
@@ -68,6 +83,10 @@ const claim = (file: string, busy?: (code: string) => void): Claim | null => {
     if (isSameFile) unlinkSync(file)
     throw error
   }
+  // Taken back before its record was in (#2256): whatever is at the path now is another program's, or nothing is.
+  closeSync(fd)
+  busy?.('EEXIST')
+  return null
 }
 
 const release = (file: string, owner: Claim): void => {
@@ -206,7 +225,13 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
   return out
 }
 
-// A complete owner record whose pid names no running process. Only ESRCH counts: EPERM is a process that runs.
+// Only ESRCH counts: EPERM is a process that runs.
+const isGonePid = (pid: number): boolean => {
+  try { process.kill(pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
+  return false
+}
+
+// A complete owner record whose pid names no running process.
 const isGoneOwner = (text: string): boolean => {
   const owner = lockRecordOf(text)
   if (
@@ -216,8 +241,13 @@ const isGoneOwner = (text: string): boolean => {
     typeof owner.token !== 'string' ||
     !/^[a-f0-9]{32}$/.test(owner.token)
   ) return false
-  try { process.kill(owner.pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
-  return false
+  return isGonePid(owner.pid)
+}
+
+// A file that holds no whole record and names no running process: its writer was killed before the record was in.
+const isUnreadGone = (text: string): boolean => {
+  const owner = lockRecordOf(text)
+  return !isOwnerRecord(owner) && (!isLockPid(owner?.pid) || isGonePid(owner.pid))
 }
 
 // A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
@@ -288,9 +318,49 @@ const unlinkIfUnchanged = (file: string, judged: Stats, text: string): void => {
   unlinkSync(file)
 }
 
-const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, reclaimGone = false): void => {
+// The lock an abandoned recovery gate is taken away under: by a writer here, and by doctor --fix, a released one too.
+export const gateGuardOf = (gate: string): string => join(dirname(gate), `.${basename(gate)}.doctor-lock`)
+
+// A process killed while it held the gate leaves it behind, and no writer could then take a dead lock back (#2256).
+// A gate must never be taken from a holder that lives: paused just before it removes the dead lock, it would remove the
+// next owner's. So the proof is stricter than the lock's own: a whole record, older than staleMs, whose pid names no
+// process. Any other gate, and one that cannot be read, stays for doctor --fix. A guard left by a crash is cleared by the
+// same proof, under the guard's own gate, so each further file needs one more process killed at this step.
+// Returned: what failed, when the guard could not be taken or let go or the gate not removed. It stops nothing here: the
+// next try may work, and the caller reports it if the gate is still in the way when its wait is over. A gate that is gone
+// meanwhile and one that cannot be read are no failure: the lock is busy. Nor is a guard that is held, but it does not undo
+// `earlier`, what the last try met at this gate: where no file can be removed, the guard held is the one that try left.
+const clearAbandonedGate = (gate: string, staleMs: number, earlier: unknown): unknown => {
+  const abandoned = (): string | null => {
+    try {
+      const stat = lstatSync(gate)
+      if (!stat.isFile() || Date.now() - stat.mtimeMs < staleMs) return null
+      const text = readFileSync(gate, 'utf8')
+      return isGoneOwner(text) ? text : null
+    } catch { return null }
+  }
+  if (abandoned() === null) return undefined
+  try {
+    // Read twice under the guard, as unlinkIfUnchanged does for the lock: the same random token is the same claim.
+    withLocalLock(gateGuardOf(gate), () => {
+      const text = abandoned()
+      if (text !== null && abandoned() === text) unlinkSync(gate)
+    }, { waitMs: 0, staleMs, proof: 'gone' })
+  } catch (error) {
+    if ((error as Error).message === 'LOCK_BUSY') return earlier
+    if ((error as { code?: string }).code !== 'ENOENT') return error
+  }
+  return undefined
+}
+
+// Returned: what kept an abandoned gate in the way (clearAbandonedGate), if anything failed there.
+const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, { reclaimGone = false, proof }: Bounds, earlier: unknown): unknown => {
   const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
-  // Probe outside the non-recoverable gate so an external timeout or SIGKILL during
+  const isTakeable = (stat: Stats, text: string, timeout: number): boolean => {
+    if (isYoung(stat) || proof !== undefined) return isGoneOwner(text) || !isYoung(stat) && proof === 'gone-or-unread' && isUnreadGone(text)
+    return isDeadOwner(text, stat.mtimeMs, staleMs, startedCache, timeout)
+  }
+  // Probe outside the gate so an external timeout or SIGKILL during
   // a process-start lookup never leaves an abandoned .recover file behind.
   let observed
   try { observed = lstatSync(file) } catch (error) {
@@ -303,13 +373,16 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
     if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
     throw error
   }
-  if (isYoung(observed) ? !isGoneOwner(observedText) : !isDeadOwner(observedText, observed.mtimeMs, staleMs, startedCache, timeoutMs)) return
+  if (!isTakeable(observed, observedText, timeoutMs)) return
   // A single recovery owner rereads the lock after taking this gate. A reclaimer
-  // that waited for another must never act on its earlier observation. A crashed
-  // recovery gate is deliberately retained: age cannot prove it safe to replace.
+  // that waited for another must never act on its earlier observation.
   const gate = `${file}.recover`
-  const owner = claim(gate)
-  if (owner === null) return
+  let owner = claim(gate), failure: unknown
+  if (owner === null) {
+    failure = clearAbandonedGate(gate, staleMs, earlier)
+    owner = claim(gate)
+  }
+  if (owner === null) return failure
   try {
     let current
     try { current = lstatSync(file) } catch (error) {
@@ -322,7 +395,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
       if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
       throw error
     }
-    if (isYoung(current) ? !isGoneOwner(text) : !isDeadOwner(text, current.mtimeMs, staleMs, startedCache, 0)) return
+    if (!isTakeable(current, text, 0)) return
     // Every cooperating reclaimer holds the gate; a dead owner cannot resume its
     // release. Ordinary acquisition cannot replace the still-existing lock.
     unlinkIfUnchanged(file, current, text)
@@ -343,11 +416,12 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
   let owner: Claim | null = null
   let lastCode = ''
   let absent = 0
+  let failure: unknown
   const busy = (code: string): void => { lastCode = code }
   for (;;) {
     owner = claim(file, busy)
     if (owner !== null) break
-    if (!bounds.isRecoveryDisabled) recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds.reclaimGone === true)
+    if (!bounds.isRecoveryDisabled) failure = recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds, failure)
     owner = claim(file, busy)
     if (owner !== null) break
     if (performance.now() - started >= waitMs) {
@@ -368,7 +442,7 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
           throw error
         }
       }
-      throw new Error('LOCK_BUSY')
+      throw failure ?? new Error('LOCK_BUSY')
     }
     pause(Math.max(0, Math.min(10, waitMs - (performance.now() - started))))
   }

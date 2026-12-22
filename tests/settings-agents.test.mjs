@@ -658,6 +658,19 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   assert.equal(dom.requests.filter(one => one.path === '/api/agents').length, 3)
 })
 
+test('Settings opens with the AIs, and each switch stands in a row with its name and its state in words (#2683)', () => {
+  for (const words of [EN, ZH_TW, ZH_CN]) {
+    for (const isLan of [false, true]) {
+      const html = settingsPanel(words, 'en', isLan)
+      assert.match(/<section[^>]*>/.exec(html)[0], /id="settings-agents"/)
+      const rows = [...html.matchAll(/<section class="settings-row"[^>]*><h3>([^<]*)<\/h3><button type="button" class="settings-switch"[^>]* role="switch" aria-checked="(true|false)" aria-label="([^"]*)">([^<]*)<\/button><\/section>/g)].map(found => found.slice(1))
+      const row = (name, isOn) => [name, String(isOn), name, isOn ? words.settingsOn : words.settingsOff]
+      const local = [row(words.settingsApprovals, true), row(words.settingsVersionCheck, true)]
+      assert.deepEqual(rows, [row(words.settingsNotifications, false), ...(isLan ? [] : local)])
+    }
+  }
+})
+
 test('Settings keeps phone agent rows read only and uses wrapping lists with 48 pixel controls at 375 pixels', async () => {
   for (const words of [EN, ZH_TW, ZH_CN]) {
     const html = settingsPanel(words, 'en', true)
