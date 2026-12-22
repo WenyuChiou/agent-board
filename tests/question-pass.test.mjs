@@ -17,11 +17,10 @@ const loader = registerHooks({
     return nextResolve(specifier, context)
   },
 })
-let q, peekInbox, emptyMirror, parseProgress, sha256, EN, handover
+let q, peekInbox, parseProgress, sha256, EN, handover
 try {
   q = await import('../hooks/questions.ts')
   ;({ peekInbox } = await import('../hooks/board.ts'))
-  ;({ emptyMirror } = await import('../hooks/mirror.ts'))
   ;({ parseProgress } = await import('../hooks/parse.ts'))
   ;({ sha256 } = await import('../hooks/sha256.ts'))
   ;({ EN } = await import('../hooks/strings-en.ts'))
@@ -35,17 +34,15 @@ const PEER = 'bbbbbbbb-1111-4222-8333-444444444444'
 const CURSOR = 'cccccccc-1111-4222-8333-444444444444'
 const CODEX = 'dddddddd-1111-4222-8333-444444444444'
 
-// A session's list with one step that waits on the person.
-const listOf = (session, words) => ({
-  ...emptyMirror(session, 'Synthetic', NOW - MINUTE, '/work/Synthetic'), title: 'Synthetic list',
-  tasks: [{ id: '1', subject: words, status: 'pending', activeForm: '', waiting: 'you', why: null, ask: null, options: [], command: null, link: null, blocked: null, blockedBy: [], questionRevision: '1' }],
-})
 const report = (at, session, answer) => ({ name: `cursor-turn-${at}-synthetic.json`, body: JSON.stringify({ session_id: session, cwd: '/work/Synthetic', last_assistant_message: answer }) })
 const turnsOf = (...files) => peekInbox(files.map(file => ({ ...file, at: file.at ?? NOW - MINUTE })), () => '', text => text, EN)
+// A question turn as a session saved it when it took the turn out of the inbox, and the name a receipt gives it.
+const savedTurn = (session, words, at = NOW - 4 * MINUTE) => turnsOf(report(at, session, words))[0]
+const keyOf = turn => sha256(JSON.stringify([turn.id, turn.sourceRevisions]))
 const answerBy = (turn, at) => ({ agent: turn.agent, id: turn.id, session: turn.session, event: 'turn', at })
 const askedBy = (turn, incarnation = 'seed') => q.observeQuestions(q.emptyQuestions(), [], null, [], NOW - 10 * MINUTE, false, incarnation, undefined, [turn]).ledger
-const block = (step, state = 'waiting') => `## Synthetic
-<!-- auto session=${CODEX.slice(0, 8)} agent=codex resume=${CODEX} state=${state} updated=${new Date(NOW - 2 * MINUTE).toISOString()} -->
+const block = (step, state = 'waiting', updated = NOW - 2 * MINUTE) => `## Synthetic
+<!-- auto session=${CODEX.slice(0, 8)} agent=codex resume=${CODEX} state=${state} updated=${new Date(updated).toISOString()} -->
 ### Synthetic block
 ${step}
 <!-- /auto session=${CODEX.slice(0, 8)} -->
@@ -100,7 +97,7 @@ syncBuiltinESMExports()
     hand: (session, seq, more = {}) => {
       mkdirSync(folder, { recursive: true })
       const file = join(folder, `in-${session}.json`)
-      writeFileSync(file, JSON.stringify({ v: 1, session, seq, at: NOW - 1000, isSettled: false, mine: null, pending: [], captured: [], answered: [], resolve: null, ...more }))
+      writeFileSync(file, JSON.stringify({ v: 1, session, seq, at: NOW - 1000, captured: [], answered: [], resolve: null, ...more }))
       return file
     },
     pass: (options = {}) => {
@@ -140,7 +137,7 @@ syncBuiltinESMExports()
 }
 const OK = { word: 'ok\n', status: 0 }
 
-test('a pass over a ledger over 5 MiB saves a session\'s own new question and settles the one its hand-over says was answered', () => inHome(home => {
+test('a pass over a ledger over 5 MiB saves a session\'s new question and settles the one its hand-over says was answered', () => inHome(home => {
   const [turn] = turnsOf(report(NOW - 10 * MINUTE, CURSOR, 'Shall I rename the synthetic folder?'))
   const asked = askedBy(turn)
   const closed = Array.from({ length: 1400 }, (_, n) => {
@@ -153,21 +150,24 @@ test('a pass over a ledger over 5 MiB saves a session\'s own new question and se
   })
   home.write('progress-questions.json', q.compactQuestionsJson({ ...asked, next: 1500, records: [...asked.records, ...closed] }))
   assert.ok(statSync(home.ledgerFile).size > 5 * 1024 * 1024)
-  const file = home.hand(OWN, 1, { mine: listOf(OWN, 'Which synthetic colour?'), answered: [answerBy(turn, NOW - 5 * MINUTE)] })
+  const asking = savedTurn(OWN, 'Which synthetic colour?')
+  const file = home.hand(OWN, 1, { captured: [asking], answered: [answerBy(turn, NOW - 5 * MINUTE)] })
+  const progress = home.write('progress.md', QUIET)
+  utimesSync(progress, new Date(NOW - 500), new Date(NOW - 500))
 
   assert.deepEqual(home.pass(), OK)
   const ledger = home.ledger()
   assert.equal(ledger.records.length, 1402)
   const [own] = home.records('Which synthetic colour?')
   assert.equal(own.isUnresolved, true)
-  assert.equal(own.source.kind, 'own')
+  assert.equal(own.firstObserved, asking.sourceAt)
   assert.equal(ledger.records.find(record => record.id === asked.records[0].id).isUnresolved, false)
   // Both are kept beside the ledger too: the new question as open, the answered one as closed.
   const kept = home.copies().map(name => JSON.parse(readFileSync(join(home.dir, name), 'utf8')))
   assert.deepEqual(kept.map(copy => [copy.record.id, copy.disposition]).sort(), [[own.id, 'unresolved'], [asked.records[0].id, 'resolved']].sort())
-  assert.deepEqual(home.ack(OWN), { seq: 1, outcome: 'ok', resolve: null, recorded: [] })
+  assert.deepEqual(home.ack(OWN), { seq: 1, outcome: 'ok', resolve: null, recorded: [keyOf(asking)] })
   assert.ok(existsSync(file), 'the pass leaves the hand-over to its session')
-  // Its session had not seen progress.md hold still, so no question was retired and the file is not done with.
+  // progress.md had not held still for a second, so no question was retired and the file is not done with.
   assert.deepEqual(home.covered(), { progress: null, ledger: markOf(home.ledgerFile), answered: null })
 }))
 
@@ -178,7 +178,7 @@ for (const [place, fault] of Object.entries(STOP)) {
     const start = home => {
       home.write('progress.md', block('- [?] Blue or green?'))
       home.write('progress-questions.json', q.compactQuestionsJson(askedBy(turn)))
-      home.hand(OWN, 1, { mine: listOf(OWN, 'Which synthetic colour?'), answered: [answerBy(turn, NOW - 5 * MINUTE)] })
+      home.hand(OWN, 1, { captured: [savedTurn(OWN, 'Which synthetic colour?')], answered: [answerBy(turn, NOW - 5 * MINUTE)] })
     }
     let whole
     await inHome(home => {
@@ -206,7 +206,7 @@ test('a hand-over given twice resolves once, and one cut short is skipped and re
   const { id, words } = start.records[0]
   home.write('progress-questions.json', q.compactQuestionsJson(start))
   home.hand(OWN, 1, { resolve: { id, text: words } })
-  const cut = home.hand(PEER, 1, { mine: listOf(PEER, 'Which synthetic shape?') })
+  const cut = home.hand(PEER, 1, { captured: [savedTurn(PEER, 'Which synthetic shape?')] })
   const whole = readFileSync(cut, 'utf8')
   writeFileSync(cut, whole.slice(0, whole.length - 40))
 
@@ -242,7 +242,7 @@ test('a second pass leaves at once while the first holds the lock, an urgent one
       await new Promise(resolve => setTimeout(resolve, 5))
     }
   }
-  home.hand(OWN, 1, { mine: listOf(OWN, 'Which synthetic colour?') })
+  home.hand(OWN, 1, { captured: [savedTurn(OWN, 'Which synthetic colour?')] })
   try {
     const first = home.launch({ name: 'first', fault: `let isPaused = false
 fs.openSync = (file, flags, ...rest) => {
@@ -258,7 +258,7 @@ fs.openSync = (file, flags, ...rest) => {
   return open(file, flags, ...rest)
 }` })
     await until(paused, first)
-    home.hand(PEER, 1, { mine: listOf(PEER, 'Which synthetic shape?') })
+    home.hand(PEER, 1, { captured: [savedTurn(PEER, 'Which synthetic shape?')] })
     assert.deepEqual(home.pass(), { word: 'busy\n', status: 0 })
     assert.equal(existsSync(home.ledgerFile), false)
     assert.equal(first.isClosed, false)
@@ -282,12 +282,41 @@ fs.openSync = (file, flags, ...rest) => {
 test('a ledger of an unknown version is left as it is, byte for byte', () => inHome(home => {
   const text = `${JSON.stringify({ version: 2, next: 1, records: [], legacy: {}, note: 'a later version' }, null, 3)}\n`
   home.write('progress-questions.json', text)
-  home.hand(OWN, 1, { mine: listOf(OWN, 'Which synthetic colour?') })
+  home.hand(OWN, 1, { captured: [savedTurn(OWN, 'Which synthetic colour?')] })
   assert.deepEqual(home.pass(), { word: 'fault\n', status: 1 })
   assert.equal(home.ledgerText(), text)
   assert.deepEqual(home.copies(), [])
   assert.equal(home.ack(OWN).outcome, 'fault')
 }))
+
+test('a ledger cut short is put aside as the page does it, and the copies beside it bring its questions back', () => inHome(home => {
+  home.hand(PEER, 1, { captured: [savedTurn(PEER, 'Which synthetic shape?', NOW - 9 * MINUTE)] })
+  assert.deepEqual(home.pass(), OK)
+  const cut = home.ledgerText().slice(0, -40)
+  home.write('progress-questions.json', cut)
+  home.hand(OWN, 1, { captured: [savedTurn(OWN, 'Which synthetic colour?')] })
+  assert.deepEqual(home.pass(), OK)
+  assert.deepEqual(['Which synthetic shape?', 'Which synthetic colour?'].map(words => home.records(words).map(record => record.isUnresolved)), [[true], [true]])
+  const aside = readdirSync(home.dir).filter(name => name.startsWith('progress-questions.json.torn-'))
+  assert.deepEqual(aside.map(name => readFileSync(join(home.dir, name), 'utf8')), [cut])
+}))
+
+for (const [when, isTogether] of [['in an earlier pass', false], ['in the same pass', true]]) {
+  test(`an answer one session handed over ${when} closes the question another session hands over`, () => inHome(home => {
+    const asking = savedTurn(CURSOR, 'Shall I rename the synthetic folder?', NOW - 10 * MINUTE)
+    home.hand(PEER, 1, { answered: [answerBy(asking, NOW - 5 * MINUTE)] })
+    if (!isTogether) {
+      assert.deepEqual(home.pass(), OK)
+      assert.equal(home.ack(PEER).outcome, 'ok')
+    }
+    home.hand(OWN, 1, { captured: [asking] })
+    assert.deepEqual(home.pass(), OK)
+    assert.deepEqual(home.records(asking.text).map(record => record.isUnresolved), [false])
+    assert.deepEqual(home.ack(OWN).recorded, [keyOf(asking)])
+    const kept = home.copies().map(name => JSON.parse(readFileSync(join(home.dir, name), 'utf8')).disposition)
+    assert.ok(kept.includes('resolved'), kept.join())
+  }))
+}
 
 test('a question that asks again in the same words after it was answered is a new open question', () => inHome(home => {
   const words = 'Shall I rename the synthetic folder?'
@@ -315,26 +344,52 @@ test('a press resolves only an open question that still reads as it did, and a h
   const late = home.hand(PEER, 1, { at: NOW - 16 * MINUTE, resolve: { id, text: words } })
   const left = [CURSOR, CODEX].map(session => home.hand(session, 1, { at: NOW - 1500 * MINUTE }))
   for (const [index, minutes] of [1430, 1450].entries()) utimesSync(left[index], new Date(NOW - minutes * MINUTE), new Date(NOW - minutes * MINUTE))
+  // Only a hand-over is ever removed: any other file in the folder stays.
+  const others = ['in-notes.txt', 'in-.json', 'other.json'].map(name => join(home.folder, name))
+  for (const file of others) { writeFileSync(file, 'synthetic'); utimesSync(file, new Date(NOW - 1450 * MINUTE), new Date(NOW - 1450 * MINUTE)) }
   assert.deepEqual(home.pass(), OK)
-  assert.deepEqual([late, ...left].map(file => existsSync(file)), [true, true, false])
+  assert.deepEqual([late, ...left, ...others].map(file => existsSync(file)), [true, true, false, true, true, true])
   assert.deepEqual(home.records(words).map(record => record.isUnresolved), [true])
   assert.deepEqual(home.ack(OWN).resolve, { id, kind: 'changed' })
   assert.equal(home.ack(PEER), undefined)
 }))
 
-test('a turn handed over after its own block answered it does not come back as an open question', () => inHome(home => {
+for (const [when, rename] of [
+  ['just before it is taken', `const day = file => /in-[^\\\\/]+\\.json$/.test(String(file))
+fs.renameSync = (from, to) => { if (day(from)) fs.copyFileSync(FRESH, from); return rename(from, to) }`],
+  ['just after it is taken', `const day = file => /in-[^\\\\/]+\\.json$/.test(String(file))
+fs.renameSync = (from, to) => { rename(from, to); if (day(from)) fs.copyFileSync(FRESH, from) }`],
+]) {
+  test(`a new hand-over written over a day-old one ${when} is used, not removed`, () => inHome(home => {
+    const file = home.hand(OWN, 2, { captured: [savedTurn(OWN, 'Which synthetic colour?')] })
+    const fresh = join(home.dir, 'fresh.json')
+    writeFileSync(fresh, readFileSync(file))
+    home.hand(OWN, 1, { at: NOW - 1500 * MINUTE })
+    utimesSync(file, new Date(NOW - 1450 * MINUTE), new Date(NOW - 1450 * MINUTE))
+    assert.deepEqual(home.pass({ fault: rename.replace('FRESH', JSON.stringify(fresh)) }), OK)
+    assert.equal(home.ack(OWN)?.seq, 2)
+    assert.deepEqual(home.records('Which synthetic colour?').map(record => record.isUnresolved), [true])
+    assert.equal(readFileSync(file, 'utf8'), readFileSync(fresh, 'utf8'))
+  }))
+}
+
+test('a turn its own block moved past is named and not opened again, and one asked after that block was written is', () => inHome(home => {
   const words = 'Blue or green?'
-  const turn = { ...turnsOf(report(NOW - 10 * MINUTE, CODEX, words))[0], agent: 'codex', id: CODEX.slice(0, 8) }
+  const askedAt = at => ({ ...savedTurn(CODEX, words, at), agent: 'codex', id: CODEX.slice(0, 8) })
+  const [before, after] = [askedAt(NOW - 10 * MINUTE), askedAt(NOW - MINUTE)]
+  const open = () => (existsSync(home.ledgerFile) ? home.records(words) : []).filter(record => record.isUnresolved).length
   home.write('progress.md', block(`- [x] ${words}\n- [~] Go on`, 'working'))
-  home.hand(OWN, 1, { pending: [turn], captured: [turn] })
+  home.hand(OWN, 1, { captured: [before] })
   assert.deepEqual(home.pass(), OK)
-  assert.equal(home.ack(OWN).outcome, 'ok')
-  assert.deepEqual(existsSync(home.ledgerFile) ? home.records(words).filter(record => record.isUnresolved) : [], [])
+  assert.deepEqual([open(), home.ack(OWN)], [0, { seq: 1, outcome: 'ok', resolve: null, recorded: [keyOf(before)] }])
+  home.hand(OWN, 2, { captured: [before, after] })
+  assert.deepEqual(home.pass(), OK)
+  assert.deepEqual([open(), home.ack(OWN).recorded], [1, [keyOf(before), keyOf(after)]])
 }))
 
 test('the pass makes the ledger the pane\'s own order of steps makes from the same inputs', () => inHome(home => {
   // One of each: a block's question answered in its block, one resolved by a press, one answered by a later turn, a saved
-  // turn handed over late, a turn still in the inbox, and the session's own new question.
+  // turn handed over late, and a turn still in the inbox.
   const token = step => `- [${step}] Blue or green?\n<!-- question=${sha256('synthetic')}:1 -->`
   const [answered] = turnsOf(report(NOW - 30 * MINUTE, CURSOR, 'Shall I rename the synthetic folder?'))
   const [pressed] = turnsOf(report(NOW - 29 * MINUTE, PEER, 'Shall I keep the synthetic log?'))
@@ -343,29 +398,28 @@ test('the pass makes the ledger the pane\'s own order of steps makes from the sa
   const asked = parseProgress(block(token('?')))
   const start = q.observeQuestions(q.emptyQuestions(), asked, null, [], NOW - 25 * MINUTE, true, 'seed', undefined, [answered, pressed]).ledger
   const source = block(token('x'), 'working')
-  const mine = listOf(OWN, 'Which synthetic colour?')
   const press = start.records.find(record => record.words === 'Shall I keep the synthetic log?')
   const evidence = [answerBy(answered, NOW - 20 * MINUTE)]
   home.write('progress.md', source)
   home.write('progress-questions.json', q.compactQuestionsJson(start))
   const inbox = statSync(home.report(waiting)).mtimeMs
-  home.hand(OWN, 1, { isSettled: true, mine, captured: [saved], answered: evidence, resolve: { id: press.id, text: press.source.text } })
+  home.hand(OWN, 1, { captured: [saved], answered: evidence, resolve: { id: press.id, text: press.source.text } })
   assert.deepEqual(home.pass(), OK)
   const made = home.ledger()
 
   // register.tsx passQuestions, step by step.
-  const incarnation = made.records.find(record => record.words === 'Which synthetic colour?').incarnation
+  const incarnation = made.records.find(record => record.words === 'Which synthetic month?').incarnation
   const projects = parseProgress(source)
   const turns = [...turnsOf({ ...waiting, at: inbox }), saved]
   const savedAt = JSON.stringify(saved)
   const observe = (ledger, proofs) => {
-    const seen = q.observeQuestions(ledger, projects, mine, [], NOW, true, incarnation, proofs, turns, evidence).ledger
+    const seen = q.observeQuestions(ledger, projects, null, [], NOW, true, incarnation, proofs, turns, evidence).ledger
     return { ...seen, records: seen.records.map(record => record.producerSources?.includes(savedAt) ? { ...record, firstObserved: Math.min(record.firstObserved, saved.sourceAt) } : record) }
   }
   const baseline = q.resolveQuestion(start, press.id, NOW)
   const first = observe(baseline, { retired: [], consumed: [] })
   const copies = q.copiesToKeep(start, first, []).map(copy => ({ version: 1, ...copy }))
-  const retired = q.identitiesToRetire(start, first, q.resolvedQuestionsToRetire(baseline, projects, mine, turns)).map(id => sha256(id))
+  const retired = q.identitiesToRetire(start, first, q.resolvedQuestionsToRetire(baseline, projects, null, turns)).map(id => sha256(id))
   const expected = observe(q.resolveQuestion(q.withCaptures(start, copies), press.id, NOW), { retired, consumed: [] })
   // The folder's listing decides where new questions go in the list, so both are read in the order of their ids.
   const inOrder = ledger => ({ ...ledger, records: [...ledger.records].sort((a, b) => (a.id < b.id ? -1 : 1)) })
@@ -373,30 +427,30 @@ test('the pass makes the ledger the pane\'s own order of steps makes from the sa
   assert.deepEqual(home.records('Which synthetic month?').map(record => record.firstObserved), [saved.sourceAt])
   assert.deepEqual(made.records.filter(record => !record.isUnresolved).map(record => record.words).sort(), ['Blue or green?', 'Shall I keep the synthetic log?', 'Shall I rename the synthetic folder?'])
   assert.deepEqual(readdirSync(home.dir).filter(name => /-questions-retired-/.test(name)).sort(), retired.map(hash => `progress-questions-retired-${hash}.json`).sort())
-  assert.deepEqual(home.ack(OWN).recorded, [sha256(JSON.stringify([saved.id, saved.sourceRevisions]))])
+  assert.deepEqual(home.ack(OWN).recorded, [keyOf(saved)])
   assert.deepEqual(home.covered(), { progress: markOf(join(home.dir, 'progress.md')), ledger: markOf(home.ledgerFile), answered: null })
 }))
 
 test('a hand-over or a receipt that is not wholly known is not read', () => {
   assert.ok(handover, 'hooks/question-handover.ts')
   const [turn] = turnsOf(report(NOW, CURSOR, 'Which synthetic month?'))
-  const good = { v: 1, session: OWN, seq: 1, at: NOW, isSettled: false, mine: listOf(OWN, 'Which synthetic colour?'), pending: [turn], captured: [turn], answered: [answerBy(turn, NOW)], resolve: { id: `question:${'a'.repeat(64)}:1`, text: 'Which?' } }
+  const good = { v: 1, session: OWN, seq: 1, at: NOW, captured: [turn], answered: [answerBy(turn, NOW)], resolve: { id: `question:${'a'.repeat(64)}:1`, text: 'Which?' } }
   assert.deepEqual(handover.parseHandover(handover.handoverJson(good)), good)
   const bad = [
-    { v: 2 }, { seq: 1.5 }, { at: -1 }, { at: '1' }, { isSettled: 1 }, { mine: {} }, { mine: { ...good.mine, project: 7 } }, { mine: { ...good.mine, tasks: [{ id: 1 }] } },
-    { pending: {} }, { captured: [{ ...turn, text: null }] }, { captured: [{ ...turn, sourceRevisions: ['x'] }] }, { answered: [{ ...answerBy(turn, NOW), event: 'end' }] }, { resolve: { id: 'question:1', text: 'Which?' } }, { resolve: undefined },
+    { v: 2 }, { seq: 1.5 }, { at: -1 }, { at: '1' },
+    { captured: {} }, { captured: [{ ...turn, text: null }] }, { captured: [{ ...turn, id: undefined }] }, { captured: [{ ...turn, isQuestion: false }] }, { captured: [{ ...turn, sourceRevisions: ['x'] }] }, { answered: [{ ...answerBy(turn, NOW), event: 'end' }] }, { answered: [{ ...answerBy(turn, NOW), event: ['turn'] }] }, { resolve: { id: 'question:1', text: 'Which?' } }, { resolve: undefined },
     ...['', '..', 'a/b', 'a\\b', '__proto__', 'x'.repeat(200), 'a:b'].map(session => ({ session })),
   ]
   for (const one of bad) assert.equal(handover.parseHandover(JSON.stringify({ ...good, ...one })), null, JSON.stringify(one).slice(0, 80))
   assert.equal(handover.parseHandover(JSON.stringify(good).slice(0, -1)), null)
-  assert.equal(handover.parseHandover(JSON.stringify({ ...good, mine: null, pending: [{ ...turn, fullText: 'x'.repeat(1024 * 1024) }] })), null)
+  assert.equal(handover.parseHandover(JSON.stringify({ ...good, captured: [{ ...turn, fullText: 'x'.repeat(1024 * 1024) }] })), null)
   // Over the bound a session leaves out its newest turns, never an answer or a press.
-  const small = handover.parseHandover(handover.handoverJson({ ...good, pending: [{ ...turn, at: NOW + 1, fullText: 'x'.repeat(1024 * 1024) }, turn] }))
+  const small = handover.parseHandover(handover.handoverJson({ ...good, captured: [{ ...turn, at: NOW + 1, fullText: 'x'.repeat(1024 * 1024) }, turn] }))
   assert.deepEqual(small, good)
 
   const receipt = { v: 1, at: NOW, covered: { progress: { size: 1, mtimeMs: 2.5 }, ledger: null, answered: null }, acks: { [OWN]: { seq: 1, outcome: 'ok', resolve: { id: good.resolve.id, kind: 'changed' }, recorded: ['a'.repeat(64)] } } }
   assert.deepEqual(handover.parseReceipt(handover.receiptJson(receipt)), receipt)
-  for (const one of [{ v: 2 }, { covered: null }, { acks: [] }, { acks: { [OWN]: { ...receipt.acks[OWN], outcome: 'done' } } }, { acks: { '../x': receipt.acks[OWN] } }]) assert.equal(handover.parseReceipt(JSON.stringify({ ...receipt, ...one })), null)
+  for (const one of [{ v: 2 }, { covered: null }, { acks: [] }, { acks: { [OWN]: { ...receipt.acks[OWN], outcome: 'done' } } }, { acks: { [OWN]: { ...receipt.acks[OWN], outcome: ['ok'] } } }, { acks: { '../x': receipt.acks[OWN] } }]) assert.equal(handover.parseReceipt(JSON.stringify({ ...receipt, ...one })), null)
   // The newest 32 sessions, and never 64 KB.
   const many = Object.fromEntries(Array.from({ length: 40 }, (_, n) => [`s${n}`, { ...receipt.acks[OWN], recorded: Array(50).fill('a'.repeat(64)) }]))
   const text = handover.receiptJson({ ...receipt, acks: many })
