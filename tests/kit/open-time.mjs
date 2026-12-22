@@ -5,8 +5,10 @@
 // With --terminal, the command's stdout is a terminal, as when a person runs it (G2 in #2190): its first line is then
 // the Opening line #2141 prints before the board is started or reached; piped, it is the address the board gives.
 // With --companions [files] (#417), the home also holds the question ledger and the small files beside it of a used one, 14,000
-// by default (tests/kit/heavy-companions.mjs), and one more line gives the time of a plain `--json` read of the board, with
-// and without those files, cold (the first read of a world) and warm.
+// by default (tests/kit/heavy-companions.mjs). The board, progress.md, is the same text with and without them (it holds the
+// blocks that ask the ledger's open questions), so what differs is those files alone: "without" is that board with no ledger
+// and none of the files beside it. The open times are printed for both, and one more line gives the time of a plain `--json`
+// read of the board, with and without the files, cold (the first read of a world) and warm.
 //   node tests/kit/open-time.mjs --preset heavy|huge [--runs 5] [--terminal] [--companions [files]]
 import { spawn } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
@@ -15,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { makeWorld } from '../e2e/lib/world.mjs'
 import { serve } from '../e2e/lib/surfaces.mjs'
 import { heavyProgress } from './heavy-progress.mjs'
-import { HOME, writeCompanions } from './heavy-companions.mjs'
+import { companionMinimum, HOME, heavyCompanions, writeCompanions } from './heavy-companions.mjs'
 import { standIn } from './open-count.mjs'
 import { browserPath, readInBrowser } from './page-measure.mjs'
 
@@ -44,11 +46,12 @@ const timedRun = (world, opened, isTerminal = false) => new Promise((done, faile
   })
 })
 
-// A world holding the preset's board, and the companion files of a used home when `companions` is a number of files.
-const homeOf = async (preset, companions) => {
+// A world holding the preset's board; with `made` (heavy-companions.mjs), that home's board, and its ledger and companion
+// files unless `hasFiles` is false.
+const homeOf = async (preset, { made, hasFiles = true } = {}) => {
   const world = makeWorld()
   try {
-    if (companions) await writeCompanions(world, preset, { files: companions })
+    if (made) await writeCompanions(world, preset, { made, boardOnly: !hasFiles })
     else writeFileSync(world.path, heavyProgress(preset, { now: world.now }))
     return world
   } catch (error) {
@@ -73,8 +76,8 @@ const jsonRead = world => new Promise((done, failed) => {
     done({ ms: Math.round(since(began)), questions: JSON.parse(out).counts.questions })
   })
 })
-export const jsonTimes = async (preset, { companions = 0 } = {}) => {
-  const world = await homeOf(preset, companions)
+export const jsonTimes = async (preset, options = {}) => {
+  const world = await homeOf(preset, options)
   try {
     const cold = await jsonRead(world)
     const warm = await jsonRead(world)
@@ -82,8 +85,8 @@ export const jsonTimes = async (preset, { companions = 0 } = {}) => {
   } finally { await world.close() }
 }
 
-export const openTimes = async (preset, { isDrawn = Boolean(browserPath()), isTerminal = false, companions = 0 } = {}) => {
-  const world = await homeOf(preset, companions)
+export const openTimes = async (preset, { isDrawn = Boolean(browserPath()), isTerminal = false, made, hasFiles = true } = {}) => {
+  const world = await homeOf(preset, { made, hasFiles })
   try {
     const opened = standIn(world)
     const draw = async (times, url) => {
@@ -109,24 +112,44 @@ const argument = name => {
   return at < 0 ? undefined : process.argv[at + 1]
 }
 
+// The number of companion files from the arguments: 0 without --companions, 14,000 for the flag alone, else the number given,
+// which must be a whole number of at least what the preset's board needs. Anything else is refused, never taken for 14,000.
+export const companionsOf = (args, preset) => {
+  const at = args.indexOf('--companions')
+  if (at < 0) return 0
+  const given = args[at + 1]
+  if (given === undefined || given.startsWith('--')) return HOME.files
+  if (!/^[1-9]\d*$/.test(given) || Number(given) < companionMinimum(preset)) throw new Error(`--companions is a whole number of at least ${companionMinimum(preset)} files for the ${preset} preset, or no number for ${HOME.files} (got "${given}")`)
+  return Number(given)
+}
+
+const printed = (title, rows) => `${title}: ${['cold', 'warm'].flatMap(kind => Object.keys(rows[0][kind]).map(key => `${kind}_${snake(key)}=${median(rows.map(one => one[kind][key]))}`)).join(' ')}\n`
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const preset = argument('--preset') ?? 'huge'
   const runs = Number(argument('--runs') ?? 5)
   const isTerminal = process.argv.includes('--terminal')
-  const flag = process.argv.indexOf('--companions')
-  const companions = flag < 0 ? 0 : Number(process.argv[flag + 1]?.startsWith('--') ? undefined : process.argv[flag + 1] ?? HOME.files) || HOME.files
-  const all = []
-  for (let n = 0; n < runs; n++) all.push(await openTimes(preset, { isTerminal, companions }))
-  const line = ['cold', 'warm'].flatMap(kind => Object.keys(all[0][kind]).map(key => `${kind}_${snake(key)}=${median(all.map(one => one[kind][key]))}`))
-  process.stdout.write(`kit ${preset}${isTerminal ? ' terminal' : ''}${companions ? ` companions=${companions}` : ''} median of ${runs}: ${line.join(' ')}
-`)
-  if (companions) {
-    const reads = { without: [], with: [] }
+  const companions = companionsOf(process.argv, preset)
+  const label = `kit ${preset}${isTerminal ? ' terminal' : ''}`
+  if (!companions) {
+    const all = []
+    for (let n = 0; n < runs; n++) all.push(await openTimes(preset, { isTerminal }))
+    process.stdout.write(printed(`${label} median of ${runs}`, all))
+  } else {
+    // One made-up home for the whole run: the same progress.md text in every world.
+    const made = heavyCompanions(preset, { files: companions, now: Date.now() })
+    const withFiles = [], withoutFiles = [], reads = { without: [], with: [] }
     for (let n = 0; n < runs; n++) {
-      reads.without.push(await jsonTimes(preset))
-      reads.with.push(await jsonTimes(preset, { companions }))
+      withFiles.push(await openTimes(preset, { isTerminal, made }))
+      withoutFiles.push(await openTimes(preset, { isTerminal, made, hasFiles: false }))
+    }
+    process.stdout.write(printed(`${label} with ${companions} companion files, median of ${runs}`, withFiles))
+    process.stdout.write(printed(`${label} same progress.md, no ledger and no companion files, median of ${runs}`, withoutFiles))
+    for (let n = 0; n < runs; n++) {
+      reads.without.push(await jsonTimes(preset, { made, hasFiles: false }))
+      reads.with.push(await jsonTimes(preset, { made }))
     }
     const shown = ['without', 'with'].flatMap(kind => ['cold', 'warm'].map(time => `${kind}_${time}_ms=${median(reads[kind].map(one => one[time]))}`))
-    process.stdout.write(`kit ${preset} json companions=${companions} median of ${runs}: ${shown.join(' ')}\n`)
+    process.stdout.write(`${label} --json, same progress.md, with and without the ${companions} companion files, median of ${runs}: ${shown.join(' ')}\n`)
   }
 }
