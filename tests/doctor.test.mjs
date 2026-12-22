@@ -1081,16 +1081,20 @@ test('--fix moves an abandoned recovery gate although a crash left the guard for
   assert.deepEqual([gate, f.lock, guard].filter(existsSync), [])
 })
 
-// The process that holds the guard runs; only its start time reads wrong, as after a clock change (#2256).
+// The process that holds the guard runs: its start time reads wrong, as after a clock change, or it belongs to someone else (#2256).
 test('--fix does not take the guard of a recovery gate from a process that still runs (#2256)', t => {
-  const f = fixture(t, { timeout: 15_000 })
-  const gate = f.lock + '.recover'
-  const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
-  const held = JSON.stringify({ version: 1, pid: process.pid, started: 1, token })
-  for (const [file, text] of [[gate, owner(DEAD_PID)], [f.lock, owner(DEAD_PID)], [guard, held]]) expired(file, text)
-  const { repairs } = fixJson(f.doctor('--fix', '--json'), 1)
-  assert.equal(repairs.results.find(entry => entry.code === 'RECOVERY_GATE_STUCK')?.status, 'failed')
-  assert.deepEqual([gate, f.lock, guard].map(file => readFileSync(file, 'utf8')), [owner(DEAD_PID), owner(DEAD_PID), held])
+  const refused = `{ const kill = process.kill.bind(process)
+    process.kill = (pid, signal) => { if (pid === ${process.pid}) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return kill(pid, signal) } }`
+  for (const testSource of ['', refused]) {
+    const f = fixture(t, { timeout: 15_000, testSource })
+    const gate = f.lock + '.recover'
+    const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
+    const held = JSON.stringify({ version: 1, pid: process.pid, started: 1, token })
+    for (const [file, text] of [[gate, owner(DEAD_PID)], [f.lock, owner(DEAD_PID)], [guard, held]]) expired(file, text)
+    const { repairs } = fixJson(f.doctor('--fix', '--json'), 1)
+    assert.equal(repairs.results.find(entry => entry.code === 'RECOVERY_GATE_STUCK')?.status, 'failed')
+    assert.deepEqual([gate, f.lock, guard].map(file => readFileSync(file, 'utf8')), [owner(DEAD_PID), owner(DEAD_PID), held])
+  }
 })
 
 test('--fix leaves a recovery gate whose owner is alive', t => {
