@@ -5715,13 +5715,12 @@ const PAGE_SCRIPT = String.raw`
     var nextOn = !isApprovalsOff && !isApprovalsLocked;
     approvalsToggle.setAttribute('aria-checked', String(nextOn));
     approvalsToggle.textContent = w(nextOn ? 'settingsOn' : 'settingsOff');
-    approvalsToggle.disabled = isApprovalsLocked || isApprovalsSwitching || isUnreachable;
+    approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
   }
   if (approvalsToggle) approvalsToggle.addEventListener('click', function () {
     if (isApprovalsLocked || isApprovalsSwitching) return;
     var nextEnabled = isApprovalsOff;
     isApprovalsSwitching = true;
-    approvalsToggle.disabled = true;
     call('/api/approvals/switch', { enabled: nextEnabled }).then(function (data) {
       if (!data.ok) { settingsSay(data.note || w('approvalSwitchFailed'), true); return; }
       approvalsSwitchShown({ isOff: Boolean(data.isOff), isLockdown: false });
@@ -5729,7 +5728,6 @@ const PAGE_SCRIPT = String.raw`
       refresh(true);
     }, function () { settingsSay(w('approvalSwitchFailed'), true); }).finally(function () {
       isApprovalsSwitching = false;
-      approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
     });
   });
   // The daily check for a new version (#1819): its own switch, drawn from what the board says.
@@ -5741,12 +5739,11 @@ const PAGE_SCRIPT = String.raw`
     if (!versionToggle) return;
     versionToggle.setAttribute('aria-checked', String(!isVersionOff));
     versionToggle.textContent = w(isVersionOff ? 'settingsOff' : 'settingsOn');
-    versionToggle.disabled = isVersionSwitching || isUnreachable;
+    versionToggle.disabled = isUnreachable;
   }
   if (versionToggle) versionToggle.addEventListener('click', function () {
     if (isVersionSwitching) return;
     isVersionSwitching = true;
-    versionToggle.disabled = true;
     call('/api/version-check/switch', { enabled: isVersionOff }).then(function (data) {
       // A 200 whose body could not be read has no isOff: the page does not know what was switched, so it says it failed.
       if (!data.ok || typeof data.isOff !== 'boolean') { settingsSay(data.note || w('versionSwitchFailed'), true); return; }
@@ -5755,7 +5752,6 @@ const PAGE_SCRIPT = String.raw`
       refresh(true);
     }, function () { settingsSay(w('versionSwitchFailed'), true); }).finally(function () {
       isVersionSwitching = false;
-      versionToggle.disabled = isUnreachable;
     });
   });
   function approvalsWaiting(approvals) {

@@ -9,14 +9,15 @@ export const settingsToggle = (s: Strings): string => `<button type="button" cla
 export const settingsPanel = (s: Strings, language: SettingsLang, isLan = false, isLangOverridden = false): string =>
   `<div id="settings" class="settings-overlay" data-lan="${isLan}" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden><div class="settings-panel">` +
   `<div class="settings-head"><h2 id="settings-title">${esc(s.settingsTitle)}</h2><button type="button" class="icon-btn" id="settings-close" data-local aria-label="${esc(s.settingsClose)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>` +
+  // The AIs come first: connecting one is what a person opens Settings for (#2683).
+  `<section id="settings-agents"><h3 id="settings-agents-title">${esc(s.settingsAgents)}</h3><ul id="settings-agent-list" aria-labelledby="settings-agents-title"></ul>` +
+  (isLan ? '' : `<div id="settings-agent-confirm" hidden><p id="settings-agent-question"></p><div class="settings-choices"><button type="button" id="settings-agent-yes">${esc(s.settingsAgentConfirm)}</button><button type="button" id="settings-agent-cancel">${esc(s.settingsAgentCancel)}</button></div></div>`) + `</section>` +
   `<section><h3><label for="settings-lang">${esc(s.settingsLanguage)}</label></h3><select id="settings-lang" data-local>` +
   (['auto', 'en', 'zh-TW', 'zh-CN'] as const).map(lang => `<option value="${lang}"${language === lang ? ' selected' : ''}>${esc(lang === 'auto' ? s.settingsAutomatic : lang === 'en' ? s.settingsEnglish : lang === 'zh-TW' ? s.settingsTraditional : s.settingsSimplified)}</option>`).join('') +
   `</select>${isLangOverridden ? `<p class="settings-label" id="settings-lang-override">${esc(s.settingsLanguageOverridden)}</p>` : ''}</section><section><h3>${esc(s.themeMenu)}</h3>${themeControls(s)}</section>` +
-  `<section id="settings-notifications"><h3>${esc(s.settingsNotifications)}</h3><button type="button" id="settings-notify" data-local role="switch" aria-checked="false" aria-label="${esc(s.settingsNotifications)}">${esc(s.settingsOff)}</button></section>` +
-  (isLan ? '' : `<section id="settings-approvals"><h3>${esc(s.settingsApprovals)}</h3><button type="button" id="settings-approvals-toggle" role="switch" aria-checked="true" aria-label="${esc(s.settingsApprovals)}">${esc(s.settingsOn)}</button></section>`) +
-  (isLan ? '' : `<section id="settings-version-check"><h3>${esc(s.settingsVersionCheck)}</h3><button type="button" id="settings-version-check-toggle" role="switch" aria-checked="true" aria-label="${esc(s.settingsVersionCheck)}">${esc(s.settingsOn)}</button></section>`) +
-  `<section id="settings-agents"><h3 id="settings-agents-title">${esc(s.settingsAgents)}</h3><ul id="settings-agent-list" aria-labelledby="settings-agents-title"></ul>` +
-  (isLan ? '' : `<div id="settings-agent-confirm" hidden><p id="settings-agent-question"></p><div class="settings-choices"><button type="button" id="settings-agent-yes">${esc(s.settingsAgentConfirm)}</button><button type="button" id="settings-agent-cancel">${esc(s.settingsAgentCancel)}</button></div></div>`) + `</section>` +
+  `<section class="settings-row" id="settings-notifications"><h3>${esc(s.settingsNotifications)}</h3><button type="button" class="settings-switch" id="settings-notify" data-local role="switch" aria-checked="false" aria-label="${esc(s.settingsNotifications)}">${esc(s.settingsOff)}</button></section>` +
+  (isLan ? '' : `<section class="settings-row" id="settings-approvals"><h3>${esc(s.settingsApprovals)}</h3><button type="button" class="settings-switch" id="settings-approvals-toggle" role="switch" aria-checked="true" aria-label="${esc(s.settingsApprovals)}">${esc(s.settingsOn)}</button></section>`) +
+  (isLan ? '' : `<section class="settings-row" id="settings-version-check"><h3>${esc(s.settingsVersionCheck)}</h3><button type="button" class="settings-switch" id="settings-version-check-toggle" role="switch" aria-checked="true" aria-label="${esc(s.settingsVersionCheck)}">${esc(s.settingsOn)}</button></section>`) +
   `<p id="settings-result" role="status" aria-live="polite" aria-atomic="true"></p></div></div>`
 
 export const settingsCss = `
@@ -29,10 +30,23 @@ export const settingsCss = `
 .settings-panel button,.settings-panel select{min-width:48px;min-height:48px;max-width:100%;font:inherit}
 .settings-panel select{width:100%;padding:0 var(--s2);background:var(--surface);color:var(--ink);border:1px solid var(--btn-line);border-radius:var(--radius-s)}
 .settings-choices{display:flex;flex-wrap:wrap;gap:var(--s2)}
-.settings-choices button,#settings-notifications button,#settings-approvals button,#settings-version-check button{display:flex;align-items:center;gap:var(--s2);padding:var(--s2) var(--s3);background:var(--surface);border:1px solid var(--btn-line);border-radius:var(--radius-s);cursor:pointer}
-.settings-choices button[aria-checked="true"],#settings-notifications button[aria-checked="true"],#settings-approvals button[aria-checked="true"],#settings-version-check button[aria-checked="true"]{background:var(--current);border-color:var(--ink)}
+.settings-choices button{display:flex;align-items:center;gap:var(--s2);padding:var(--s2) var(--s3);background:var(--surface);border:1px solid var(--btn-line);border-radius:var(--radius-s);cursor:pointer}
+.settings-choices button[aria-checked="true"]{background:var(--current);border-color:var(--ink)}
+.settings-row{display:flex;align-items:center;justify-content:space-between;gap:var(--s3)}
+.settings-row[hidden]{display:none}
+.settings-panel .settings-row h3{margin:0;min-width:0;overflow-wrap:anywhere}
+.settings-switch{position:relative;flex:none;display:inline-flex;align-items:center;gap:var(--s2);padding:0;border:0;background:none;color:var(--ink);cursor:pointer}
+.settings-panel .settings-switch{min-width:76px}
+button.settings-switch::before{content:"";box-sizing:border-box;width:40px;height:24px;border:1px solid var(--btn-line);border-radius:var(--radius-round);background:var(--surface)}
+.settings-switch::after{content:"";box-sizing:border-box;position:absolute;left:4px;top:50%;width:16px;height:16px;margin-top:-8px;border:8px solid var(--btn-line);border-radius:var(--radius-round)}
+.settings-switch[aria-checked="true"]::before{background:var(--ink);border-color:var(--ink)}
+.settings-switch[aria-checked="true"]::after{left:20px;border-color:var(--surface)}
+.settings-switch:disabled{cursor:default;color:var(--muted)}
+.settings-switch:disabled::before,.settings-switch:disabled::after{opacity:.5}
+@media (forced-colors:active){.settings-switch[aria-checked="true"]::before{background:Highlight;border-color:Highlight}.settings-switch[aria-checked="true"]::after{border-color:HighlightText}.settings-switch::before,.settings-switch::after{forced-color-adjust:none}}
 .settings-label{margin:var(--s3) 0 var(--s2);color:var(--muted)}
-#settings-result{margin:var(--s3) 0 0;min-height:1.5em}
+#settings-result{position:sticky;bottom:calc(-1*var(--s4));margin:0 0 calc(-1*var(--s4));padding-block:var(--s3);min-height:1.5em;background:var(--ground)}
+#settings-result:empty{padding-block:0}
 #settings-result.alert{color:var(--alert)}
 #settings-agent-list{list-style:none;padding:0;margin:0}
 .settings-agent{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--s1) var(--s2);align-items:center;padding-block:var(--s2)}
@@ -55,6 +69,8 @@ export const settingsScript = String.raw`
   var notificationType = typeof Notification === 'function' && typeof Notification.requestPermission === 'function' && (!isLan || window.isSecureContext !== false) ? Notification : null;
   var notificationsOn = false;
   var permissionAsked = false;
+  // A switch is not disabled while its press is under way: a disabled button loses the keyboard's place (#2683).
+  var isPermissionPending = false;
   var notified = new Set();
   var notificationModel = null;
   try {
@@ -225,9 +241,10 @@ export const settingsScript = String.raw`
     else notifyButton.title = w('settingsUnavailable');
   }
   notifyButton.addEventListener('click', function () {
+    if (isPermissionPending) return;
     if (notificationsOn) { notificationsOn = false; notificationState(); settingsSay(w('settingsChanged', w('settingsNotifications'), w('settingsOff'))); return; }
     if (!notificationType) { settingsSay(w('settingsUnavailable'), true); return; }
-    notifyButton.disabled = true;
+    isPermissionPending = true;
     var permission;
     if (notificationType.permission === 'default' && !permissionAsked) {
       permissionAsked = true;
@@ -239,6 +256,6 @@ export const settingsScript = String.raw`
       notificationState();
       settingsSay(value === 'denied' ? w('settingsDenied') : w('settingsChanged', w('settingsNotifications'), w(notificationsOn ? 'settingsOn' : 'settingsOff')), value === 'denied');
       if (notificationModel) notifyWaiting(notificationModel);
-    }, function () { notificationsOn = false; notificationState(); settingsSay(w('settingsUnavailable'), true); }).finally(function () { notifyButton.disabled = false; });
+    }, function () { notificationsOn = false; notificationState(); settingsSay(w('settingsUnavailable'), true); }).finally(function () { isPermissionPending = false; });
   });
 `
