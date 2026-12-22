@@ -250,7 +250,7 @@ test('every board option is classified for leading-option command lookup, and th
     '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
     '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
     '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--mcp',
-    '--no-open', '--plan-event', '--print', '--question-pass', '--quiet-board', '--urgent',
+    '--no-open', '--plan-event', '--print', '--question-pass', '--quiet-board',
     '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status', '--version-check',
     '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
     '--cwd', '--days', '--event', '--hook-deadline', '--hook-event', '--hook-started', '--id', '--keys', '--legacy-connect-request', '--mailbox',
