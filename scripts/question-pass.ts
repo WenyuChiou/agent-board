@@ -1,12 +1,12 @@
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { handoverFile, HANDOVER_MAX, parseHandover, parseReceipt, PASS_LOCK, PASS_RECEIPT, questionPassFolder, receiptJson } from '../hooks/question-handover'
-import type { QuestionAck, QuestionHandover, QuestionReceipt } from '../hooks/question-handover'
+import { handoverFile, HANDOVER_MAX, parseHandover, parseReceipt, PASS_LOCK, PASS_RECEIPT, questionPassFolder, receiptJson, type QuestionAck, type QuestionHandover, type QuestionReceipt } from '../hooks/question-handover'
 import { withLocalLock } from './local-lock'
 import { patiently } from './message-store-claim'
 
 // An answer a session saw counts for about as long as the pane itself keeps one.
 const HANDOVER_FRESH_MS = 15 * 60 * 1000
+const HANDOVER_KEPT_MS = 24 * 60 * 60 * 1000
 const URGENT_WAIT_MS = 5000
 
 export type HandedPass = Pick<QuestionAck, 'resolve' | 'recorded'> & Pick<QuestionReceipt, 'covered'>
@@ -16,10 +16,13 @@ const receiptAt = (folder: string): QuestionReceipt | null => {
 }
 // What sessions left since the receipt, oldest first. Only a pass that went through is done with: one that met another
 // writer or could not save is made again until the hand-over is too old, since its session may be gone by then.
-const handedOver = (folder: string, receipt: QuestionReceipt | null): QuestionHandover[] => readdirSync(folder).flatMap(name => {
+const handedOver = (folder: string, receipt: QuestionReceipt | null): QuestionHandover[] => readdirSync(folder).filter(name => name.startsWith('in-')).flatMap(name => {
   try {
-    if (!name.startsWith('in-') || statSync(join(folder, name)).size > HANDOVER_MAX) return []
-    const handed = parseHandover(readFileSync(join(folder, name), 'utf8'))
+    const file = join(folder, name)
+    const { size, mtimeMs } = statSync(file)
+    // One file for each session would pile up. A session that writes again just now sees no answer to it, and hands over anew.
+    if (Date.now() - mtimeMs > HANDOVER_KEPT_MS) { unlinkSync(file); return [] }
+    const handed = size > HANDOVER_MAX ? null : parseHandover(readFileSync(file, 'utf8'))
     if (handed === null || handoverFile(handed.session) !== name || Date.now() - handed.at > HANDOVER_FRESH_MS) return []
     const ack = receipt?.acks[handed.session]
     return ack?.seq === handed.seq && ack.outcome === 'ok' ? [] : [handed]
@@ -27,7 +30,7 @@ const handedOver = (folder: string, receipt: QuestionReceipt | null): QuestionHa
 }).sort((a, b) => a.at - b.at)
 
 // One run for the whole computer (#417): `pass` once for each session that handed something over, or once with no session's
-// data, then the receipt. No hand-over is removed: its session may be writing the next one at that moment.
+// data, then the receipt. A hand-over of the last day is never removed: its session may be writing the next one at that moment.
 export const runQuestionPass = (path: string, isUrgent: boolean, pass: (handed: QuestionHandover | null) => HandedPass | 'race' | 'fault'): 'ok' | 'busy' | 'fault' => {
   const folder = questionPassFolder(path)
   try {
@@ -49,7 +52,6 @@ export const runQuestionPass = (path: string, isUrgent: boolean, pass: (handed: 
         isWhole &&= outcome === 'ok'
         receipt.covered = covered
         if (one === null) continue
-        // Taken out first, so the newest answer goes to the end.
         delete receipt.acks[one.session]
         receipt.acks[one.session] = { seq: one.seq, outcome, ...ack }
       }

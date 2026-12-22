@@ -223,6 +223,7 @@ test('a hand-over given twice resolves once, and one cut short is skipped and re
   unlinkSync(join(home.folder, 'receipt.json'))
   assert.deepEqual(home.pass({ now: NOW + 2000 }), OK)
   assert.equal(home.ledgerText(), once)
+  assert.deepEqual(home.ack(OWN).resolve, { id, kind: 'resolved' }, 'the press worked, so it is answered so')
 
   writeFileSync(cut, whole)
   assert.deepEqual(home.pass({ now: NOW + 3000 }), OK)
@@ -306,13 +307,16 @@ test('a question that asks again in the same words after it was answered is a ne
   assert.deepEqual(home.records(words).map(record => [record.id === start.records[0].id, record.isUnresolved]), seen)
 }))
 
-test('a press resolves only an open question that still reads as it did, and a hand-over over 15 minutes old is not used', () => inHome(home => {
+test('a press resolves only an open question that still reads as it did, and a hand-over over 15 minutes old is not used and over a day old is removed', () => inHome(home => {
   const start = askedBy(turnsOf(report(NOW - 20 * MINUTE, CURSOR, 'Shall I rename the synthetic folder?'))[0])
   const { id, words } = start.records[0]
   home.write('progress-questions.json', q.compactQuestionsJson(start))
   home.hand(OWN, 1, { resolve: { id, text: 'Another synthetic question?' } })
-  home.hand(PEER, 1, { at: NOW - 16 * MINUTE, resolve: { id, text: words } })
+  const late = home.hand(PEER, 1, { at: NOW - 16 * MINUTE, resolve: { id, text: words } })
+  const left = [CURSOR, CODEX].map(session => home.hand(session, 1, { at: NOW - 1500 * MINUTE }))
+  for (const [index, minutes] of [1430, 1450].entries()) utimesSync(left[index], new Date(NOW - minutes * MINUTE), new Date(NOW - minutes * MINUTE))
   assert.deepEqual(home.pass(), OK)
+  assert.deepEqual([late, ...left].map(file => existsSync(file)), [true, true, false])
   assert.deepEqual(home.records(words).map(record => record.isUnresolved), [true])
   assert.deepEqual(home.ack(OWN).resolve, { id, kind: 'changed' })
   assert.equal(home.ack(PEER), undefined)

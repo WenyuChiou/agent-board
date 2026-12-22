@@ -43,10 +43,8 @@ import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState 
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
 import { pruneQuestionFiles, questionFilesLockPath } from './question-prune'
-import { runQuestionPass } from './question-pass'
-import type { HandedPass } from './question-pass'
-import { handedTurnKey } from '../hooks/question-handover'
-import type { FileMark, QuestionHandover } from '../hooks/question-handover'
+import { runQuestionPass, type HandedPass } from './question-pass'
+import { handedTurnKey, type FileMark, type QuestionHandover } from '../hooks/question-handover'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
@@ -976,11 +974,8 @@ const viewFor = (
 
 const observeWriterQuestions = reusableQuestionObservation()
 const observeViewQuestions = reusableQuestionObservation()
-// The hand-over whose press on Resolve is kept: when its pass is made again, that question is closed already.
-let resolvedFor: QuestionHandover | null = null
-// The writer's part of a question pass, for the page and for `--question-pass` (#417): copies and proofs first, the ledger
-// last. `handed` is what a session adds of its own, which the page has none of. `isQueued` leaves the copies of open
-// questions to the page's background writes; a one-shot has no later moment, so it writes each copy before the ledger.
+// The writer's part, for the page and for `--question-pass` (#417): copies and proofs first, the ledger last. `handed` is
+// what a session adds of its own. `isQueued` leaves copies of open questions to the page's background writes.
 const saveQuestions = ({ source, projects, now, isSettled, frozen, turns, answered, proofs, handed, isQueued }: {
   source: string; projects: readonly ProgressProject[]; now: number; isSettled: boolean; frozen: ReadonlySet<string>
   turns: readonly PendingTurn[]; answered: string[]; proofs: QuestionProofs | null; handed: QuestionHandover | null; isQueued: boolean
@@ -1028,7 +1023,6 @@ const saveQuestions = ({ source, projects, now, isSettled, frozen, turns, answer
       if (isQueued) queueQuestionCaptures(copies.filter(copy => copy.disposition === 'unresolved'))
       if (copies.length === 0) emptyCopyCache = { current, captures, observed: nextText }
     }
-    if (baseline !== current) resolvedFor = handed
     for (const id of identitiesToRetire(current, next, resolvedQuestionsToRetire(baseline, projects, mine, turns, frozen), proofs?.retired)) keepQuestionProof('retired', sha256(id))
     const latestProofs = readQuestionProofs()
     if (latestProofs === null) { proofs = null; return null }
@@ -1112,10 +1106,13 @@ const passHanded = (handed: QuestionHandover | null): HandedPass | 'race' | 'fau
     const { questions, ledgerText } = saveQuestions({ source, projects, now, isSettled, frozen, turns, answered, proofs, handed, isQueued: false })
     if (questions === null) return read(path) === source ? 'fault' : 'race'
     const ledger = fileMark(questionsPath(path))
+    // Read from the ledger, so a pass made again after a stop answers a press that already worked as one that worked.
+    const press = handed?.resolve ?? null
+    const isResolved = questions.records.some(({ id, isUnresolved, source, words }) => id === press?.id && !isUnresolved && (source?.text ?? words) === press.text)
     return {
       // Only a settled pass retires a question that left the board, so an unsettled one leaves progress.md to the next.
       covered: { progress: isSettled || projects.length === 0 ? progress : null, ledger: read(questionsPath(path)) === ledgerText ? ledger : null, answered: answeredMark },
-      resolve: handed === null || handed.resolve === null ? null : { id: handed.resolve.id, kind: resolvedFor === handed ? 'resolved' : 'changed' },
+      resolve: press === null ? null : { id: press.id, kind: isResolved ? 'resolved' : 'changed' },
       recorded: (handed?.captured ?? []).filter(turn => isTurnRecorded(questions, turn)).map(handedTurnKey),
     }
   } catch (error) {
