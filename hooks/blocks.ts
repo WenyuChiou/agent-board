@@ -809,13 +809,13 @@ export const blockHeading = (seen: readonly (string | undefined)[], one: BlockSp
 
 // Whether a session's block may be archived now (#2539): an ended block always; a working or waiting one only when its session has stopped.
 // takeTask and the Archive now notice both ask this, so the notice never says to wait for a block an archive would take.
-export const isBlockArchivable = (text: string, span: BlockSpan, heading: number, isDuplicate: boolean, now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>): boolean => {
+export const isBlockArchivable = (text: string, span: BlockSpan, heading: number, isDuplicate: boolean, now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>, known?: readonly ProgressTask[]): boolean => {
   if (span.state !== 'working' && span.state !== 'waiting') return true
   // Recheck ownership at the write boundary: a stopped row may have resumed since it
   // was drawn. Unknown clocks cannot prove that a working/waiting session stopped.
   // A working row quiet past the Working now limit is no longer at work (#1000), so
   // its archive goes through, as the row offers; a waiting row keeps today's refusal.
-  const tasks = parseProgress(text).flatMap(project => project.tasks)
+  const tasks = known ?? parseProgress(text).flatMap(project => project.tasks)
   const task = tasks.find(one => one.line === heading)
   const auto = task?.auto ?? null
   // The older block of a twin pair is offered for archive while it still looks live (#399):

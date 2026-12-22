@@ -75,13 +75,21 @@ export const hasArchiveEntry = (past: string, entry: string): boolean => archive
 
 // How many copies of an entry an archive holds: two done blocks with the same title and steps
 // make the same entry text, so a yes/no match counts them as one (#231).
-export const archiveEntryCount = (past: string, entry: string): number => {
-  const lines = past.replace(/\r\n/g, '\n').split('\n')
-  const starts = readable(lines).flatMap((line, index) => line !== null && /^##\s/.test(line) ? [index] : [])
-  const wanted = entry.replace(/\r\n/g, '\n').replace(/\n+$/, '')
-  return starts.filter((start, index) =>
-    lines.slice(start, starts[index + 1] ?? lines.length).join('\n').replace(/\n+$/, '') === wanted,
-  ).length
+export const archiveEntryCount = (past: string, entry: string): number =>
+  entryCounts([past]).get(entry.replace(/\r\n/g, '\n').replace(/\n+$/, '')) ?? 0
+
+// The same count for every entry, in one read: a press can archive hundreds of tasks (#2682).
+const entryCounts = (pasts: readonly string[]): Map<string, number> => {
+  const counts = new Map<string, number>()
+  for (const past of pasts) {
+    const lines = past.replace(/\r\n/g, '\n').split('\n')
+    const starts = readable(lines).flatMap((line, index) => line !== null && /^##\s/.test(line) ? [index] : [])
+    starts.forEach((start, index) => {
+      const entry = lines.slice(start, starts[index + 1] ?? lines.length).join('\n').replace(/\n+$/, '')
+      counts.set(entry, (counts.get(entry) ?? 0) + 1)
+    })
+  }
+  return counts
 }
 
 // The archive without the latest copy of each of `entries` (#2499): entries a press appended on an earlier try and then gave
@@ -150,13 +158,8 @@ export const nextPendingArchive = (
     pendingByEntry.set(entry, list)
   }
   const inPastCount = new Map<string, number>()
-  for (const [key] of normalizedWritten) {
-    inPastCount.set(key, entryArchiveCount(pasts, key, normalizedWritten))
-  }
-  for (const entry of entries) {
-    const key = norm(entry)
-    if (!inPastCount.has(key)) inPastCount.set(key, entryArchiveCount(pasts, key, normalizedWritten))
-  }
+  const held = entryCounts(pasts)
+  for (const key of [...normalizedWritten.keys(), ...entries.map(norm)]) inPastCount.set(key, (held.get(key) ?? 0) - (normalizedWritten.get(key) ?? 0))
   const priorWritten: PendingArchiveRecord[] = []
   for (const [key, count] of normalizedWritten) {
     const held = Math.max(0, inPastCount.get(key) ?? 0)

@@ -1,4 +1,5 @@
 import { ZH_TW } from './i18n'
+import type { Asker } from './tidy'
 import type { Strings } from './i18n'
 import { boardCounts, currentBoardModel } from './board-status'
 import type { QueuedMessaging } from './board-status'
@@ -770,10 +771,11 @@ const chosen = (state: BoardState, items: readonly BoardItem[]): number => {
 // arrives, so a press made before that is refused rather than taken for the new copy.
 export const olderKey = (ask: WaitingItem): string => `older:${ask.key}@${ask.questionId}@${ask.hideKey}`
 
-// The sessions with a question card the person has not answered: Archive all under Stopped leaves them (#2682). A question
-// kept from a block that is archived already holds nothing back.
-export const askingSessions = (view: View): ReadonlySet<string> =>
-  new Set([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].filter(ask => ask.isKept !== true).map(ask => ask.session))
+// Whose questions wait: those on the cards, and those in the inbox, which name an agent whose block may lack the full id (#2682).
+export const askersOf = (view: View, pending: readonly PendingTurn[]): Asker[] => [
+  ...pending.filter(turn => turn.isQuestion).map(turn => ({ agent: turn.agent, session: turn.id ?? '', isInbox: true as const })),
+  ...[...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].map(ask => ({ agent: ask.agent, session: ask.session })),
+]
 
 // The full action catalog includes idle rows for the page server. Terminal callers pass
 // their shelf state so only rows the person can see are selectable.

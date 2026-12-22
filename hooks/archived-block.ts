@@ -117,5 +117,6 @@ export const archivedNotesOf = (before: string, after: string): NoteKey[] => {
 // The blocks an Undo record puts back, in the same form, so their notes can go.
 export const undoneNotesOf = (record: UndoRecord): NoteKey[] => [
   ...(record.kind === 'archive' ? notesIn(record.blockLines) : []),
+  ...(record.blocks ?? []).flatMap(one => notesIn(one.lines)),
   ...(record.twinNext === undefined ? [] : undoneNotesOf(record.twinNext)),
 ]

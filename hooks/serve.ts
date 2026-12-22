@@ -1,5 +1,5 @@
 import type { AskKind } from './ask'
-import { answersOf, askingSessions, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
+import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
@@ -363,8 +363,8 @@ export type ServeRow = {
   isOwn?: true
   surface?: string
   canArchive: boolean
-  // A stopped session's task that Archive all takes: a task kept by hand and a session that still asks stay (#2682).
-  inArchiveAll?: true
+  // The fingerprint of the block Archive all under Stopped would take (#2682); a row without it stays.
+  stoppedFp?: string
   canConfirm: boolean
   archiveNote: string
   resume: string | null
@@ -400,7 +400,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
-export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string }
+export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; stopped?: ReadonlyMap<string, string>; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; delivery?: Delivery }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
@@ -673,7 +673,6 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const idleKeys = new Set(view.idle.map(row => row.key))
   const stopped: ServeRow[] = []
   const stoppedKeys = new Set(view.stopped.map(row => row.key))
-  const asking = askingSessions(view)
   const turns: ServeTurn[] = []
   const items = boardItems(view, pending)
   const unsureSessions = new Set(items.flatMap(item => item.type === 'row' && (item.row.rowState === 'unsure' || item.row.rowState === 'cannotTell') && item.row.nativeSession !== undefined
@@ -816,6 +815,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       held.set(item.key, isSending(row.target) || holdsAnswer(messaging?.messages ?? [], heldBy, undefined, rowTurn))
       if (answerFailed(messaging?.messages ?? [], heldBy, undefined, rowTurn, isMessageSurfaceLost)) failed.add(item.key)
       const rows = idleKeys.has(row.key) ? idle : stoppedKeys.has(row.key) ? stopped : (groups.get(row.project) ?? [])
+      const stoppedFp = rows === idle || rows === stopped ? group?.stopped?.get(row.archive?.session ?? '') : undefined
       if (!idleKeys.has(row.key) && !stoppedKeys.has(row.key)) groups.set(row.project, rows)
       const rowSurface = found?.surface ?? (row.auto === null ? undefined : surfaceOf(row.agent, row.nativeSession, row.target))
       rows.push({
@@ -854,7 +854,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         ...(nextLabel === undefined ? {} : { nextLabel }),
         ...(row.next === null ? {} : { nextFileLine: row.next.line }),
         canArchive: row.archive !== null,
-        ...(stoppedKeys.has(row.key) && row.auto !== null && row.question === null && row.archive !== null && !asking.has(row.archive.session ?? '') ? { inArchiveAll: true as const } : {}),
+        ...(stoppedFp === undefined ? {} : { stoppedFp }),
         canConfirm: row.confirm != null,
         archiveNote: row.archive === null && (row.auto === 'working' || row.auto === 'waiting') ? s.archiveLive : '',
         // The command to resume a session names its folder, and the account with it: the computer's only.
@@ -1453,7 +1453,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
-  'archiveNow', 'archiveAll', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
+  'archiveNow', 'archiveAll', 'archiveAllKept', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'replyTooLong', 'pressPending', 'boardCopyFailedBelow',
@@ -5635,13 +5635,16 @@ const PAGE_SCRIPT = String.raw`
     add(box, head, add(fold, add(el('div', 'fold-in'), body)));
     return box;
   }
-  // What one press archives: the rows the section shows under the project, agent and search now on (#2499).
+  // What one press archives: the rows the section shows under the project, agent and search now on (#2499), and how many of
+  // them stay.
   function archivableShown(list) {
     var rows = [];
+    rows.kept = 0;
     pg.lis.forEach(function (one) {
       var row = one.list === list && one.show ? source(one.ref) : null;
-      if (!row || !(list === 'stopped' ? row.inArchiveAll : row.canArchive) || !row.fp) return;
-      rows.push({ key: row.key || one.ref.key, fp: row.fp });
+      var fp = !row ? '' : list === 'stopped' ? row.stoppedFp : row.canArchive ? row.fp : '';
+      if (fp) rows.push({ key: row.key || one.ref.key, fp: fp });
+      else if (row) rows.kept += 1;
     });
     return rows;
   }
@@ -5672,12 +5675,15 @@ const PAGE_SCRIPT = String.raw`
     // succeeded and no press of any kind was made since, its note and Undo are shown (#2552). A press made since may have
     // replaced the board's Undo, so a late answer after one is not shown at all, and an answer in time after one shows its
     // note without the Undo, as a row's archive does.
-    call('/api/archive-shown', { rows: rows, list: list }).then(function (data) {
+    // The fingerprints of 1,800 blocks fit the 64 KB a request may have; more take a second press.
+    var request = list === 'stopped' ? call('/api/archive-stopped', { fps: rows.slice(0, 1800).map(function (row) { return row.fp; }) }) : call('/api/archive-shown', { rows: rows });
+    request.then(function (data) {
       clearTimeout(timer);
       if (isTimedOut && (press !== pressSeq || !data.ok)) return;
       isArchivingShown = false;
       var offer = press === pressSeq && data.ok && data.canUndo && data.undoToken;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', slotKey, undefined, undefined, undefined, offer ? slotKey : undefined, offer ? data.undoToken : undefined);
+      var kept = list === 'stopped' && data.ok && rows.kept ? ' ' + w('archiveAllKept', rows.kept) : '';
+      say((data.note || w(data.ok ? 'pressDone' : 'pressFailed')) + kept, data.ok ? 'done' : 'alert', slotKey, undefined, undefined, undefined, offer ? slotKey : undefined, offer ? data.undoToken : undefined);
       refresh();
     }, function () {
       clearTimeout(timer);
@@ -6210,8 +6216,9 @@ const PAGE_SCRIPT = String.raw`
     else if (archiveAllFocus) shelfFocus = 'stopped';
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
-      // Archive all took the section's last row: the answer and its Undo come right after the title.
-      if (!shelfHead && archiveAllFocus) shelfHead = document.getElementById('view-title');
+      // Archive all took the last row the section shows, and the section closed up (it stays in the page, inert): the answer
+      // and its Undo come right after the title.
+      if (archiveAllFocus && !(shelfHead && shelfHead.getClientRects().length && !shelfHead.closest('[inert]'))) shelfHead = document.getElementById('view-title');
       if (shelfHead) shelfHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {

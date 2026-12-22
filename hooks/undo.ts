@@ -18,6 +18,8 @@ export type UndoRecord = {
   nextProject: string | null; nextProjectIdx: number; nextItemAnchor: string | null; anchorIdx: number; anchorTotal: number
   archiveFile?: string; archiveEntries: readonly string[]; archiveTargets: ReadonlyArray<readonly [number, string]>
   journalFile?: string; journalLines: ReadonlyArray<readonly [string, number]>; twinNext?: UndoRecord
+  // The whole blocks one Archive all took (#2682), each as it was read, instead of the one task the fields above describe.
+  blocks?: ReadonlyArray<{ project: string; session: string; lines: readonly string[] }>
 }
 export type UndoOutcome = { ok: true; text: string } | { ok: false; reason: 'changed' | 'gone' }
 export type ArchiveUndoOutcome = { ok: true; text: string } | { ok: false; reason: 'changed' }
@@ -174,6 +176,7 @@ const applySingleUndo = (current: string, record: UndoRecord, isReplay = false):
 // Reverts the recorded press onto `current` progress text, keeping unrelated edits
 // added meanwhile and refusing if the target block moved, changed, or vanished.
 export const applyUndo = (current: string, record: UndoRecord, isReplay = false): UndoOutcome => {
+  if (record.blocks !== undefined) return restoreBlocks(current, record, record.blocks)
   let text = current
   for (let cur: UndoRecord | undefined = record; cur !== undefined; cur = cur.twinNext) {
     const res = applySingleUndo(text, cur, isReplay)
@@ -217,6 +220,42 @@ export const recordUndo = (before: string, after: string, span: UndoSpan): UndoR
   if (hasTwinSection(record)) return { ...record, isUnplaced: true }
   const replayed = applyUndo(after, record, true)
   return replayed.ok && judged(replayed.text) === judged(before) ? record : { ...record, isUnplaced: true }
+}
+
+// The record of one Archive all (#2682): hundreds of blocks in one step, where recordUndo tries every block on the whole file.
+export const recordBlocks = (before: string, after: string, spans: readonly BlockSpan[], archive: Pick<UndoSpan, 'archiveFile' | 'archiveAfter' | 'archiveEntries'>): UndoRecord => {
+  const lines = linesOf(before), seen = seenOf(lines), projects = [...new Set(spans.map(one => one.project))], entries = archive.archiveEntries ?? []
+  return {
+    kind: 'archive', title: '', project: '', session: null, before, afterHash: sha256(after), blockLines: [], sectionIdx: 0, secDropped: false, afterSections: 0,
+    isUnplaced: projects.some(one => sectionsOf(seen, one).length !== 1), afterSessionFps: [], afterBlockFp: null, occurrence: 1, titleCount: 1, afterTitleCount: 0,
+    nextProject: null, nextProjectIdx: 0, nextItemAnchor: null, anchorIdx: 0, anchorTotal: 0, journalLines: [],
+    ...(archive.archiveFile === undefined ? {} : { archiveFile: archive.archiveFile }), archiveEntries: entries, archiveTargets: archiveTargetsOf(archive.archiveAfter, entries),
+    blocks: spans.map(one => ({ project: one.project, session: one.session, lines: lines.slice(one.start, one.end + 1) })),
+  }
+}
+
+// Undo of that press. Right after it, the file as it was, byte for byte. After another write, every block goes to the end of its
+// project's section, and the result must read as `current` with exactly those blocks added; a session that is on the board
+// again, or a project with two sections of its name (the owner's call on #2512), refuses the whole Undo.
+const restoreBlocks = (current: string, record: UndoRecord, blocks: NonNullable<UndoRecord['blocks']>): UndoOutcome => {
+  if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
+  const changed = { ok: false, reason: 'changed' } as const, eol = eolOf(current), lines = linesOf(current), seen = seenOf(lines)
+  const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>()
+  if (record.isUnplaced || scanBlocks(lines).some(one => names.has(one.session))) return changed
+  for (const one of blocks) byProject.set(one.project, [...(byProject.get(one.project) ?? []), '', ...one.lines])
+  const places = [...byProject].map(([project, own]) => ({ project, own, secs: sectionsOf(seen, project) }))
+  if (places.some(one => one.secs.length > 1)) return changed
+  // From the last section to the first, so a line number stays right until its section is reached; a new section goes last.
+  const isNew = (one: typeof places[number]): boolean => one.secs.length === 0
+  for (const one of places.filter(isNew)) lines.push('', `## ${one.project}`, ...one.own)
+  for (const { own, secs: [sec] } of places.filter(one => !isNew(one)).sort((a, b) => b.secs[0]!.end - a.secs[0]!.end)) {
+    let at = sec!.end; while (at > sec!.heading + 1 && (lines[at - 1] ?? '').trim() === '') at -= 1
+    lines.splice(at, 0, ...own, ...((lines[at] ?? '').trim() === '' ? [] : ['']))
+  }
+  const text = lines.join(eol) + eol, now = linesOf(text), back = scanBlocks(now).filter(one => names.has(one.session))
+  const isSame = (one: BlockSpan | undefined, was: typeof blocks[number]): boolean => one !== undefined && one.isClosed && one.project === was.project && now.slice(one.start, one.end + 1).join('\n') === was.lines.join('\n')
+  const isWhole = back.length === blocks.length && blocks.every(was => isSame(back.find(one => one.session === was.session), was))
+  return isWhole && judged(removeSpans(text, back)) === judged(current) ? { ok: true, text } : changed
 }
 
 // Removes the exact entries written to `progress-archive-*.md` by an Archive

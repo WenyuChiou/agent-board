@@ -84,8 +84,12 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
-  // The rows the Done or the Stopped section shows, archived together under one Undo offer (#2499, #2682).
-  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>, isAll: boolean) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
+  // The rows a Done section shows, archived together under one Undo offer (#2499).
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
+  // Archive all under Stopped (#2682): what it may take now, a fingerprint for each session, and the press, which gets those of
+  // the rows the page shows.
+  stoppedPrints?: (view: View, turns: readonly PendingTurn[]) => ReadonlyMap<string, string>
+  archiveStopped?: (prints: ReadonlySet<string>) => ReturnType<NonNullable<ServeOptions['archiveMany']>>
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
   // move is on, #464), the line to show.
   clean: () => string
@@ -1397,7 +1401,7 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view, o.pending(false)) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
@@ -1458,7 +1462,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view, o.pending(false)) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
@@ -1919,16 +1923,21 @@ export const startServer = (o: ServeOptions): void => {
           seen.add(key)
           const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
           if (action.type === 'archive') { actions.push(action); continue }
-          const named = items.find(item => item.type === 'row' && item.key === key)
+          const named = items.find(item => item.type === 'row' && item.row.key === key)
           refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
         }
         if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
-        const result = o.archiveMany(actions, refusals, body.list === 'stopped')
+        const result = o.archiveMany(actions, refusals)
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {
         const note = o.tidy()
         return json(res, note === o.s.boardWriteFailed ? 409 : 200, { note })
+      }
+      if (url.pathname === '/api/archive-stopped') {
+        if (o.archiveStopped === undefined) return json(res, 400, { note: o.s.pressFailed })
+        const result = o.archiveStopped(new Set(Array.isArray(body.fps) ? body.fps.filter(one => typeof one === 'string') : []))
+        return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/style') {
         const style = body.style
