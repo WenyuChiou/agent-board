@@ -2,8 +2,8 @@
 // language, from a made-up progress file in page-sample.mjs. Writes docs/images/page-<lang>-dark.png.
 //   node docs/preview/page.mjs        (needs Playwright and Node 22.18+; set PLAYWRIGHT to its path if Node cannot find it)
 // The page runs from this checkout in a throwaway home, so it never touches the real ~/.claude,
-// and only the page itself is shot: no address bar, so the `?t=` token never reaches a picture.
-import { spawn } from 'child_process'
+// and only the page itself is shot: no address bar, so the one-use opening link never reaches a picture.
+import { spawn, spawnSync } from 'child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { fileURLToPath } from 'url'
@@ -31,16 +31,24 @@ const serve = async lang => {
   let output = ''
   child.stdout.on('data', chunk => { output += chunk })
   child.stderr.on('data', chunk => { output += chunk })
-  let match
-  for (let n = 0; n < 200 && !(match = output.match(/http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+/)); n++) await pause(100)
-  if (!match) throw new Error(`The page did not start:\n${output}`)
-  const url = new URL(match[0])
-  const stop = async () => {
-    await fetch(new URL('/api/close', url), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json' }, body: '{}' }).catch(() => {})
-    for (let n = 0; n < 30 && child.exitCode === null; n++) await pause(100)
-    if (child.exitCode === null) child.kill()
+  // `--serve` leaves the page in a process of its own, so ending `child` does not end the page: the board's own `stop` does.
+  // `stop` also says "none running" when it cannot read where the page is, so a page that was reached must no longer answer.
+  const stop = async url => {
+    const ended = spawnSync(process.execPath, [script, 'stop', '--progress-file', progress], { cwd: root, env, encoding: 'utf8', timeout: 20_000, windowsHide: true })
+    child.kill()
+    const isAnswering = () => fetch(new URL('/', url), { signal: AbortSignal.timeout(2000) }).then(() => true, error => error.cause?.code !== 'ECONNREFUSED')
+    let isUp = url !== undefined
+    for (let n = 0; n < 50 && isUp && (isUp = await isAnswering()); n++) await pause(100)
+    if (ended.status !== 0 || isUp) throw new Error(`The page did not stop:\n${ended.stdout}${ended.stderr}`)
   }
-  return { url: url.href, stop }
+  let match
+  for (let n = 0; n < 200 && !(match = output.match(/http:\/\/127\.0\.0\.1:\d+\/open\/[\w-]+/)); n++) await pause(100)
+  if (!match) {
+    let left = ''
+    try { await stop() } catch (error) { left = `\n${error.message}` }
+    throw new Error(`The page did not start:\n${output}${left}`)
+  }
+  return { url: match[0], stop: () => stop(match[0]) }
 }
 
 const browser = await chromium.launch()
@@ -55,6 +63,9 @@ try {
       await tab.goto(page.url)
       await tab.waitForSelector('body')
       await tab.evaluate(() => document.fonts.ready)
+      // The page opens on Needs you, one card here. All shows the question and the tasks at work together.
+      await tab.click('#view-all')
+      await tab.mouse.move(700, 740)
       await pause(1500)
       await tab.screenshot({ path: join(images, `page-${lang}-dark.png`) })
       await context.close()
