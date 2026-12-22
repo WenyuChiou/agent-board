@@ -32,19 +32,23 @@ const serve = async lang => {
   child.stdout.on('data', chunk => { output += chunk })
   child.stderr.on('data', chunk => { output += chunk })
   // `--serve` leaves the page in a process of its own, so ending `child` does not end the page: the board's own `stop` does.
-  const stop = () => {
+  // `stop` also says "none running" when it cannot read where the page is, so a page that was reached must no longer answer.
+  const stop = async url => {
     const ended = spawnSync(process.execPath, [script, 'stop', '--progress-file', progress], { cwd: root, env, encoding: 'utf8', timeout: 20_000, windowsHide: true })
     child.kill()
-    if (ended.status !== 0) throw new Error(`The page did not stop:\n${ended.stdout}${ended.stderr}`)
+    const isAnswering = () => fetch(new URL('/', url), { signal: AbortSignal.timeout(2000) }).then(() => true, error => error.cause?.code !== 'ECONNREFUSED')
+    let isUp = url !== undefined
+    for (let n = 0; n < 50 && isUp && (isUp = await isAnswering()); n++) await pause(100)
+    if (ended.status !== 0 || isUp) throw new Error(`The page did not stop:\n${ended.stdout}${ended.stderr}`)
   }
   let match
   for (let n = 0; n < 200 && !(match = output.match(/http:\/\/127\.0\.0\.1:\d+\/open\/[\w-]+/)); n++) await pause(100)
   if (!match) {
     let left = ''
-    try { stop() } catch (error) { left = `\n${error.message}` }
+    try { await stop() } catch (error) { left = `\n${error.message}` }
     throw new Error(`The page did not start:\n${output}${left}`)
   }
-  return { url: match[0], stop }
+  return { url: match[0], stop: () => stop(match[0]) }
 }
 
 const browser = await chromium.launch()
@@ -66,7 +70,7 @@ try {
       await tab.screenshot({ path: join(images, `page-${lang}-dark.png`) })
       await context.close()
     } finally {
-      page.stop()
+      await page.stop()
     }
   }
 } finally {
