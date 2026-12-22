@@ -153,6 +153,7 @@ if (options.writeReached) {
   syncBuiltinESMExports()
 }
 let clock = 0, refusals = 0
+const metAt = new Set()
 if (options.clockReport) {
   // Time passes only while the writer pauses, so each try has its exact moment, however busy the computer is.
   performance.now = () => clock
@@ -171,6 +172,17 @@ for (const { file: refused, code, call, skip = 0, times = Infinity } of options.
       }
     }
     return original(file, ...args)
+  }
+  syncBuiltinESMExports()
+}
+if (options.meets) {
+  // The moments at which a create of this one file found it there already.
+  const open = fs.openSync
+  fs.openSync = (file, ...args) => {
+    try { return open(file, ...args) } catch (error) {
+      if (file === options.meets && error.code === 'EEXIST') metAt.add(clock)
+      throw error
+    }
   }
   syncBuiltinESMExports()
 }
@@ -223,7 +235,7 @@ try {
   process.stderr.write(error.message)
   process.exitCode = 1
 } finally {
-  if (options.clockReport) writeFileSync(options.clockReport, JSON.stringify({ clock, refusals }))
+  if (options.clockReport) writeFileSync(options.clockReport, JSON.stringify({ clock, refusals, ...(options.meets && { metAt: [...metAt] }) }))
   if (options.initialReport) writeFileSync(options.initialReport, JSON.stringify({ closed, open: opened.size }))
 }
 `
@@ -843,8 +855,13 @@ test('a folder that lets no file be removed is reported as it is, also once the 
   writeFileSync(gate, goneRecord())
   aged(gate, 3_600_000)
   const refuse = [gate, guard].map(file => ({ file, code: 'EACCES', call: 'unlinkSync' }))
-  const { code, stderr } = await start({ lock, result, waitMs: 100, staleMs: 30_000, refuse }).done
+  const clockReport = join(root, 'clock.json')
+  const { code, stderr } = await start({ lock, result, waitMs: 100, staleMs: 30_000, refuse, clockReport, meets: guard }).done
   assert.deepEqual([code, stderr], [1, 'EACCES: synthetic unlinkSync'])
+  // The first try leaves its guard. Each one after it meets that guard, and the refusal comes when the wait is over.
+  const { clock, metAt } = JSON.parse(readFileSync(clockReport, 'utf8'))
+  assert.deepEqual({ clock, metAt }, { clock: 100, metAt: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] })
+  unlinkSync(clockReport)
   assert.deepEqual(readdirSync(root).sort(), [basename(guard), 'install.lock', 'install.lock.recover'])
 }))
 
