@@ -2453,6 +2453,7 @@
     "tests/question-clarity.test.mjs": 421,
     "tests/question-dots.test.mjs": 1241,
     "tests/question-message.test.mjs": 313,
+    "tests/question-pass.test.mjs": 26000,
     "tests/queued-count.test.mjs": 4452,
     "tests/readme-codex-trust.test.mjs": 440,
     "tests/receipt-view.test.mjs": 1500,
