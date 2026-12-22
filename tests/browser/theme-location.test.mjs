@@ -72,3 +72,41 @@ test('at 375 px Settings is beside Close the board, traps focus, and fits every 
     assert.equal(await footer.count(), 1, 'collapsing the sidebar returns its footer below the tasks')
   }, { hasTouch: true })
 })
+
+test('a press of Space turns each switch in Settings, shows it, and leaves the focus on it (#2683)', { timeout: 120_000 }, async () => {
+  await browserFixture('settings-switches', async ({ page, progress, startServer, evidence }) => {
+    writeProgress(progress, '## Synthetic project\n### Synthetic task\n- [ ] Check the switches\n')
+    // A headless browser refuses notifications whatever it is told, so this page gets one that is allowed.
+    await page.addInitScript(() => { window.Notification = class { static permission = 'granted'; static requestPermission() { return Promise.resolve('granted') } } })
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await board.open(await startServer({ language: null }))
+    // A page opened by a test may not switch these two on the real board, so they are answered here, after a moment: a button
+    // disabled for that long loses the focus. The board is not read again meanwhile, since it would say what it still has.
+    await page.route(/\/api\/(?:approvals|version-check)\/switch/, async route => {
+      await page.route(/\/api\/board/, () => {})
+      await new Promise(resolve => setTimeout(resolve, 300))
+      await route.fulfill({ json: { isOff: !route.request().postDataJSON().enabled } })
+    })
+    await page.locator('[data-settings-toggle]:visible').first().click()
+    const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
+    await panel.waitFor({ state: 'visible' })
+    assert.equal(await panel.locator('section').first().getAttribute('id'), 'settings-agents')
+    for (const name of ['Notifications', 'Approvals on the board', 'Check for new versions']) {
+      const toggle = panel.getByRole('switch', { name, exact: true })
+      const shown = async () => ({ word: (await toggle.textContent()).trim(), track: await toggle.evaluate(element => getComputedStyle(element, '::before').backgroundColor), knob: await toggle.evaluate(element => getComputedStyle(element, '::after').left) })
+      const wasOn = await toggle.getAttribute('aria-checked') === 'true'
+      const before = await shown()
+      assert.equal(before.word, wasOn ? 'On' : 'Off')
+      await toggle.focus()
+      await page.keyboard.press('Space')
+      await panel.getByRole('switch', { name, exact: true, checked: !wasOn }).waitFor()
+      const after = await shown()
+      assert.equal(after.word, wasOn ? 'Off' : 'On')
+      assert.notEqual(after.track, before.track, `${name}: the track changes its colour`)
+      assert.notEqual(after.knob, before.knob, `${name}: the knob moves`)
+      assert.equal(await toggle.evaluate(element => element === document.activeElement), true, `${name}: the focus stays on the switch`)
+      await page.screenshot({ path: join(evidence, `switch-${name.toLowerCase().replaceAll(' ', '-')}.png`) })
+    }
+  })
+})

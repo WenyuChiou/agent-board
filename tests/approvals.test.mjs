@@ -3457,6 +3457,29 @@ test('a version-check switch answer that is cut off shows the failure and leaves
   assert.equal(dom.node('settings-result').textContent, EN.versionSwitchFailed)
 })
 
+test('a switch in Settings keeps the keyboard while its press is under way, and a second press then sends nothing (#2683)', async () => {
+  for (const [id, path] of [['settings-approvals-toggle', '/api/approvals/switch'], ['settings-version-check-toggle', '/api/version-check/switch']]) {
+    let answer
+    const dom = await approvalPageDom({
+      html: servePage(EN, 'synthetic', false),
+      approvals: undefined,
+      post: req => req.path === path
+        ? new Promise(resolve => { answer = () => resolve({ ok: true, status: 200, json: async () => ({ isOff: !req.body.enabled }) }) })
+        : { ok: true, status: 200, json: async () => ({}) },
+    })
+    const toggle = dom.node(id)
+    toggle.click()
+    assert.equal(toggle.disabled, false, 'a disabled button loses the focus')
+    toggle.click()
+    assert.deepEqual(dom.requests.filter(req => req.path === path).map(req => req.body), [{ enabled: false }])
+    answer()
+    await dom.redraw(undefined)
+    assert.equal(toggle.disabled, false)
+    toggle.click()
+    assert.equal(dom.requests.filter(req => req.path === path).length, 2, 'the next press is sent')
+  }
+})
+
 test('the network page omits the approvals switch setting while the local page renders it', () => {
   const localHtml = servePage(EN, 'synthetic', false)
   const lanHtml = servePage(EN, 'synthetic', true)
