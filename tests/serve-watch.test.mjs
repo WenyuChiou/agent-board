@@ -42,7 +42,7 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
 // `keepSettleMs` is the keep timer's follow-up wait, `keepPollMs` how long it stands down after a page's poll; `shape` may
 // change or refuse each read's view.
-const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+const startBoard = async ({ fs, addressFile, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs, shape = view => view, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -63,6 +63,7 @@ const startBoard = async ({ fs, isOwn, holdMs, keepMs, keepSettleMs, keepPollMs,
       view: isPoll => { reads += 1; looks.push(isPoll === true); return shape(buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN)) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
+      ...(addressFile === undefined ? {} : { addressFile: addressFile(root) }),
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
       ...(holdMs === undefined && keepMs === undefined && keepSettleMs === undefined && keepPollMs === undefined ? {} : { boardTimes: { ...(holdMs === undefined ? {} : { holdMs }), ...(keepMs === undefined ? {} : { keepMs }), ...(keepSettleMs === undefined ? {} : { keepSettleMs }), ...(keepPollMs === undefined ? {} : { keepPollMs }) } }),
       onReady: url => { resolve(url); return true },
@@ -1060,4 +1061,27 @@ test('serve: with no page open, the board on disk at the start is read after the
       assert.equal(board.reads, settled, `after a good read the ${kind} retries stop`)
     }
   } finally { await board.close() }
+})
+
+test('serve: the watch on the address file folder is closed on its next event once that folder is removed (#2675)', async () => {
+  // An event names no file, or the address file, removed with its folder.
+  for (const name of [null, 'board.json']) {
+    const watchers = []
+    const fs = (path, listener) => {
+      const watcher = Object.assign(new EventEmitter(), { path, listener, isClosed: false, close() { this.isClosed = true } })
+      watchers.push(watcher)
+      return watcher
+    }
+    let folder = ''
+    const board = await startBoard({ fs, holdMs: 60_000, addressFile: root => { folder = join(root, 'address'); mkdirSync(folder); return join(folder, 'board.json') } })
+    try {
+      const watcher = watchers.find(one => one.path === folder)
+      assert.ok(watcher, 'the address file folder is watched')
+      rmSync(folder, { recursive: true, force: true })
+      watcher.listener('rename', name)
+      assert.equal(watcher.isClosed, true, `after an event naming ${name}`)
+    } finally {
+      await board.close()
+    }
+  }
 })
