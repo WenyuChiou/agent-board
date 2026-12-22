@@ -191,36 +191,42 @@ const lastOption = (text: string): string => {
 const CLAUSE_OPENING =
   /^(?:i|we|you|he|she|they|should|shall|can|could|may|might|will|would|do|does|did|is|are|was|were|which|what|how|who|where|when|why|whether|if|once|after|before|since|because|unless|although|though|while|so|then|but|and)\b/i
 const CJK = /[㐀-鿿]/
+// Words that ask for a pick, right before the colon that opens its list (`Pick a layout:`, `選一個版面：`).
+const ASKS_PICK = /^(?:please\s+)?(?:pick|choose|select|which|options?|choices?)\b|^(?:請|请)?(?:選|选|挑)|哪/i
+const isPickLead = (before: string): boolean => {
+  // The colon inside a time (`10:30`), a link (`https://`) or a folder (`C:\app`) opens no list.
+  const lead = /^(.*)(?:(?<!\d)[：:]|[：:](?!\d))(?![/\\])[^：:；;。]*$/s.exec(before)?.[1]
+  return lead !== undefined && ASKS_PICK.test((lead.split(/[：:；;。！？，,]|[.!?]\s/).at(-1) ?? '').trim())
+}
 // `Small, medium, large or huge?` and `A、B 還是 C？` list every option before the last one
 // (#1111). The list is the run after the last colon or full stop: items split at `、`, or at
 // commas in a text with no Chinese (where a comma joins clauses). Short words opening a
 // question (`Which size, small, medium or large?`) lead it and are dropped. A comma also
 // follows a lead-in (`Great, ship or hold?`, `Tests pass, merge now or wait?`), so a comma
-// run is a list only with three items before `or`, a comma before `or`, or a question that
-// opens it. Anything else, such as a clause (`A first, or B?`, `先開旗標，還是全部開？`), is
-// not a list: null.
+// run is a list only with three items before `or`, a comma before `or`, a question that
+// opens it, or words asking for a pick right before the colon (`Pick a layout: A, B or C?`,
+// #2676). Anything else, such as a clause (`A first, or B?`, `先開旗標，還是全部開？`) or a
+// status before the colon (`Status: tests pass, merge or wait?`), is not a list: null.
 const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
   const run = (before.split(/[：:；;。]/).at(-1) ?? '').trim()
-  // After a colon (not a time such as `10:30`), a comma run of short items is the list itself:
-  // `Pick a layout: A, B or C?` offers A, B and C (#2676).
-  const isAfterColon = /(?<!\d)[:：](?!\d)[^：:；;。]*$/.test(before)
   const isListed = run.includes('、')
   if (!isListed && (CJK.test(run) || !run.includes(','))) return null
   const items = run.split(isListed ? '、' : ',').map(one => one.trim())
   const isSerial = items.at(-1) === ''
   if (isSerial) items.pop()
   const first = firstOption(items[0] ?? '')
-  const isAsked = first !== items[0] || CLAUSE_OPENING.test(first)
+  const isFramed = first !== items[0] || isPickLead(before)
+  const isAsked = isFramed || CLAUSE_OPENING.test(first)
   // `Do you want 1 day, 12 hours or 2 days?`: after a question frame, a comma between an amount
   // with a unit and a number may sit inside one amount, as in `amountBeforeComma`. Bare numbers
   // (`Do you want 3, 5 or 7?`), a lead-in of its own (`Which count, 3, 5 or 7?`) and a `、` list stay a list (#1936).
-  if (!isListed && first !== items[0] && endsWithAmount(first) && !NUMBER.test(first.split(/\s+/).at(-1) ?? '') && NUMBER.test(items[1] ?? '')) return UNCLEAR_AMOUNTS
+  if (!isListed && isFramed && endsWithAmount(first) && !NUMBER.test(first.split(/\s+/).at(-1) ?? '') && NUMBER.test(items[1] ?? '')) return UNCLEAR_AMOUNTS
   if (first === items[0] && CLAUSE_OPENING.test(first)) {
     if (first.split(/\s+/).length > 4) return null
     items.shift()
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
-  const isList = isListed || items.length >= 3 || isSerial || isAsked || isAfterColon
+  const isList = isListed || items.length >= 3 || isSerial || isAsked
   // A list-shaped run with a bad entry is refused whole: falling through to the pairing
   // below would salvage a shorter list from the valid remainder (#1500).
   if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS

@@ -1263,9 +1263,23 @@ test('an English list after a colon keeps all its options, with no comma before 
     ['Pick a layout: A, B, or C?', ['A', 'B', 'C']],
     ['Great, ship or hold?', ['ship', 'hold']],
     ['Tests pass, merge now or wait?', ['merge now', 'wait']],
+    ['Pick option 2: A, B or C?', ['A', 'B', 'C']],
+    ['Pick a count:3, 5 or 7?', ['3', '5', '7']],
+    ['Tests pass, pick one: merge, wait or stop?', ['merge', 'wait', 'stop']],
+    ['選一個版面：A, B 還是 C？', ['A', 'B', 'C']],
+    // A colon with no words asking for a pick before it, a link or a folder keeps the pair it gave before.
+    ['Status: tests pass, merge now or wait?', ['merge now', 'wait']],
+    ['Status: tests pass, should we ship or wait?', ['should we ship', 'wait']],
+    ['What changed: tests pass, merge or wait?', ['merge', 'wait']],
+    ['Which URL: https://example.com, staging or prod?', ['staging', 'prod']],
+    ['Use C:\\app, staging or prod?', ['staging', 'prod']],
+    ['Pick a slot after 10:30, noon or night?', ['noon', 'night']],
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
   }
+  // One amount can hold the comma, so these two readings give no buttons (#1936).
+  const amount = 'Pick a wait: 1 day, 12 hours or 2 days?'
+  expect(askOf(amount, '', { guessed: guessBinding('', amount, '') })).toMatchObject({ kind: 'reply' })
 })
 
 test('an English "Should X be A or B?" question offers A and B as the answers, without the question words', () => {
