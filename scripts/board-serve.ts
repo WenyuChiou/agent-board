@@ -4,7 +4,7 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -479,6 +479,9 @@ const text = (value: unknown): string => (typeof value === 'string' ? value : ''
 // A press names its step by its file line; anything else is no line, so the press ticks
 // the next step by text, as before.
 const lineOf = (value: unknown): number | undefined => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined)
+
+// When a session's lease runs out, renewed by each of its polls: a connection's own time, and the one a turn it started holds.
+const LEASE_KEYS: ReadonlySet<string> = new Set(['expires', 'holdUntil', 'mcpLeaseUntil'])
 
 export const startServer = (o: ServeOptions): void => {
   // Whether a closed Codex terminal window's session may still be resumed, read now (#2037); set once that receiver starts.
@@ -1245,12 +1248,13 @@ export const startServer = (o: ServeOptions): void => {
           return json(res, 200, { ok: true })
         }
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
-        const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined)
+        const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined, isStopping)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
         if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {
+        if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING' })
         // A temporary file lock is storage unavailability, not a stale binding.
         // Only the owner's lease-bounded poller retries; sends and receipts do not.
         const code = (error as { code?: unknown } | null)?.code
@@ -1419,7 +1423,10 @@ export const startServer = (o: ServeOptions): void => {
             const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, cardMessages(state, isLan), o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(isLan || o.addressFile === undefined ? {} : { versionCheck: { isOff: pendingOf(o.addressFile).isOff } }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
-            const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
+            // A lease a connected session renews every 2 s is no change either (#2679): a connection whose lease
+            // ran out is already out of the snapshot, and what a lease means for a row is in the model.
+            const steady = { ...payload, messaging: payload.messaging === undefined ? undefined : JSON.stringify(payload.messaging, (key, value) => LEASE_KEYS.has(key) ? undefined : value) }
+            const fingerprint = JSON.stringify(steady, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
             const etag = `W/"${createHash('sha256').update(fingerprint).digest('hex')}"`
             const matches = ifNoneMatch?.split(',').some(value => value.trim() === '*' || value.trim().replace(/^W\//, '') === etag.slice(2))
             if (matches) {
@@ -1884,9 +1891,10 @@ export const startServer = (o: ServeOptions): void => {
           'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
-            const receipt = messaging.act('send', input, Date.now())
+            const receipt = messaging.act('send', input, Date.now(), undefined, isStopping)
             return json(res, 200, { note: statusNote(receipt), receipt })
           } catch (error) {
+            if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING', note: o.s.messagesStopping })
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
@@ -1919,6 +1927,7 @@ export const startServer = (o: ServeOptions): void => {
           if (tooLong !== '') return json(res, 409, { note: tooLong })
           return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
+        if (!isLan && isStopping && text(body.type) === 'message') return json(res, 503, { error: 'BOARD_STOPPING', note: o.s.messagesStopping })
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
         const targets = deliveryTargets(state?.connections ?? [], state?.mailboxes, live => isRecordedRoute(live, (agent, session) => sessionState(view, agent, session), o.routes ?? RECEIVER_ROUTES))
@@ -2166,7 +2175,16 @@ export const startServer = (o: ServeOptions): void => {
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch
-          const watcher = watchFn(dirname(o.addressFile), () => {
+          const addressFolder = dirname(o.addressFile)
+          const watcher = watchFn(addressFolder, () => {
+            // Windows goes on reporting a removed folder until its watcher is closed (#2675).
+            if (!existsSync(addressFolder)) {
+              isApprovalWatchLive = false
+              isApprovalFilesDirty = true
+              try { watcher.close() } catch {}
+              if (approvalWatcher === watcher) approvalWatcher = null
+              return
+            }
             isApprovalFilesDirty = true
             // The version record lives here too: another server's answer shows at the next read.
             forgetPending()

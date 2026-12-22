@@ -7,6 +7,7 @@ import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
+import { startCss, startScript } from './page-start'
 import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
@@ -1469,7 +1470,7 @@ const PAGE_WORDS = [
   'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
-  'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
+  'pgConnectHere', 'pgNoAgents', 'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
@@ -2037,6 +2038,7 @@ ${agentMarkCss()}
 ${statusMarkCss}
 ${PAGE_CSS}
 ${settingsCss}
+${startCss}
 </style>
 </head>
 <body>
@@ -2426,12 +2428,12 @@ const PAGE_SCRIPT = String.raw`
   }
   function unreachable() {
     boardEtag = '';
-    if (!isUnreachable) offlineButtons = Array.from(document.querySelectorAll('button:not([data-local])')).filter(function (node) { return !node.disabled; });
     isUnreachable = true;
     paintLight();
     paintFresh();
     if (offline.textContent !== w('serveOffline')) offline.textContent = w('serveOffline');
-    document.querySelectorAll('button:not([data-local])').forEach(function (node) { node.disabled = true; });
+    // Each call adds the buttons made since the last one, so that all of them come back with the board.
+    document.querySelectorAll('button:not([data-local])').forEach(function (node) { if (!node.disabled) { offlineButtons.push(node); node.disabled = true; } });
   }
   function reachable() {
     if (!isUnreachable) return;
@@ -2525,6 +2527,7 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   ${settingsScript}
+  ${startScript}
   ${dockScript}
   // The progress bar's style (#1085): the root's data-bar picks the colours, so a pick shows on every
   // bar at once. A pick in Settings goes to the board, which keeps it for the pane and the
@@ -2625,6 +2628,8 @@ const PAGE_SCRIPT = String.raw`
     // goes too. Clearing the selection also releases the phone sheet and prevents a resize reopening it.
     selectedKey = '';
     renderDetailRail();
+    // Settings covers the page: open, it would hide the sentence that says what to do now (#2705).
+    if (!settings.hidden) closeSettings();
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
@@ -5731,8 +5736,9 @@ const PAGE_SCRIPT = String.raw`
     return copy;
   }
   function freshPage(view) {
-    var ids = connectedIds(view);
-    return add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')), el('p', '', ids.length ? w('pgStartIn', ids.map(agentName).join(' / ')) : w('pgStartAny')));
+    askStartAgents();
+    drawStart(connectedIds(view));
+    return add(el('section', 'fresh'), freshMark(), el('p', '', w('pgStartSession')), startLine, startList);
   }
   function sectionBlock(section, list) {
     var block = fx(section);
@@ -5757,13 +5763,12 @@ const PAGE_SCRIPT = String.raw`
     var nextOn = !isApprovalsOff && !isApprovalsLocked;
     approvalsToggle.setAttribute('aria-checked', String(nextOn));
     approvalsToggle.textContent = w(nextOn ? 'settingsOn' : 'settingsOff');
-    approvalsToggle.disabled = isApprovalsLocked || isApprovalsSwitching || isUnreachable;
+    approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
   }
   if (approvalsToggle) approvalsToggle.addEventListener('click', function () {
     if (isApprovalsLocked || isApprovalsSwitching) return;
     var nextEnabled = isApprovalsOff;
     isApprovalsSwitching = true;
-    approvalsToggle.disabled = true;
     call('/api/approvals/switch', { enabled: nextEnabled }).then(function (data) {
       if (!data.ok) { settingsSay(data.note || w('approvalSwitchFailed'), true); return; }
       approvalsSwitchShown({ isOff: Boolean(data.isOff), isLockdown: false });
@@ -5771,7 +5776,6 @@ const PAGE_SCRIPT = String.raw`
       refresh(true);
     }, function () { settingsSay(w('approvalSwitchFailed'), true); }).finally(function () {
       isApprovalsSwitching = false;
-      approvalsToggle.disabled = isApprovalsLocked || isUnreachable;
     });
   });
   // The daily check for a new version (#1819): its own switch, drawn from what the board says.
@@ -5783,12 +5787,11 @@ const PAGE_SCRIPT = String.raw`
     if (!versionToggle) return;
     versionToggle.setAttribute('aria-checked', String(!isVersionOff));
     versionToggle.textContent = w(isVersionOff ? 'settingsOff' : 'settingsOn');
-    versionToggle.disabled = isVersionSwitching || isUnreachable;
+    versionToggle.disabled = isUnreachable;
   }
   if (versionToggle) versionToggle.addEventListener('click', function () {
     if (isVersionSwitching) return;
     isVersionSwitching = true;
-    versionToggle.disabled = true;
     call('/api/version-check/switch', { enabled: isVersionOff }).then(function (data) {
       // A 200 whose body could not be read has no isOff: the page does not know what was switched, so it says it failed.
       if (!data.ok || typeof data.isOff !== 'boolean') { settingsSay(data.note || w('versionSwitchFailed'), true); return; }
@@ -5797,7 +5800,6 @@ const PAGE_SCRIPT = String.raw`
       refresh(true);
     }, function () { settingsSay(w('versionSwitchFailed'), true); }).finally(function () {
       isVersionSwitching = false;
-      versionToggle.disabled = isUnreachable;
     });
   });
   function approvalsWaiting(approvals) {
@@ -6027,6 +6029,7 @@ const PAGE_SCRIPT = String.raw`
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
     // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
     var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
+    var startFocus = active && active.getAttribute && active.getAttribute('data-start') ? active : null;
     if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
@@ -6224,6 +6227,7 @@ const PAGE_SCRIPT = String.raw`
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
+    if (startFocus) startFocus.focus({ preventScroll: true });
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
       if (shelfHead) shelfHead.focus({ preventScroll: true });
@@ -6653,6 +6657,8 @@ const PAGE_SCRIPT = String.raw`
       main.textContent = '';
       add(main, el('p', '', w('serveClosed')));
       document.getElementById('side').hidden = true;
+      // The panel beside main stays: it may hold an answer that was typed and not sent (#2705).
+      if (!settings.hidden) closeSettings();
     };
     call('/api/close', {}).then(function (data) {
       if (data.ok) shut();

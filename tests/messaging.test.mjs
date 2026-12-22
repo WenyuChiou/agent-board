@@ -14397,3 +14397,564 @@ test('a second start right after a first changes nothing in the store (#2634, gu
   startAgain()
   assert.equal(readFileSync(file, 'utf8'), first)
 }))
+
+const multiStateFile2657 = rows => [
+  '## Synthetic',
+  ...rows.map(({ agent, session, index }) => [
+    `<!-- auto session=ab26570${index} agent=${agent} resume=${session} state=waiting updated=${new Date().toISOString()} -->`,
+    `### Task ${session}`,
+    `- [?] Continue ${session}?`,
+    `<!-- /auto session=ab26570${index} -->`,
+  ].join('\n')),
+].join('\n') + '\n'
+
+const withStoppingServer2657 = async (options, run) => {
+  const { startServer } = await import('../scripts/board-serve.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'board-stop-send-2657-'))
+  const messages = join(dir, 'messages')
+  mkdirSync(messages)
+  options.beforeStart?.({ dir, messages })
+  const holdProxy = join(dir, 'hold-codex-proxy.mjs')
+  const releaseFile = join(dir, 'release-proxy')
+  writeFileSync(holdProxy, [
+    "import { existsSync } from 'node:fs'",
+    'const release = new URL("./release-proxy", import.meta.url)',
+    'const timer = setInterval(() => { if (existsSync(release)) { clearInterval(timer); process.exit(0) } }, 10)',
+    'process.stdin.resume()',
+    'process.stdin.on("end", () => { clearInterval(timer); process.exit(0) })',
+    '',
+  ].join('\n'))
+  let boardText = options.boardText ?? '# Synthetic board\n'
+  const readBoardText = () => typeof boardText === 'function' ? boardText() : boardText
+  let undoDropped = 0
+  let hasStopped = false
+  let resolveStopped
+  const stopped = new Promise(resolve => { resolveStopped = () => { hasStopped = true; resolve() } })
+  const heldThread = `${'1'.repeat(8)}-${'1'.repeat(4)}-4111-8111-${'1'.repeat(12)}`
+  const address = await new Promise((resolve, reject) => {
+    try {
+      startServer({
+        port: 0,
+        messagesDirectory: messages,
+        routes: shapeBaseline(),
+        s: EN,
+        ping: {},
+        codex: { executable: holdProxy, threads: () => [heldThread] },
+        view: () => buildView(parseProgress(readBoardText()), [], null, Date.now(), 0, {}, EN),
+        pending: () => [],
+        act: () => '',
+        undoToken: () => 'undo-2657',
+        dropUndo: () => { undoDropped += 1 },
+        tidy: () => '',
+        clean: () => '',
+        sweep: () => {},
+        sweepMs: 60_000,
+        paste: () => ({ isAdded: false, note: '' }),
+        failure: () => null,
+        idleMs: 0,
+        movedGraceMs: 2_000,
+        onReady: url => { resolve(url); return true },
+        onStop: () => { resolveStopped(); reject(new Error('server stopped before ready')) },
+      })
+    } catch (error) { reject(error) }
+  })
+  const url = new URL(address)
+  const call = async (path, body, extraHeaders = {}) => {
+    const headers = {
+      'x-board-token': url.searchParams.get('t'),
+      'content-type': 'application/json',
+      connection: 'close',
+      ...extraHeaders,
+    }
+    const requestPath = body === undefined && path === '/api/board' ? '/api/board?shelves=all' : path
+    const response = await fetch(new URL(requestPath, url), {
+      method: body === undefined ? 'GET' : 'POST',
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    return { status: response.status, body: await response.json() }
+  }
+  const releaseStop = () => { writeFileSync(releaseFile, '1') }
+  try {
+    await run({
+      dir,
+      messages,
+      url,
+      call,
+      stopped,
+      isStopped: () => hasStopped,
+      releaseStop,
+      setBoardText: next => { boardText = next },
+      getUndoDropped: () => undoDropped,
+    })
+  } finally {
+    releaseStop()
+    await call('/api/close', {}).catch(() => undefined)
+    await stopped
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const readPersistedMessages2657 = messages => {
+  const file = join(messages, 'messages.json')
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).messages : []
+}
+
+test('a non-moved stop refuses new sends and peer sends with 503 BOARD_STOPPING and stores nothing across the next start (#2657)', () => withStoppingServer2657({
+  boardText: () => multiStateFile2657([
+    { agent: 'claude', session: 'stop-claude-1', index: 1 },
+    { agent: 'claude', session: 'stop-sender-1', index: 2 },
+    { agent: 'antigravity', session: 'stop-mailbox-1', index: 3 },
+  ]),
+}, async ({ messages, url, call, stopped, isStopped, releaseStop }) => {
+  const claude = (await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-claude-1', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })).body
+  const sender = (await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-sender-1', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })).body
+  assert.equal((await call('/api/messages/mailbox-turn', {
+    agent: 'antigravity', session: 'stop-mailbox-1', surface: 'agy TUI',
+  })).status, 200)
+
+  assert.equal((await call('/api/close', {})).status, 200)
+
+  const boardSend = await call('/api/messages/send', {
+    id: 'AB-2657-NEW-BOARD', target: claude.id, turn: 'session', text: 'Board send during stop',
+  })
+  assert.deepEqual([boardSend.status, boardSend.body.error], [503, 'BOARD_STOPPING'])
+
+  const connectorSend = await call('/api/messages/send', {
+    id: 'AB-2657-NEW-CONN',
+    source: sender.id,
+    secret: sender.secret,
+    target: mailboxId('antigravity', 'stop-mailbox-1'),
+    turn: 'session',
+    text: 'Connector send during stop',
+  })
+  assert.deepEqual([connectorSend.status, connectorSend.body.error], [503, 'BOARD_STOPPING'])
+
+  await assert.rejects(
+    boardClient(url.href).send({ id: 'AB-2657-CLIENT-SEND', target: claude.id, turn: 'session', text: 'Client send during stop' }),
+    error => error.message === 'BOARD_STOPPING' && error.isRefused === true && error.isBusy === false,
+  )
+
+  const peerSend = await call('/api/messages/peer-send', {
+    id: 'AB-2657-NEW-PEER',
+    agent: 'claude',
+    session: 'stop-claude-1',
+    text: 'Peer send during stop',
+    from: 'unverified',
+    folderDigest: '',
+    crossProject: true,
+  })
+  assert.deepEqual([peerSend.status, peerSend.body.error], [503, 'BOARD_STOPPING'])
+
+  // Check both live in-memory state and persisted messages.json while the stop window is still open.
+  const liveDuringStop = await call('/api/board')
+  assert.equal(liveDuringStop.status, 200)
+  assert.deepEqual(liveDuringStop.body.messaging.messages, [])
+  assert.deepEqual(readPersistedMessages2657(messages), [])
+  assert.equal(isStopped(), false)
+
+  releaseStop()
+  await stopped
+  const reopened = createMessaging(messages)
+  try {
+    assert.deepEqual(reopened.snapshot(Date.now()).messages, [])
+  } finally { reopened.close() }
+}))
+
+test('a non-moved stop refuses a new page message press on /api/act with 503 BOARD_STOPPING without storing it or dropping undo (#2657)', () => withStoppingServer2657({
+  boardText: stateFile('claude', 'idle', 'stop-page-session'),
+}, async ({ messages, call, stopped, isStopped, releaseStop, getUndoDropped }) => {
+  const receiver = (await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-page-session', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })).body
+  const board = await call('/api/board')
+  assert.equal(board.status, 200)
+  const visible = board.body.model.asks.find(one => (one.agent || 'claude') === 'claude')
+  assert.ok(visible, 'the session has a question card')
+
+  assert.equal((await call('/api/close', {})).status, 200)
+
+  const pressed = await call('/api/act', {
+    type: 'message',
+    id: 'AB-2657-PAGE-NEW',
+    key: visible.key,
+    fp: visible.fp,
+    session: 'stop-page-session',
+    connection: receiver.id,
+    turn: 'session',
+    asked: visible.text ?? visible.question ?? '',
+    text: 'Keep my typed draft',
+  })
+  assert.deepEqual([pressed.status, pressed.body.error], [503, 'BOARD_STOPPING'])
+  for (const table of [EN, ZH_TW, ZH_CN]) {
+    assert.equal(typeof table.messagesStopping, 'string')
+    assert.ok(table.messagesStopping.length > 0)
+    assert.notEqual(table.messagesStopping, table.messagesFailed)
+  }
+  assert.equal(pressed.body.note, EN.messagesStopping)
+  assert.equal(getUndoDropped(), 0)
+
+  // Check both live in-memory state and persisted messages.json while the stop window is still open.
+  const liveDuringStop = await call('/api/board')
+  assert.equal(liveDuringStop.status, 200)
+  assert.deepEqual(liveDuringStop.body.messaging.messages, [])
+  assert.deepEqual(readPersistedMessages2657(messages), [])
+  assert.equal(isStopped(), false)
+
+  releaseStop()
+  await stopped
+  const reopened = createMessaging(messages)
+  try {
+    assert.deepEqual(reopened.snapshot(Date.now()).messages, [])
+  } finally { reopened.close() }
+}))
+
+test('a non-moved stop answers retained message ids with 200 or 409 ID_CONFLICT and refuses an id pruned in the stop window with 503 BOARD_STOPPING (#2657)', async t => {
+  const startAt = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: startAt })
+  await withStoppingServer2657({
+    boardText: () => multiStateFile2657([
+      { agent: 'claude', session: 'seed-old', index: 0 },
+      { agent: 'claude', session: 'stop-keep-a', index: 1 },
+      { agent: 'claude', session: 'stop-keep-b', index: 2 },
+      { agent: 'claude', session: 'stop-keep-c', index: 3 },
+      { agent: 'claude', session: 'stop-fresh-d', index: 4 },
+    ]),
+    beforeStart: ({ messages }) => {
+      const seed = createMessaging(messages)
+      try {
+        const temp = seed.act('register', { agent: 'claude', session: 'seed-old', surface: 'Claude Code', turn: 'session', scope: 'session' }, startAt)
+        for (const [offset, id] of [[0, 'AB-2657-PRUNE-SEND'], [1000, 'AB-2657-PRUNE-PEER'], [2000, 'AB-2657-PRUNE-ACT']]) {
+          seed.act('send', { id, target: temp.id, turn: 'session', text: `Old ${id}` }, startAt + offset)
+          seed.act('dismiss', { id }, startAt + offset)
+        }
+      } finally { seed.close() }
+      t.mock.timers.tick(FINISHED_KEEP_MS - 500)
+    },
+  }, async ({ messages, call, stopped, isStopped, releaseStop }) => {
+    const recA = (await call('/api/messages/register', { agent: 'claude', session: 'stop-keep-a', surface: 'Claude Code', turn: 'session', scope: 'session' })).body
+    const recB = (await call('/api/messages/register', { agent: 'claude', session: 'stop-keep-b', surface: 'Claude Code', turn: 'session', scope: 'session' })).body
+    const recC = (await call('/api/messages/register', { agent: 'claude', session: 'stop-keep-c', surface: 'Claude Code', turn: 'session', scope: 'session' })).body
+    const recD = (await call('/api/messages/register', { agent: 'claude', session: 'stop-fresh-d', surface: 'Claude Code', turn: 'session', scope: 'session' })).body
+
+    assert.equal((await call('/api/messages/send', { id: 'AB-2657-KEEP-SEND', target: recA.id, turn: 'session', text: 'Stored direct' })).status, 200)
+    assert.equal((await call('/api/messages/peer-send', {
+      id: 'AB-2657-KEEP-PEER', agent: 'claude', session: 'stop-keep-b', text: 'Stored peer', from: 'unverified', folderDigest: '', crossProject: true,
+    })).status, 200)
+
+    const board = await call('/api/board')
+    const cardOf = session => board.body.model.asks.find(one => one.session === session)
+    const cardC = cardOf('stop-keep-c')
+    const cardD = cardOf('stop-fresh-d')
+    assert.ok(cardC && cardD)
+    assert.equal((await call('/api/act', {
+      type: 'message', id: 'AB-2657-KEEP-ACT', key: cardC.key, fp: cardC.fp, session: 'stop-keep-c',
+      connection: recC.id, turn: 'session', asked: cardC.text ?? cardC.question ?? '', text: 'Stored act',
+    })).status, 200)
+
+    const beforeStopPersisted = readPersistedMessages2657(messages)
+    const beforeStopLive = (await call('/api/board')).body.messaging.messages
+    assert.deepEqual(
+      beforeStopPersisted.map(one => one.id),
+      ['AB-2657-PRUNE-SEND', 'AB-2657-PRUNE-PEER', 'AB-2657-PRUNE-ACT', 'AB-2657-KEEP-SEND', 'AB-2657-KEEP-PEER', 'AB-2657-KEEP-ACT'],
+    )
+    assert.equal(beforeStopLive.length, 6)
+
+    assert.equal((await call('/api/close', {})).status, 200)
+
+    // Row 4: matching repeated sends under retained ids return 200 with their stored receipts and create no duplicate record.
+    const retrySend = await call('/api/messages/send', { id: 'AB-2657-KEEP-SEND', target: recA.id, turn: 'session', text: 'Stored direct' })
+    assert.deepEqual([retrySend.status, retrySend.body.id, retrySend.body.status], [200, 'AB-2657-KEEP-SEND', 'queued'])
+    const retryPeer = await call('/api/messages/peer-send', {
+      id: 'AB-2657-KEEP-PEER', agent: 'claude', session: 'stop-keep-b', text: 'Stored peer', from: 'unverified', folderDigest: '', crossProject: true,
+    })
+    assert.deepEqual([retryPeer.status, retryPeer.body.id, retryPeer.body.status], [200, 'AB-2657-KEEP-PEER', 'queued'])
+    const retryAct = await call('/api/act', {
+      type: 'message', id: 'AB-2657-KEEP-ACT', key: cardC.key, fp: cardC.fp, session: 'stop-keep-c',
+      connection: recC.id, turn: 'session', asked: cardC.text ?? cardC.question ?? '', text: 'Stored act',
+    })
+    assert.deepEqual([retryAct.status, retryAct.body.receipt?.id], [200, 'AB-2657-KEEP-ACT'])
+    assert.deepEqual(readPersistedMessages2657(messages), beforeStopPersisted)
+    assert.deepEqual((await call('/api/board')).body.messaging.messages, beforeStopLive)
+
+    // Row 5: conflicting reuse under retained ids returns 409 ID_CONFLICT / conflict note and leaves stored records unchanged.
+    const conflictSend = await call('/api/messages/send', { id: 'AB-2657-KEEP-SEND', target: recA.id, turn: 'session', text: 'Changed direct' })
+    assert.deepEqual([conflictSend.status, conflictSend.body.error], [409, 'ID_CONFLICT'])
+    const conflictPeer = await call('/api/messages/peer-send', {
+      id: 'AB-2657-KEEP-PEER', agent: 'claude', session: 'stop-keep-b', text: 'Changed peer', from: 'unverified', folderDigest: '', crossProject: true,
+    })
+    assert.deepEqual([conflictPeer.status, conflictPeer.body.error], [409, 'ID_CONFLICT'])
+    const conflictActText = await call('/api/act', {
+      type: 'message', id: 'AB-2657-KEEP-ACT', key: cardC.key, fp: cardC.fp, session: 'stop-keep-c',
+      connection: recC.id, turn: 'session', asked: cardC.text ?? cardC.question ?? '', text: 'Changed act',
+    })
+    assert.deepEqual([conflictActText.status, conflictActText.body.note], [409, EN.messagesConflict])
+    const conflictActSession = await call('/api/act', {
+      type: 'message', id: 'AB-2657-KEEP-ACT', key: cardD.key, fp: cardD.fp, session: 'stop-fresh-d',
+      connection: recD.id, turn: 'session', asked: cardD.text ?? cardD.question ?? '', text: 'Stored act',
+    })
+    assert.deepEqual([conflictActSession.status, conflictActSession.body.note], [409, EN.messagesConflict])
+    assert.deepEqual(readPersistedMessages2657(messages), beforeStopPersisted)
+    assert.deepEqual((await call('/api/board')).body.messaging.messages, beforeStopLive)
+
+    // Row 6: exercise each send route independently while its own staggered finished id is still retained right before expiration.
+    assert.equal(readPersistedMessages2657(messages).some(one => one.id === 'AB-2657-PRUNE-SEND'), true)
+    t.mock.timers.tick(1000)
+    const prunedSend = await call('/api/messages/send', { id: 'AB-2657-PRUNE-SEND', target: recD.id, turn: 'session', text: 'Fresh after prune' })
+    assert.deepEqual([prunedSend.status, prunedSend.body.error], [503, 'BOARD_STOPPING'])
+    assert.deepEqual(
+      readPersistedMessages2657(messages).map(one => one.id),
+      ['AB-2657-PRUNE-PEER', 'AB-2657-PRUNE-ACT', 'AB-2657-KEEP-SEND', 'AB-2657-KEEP-PEER', 'AB-2657-KEEP-ACT'],
+    )
+
+    assert.equal(readPersistedMessages2657(messages).some(one => one.id === 'AB-2657-PRUNE-PEER'), true)
+    t.mock.timers.tick(1000)
+    const prunedPeer = await call('/api/messages/peer-send', {
+      id: 'AB-2657-PRUNE-PEER', agent: 'claude', session: 'stop-fresh-d', text: 'Fresh peer after prune', from: 'unverified', folderDigest: '', crossProject: true,
+    })
+    assert.deepEqual([prunedPeer.status, prunedPeer.body.error], [503, 'BOARD_STOPPING'])
+    assert.deepEqual(
+      readPersistedMessages2657(messages).map(one => one.id),
+      ['AB-2657-PRUNE-ACT', 'AB-2657-KEEP-SEND', 'AB-2657-KEEP-PEER', 'AB-2657-KEEP-ACT'],
+    )
+
+    assert.equal(readPersistedMessages2657(messages).some(one => one.id === 'AB-2657-PRUNE-ACT'), true)
+    t.mock.timers.tick(1000)
+    const prunedAct = await call('/api/act', {
+      type: 'message', id: 'AB-2657-PRUNE-ACT', key: cardD.key, fp: cardD.fp, session: 'stop-fresh-d',
+      connection: recD.id, turn: 'session', asked: cardD.text ?? cardD.question ?? '', text: 'Fresh act after prune',
+    })
+    assert.deepEqual([prunedAct.status, prunedAct.body.error], [503, 'BOARD_STOPPING'])
+    assert.equal(prunedAct.body.note, EN.messagesStopping)
+    assert.deepEqual(readPersistedMessages2657(messages), beforeStopPersisted.slice(3))
+    assert.deepEqual((await call('/api/board')).body.messaging.messages, beforeStopLive.slice(3))
+    assert.equal(isStopped(), false)
+
+    releaseStop()
+    await stopped
+    const reopened = createMessaging(messages)
+    try {
+      const ids = reopened.snapshot(Date.now()).messages.map(one => one.id)
+      assert.deepEqual(ids, ['AB-2657-KEEP-SEND', 'AB-2657-KEEP-PEER', 'AB-2657-KEEP-ACT'])
+    } finally { reopened.close() }
+  })
+})
+
+test('a stopping server keeps 200 settlements, 403 browser auth and 410 moved responses while refusing sends after switching to a non-moved stop (#2657)', () => withStoppingServer2657({
+  boardText: () => multiStateFile2657([
+    { agent: 'claude', session: 'stop-settle-page', index: 1 },
+    { agent: 'claude', session: 'stop-settle-receipt', index: 2 },
+    { agent: 'antigravity', session: 'stop-box-end', index: 3 },
+    { agent: 'antigravity', session: 'stop-box-ack', index: 4 },
+    { agent: 'antigravity', session: 'stop-box-rel', index: 5 },
+    { agent: 'claude', session: 'stop-prequeued', index: 6 },
+    { agent: 'antigravity', session: 'stop-box-turn', index: 7 },
+    { agent: 'claude', session: 'stop-reg-during', index: 8 },
+  ]),
+}, async ({ messages, url, call, stopped, isStopped, releaseStop }) => {
+  const pageBoard = await call('/api/board', undefined, { 'x-board-page': 'page-2657' })
+  assert.equal(pageBoard.status, 200)
+
+  const connReceipt = (await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-settle-receipt', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })).body
+  assert.equal((await call('/api/messages/send', {
+    id: 'AB-2657-CLAIM', target: connReceipt.id, turn: 'session', text: 'Settle my receipt',
+  })).status, 200)
+  const polled = await call('/api/messages/poll', { connection: connReceipt.id, secret: connReceipt.secret, turn: 'session' })
+  assert.equal(polled.status, 200)
+  const [claimed] = polled.body.messages
+  assert.equal(claimed.id, 'AB-2657-CLAIM')
+
+  const connBye = (await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-settle-page', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })).body
+  const visible = (await call('/api/board')).body.model.asks.find(one => one.session === 'stop-settle-page')
+  assert.ok(visible)
+
+  const connPreQueued = (await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-prequeued', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })).body
+  assert.equal((await call('/api/messages/send', {
+    id: 'AB-2657-PREQUEUED', target: connPreQueued.id, turn: 'session', text: 'Claim me during stop',
+  })).status, 200)
+
+  assert.equal((await call('/api/messages/mailbox-turn', { agent: 'antigravity', session: 'stop-box-turn', surface: 'agy TUI' })).status, 200)
+  assert.equal((await call('/api/messages/send', {
+    id: 'AB-2657-BOX-TURN', target: mailboxId('antigravity', 'stop-box-turn'), turn: 'session', text: 'Take mailbox during stop',
+  })).status, 200)
+
+  assert.equal((await call('/api/messages/mailbox-turn', { agent: 'antigravity', session: 'stop-box-end', surface: 'agy TUI' })).status, 200)
+  assert.equal((await call('/api/messages/send', {
+    id: 'AB-2657-BOX-END', target: mailboxId('antigravity', 'stop-box-end'), turn: 'session', text: 'End mailbox',
+  })).status, 200)
+
+  assert.equal((await call('/api/messages/mailbox-turn', { agent: 'antigravity', session: 'stop-box-ack', surface: 'agy TUI' })).status, 200)
+  assert.equal((await call('/api/messages/send', {
+    id: 'AB-2657-BOX-ACK', target: mailboxId('antigravity', 'stop-box-ack'), turn: 'session', text: 'Ack mailbox',
+  })).status, 200)
+  const takenAck = (await call('/api/messages/mailbox-turn', { agent: 'antigravity', session: 'stop-box-ack', surface: 'agy TUI' })).body.message
+  assert.equal(takenAck.id, 'AB-2657-BOX-ACK')
+
+  assert.equal((await call('/api/messages/mailbox-turn', { agent: 'antigravity', session: 'stop-box-rel', surface: 'agy TUI' })).status, 200)
+  assert.equal((await call('/api/messages/send', {
+    id: 'AB-2657-BOX-REL', target: mailboxId('antigravity', 'stop-box-rel'), turn: 'session', text: 'Release mailbox',
+  })).status, 200)
+  const takenRel = (await call('/api/messages/mailbox-turn', {
+    agent: 'antigravity', session: 'stop-box-rel', surface: 'agy TUI', ref: 'abcdef012345',
+  })).body.message
+  assert.equal(takenRel.id, 'AB-2657-BOX-REL')
+
+  // Row 9: moved stop returns 410 { moved: true } outside the moved allow-list.
+  assert.equal((await call('/api/close', { moved: true })).status, 200)
+  const movedSend = await call('/api/messages/send', {
+    id: 'AB-2657-MOVED-SEND', target: connBye.id, turn: 'session', text: 'Moved send',
+  })
+  assert.deepEqual([movedSend.status, movedSend.body.moved], [410, true])
+  const movedPeer = await call('/api/messages/peer-send', {
+    id: 'AB-2657-MOVED-PEER', agent: 'claude', session: 'stop-settle-page', text: 'Moved peer', from: 'unverified', folderDigest: '', crossProject: true,
+  })
+  assert.deepEqual([movedPeer.status, movedPeer.body.moved], [410, true])
+  const movedAct = await call('/api/act', {
+    type: 'message', id: 'AB-2657-MOVED-ACT', key: visible.key, fp: visible.fp, session: 'stop-settle-page',
+    connection: connBye.id, turn: 'session', asked: visible.text ?? visible.question ?? '', text: 'Moved act',
+  })
+  assert.deepEqual([movedAct.status, movedAct.body.moved], [410, true])
+
+  // Row 10: POST /api/close without moved switches the moved stop into a non-moved stop while goodbyes are still open.
+  assert.equal((await call('/api/close', {})).status, 200)
+
+  // Row 8: unauthorized browser call (carrying Origin) to a non-browser message endpoint gets 403, not 503.
+  const browserPeer = await call('/api/messages/peer-send', {
+    id: 'AB-2657-BROWSER-PEER', agent: 'claude', session: 'stop-settle-page', text: 'Browser peer', from: 'unverified', folderDigest: '', crossProject: true,
+  }, { origin: `http://127.0.0.1:${url.port}` })
+  assert.equal(browserPeer.status, 403)
+
+  // Row 7: non-send actions (register, poll claiming an already-queued message, mailbox-turn, and settlements) remain served with 200.
+  const regDuringStop = await call('/api/messages/register', {
+    agent: 'claude', session: 'stop-reg-during', surface: 'Claude Code', turn: 'session', scope: 'session',
+  })
+  assert.equal(regDuringStop.status, 200)
+  assert.equal(typeof regDuringStop.body.id, 'string')
+
+  const polledDuringStop = await call('/api/messages/poll', {
+    connection: connPreQueued.id, secret: connPreQueued.secret, turn: 'session',
+  })
+  assert.equal(polledDuringStop.status, 200)
+  const [claimedDuringStop] = polledDuringStop.body.messages
+  assert.equal(claimedDuringStop.id, 'AB-2657-PREQUEUED')
+  // The claim is on disk before its receipt arrives: a claim held only in memory would fail here.
+  const savedOf = id => readPersistedMessages2657(messages).find(one => one.id === id)
+  assert.deepEqual([savedOf('AB-2657-PREQUEUED')?.status, savedOf('AB-2657-PREQUEUED')?.nonce], ['uncertain', claimedDuringStop.nonce])
+  assert.equal((await call('/api/messages/receipt', {
+    connection: connPreQueued.id, secret: connPreQueued.secret, id: 'AB-2657-PREQUEUED', nonce: claimedDuringStop.nonce, status: 'acknowledged', reply: `ACK ${claimedDuringStop.nonce} ok`,
+  })).status, 200)
+
+  const takenDuringStop = await call('/api/messages/mailbox-turn', {
+    agent: 'antigravity', session: 'stop-box-turn', surface: 'agy TUI',
+  })
+  assert.equal(takenDuringStop.status, 200)
+  assert.equal(takenDuringStop.body.message?.id, 'AB-2657-BOX-TURN')
+  assert.deepEqual([savedOf('AB-2657-BOX-TURN')?.status, savedOf('AB-2657-BOX-TURN')?.nonce], ['uncertain', takenDuringStop.body.message.nonce])
+  assert.equal((await call('/api/messages/mailbox-accept', {
+    agent: 'antigravity', session: 'stop-box-turn', id: 'AB-2657-BOX-TURN', nonce: takenDuringStop.body.message.nonce,
+  })).status, 200)
+  assert.equal((await call('/api/messages/mailbox-ack', {
+    agent: 'antigravity', session: 'stop-box-turn', id: 'AB-2657-BOX-TURN', nonce: takenDuringStop.body.message.nonce, reply: `ACK ${takenDuringStop.body.message.nonce} ok`,
+  })).status, 200)
+
+  assert.equal((await call('/api/messages/receipt', {
+    connection: connReceipt.id, secret: connReceipt.secret, id: 'AB-2657-CLAIM', nonce: claimed.nonce, status: 'acknowledged', reply: `ACK ${claimed.nonce} ok`,
+  })).status, 200)
+  assert.equal((await call('/api/messages/disconnect', {
+    connection: connBye.id, secret: connBye.secret, turn: 'session', ended: false,
+  })).status, 200)
+  assert.equal((await call('/api/messages/mailbox-end', { agent: 'antigravity', session: 'stop-box-end' })).status, 200)
+  assert.equal((await call('/api/messages/mailbox-accept', {
+    agent: 'antigravity', session: 'stop-box-ack', id: 'AB-2657-BOX-ACK', nonce: takenAck.nonce,
+  })).status, 200)
+  assert.equal((await call('/api/messages/mailbox-ack', {
+    agent: 'antigravity', session: 'stop-box-ack', id: 'AB-2657-BOX-ACK', nonce: takenAck.nonce, reply: `ACK ${takenAck.nonce} ok`,
+  })).status, 200)
+  assert.equal((await call('/api/messages/mailbox-release', {
+    agent: 'antigravity', session: 'stop-box-rel', ref: 'abcdef012345',
+  })).status, 200)
+
+  // Row 10: a new send after switching to a non-moved stop is refused with 503 BOARD_STOPPING and stores nothing.
+  const switchedSend = await call('/api/messages/send', {
+    id: 'AB-2657-AFTER-SWITCH', target: mailboxId('antigravity', 'stop-box-ack'), turn: 'session', text: 'Send after switch',
+  })
+  assert.deepEqual([switchedSend.status, switchedSend.body.error], [503, 'BOARD_STOPPING'])
+
+  const liveById = new Map((await call('/api/board')).body.messaging.messages.map(one => [one.id, one]))
+  const persistedDuringStop = new Map(readPersistedMessages2657(messages).map(one => [one.id, one]))
+  for (const id of ['AB-2657-MOVED-SEND', 'AB-2657-MOVED-PEER', 'AB-2657-MOVED-ACT', 'AB-2657-BROWSER-PEER', 'AB-2657-AFTER-SWITCH']) {
+    assert.equal(liveById.has(id), false)
+    assert.equal(persistedDuringStop.has(id), false)
+  }
+  assert.equal(isStopped(), false)
+  // Every settlement is on disk while the stop is still held open.
+  assert.deepEqual(['AB-2657-PREQUEUED', 'AB-2657-BOX-TURN', 'AB-2657-CLAIM', 'AB-2657-BOX-END', 'AB-2657-BOX-ACK'].map(id => savedOf(id)?.status),
+    ['acknowledged', 'acknowledged', 'acknowledged', 'rejected', 'acknowledged'])
+
+  releaseStop()
+  await stopped
+  const onDisk = new Map(readPersistedMessages2657(messages).map(one => [one.id, one]))
+  assert.equal(onDisk.get('AB-2657-BOX-REL')?.status, 'queued')
+  const reopened = createMessaging(messages)
+  try {
+    const byId = new Map(reopened.snapshot(Date.now()).messages.map(one => [one.id, one]))
+    assert.equal(byId.get('AB-2657-PREQUEUED')?.status, 'acknowledged')
+    assert.equal(byId.get('AB-2657-BOX-TURN')?.status, 'acknowledged')
+    assert.equal(byId.get('AB-2657-CLAIM')?.status, 'acknowledged')
+    assert.equal(byId.get('AB-2657-BOX-END')?.status, 'rejected')
+    assert.equal(byId.get('AB-2657-BOX-ACK')?.status, 'acknowledged')
+    assert.deepEqual([byId.get('AB-2657-BOX-REL')?.status, byId.get('AB-2657-BOX-REL')?.error], ['uncertain', 'BOARD_RESTARTED'])
+    for (const id of ['AB-2657-MOVED-SEND', 'AB-2657-MOVED-PEER', 'AB-2657-MOVED-ACT', 'AB-2657-BROWSER-PEER', 'AB-2657-AFTER-SWITCH']) {
+      assert.equal(byId.has(id), false)
+    }
+  } finally { reopened.close() }
+}))
+
+test('a page send refused with 503 BOARD_STOPPING shows the copy-first note and keeps the words on a task row and a question card in every language (#2657)', async () => {
+  const { servePage } = await import('../hooks/serve.ts')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const now = Date.now(), connection = { ...target, session: 'session1', expires: now + 120000 }
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const words = 'Words only this page has'
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const sourceOf = (title, step) => `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### ${title}\n- ${step}\n<!-- /auto session=abcdef01 -->\n`
+    const rowView = buildView(parseProgress(sourceOf('Row stopping', '[ ] Next step')), [], null, now, 0, {}, s)
+    const askView = buildView(parseProgress(sourceOf('Ask stopping', '[?] Continue?')), [], null, now, 0, {}, s)
+    const modelOf = view => serveModel(view, [], s, new Set(), false, { connections: [connection], messages: [] }, false, group)
+    const refuse = async () => ({ ok: false, status: 503, json: async () => ({ error: 'BOARD_STOPPING', note: s.messagesStopping }) })
+    assert.ok(s.messagesStopping.length > 0 && s.messagesStopping !== s.messagesFailed)
+
+    for (const kind of ['row', 'ask']) {
+      const view = kind === 'row' ? rowView : askView
+      const page = await pageDom(servePage(s, 'synthetic'), modelOf(view), refuse)
+      if (kind === 'row') openBoardView(page, 'all', s.pgOthers)
+      else page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === s.pgWriteOwn)?.click()
+      const card = page.cards().find(one => page.inputs(one).length)
+      page.inputs(card)[0].value = words
+      page.buttons(card).find(one => one.textContent === s.serveSend('Codex')).click()
+      await page.flush()
+      assert.equal(page.requests.length, 1, `${kind} one POST, no retry`)
+      assert.ok(page.text().includes(s.messagesStopping), `${kind} shows the note: ${page.text()}`)
+      assert.deepEqual(await page.runTimers('retrySend'), [], `${kind} has no retry waiting`)
+      // The page redraws only when the board's answer changed, so the next one names another version.
+      const next = structuredClone(modelOf(view)), boxOf = () => page.inputs(page.cards().find(one => page.inputs(one).length))[0], typedIn = boxOf()
+      next.view.versions = { ...next.view.versions, package: '99.0.0' }
+      await page.redraw(next)
+      assert.notEqual(boxOf(), typedIn, `${kind} was redrawn with a new box`)
+      assert.ok(page.text().includes(s.messagesStopping), `${kind} keeps the note after a redraw`)
+      assert.equal(boxOf().value, words, `${kind} keeps the words`)
+      assert.deepEqual(await page.runTimers('retrySend'), [], `${kind} has no retry waiting after the redraw`)
+      assert.equal(page.requests.length, 1, `${kind} no retry after the redraw`)
+    }
+  }
+})

@@ -2413,7 +2413,7 @@
     "tests/connect-worker.test.mjs": 1794,
     "tests/deepseek-receiver.test.mjs": 2643,
     "tests/delivery-states.test.mjs": 1118,
-    "tests/doctor.test.mjs": 43200,
+    "tests/doctor.test.mjs": 60300,
     "tests/done-row-actions.test.mjs": 6000,
     "tests/folder-identity.test.mjs": 206,
     "tests/folder-watchers.test.mjs": 285,
