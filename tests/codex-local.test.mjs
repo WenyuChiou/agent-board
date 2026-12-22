@@ -928,14 +928,20 @@ const same = (a, b) => typeof a === 'string' && path.resolve(a).toLowerCase() ==
 const isWorker = same(process.argv[1], ${JSON.stringify(worker)})
 const isAccept = same(process.argv[1], ${JSON.stringify(script)}) && process.argv.includes('--mailbox')
 const isScript = same(process.argv[1], ${JSON.stringify(script)}) && !isAccept
+// Runs once the script has printed the hand-over and named its claim (HOOK_CLAIM). A run that finds the store busy never does.
+const onceClaimed = run => {
+  const write = process.stderr.write.bind(process.stderr)
+  process.stderr.write = (chunk, ...rest) => { if (String(chunk).startsWith('AGENT_BOARD_HOOK_CLAIM ')) run(); return write(chunk, ...rest) }
+}
 const probe = ${JSON.stringify(hookProbe(f))}, store = ${JSON.stringify(join(f.directory, 'messages.json'))}
 ${preload}
 `)
-  return spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', event, ...(deadline === undefined ? [] : ['--hook-deadline', String(deadline)]), ...hookArgs(f, agent, event)], {
+  return spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', event, ...(deadline === undefined ? [] : ['--hook-deadline', String(typeof deadline === 'function' ? deadline() : deadline)]), ...hookArgs(f, agent, event)], {
     cwd: f.home, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(file)}` }, input: hookInput(event, extra), encoding: 'utf8', windowsHide: true, timeout: 20000,
   })
 }
-// A hook may find the store busy and take nothing, once (#902); the next hook then takes the message.
+// A hook may find the store busy and take nothing, once (#902); the next hook then takes the message, with a deadline of its
+// own when `deadline` is a function.
 const workerTurn = (f, agent, event, extra, options, id = 'hook-mailbox-message') => {
   const status = () => f.state().messages.find(one => one.id === id).status
   const result = workerHook(f, agent, event, extra, options)
@@ -994,17 +1000,18 @@ test('a board script killed or failing after it printed a hand-over leaves the c
     f.seed('codex')
     const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isScript) {
   process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }
+  onceClaimed(() => fs.writeFileSync(probe, 'claimed'))
   process.on('exit', () => { process.exitCode = 1 })
 }` })
     assert.equal(result.status, 0, result.stderr)
+    assert.equal(existsSync(hookProbe(f)), false, 'no claim line after a print that failed')
     assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
   })
 })
 
 test('a board script that outlives the worker deadline after printing a hand-over is queued and its claim is not accepted', async () => mailboxFixture(async f => {
   f.seed('codex')
-  const started = Date.now()
-  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline: started + 6000, preload: `if (isScript) process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000))` })
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline: () => Date.now() + 6000, preload: `if (isScript) onceClaimed(() => process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)))` })
   assert.equal(result.status, 0, result.stderr)
   assert.ok(!result.stdout.includes('Synthetic mailbox payload'))
   assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status), f.state().messages[0].status)
