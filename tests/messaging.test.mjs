@@ -256,9 +256,21 @@ test('route H: a visible page that has not drawn a new question cannot claim its
   assert.deepEqual(c.drawn(c.now + 1), [])
   const answer = c.press(c.now + 2)
   assert.deepEqual([answer.status, answer.line, c.deliveries.length], ['queued', 'reopen', 0])
-  c.tick(c.now + 2_001)
+  c.tick(c.now + 5_002)
   assert.equal(c.releases.length, 1)
   assert.deepEqual(c.hub.codexWait.offers(), [])
+}, { drawnInitially: false }))
+
+// With every CPU thread busy the owner's page drew the card about 2 s after the wait opened, just too late for the 2 s it had
+// then (#1840's live check). It has the 5 s an approval card has (APPROVAL_DRAW_MS).
+test('route H: a page that takes 4 s to draw the card on a busy computer still binds the wait and hands the answer over', () => appWaitCase(async c => {
+  assert.ok(c.waiter)
+  c.tick(c.now + 4_000)
+  c.page(true, c.now + 4_000)
+  assert.deepEqual([c.releases.length, c.drawn(c.now + 4_000).length], [0, 1])
+  assert.equal(c.press(c.now + 4_500).id, 'AB-APP-H')
+  await new Promise(done => setImmediate(done))
+  assert.deepEqual(c.deliveries.map(one => one.text), ['Use blue.'])
 }, { drawnInitially: false }))
 
 test('route H: an answer sent before the Codex app wait binds is handed to that wait when its card is drawn', () => appWaitCase(async c => {
@@ -11909,7 +11921,7 @@ test('route H: a worker whose one read of the history failed hands on the short 
     assert.deepEqual([short.isLost, short.deadline], [process.platform === 'win32' ? true : undefined, 9000])
     if (process.platform === 'win32') assert.equal((await handed()).deadline, long)
 
-    // From here to the end the clock stands still. The connection lasts 15 s, and a page has 2 s to draw a card it was
+    // From here to the end the clock stands still. The connection lasts 15 s, and a page has 5 s to draw a card it was
     // offered, so on a slow computer the one could end and the other could hide a wait that must not open.
     const still = realNow()
     Date.now = () => still
