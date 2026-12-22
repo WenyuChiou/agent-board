@@ -139,9 +139,21 @@ test('a page whose session ended or moved closes Settings, so the sentence that 
         await page.route(/\/api\/board/, refused)
         step(count)
       }],
-      ['a newer page takes over', /moved to a newer tab/, async count => {
+      // The board's own two answers: a newer tab took over (this one then tries to close itself, which a browser may
+      // refuse), and the board started again.
+      ['a newer tab takes over, and the browser keeps this one', /moved to a newer tab/, async count => {
+        await page.evaluate(() => { window.close = () => { document.documentElement.dataset.closing = 'asked' } })
+        await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true, superseded: true } }))
+        step(count)
+        await page.locator('html[data-closing="asked"]').waitFor({ state: 'attached' })
+      }],
+      ['the board started again', /moved to a newer tab/, async count => {
         await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true } }))
         step(count)
+      }],
+      ['the board was closed', /closed/, async () => {
+        await page.route(/\/api\/close/, route => route.fulfill({ json: { ok: true } }))
+        await page.evaluate(() => { document.getElementById('close').click() })
       }],
     ]
     let count = 0

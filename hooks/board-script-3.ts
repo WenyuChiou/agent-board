@@ -12787,6 +12787,7 @@ export const LINES = [
 "      main.textContent = '';",
 "      add(main, el('p', '', w('serveClosed')));",
 "      document.getElementById('side').hidden = true;",
+"      clearClosedDetail();",
 "    };",
 "    call('/api/close', {}).then(function (data) {",
 "      if (data.ok) shut();",
