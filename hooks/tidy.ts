@@ -56,9 +56,9 @@ export const previewTidy = (text: string, selector: TidySelector, now: number, s
 export const currentTidyCandidate = (text: string, preview: TidyPreview, candidate: TidyCandidate, s: Strings, staleMs: number = STALE_MS): TidyCandidate | undefined =>
   previewTidy(text, preview.selector, preview.now, s, staleMs).candidates.find(one => one.ref.session === candidate.ref.session && one.ref.project === candidate.ref.project && one.fingerprint === candidate.fingerprint)
 
-// A question that waits for the person, by whom: the agent, its session's id as the card names it, and whether it is still in
-// the inbox, not yet in any block.
-export type Asker = { agent: string; session: string; isInbox?: true }
+// A question that waits for the person: its agent, the ids it names its session by, and whether it came by the inbox, so that a
+// block of that session without the full id cannot be told by any of them.
+export type Asker = { agent: string; ids: readonly string[]; isInbox: boolean }
 type Owner = { agent: string; names: string[]; hasFullId: boolean }
 export type OwnBlock = Owner & { span: BlockSpan; task: ProgressTask; lines: string[]; print: string }
 
@@ -75,10 +75,10 @@ export const ownBlocks = (text: string, projects: readonly ProgressProject[]): {
   const owners = spans.map(span => {
     const agent = agentOf(span.agent), hasFullId = span.resume != null
     // A card from the inbox names its session by the id a block gets from the full one, whatever id the block has.
-    const owner = { agent, names: [span.session, ...(span.resume != null ? [blockId(agent, span.resume)] : [])], hasFullId }
+    const owner = { agent, names: [span.session, ...(span.resume != null ? [span.resume, blockId(agent, span.resume)] : [])], hasFullId }
     const own = lines.slice(span.start, span.end + 1), [task, other] = tasks.filter(one => one.line > span.start && one.line < span.end)
     const isFinished = task === undefined || span.state === 'done' || isTaskComplete(task) || span.state !== 'working' && isWorkDone(task.steps)
-    if (span.isClosed && span.session !== '' && uses.get(span.session) === 1 && task?.auto != null && other === undefined && !isFinished && own.filter(line => /^\s*###\s/.test(line)).length === 1 && !own.some(line => line.includes('[?]'))) {
+    if (span.isClosed && span.session !== '' && uses.get(span.session) === 1 && task?.auto != null && other === undefined && !isFinished && own.filter(line => /^\s*###\s/.test(line)).length === 1 && !task.steps.some(step => step.status === 'waiting')) {
       blocks.push({ ...owner, span, task, lines: own, print: blockPrint(span.project, own).slice(0, 32) })
     }
     return owner
@@ -90,8 +90,8 @@ export const ownBlocks = (text: string, projects: readonly ProgressProject[]): {
 // block names (a block without the full id) keeps every block of that agent that has none.
 export const stoppedBlocks = (text: string, found: ReturnType<typeof ownBlocks>, askers: readonly Asker[], now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>): OwnBlock[] => {
   const asks = askers.map(one => ({ ...one, agent: agentOf(one.agent) }))
-  const isOf = (owner: Owner, ask: Asker): boolean => owner.agent === ask.agent && owner.names.includes(ask.session)
-  const unnamed = new Set(asks.filter(ask => ask.isInbox === true && !found.owners.some(owner => isOf(owner, ask))).map(ask => ask.agent))
+  const isOf = (owner: Owner, ask: Asker): boolean => owner.agent === ask.agent && owner.names.some(name => name !== '' && ask.ids.includes(name))
+  const unnamed = new Set(asks.filter(ask => ask.isInbox && !found.owners.some(owner => isOf(owner, ask))).map(ask => ask.agent))
   return found.blocks.filter(one => !asks.some(ask => isOf(one, ask)) && (one.hasFullId || !unnamed.has(one.agent)) &&
     isBlockArchivable(text, one.span, one.task.line, false, now, observations, staleMs, gone, [one.task]))
 }

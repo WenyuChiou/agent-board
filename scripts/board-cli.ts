@@ -973,6 +973,8 @@ const viewFor = (
 
 const observeWriterQuestions = reusableQuestionObservation()
 const observeViewQuestions = reusableQuestionObservation()
+// The inbox files whose questions the view last read holds.
+let drawnTurnFiles: ReadonlySet<string> = new Set()
 const readBoardView = (source: string, now: number) => {
   const pageState = sharedPageState()
   viewPageState = pageState
@@ -980,6 +982,7 @@ const readBoardView = (source: string, now: number) => {
   if (progressProjectCache?.source !== source) progressProjectCache = { source, projects: parseProgress(source) }
   const projects = progressProjectCache.projects
   const turns = pending(text => redact(text, homeOrNone(), process.platform === 'win32'))
+  drawnTurnFiles = new Set(turns.flatMap(turn => turn.sources ?? []))
   let stat = ''
   let mtimeMs = 0
   try {
@@ -2050,20 +2053,21 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
 // What Archive all under Stopped may take from the board as drawn (#2682): each session with its block's fingerprint. The blocks
 // are read once per text; whether one may go now is asked at every poll.
 let ownBlocksCache: { source: string; found: ReturnType<typeof ownBlocks> } | null = null
-const stoppedPrints = (shown: View, turns: readonly PendingTurn[]): ReadonlyMap<string, string> => {
+const stoppedPrints = (shown: View): ReadonlyMap<string, string> => {
   const source = drawnText()
   if (ownBlocksCache?.source !== source) ownBlocksCache = { source, found: ownBlocks(source, progressProjectCache?.projects ?? parseProgress(source)) }
-  return new Map(stoppedBlocks(source, ownBlocksCache.found, askersOf(shown, turns), Date.now(), lastSeen, staleTimeoutMs(), lastGone).map(one => [one.span.session, one.print]))
+  return new Map(stoppedBlocks(source, ownBlocksCache.found, askersOf(shown), Date.now(), lastSeen, staleTimeoutMs(), lastGone).map(one => [one.span.session, one.print]))
 }
 // The press: every block with one of those fingerprints that may still go, in one write with one Undo. One that changed since the
 // page drew it, works again or asks by now stays; all of that is asked of the very text the write replaces.
 const archiveStopped = (prints: ReadonlySet<string>): ReturnType<typeof archiveMany> => {
-  const now = Date.now(), shown = view()
+  const now = Date.now(), shown = view(), drawn = drawnTurnFiles
+  const late = (): PendingTurn[] => pending(undefined, true).filter(turn => turn.sources?.some(name => !drawn.has(name)))
   let details: ArchiveCapture | null = null, failure: unknown = null, count: number | null = null
   try {
     count = archiveOut(text => {
       const projects = parseProgress(text)
-      const taken = stoppedBlocks(text, ownBlocks(text, projects), askersOf(shown, pending(undefined, true)), now, lastSeen, staleTimeoutMs(), goneBlocksOf(projects)).filter(one => prints.has(one.print))
+      const taken = stoppedBlocks(text, ownBlocks(text, projects), askersOf(shown, late()), now, lastSeen, staleTimeoutMs(), goneBlocksOf(projects)).filter(one => prints.has(one.print))
       if (taken.length === 0) return null
       const spans = taken.map(one => one.span)
       return { text: removeSpans(text, spans), entries: taken.map(one => [`## ${one.span.project || s.uncategorized} · ${localDay(now)}`, ...one.lines.slice(1, -1)].join('\n')), spans }

@@ -236,12 +236,15 @@ export const recordBlocks = (before: string, after: string, spans: readonly Bloc
 
 // Undo of that press. Right after it, the file as it was, byte for byte. After another write, every block goes to the end of its
 // project's section, and the result must read as `current` with exactly those blocks added; a session that is on the board
-// again, or a project with two sections of its name (the owner's call on #2512), refuses the whole Undo.
+// again, also under a new short id with the same full one, or a project with two sections of its name (the owner's call on
+// #2512), refuses the whole Undo.
 const restoreBlocks = (current: string, record: UndoRecord, blocks: NonNullable<UndoRecord['blocks']>): UndoOutcome => {
   if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
   const changed = { ok: false, reason: 'changed' } as const, eol = eolOf(current), lines = linesOf(current), seen = seenOf(lines)
-  const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>()
-  if (record.isUnplaced || scanBlocks(lines).some(one => names.has(one.session))) return changed
+  const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>(), old = scanBlocks(linesOf(record.before))
+  const isSession = (one: BlockSpan, was: BlockSpan): boolean => one.resume != null && one.resume === was.resume && one.agent === was.agent
+  const isBack = (one: BlockSpan): boolean => names.has(one.session) || !old.some(was => was.session === one.session) && old.some(was => names.has(was.session) && isSession(one, was))
+  if (record.isUnplaced || scanBlocks(lines).some(isBack)) return changed
   for (const one of blocks) byProject.set(one.project, [...(byProject.get(one.project) ?? []), '', ...one.lines])
   const places = [...byProject].map(([project, own]) => ({ project, own, secs: sectionsOf(seen, project) }))
   if (places.some(one => one.secs.length > 1)) return changed

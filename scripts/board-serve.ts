@@ -88,7 +88,7 @@ export type ServeOptions = {
   archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // Archive all under Stopped (#2682): what it may take now, a fingerprint for each session, and the press, which gets those of
   // the rows the page shows.
-  stoppedPrints?: (view: View, turns: readonly PendingTurn[]) => ReadonlyMap<string, string>
+  stoppedPrints?: (view: View) => ReadonlyMap<string, string>
   archiveStopped?: (prints: ReadonlySet<string>) => ReturnType<NonNullable<ServeOptions['archiveMany']>>
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
   // move is on, #464), the line to show.
@@ -1401,7 +1401,7 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view, o.pending(false)) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
@@ -1462,7 +1462,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view, o.pending(false)) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
