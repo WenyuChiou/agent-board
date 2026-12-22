@@ -1041,21 +1041,24 @@ test('serve: with no page open, the board on disk at the start is read after the
 })
 
 test('serve: the watch on the address file folder is closed on its next event once that folder is removed (#2675)', async () => {
-  const watchers = []
-  const fs = (path, listener) => {
-    const watcher = Object.assign(new EventEmitter(), { path, listener, isClosed: false, close() { this.isClosed = true } })
-    watchers.push(watcher)
-    return watcher
-  }
-  let folder = ''
-  const board = await startBoard({ fs, holdMs: 60_000, addressFile: root => { folder = join(root, 'address'); mkdirSync(folder); return join(folder, 'board.json') } })
-  try {
-    const watcher = watchers.find(one => one.path === folder)
-    assert.ok(watcher, 'the address file folder is watched')
-    rmSync(folder, { recursive: true, force: true })
-    watcher.listener('rename', 'board.json')
-    assert.equal(watcher.isClosed, true)
-  } finally {
-    await board.close()
+  // An event names no file, or the address file, removed with its folder.
+  for (const name of [null, 'board.json']) {
+    const watchers = []
+    const fs = (path, listener) => {
+      const watcher = Object.assign(new EventEmitter(), { path, listener, isClosed: false, close() { this.isClosed = true } })
+      watchers.push(watcher)
+      return watcher
+    }
+    let folder = ''
+    const board = await startBoard({ fs, holdMs: 60_000, addressFile: root => { folder = join(root, 'address'); mkdirSync(folder); return join(folder, 'board.json') } })
+    try {
+      const watcher = watchers.find(one => one.path === folder)
+      assert.ok(watcher, 'the address file folder is watched')
+      rmSync(folder, { recursive: true, force: true })
+      watcher.listener('rename', name)
+      assert.equal(watcher.isClosed, true, `after an event naming ${name}`)
+    } finally {
+      await board.close()
+    }
   }
 })
