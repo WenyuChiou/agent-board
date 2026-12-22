@@ -2484,16 +2484,31 @@ test('a connector-wired Antigravity home hands a queued message over at its next
   writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
   const status = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8')).messages.find(one => one.id === 'SYNTHETIC-AGY-1').status
 
+  // The hook worker drops the board script's stderr, so this preload notes each deferral the script reports there.
+  const deferrals = join(f.home, 'deferrals.txt')
+  const preload = join(f.home, 'note-deferrals.cjs')
+  writeFileSync(deferrals, '')
+  writeFileSync(preload, `const { appendFileSync } = require('node:fs'), write = process.stderr.write
+process.stderr.write = function (chunk, ...rest) {
+  if (String(chunk) === 'board: mailbox deferred\\n') appendFileSync(${JSON.stringify(deferrals)}, 'deferred\\n')
+  return write.call(this, chunk, ...rest)
+}
+`)
+  env.NODE_OPTIONS = `--require="${preload.replaceAll('\\', '/')}"`
+  const deferred = () => readFileSync(deferrals, 'utf8').split('\n').length - 1
+
   const transcript = join(f.home, '.gemini', 'antigravity', 'brain', 'synthetic-conversation', '.system_generated', 'logs', 'transcript.jsonl')
   const call = () => spawnSync(prompt, { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ conversationId: session, hook_event_name: 'PreInvocation', transcriptPath: transcript }) })
-  // A slow store may defer a turn start, by design, and the message then stays queued for the turn after it.
+  const handed = result => JSON.parse(result.stdout || '{}').injectSteps?.[0]?.ephemeralMessage?.includes(text) === true
+  // A slow store defers a turn start by design (#902) and leaves the message for the next one. Only a turn start that
+  // says it was deferred may be followed by another: one that skips the message in silence fails here.
   let result = call()
-  for (let turn = 2; turn <= 5 && !result.stdout.includes(text); turn++) {
-    assert.deepEqual([result.status, status()], [0, 'queued'], result.stderr)
+  for (let turn = 1; turn < 5 && !handed(result); turn++) {
+    assert.deepEqual([result.status, status(), deferred()], [0, 'queued', turn], `turn start ${turn}: ${result.stdout}\n${result.stderr}`)
     result = call()
   }
   assert.equal(result.status, 0, result.stderr)
-  assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}\n${result.stderr}`)
+  assert.ok(handed(result), `the turn start gives Antigravity the message: ${result.stdout}\n${result.stderr}`)
   // The print hands it over. The board is told after it, and on a busy computer that can miss its time: the card then reads Unsure.
   assert.ok(['accepted', 'uncertain'].includes(status()), `the board no longer holds the message for a later turn: ${status()}`)
 }))
