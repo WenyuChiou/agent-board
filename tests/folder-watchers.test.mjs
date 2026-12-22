@@ -187,3 +187,44 @@ test('board watch marked deaf is armed again with doubling delay and resets afte
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('the board watch closes the watch of a removed folder on its next event and watches again after the wait (#2675)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-board-watch-gone-'))
+  const folder = join(root, 'home')
+  const progress = join(folder, 'progress.md')
+  const inbox = join(folder, 'progress-inbox')
+  mkdirSync(inbox, { recursive: true })
+  writeFileSync(progress, '# Project\n')
+  const watchers = []
+  const boardWatch = watchBoard({
+    progress, inbox, deafMs: 25, rearmMinMs: 50, rearmMaxMs: 200, rearmResetMs: 140,
+    onChange: () => {}, onFail: () => {}, onRearm: () => {},
+    watch: (directory, listener) => {
+      if (!existsSync(directory)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      const current = Object.assign(new EventEmitter(), { directory, listener, isClosed: false, close() { this.isClosed = true }, unref() {} })
+      watchers.push(current)
+      return current
+    },
+  })
+  try {
+    assert.equal(watchers.length, 2)
+    const [home, inboxWatch] = watchers
+    // The inbox folder alone removed: its watch closes, and an event of the home folder arms it again when it returns.
+    rmSync(inbox, { recursive: true, force: true })
+    inboxWatch.listener('rename', null)
+    assert.equal(inboxWatch.isClosed, true)
+    assert.equal(home.isClosed, false)
+    // The whole folder removed: both watches close.
+    rmSync(folder, { recursive: true, force: true })
+    home.listener('rename', null)
+    assert.equal(home.isClosed, true)
+    assert.equal(boardWatch.isWatching(), false)
+    mkdirSync(inbox, { recursive: true })
+    writeFileSync(progress, '# Project\n')
+    await until(() => boardWatch.isWatching(), 'the returned folder was watched again')
+    assert.equal(watchers.at(-1).isClosed, false)
+  } finally {
+    boardWatch.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

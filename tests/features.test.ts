@@ -1256,6 +1256,18 @@ test('a list of options before or / 還是 offers every option, and a clause bef
   }
 })
 
+test('an English list after a colon keeps all its options, with no comma before "or" (#2676)', () => {
+  for (const [question, options] of [
+    ['Pick a layout: A, B or C?', ['A', 'B', 'C']],
+    ['Which layout: red, blue or green?', ['red', 'blue', 'green']],
+    ['Pick a layout: A, B, or C?', ['A', 'B', 'C']],
+    ['Great, ship or hold?', ['ship', 'hold']],
+    ['Tests pass, merge now or wait?', ['merge now', 'wait']],
+  ] as const) {
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+  }
+})
+
 test('an English "Should X be A or B?" question offers A and B as the answers, without the question words', () => {
   expect(askOf('Should the retry limit be 3 or 5?', '', { guessed: guessBinding('', 'Should the retry limit be 3 or 5?', '') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
   expect(askOf('Retry limit', 'Should the retry limit be 3 or 5?', { guessed: guessBinding('', 'Retry limit', 'Should the retry limit be 3 or 5?') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
