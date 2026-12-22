@@ -2602,6 +2602,8 @@ const PAGE_SCRIPT = String.raw`
     // goes too. Clearing the selection also releases the phone sheet and prevents a resize reopening it.
     selectedKey = '';
     renderDetailRail();
+    // Settings covers the page: open, it would hide the sentence that says what to do now (#2705).
+    if (!settings.hidden) closeSettings();
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
@@ -6635,6 +6637,8 @@ const PAGE_SCRIPT = String.raw`
       main.textContent = '';
       add(main, el('p', '', w('serveClosed')));
       document.getElementById('side').hidden = true;
+      // The panel beside main stays: it may hold an answer that was typed and not sent (#2705).
+      if (!settings.hidden) closeSettings();
     };
     call('/api/close', {}).then(function (data) {
       if (data.ok) shut();

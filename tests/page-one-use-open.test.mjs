@@ -1132,6 +1132,8 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     if (!nodes.has(id)) nodes.set(id, makeEl('div'))
     return nodes.get(id)
   }
+  // As in the served page: Settings starts closed.
+  get('settings').hidden = true
   const words = html.match(/<script[^>]*id="words"[^>]*>([\s\S]*?)<\/script>/)
   if (words) get('words').textContent = words[1]
   const pageSessionTag = html.match(/<script[^>]*id="page-session"[^>]*>([\s\S]*?)<\/script>/)
