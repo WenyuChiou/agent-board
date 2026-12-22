@@ -197,13 +197,15 @@ const CJK = /[㐀-鿿]/
 const PICK_OPENING = /^(?:(?:please\s+)?(?:pick|choose|select|which)\b|[請请]?[選选挑哪])/i
 const isShortList = (before: string, last: string): boolean => {
   const at = Math.max(before.lastIndexOf(':'), before.lastIndexOf('：'))
-  // A colon with no space after it is one inside a time, a link, a folder or a name (`10:30`, `https://`, `node:20`), and
-  // a comma with none is one inside a number (`1,50`).
+  // A colon with no space after it is one inside a time, a link, a folder or a name (`10:30`, `https://`, `node:20`), a
+  // full-width one between two digits is a time too, and a comma with no space after it is one inside a number (`1,50`).
   const run = /^(\s*)([^\s,;；。]+),\s+([^\s,;；。]+)\s*$/.exec(before.slice(at + 1))
-  if (at < 0 || run === null || before[at] === ':' && run[1] === '') return false
+  if (at < 0 || run === null || run[1] === '' && (before[at] === ':' || /^\d：\d/.test(before.slice(at - 1)))) return false
   const options = [run[2] ?? '', run[3] ?? '', last]
   if (options.join().toUpperCase() === 'A,B,C') return true
-  const asked = (before.slice(0, at).split(/[.!?]\s|[。！？；;：]/).at(-1) ?? '').trim()
+  // A stop may close a quote (`Pick “Deploy.” CI: pending, wait or cancel?`). One inside a name (`Which U.S. state:`)
+  // counts as the end of a sentence too, so such a question reads as before.
+  const asked = (before.slice(0, at).split(/[.!?]["'”’)\]]*\s|[。！？；;：]/).at(-1) ?? '').trim()
   return PICK_OPENING.test(asked) && options.every(one => /^[^\s,]+$/.test(one) && !CJK.test(one))
 }
 // `Small, medium, large or huge?` and `A、B 還是 C？` list every option before the last one
