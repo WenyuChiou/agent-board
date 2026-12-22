@@ -1,4 +1,5 @@
 import type { BoundGuess } from '../types'
+import { cutLine, splitStepText, stepLine } from './step-words'
 
 // What a step that waits on the person actually asks of them, which decides what the pane
 // offers: a yes or no, a pick among options, a line of input, something to go and do, something
@@ -191,20 +192,6 @@ const lastOption = (text: string): string => {
 const CLAUSE_OPENING =
   /^(?:i|we|you|he|she|they|should|shall|can|could|may|might|will|would|do|does|did|is|are|was|were|which|what|how|who|where|when|why|whether|if|once|after|before|since|because|unless|although|though|while|so|then|but|and)\b/i
 const CJK = /[㐀-鿿]/
-// `Pick a layout: A, B or C?`, `Which color: red, blue or green?`, `選一個版面：…` (#2676): a short request to pick, a colon
-// and three options of one word each, with nothing before and nothing after. After any other words the first part can be a
-// lead-in (`CI: pending, merge or wait?`), which nothing tells from an option, so only these few forms are read here, and
-// any other text reads as it did before them. `A, B or C` is a list after any words. Each part between two ` — ` is read
-// alone, with no `#` in front of it: a board that reads the file has them so (`splitStepText`, `oneLine`), and every
-// board gives the same buttons.
-const SHORT_LIST = /^(.*?) ?(?:: |： ?)([^\s,:：;；。]+), ([^\s,:：;；。]+) ?(?:還是|还是|或是|\bor\b) ?([^\s,?？]+?) ?[呢嗎吗吧]? ?[?？]$/iu
-const PICK_REQUEST =
-  /^(?:(?:[Pp]lease )?(?:[Pp]ick|[Cc]hoose|[Ss]elect) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+|[請请]?[選选挑][擇择]?一\p{Script=Han}{0,6}|哪\p{Script=Han}{1,6})$/u
-const shortList = (part: string): string[] | null => {
-  const [, asked = '', ...options] = SHORT_LIST.exec(questionWords(part)) ?? []
-  const isRead = options.join().toUpperCase() === 'A,B,C' || (PICK_REQUEST.test(asked) && !options.some(one => CJK.test(one)))
-  return isRead ? options : null
-}
 // `Small, medium, large or huge?` and `A、B 還是 C？` list every option before the last one
 // (#1111). The list is the run after the last colon or full stop: items split at `、`, or at
 // commas in a text with no Chinese (where a comma joins clauses). Short words opening a
@@ -261,9 +248,6 @@ const optionsOf = (text: string): string[] => {
     if (isOneClause && !isPermission && isShort && isSingle && isEarlier) return options
   }
   if (match === null) return []
-  // Only the choice found first is read as a short list, so an earlier question keeps its own options.
-  const short = text.includes(',') ? text.replace(/\s+/g, ' ').replace(/^#+ ?/, '').split(/ — (?:#+ ?)?/).map(shortList).find(list => list !== null) : undefined
-  if (short != null && lastOption(match[2] ?? '') === short[2] && (match[1] ?? '').endsWith(`, ${short[1]}`)) return short
   const listed = listBefore(match[1] ?? '')
   if (listed === UNCLEAR_AMOUNTS) return UNCLEAR_AMOUNTS
   if (listed !== null) return [...listed, lastOption(match[2] ?? '')].filter(one => one !== '')
@@ -311,6 +295,26 @@ const wholeList = (list: readonly string[]): string[] | null => {
   return normalized
 }
 
+// `Pick a layout: A, B or C?` and `Which color: red, blue or green?` (#2676). Before a comma the first part can be a lead-in
+// (`CI: pending, merge or wait?`), and nothing in the words tells it from an option. So the question has to be this one form
+// from its first word to its last: a short request to pick, a colon and three options of one word each.
+const PICK_LINE =
+  /^(?:(?:Pick|Choose|Select|Please (?:pick|choose|select)) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+): (\p{L}[\p{L}\p{N}]*), (\p{L}[\p{L}\p{N}]*) or (\p{L}[\p{L}\p{N}]*)\?$/u
+// The pane holds the words as the agent wrote them, every other board holds the block's line split at its first ` — `. So
+// that line is read here, whoever asks, and all boards see the same words. Each reading of a block takes one more run of `#`
+// from the front of a part, so all of them go, and a dash with no note left behind it. Only the one part with options is
+// read, and only when it gives exactly the last two without this: any other text keeps the options it had.
+const pickedOptions = (subject: string, note: string): string[] | null => {
+  const bare = (text: string): string => text.replace(/^[#\s]+/, '')
+  const held = splitStepText(bare(cutLine(stepLine(subject, note)).text.trim().replace(/ —$/, '')))
+  const parts = [held.text, bare(held.note)] as const
+  const asking = parts.filter(one => optionsOf(one).length > 0)
+  const options = asking.length === 1 ? PICK_LINE.exec(asking[0] ?? '')?.slice(1) : undefined
+  if (options === undefined || new Set(options.map(one => one.toLowerCase())).size < 3) return null
+  const read = optionsRead(...parts)
+  return read.length === 2 && read.every((one, at) => one === options[at + 1]) ? options : null
+}
+
 // Choices read from a question's own shown words, bound to them (#1500). The same word rules
 // as before, run at establishment time; mirror surfaces read the stored binding, and
 // file-backed readers re-derive the same binding from the step's shown words on every pass.
@@ -320,6 +324,8 @@ const wholeList = (list: readonly string[]): string[] | null => {
 // options, a bad entry — and binds to the reply box, never to a shorter list or a yes and no.
 // The raw words are stored, as the renderer holds them; the gate strips wrappers to compare.
 export const guessBinding = (producer: string, subject: string, note: string): BoundGuess | undefined => {
+  const picked = pickedOptions(subject, note)
+  if (picked !== null) return { producer, subject, note, options: picked }
   const subjectWords = questionWords(subject)
   const noteWords = questionWords(note)
   const read = optionsRead(subjectWords, noteWords)

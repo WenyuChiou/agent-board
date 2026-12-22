@@ -13,7 +13,7 @@ import type { StepRef, TaskRef } from './view'
 import { sha256 } from './sha256'
 import { isOutranked, pickParent, pickTwinWinner } from './runs'
 import type { FoldOptions } from './runs'
-import { cutLine, oneLine, plain } from './step-words'
+import { cutLine, oneLine, plain, stepLine } from './step-words'
 import { isSilenceTask, isWorkingTask } from './grouping'
 import { isLifecycleStep, isWorkDone } from './lifecycle-steps'
 import { isMaybeClosed, isStopped, observedTime } from './parse'
@@ -124,7 +124,7 @@ const markerOf = (mirror: ProgressMirror, parent?: string): string => {
 // 120 and leave the question listed as waiting. A handoff keeps its suffix whole and cuts the subject.
 const fullStepWords = (task: ProgressMirrorTask): string => {
   const note = task.blocked !== null && task.blocked !== '' ? task.blocked : task.status === 'completed' ? '' : (task.why ?? '')
-  return `${oneLine(task.subject)}${note === '' ? '' : ` — ${oneLine(note)}`}`
+  return stepLine(task.subject, note)
 }
 export const stepWords = (task: ProgressMirrorTask, s: Strings = ZH_TW): string => {
   if (task.handoffTo) return `${cutLine(oneLine(task.subject)).text} — ${s.transferredTo(oneLine(task.handoffTo))}`

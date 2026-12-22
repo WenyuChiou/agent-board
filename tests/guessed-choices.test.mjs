@@ -14,6 +14,7 @@ const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { putCodexBlock } = await import('../hooks/codex.ts')
 const { renderAutoBlock, stepWords } = await import('../hooks/blocks.ts')
+const { splitStepText } = await import('../hooks/step-words.ts')
 const { answersOf, boardItems, fingerprint } = await import('../hooks/board.ts')
 const { serveAction, serveModel } = await import('../hooks/serve.ts')
 const { isSameAskDrawn } = await import('../hooks/ask.ts')
@@ -1060,4 +1061,32 @@ test('a summary that finishes the same step as the last one does not write it tw
   // The same words finished under another task's title are a step of their own.
   const ran = applyDigest(emptyMirror('abcdef01', 'demo', NOW), { title: 'Fix export', context: '', done: 'Ran tests', next: '', ask: '', why: '' }, NOW)
   assert.deepEqual(done(applyDigest(ran, { title: 'Speed up import', context: '', done: 'Ran tests', next: '', ask: '', why: '' }, NOW + 1)), ['Ran tests', 'Ran tests'])
+})
+
+// The pane reads the words the agent wrote; every other board reads the block's line, split at its first ` — `, and may
+// write it into a block again. Marks a person or an agent can leave anywhere in the words must not make them disagree.
+test('a short list after a colon gives the same buttons on every board, wherever a mark stands in it (#2676)', () => {
+  const marks = ['#', '# ', ' ', '  ', '\n', '\t', ' — ', '—', '<!--', '-->', '"', '“', '(', '?', '.', ':', ',', ' or ', '\u00a0', '\u3000', 'x'.repeat(100)]
+  const optionsOf = (subject, note) => guessBinding('', subject, note)?.options ?? []
+  const filed = (subject, note) => splitStepText(stepWords({ subject, why: note, status: 'waiting', blocked: null }).trim())
+  const texts = [['Pick a layout: A, B or C?', ''], ['Pick a layout: A, B or C?', 'the site needs it'], ['Decide the look', 'Which layout: red, blue or green?'], ['Decide the look — Pick one: x, y or z?', '']]
+  let threes = 0
+  for (const [subject, note] of texts) {
+    for (const [words, build] of [[subject, one => [one, note]], [note, one => [subject, one]]]) {
+      for (let at = 0; at <= words.length; at += 1) {
+        for (const mark of ['', ...marks]) {
+          const [s, n] = build(words.slice(0, at) + mark + words.slice(at))
+          const pane = optionsOf(s, n)
+          // Words with no such list keep what they had, and there the boards may already differ.
+          const file = filed(s, n)
+          const read = optionsOf(file.text, file.note)
+          if (pane.length !== 3 && read.length !== 3) continue
+          threes += 1
+          const again = filed(file.text, file.note)
+          assert.deepEqual([read, optionsOf(again.text, again.note)], [pane, pane], JSON.stringify([s, n]))
+        }
+      }
+    }
+  }
+  assert.ok(threes > 1000, String(threes))
 })
