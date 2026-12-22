@@ -340,6 +340,8 @@ test('an Archive all with no answer in time says so under the Stopped header and
     const undo = board.main.getByRole('button', { name: 'Undo', exact: true })
     await undo.waitFor({ state: 'visible', timeout: 15_000 })
     assert.ok(!readFileSync(progress, 'utf8').includes(first), 'the late answer came without an archive')
+    // The row leaves with the page's next look at the board; seen before that, it would say nothing about Undo.
+    await row.waitFor({ state: 'detached' })
     await undo.click()
     await row.waitFor({ state: 'visible' })
     assert.ok(readFileSync(progress, 'utf8').includes(first), 'Undo did not put the task back')
