@@ -437,11 +437,12 @@ disconnects its receivers; they must reconnect explicitly to the new board URL. 
 only the browser tab leaves the local service and receivers running. Local idle shutdown
 is 60 minutes by default: they run from the last page request, or from the last register or
 poll of a connected session if that is later, so a board does not go while a session is
-connected to it. An automatic receiver (one registered `unclaimed`, as the board's own
-are) polls whether or not anyone uses its session, so it does not count. `--idle-minutes 30` sets another time, which runs from the last page request
-only, and `--idle-minutes 0` disables it; either way a delivery under way is waited for. The
-LAN listener's separate timeout is unchanged, and receiver traffic under `/api/messages/*`
-never refreshes it.
+connected to it. An automatic receiver (one registered `unclaimed`, as the board's own are)
+polls whether or not anyone uses its session, so it does not count. Neither does a hook
+mailbox: its message waits there until the board is back. `--idle-minutes 30` sets another
+time, which runs from the last page request only, and `--idle-minutes 0` disables it; either
+way a delivery under way is waited for. The LAN listener's separate timeout is unchanged, and
+receiver traffic under `/api/messages/*` never refreshes it.
 
 ## What the receipts mean
 
