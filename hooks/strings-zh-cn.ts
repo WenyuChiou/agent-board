@@ -1353,8 +1353,6 @@ export const ZH_CN: Strings = {
   pgStartIn: (agent: string): string => `开一个新的 ${agent} 任务，它的进度就会出现在这里。`,
   pgConnectHere: '接上这台电脑里的 AI，它们的进度就会出现在这里。',
   pgNoAgents: '这台电脑里没找到 AI。装好以后，用 npx @wenyuchiou/agent-board setup 接上。',
-  pgConnectFailed: '没有接上。',
-  pgConnectWhy: '看原因',
   pgStartAny: '在你设置好的代理里开一个新任务，它的进度就会出现在这里。用 npx @wenyuchiou/agent-board setup 接上代理。',
   pgConnect: '接上一个代理：npx @wenyuchiou/agent-board setup',
   pgConnected: '已连接',

@@ -18,74 +18,83 @@ loader.deregister()
 const NOW = Date.parse('2026-12-22T12:00:00Z')
 const COMMAND = 'npx @wenyuchiou/agent-board setup'
 const WORK = '## Synthetic\n<!-- auto session=abcd1234 agent=cursor state=working updated=2026-12-22T11:59:00Z -->\n### Synthetic work\n- [~] First step\n<!-- /auto session=abcd1234 -->\n'
-const never = new Promise(() => {})
 
 // The shipped page in a real browser on an empty board; only the board's answers are synthetic. No real home, program or
 // board service is touched. `found`, `joined` and `untrusted` are the AIs on this computer, as /api/agents tells them, and a
 // test may change them while the page is open. `look`, `question` and `setup` are awaited before their request is answered.
 const opened = async (options, run) => {
-  const { lang = 'en', isLan = false, found = [], connected = [], untrusted = [], look, question, setup, isTimed = false, width = 1280, height = 800 } = options
+  const { lang = 'en', isLan = false, found = [], connected = [], live = [], untrusted = [], look, question, setup, isTimed = false, width = 1280, height = 800 } = options
   const s = STRINGS[lang]
-  const joined = new Set(connected)
+  const joined = new Set(connected), waiting = new Set(untrusted)
   const reads = [], asked = [], posts = []
-  let source = ''
+  const board = { text: '', isDown: false }
   const browser = await chromium.launch({ headless: true })
   try {
     const page = await browser.newPage({ viewport: { width, height } })
     if (isTimed) await page.clock.install({ time: NOW })
-    const agentRow = agent => ({ agent, name: s.agentNames[agent], ...settingsAgentState(joined.has(agent), false, untrusted.includes(agent), found.includes(agent), s) })
+    const agentRow = agent => ({ agent, name: s.agentNames[agent], ...settingsAgentState(joined.has(agent), false, waiting.has(agent), found.includes(agent), s) })
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
+      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic', isLan) })
+      if (board.isDown) return route.abort()
       if (url.pathname === '/api/board') {
-        const model = serveModel(buildView(parseProgress(source), [], null, NOW, 0, {}, s), [], s, new Set(), isLan, undefined, false, { now: NOW, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
-        return route.fulfill({ json: { model } })
+        const model = serveModel(buildView(parseProgress(board.text), [], null, NOW, 0, {}, s), [], s, new Set(), isLan, undefined, false, { now: NOW, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
+        return route.fulfill({ json: { model, messaging: { connections: live.map(agent => ({ agent, id: `${agent}-1`, session: 'synthetic' })), messages: [] } } })
       }
       if (url.pathname === '/api/agents' && url.searchParams.has('agent')) {
         const agent = url.searchParams.get('agent')
         const isSetup = url.searchParams.get('action') === 'setup'
         asked.push(agent)
-        await question?.(agent)
-        return route.fulfill({ json: { status: 200, count: 2, note: isSetup ? s.settingsAgentSetupConfirm(s.agentNames[agent], 2, false) : s.settingsAgentRemoveConfirm(s.agentNames[agent]) } })
+        await question?.(agent, asked.length)
+        return route.fulfill({ json: { status: 200, count: 2, note: isSetup ? s.settingsAgentSetupConfirm(s.agentNames[agent], waiting.has(agent) ? 0 : 2, waiting.has(agent)) : s.settingsAgentRemoveConfirm(s.agentNames[agent]) } })
       }
       if (url.pathname === '/api/agents') {
+        // The rows are as they were when the board was asked, however long its answer takes.
+        const rows = ['codex', 'cursor', 'grok', 'opencode'].map(agentRow)
         reads.push(url.pathname)
         const status = await look?.(reads.length) ?? 200
-        const rows = ['codex', 'cursor', 'grok', 'opencode'].map(agentRow)
-        return route.fulfill({ status, json: status === 200 ? { rows: isLan ? rows.map(row => ({ ...row, button: null })) : rows } : {} })
-      }
-      if (url.pathname === '/api/agents/remove') {
-        joined.delete(request.postDataJSON().agent)
-        return route.fulfill({ json: { status: 200, note: 'Removed.' } })
+        return route.fulfill({ status, json: status === 200 ? { rows } : {} })
       }
       if (url.pathname === '/api/agents/setup') {
         const { agent } = request.postDataJSON()
         posts.push(agent)
-        const answer = await setup?.(agent, joined) ?? { status: 200, note: s.settingsAgentSetupDone(s.agentNames[agent]) }
-        if (answer.status === 200) joined.add(agent)
+        const answer = await setup?.(agent) ?? { status: 200, note: s.settingsAgentSetupDone(s.agentNames[agent]) }
+        if (answer.status === 200) { joined.add(agent); waiting.delete(agent) }
         return route.fulfill({ status: answer.status, json: answer })
       }
-      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic', isLan) })
       return route.fulfill({ status: 404, body: '' })
     })
     await page.goto('https://agent-board.example.test/?t=synthetic')
     const start = page.locator('#board > .fresh')
     await start.waitFor()
     const row = agent => start.locator('.start-agents > li').filter({ hasText: s.agentNames[agent] })
-    const press = (agent, label) => row(agent).getByRole('button', { name: `${label} ${s.agentNames[agent]}` })
-    await run({ page, s, start, rows: start.locator('.start-agents > li'), row, press, joined, reads, asked, posts, show: text => { source = text } })
+    const settings = page.locator('#settings')
+    await run({
+      page, s, start, row, settings, joined, waiting, reads, asked, posts, board,
+      rows: start.locator('.start-agents > li'),
+      press: agent => row(agent).getByRole('button', { name: `${s.settingsAgentSetup} ${s.agentNames[agent]}` }),
+      inSettings: (agent, label = s.settingsAgentSetup) => settings.getByRole('button', { name: `${label} ${s.agentNames[agent]}` }),
+      question: (agent, count = 2) => settings.locator('#settings-agent-confirm').getByText(s.settingsAgentSetupConfirm(s.agentNames[agent], count, count === 0)),
+      confirm: settings.getByRole('button', { name: s.settingsAgentConfirm }),
+      close: settings.getByRole('button', { name: s.settingsClose }),
+      said: settings.locator('#settings-result'),
+      comeBack: () => page.evaluate(() => { window.dispatchEvent(new Event('focus')) }),
+      // What the keyboard is on: a button by its name, anything else by its words.
+      focused: () => page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent ?? ''),
+      holdEnter: async () => {
+        for (let times = 0; times < 8; times += 1) { await page.keyboard.down('Enter'); await page.waitForTimeout(20) }
+        await page.keyboard.up('Enter')
+      },
+    })
   } finally { await browser.close() }
 }
-// What the keyboard is on: a button by its name, anything else by its words.
-const focused = page => page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent ?? '')
-const holdEnter = async page => {
-  for (let times = 0; times < 8; times += 1) await page.keyboard.down('Enter')
-  await page.keyboard.up('Enter')
-}
+const never = new Promise(() => {})
+const held = () => { let release = () => {}; const until = new Promise(done => { release = done }); return { until, release } }
 
 test('an empty board lists the AIs found on this computer, one Set up button each and no command, in every language, light and dark, wide and at 375 px (#2681)', { timeout: 90_000 }, async () => {
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
-    await opened({ lang, found: ['cursor', 'opencode'] }, async ({ page, s, start, rows, press }) => {
+    await opened({ lang, found: ['cursor', 'opencode'] }, async ({ page, s, start, rows, press, question }) => {
       await rows.first().waitFor()
       assert.deepEqual(await rows.locator('strong').allInnerTexts(), [s.agentNames.cursor, s.agentNames.opencode])
       assert.deepEqual(await rows.locator('button').allInnerTexts(), [s.settingsAgentSetup, s.settingsAgentSetup])
@@ -101,155 +110,222 @@ test('an empty board lists the AIs found on this computer, one Set up button eac
         }
       }
       await pictures('list')
-      await press('cursor', s.settingsAgentSetup).click()
-      await press('cursor', s.settingsAgentConfirm).waitFor()
+      await press('cursor').click()
+      await question('cursor').waitFor()
       await pictures('question')
     })
   }
 })
 
-test('Set up on the empty board asks in the row, sends what Settings sends, and the row changes without a reload (#2681)', { timeout: 60_000 }, async () => {
-  await opened({ found: ['cursor', 'opencode'] }, async ({ page, s, start, rows, row, press, posts, show }) => {
+test("Set up on the empty board goes to that AI's question in Settings, and the list follows the board without a reload (#2681)", { timeout: 60_000 }, async () => {
+  await opened({ found: ['cursor', 'opencode'] }, async ({ page, s, start, rows, row, press, settings, inSettings, question, confirm, close, said, focused, asked, posts, board }) => {
     await page.evaluate(() => { window.isSamePage = true })
-    const question = s.settingsAgentSetupConfirm('Cursor', 2, false)
-    await press('cursor', s.settingsAgentSetup).press('Enter')
-    await row('cursor').getByText(question).waitFor()
-    assert.equal(await focused(page), question, 'the keyboard is on the question')
-    await page.keyboard.press('Tab')
-    assert.equal(await focused(page), `${s.settingsAgentConfirm} Cursor`)
+    await press('cursor').press('Enter')
+    await question('cursor').waitFor()
+    assert.equal(await focused(), s.settingsAgentConfirm)
     await page.keyboard.press('Tab')
     await page.keyboard.press('Enter')
-    assert.equal(await focused(page), `${s.settingsAgentSetup} Cursor`, 'Cancel gives the keyboard back to Set up')
-    assert.deepEqual(posts, [], 'nothing is sent before the person confirms')
-    await press('cursor', s.settingsAgentSetup).click()
-    await press('cursor', s.settingsAgentConfirm).click()
-    await row('cursor').getByText(s.settingsAgentStart).waitFor()
+    assert.equal(await question('cursor').isVisible(), false, 'Cancel takes the question away')
+    assert.equal(await focused(), `${s.settingsAgentSetup} Cursor`)
+    assert.deepEqual([asked, posts], [['cursor'], []], 'nothing is sent before the person confirms')
+    await inSettings('cursor').press('Enter')
+    await confirm.press('Enter')
+    await said.getByText(s.settingsAgentSetupDone('Cursor')).waitFor()
+    await inSettings('cursor', s.settingsAgentRemove).waitFor()
     assert.deepEqual(posts, ['cursor'])
-    assert.equal(await row('cursor').locator('button').count(), 0)
-    await start.getByText(s.pgStartIn('Cursor')).waitFor()
-    assert.equal(await press('opencode', s.settingsAgentSetup).count(), 1, 'the other AI can still be set up here')
-    await press('opencode', s.settingsAgentSetup).press('Enter')
-    await press('opencode', s.settingsAgentConfirm).press('Enter')
+    await close.click()
+    assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.settingsAgentStart}`)
+    assert.equal(await focused(), s.pgStartIn('Cursor'), 'the pressed button is gone: the keyboard is on the next step')
+    await press('opencode').press('Enter')
+    await confirm.press('Enter')
+    await inSettings('opencode', s.settingsAgentRemove).waitFor()
+    await page.keyboard.press('Escape')
     await start.getByText(s.pgStartIn('Cursor / OpenCode')).waitFor()
     assert.equal(await rows.first().isVisible(), false, 'the list goes when every AI found is set up')
-    assert.equal(await focused(page), s.pgStartIn('Cursor / OpenCode'), 'the keyboard is on the next step')
-    show(WORK)
+    board.text = WORK
     await page.locator('#needs').waitFor()
     assert.equal(await start.count(), 0, 'an empty board no longer')
+    assert.equal(await settings.isVisible(), false)
     assert.equal(await page.evaluate(() => window.isSamePage), true)
   })
 })
 
-test('a held Enter asks once and sends nothing by itself, and a late question does not take the keyboard from another row (#2681)', { timeout: 60_000 }, async () => {
-  let release = () => {}
-  let wait
-  await opened({ found: ['cursor', 'opencode'], question: () => wait }, async ({ page, s, row, press, asked, posts }) => {
-    await press('cursor', s.settingsAgentSetup).focus()
-    await holdEnter(page)
-    await press('cursor', s.settingsAgentConfirm).waitFor()
-    await holdEnter(page)
+test('an Enter held down and a double click press one button, on the list and in Settings (#2681)', { timeout: 60_000 }, async () => {
+  await opened({ found: ['cursor', 'opencode'] }, async ({ page, s, press, settings, question, confirm, close, said, holdEnter, asked, posts }) => {
+    await press('cursor').focus()
+    await holdEnter()
+    await question('cursor').waitFor()
     assert.deepEqual([asked, posts], [['cursor'], []])
-    await press('cursor', s.settingsAgentConfirm).focus()
-    await holdEnter(page)
-    await row('cursor').getByText(s.settingsAgentStart).waitFor()
-    await holdEnter(page)
-    assert.deepEqual([asked, posts], [['cursor'], ['cursor']], 'one setup, and none of the next AI')
+    await confirm.focus()
+    await holdEnter()
+    await said.getByText(s.settingsAgentSetupDone('Cursor')).waitFor()
+    assert.deepEqual([asked, posts], [['cursor'], ['cursor']])
+    await close.focus()
+    await holdEnter()
+    assert.equal(await settings.isVisible(), false, 'closed, and not opened again by the button that has the keyboard now')
+    const { x, y, width, height } = await press('opencode').boundingBox()
+    for (const size of [1280, 375]) {
+      await page.setViewportSize({ width: size, height: 800 })
+      await press('opencode').dblclick()
+      await question('opencode').waitFor()
+      await page.keyboard.press('Escape')
+    }
+    assert.ok(x >= 0 && y >= 0 && width >= 24 && height >= 24)
+    assert.deepEqual([asked, posts], [['cursor', 'opencode', 'opencode'], ['cursor']])
   })
-  wait = new Promise(done => { release = done })
-  await opened({ found: ['cursor', 'opencode'], question: () => wait }, async ({ page, s, row, press, posts }) => {
-    await press('cursor', s.settingsAgentSetup).press('Enter')
-    await row('cursor').getByText(s.pressPending).waitFor()
-    await press('opencode', s.settingsAgentSetup).focus()
-    release()
-    await press('cursor', s.settingsAgentConfirm).waitFor()
-    assert.equal(await focused(page), `${s.settingsAgentSetup} OpenCode`)
+})
+
+test('a question belongs to the press that asked for it: a close, a newer press and a changed row each end it (#2681)', { timeout: 60_000 }, async () => {
+  const cursor = held()
+  await opened({ found: ['cursor', 'opencode'], question: (agent, time) => agent === 'cursor' && time === 1 ? cursor.until : undefined }, async ({ page, press, settings, inSettings, question, confirm, close, said, posts, s }) => {
+    await press('cursor').click()
+    await close.click()
+    await press('opencode').click()
+    await question('opencode').waitFor()
+    cursor.release()
+    await page.waitForTimeout(200)
+    assert.equal(await question('opencode').isVisible(), true, 'the late question for Cursor changes nothing')
+    await inSettings('cursor').click()
+    await question('cursor').waitFor()
+    await confirm.click()
+    await said.getByText(s.settingsAgentSetupDone('Cursor')).waitFor()
+    assert.deepEqual(posts, ['cursor'])
+    assert.equal(await settings.isVisible(), true)
+  })
+  await opened({ found: ['cursor'], question: (agent, time) => time === 1 ? never : undefined }, async ({ press, question, close }) => {
+    await press('cursor').click()
+    await close.click()
+    await press('cursor').click()
+    await question('cursor').waitFor()
+  })
+  // Set up in a terminal while the list still says that it is not.
+  const late = held()
+  await opened({ found: ['cursor'], question: () => late.until }, async ({ page, s, press, inSettings, question, joined, posts, focused }) => {
+    joined.add('cursor')
+    await press('cursor').click()
+    await inSettings('cursor', s.settingsAgentRemove).waitFor()
+    late.release()
+    await page.waitForTimeout(200)
+    assert.equal(await question('cursor').isVisible(), false)
+    assert.equal(await focused(), s.settingsClose)
     assert.deepEqual(posts, [])
   })
+  // Codex waits for approval, then its setup is removed elsewhere: its button is the same, the question would not be.
+  await opened({ found: ['codex'], connected: ['codex'], untrusted: ['codex'] }, async ({ s, press, question, joined, waiting, comeBack, focused }) => {
+    await press('codex').click()
+    await question('codex', 0).waitFor()
+    joined.delete('codex')
+    waiting.delete('codex')
+    await comeBack()
+    await question('codex', 0).waitFor({ state: 'hidden' })
+    assert.equal(await focused(), `${s.settingsAgentSetup} Codex`)
+  })
 })
 
-test('a setup that fails says so in one short sentence, with the reason one press away in Settings, also when it left files behind (#2681)', { timeout: 60_000 }, async () => {
+test('closing Settings gives the keyboard back to the button that opened it, or to what stands there now (#2681)', { timeout: 60_000 }, async () => {
+  const ways = [({ page }) => page.keyboard.press('Escape'), ({ close }) => close.press('Enter'), ({ page }) => page.mouse.click(5, 5)]
+  await opened({ found: ['cursor', 'opencode'] }, async context => {
+    const { page, s, press, settings, inSettings, question, focused, joined, board } = context
+    for (const leave of ways) {
+      await press('opencode').press('Enter')
+      await question('opencode').waitFor()
+      await leave(context)
+      await settings.waitFor({ state: 'hidden' })
+      assert.equal(await focused(), `${s.settingsAgentSetup} OpenCode`)
+    }
+    joined.add('opencode')
+    await press('opencode').press('Enter')
+    await inSettings('opencode', s.settingsAgentRemove).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await focused(), s.pgStartIn('OpenCode'))
+    await press('cursor').press('Enter')
+    await question('cursor').waitFor()
+    board.text = WORK
+    await page.locator('#needs').waitFor({ state: 'attached' })
+    assert.equal(await question('cursor').isVisible(), true, 'the first task does not close Settings')
+    await page.keyboard.press('Escape')
+    assert.equal(await focused(), s.settingsTitle, 'the list is gone')
+  })
+})
+
+test('a setup that fails says why in Settings and changes nothing in the list, also when Settings was closed meanwhile (#2681)', { timeout: 60_000 }, async () => {
   const note = `agent-board: setup could not read ~/.cursor/hooks.json. Run ${COMMAND} --remove and try again.`
-  for (const isHalfDone of [false, true]) {
-    await opened({ found: ['cursor'], setup: (agent, joined) => { if (isHalfDone) joined.add(agent); return { status: 409, note } } }, async ({ page, s, start, row, press, reads }) => {
-      await press('cursor', s.settingsAgentSetup).press('Enter')
-      const looks = reads.length
-      await press('cursor', s.settingsAgentConfirm).press('Enter')
-      await press('cursor', s.pgConnectWhy).waitFor()
-      while (reads.length === looks) await page.waitForTimeout(20)
-      await page.waitForTimeout(100)
-      assert.equal(await row('cursor').locator('.start-state').innerText(), s.pgConnectFailed)
-      assert.equal(await focused(page), s.pgConnectFailed)
-      const text = await start.innerText()
-      assert.ok(!/~|\/|npx|remove/i.test(text), text)
-      assert.ok(!text.includes(s.pgStartIn('Cursor')), 'an AI whose setup failed is not one to start')
-      assert.equal(await press('cursor', s.settingsAgentSetup).count(), isHalfDone ? 0 : 1, 'another try is one press away, as in Settings')
-      await press('cursor', s.pgConnectWhy).click()
-      await page.locator('#settings-result').getByText(note).waitFor()
-      if (!isHalfDone) return
-      await page.locator('#settings-agent-list').getByRole('button', { name: `${s.settingsAgentRemove} Cursor` }).click()
-      await page.locator('#settings-agent-yes').click()
-      await page.locator('#settings-agent-list').getByRole('button', { name: `${s.settingsAgentSetup} Cursor` }).waitFor()
-      await page.keyboard.press('Escape')
-      assert.equal(await row('cursor').locator('.start-state').innerText(), s.settingsAgentNotSetUp, 'once it is removed, the failure is over')
-    })
-  }
+  const answer = held()
+  await opened({ found: ['cursor'], setup: async () => { await answer.until; return { status: 409, note } } }, async ({ s, start, row, press, question, confirm, close, said, posts }) => {
+    await press('cursor').click()
+    await confirm.click()
+    await close.click()
+    await press('cursor').click()
+    await said.getByText(s.settingsAgentsBusy).waitFor()
+    await close.click()
+    answer.release()
+    await start.page().waitForTimeout(200)
+    assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.settingsAgentNotSetUp} ${s.settingsAgentSetup}`)
+    assert.ok(!/~|npx|--remove/.test(await start.innerText()))
+    await press('cursor').click()
+    await said.getByText(note).waitFor()
+    await question('cursor').waitFor()
+    await close.click()
+    await press('cursor').click()
+    await question('cursor').waitFor()
+    assert.equal(await said.innerText(), '', 'what was said once is not said again')
+    assert.deepEqual(posts, ['cursor'])
+  })
 })
 
-test('the empty board never waits without a word: a slow look gives the command, and a request without an answer lets go (#2681)', { timeout: 60_000 }, async () => {
-  let release = () => {}
-  await opened({ isTimed: true, found: ['cursor'], look: () => new Promise(done => { release = done }) }, async ({ page, s, start, row }) => {
+test('the empty board never waits without a word: a slow look, a failed one, and an answer the board kept (#2681)', { timeout: 60_000 }, async () => {
+  const slow = held()
+  await opened({ isTimed: true, found: ['cursor'], look: () => slow.until }, async ({ page, s, start, row }) => {
     assert.equal((await start.innerText()).includes(COMMAND), false)
     await page.clock.fastForward(1000)
     await start.getByText(s.pgStartAny).waitFor()
-    release()
+    slow.release()
     await row('cursor').waitFor()
     assert.equal((await start.innerText()).includes(COMMAND), false, 'the rows take its place')
   })
-  let answer = () => {}
-  const setup = () => new Promise(done => { answer = done })
-  await opened({ isTimed: true, found: ['cursor', 'opencode'], question: agent => agent === 'opencode' ? never : undefined, setup }, async ({ page, s, row, press }) => {
-    await press('opencode', s.settingsAgentSetup).click()
-    await press('cursor', s.settingsAgentSetup).click()
-    await row('cursor').getByText(s.settingsAgentsBusy).waitFor()
-    await page.clock.fastForward(60_000)
-    await row('opencode').getByText(s.pgConnectFailed, { exact: true }).waitFor()
-    await press('cursor', s.settingsAgentSetup).click()
-    await press('cursor', s.settingsAgentConfirm).click()
-    await row('cursor').getByText(s.pressPending).waitFor()
-    await page.clock.fastForward(60_000)
-    await row('cursor').getByText(s.pgConnectFailed, { exact: true }).waitFor()
-    answer({ status: 200, note: s.settingsAgentSetupDone('Cursor') })
-    await row('cursor').getByText(s.settingsAgentStart).waitFor()
-  })
-})
-
-test('a row keeps up with what happens elsewhere: a failed look after a setup, a setup in a terminal, a removal in Settings (#2681)', { timeout: 60_000 }, async () => {
-  const comeBack = page => page.evaluate(() => { window.dispatchEvent(new Event('focus')) })
-  await opened({ found: ['cursor', 'opencode'], look: time => time === 2 ? 500 : 200 }, async ({ page, s, start, row, press, joined }) => {
-    await press('cursor', s.settingsAgentSetup).click()
-    await press('cursor', s.settingsAgentConfirm).click()
-    await row('cursor').getByText(s.settingsAgentSetupDone('Cursor')).waitFor()
+  await opened({ isTimed: true, found: ['cursor', 'opencode'], look: time => time === 1 ? 500 : 200 }, async ({ page, s, start, rows, row, press, settings, comeBack, joined }) => {
+    await start.getByText(s.pgStartAny).waitFor()
+    await comeBack()
+    await rows.first().waitFor()
+    // Set up in a terminal less than ten seconds after the board looked: the first answer is the kept one.
+    const before = await press('opencode').elementHandle()
+    const kept = page.waitForResponse('**/api/agents')
+    await comeBack()
+    await kept
     await page.waitForTimeout(200)
-    assert.equal(await row('cursor').locator('.start-state').innerText(), s.settingsAgentSetupDone('Cursor'), 'the failed look takes nothing back')
-    joined.add('opencode')
-    await comeBack(page)
-    await start.getByText(s.pgStartIn('Cursor / OpenCode')).waitFor()
-  })
-  // Codex set up but not approved, Cursor set up: once Cursor is removed there is nothing to start, and both can be set up here.
-  await opened({ found: ['codex', 'cursor'], connected: ['codex', 'cursor'], untrusted: ['codex'] }, async ({ page, s, start, row, press }) => {
+    assert.equal(await before.evaluate(node => node.isConnected), true, 'the same rows are not drawn again')
+    joined.add('cursor')
+    await page.clock.fastForward(10_000)
     await start.getByText(s.pgStartIn('Cursor')).waitFor()
-    await row('codex').getByText(s.settingsAgentApproval).waitFor()
-    await page.locator('[data-settings-toggle]:visible').first().click()
-    await page.locator('#settings-agent-list').getByRole('button', { name: `${s.settingsAgentRemove} Cursor` }).click()
-    await page.locator('#settings-agent-yes').click()
-    await page.locator('#settings-agent-list').getByRole('button', { name: `${s.settingsAgentSetup} Cursor` }).waitFor()
-    await page.keyboard.press('Escape')
-    await start.getByText(s.pgConnectHere).waitFor()
-    for (const agent of ['codex', 'cursor']) assert.equal(await press(agent, s.settingsAgentSetup).count(), 1, agent)
+    assert.equal(await row('cursor').locator('button').count(), 0)
+    assert.equal(await settings.isVisible(), false)
+    assert.equal(await settings.locator('#settings-result').innerText(), '', 'a failed look with Settings closed says nothing there')
   })
 })
 
-test('an empty board gives the command only when no AI is found, and no list when every one found is set up (#2681)', { timeout: 60_000 }, async () => {
+test('a lost board leaves the buttons of the list on, and Settings says what it cannot do until the board is back (#2681)', { timeout: 60_000 }, async () => {
+  await opened({ found: ['cursor'] }, async ({ page, s, press, inSettings, question, close, said, comeBack, board }) => {
+    await press('cursor').waitFor()
+    board.isDown = true
+    await comeBack()
+    await page.getByText(s.serveOffline).first().waitFor()
+    assert.equal(await press('cursor').isEnabled(), true)
+    await press('cursor').click()
+    await said.getByText(s.pressFailed).waitFor()
+    await close.click()
+    await page.locator('#settings-toggle').click()
+    await said.getByText(s.settingsAgentsReadFailed).waitFor()
+    board.isDown = false
+    await comeBack()
+    await inSettings('cursor').waitFor()
+    assert.equal(await said.innerText(), '', 'the next answer takes the failure away')
+    await close.click()
+    await press('cursor').click()
+    await question('cursor').waitFor()
+  })
+})
+
+test('the list names the AIs that are connected already, and goes when none is left to set up (#2681)', { timeout: 60_000 }, async () => {
   await opened({}, async ({ s, start, rows }) => {
     await start.getByText(s.pgNoAgents).waitFor()
     assert.ok(s.pgNoAgents.includes(COMMAND))
@@ -259,14 +335,21 @@ test('an empty board gives the command only when no AI is found, and no list whe
     await start.getByText(s.pgStartIn('Cursor')).waitFor()
     assert.equal(await rows.first().isVisible(), false)
   })
+  // A Claude Code session that opened the board is connected; the other AI is still offered.
+  await opened({ found: ['cursor'], live: ['claude'] }, async ({ s, start, press }) => {
+    await press('cursor').waitFor()
+    await start.getByText(s.pgStartIn(s.agentNames.claude)).waitFor()
+  })
 })
 
 test('the empty board on the network offers no button and asks for no AIs (#2681)', { timeout: 60_000 }, async () => {
-  await opened({ isLan: true, found: ['cursor'], width: 375 }, async ({ page, s, start, reads }) => {
+  await opened({ isLan: true, found: ['cursor'], width: 375 }, async ({ page, s, start, settings, comeBack, reads }) => {
     await start.getByText(s.pgStartAny).waitFor()
-    await page.evaluate(() => { window.dispatchEvent(new Event('focus')) })
+    await comeBack()
     await page.waitForTimeout(200)
-    assert.equal(await start.locator('button').count(), 0)
     assert.deepEqual(reads, [])
+    await page.locator('#settings-toggle').click()
+    await settings.getByText(s.settingsAgentNotSetUp).first().waitFor()
+    assert.equal(await start.locator('button').count(), 0, 'nor after Settings has read them')
   })
 })
