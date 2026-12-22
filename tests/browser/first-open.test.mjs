@@ -271,7 +271,7 @@ test('a question takes the keyboard only from where the press left it, and a key
   })
   // Seven AIs in a small window. The clock stands still, so the first click comes in the moment the question does.
   const agents = ['codex', 'cursor', 'grok', 'opencode', 'antigravity', 'hermes', 'openclaw']
-  await opened({ agents, found: agents, isTimed: true, width: 375, height: 667 }, async ({ page, press, question, confirm, focused, posts }) => {
+  await opened({ agents, found: agents, isTimed: true, width: 375, height: 667 }, async ({ page, s, press, inSettings, question, confirm, focused, posts }) => {
     await press('openclaw').waitFor()
     await page.clock.pauseAt(NOW + 60_000)
     await press('openclaw').click()
@@ -293,10 +293,19 @@ test('a question takes the keyboard only from where the press left it, and a key
     assert.deepEqual([await question('openclaw').isVisible(), await focused()], [true, 'the question'])
     await page.keyboard.press('Enter')
     assert.deepEqual([await question('openclaw').isVisible(), posts], [true, []])
-    // An assistive tool's click has no button going down before it.
-    await confirm.dispatchEvent('click', { detail: 1 })
-    await question('openclaw').waitFor({ state: 'hidden' })
-    assert.deepEqual(posts, ['openclaw'])
+    // A touch that scrolls, and a press let go beside Confirm, are over; an assistive tool's click has no press before it.
+    await page.locator('#settings-agent-cancel').click()
+    for (const [agent, end, place] of [['openclaw', 'pointercancel', () => confirm], ['hermes', 'pointerup', () => question('hermes')]]) {
+      await inSettings(agent).click()
+      await question(agent).waitFor()
+      await confirm.dispatchEvent('pointerdown', { pointerId: 9 })
+      await place().dispatchEvent(end, { pointerId: 9 })
+      await page.clock.fastForward(600)
+      await confirm.dispatchEvent('click', { detail: 1 })
+      await question(agent).waitFor({ state: 'hidden' })
+      await inSettings(agent, s.settingsAgentRemove).waitFor()
+    }
+    assert.deepEqual(posts, ['openclaw', 'hermes'])
   })
 })
 
