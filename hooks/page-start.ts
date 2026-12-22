@@ -64,7 +64,11 @@ export const startScript = String.raw`
   if (!isLan) {
     agentsRead = function (rows) {
       if (rows) startRows = rows.filter(function (row) { return row.button; });
-      else { isStartAsked = false; isStartLate = true; }
+      else {
+        isStartAsked = false; isStartLate = true;
+        // Rows from before a setup or a removal that has ended since would say the opposite: the command stands in for them.
+        if (isSettingsAgentsOld) startRows = null;
+      }
       drawStart();
     };
     // An AI that was set up in a terminal shows when the person comes back to the page. The board keeps an answer for ten

@@ -11,7 +11,7 @@ export const settingsPanel = (s: Strings, language: SettingsLang, isLan = false,
   `<div class="settings-head"><h2 id="settings-title">${esc(s.settingsTitle)}</h2><button type="button" class="icon-btn" id="settings-close" data-local aria-label="${esc(s.settingsClose)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>` +
   // The AIs come first: connecting one is what a person opens Settings for (#2683).
   `<section id="settings-agents"><h3 id="settings-agents-title">${esc(s.settingsAgents)}</h3><ul id="settings-agent-list" aria-labelledby="settings-agents-title"></ul>` +
-  (isLan ? '' : `<div id="settings-agent-confirm" hidden><p id="settings-agent-question"></p><div class="settings-choices"><button type="button" id="settings-agent-yes" aria-describedby="settings-agent-question">${esc(s.settingsAgentConfirm)}</button><button type="button" id="settings-agent-cancel">${esc(s.settingsAgentCancel)}</button></div></div>`) + `</section>` +
+  (isLan ? '' : `<div id="settings-agent-ask" role="group" tabindex="-1" aria-labelledby="settings-agent-question"><p id="settings-agent-question" role="status"></p><div id="settings-agent-confirm" class="settings-choices" hidden><button type="button" id="settings-agent-yes" aria-describedby="settings-agent-question">${esc(s.settingsAgentConfirm)}</button><button type="button" id="settings-agent-cancel">${esc(s.settingsAgentCancel)}</button></div></div>`) + `</section>` +
   `<section><h3><label for="settings-lang">${esc(s.settingsLanguage)}</label></h3><select id="settings-lang" data-local>` +
   (['auto', 'en', 'zh-TW', 'zh-CN'] as const).map(lang => `<option value="${lang}"${language === lang ? ' selected' : ''}>${esc(lang === 'auto' ? s.settingsAutomatic : lang === 'en' ? s.settingsEnglish : lang === 'zh-TW' ? s.settingsTraditional : s.settingsSimplified)}</option>`).join('') +
   `</select>${isLangOverridden ? `<p class="settings-label" id="settings-lang-override">${esc(s.settingsLanguageOverridden)}</p>` : ''}</section><section><h3>${esc(s.themeMenu)}</h3>${themeControls(s)}</section>` +
@@ -55,6 +55,7 @@ button.settings-switch::before{content:"";box-sizing:border-box;width:40px;heigh
 .settings-agent button{padding:var(--s1) var(--s2);background:var(--surface);color:var(--ink);border:1px solid var(--btn-line);border-radius:var(--radius-s);cursor:pointer}
 .settings-agent-note{grid-column:1/-1;margin:0;font-size:var(--text-xs);overflow-wrap:anywhere;color:var(--muted)}
 #settings-agent-question{overflow-wrap:anywhere}
+#settings-agent-question:empty{margin:0}
 `
 
 // Runs inside the page's existing closure, sharing its authenticated calls and card model.
@@ -86,7 +87,7 @@ export const settingsScript = String.raw`
     settingsResult.textContent = text;
     settingsResult.className = isError ? 'alert' : '';
   }
-  var settingsBack = null, settingsOpenedAt = 0;
+  var settingsBack = null, settingsOpenedAt = 0, settingsAskedAt = 0;
   // back finds the place the keyboard returns to when Settings closes; without one, or when it finds none, that is the gear.
   function openSettings(back) {
     settingsBack = back || null;
@@ -108,8 +109,12 @@ export const settingsScript = String.raw`
     settingsBack = null;
   }
   settingsButton.addEventListener('click', function () { openSettings(); });
-  // The second click of a double click on the button that opened Settings lands in here: it presses nothing.
-  settings.addEventListener('click', function (event) { if (event.detail > 1 && Date.now() - settingsOpenedAt < 500) event.stopImmediatePropagation(); }, true);
+  // A click meant for what stood there a moment ago presses nothing: the second one of a double click on the button that
+  // opened Settings, and one that lands on Confirm as the question comes up.
+  settings.addEventListener('click', function (event) {
+    var now = Date.now();
+    if (event.detail > 1 && now - settingsOpenedAt < 500 || event.detail > 0 && event.target.id === 'settings-agent-yes' && now - settingsAskedAt < 500) event.stopImmediatePropagation();
+  }, true);
   document.getElementById('settings-close').addEventListener('click', closeSettings);
   settings.addEventListener('click', function (event) { if (event.target === settings) closeSettings(); });
   document.addEventListener('keydown', function (event) {
@@ -121,7 +126,8 @@ export const settingsScript = String.raw`
     if (event.key === 'Tab') {
       var controls = Array.prototype.slice.call(settings.querySelectorAll('button, select')).filter(function (one) { return !one.disabled && !one.closest('[hidden]'); });
       var at = controls.indexOf(active);
-      if (at < 0 || event.shiftKey && at === 0 || !event.shiftKey && at === controls.length - 1) {
+      // The question holds the keyboard without being a stop itself: the browser goes on from there.
+      if (at < 0 && !(active && active.id === 'settings-agent-ask') || event.shiftKey && at === 0 || !event.shiftKey && at === controls.length - 1) {
         event.preventDefault();
         var next = controls[event.shiftKey ? controls.length - 1 : 0];
         if (next) next.focus();
@@ -139,16 +145,31 @@ export const settingsScript = String.raw`
   });
   var settingsAgentList = document.getElementById('settings-agent-list');
   var settingsAgentConfirm = document.getElementById('settings-agent-confirm');
-  // The press whose question is on its way or shown. A newer press, a close, and an answer in which this AI's row has
-  // changed each end it: an answer that comes for it after that does nothing (#2681).
+  // The press whose question is on its way or shown, with the row it was made on. Confirm, Cancel, a close, a newer press
+  // and any read that does not hold that same row, a failed one included, end it: an answer that comes for it after that
+  // does nothing (#2681).
   var settingsAgentChoice = null;
   function dropSettingsQuestion() {
     settingsAgentChoice = null;
-    if (settingsAgentConfirm) settingsAgentConfirm.hidden = true;
+    if (!settingsAgentConfirm) return;
+    settingsAgentConfirm.hidden = true;
+    document.getElementById('settings-agent-question').textContent = '';
   }
-  var settingsAgentButtons = {};
-  // A setup or a removal is running: one at a time.
-  var settingsAgentPending = false;
+  // Ends the question, and gives the keyboard to that AI's button if it was in there or Cancel was pressed.
+  function withdrawSettingsQuestion(isCancel) {
+    var active = document.activeElement, agent = settingsAgentChoice && settingsAgentChoice.agent;
+    var isInside = isCancel || active && ['settings-agent-ask', 'settings-agent-yes', 'settings-agent-cancel'].indexOf(active.id) !== -1;
+    dropSettingsQuestion();
+    if (isInside) (settingsAgentButtons[agent] || document.getElementById('settings-close')).focus();
+  }
+  // What the keyboard is on, by name: a row's button is made again when the rows change.
+  function settingsPlace() {
+    var active = document.activeElement;
+    return active && (active.getAttribute('data-settings-agent') || active.id) || '';
+  }
+  var settingsAgentButtons = {}, settingsAgentDrawn = '';
+  // A setup or a removal is running: one at a time. Once one has ended, the rows read before it say nothing any more.
+  var settingsAgentPending = false, isSettingsAgentsOld = false;
   var settingsAgentRead = 0;
   // The empty board's own list of the AIs (page-start.ts) hears every answer too; null when they could not be read.
   var agentsRead = null;
@@ -157,15 +178,17 @@ export const settingsScript = String.raw`
     return call('/api/agents').then(function (data) {
       if (read !== settingsAgentRead) return;
       if (!data.ok || !Array.isArray(data.rows)) { settingsReadFailed(data.note); return; }
+      isSettingsAgentsOld = false;
       if (agentsRead) agentsRead(data.rows);
       if (isReadLine) settingsSay('');
+      var choice = settingsAgentChoice;
+      if (choice && !data.rows.some(function (row) { return JSON.stringify(row) === choice.row; })) withdrawSettingsQuestion();
+      // The same rows are not made again: a click that is on its way to one of their buttons would be lost.
+      var drawn = JSON.stringify(data.rows);
+      if (drawn === settingsAgentDrawn) return;
+      settingsAgentDrawn = drawn;
       var active = document.activeElement;
       var focusedAgent = active && active.getAttribute('data-settings-agent');
-      var choice = settingsAgentChoice;
-      if (choice && !data.rows.some(function (row) { return row.agent === choice.agent && row.button === choice.button && row.state === choice.state; })) {
-        if (active && (active.id === 'settings-agent-yes' || active.id === 'settings-agent-cancel')) focusedAgent = choice.agent;
-        dropSettingsQuestion();
-      }
       settingsAgentList.textContent = '';
       settingsAgentButtons = {};
       data.rows.forEach(function (row) {
@@ -185,12 +208,13 @@ export const settingsScript = String.raw`
         if (!isLan && row.note) { var note = document.createElement('p'); note.className = 'settings-agent-note'; note.textContent = row.note; item.appendChild(note); }
         settingsAgentList.appendChild(item);
       });
-      if (focusedAgent && !settings.hidden) (settingsAgentButtons[focusedAgent] || document.getElementById('settings-close')).focus();
+      if (focusedAgent && !settings.hidden) (settingsAgentButtons[focusedAgent] || document.getElementById('settings-close')).focus({ preventScroll: true });
     }, function () { if (read === settingsAgentRead) settingsReadFailed(); });
   }
   // The empty board reads the AIs with Settings closed: the line says a failure only to a person who sees it.
   function settingsReadFailed(note) {
     if (agentsRead) agentsRead(null);
+    withdrawSettingsQuestion();
     if (settings.hidden) return;
     settingsSay(note || w('settingsAgentsReadFailed'), true);
     isReadLine = true;
@@ -198,32 +222,31 @@ export const settingsScript = String.raw`
   function previewSettingsAgent(row) {
     if (settingsAgentPending) { settingsSay(w('settingsAgentsBusy'), true); return; }
     dropSettingsQuestion();
-    var choice = settingsAgentChoice = { agent: row.agent, button: row.button, state: row.state };
+    var choice = settingsAgentChoice = { agent: row.agent, button: row.button, row: JSON.stringify(row), place: settingsPlace() };
     var asked = function (data) {
       if (settingsAgentChoice !== choice) return;
       if (!data.ok) { dropSettingsQuestion(); settingsSay(data.note || w('pressFailed'), true); return; }
       document.getElementById('settings-agent-question').textContent = data.note;
       settingsAgentConfirm.hidden = false;
-      document.getElementById('settings-agent-yes').focus();
+      settingsAskedAt = Date.now();
+      // The keyboard goes to the question, never to a button of it, and only from where the press left it: a key meant for
+      // something else confirms nothing.
+      if (settingsPlace() === choice.place) document.getElementById('settings-agent-ask').focus();
     };
     call('/api/agents?agent=' + encodeURIComponent(row.agent) + '&action=' + row.button).then(asked, function () { asked({}); });
   }
   if (!isLan) {
-    document.getElementById('settings-agent-cancel').addEventListener('click', function () {
-      var asker = settingsAgentChoice && settingsAgentButtons[settingsAgentChoice.agent];
-      dropSettingsQuestion();
-      if (asker) asker.focus();
-    });
+    document.getElementById('settings-agent-cancel').addEventListener('click', function () { withdrawSettingsQuestion(true); });
     document.getElementById('settings-agent-yes').addEventListener('click', function () {
       if (!settingsAgentChoice || settingsAgentPending) return;
-      var choice = settingsAgentChoice; settingsAgentPending = true;
+      var choice = settingsAgentChoice, openedAt = settingsOpenedAt; settingsAgentPending = true;
       dropSettingsQuestion(); document.getElementById('settings-close').focus();
       call('/api/agents/' + choice.button, { agent: choice.agent }).then(function (data) {
         settingsSay(data.note || w('pressFailed'), !data.ok);
       }, function () { settingsSay(w('pressFailed'), true); }).finally(function () {
-        settingsAgentPending = false;
-        // The keyboard goes on to this AI's button, unless the person has moved it meanwhile.
-        refreshSettingsAgents().then(function () { if (!settings.hidden && document.activeElement === document.getElementById('settings-close') && settingsAgentButtons[choice.agent]) settingsAgentButtons[choice.agent].focus(); });
+        settingsAgentPending = false; isSettingsAgentsOld = true;
+        // The keyboard goes on to this AI's button, unless the person has moved it or closed Settings meanwhile.
+        refreshSettingsAgents().then(function () { if (!settings.hidden && settingsOpenedAt === openedAt && document.activeElement === document.getElementById('settings-close') && settingsAgentButtons[choice.agent]) settingsAgentButtons[choice.agent].focus(); });
       });
     });
   }
