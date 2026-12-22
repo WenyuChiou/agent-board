@@ -271,7 +271,7 @@ test('a question takes the keyboard only from where the press left it, and a key
   })
   // Seven AIs in a small window. The clock stands still, so the first click comes in the moment the question does.
   const agents = ['codex', 'cursor', 'grok', 'opencode', 'antigravity', 'hermes', 'openclaw']
-  await opened({ agents, found: agents, isTimed: true, width: 375, height: 667 }, async ({ page, press, question, confirm, posts }) => {
+  await opened({ agents, found: agents, isTimed: true, width: 375, height: 667 }, async ({ page, press, question, confirm, focused, posts }) => {
     await press('openclaw').waitFor()
     await page.clock.pauseAt(NOW + 60_000)
     await press('openclaw').click()
@@ -287,10 +287,14 @@ test('a question takes the keyboard only from where the press left it, and a key
     await page.mouse.move(x + width / 2, y + height / 2)
     await page.mouse.down()
     await page.clock.fastForward(600)
+    // A second pointer elsewhere in Settings does not make the first one a later press.
+    await page.locator('#settings-close').dispatchEvent('pointerdown')
     await page.mouse.up()
-    assert.equal(await question('openclaw').isVisible(), true)
-    assert.deepEqual(posts, [])
-    await confirm.click()
+    assert.deepEqual([await question('openclaw').isVisible(), await focused()], [true, 'the question'])
+    await page.keyboard.press('Enter')
+    assert.deepEqual([await question('openclaw').isVisible(), posts], [true, []])
+    // An assistive tool's click has no button going down before it.
+    await confirm.dispatchEvent('click', { detail: 1 })
     await question('openclaw').waitFor({ state: 'hidden' })
     assert.deepEqual(posts, ['openclaw'])
   })
@@ -313,7 +317,8 @@ test('a look while Settings is open leaves the same rows and the keyboard where 
     // Cursor's setup ends while Settings is open once more, for OpenCode.
     await press('cursor').press('Enter')
     await question('cursor').waitFor()
-    await confirm.press('Enter')
+    await page.waitForTimeout(600)
+    await confirm.click()
     await page.keyboard.press('Escape')
     await press('opencode').press('Enter')
     setup.release()
