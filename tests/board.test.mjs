@@ -4297,7 +4297,7 @@ const pageCardResults = (dom, key) => {
 const pageHasCard = (model, key) => [
   ...model.asks, ...model.groups.flatMap(group => group.rows), ...model.hidden,
   ...model.idle, ...model.stopped, ...model.turns, ...(model.reminder ?? []), ...(model.older ?? []),
-].some(item => item.key === key) || key === 'recent' && model.recent.length > 0 || key === 'stoppedAll' && model.stopped.length > 0
+].some(item => item.key === key) || key === 'recent' && model.recent.length > 0
 
 const pageLostResults = (dom, label) => {
   const card = dom.node('board').childNodes.find(node => node.tag === 'article' && node.childNodes.some(child => child.className === 'where' && child.textContent === label))
@@ -4823,7 +4823,7 @@ const pressPageCell = (model, cell) => {
   const row = [...groups.flatMap(group => group.rows), ...selected.idle, ...selected.stopped][0]
   const askButtons = ask.reduce((total, one) => total + Number(one.canTick) + one.answers.length + Number(one.command !== null) + Number(one.reopen !== null) + Number(one.canHide) + Number(!one.canTick), 0)
   const rowButtons = [...groups.flatMap(group => group.rows), ...selected.idle, ...selected.stopped].reduce((total, one) => total + Number(one.next !== null) + Number(one.canArchive || one.archiveNote !== '') + Number(one.canConfirm) + Number(one.resume !== null) + Number(one.send === 'send' || one.send === 'connected' || one.hasCopyBox), 0)
-  const expected = askButtons + rowButtons + selected.hidden.length + Number(selected.stopped.some(one => one.inArchiveAll)) + Number(selected.recent.length > 0) + selected.recent.filter(one => one.canArchive || one.archiveNote).length
+  const expected = askButtons + rowButtons + selected.hidden.length + Number(selected.recent.length > 0) + selected.recent.filter(one => one.canArchive || one.archiveNote).length
   return { model: selected, expected, ask: ask[0], row }
 }
 
@@ -4859,9 +4859,8 @@ test('every serve page action on every card kind from every agent answers with a
           try {
             if (request.path === '/api/tidy') { serverNote = runtime.tidy(); serverExpected = runtime.s.tidyMoved(1); if (!failing) assert.equal(runtime.view().recent.length, 0, cell.title) }
             else if (request.path === '/api/archive-shown') {
-              // The Done icon and Archive all under Stopped archive the rows their section shows (#2499, #2682): each row is
-              // checked as the server checks it, and the press takes them together.
-              const isAll = request.body.list === 'stopped'
+              // The Done icon archives the rows the section shows (#2499): each row is checked as the server checks it, and
+              // the press takes them together.
               const view = runtime.view()
               const items = runtime.boardItems(view, runtime.pending(), true, false, true)
               const hidden = view.hidden.map(item => item.hideKey)
@@ -4871,11 +4870,10 @@ test('every serve page action on every card kind from every agent answers with a
                 if (action.type === 'archive') actions.push(action)
                 else refusals.push({ title: one.key, note: action.type === 'refuse' ? action.note : runtime.s.archiveGone })
               }
-              assert.equal(actions.length, 1, `${cell.title}: the shown row is offered for archive`)
-              serverNote = runtime.archiveMany(actions, refusals, isAll).note
+              assert.equal(actions.length, 1, `${cell.title}: the shown Done row is offered for archive`)
+              serverNote = runtime.archiveMany(actions, refusals).note
               serverExpected = runtime.s.tidyMoved(1)
-              const left = runtime.serveModel(runtime.view(), runtime.pending(), runtime.s)
-              if (!failing) assert.ok(!left[isAll ? 'stopped' : 'recent'].some(one => one.key === request.body.rows[0].key), cell.title)
+              if (!failing) assert.equal(runtime.view().recent.length, 0, cell.title)
             }
             else {
               const base = runtime.boardItems(runtime.view(), runtime.pending(), true, true)
@@ -4921,7 +4919,7 @@ test('every serve page action on every card kind from every agent answers with a
         await dom.flush(); await dom.flush()
         const key = pageCard(button).getAttribute('data-card-key')
         const card = [...projected.model.asks, ...projected.model.groups.flatMap(group => group.rows), ...projected.model.hidden, ...projected.model.idle, ...projected.model.stopped, ...projected.model.turns, ...projected.model.recent].find(one => one.key === key)
-        const label = key === 'recent' ? runtime.s.pgDone : key === 'stoppedAll' ? runtime.s.pgStopped : card?.task || card?.title || card?.project
+        const label = key === 'recent' ? runtime.s.pgDone : card?.task || card?.title || card?.project
         assert.notEqual(label, undefined, `${cell.title}: the original card has a label`)
         const results = pageHasCard(refreshed, key) ? pageCardResults(dom, key) : pageLostResults(dom, label)
         const context = `${cell.title} / ${choice?.textContent ?? button.textContent} / ${failing ? 'refused' : 'normal'}`
@@ -4960,9 +4958,8 @@ test('every serve page action on every card kind from every agent answers with a
     }
     assert.deepEqual([...seen].sort(), PRESS_CELLS.map(cell => cell.title).sort())
     // A Done row as the server sends it offers its own Archive beside the Done icon (#2499): 16 Done cells, normal and refused.
-    // Archive all stands in the Stopped header of 16 stopped cells the same way (#2682).
-    assert.equal(inventory, 1180, 'all host/source page controls remain covered by the pure inventory (a running task offers Archive, which the board refuses)')
-    assert.equal(actions, 264, 'distinct normal/refused page controls')
+    assert.equal(inventory, 1084, 'all host/source page controls remain covered by the pure inventory (a running task offers Archive, which the board refuses)')
+    assert.equal(actions, 232, 'distinct normal/refused page controls')
     assert.equal(actions, expectedActions, 'exact grouped normal/refused page action inventory')
     console.log(`page runtime matrix: ${seen.size} cells, ${groups.size} groups, ${actions} normal/refused button presses, ${((performance.now() - started) / 1000).toFixed(3)} s`)
   } finally { await board.close(); fixture.close() }
@@ -15875,19 +15872,20 @@ test('a filter or a view press keeps hidden-question and recent-action results b
   assert.equal(dom.node('note').textContent, '')
 })
 
-const stoppedRow = (title, agent, more = {}) => ({ ...redesignModel().stopped[0], key: `row:${title}`, title, agent, canArchive: true, inArchiveAll: true, fp: `fp-${title}`, ...more })
+const stoppedRow = (title, agent, more = {}) => ({ ...redesignModel().stopped[0], key: `row:${title}`, title, agent, canArchive: true, stoppedFp: `print-${title}`, fp: `fp-${title}`, ...more })
 const archiveAllOf = dom => dom.buttons().find(button => button.className === 'archive-all')
 
-test('Archive all in the Stopped header takes the rows the filter shows, leaves a question and a hand-kept task, and offers Undo (#2682)', async () => {
+test('Archive all in the Stopped header takes the rows the filter shows, also one that is quiet for a week, counts what stays, and offers Undo (#2682)', async () => {
   const model = redesignModel()
   model.stopped = [
     stoppedRow('One', 'gemini'), stoppedRow('Two', 'gemini'), stoppedRow('Three', 'codex'),
-    stoppedRow('Asks', 'gemini', { inArchiveAll: undefined }), stoppedRow('Mine', 'gemini', { isOwn: true, inArchiveAll: undefined }),
+    stoppedRow('Asks', 'gemini', { stoppedFp: undefined }), stoppedRow('Mine', 'gemini', { isOwn: true, stoppedFp: undefined }),
   ]
+  model.idle = [stoppedRow('Quiet', 'gemini')]
   const posts = []
   const dom = await pageDom(await sourcePage(), model, { width: 1280, post: async request => {
     posts.push(request)
-    return { ok: true, json: async () => ({ ok: true, note: 'Archived 2 tasks.', canUndo: true, undoToken: 'synthetic-undo' }) }
+    return { ok: true, json: async () => ({ ok: true, note: 'Archived 3 tasks.', canUndo: true, undoToken: 'synthetic-undo' }) }
   } })
   openBoardView(dom, 'all')
   assert.equal(archiveAllOf(dom).hidden, true, 'a closed section shows no Archive all: its rows are not on screen')
@@ -15900,11 +15898,12 @@ test('Archive all in the Stopped header takes the rows the filter shows, leaves 
   assert.equal(pageCardResults(dom, 'stoppedAll')[0].textContent, EN.pressPending)
   archiveAllOf(dom).click()
   await dom.settle()
-  assert.deepEqual(posts.map(one => [one.path, one.body]), [['/api/archive-shown', { rows: [{ key: 'row:One', fp: 'fp-One' }, { key: 'row:Two', fp: 'fp-Two' }], list: 'stopped' }]], 'one request, with the two rows the filter shows')
-  assert.ok(pageCardResults(dom, 'stoppedAll')[0].textContent.startsWith('Archived 2 tasks.'))
-  assert.equal(dom.undoDelays.at(-1), 8000 + 'Archived2tasks.'.length * 60, 'Undo stays 8 s after the time the notice takes to read')
+  assert.deepEqual(posts.map(one => [one.path, one.body]), [['/api/archive-stopped', { fps: ['print-Quiet', 'print-One', 'print-Two'] }]], 'one request, with the three rows the filter shows and nothing of the others')
+  const said = `Archived 3 tasks. ${EN.archiveAllKept(2)}`
+  assert.ok(pageCardResults(dom, 'stoppedAll')[0].textContent.startsWith(said), pageCardResults(dom, 'stoppedAll')[0].textContent)
+  assert.equal(dom.undoDelays.at(-1), 8000 + said.replace(/\s/g, '').length * 60, 'Undo stays 8 s after the time the notice takes to read')
   // The section goes when its last row went: the answer and its Undo then stand at the top of the board.
-  await dom.redraw({ ...model, stopped: [] })
+  await dom.redraw({ ...model, stopped: [], idle: [] })
   const undo = dom.allButtons().find(button => button.textContent === EN.serveUndo)
   assert.ok(undo, 'Undo stays when the section is gone')
   undo.click()
@@ -15914,7 +15913,7 @@ test('Archive all in the Stopped header takes the rows the filter shows, leaves 
 
 test('Archive all is not shown when Stopped holds nothing it would take (#2682)', async () => {
   const model = redesignModel()
-  model.stopped = [stoppedRow('Asks', 'gemini', { inArchiveAll: undefined }), stoppedRow('Mine', 'gemini', { isOwn: true, inArchiveAll: undefined }), stoppedRow('Live', 'codex', { canArchive: false, inArchiveAll: undefined })]
+  model.stopped = [stoppedRow('Asks', 'gemini', { stoppedFp: undefined }), stoppedRow('Mine', 'gemini', { isOwn: true, stoppedFp: undefined }), stoppedRow('Live', 'codex', { canArchive: false, stoppedFp: undefined })]
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
   openBoardView(dom, 'all', EN.pgStopped)
   assert.equal(archiveAllOf(dom).hidden, true)

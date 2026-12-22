@@ -19,13 +19,15 @@ const resolveLocal = (specifier, context, nextResolve) => {
 registerHooks({ resolve: resolveLocal })
 
 const [
-  { previewTidy, currentTidyCandidate },
-  { parseProgress },
+  { ownBlocks, previewTidy, currentTidyCandidate, stoppedBlocks },
+  { futureTimeKey, parseProgress, STALE_MS },
   { EN },
   { captureHashOf, captureJson, capturePath, emptyQuestions, observeQuestions, questionProofJson, questionProofOf, questionProofPath, questionsJson, questionsPath },
   { answeredJson, answeredPath },
   { sha256 },
   { withLocalLock },
+  { blockId },
+  { blockKey },
 ] = await Promise.all([
   import('../hooks/tidy.ts'),
   import('../hooks/parse.ts'),
@@ -34,6 +36,8 @@ const [
   import('../hooks/view.ts'),
   import('../hooks/sha256.ts'),
   import('../scripts/local-lock.ts'),
+  import('../hooks/inbox.ts'),
+  import('../hooks/session-liveness.ts'),
 ])
 
 const BOARD_CLI = fileURLToPath(new URL('../scripts/board-cli.ts', import.meta.url))
@@ -1340,4 +1344,69 @@ test('question-file pruning aborts when a capture is added before commit or the 
     assert.equal(existsSync(questionProofPath(w.path, 'retired', sha256(oldestRecord.id))), false)
     assert.equal(listProofs(w.dir, w.path, 'retired').length, 16)
   } finally { w.cleanup() }
+})
+
+// What Archive all under Stopped may take (#2682), by the titles of the blocks.
+const titlesOf = (text, { askers = [], gone = [], observations = {} } = {}) =>
+  stoppedBlocks(text, ownBlocks(text, parseProgress(text)), askers, now, observations, STALE_MS, new Set(gone)).map(one => one.task.title)
+const agoAt = ms => new Date(now - ms).toISOString()
+const OPEN = '- [x] First step\n- [ ] Next step'
+
+test('Archive all takes only a closed block with one open task and nothing that asks (#2682)', () => {
+  const one = (session, title, { state = 'ended', body = `### ${title}\n${OPEN}` } = {}) => block(session, 'codex', state, agoAt(HOUR), body)
+  const takes = {
+    'a plain stopped one': one('a1', 'Plain'),
+    'one with a line the board does not know': one('a2', 'Noted', { body: `### Noted\nA line of text.\n${OPEN}` }),
+  }
+  const leaves = {
+    'a second task that asks': one('b1', 'Holds', { body: `### Holds\n${OPEN}\n### Mine\n- [?] Publish?` }),
+    'a second task that is finished': one('b2', 'Holds done', { body: `### Holds done\n${OPEN}\n### Mine\n- [x] Done` }),
+    'a second heading without a step': one('b3', 'Holds a heading', { body: `### Holds a heading\n${OPEN}\n### Mine` }),
+    'a step that asks': one('b4', 'Asks', { body: '### Asks\n- [?] Publish?' }),
+    'a finished one': one('b5', 'Finished', { body: '### Finished\n- [x] First step' }),
+    'a state of done': one('b6', 'Done', { state: 'done' }),
+    'no title': one('b7', '', { body: OPEN }),
+    'no end line': one('b8', 'Open').replace(/<!-- \/auto.*\n/, ''),
+  }
+  // Before the first project too, where a task the person keeps has no project to be found by.
+  for (const under of ['', '## Synthetic\n']) {
+    for (const [what, text] of Object.entries(takes)) assert.equal(titlesOf(`# Progress\n\n${under}${text}`).length, 1, `${what}, ${under || 'no project'}`)
+    for (const [what, text] of Object.entries(leaves)) assert.deepEqual(titlesOf(`# Progress\n\n${under}${text}`), [], `${what}, ${under || 'no project'}`)
+  }
+  assert.deepEqual(titlesOf(`# Progress\n\n## A\n${one('c1', 'First copy')}\n## B\n${one('c1', 'Second copy')}\n${one('c2', 'Single')}`), ['Single'], 'one session on two blocks names neither')
+  // Of a task the person keeps outside the block nothing is asked: it does not leave.
+  assert.deepEqual(titlesOf(`# Progress\n\n## A\n${one('d1', 'Plain')}\n### Mine\n- [?] Publish?`), ['Plain'])
+})
+
+test('Archive all leaves a session that may still work: a fresh one and one with a future time (#2682)', () => {
+  const live = (session, state, ms) => `# Progress\n\n## A\n${block(session, 'codex', state, agoAt(ms), `### T\n${OPEN}`)}`
+  assert.deepEqual(titlesOf(live('e1', 'working', 60_000)), [])
+  assert.deepEqual(titlesOf(live('e1', 'waiting', 60_000)), [])
+  assert.deepEqual(titlesOf(live('e1', 'working', -HOUR)), [], 'a time in the future proves nothing')
+  assert.deepEqual(titlesOf(live('e1', 'working', STALE_MS + HOUR)), ['T'])
+  // A minute old, but its process is gone.
+  const fresh = live('e1', 'working', 60_000), auto = parseProgress(fresh)[0].tasks[0].auto
+  assert.deepEqual(titlesOf(fresh, { gone: [blockKey(auto)] }), ['T'])
+  // The time in the future was first seen a minute ago; twelve hours later it is an old one.
+  const ahead = live('e1', 'working', -HOUR), key = futureTimeKey(parseProgress(ahead)[0].tasks[0].auto)
+  assert.deepEqual(titlesOf(ahead, { observations: { [key]: now - 60_000 } }), [])
+  assert.deepEqual(titlesOf(ahead, { observations: { [key]: now - STALE_MS - HOUR } }), ['T'])
+})
+
+test('Archive all leaves the session a question belongs to, whichever of its two ids the question has (#2682)', () => {
+  const full = 'f1110001-2222-4333-8444-555566667777', fnv = blockId('codex', full)
+  const text = (resume, agent = 'codex') => `# Progress\n\n## A\n${block('f1', agent, 'ended', agoAt(HOUR), `### Asks\n${OPEN}`).replace(' state=', `${resume ? ` resume=${resume}` : ''} state=`)}\n${block('f2', 'codex', 'ended', agoAt(HOUR), `### Without id\n${OPEN}`)}\n${block('f3', 'grok', 'ended', agoAt(HOUR), `### Other agent\n${OPEN}`)}`
+  assert.deepEqual(titlesOf(text(full), { askers: [{ agent: 'codex', session: fnv, isInbox: true }] }), ['Without id', 'Other agent'], 'by the id of the full one')
+  assert.deepEqual(titlesOf(text(full), { askers: [{ agent: 'codex', session: 'f1' }] }), ['Without id', 'Other agent'], 'by the id of the block')
+  assert.deepEqual(titlesOf(text(full), { askers: [{ agent: 'grok', session: 'f1' }] }), ['Asks', 'Without id', 'Other agent'], 'another agent with that id is another session')
+  assert.deepEqual(titlesOf(text(), { askers: [{ agent: 'codex', session: fnv, isInbox: true }] }), ['Other agent'], 'no block names it: any Codex block without a full id may be the one')
+  assert.deepEqual(titlesOf(text(), { askers: [{ agent: 'codex', session: fnv }] }), ['Asks', 'Without id', 'Other agent'], 'an old question of a session that is gone holds nothing')
+})
+
+test('the fingerprint of a block changes with its project and with every line of it (#2682)', () => {
+  const printOf = text => ownBlocks(text, parseProgress(text)).blocks[0].print
+  const text = `# Progress\n\n## A\n${block('g1', 'codex', 'ended', agoAt(HOUR), `### T\n> Context: apple\n${OPEN}`)}`
+  assert.match(printOf(text), /^[0-9a-f]{32}$/)
+  assert.equal(printOf(text), printOf(`${text}\n### Another\n- [ ] x\n`))
+  for (const [from, to] of [['## A', '## B'], ['apple', 'pear'], ['state=ended', 'state=waiting'], ['First step', 'First  step']]) assert.notEqual(printOf(text), printOf(text.replace(from, to)), from)
 })

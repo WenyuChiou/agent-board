@@ -274,6 +274,7 @@ for (const width of [1280, 375]) {
       assert.ok(left.includes(asks) && !left.includes(first) && !left.includes(second), left)
       await archiveAll.waitFor({ state: 'hidden' })
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-shelf')), 'stopped', 'the keyboard stays at the section')
+      await board.main.getByText('Archived 2 tasks. Stayed: 1 (an open question, a task of your own, or still working).', { exact: false }).waitFor({ state: 'visible' })
       await board.main.getByRole('button', { name: 'Undo', exact: true }).click()
       for (const title of [first, second]) await board.task(title).waitFor({ state: 'visible' })
       const back = readFileSync(progress, 'utf8')
@@ -290,7 +291,7 @@ test('Archive all pressed while Archive now is still answering sends nothing, an
     let sent = 0
     let release
     const held = new Promise(done => { release = done })
-    await page.route('**/api/archive-shown', async route => { sent += 1; await held; await route.continue() })
+    await page.route(/\/api\/archive-(shown|stopped)$/, async route => { sent += 1; await held; await route.continue() })
     const board = new BoardPage(page)
     await board.open(await startServer())
     await board.openView('all', 'done')
@@ -322,7 +323,7 @@ test('an Archive all with no answer in time says so under the Stopped header and
     // The first request reaches the board only after the page has stopped waiting for its answer.
     let release
     const held = new Promise(done => { release = done })
-    await page.route('**/api/archive-shown', async route => { await held; await route.continue().catch(() => {}) })
+    await page.route('**/api/archive-stopped', async route => { await held; await route.continue().catch(() => {}) })
     const board = new BoardPage(page)
     await board.open(await startServer())
     await board.openView('all', 'stopped')
@@ -345,24 +346,32 @@ test('an Archive all with no answer in time says so under the Stopped header and
   })
 })
 
-test('Archive all that takes the last stopped task leaves the keyboard at the page title, with Undo next (#2682)', { timeout: 120_000 }, async () => {
-  await browserFixture('archive-all-last', async ({ page, progress, startServer }) => {
-    const last = 'Stopped synthetic sketch'
-    writeProgress(progress, `# Progress\n\n## Synthetic archive buttons\n${stoppedBlock('a2315041', last, '- [ ] Draw it')}`)
-    await page.setViewportSize({ width: 1280, height: 800 })
-    const board = new BoardPage(page)
-    await board.open(await startServer())
-    await board.openView('all', 'stopped')
-    await board.task(last).waitFor({ state: 'visible' })
-    await board.main.getByRole('button', { name: 'Archive all', exact: true }).focus()
-    await page.keyboard.press('Enter')
-    await board.main.locator('[data-shelf="stopped"]').waitFor({ state: 'detached' })
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'view-title')
-    await board.main.getByRole('button', { name: 'Undo', exact: true }).waitFor({ state: 'visible' })
-    await page.keyboard.press('Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Undo')
-    await page.keyboard.press('Enter')
-    await board.task(last).waitFor({ state: 'visible' })
-    assert.ok(readFileSync(progress, 'utf8').includes(last))
+for (const isFiltered of [false, true]) {
+  test(`Archive all that takes the last stopped task ${isFiltered ? 'of the agent the page shows' : 'on the board'} leaves the keyboard at the page title, with Undo next (#2682)`, { timeout: 120_000 }, async () => {
+    await browserFixture(`archive-all-last${isFiltered ? '-filtered' : ''}`, async ({ page, progress, startServer }) => {
+      const [last, other] = ['Stopped synthetic sketch', 'Stopped synthetic draft']
+      // The filter stays on an agent only while the board has a task of it.
+      const others = `\n${stoppedBlock('a2315042', other, '- [ ] Write it').replace('agent=codex', 'agent=gemini')}\n${stoppedBlock('a2315043', activeTitle, '- [~] Draft it').replace('state=ended', 'state=working').replace(stoppedAt, new Date().toISOString())}`
+      writeProgress(progress, `# Progress\n\n## Synthetic archive buttons\n${stoppedBlock('a2315041', last, '- [ ] Draw it')}${isFiltered ? others : ''}`)
+      await page.setViewportSize({ width: 1280, height: 800 })
+      const board = new BoardPage(page)
+      await board.open(await startServer())
+      await board.openView('all', 'stopped')
+      if (isFiltered) await board.selectAgent('codex')
+      await board.task(last).waitFor({ state: 'visible' })
+      await board.main.getByRole('button', { name: 'Archive all', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      // A section the filter leaves empty closes up and stays in the page, out of the keyboard's reach.
+      const header = page.locator('[data-shelf="stopped"]')
+      await (isFiltered ? board.main.locator('[inert]').filter({ has: header }).first().waitFor({ state: 'attached' }) : header.waitFor({ state: 'detached' }))
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'view-title')
+      await board.main.getByRole('button', { name: 'Undo', exact: true }).first().waitFor({ state: 'visible' })
+      assert.equal(readFileSync(progress, 'utf8').includes(other), isFiltered, 'the other agent keeps its task')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Undo')
+      await page.keyboard.press('Enter')
+      await board.task(last).waitFor({ state: 'visible' })
+      assert.ok(readFileSync(progress, 'utf8').includes(last))
+    })
   })
-})
+}
