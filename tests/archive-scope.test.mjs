@@ -20,6 +20,7 @@ registerHooks({ resolve(specifier, context, next) {
 } })
 
 const { scanBlocks, takeManualDone, takeTasks, linesOf } = await import('../hooks/blocks.ts')
+const { blockId } = await import('../hooks/inbox.ts')
 
 const NOW = Date.parse('2026-12-10T12:00:00Z')
 const REGION = [
@@ -1606,5 +1607,97 @@ test('#2548: an archive notes Claude Code’s own finished blocks only, not anot
     assert.equal(pressed.status, 200, pressed.body)
     assert.ok(!readFileSync(board.path, 'utf8').includes('Codex one'))
     assert.deepEqual(notesOf(board).map(note => note.session), ['a1110001'])
+  } finally { await board.close() }
+})
+
+// Archive all in the Stopped header (#2682): the page sends the rows its filter shows, with the list they stand in.
+const stoppedModel = async board => (await board.call('GET', '/api/board?shelves=all')).json().model.stopped
+const archiveStopped = (board, rows) => board.call('POST', '/api/archive-shown', { list: 'stopped', rows: keyed(rows) })
+
+test('#2682: Archive all takes the stopped tasks that the page shows and no other, and Undo puts both files back', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Alpha one')}\n${ended('a1110002', 'Alpha two')}\n\n## beta\n${ended('b2220001', 'Beta one')}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = (await stoppedModel(board)).filter(row => row.project === 'alpha')
+    assert.deepEqual(rows.map(row => [row.title, row.inArchiveAll]).sort(), [['Alpha one', true], ['Alpha two', true]])
+    const pressed = await archiveStopped(board, rows)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.match(pressed.json().note, /^Archived 2 tasks\./)
+    assert.deepEqual((await stoppedModel(board)).map(row => row.title), ['Beta one'])
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+  } finally { await board.close() }
+})
+
+test('#2682: a session that works again between the page\'s read and the press stays, and the answer names its task', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Alpha one')}\n${ended('a1110002', 'Alpha two')}\n`)
+  try {
+    const rows = await stoppedModel(board)
+    const block = ended('a1110002', 'Alpha two')
+    writeFileSync(board.path, readFileSync(board.path, 'utf8').replace(block, block.replace('state=ended updated=2026-12-10T11:50:00Z', 'state=working updated=2026-12-10T11:59:59Z')))
+    const pressed = await archiveStopped(board, rows)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.match(pressed.json().note, /^Archived 1 task\..*“Alpha two” was not archived: /)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(!after.includes('Alpha one') && after.includes('Alpha two'), after)
+  } finally { await board.close() }
+})
+
+test('#2682: Archive all leaves a stopped session whose question the board has from its last reply only, and Archive on its row still works', { timeout: 40_000 }, async () => {
+  const session = 'a1110001-2222-4333-8444-555566667777', id = blockId('codex', session)
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended(id, 'Alpha one')}\n${ended('a1110002', 'Alpha two')}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = await stoppedModel(board)
+    assert.deepEqual(rows.map(row => [row.title, row.inArchiveAll]).sort(), [['Alpha one', true], ['Alpha two', true]])
+    // The reply comes after the page's read, so the board has to look at the press.
+    const inbox = join(board.dir, 'progress-inbox')
+    mkdirSync(inbox, { recursive: true })
+    writeFileSync(join(inbox, `codex-turn-${NOW - 60_000}-1.json`), JSON.stringify({ session_id: session, cwd: '/work/alpha', last_assistant_message: 'Blue or green?' }))
+    const pressed = await archiveStopped(board, rows)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.match(pressed.json().note, /^Archived 1 task\. “Alpha one” was not archived: Its session still has a question for you\.$/)
+    const [stayed] = await stoppedModel(board)
+    assert.deepEqual([stayed.title, stayed.canArchive, stayed.inArchiveAll], ['Alpha one', true, undefined], 'the page offers the task in Archive all')
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    const single = await board.call('POST', '/api/act', { key: stayed.key, type: 'archive', text: '', session: '', fp: (await board.rowOf('Alpha one')).fp })
+    assert.equal(single.status, 200, single.body)
+    assert.ok(!readFileSync(board.path, 'utf8').includes('Alpha one'))
+  } finally { await board.close() }
+})
+
+test('#2682: a post to the removed two-step archive form writes nothing', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${ended('a1110001', 'Alpha one')}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    for (const body of [{ kind: 'preview', selector: { kind: 'stopped', project: 'alpha' } }, { kind: 'confirm', token: 'synthetic', preview: {} }]) {
+      const answer = await board.call('POST', '/api/tidy-bulk', body)
+      assert.equal(answer.status, 404, answer.body)
+    }
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+  } finally { await board.close() }
+})
+
+test('#2682: Archive all leaves a stopped session whose block holds an open task kept by hand, such as one that asks', { timeout: 40_000 }, async () => {
+  const beside = (session, title, last) => ended(session, title).replace('<!-- /auto', `### Own ${title}\n- [x] First step\n${last}\n<!-- /auto`)
+  const board = await startBoard(`# Progress\n\n## alpha\n${beside('a1110001', 'one', '- [?] Publish, OK?')}\n${beside('a1110002', 'two', '- [x] Second step')}\n`)
+  try {
+    const before = readFileSync(board.path, 'utf8')
+    const rows = (await stoppedModel(board)).filter(row => row.inArchiveAll)
+    assert.deepEqual(rows.map(row => row.title).sort(), ['one', 'two'])
+    const pressed = await archiveStopped(board, rows)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.match(pressed.json().note, /^Archived 2 tasks\. “one” was not archived: Its session holds a task of your own that is still open\.$/)
+    const after = readFileSync(board.path, 'utf8')
+    assert.ok(after.includes('### one') && after.includes('Publish, OK?') && !after.includes('### two') && !after.includes('### Own two'), after)
+    const undone = await board.call('POST', '/api/undo', { token: pressed.json().undoToken })
+    assert.equal(undone.status, 200, undone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
+    const alone = await archiveStopped(board, rows.filter(row => row.title === 'one'))
+    assert.equal(alone.status, 409, alone.body)
+    assert.equal(readFileSync(board.path, 'utf8'), before)
   } finally { await board.close() }
 })
