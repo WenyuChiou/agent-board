@@ -15211,6 +15211,30 @@ test('a pending event with an unknown version is logged and another board event 
   assert.match(hookLog(f), /^\S+ codex PermissionRequest PENDING_DROPPED_UNKNOWN_VERSION\n$/)
 }))
 
+// Finding the Codex app can take 8 s on a busy computer, past the 2.4 s a 3 s hook has for its replay. A Stop with the wait's
+// long limit still replays what is queued and writes its own question, or the page has no card to answer (#1840).
+test('a Codex Stop with the app wait\'s long limit writes its question 5 s after its start, with an event queued before it', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  holdAutomaticRecovery(f)
+  assert.equal(f.event('UserPromptSubmit', 'long-turn').status, 0)
+  const at = Date.now()
+  const earlier = join(f.root, 'pending', `${String(at).padStart(15, '0')}-earlier.json`)
+  f.save(earlier, JSON.stringify({
+    version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session: 'earlier-session', at,
+    now: new Date(at).toISOString(), isBoardPrompt: false, isPrompt: true,
+    payload: { session_id: 'earlier-session', hook_event_name: 'UserPromptSubmit', turn_id: 'earlier-turn' },
+  }))
+  const saved = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const stop = limit => {
+    const result = f.command(['--codex-event', '--hook-deadline', String(Date.now() + limit)], { session_id: session, hook_event_name: 'Stop', turn_id: 'long-turn', stop_hook_active: false, last_assistant_message: 'Blue or green?' }, replayClock(f, 'now() + 5000'))
+    assert.equal(result.status, 0, hookFailure(result))
+    return [JSON.parse(readFileSync(saved, 'utf8')).state, pendingFiles(f).length]
+  }
+  // Any other Stop keeps the cap: it is saved behind the queued event, for the next one.
+  assert.deepEqual(stop(9_000), ['working', 2])
+  assert.deepEqual(stop(609_000), ['waiting', 0])
+}))
+
 test('an overdue queued hook event is dropped with its pending reason without changing its session', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   useSourceForPendingReplay(f)

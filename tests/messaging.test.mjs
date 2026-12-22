@@ -273,6 +273,31 @@ test('route H: a page that takes 4 s to draw the card on a busy computer still b
   assert.deepEqual(c.deliveries.map(one => one.text), ['Use blue.'])
 }, { drawnInitially: false }))
 
+// A busy computer can lose the take of a prompt hook, so the mailbox still names an earlier turn when this turn's Stop opens
+// its wait (#1840's live check: two prompts in a row, and the drawn wait closed at once).
+test('route H: a wait binds and takes its answer though the mailbox still names a turn from before this Stop started', () => appWaitCase(async c => {
+  c.close(c.now + 2)
+  c.hub.act('mailbox-turn', { agent: 'codex', session: c.session, surface: SURFACE_IDS.codexApp, hostTurn: 'earlier-turn' }, c.now + 3)
+  const waiter = c.open(c.now + 10)
+  assert.ok(waiter)
+  // Pressed before the page's report binds the wait: queued for it, not refused as another turn's.
+  assert.deepEqual([c.press(c.now + 11).status, c.deliveries.length], ['queued', 0])
+  c.page(true, c.now + 12)
+  assert.equal(c.drawn(c.now + 12).length, 1)
+  await new Promise(done => setImmediate(done))
+  assert.deepEqual(c.deliveries.map(one => [one.text, one.ref]), [['Use blue.', waiter.ref]])
+}, { drawnInitially: false }))
+
+test('route H: a turn named after this Stop started still ends its wait', () => appWaitCase(c => {
+  c.close(c.now + 2)
+  const released = c.releases.length
+  c.hub.act('mailbox-turn', { agent: 'codex', session: c.session, surface: SURFACE_IDS.codexApp, hostTurn: 'later-turn' }, c.now + 15)
+  c.hub.codexWait.open({ session: c.session, hostTurn: 'fixture-turn', started: c.now + 10 }, c.now + 20, { deliver: one => c.deliveries.push(one), release: () => c.releases.push(true) })
+  assert.throws(() => c.press(c.now + 21), /TURN_MOVED/)
+  c.page(true, c.now + 22)
+  assert.deepEqual([c.releases.length - released, c.drawn(c.now + 22), c.deliveries], [1, [], []])
+}, { drawnInitially: false }))
+
 test('route H: an answer sent before the Codex app wait binds is handed to that wait when its card is drawn', () => appWaitCase(async c => {
   assert.ok(c.waiter)
   // The page has not drawn the card yet: the answer misses the same-turn route and is saved as queued.
