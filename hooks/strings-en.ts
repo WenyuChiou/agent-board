@@ -562,7 +562,7 @@ export const EN: Strings = {
   },
   archiveInLiveBlock: 'It is part of a session that has not ended yet; archive it after that session has.',
   archiveInBlock: 'It is kept with the other tasks of its session; archive that session to move it.',
-  archiveAllKept: (n: number): string => `Stayed: ${n} (an open question, a task of your own, or still working).`,
+  archiveAllKept: (n: number): string => `Stayed: ${n} (an open question, a task of your own, or recent activity).`,
   tidyCancelled: 'Cancelled. Nothing was archived.',
   tidyExpired: 'The preview expired. Preview again.',
   tidyInvalid: 'Choose a valid scope.',

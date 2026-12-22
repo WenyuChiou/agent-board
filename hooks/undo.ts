@@ -1,6 +1,7 @@
 import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
 import { readable } from './parse'
 import { sha256 } from './sha256'
+import { agentOf } from './tidy'
 
 const TASK = /^###\s+(.+?)\s*#*\s*$/, PROJECT = /^##\s+(.+?)\s*#*\s*$/
 export type UndoKind = 'archive' | 'done'
@@ -236,14 +237,15 @@ export const recordBlocks = (before: string, after: string, spans: readonly Bloc
 
 // Undo of that press. Right after it, the file as it was, byte for byte. After another write, every block goes to the end of its
 // project's section, and the result must read as `current` with exactly those blocks added; a session that is on the board
-// again, also under a new short id with the same full one, or a project with two sections of its name (the owner's call on
-// #2512), refuses the whole Undo.
+// again, also with its full id under a short id that did not have it before the press, or a project with two sections of its
+// name (the owner's call on #2512), refuses the whole Undo.
 const restoreBlocks = (current: string, record: UndoRecord, blocks: NonNullable<UndoRecord['blocks']>): UndoOutcome => {
   if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
   const changed = { ok: false, reason: 'changed' } as const, eol = eolOf(current), lines = linesOf(current), seen = seenOf(lines)
   const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>(), old = scanBlocks(linesOf(record.before))
-  const isSession = (one: BlockSpan, was: BlockSpan): boolean => one.resume != null && one.resume === was.resume && one.agent === was.agent
-  const isBack = (one: BlockSpan): boolean => names.has(one.session) || !old.some(was => was.session === one.session) && old.some(was => names.has(was.session) && isSession(one, was))
+  const fullOf = (one: BlockSpan): string => one.resume == null ? '' : `${agentOf(one.agent)}\n${one.resume}`, pairOf = (one: BlockSpan): string => `${one.session}\n${fullOf(one)}`
+  const took = new Set(old.filter(one => names.has(one.session)).map(fullOf).filter(one => one !== '')), was = new Set(old.map(pairOf))
+  const isBack = (one: BlockSpan): boolean => names.has(one.session) || took.has(fullOf(one)) && !was.has(pairOf(one))
   if (record.isUnplaced || scanBlocks(lines).some(isBack)) return changed
   for (const one of blocks) byProject.set(one.project, [...(byProject.get(one.project) ?? []), '', ...one.lines])
   const places = [...byProject].map(([project, own]) => ({ project, own, secs: sectionsOf(seen, project) }))

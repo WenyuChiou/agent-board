@@ -561,7 +561,7 @@ export const ZH_CN: Strings = {
   },
   archiveInLiveBlock: '它属于一个还没结束的对话；等那个对话结束后才能归档。',
   archiveInBlock: '它和所属对话的其他任务放在一起；归档那个对话，它就会一起移走。',
-  archiveAllKept: (n: number): string => `留下 ${n} 个：可能还需要你（有问题没回答、有你自己记的任务），或还在工作。`,
+  archiveAllKept: (n: number): string => `留下 ${n} 个：可能还需要你（有问题没回答、有你自己记的任务），或最近还有动静。`,
   tidyCancelled: '已取消，没有归档任何内容。',
   tidyExpired: '预览已过期，请重新预览。',
   tidyInvalid: '请选择一个有效的范围。',

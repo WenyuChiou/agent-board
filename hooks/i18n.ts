@@ -602,7 +602,7 @@ export const ZH_TW = {
   },
   archiveInLiveBlock: '它屬於一個還沒結束的對話；等那個對話結束後才能封存。',
   archiveInBlock: '它和所屬對話的其他任務放在一起；封存那個對話，它就會一起移走。',
-  archiveAllKept: (n: number): string => `留下 ${n} 個：可能還需要你（有問題沒回答、有你自己記的任務），或還在工作。`,
+  archiveAllKept: (n: number): string => `留下 ${n} 個：可能還需要你（有問題沒回答、有你自己記的任務），或最近還有動靜。`,
   tidyCancelled: '已取消，沒有封存任何內容。',
   tidyExpired: '預覽已過期，請重新預覽。',
   tidyInvalid: '請選一個有效的範圍。',

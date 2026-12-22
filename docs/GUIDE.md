@@ -152,7 +152,7 @@ The pane's saved records (the plugin's store file, in Claude's config folder und
 ### How the board tidies up, at a glance
 
 - A session with no report for 12 hours counts as stopped and moves to the Stopped shelf.
-- On the page, Archive all beside the Stopped heading archives the sessions that list shows at that moment, and Undo brings them back. A session that still has a question for you, holds a task of your own, or may still be working stays; the answer says how many.
+- On the page, Archive all beside the Stopped heading archives the sessions that list shows at that moment, and Undo brings them back. A session that still has a question for you, holds a task of your own, or has not ended and was active in the last 12 hours stays; the answer says how many.
 - Needs you shows unanswered asks up to five days old from open sessions. The count includes additional eligible cards under the overflow.
 - A block that still asks is archived automatically only after 3 days (ended or done) or 7 days with no report (working or waiting). Its complete question is saved first and stays on the Older list; an explicit Archive saves it first too.
 - A hand-kept task with every step done or canceled counts toward the archive after 3 days. Archive now and Clean up move finished work at once. Other cleanup periods are as described above.

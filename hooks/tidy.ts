@@ -1,10 +1,10 @@
-import { isBlockArchivable, linesOf, scanBlocks, takeTask } from './blocks'
+import { linesOf, scanBlocks, takeTask } from './blocks'
 import type { BlockSpan } from './blocks'
 import { blockId } from './inbox'
 import { isTaskComplete, parseProgress, STALE_MS } from './parse'
 import { isWorkDone } from './lifecycle-steps'
 import { sha256 } from './sha256'
-import type { ProgressProject, ProgressTask } from '../types'
+import type { ProgressAuto, ProgressProject, ProgressTask } from '../types'
 import type { TaskRef } from './view'
 import type { Strings } from './i18n'
 
@@ -25,6 +25,11 @@ export const tidySelector = (kind: unknown, value?: unknown): TidySelector | nul
   return null
 }
 
+// Whether a session has stopped for a press that takes many at once: it says that it ended, or its last word is older than the
+// limit. The time is the block's own, and one in the future or no time proves nothing.
+const hasStopped = (auto: ProgressAuto, now: number, staleMs: number): boolean =>
+  auto.state === 'ended' || auto.state === 'done' || auto.updated > 0 && now - auto.updated > staleMs
+
 // A preview names whole closed blocks, never manual tasks or live owners. Duplicate ids
 // are ambiguous even when their titles differ, so none of those copies is authorized.
 export const previewTidy = (text: string, selector: TidySelector, now: number, s: Strings, staleMs: number = STALE_MS): TidyPreview => {
@@ -43,7 +48,7 @@ export const previewTidy = (text: string, selector: TidySelector, now: number, s
     const auto = first.task.auto
     if (auto === null) continue
     const { task, project } = first
-    if (auto.state !== 'ended' && auto.state !== 'done' && !(auto.updated > 0 && now - auto.updated > staleMs)) continue
+    if (!hasStopped(auto, now, staleMs)) continue
     if (selector.kind === 'agent' && auto.agent !== selector.value) continue
     if (selector.kind === 'older' && !(auto.updated > 0 && auto.updated < now - selector.days * 86400000)) continue
     const ref = { project, title: task.title, line: task.line, session: span.session }
@@ -62,7 +67,7 @@ export type Asker = { agent: string; ids: readonly string[]; isInbox: boolean }
 type Owner = { agent: string; names: string[]; hasFullId: boolean }
 export type OwnBlock = Owner & { span: BlockSpan; task: ProgressTask; lines: string[]; print: string }
 
-const agentOf = (agent: string | undefined): string => (agent || 'claude').toLowerCase()
+export const agentOf = (agent: string | undefined): string => (agent || 'claude').toLowerCase()
 
 // What Archive all under Stopped may take from a text (#2682): whole closed blocks that hold their session's one task, not
 // finished (that is a Done row), and no step that asks. It counts the lines as written: a second `###` is a task of the
@@ -86,12 +91,12 @@ export const ownBlocks = (text: string, projects: readonly ProgressProject[]): {
   return { owners, blocks }
 }
 
-// The ones that may go now: the session has stopped, and no question of it waits. A question in the inbox whose session no
-// block names (a block without the full id) keeps every block of that agent that has none.
-export const stoppedBlocks = (text: string, found: ReturnType<typeof ownBlocks>, askers: readonly Asker[], now: number, observations: Readonly<Record<string, number>>, staleMs: number, gone: ReadonlySet<string>): OwnBlock[] => {
+// The ones that may go now: the session has stopped, by the rule `--tidy --stopped` has, and no question of it waits. A question
+// in the inbox whose session no block names (a block without the full id) keeps every block of that agent that has none.
+export const stoppedBlocks = (found: ReturnType<typeof ownBlocks>, askers: readonly Asker[], now: number, staleMs: number): OwnBlock[] => {
   const keysOf = (agent: string, ids: readonly string[]): string[] => ids.filter(id => id !== '').map(id => `${agentOf(agent)}\n${id}`)
   const asked = new Set(askers.flatMap(ask => keysOf(ask.agent, ask.ids))), named = new Set(found.owners.flatMap(one => keysOf(one.agent, one.names)))
   const unnamed = new Set(askers.filter(ask => ask.isInbox && !keysOf(ask.agent, ask.ids).some(key => named.has(key))).map(ask => agentOf(ask.agent)))
-  return found.blocks.filter(one => !keysOf(one.agent, one.names).some(key => asked.has(key)) && (one.hasFullId || !unnamed.has(one.agent)) &&
-    isBlockArchivable(text, one.span, one.task.line, false, now, observations, staleMs, gone, [one.task]))
+  return found.blocks.filter(one => one.task.auto !== null && hasStopped(one.task.auto, now, staleMs) &&
+    !keysOf(one.agent, one.names).some(key => asked.has(key)) && (one.hasFullId || !unnamed.has(one.agent)))
 }

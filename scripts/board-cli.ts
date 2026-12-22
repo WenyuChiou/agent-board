@@ -534,7 +534,6 @@ const pending = (scrub?: (text: string) => string, isFresh = !isViewQuestionRead
 // it held still for a second (a key press draws twice within milliseconds), so a read caught
 // part way through a write never resets every task's age.
 let lastSeen: Record<string, number> = {}
-let lastGone: ReadonlySet<string> = new Set()
 let lastStat = { stat: '', at: 0 }
 let lastQuestions = emptyQuestions()
 const questionWriter = randomUUID()
@@ -973,8 +972,6 @@ const viewFor = (
 
 const observeWriterQuestions = reusableQuestionObservation()
 const observeViewQuestions = reusableQuestionObservation()
-// The inbox files whose questions the view last read holds.
-let drawnTurnFiles: ReadonlySet<string> = new Set()
 const readBoardView = (source: string, now: number) => {
   const pageState = sharedPageState()
   viewPageState = pageState
@@ -982,7 +979,6 @@ const readBoardView = (source: string, now: number) => {
   if (progressProjectCache?.source !== source) progressProjectCache = { source, projects: parseProgress(source) }
   const projects = progressProjectCache.projects
   const turns = pending(text => redact(text, homeOrNone(), process.platform === 'win32'))
-  drawnTurnFiles = new Set(turns.flatMap(turn => turn.sources ?? []))
   let stat = ''
   let mtimeMs = 0
   try {
@@ -1034,7 +1030,6 @@ const readBoardView = (source: string, now: number) => {
   // per read, from the pid each block carries, and passed to the journal and the view as data.
   // The start-time lookup runs only for live pids, once per claim.
   const gone = goneBlocksOf(projects)
-  lastGone = gone
   if (isQuestionWriter && progressHealthCache.isSnapshot) saveDoneBlocks(projects, now, gone)
   let answered = parseAnswered(read(answeredPath(path))) ?? []
   const file = questionsPath(path)
@@ -2056,18 +2051,16 @@ let ownBlocksCache: { source: string; found: ReturnType<typeof ownBlocks> } | nu
 const stoppedPrints = (shown: View): ReadonlyMap<string, string> => {
   const source = drawnText()
   if (ownBlocksCache?.source !== source) ownBlocksCache = { source, found: ownBlocks(source, progressProjectCache?.projects ?? parseProgress(source)) }
-  return new Map(stoppedBlocks(source, ownBlocksCache.found, askersOf(shown), Date.now(), lastSeen, staleTimeoutMs(), lastGone).map(one => [one.span.session, one.print]))
+  return new Map(stoppedBlocks(ownBlocksCache.found, askersOf(shown), Date.now(), staleTimeoutMs()).map(one => [one.span.session, one.print]))
 }
 // The press: every block with one of those fingerprints that may still go, in one write with one Undo. One that changed since the
-// page drew it, works again or asks by now stays; all of that is asked of the very text the write replaces.
+// page drew it, works again or asks by now stays; the block is read in the very text the write replaces.
 const archiveStopped = (prints: ReadonlySet<string>): ReturnType<typeof archiveMany> => {
-  const now = Date.now(), shown = view(), drawn = drawnTurnFiles
-  const late = (): PendingTurn[] => pending(undefined, true).filter(turn => turn.sources?.some(name => !drawn.has(name)))
+  const now = Date.now(), askers = askersOf(view())
   let details: ArchiveCapture | null = null, failure: unknown = null, count: number | null = null
   try {
     count = archiveOut(text => {
-      const projects = parseProgress(text)
-      const taken = stoppedBlocks(text, ownBlocks(text, projects), askersOf(shown, late()), now, lastSeen, staleTimeoutMs(), goneBlocksOf(projects)).filter(one => prints.has(one.print))
+      const taken = stoppedBlocks(ownBlocks(text, parseProgress(text)), askers, now, staleTimeoutMs()).filter(one => prints.has(one.print))
       if (taken.length === 0) return null
       const spans = taken.map(one => one.span)
       return { text: removeSpans(text, spans), entries: taken.map(one => [`## ${one.span.project || s.uncategorized} · ${localDay(now)}`, ...one.lines.slice(1, -1)].join('\n')), spans }

@@ -771,12 +771,10 @@ const chosen = (state: BoardState, items: readonly BoardItem[]): number => {
 // arrives, so a press made before that is refused rather than taken for the new copy.
 export const olderKey = (ask: WaitingItem): string => `older:${ask.key}@${ask.questionId}@${ask.hideKey}`
 
-// Whose questions wait (#2682): those on the cards the board draws, so a hidden one is left out, and those of `late`, the turns
-// that came after it was drawn. A card can show a short name of its session and hold the full id beside it.
-export const askersOf = (view: Pick<View, 'waiting' | 'reminder' | 'older' | 'provisional'>, late: readonly PendingTurn[] = []): Asker[] => [
-  ...late.filter(turn => turn.isQuestion).map(turn => ({ agent: turn.agent, ids: [turn.id ?? ''], isInbox: true })),
-  ...[...view.waiting, ...(view.reminder ?? []), ...(view.older ?? []), ...(view.provisional ?? [])].map(ask => ({ agent: ask.agent, ids: [ask.session, ask.nativeSession ?? ''], isInbox: ask.isInbox === true && ask.isKept !== true })),
-]
+// Whose questions wait (#2682): those on the cards the board draws, so a hidden one is left out. A card can show a short name of
+// its session and hold the full id beside it.
+export const askersOf = (view: Pick<View, 'waiting' | 'reminder' | 'older' | 'provisional'>): Asker[] =>
+  [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? []), ...(view.provisional ?? [])].map(ask => ({ agent: ask.agent, ids: [ask.session, ask.nativeSession ?? ''], isInbox: ask.isInbox === true && ask.isKept !== true }))
 
 // The full action catalog includes idle rows for the page server. Terminal callers pass
 // their shelf state so only rows the person can see are selectable.
