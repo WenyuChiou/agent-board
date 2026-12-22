@@ -401,6 +401,15 @@ describe('companion files of a heavy home', () => {
     // Some answered questions carry a producer token, and every closed question has its retired proof.
     assert.ok(read.ledger.records.some(record => record.isUnresolved === false && record.producer))
     assert.equal(read.retired.length, closed.length)
+    // An archive copy holds the question as it stood while its block still asked, before the block was taken away: asked and
+    // present, where the ledger's record of it is gone.
+    const archives = read.captures.filter(capture => capture.disposition === 'archived')
+    assert.equal(archives.length, plan.archived)
+    for (const { record } of archives) {
+      assert.deepEqual([record.isWaiting, record.isPresent], [true, true], 'an archive copy holds the record before its block went')
+      const now = read.ledger.records.find(other => other.id === record.id)
+      assert.deepEqual([now.isWaiting, now.isPresent, now.isArchived], [false, false, true])
+    }
     // Every file name is one the real code writes, the ledger's included.
     assert.ok([...home.files.keys(), home.ledgerName].every(isCompanionName))
     assert.equal(home.ledgerName, 'progress-questions.json')
@@ -419,7 +428,7 @@ describe('companion files of a heavy home', () => {
     assert.equal(look.queued, home.plan.records - home.plan.resolved)
   })
 
-  test('the board lists as open questions the ones its ledger says are asked, reads every file and changes none', async () => {
+  test('the board lists as open questions the ones its ledger says are asked, and a plain read changes no file', async () => {
     const world = makeWorld()
     try {
       const counts = await writeCompanions(world, 'heavy', { files: SMALL, board: PLAIN_BOARD })

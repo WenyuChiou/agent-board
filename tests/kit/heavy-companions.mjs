@@ -152,6 +152,9 @@ export const heavyCompanions = (preset, { files = HOME.files, now = KIT_NOW, see
   let ledger = emptyQuestions()
   const retired = new Set()
   const ended = new Map()
+  // The record as it stood while its block still asked: the explicit archive copies it before it takes the block away
+  // (scripts/board-cli.ts keepAskedQuestions), so the archive copy holds this one, not the later record that is gone.
+  const whileAsked = new Map()
   for (const slot of [...slots.keys()].sort((a, b) => b - a)) {
     const at = now - slot * DAY
     const group = slots.get(slot)
@@ -163,6 +166,7 @@ export const heavyCompanions = (preset, { files = HOME.files, now = KIT_NOW, see
       const record = byTitle.get(`Companion plan ${one.number}`)
       if (record === undefined) throw new Error(`No question was recorded for block ${one.number}`)
       ended.set(record.id, one.end)
+      whileAsked.set(record.id, structuredClone(record))
       if (one.end === 'answered') ledger = resolveQuestion(ledger, record.id, at + 3_600_000)
     }
     // An hour on, the answered questions are ticked in their blocks, which is what retires their answers.
@@ -172,8 +176,8 @@ export const heavyCompanions = (preset, { files = HOME.files, now = KIT_NOW, see
   // The look of today: the open questions appear, every closed one is gone.
   ledger = lookAt(ledger, board, now, incarnation, retired)
   if (asking(ledger) !== plan.asked) throw new Error(`${asking(ledger)} questions are asked, not ${plan.asked}`)
-  // An archived question stays in the ledger as a kept one, with its archive copy beside it.
-  const archivedCopies = ledger.records.filter(record => ended.get(record.id) === 'archived').map(record => ({ version: 1, disposition: 'archived', record }))
+  // An archived question stays in the ledger as a kept one, with its archive copy of the record while it was asked beside it.
+  const archivedCopies = ledger.records.filter(record => ended.get(record.id) === 'archived').map(record => ({ version: 1, disposition: 'archived', record: whileAsked.get(record.id) }))
   ledger = withCaptures(ledger, archivedCopies)
 
   const out = new Map()
@@ -192,7 +196,7 @@ export const heavyCompanions = (preset, { files = HOME.files, now = KIT_NOW, see
     // What the writer keeps: the state of an unresolved question now, the answer of a resolved one, the archive of an archived one.
     if (record.isUnresolved) copy(record, 'unresolved')
     else copy(record, 'resolved')
-    if (record.isArchived) copy(record, 'archived')
+    if (record.isArchived) copy(whileAsked.get(record.id), 'archived')
   }
   for (const hash of retired) {
     put(questionProofPath(path, 'retired', hash), questionProofJson('retired', hash))

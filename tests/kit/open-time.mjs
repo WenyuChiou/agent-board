@@ -5,10 +5,11 @@
 // With --terminal, the command's stdout is a terminal, as when a person runs it (G2 in #2190): its first line is then
 // the Opening line #2141 prints before the board is started or reached; piped, it is the address the board gives.
 // With --companions [files] (#417), the home also holds the question ledger and the small files beside it of a used one, 14,000
-// by default (tests/kit/heavy-companions.mjs). The board, progress.md, is the same text with and without them (it holds the
-// blocks that ask the ledger's open questions), so what differs is those files alone: "without" is that board with no ledger
-// and none of the files beside it. The open times are printed for both, and one more line gives the time of a plain `--json`
-// read of the board, with and without the files, cold (the first read of a world) and warm.
+// by default (tests/kit/heavy-companions.mjs). The board, progress.md, is the same text in both homes (it holds the blocks
+// that ask the ledger's open questions). Only the plain `--json` read compares the files alone: that read writes nothing, so
+// "without" is that board with no ledger and none of the files beside it, and the first read is cold and the second warm.
+// The `--serve` page case is not that comparison: the board it starts writes, so the "without" home starts empty and the
+// board sets it up (its own ledger, its copies) while it opens, and its warm run reuses that home.
 //   node tests/kit/open-time.mjs --preset heavy|huge [--runs 5] [--terminal] [--companions [files]]
 import { spawn } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
@@ -144,7 +145,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       withoutFiles.push(await openTimes(preset, { isTerminal, made, hasFiles: false }))
     }
     process.stdout.write(printed(`${label} with ${companions} companion files, median of ${runs}`, withFiles))
-    process.stdout.write(printed(`${label} same progress.md, no ledger and no companion files, median of ${runs}`, withoutFiles))
+    process.stdout.write(printed(`${label} same progress.md, an initially empty home that the board sets up while it opens (not a comparison of the files alone), median of ${runs}`, withoutFiles))
     for (let n = 0; n < runs; n++) {
       reads.without.push(await jsonTimes(preset, { made, hasFiles: false }))
       reads.with.push(await jsonTimes(preset, { made }))
