@@ -4613,7 +4613,7 @@ export const LINES = [
 "  // A click meant for what stood there a moment ago presses nothing: the second one of a double click on the button that",
 "  // opened Settings, and one on Confirm whose button went down as the question came up, however late it is let go. A click",
 "  // that an assistive tool makes without a button going down counts from its own time.",
-"  settings.addEventListener('pointerdown', function (event) { if (event.target.id === 'settings-agent-yes') settingsPress = { id: event.pointerId, at: Date.now() }; }, true);",
+"  settings.addEventListener('pointerdown', function (event) { if (event.button === 0 && event.target.id === 'settings-agent-yes') settingsPress = { id: event.pointerId, at: Date.now() }; }, true);",
 "  // A press that turns into a scroll, or is let go elsewhere, makes no click: nothing is left of it.",
 "  ['pointercancel', 'pointerup'].forEach(function (type) {",
 "    document.addEventListener(type, function (event) {",

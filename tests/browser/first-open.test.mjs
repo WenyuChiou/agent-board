@@ -293,19 +293,20 @@ test('a question takes the keyboard only from where the press left it, and a key
     assert.deepEqual([await question('openclaw').isVisible(), await focused()], [true, 'the question'])
     await page.keyboard.press('Enter')
     assert.deepEqual([await question('openclaw').isVisible(), posts], [true, []])
-    // A touch that scrolls, and a press let go beside Confirm, are over; an assistive tool's click has no press before it.
+    // A touch that scrolls, a press let go beside Confirm and one of the middle button make no click; an assistive tool's click
+    // has no press before it.
     await page.locator('#settings-agent-cancel').click()
-    for (const [agent, end, place] of [['openclaw', 'pointercancel', () => confirm], ['hermes', 'pointerup', () => question('hermes')]]) {
+    for (const [agent, end, place, button = 0] of [['openclaw', 'pointercancel', () => confirm], ['hermes', 'pointerup', () => question('hermes')], ['codex', 'pointerup', () => confirm, 1]]) {
       await inSettings(agent).click()
       await question(agent).waitFor()
-      await confirm.dispatchEvent('pointerdown', { pointerId: 9 })
-      await place().dispatchEvent(end, { pointerId: 9 })
+      await confirm.dispatchEvent('pointerdown', { pointerId: 9, button })
+      await place().dispatchEvent(end, { pointerId: 9, button })
       await page.clock.fastForward(600)
       await confirm.dispatchEvent('click', { detail: 1 })
       await question(agent).waitFor({ state: 'hidden' })
       await inSettings(agent, s.settingsAgentRemove).waitFor()
     }
-    assert.deepEqual(posts, ['openclaw', 'hermes'])
+    assert.deepEqual(posts, ['openclaw', 'hermes', 'codex'])
   })
 })
 
