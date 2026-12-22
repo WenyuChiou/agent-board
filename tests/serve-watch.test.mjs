@@ -1053,7 +1053,7 @@ test('serve: the watch on the address file folder is closed on its next event on
     const watcher = watchers.find(one => one.path === folder)
     assert.ok(watcher, 'the address file folder is watched')
     rmSync(folder, { recursive: true, force: true })
-    watcher.listener('rename', null)
+    watcher.listener('rename', 'board.json')
     assert.equal(watcher.isClosed, true)
   } finally {
     await board.close()

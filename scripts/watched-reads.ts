@@ -103,9 +103,9 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       current = watch(directory, (_event, name) => {
         if (folder.watcher !== current) return
         events += 1
-        // Windows can keep reporting a removed folder until its own watcher is closed (#2675). A name that is
-        // not one of the kept files is the only event that looks; the next check() watches the folder again.
-        if ((name === null || name === undefined || !folder.files.has(String(name))) && !existsSync(directory)) {
+        // Windows can keep reporting a removed folder until its own watcher is closed (#2675). The next check()
+        // watches the folder again.
+        if (!existsSync(directory)) {
           disarm(folder)
           return
         }

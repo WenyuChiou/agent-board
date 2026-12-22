@@ -2111,10 +2111,9 @@ export const startServer = (o: ServeOptions): void => {
         try {
           const watchFn = fs ?? fsWatch
           const addressFolder = dirname(o.addressFile)
-          const addressName = basename(o.addressFile)
-          const watcher = watchFn(addressFolder, (_event, name) => {
+          const watcher = watchFn(addressFolder, () => {
             // Windows goes on reporting a removed folder until its watcher is closed (#2675).
-            if ((name === null || name === undefined || String(name) !== addressName) && !existsSync(addressFolder)) {
+            if (!existsSync(addressFolder)) {
               isApprovalWatchLive = false
               isApprovalFilesDirty = true
               try { watcher.close() } catch {}

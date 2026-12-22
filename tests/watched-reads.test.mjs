@@ -467,18 +467,21 @@ test('polls stop reading the disk once the watch is armed again', () => {
 })
 
 test('a watch whose folder is removed is closed on its next event, and the folder is watched again when it returns (#2675)', () => {
-  const w = world()
-  try {
-    w.reads.check()
-    assert.equal(w.watchers.length, 1)
-    // Windows goes on reporting a removed folder to its watcher, with no error and no close.
-    rmSync(w.folder, { recursive: true, force: true })
-    w.watchers[0].listener('rename', null)
-    assert.equal(w.watchers[0].isClosed, true)
-    mkdirSync(w.folder)
-    writeFileSync(w.progress, '# Project\n')
-    w.reads.check()
-    assert.equal(w.watchers.length, 2)
-    assert.equal(w.watchers[1].isClosed, false)
-  } finally { w.close() }
+  // An event names no file, or the file the watch follows, removed with its folder.
+  for (const name of [null, 'progress.md']) {
+    const w = world()
+    try {
+      w.reads.check()
+      assert.equal(w.watchers.length, 1)
+      // Windows goes on reporting a removed folder to its watcher, with no error and no close.
+      rmSync(w.folder, { recursive: true, force: true })
+      w.watchers[0].listener('rename', name)
+      assert.equal(w.watchers[0].isClosed, true)
+      mkdirSync(w.folder)
+      writeFileSync(w.progress, '# Project\n')
+      w.reads.check()
+      assert.equal(w.watchers.length, 2)
+      assert.equal(w.watchers[1].isClosed, false)
+    } finally { w.close() }
+  }
 })

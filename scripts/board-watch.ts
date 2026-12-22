@@ -93,10 +93,10 @@ export const watchBoard = ({
     inboxWatcher = null
   }
   // `onGone` runs when an event comes and the folder no longer exists: Windows goes on reporting a removed
-  // folder until its watcher is closed (#2675). An event naming `progress.md` itself skips the look.
+  // folder until its watcher is closed (#2675).
   const open = (path: string, listener: (name: string | null) => void, onGone: () => void): FSWatcher => {
     const one = watch(path, (_event, name) => {
-      if ((name === null || name === undefined || String(name) !== progressName) && !existsSync(path)) {
+      if (!existsSync(path)) {
         onGone()
         return
       }

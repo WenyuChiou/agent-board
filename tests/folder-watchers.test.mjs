@@ -216,7 +216,7 @@ test('the board watch closes the watch of a removed folder on its next event and
     assert.equal(home.isClosed, false)
     // The whole folder removed: both watches close.
     rmSync(folder, { recursive: true, force: true })
-    home.listener('rename', null)
+    home.listener('rename', 'progress.md')
     assert.equal(home.isClosed, true)
     assert.equal(boardWatch.isWatching(), false)
     mkdirSync(inbox, { recursive: true })
