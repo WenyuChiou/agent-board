@@ -1283,10 +1283,14 @@ test('after a colon, a lead-in before the comma is still not an option, and an u
     ['Status: done, merge or wait?', ['merge', 'wait']],
     ['CI: pending, wait or cancel?', ['wait', 'cancel']],
     ['Pick one soon. Build: blocked, retry or abort?', ['retry', 'abort']],
+    ['Pick “Deploy.” CI: pending, wait or cancel?', ['wait', 'cancel']],
     ['Pick a step: tests pass, merge or wait?', ['merge', 'wait']],
+    // A stop inside a name ends the sentence too, so the words before it are not read.
+    ['Which U.S. state: California, Oregon or Washington?', ['Oregon', 'Washington']],
     ['狀態：OK, merge 還是 wait？', ['merge', 'wait']],
     // The colon inside a time, a link, a folder or a name with a tag opens no list.
     ['Pick a slot after 10:30, noon or night?', ['noon', 'night']],
+    ['Pick a slot after 10：30, noon or night?', ['noon', 'night']],
     ['Which one, https://example.com, staging or prod?', ['staging', 'prod']],
     ['Use C:\\app, staging or prod?', ['staging', 'prod']],
     ['Use node:20, main or dev?', ['main', 'dev']],
