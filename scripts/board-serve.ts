@@ -479,6 +479,9 @@ const text = (value: unknown): string => (typeof value === 'string' ? value : ''
 // the next step by text, as before.
 const lineOf = (value: unknown): number | undefined => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined)
 
+// When a session's lease runs out, renewed by each of its polls: a connection's own time, and the one a turn it started holds.
+const LEASE_KEYS: ReadonlySet<string> = new Set(['expires', 'holdUntil', 'mcpLeaseUntil'])
+
 export const startServer = (o: ServeOptions): void => {
   // Whether a closed Codex terminal window's session may still be resumed, read now (#2037); set once that receiver starts.
   // The sessions it may still resume, listed once for each look at who is offered (#2626).
@@ -1404,7 +1407,10 @@ export const startServer = (o: ServeOptions): void => {
             const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(isLan || o.addressFile === undefined ? {} : { versionCheck: { isOff: pendingOf(o.addressFile).isOff } }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
-            const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
+            // A lease a connected session renews every 2 s is no change either (#2679): a connection whose lease
+            // ran out is already out of the snapshot, and what a lease means for a row is in the model.
+            const steady = { ...payload, messaging: payload.messaging === undefined ? undefined : JSON.stringify(payload.messaging, (key, value) => LEASE_KEYS.has(key) ? undefined : value) }
+            const fingerprint = JSON.stringify(steady, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
             const etag = `W/"${createHash('sha256').update(fingerprint).digest('hex')}"`
             const matches = ifNoneMatch?.split(',').some(value => value.trim() === '*' || value.trim().replace(/^W\//, '') === etag.slice(2))
             if (matches) {

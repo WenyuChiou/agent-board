@@ -261,7 +261,7 @@ test('serve: a connected session that only renews its lease leaves the board unc
   assert.equal((await poll('watching')).status, 200)
   const reasoned = await board.ask(first.etag)
   assert.equal(reasoned.status, 200, 'a new reason for not receiving is a change')
-  assert.equal((await board.post('/api/messages/disconnect', { connection: registered.id, secret: registered.secret })).status, 200)
+  assert.equal((await board.post('/api/messages/disconnect', { connection: registered.id, secret: registered.secret, turn: 'turn1' })).status, 200)
   const gone = await board.ask(reasoned.etag)
   assert.equal(gone.status, 200, 'a connection that ended is a change')
   assert.deepEqual(JSON.parse(gone.text).messaging.connections, [])
