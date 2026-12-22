@@ -3,7 +3,7 @@
 //   node docs/preview/page.mjs        (needs Playwright and Node 22.18+; set PLAYWRIGHT to its path if Node cannot find it)
 // The page runs from this checkout in a throwaway home, so it never touches the real ~/.claude,
 // and only the page itself is shot: no address bar, so the one-use opening link never reaches a picture.
-import { spawn } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { fileURLToPath } from 'url'
@@ -31,12 +31,18 @@ const serve = async lang => {
   let output = ''
   child.stdout.on('data', chunk => { output += chunk })
   child.stderr.on('data', chunk => { output += chunk })
+  // `--serve` leaves the page in a process of its own, so ending `child` does not end the page: the board's own `stop` does.
+  const stop = () => {
+    const ended = spawnSync(process.execPath, [script, 'stop', '--progress-file', progress], { cwd: root, env, encoding: 'utf8', timeout: 20_000, windowsHide: true })
+    child.kill()
+    if (ended.status !== 0) throw new Error(`The page did not stop:\n${ended.stdout}${ended.stderr}`)
+  }
   let match
   for (let n = 0; n < 200 && !(match = output.match(/http:\/\/127\.0\.0\.1:\d+\/open\/[\w-]+/)); n++) await pause(100)
-  if (!match) throw new Error(`The page did not start:\n${output}`)
-  const stop = async () => {
-    child.kill()
-    for (let n = 0; n < 30 && child.exitCode === null && child.signalCode === null; n++) await pause(100)
+  if (!match) {
+    let left = ''
+    try { stop() } catch (error) { left = `\n${error.message}` }
+    throw new Error(`The page did not start:\n${output}${left}`)
   }
   return { url: match[0], stop }
 }
@@ -60,7 +66,7 @@ try {
       await tab.screenshot({ path: join(images, `page-${lang}-dark.png`) })
       await context.close()
     } finally {
-      await page.stop()
+      page.stop()
     }
   }
 } finally {
