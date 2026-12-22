@@ -108,5 +108,16 @@ test('a press of Space turns each switch in Settings, shows it, and leaves the f
       assert.equal(await toggle.evaluate(element => element === document.activeElement), true, `${name}: the focus stays on the switch`)
       await page.screenshot({ path: join(evidence, `switch-${name.toLowerCase().replaceAll(' ', '-')}.png`) })
     }
+    // What the last press did stays in view with the panel scrolled back to the AIs, on a small window and on a phone.
+    for (const [width, height] of [[1280, 420], [375, 500]]) {
+      await page.setViewportSize({ width, height })
+      const seen = await panel.locator('.settings-panel').evaluate(element => {
+        element.scrollTop = 0
+        const [box, line] = [element, document.getElementById('settings-result')].map(one => one.getBoundingClientRect())
+        return { text: document.getElementById('settings-result').textContent.trim(), isLonger: element.scrollHeight > element.clientHeight + 100, isIn: line.height > 0 && line.top >= box.top && line.bottom <= Math.min(box.bottom, innerHeight) + 1 }
+      })
+      assert.notEqual(seen.text, '')
+      assert.deepEqual({ isLonger: seen.isLonger, isIn: seen.isIn }, { isLonger: true, isIn: true }, `${width}px`)
+    }
   })
 })

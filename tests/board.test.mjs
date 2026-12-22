@@ -18239,6 +18239,8 @@ test('the notifications switch keeps the keyboard while the browser asks for per
   toggle.click()
   assert.equal(Boolean(toggle.disabled), false, 'a disabled button loses the focus')
   toggle.click()
+  await dom.flush()
+  assert.equal(dom.node('settings-result').textContent, '', 'a second press says nothing while the browser still asks')
   grant()
   await dom.flush()
   assert.equal(prompts, 1)
