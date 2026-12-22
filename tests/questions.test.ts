@@ -1394,6 +1394,34 @@ test('continuation guard narrows QuestionAnswerEvidence and excludes end events 
   expect(isContinuationTurn({ ...baseTurn, at: NaN })).toBe(false)
 })
 
+test('an answer from between two askings of the same words leaves the question open, whatever order the board hears of them in', () => {
+  const asked = (at: number, name: string): PendingTurn => ({ agent: 'codex', project: 'demo', id: 'c0123456', session: inboxSession, isQuestion: true, text: 'Blue or green?', cwd: '/work/demo', at, sourceAt: at, sourceRevisions: [sha256(name)] } as unknown as PendingTurn)
+  const first = asked(NOW, 'first asking')
+  const second = asked(NOW + 120_000, 'second asking')
+  const answerAt = (at: number): QuestionAnswerEvidence => ({ agent: 'codex', id: 'c0123456', session: inboxSession, event: 'turn', at })
+  // Each entry is one pass and what is new in it. An answer once seen stays with every later pass, as the pane keeps it.
+  const heard = (passes: readonly { asks?: PendingTurn[]; answers?: QuestionAnswerEvidence[] }[]): QuestionLedger => {
+    let ledger = emptyQuestions()
+    const answers: QuestionAnswerEvidence[] = []
+    for (const [index, pass] of passes.entries()) {
+      answers.push(...(pass.answers ?? []))
+      ledger = observeQuestions(ledger, [], null, [], NOW + 180_000 + index, false, `pass-${index}`, undefined, pass.asks ?? [], answers).ledger
+    }
+    return ledger
+  }
+  const open = (ledger: QuestionLedger): number => ledger.records.filter(record => record.isUnresolved).length
+  const between = { answers: [answerAt(NOW + 60_000)] }
+  const [one, two] = [{ asks: [first] }, { asks: [second] }]
+  const orders = [
+    [one, two, between], [two, one, between], [one, between, two], [two, between, one], [between, one, two], [between, two, one],
+    [{ asks: [first, second] }, between], [{ asks: [second, first] }, between], [{ asks: [first, second], ...between }], [{ asks: [second, first], ...between }],
+  ]
+  for (const passes of orders) {
+    expect(open(heard([...passes, {}]))).toBe(1)
+    expect(open(heard([...passes, { answers: [answerAt(NOW + 150_000)] }, {}]))).toBe(0)
+  }
+})
+
 test('observed questions keep the choices of an options line across block and retained ledger, and an inbox turn offers none (#1277)', () => {
   const opts = ['Postgres', 'SQLite']
   const stepText = 'Which database should I use?'
