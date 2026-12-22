@@ -1089,6 +1089,7 @@ const passHanded = (over: HandedOver): HandedPass | 'race' | 'fault' => {
     const passed = new Set<PendingTurn>()
     const frozen = cutOffScopes(projects, cutOffSpans(source, isCutSettled))
     for (const turn of over.handed.flatMap(one => one.captured)) {
+      if (over.isNamed(turn)) { passed.add(turn); continue }
       // A cut-off block says nothing yet about its session's turns: they are handed over again until it is whole.
       if (frozen.has(questionScope(turn.project, turn.agent, turn.id ?? ''))) continue
       const revisions = turn.sourceRevisions ?? []

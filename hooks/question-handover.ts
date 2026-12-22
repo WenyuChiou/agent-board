@@ -10,9 +10,9 @@ export const PASS_LOCK = 'lock'
 export const PASS_RECEIPT = 'receipt.json'
 export const handoverFile = (session: string): string => `in-${session}.json`
 export const HANDOVER_MAX = 1024 * 1024
-// The receipt has room to name every turn of so many sessions.
-const CAPTURED_MAX = 200
-const [RECEIPT_MAX, RECEIPT_SESSIONS] = [512_000, 32]
+// The receipt has room to name every turn of so many sessions, so a pass takes no more at a time.
+export const RECEIPT_SESSIONS = 128
+const [CAPTURED_MAX, RECEIPT_MAX] = [50, 512_000]
 
 // `seq` is another number for each hand-over of a session; the receipt names the one it took. `captured` are the question
 // turns the session took out of the inbox, `answered` what it saw of answers in the last minutes, `resolve` a press on
@@ -26,12 +26,13 @@ export type FileMark = { size: number; mtimeMs: number }
 // `resolve.kind` says how the question stands now: `resolved` when it is closed and reads as it did, whoever closed it.
 // `recorded` names the captured turns their session need not keep, by `handedTurnKey`: the ledger holds them, or their own
 // block has moved past them.
-export type QuestionAck = { seq: number; outcome: 'ok' | 'race' | 'fault'; resolve: { id: string; kind: 'resolved' | 'changed' } | null; recorded: string[] }
-// `covered` is each file as the last pass read or left it, or null when the next pass still has something to do there.
+export type QuestionAck = { session: string; seq: number; outcome: 'ok' | 'race' | 'fault'; resolve: { id: string; kind: 'resolved' | 'changed' } | null; recorded: string[] }
+// `covered` is each file as the last pass read or left it, or null when the next pass still has something to do there. The
+// session answered last is the last of `acks`.
 export type QuestionReceipt = {
   v: 1; at: number
   covered: { progress: FileMark | null; ledger: FileMark | null; answered: FileMark | null }
-  acks: Record<string, QuestionAck>
+  acks: QuestionAck[]
 }
 
 // The key the plugin's store gives a saved turn, without the store's own prefix.
@@ -57,7 +58,7 @@ const isAskingTurn: Check = value => isObject(value) && [value.id, value.agent, 
 const isAnswer: Check = value => isObject(value) && [value.agent, value.id].every(isText) && isLeftOutOr(value.session, isText)
   && (value.event === 'prompt' || value.event === 'turn') && isTime(value.at) && isLeftOutOr(value.answer, isText)
 const isMark: Check = value => value === null || (isObject(value) && isTime(value.size) && isTime(value.mtimeMs))
-const isAck: Check = value => isObject(value) && isCount(value.seq) && (value.outcome === 'ok' || value.outcome === 'race' || value.outcome === 'fault') && isListOf(value.recorded, isHash)
+const isAck: Check = value => isObject(value) && isSession(value.session) && isCount(value.seq) && (value.outcome === 'ok' || value.outcome === 'race' || value.outcome === 'fault') && isListOf(value.recorded, isHash)
   && (value.resolve === null || (isObject(value.resolve) && isQuestionId(value.resolve.id) && (value.resolve.kind === 'resolved' || value.resolve.kind === 'changed')))
 
 const fileOf = (text: string, limit: number): Record<string, unknown> | null => {
@@ -77,7 +78,7 @@ export const parseHandover = (text: string): QuestionHandover | null => {
 export const parseReceipt = (text: string): QuestionReceipt | null => {
   const value = fileOf(text, RECEIPT_MAX)
   const isKnown = value !== null && isObject(value.covered) && [value.covered.progress, value.covered.ledger, value.covered.answered].every(isMark)
-    && isObject(value.acks) && Object.entries(value.acks).every(([session, ack]) => isSession(session) && isAck(ack))
+    && isListOf(value.acks, isAck)
   return isKnown ? value as QuestionReceipt : null
 }
 
@@ -95,10 +96,4 @@ export const handoverJson = (handover: QuestionHandover): string | null => {
   }
   return JSON.stringify({ ...handover, captured })
 }
-// The sessions answered last stay: a later answer goes to the end of `acks`.
-export const receiptJson = (receipt: QuestionReceipt): string => {
-  for (let kept = Object.entries(receipt.acks).slice(-RECEIPT_SESSIONS); ; kept = kept.slice(1)) {
-    const text = JSON.stringify({ ...receipt, acks: Object.fromEntries(kept) })
-    if (kept.length === 0 || !isOver(text, RECEIPT_MAX)) return text
-  }
-}
+export const receiptJson = (receipt: QuestionReceipt): string => JSON.stringify({ ...receipt, acks: receipt.acks.slice(-RECEIPT_SESSIONS) })
