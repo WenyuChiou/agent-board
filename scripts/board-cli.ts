@@ -66,7 +66,7 @@ import { boardStatus } from '../hooks/board-status'
 import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 import * as nodeFs from 'node:fs'
 import * as nodePath from 'node:path'
-import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
+import { askingSessions, boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
 import { RELEASED } from '../hooks/released'
@@ -1941,7 +1941,7 @@ const rowTasks = (projects: readonly ProgressProject[], ref: TaskRef): ProgressT
 // written inside a session's block, and `swept` a row that left with such a block.
 type ManyPass = {
   taken: ArchiveAsk[]; retention: ArchiveAsk[]; missed: ArchiveAsk[]; owners: Array<{ title: string; session: string | null; last?: number }>
-  moved: number; along: Array<{ title: string; isOpen: boolean }>; why: Map<ArchiveAsk, string>; swept: ArchiveAsk[]
+  moved: number; along: Array<{ title: string; isOpen: boolean }>; why: Map<ArchiveAsk, string>; swept: ArchiveAsk[]; own: ArchiveAsk[]
 }
 // The tasks a press took out of `text`, and why a row it could not take stays (#2539). A session's block takes every task
 // written in it with the row that names it, so those leave too: they are counted, and one that is still open is named. A
@@ -1968,7 +1968,15 @@ const whereTasksWent = (text: string, current: readonly ProgressProject[], got: 
   }
   return { moved: leaving.length, along, why, swept }
 }
-const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
+// The rows whose block also holds an open task the person keeps by hand: Archive all under Stopped leaves such a session, as it
+// leaves the person's other tasks (#2682). A single Archive takes that task along and names it.
+const holdingOwnOpen = (text: string, projects: readonly ProgressProject[]): ((ref: TaskRef) => boolean) => {
+  const own = projects.flatMap(project => project.tasks).filter(task => task.auto === null && !isTaskComplete(task))
+  const holds = (block: { start: number; end: number }, task: ProgressTask): boolean => task.line >= block.start && task.line <= block.end
+  const blocks = scanBlocks(linesOf(text)).filter(block => own.some(task => holds(block, task)))
+  return ref => rowTasks(projects, ref).some(task => blocks.some(block => holds(block, task)))
+}
+const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ title: string; note: string }>, isAll = false): { ok: boolean; note: string; canUndo?: true; undoToken?: string } => {
   // The last Undo is replaced only when this press writes: a press that finds its rows gone (a second press of the same
   // icon) leaves the first press's Undo as it was (#2552).
   const now = Date.now()
@@ -1982,11 +1990,14 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
     const one = rowText(drawnSource, action.ref, now, s, lastSeen, staleTimeoutMs(), drawnGone)
     if (one !== null) drawn.set(action.ref, one)
   }
-  view()
+  const shown = view()
+  // Archive all under Stopped (#2682) leaves a session that has a question for the person by now.
+  const asking: ReadonlySet<string | null> = isAll ? askingSessions(shown) : new Set()
   const projects = parseProgress(read(path))
   const ledger = readQuestions(questionsPath(path))
   const eligible: ArchiveAsk[] = []
   for (const action of actions) {
+    if (asking.has(action.ref.session)) { stayed.push(s.archiveRowStayed(action.title, s.archiveAsks)); continue }
     const hasQuestions = rowTasks(projects, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
     if (hasQuestions && (ledger === null || !archiveQuestionsKept(projects, action.ref, ledger))) stayed.push(s.archiveRowStayed(action.title, s.questionRetentionFailed))
     else eligible.push(action)
@@ -1995,7 +2006,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const byRef = new Map(eligible.map(action => [action.ref, action] as const))
   const rowsOf = (refs: readonly TaskRef[]): ArchiveAsk[] => refs.flatMap(ref => byRef.get(ref) ?? [])
   // What the latest look at the file found, and the look of the one write the press made (#2499: one press, one write).
-  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [], moved: 0, along: [], why: new Map(), swept: [] }
+  let pass: ManyPass = { taken: [], retention: [], missed: [], owners: [], moved: 0, along: [], why: new Map(), swept: [], own: [] }
   let committed: { details: ArchiveCapture; pass: ManyPass } | null = null
   let count: number | null = null
   let failure: unknown = null
@@ -2008,8 +2019,10 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
         frozen ??= cutOffScopes(current, cutOffSpans(text, isCutSettledAt(now)))
         return asking && !keepAskedQuestions(current, ref, now, frozen)
       }
-      const got = takeManyTasks(text, eligible.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
-      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, eligible, now, goneBlocksOf(current)) }
+      const holdsOwn = isAll ? holdingOwnOpen(text, current) : () => false
+      const free = eligible.filter(action => !holdsOwn(action.ref))
+      const got = takeManyTasks(text, free.map(action => action.ref), now, s, lastSeen, staleTimeoutMs(), goneBlocksOf(current), skip, drawn)
+      pass = { taken: rowsOf(got.taken), retention: rowsOf(got.refused), missed: rowsOf(got.missed), owners: got.owners, ...whereTasksWent(text, current, got, free, now, goneBlocksOf(current)), own: eligible.filter(action => !free.includes(action)) }
       return { text: got.text, entries: got.entries, ...(got.spans.length > 0 ? { spans: got.spans } : {}) }
     }, now, undefined, details => { lastUndo = null; committed = { details, pass } })
   } catch (error) {
@@ -2018,6 +2031,7 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const wrote = committed as { details: ArchiveCapture; pass: ManyPass } | null
   const named = (one: ManyPass): string[] => [
     ...one.retention.map(action => s.archiveRowStayed(action.title, s.questionRetentionFailed)),
+    ...one.own.map(action => s.archiveRowStayed(action.title, s.archiveHoldsOwn)),
     ...one.missed.filter(action => !one.swept.includes(action)).map(action => s.archiveRowStayed(action.title, one.why.get(action) ?? s.archiveGone)),
   ]
   if (wrote === null) {
@@ -3177,7 +3191,6 @@ const serveChild = (): void => {
       tidy,
       paste,
       clean: cleanUp,
-      bulkTidy,
       barStyle: barStyleNow,
       setBarStyle: saveBarStyle,
       // With no pick saved, the panel shows the setup language the board uses, not Automatic.

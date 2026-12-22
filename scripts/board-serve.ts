@@ -84,10 +84,8 @@ export type ServeOptions = {
   dropUndo?: () => void
   // Every finished task to the archive now: the line to show.
   tidy: () => string
-  // The rows a Done section shows, archived together under one Undo offer (#2499).
-  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
-  // A bulk archive in two steps: a preview names the count, a confirm archives it.
-  bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
+  // The rows the Done or the Stopped section shows, archived together under one Undo offer (#2499, #2682).
+  archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>, isAll: boolean) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
   // move is on, #464), the line to show.
   clean: () => string
@@ -1921,21 +1919,16 @@ export const startServer = (o: ServeOptions): void => {
           seen.add(key)
           const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
           if (action.type === 'archive') { actions.push(action); continue }
-          const named = items.find(item => item.type === 'row' && item.row.key === key)
+          const named = items.find(item => item.type === 'row' && item.key === key)
           refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
         }
         if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
-        const result = o.archiveMany(actions, refusals)
+        const result = o.archiveMany(actions, refusals, body.list === 'stopped')
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/tidy') {
         const note = o.tidy()
         return json(res, note === o.s.boardWriteFailed ? 409 : 200, { note })
-      }
-      if (url.pathname === '/api/tidy-bulk') {
-        if (o.bulkTidy === undefined) return json(res, 400, { note: o.s.pressFailed })
-        const result = o.bulkTidy(body as unknown as Parameters<Exclude<typeof o.bulkTidy, undefined>>[0])
-        return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/style') {
         const style = body.style

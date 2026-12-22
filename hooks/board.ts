@@ -770,6 +770,11 @@ const chosen = (state: BoardState, items: readonly BoardItem[]): number => {
 // arrives, so a press made before that is refused rather than taken for the new copy.
 export const olderKey = (ask: WaitingItem): string => `older:${ask.key}@${ask.questionId}@${ask.hideKey}`
 
+// The sessions with a question card the person has not answered: Archive all under Stopped leaves them (#2682). A question
+// kept from a block that is archived already holds nothing back.
+export const askingSessions = (view: View): ReadonlySet<string> =>
+  new Set([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].filter(ask => ask.isKept !== true).map(ask => ask.session))
+
 // The full action catalog includes idle rows for the page server. Terminal callers pass
 // their shelf state so only rows the person can see are selectable.
 export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOpen = true, isOlderOpen = false, isDoneOpen = false): BoardItem[] => {

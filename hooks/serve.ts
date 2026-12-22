@@ -1,5 +1,5 @@
 import type { AskKind } from './ask'
-import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
+import { answersOf, askingSessions, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
@@ -363,6 +363,8 @@ export type ServeRow = {
   isOwn?: true
   surface?: string
   canArchive: boolean
+  // A stopped session's task that Archive all takes: a task kept by hand and a session that still asks stay (#2682).
+  inArchiveAll?: true
   canConfirm: boolean
   archiveNote: string
   resume: string | null
@@ -671,6 +673,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const idleKeys = new Set(view.idle.map(row => row.key))
   const stopped: ServeRow[] = []
   const stoppedKeys = new Set(view.stopped.map(row => row.key))
+  const asking = askingSessions(view)
   const turns: ServeTurn[] = []
   const items = boardItems(view, pending)
   const unsureSessions = new Set(items.flatMap(item => item.type === 'row' && (item.row.rowState === 'unsure' || item.row.rowState === 'cannotTell') && item.row.nativeSession !== undefined
@@ -851,6 +854,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         ...(nextLabel === undefined ? {} : { nextLabel }),
         ...(row.next === null ? {} : { nextFileLine: row.next.line }),
         canArchive: row.archive !== null,
+        ...(stoppedKeys.has(row.key) && row.auto !== null && row.question === null && row.archive !== null && !asking.has(row.archive.session ?? '') ? { inArchiveAll: true as const } : {}),
         canConfirm: row.confirm != null,
         archiveNote: row.archive === null && (row.auto === 'working' || row.auto === 'waiting') ? s.archiveLive : '',
         // The command to resume a session names its folder, and the account with it: the computer's only.
@@ -1449,8 +1453,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
-  'archiveNow', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
-  'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
+  'archiveNow', 'archiveAll', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'replyTooLong', 'pressPending', 'boardCopyFailedBelow',
@@ -1601,7 +1604,7 @@ button.chk:hover,button.chk:focus-visible{border-color:var(--done);color:var(--d
 .answers button.answer-send:disabled{background:var(--act);border-color:var(--act);color:var(--on-act);opacity:.35;cursor:default}
 .answers button.answer-send[data-sending="1"]:disabled{opacity:1;cursor:not-allowed}
 .chev{display:inline-block;transition:transform var(--dur-base) var(--ease-out)}.chev::before{content:"▸"}
-.open>.shelf-head .chev{transform:rotate(90deg)}
+.open>.shelf-head .chev,.open>.shelf-top>.shelf-head .chev{transform:rotate(90deg)}
 code{display:block;max-width:100%;overflow-x:auto;white-space:pre;font:var(--text-xs)/1.5 var(--font-mono);padding:var(--s1) var(--s2);border:1px solid var(--line);border-radius:var(--radius-s);background:var(--inset);color:var(--ink)}
 .state{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3)}
 .state .msg{display:inline-flex;align-items:center;gap:var(--s2);min-width:0;line-break:strict}
@@ -1713,6 +1716,13 @@ div.row-btn .r-chev{visibility:hidden}
 .s-blocked{color:var(--alert)}.n-today{color:var(--done)}.s-running{color:var(--alive)}.s-done,.s-todo,.s-cancelled{color:var(--muted)}
 .shelf{display:block}
 .shelf-head{display:flex;gap:var(--s2);width:100%;border-width:1px 0;border-color:var(--line);border-radius:0;background:transparent;color:var(--muted);min-height:var(--hit);padding:var(--s2);font-size:var(--text-2xs);line-height:1.4;font-weight:600}
+/* The Stopped header with its Archive all pill beside it, never inside it: a button holds no button. */
+.shelf-top{display:flex;align-items:center;border:solid var(--line);border-width:1px 0}
+.shelf-top>.shelf-head{flex:1 1 auto;width:auto;min-width:0;min-height:calc(var(--hit) - 2px);border-width:0}
+.archive-all{flex:none;display:inline-flex;align-items:center;gap:var(--s1);min-height:24px;margin-right:var(--s2);padding:0 var(--s2);border:1px solid var(--btn-line);border-radius:var(--radius-round);background:transparent;color:var(--ink);font:inherit;font-size:var(--text-2xs);white-space:nowrap;cursor:pointer}
+.archive-all:hover{background:var(--hover)}
+.archive-all:active{background:var(--press)}
+.archive-all .i{width:12px;height:12px}
 .shelf .rows{border-top:0}
 .shelf-body{display:grid;gap:var(--s2);padding:var(--s3) var(--s2);min-width:0}
 .shelf-body .quiet{margin:0;color:var(--muted)}
@@ -1930,7 +1940,6 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .row-btn{padding:var(--s2)}
   .r-meta .r-step{order:2;flex:1 1 100%;max-width:100%}
   .pfoot{padding-top:var(--s3)}
-  #tidy-bulk:not([open]){display:none}
 }
 /* A folded row has a width budget, so the number of steps sizes nothing: its bar is 52 px and draws no cancelled step. */
 .row:not(.open) .r-meta .pbar{width:52px}
@@ -1975,7 +1984,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 /* A finger, not the width, decides target size: a narrow window with a mouse keeps the desktop sizes. */
 @media (pointer:coarse){
   .btn,.acts button,.state button,.composer button,.shelf-head,.row-btn,.pfoot #close,.s-item,.f-chip,.f-opt,.f-bar .quiet,.pulse-bar button{min-height:44px}
-  .link{min-height:44px}
+  .link,.shelf-top>.shelf-head,.archive-all{min-height:44px}
   button.chk::after{content:"";position:absolute;top:50%;left:50%;width:44px;height:44px;transform:translate(-50%,-50%)}
   .card{padding-top:var(--s3);padding-bottom:var(--s3)}
   .answers button,.answers .btn,.c-line2 .answers button{flex:1 1 auto;min-height:48px;justify-content:flex-start}
@@ -2048,9 +2057,9 @@ ${settingsCss}
 <main class="col page">
 <div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab(s, 'needs', s.pgNeeds)}${viewTab(s, 'working', s.pgViewWorking)}${viewTab(s, 'all', s.pgViewAll)}</div>
 <div class="f-row"><div class="f-bar" id="filter-bar" role="region" aria-label="${esc(s.pgFilterBar)}"></div><div class="pulse-bar" id="pulse" role="group" aria-label="${esc(s.pgPulse)}"></div></div>
-<h1 id="view-title" class="view-title">${esc(s.pgNeeds)}</h1>
+<h1 id="view-title" class="view-title" tabindex="-1">${esc(s.pgNeeds)}</h1>
 <div id="board"></div>
-<details id="tidy-bulk"><summary>${esc(s.tidyBulk)}</summary><div class="fold-in"><p><label>${esc(s.tidyBulk)} <select id="tidy-kind"><option value="stopped">${esc(s.tidyStopped)}</option><option value="agent">${esc(s.tidyAgent)}</option><option value="older">${esc(s.tidyOlder)}</option></select> <input id="tidy-value" type="text" inputmode="text" placeholder="${esc(s.tidyValue)}" aria-label="${esc(s.tidyValue)}"></label></p><div class="acts"><button type="button" id="tidy-preview" data-local>${esc(s.tidyPreviewButton)}</button><button type="button" id="tidy-confirm" data-local disabled>${esc(s.tidyConfirmButton)}</button><button type="button" id="tidy-cancel" data-local disabled>${esc(s.tidyCancelButton)}</button></div></div></details><footer class="pfoot" id="pfoot"><a class="ver-link" href="https://github.com/WenyuChiou/agent-board" target="_blank" rel="noopener" title="${esc(s.pgGithub)}"><svg class="i" viewBox="0 0 16 16" role="img" aria-label="GitHub"><path d="${GITHUB_PATH}"/></svg><span id="versions"></span></a><span class="grow"></span>${isLan ? `<p>${esc(s.serveLanIdle)}</p>` : idleMs > 0 ? `<p>${esc(s.serveIdleTimed(idleMs / 60_000))}</p>` : ''}<span class="set-row">${settingsToggle(s)}</span><button type="button" class="icon-btn" id="close" data-static aria-label="${esc(s.serveClose)}" title="${esc(s.serveClose)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="${POWER_PATH}"/></svg></button></footer>
+<footer class="pfoot" id="pfoot"><a class="ver-link" href="https://github.com/WenyuChiou/agent-board" target="_blank" rel="noopener" title="${esc(s.pgGithub)}"><svg class="i" viewBox="0 0 16 16" role="img" aria-label="GitHub"><path d="${GITHUB_PATH}"/></svg><span id="versions"></span></a><span class="grow"></span>${isLan ? `<p>${esc(s.serveLanIdle)}</p>` : idleMs > 0 ? `<p>${esc(s.serveIdleTimed(idleMs / 60_000))}</p>` : ''}<span class="set-row">${settingsToggle(s)}</span><button type="button" class="icon-btn" id="close" data-static aria-label="${esc(s.serveClose)}" title="${esc(s.serveClose)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="${POWER_PATH}"/></svg></button></footer>
 <div id="note" role="status" aria-live="polite"></div>
 </main>
 </div>
@@ -2290,7 +2299,6 @@ const PAGE_SCRIPT = String.raw`
   var resultSlots = {};
   var lostResults = [];
   resultSlot(document.querySelector('.pfoot'), 'close', '', w('serveClose'));
-  resultSlot(document.getElementById('tidy-bulk'), 'tidy', '', w('tidyBulk'));
   function resultSlot(card, key, revision, label) {
     card.setAttribute('data-card-key', key);
     var previous = results[key];
@@ -2378,7 +2386,6 @@ const PAGE_SCRIPT = String.raw`
   function beginPress() {
     pressSeq += 1;
     clearUndoOffer();
-    resetTidy(false);
     note.textContent = '';
     note.className = '';
     if (lockRepair.refusal) {
@@ -4899,6 +4906,7 @@ const PAGE_SCRIPT = String.raw`
       }
     });
     pg.groups.forEach(paintList);
+    if (pg.nodes.archiveAll) pg.nodes.archiveAll.hidden = opened['shelf:stopped'] !== true || !shelfReady('stopped') || !archivableShown('stopped').length;
     var approvalWaiting = approvalsWaiting(latestApprovals);
     var needsCount = count.cards + approvalWaiting;
     setText(pg.nodes.needsCount, needsCount);
@@ -5558,13 +5566,25 @@ const PAGE_SCRIPT = String.raw`
       listGroup(list, rows, name, function (ref) { return buildRow(ref, section, !byProject); }, options);
       add(body, heading, list, options.more);
     });
-    add(box, head, add(fold, add(body, extra)));
-    return box;
+    if (name === 'stopped') {
+      pg.nodes.archiveAll = archiveAllButton();
+      add(box, add(el('div', 'shelf-top'), head, pg.nodes.archiveAll));
+      // The answer sits under the header, so it shows whether the section is open or not.
+      resultSlot(box, 'stoppedAll', '', title);
+    } else add(box, head);
+    return add(box, add(fold, add(body, extra)));
+  }
+  // Archive all in the Stopped header (#2682): layout() shows it while the section is open and holds a row it would take.
+  function archiveAllButton() {
+    var press = button('', function () { archiveShown('stopped', 'stoppedAll', w('pgStopped'), w('archiveAll')); }, 'archive-all', false, true);
+    press.setAttribute('data-archive-all', '');
+    press.hidden = true;
+    return add(press, cloneIcon('archive-icon'), el('span', '', w('archiveAll')));
   }
   function doneExtra() {
     var wrap = el('div', 'done-acts');
     // Made as a view button: archiveShown begins the press itself, so a press it refuses while one is in flight changes nothing.
-    var archiveBtn = button('', archiveShown, 'icon-btn done-archive-btn', false, true);
+    var archiveBtn = button('', function () { archiveShown('done', 'recent', w('pgDone'), w('archiveNow')); }, 'icon-btn done-archive-btn', false, true);
     archiveBtn.setAttribute('aria-label', w('archiveNow'));
     archiveBtn.setAttribute('title', w('archiveNow'));
     var archiveSvg = cloneIcon('archive-icon');
@@ -5613,21 +5633,27 @@ const PAGE_SCRIPT = String.raw`
     add(box, head, add(fold, add(el('div', 'fold-in'), body)));
     return box;
   }
-  // The Done icon archives the rows the section shows under the project, agent and search now on (#2499), and offers Undo.
+  // What one press archives: the rows the section shows under the project, agent and search now on (#2499).
+  function archivableShown(list) {
+    var rows = [];
+    pg.lis.forEach(function (one) {
+      var row = one.list === list && one.show ? source(one.ref) : null;
+      if (!row || !(list === 'stopped' ? row.inArchiveAll : row.canArchive) || !row.fp) return;
+      rows.push({ key: row.key || one.ref.key, fp: row.fp });
+    });
+    return rows;
+  }
+  // The Done icon and the Stopped header's Archive all: one press archives those rows and offers Undo.
   var ARCHIVE_WAIT_MS = 30000;
   var isArchivingShown = false;
-  function archiveShown() {
+  function archiveShown(list, slotKey, listName, pressName) {
     // One request per press while one is in flight: a second press would find the rows gone, and its answer would replace the
     // first answer's Undo (#2552).
     if (isArchivingShown) return;
     beginPress();
-    var rows = [];
-    pg.lis.forEach(function (one) {
-      var row = one.list === 'done' && one.show ? source(one.ref) : null;
-      if (row && row.canArchive && row.fp) rows.push({ key: row.key || one.ref.key, fp: row.fp });
-    });
-    if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
-    say(w('pressPending'), '', 'recent');
+    var rows = archivableShown(list);
+    if (!rows.length) { say(w('archiveGone'), 'alert', slotKey); return; }
+    say(w('pressPending'), '', slotKey);
     isArchivingShown = true;
     // Any later press (another archive, Undo, a row's button) advances pressSeq and may replace the board's one Undo.
     var press = pressSeq;
@@ -5637,25 +5663,25 @@ const PAGE_SCRIPT = String.raw`
     var timer = setTimeout(function archiveTimedOut() {
       isTimedOut = true;
       isArchivingShown = false;
-      say(w('archiveNoAnswer'), 'alert', 'recent');
+      say(w('archiveNoAnswer', listName, pressName), 'alert', slotKey);
       refresh();
     }, ARCHIVE_WAIT_MS);
     // The request is not cancelled: an answer that comes after the page stopped waiting still archived the rows, so when it
     // succeeded and no press of any kind was made since, its note and Undo are shown (#2552). A press made since may have
     // replaced the board's Undo, so a late answer after one is not shown at all, and an answer in time after one shows its
     // note without the Undo, as a row's archive does.
-    call('/api/archive-shown', { rows: rows }).then(function (data) {
+    call('/api/archive-shown', { rows: rows, list: list }).then(function (data) {
       clearTimeout(timer);
       if (isTimedOut && (press !== pressSeq || !data.ok)) return;
       isArchivingShown = false;
       var offer = press === pressSeq && data.ok && data.canUndo && data.undoToken;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'recent', undefined, undefined, undefined, offer ? 'recent' : undefined, offer ? data.undoToken : undefined);
+      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', slotKey, undefined, undefined, undefined, offer ? slotKey : undefined, offer ? data.undoToken : undefined);
       refresh();
     }, function () {
       clearTimeout(timer);
       if (isTimedOut) return;
       isArchivingShown = false;
-      say(w('serveOffline'), 'alert', 'recent');
+      say(w('serveOffline'), 'alert', slotKey);
       unreachable();
     });
   }
@@ -5981,6 +6007,8 @@ const PAGE_SCRIPT = String.raw`
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
     // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
     var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
+    // So does one on Archive all; when nothing is left for it to take, the focus goes to the section's header.
+    var archiveAllFocus = Boolean(active && active.getAttribute && active.getAttribute('data-archive-all') !== null);
     if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
@@ -6043,10 +6071,8 @@ const PAGE_SCRIPT = String.raw`
     railItems = Object.create(null);
     cardParts = {};
     var closeSlot = resultSlots.close;
-    var tidySlot = resultSlots.tidy;
     resultSlots = {};
     if (closeSlot) resultSlots.close = closeSlot;
-    if (tidySlot) resultSlots.tidy = tidySlot;
     agentPresence = presenceMap(view);
     drawChips(view);
     var parts = [];
@@ -6178,8 +6204,12 @@ const PAGE_SCRIPT = String.raw`
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
+    if (archiveAllFocus && pg.nodes.archiveAll && !pg.nodes.archiveAll.hidden) pg.nodes.archiveAll.focus({ preventScroll: true });
+    else if (archiveAllFocus) shelfFocus = 'stopped';
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
+      // Archive all took the section's last row: the answer and its Undo come right after the title.
+      if (!shelfHead && archiveAllFocus) shelfHead = document.getElementById('view-title');
       if (shelfHead) shelfHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
@@ -6614,66 +6644,6 @@ const PAGE_SCRIPT = String.raw`
         refresh();
       }
     }, function () { say(w('serveOffline'), 'alert', 'close'); unreachable(); });
-  });
-  // A bulk archive previews first and archives only on a second, separate press. Any
-  // other press drops the preview; the token on the server then simply expires.
-  var tidyToken = '';
-  var tidyPreview = null;
-  var tidyBusy = false;
-  var tidyCommitting = false;
-  function resetTidy(cancel) {
-    if (tidyCommitting) return;
-    if (cancel && tidyToken) call('/api/tidy-bulk', { kind: 'cancel', token: tidyToken }).catch(function () {});
-    tidyToken = '';
-    tidyPreview = null;
-    var confirm = document.getElementById('tidy-confirm');
-    var cancelButton = document.getElementById('tidy-cancel');
-    if (confirm) confirm.disabled = true;
-    if (cancelButton) cancelButton.disabled = true;
-  }
-  function tidySelector() {
-    var kind = document.getElementById('tidy-kind').value;
-    if (kind === 'agent') return { kind: kind, value: document.getElementById('tidy-value').value.trim() };
-    if (kind === 'older') return { kind: kind, days: Number(document.getElementById('tidy-value').value.trim()) };
-    return { kind: 'stopped' };
-  }
-  document.getElementById('tidy-preview').addEventListener('click', function () {
-    if (isUnreachable || tidyBusy) return;
-    var selector = tidySelector();
-    if (selector.kind === 'agent' && !/^[a-z][a-z0-9-]{0,63}$/.test(selector.value || '')) { say(w('tidyInvalid'), 'alert', 'tidy'); return; }
-    if (selector.kind === 'older' && !(Number.isSafeInteger(selector.days) && selector.days >= 1 && selector.days <= 365000)) { say(w('tidyInvalid'), 'alert', 'tidy'); return; }
-    tidyBusy = true;
-    say(w('pressPending'), '', 'tidy');
-    call('/api/tidy-bulk', { kind: 'preview', selector: selector }).then(function (data) {
-      tidyBusy = false;
-      if (!data.token || !data.preview) { say(data.note || w('pressFailed'), 'alert', 'tidy'); return; }
-      tidyToken = data.token;
-      tidyPreview = data.preview;
-      document.getElementById('tidy-confirm').disabled = false;
-      document.getElementById('tidy-cancel').disabled = false;
-      say(data.note || '', 'quiet', 'tidy');
-    }, function () { tidyBusy = false; say(w('serveOffline'), 'alert', 'tidy'); unreachable(); });
-  });
-  document.getElementById('tidy-confirm').addEventListener('click', function () {
-    if (isUnreachable || tidyBusy || !tidyToken || !tidyPreview) return;
-    tidyBusy = true;
-    tidyCommitting = true;
-    say(w('pressPending'), '', 'tidy');
-    call('/api/tidy-bulk', { kind: 'confirm', token: tidyToken, preview: tidyPreview }).then(function (data) {
-      tidyBusy = false;
-      tidyCommitting = false;
-      tidyToken = '';
-      tidyPreview = null;
-      document.getElementById('tidy-confirm').disabled = true;
-      document.getElementById('tidy-cancel').disabled = true;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', 'tidy');
-      refresh();
-    }, function () { tidyBusy = false; tidyCommitting = false; say(w('serveOffline'), 'alert', 'tidy'); unreachable(); });
-  });
-  document.getElementById('tidy-cancel').addEventListener('click', function () {
-    if (tidyBusy) return;
-    resetTidy(true);
-    say(w('tidyCancelled'), '', 'tidy');
   });
   // The trade of the code after the # (#2273): one try, as a second would be a replay. A refusal, no
   // answer, or no answer within REDEEM_MS ends on the session-lost screen, and nothing is paired or
