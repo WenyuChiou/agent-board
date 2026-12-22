@@ -1170,7 +1170,7 @@ test('R17 an end that fails once is tried again at the next tick and reported on
   assert.equal(f.count('end'), 2)
   assert.ok(!(f.store().mailboxes ?? []).some(one => one.session === 'ses_r17'), 'the mailbox is closed')
   const log = join(f.home, '.agent-board', 'hook-errors.log')
-  assert.equal((existsSync(log) ? readFileSync(log, 'utf8') : '').split('MAILBOX_FAILED').length - 1, 1)
+  assert.equal((existsSync(log) ? readFileSync(log, 'utf8') : '').split('MAILBOX_UNREACHABLE').length - 1, 1)
 }, { watch: false }))
 
 test('the card says sent, not confirmed in all three languages, and the board words it so', async () => {
@@ -2038,7 +2038,7 @@ const withFinished = session => {
 const isRefused = text => { try { parseMessageStore(text, Date.now()); return false } catch { return true } }
 const afterEmptyTake = async (f, session, arrange) => {
   const log = join(f.home, '.agent-board', 'hook-errors.log')
-  const lines = () => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('MAILBOX_FAILED').length - 1
+  const lines = () => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('MAILBOX_UNREACHABLE').length - 1
   await f.created(session)
   await f.quiet()
   const takes = f.count('take')
@@ -2256,7 +2256,7 @@ const busyOn = async (f, session) => { f.calls.busy = { ...(f.calls.busy ?? {}),
 test('A34 I5 a busy session whose fresh mailbox is in a file the board refuses asks the board with open, and the board\'s error is logged once, through the real board script (#1366 round 17)', () => fixture(async f => {
   const session = 'ses_a34'
   const log = join(f.home, '.agent-board', 'hook-errors.log')
-  const lines = () => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('MAILBOX_FAILED').length - 1
+  const lines = () => (existsSync(log) ? readFileSync(log, 'utf8') : '').split('MAILBOX_UNREACHABLE').length - 1
   await f.created(session); await f.quiet()
   await busyOn(f, session)
   mkdirSync(f.directory, { recursive: true })

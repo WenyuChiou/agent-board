@@ -403,3 +403,32 @@ test('parseMessageStore preserves valid holdUntil and rejects invalid values (#2
     assert.throws(() => parseMessageStore(invalid, NOW), /INVALID_MESSAGE_STORE/, `rejected ${String(bad)}`)
   }
 })
+
+// A session's card shows how the last message it sent went, as the terminal board already does (#1903). It is a line
+// only: the message is that session's, so the person gets no take back or Send again for it.
+test("a session's card shows the status of the last message it sent, on the page and the terminal board, with no buttons (#1903)", () => {
+  const now = NOW + MINUTE
+  const v = viewAt(now, WORKING)
+  const base = messagingOf('acknowledged')
+  const [one] = base.messages
+  const out = { ...one, id: 'synthetic-out', from: TO, to: 'codex:synthetic-s2', reply: '', updated: NOW - MINUTE }
+  const read = surfacesOf(v, { ...base, messages: [out] }, now)
+  for (const surface of ['print', 'watch']) assert.ok(linesUnder(read[surface], 'Check the codex route').includes('Read'), `${surface}\n${read[surface]}`)
+  const rowOf = page => page.groups.flatMap(g => g.rows).find(r => r.title === 'Check the codex route')
+  assert.equal(rowOf(read.page)?.receipt, undefined)
+  assert.deepEqual(rowOf(read.page)?.sent, { line: 'Read', tone: 'done' })
+  // The page draws it as a status line with no buttons.
+  const page = serve.servePage(en, 'synthetic')
+  const start = page.indexOf('\n  function sentShown(')
+  assert.ok(start >= 0, 'the page has no function sentShown')
+  const node = (tag, cls, text) => ({ tag, cls, text, children: [], attributes: {}, setAttribute(name, value) { this.attributes[name] = value } })
+  const scope = { el: node }
+  runInNewContext(page.slice(start, page.indexOf('\n  }\n', start) + 4), scope)
+  const shown = scope.sentShown(rowOf(read.page).sent)
+  assert.deepEqual([shown.tag, shown.cls, shown.text, shown.children, shown.attributes.role], ['p', 'receipt t-done', 'Read', [], 'status'])
+  // A message to the session that came after the one it sent is the card's receipt, and the sent line goes.
+  const back = { ...one, id: 'synthetic-in', from: 'codex:synthetic-s2', to: TO, reply: '', updated: NOW }
+  const later = rowOf(surfacesOf(v, { ...base, messages: [out, back] }, now).page)
+  assert.equal(later?.receipt?.id, 'synthetic-in')
+  assert.equal(later?.sent, undefined)
+})

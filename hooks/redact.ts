@@ -1,5 +1,10 @@
 // The patterns that mask a credential or the home folder in a line of words, kept apart from the board's views so a hook
 // script can mask a line without loading them (#1798). `hooks/board.ts` re-exports `redact`.
+//
+// Everything is made inside `redactionKit`, which names nothing outside itself: the hook worker is generated source, and it
+// embeds this function's text to mask an approval's command before it queues one, with the code the board script masks with
+// (`hooks/hook-safety.ts`, #2622). The lines inside are not indented, so the patterns stay as they were.
+export const redactionKit = () => {
 const MASK = '•••'
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -7,7 +12,7 @@ const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/
 // Every way the home folder is written: both slashes, the doubled backslashes that JSON and
 // Python error messages print, and on Windows the form Git Bash gives (/c/Users/me). A folder
 // name may hold spaces.
-export const homeForms = (home: string): string[] => {
+const homeForms = (home: string): string[] => {
   const folder = home.replace(/[\\/]+$/, '')
   if (folder === '') return []
   const slashed = folder.replace(/\\/g, '/')
@@ -48,7 +53,7 @@ const KEYED_FIRST = new RegExp(`\\?(?:${KEYED})=[^&\\s#]*`, 'gi')
 
 // `home` is the person's home folder (`os.homedir()`); on Windows a folder's letters may be
 // written in any case.
-export const redact = (text: string, home: string, isWindows = false): string => {
+const redact = (text: string, home: string, isWindows = false): string => {
   const forms = homeForms(home)
   const own = forms.length === 0 ? null : new RegExp(`(?<![\\w.-])(?:${forms.map(escapeRegExp).join('|')})(?![\\w-]|\\.\\w)`, isWindows ? 'gi' : 'g')
 
@@ -78,7 +83,7 @@ export const redact = (text: string, home: string, isWindows = false): string =>
 // after, so a secret split by a tab or two spaces is still one `--flag value`. `redact` runs, then the forms below that a command
 // line has and a sentence does not. A list of forms never names every secret: the
 // page on the local network never gets this line, and the board script keeps no more of it than the first 2,000 characters.
-export const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u034f\ufe00-\ufe0f\u{E0000}-\u{E007F}]+/gu
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u034f\ufe00-\ufe0f\u{E0000}-\u{E007F}]+/gu
 const PASS_FLAG = new RegExp(`(--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|private-?key|auth|credentials?|key)(?:[= ]+))(?:${VALUE})`, 'gi')
 // curl -u user:pass, --user user:pass, and a proxy's. The short -u also takes its
 // argument attached (-uuser:pass); a long flag never does, so only -u may skip the separator.
@@ -148,7 +153,7 @@ const SPLIT_MARKS = /\ufffc+/g
 const ANY_MARKS = /[\ufffc\ufffd]+/g
 const asSpaces = (line: string, marks: RegExp): string => line.replace(marks, ' ').replace(/ +/g, ' ').trim()
 
-export const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
+const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
   const line = text.replace(/[\ufffc\ufffd]/g, MARK).replace(/[\t\n]+/g, ' ').replace(PS_SPACES, SPLIT_MARK).replace(CONTROLS, MARK)
     .replace(/[^\S ]+/g, MARK).replace(/(?<=^| )[\ufffc\ufffd]+(?= |$)/g, '').replace(/ +/g, ' ').trim().slice(0, 20000)
   const posix = maskCommand(line, home, isWindows)
@@ -158,3 +163,8 @@ export const approvalWords = (text: string, home: string, isWindows: boolean, ma
   // The cut to `max` comes last, so a secret is never half cut into a shape the patterns no longer know.
   return shown.slice(0, max)
 }
+
+return { homeForms, redact, CONTROLS, approvalWords }
+}
+
+export const { homeForms, redact, CONTROLS, approvalWords } = redactionKit()

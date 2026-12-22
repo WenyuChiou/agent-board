@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { request } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { registerHooks } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -773,6 +773,216 @@ test('a background capture flush backs off on a busy question lock without spinn
     `)
   } finally {
     w5.cleanup()
+  }
+})
+
+// #2625: a blocked capture flush waits longer after each busy retry, and the abandoned recovery gate that blocks it can
+// be moved by `doctor --fix`. Inside the flush worker the retry timers are held, and each held one keeps the delay it was
+// armed with, so the test reads the delays and fires the retries by hand.
+const HOLD_DELAYS = `
+const holdDelays = () => {
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const held = []
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    if (Number(ms) >= 50) {
+      const token = { cleared: false, ms: Number(ms), isUnref: false, unref() { token.isUnref = true; return token }, fire() { if (!token.cleared) fn(...args) } }
+      held.push(token)
+      return token
+    }
+    return realSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = handle => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) { handle.cleared = true; return }
+    return realClearTimeout(handle)
+  }
+  return { held, restore() { globalThis.setTimeout = realSetTimeout; globalThis.clearTimeout = realClearTimeout } }
+}
+const fireNext = timers => {
+  const next = timers.held.shift()
+  assert.ok(next, 'a retry is armed')
+  next.fire()
+  return next.ms
+}
+const nextTick = () => new Promise(done => setImmediate(done))
+const captureFile = key => join(workDir, 'progress-questions-source-' + createHash('sha256').update(key).digest('hex') + '.json')
+`
+
+test('a blocked capture flush waits longer after each busy retry, up to a cap (#2625)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source6 = `# Progress\n\n## Synthetic\n${block('growth01', 'codex', 'waiting', isoAgo(HOUR), `### Six questions\n${Array.from({ length: 6 }, (_, i) => `- [?] Growth ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w = makeTempWorld('ab-capture-growth-')
+  try {
+    const worker = writeCliFlushWorker(w, source6)
+    runCliFlushScript(w, worker, questionFilesLockPath(w.path), `${HOLD_DELAYS}
+      writeLiveLock()
+      let stderrCount = 0
+      const realWrite = process.stderr.write.bind(process.stderr)
+      process.stderr.write = (chunk, ...rest) => {
+        if (String(chunk).includes('could not write queued question capture')) stderrCount += 1
+        return realWrite(chunk, ...rest)
+      }
+      const timers = holdDelays()
+      const delays = []
+      try {
+        runtime.view()
+        const started = performance.now()
+        while (timers.held.length === 0 && performance.now() - started < 500) await nextTick()
+        assert.equal(timers.held.length, 1, 'a retry is armed while the lock is busy')
+        for (let n = 0; n < 8; n += 1) {
+          delays.push(fireNext(timers))
+          assert.equal(timers.held.length, 1, 'every busy retry arms the next one')
+        }
+      } finally {
+        timers.restore()
+        process.stderr.write = realWrite
+        try { unlinkSync(lockFile) } catch {}
+      }
+      for (let n = 1; n < delays.length; n += 1) assert.ok(delays[n] >= delays[n - 1], 'a retry delay never shrinks: ' + delays.join(', '))
+      assert.ok(delays[2] > 100, 'the third retry waits longer than 100 ms: ' + delays.join(', '))
+      assert.ok(Math.max(...delays) <= 5_000, 'the delay stops growing well inside the 5 s landing window: ' + delays.join(', '))
+      assert.equal(stderrCount, 1, 'one stderr line for the whole busy period, got ' + stderrCount)
+      assert.equal(runtime.pendingQuestionCaptures.size, 6)
+      assert.equal(landed().length, 0)
+    `)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('the capture retry delay starts over once the lock clears (#2625)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source6 = `# Progress\n\n## Synthetic\n${block('growth02', 'codex', 'waiting', isoAgo(HOUR), `### Six questions\n${Array.from({ length: 6 }, (_, i) => `- [?] Restart ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w = makeTempWorld('ab-capture-reset-')
+  try {
+    const worker = writeCliFlushWorker(w, source6)
+    runCliFlushScript(w, worker, questionFilesLockPath(w.path), `${HOLD_DELAYS}
+      writeLiveLock()
+      const timers = holdDelays()
+      const delays = []
+      try {
+        runtime.view()
+        const started = performance.now()
+        while (timers.held.length === 0 && performance.now() - started < 500) await nextTick()
+        const keys = [...runtime.pendingQuestionCaptures.keys()]
+        assert.equal(keys.length, 6)
+        for (let n = 0; n < 6; n += 1) delays.push(fireNext(timers))
+        assert.ok(delays.at(-1) > delays[0], 'the delay grew while the lock stayed busy: ' + delays.join(', '))
+        // The lock clears and the next retry lands one tick's budget; the lock is back before the last capture is tried.
+        unlinkSync(lockFile)
+        fireNext(timers)
+        assert.equal(landed().length, 5, 'a retry on a free lock lands its five')
+        assert.equal(runtime.pendingQuestionCaptures.size, 1)
+        writeLiveLock()
+        for (let n = 0; n < 3; n += 1) await nextTick()
+        assert.equal(timers.held.length, 1, 'the last capture meets the busy lock and arms a retry')
+        assert.equal(timers.held[0].ms, delays[0], 'the new busy period starts at the first delay again, not at ' + delays.at(-1))
+        unlinkSync(lockFile)
+        fireNext(timers)
+        assert.equal(runtime.pendingQuestionCaptures.size, 0)
+        assert.equal(landed().length, 6)
+        for (const key of keys) assert.equal(readFileSync(captureFile(key), 'utf8'), key, 'each capture holds its exact bytes')
+      } finally {
+        timers.restore()
+        try { unlinkSync(lockFile) } catch {}
+      }
+    `)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('one capture tick attempts exactly five in queue order and drops none (#2625, guard)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source12 = `# Progress\n\n## Synthetic\n${block('order001', 'codex', 'waiting', isoAgo(HOUR), `### Twelve questions\n${Array.from({ length: 12 }, (_, i) => `- [?] Order ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w = makeTempWorld('ab-capture-order-')
+  try {
+    const worker = writeCliFlushWorker(w, source12)
+    runCliFlushScript(w, worker, questionFilesLockPath(w.path), `${HOLD_DELAYS}
+      runtime.view()
+      const keys = [...runtime.pendingQuestionCaptures.keys()]
+      assert.equal(keys.length, 12)
+      runtime.flushQuestionCaptures(5)
+      assert.deepEqual(keys.filter(key => existsSync(captureFile(key))), keys.slice(0, 5), 'the first five in queue order landed')
+      assert.deepEqual([...runtime.pendingQuestionCaptures.keys()], keys.slice(5), 'the other seven are still queued, in order')
+    `)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('the capture retry timer never keeps the process alive (#2625, guard)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source6 = `# Progress\n\n## Synthetic\n${block('unref001', 'codex', 'waiting', isoAgo(HOUR), `### Six questions\n${Array.from({ length: 6 }, (_, i) => `- [?] Unref ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w = makeTempWorld('ab-capture-unref-')
+  try {
+    const worker = writeCliFlushWorker(w, source6)
+    runCliFlushScript(w, worker, questionFilesLockPath(w.path), `${HOLD_DELAYS}
+      writeLiveLock()
+      const timers = holdDelays()
+      try {
+        runtime.view()
+        const started = performance.now()
+        while (timers.held.length === 0 && performance.now() - started < 500) await nextTick()
+        const armed = [timers.held[0]]
+        for (let n = 0; n < 3; n += 1) { fireNext(timers); armed.push(timers.held[0]) }
+        assert.ok(armed.every(timer => timer !== undefined && timer.isUnref), 'every retry timer is unref()ed')
+      } finally {
+        timers.restore()
+        try { unlinkSync(lockFile) } catch {}
+      }
+    `)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('queued captures land without a restart once --fix moves the abandoned question gate (#2625)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-capture-gate-')
+  let server
+  const lock = questionFilesLockPath(w.path)
+  const gate = `${lock}.recover`
+  try {
+    const asks = Array.from({ length: 6 }, (_, i) => `- [?] Gate ask ${i + 1}, OK?`).join('\n')
+    const board = '## Synthetic project\n' + block('gate0001', 'codex', 'waiting', isoAgo(HOUR), `### Gate task\n${asks}`)
+    writeFileSync(w.path, board)
+    const ledger = observeQuestions(emptyQuestions(), parseProgress(board), null, [], Date.now() - 60_000, true, 'seed').ledger
+    assert.equal(ledger.records.length, 6)
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+    const expected = ledger.records.map(record => {
+      const text = captureJson(record, 'unresolved')
+      return { file: capturePath(w.path, sha256(text)), text }
+    })
+    server = await startCliServe(w)
+    const exited = spawnSync(process.execPath, ['-e', ''])
+    assert.equal(exited.status, 0)
+    const dead = JSON.stringify({ version: 1, pid: exited.pid, started: Date.now() - 120_000, token: '0'.repeat(32) })
+    writeAt(lock, dead, Date.now() - 120_000)
+    // A gate with no readable owner is one a writer never clears by itself (#2256); doctor --fix moves it.
+    const unreadable = '\0'.repeat(92)
+    writeAt(gate, unreadable, Date.now() - 120_000)
+    const reply = await server.call('GET', '/api/board')
+    assert.equal(reply.status, 200, reply.body)
+    await new Promise(done => setTimeout(done, 400))
+    assert.equal(listCaptures(w.dir, w.path).length, 0, 'the abandoned gate keeps the captures queued')
+
+    const fixed = spawnSync(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(w.loader).href, BOARD_CLI, '--doctor', '--fix', '--json', '--progress-file', w.path, '--home', w.dir, '--lang', 'en'], {
+      env: w.env, encoding: 'utf8', timeout: 30_000, windowsHide: true,
+    })
+
+    // No request and no restart: the page's own retry takes the lock back.
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && listCaptures(w.dir, w.path).length < 6) await new Promise(done => setTimeout(done, 25))
+    assert.equal(listCaptures(w.dir, w.path).length, 6, 'all 6 queued captures land once the gate is moved: ' + fixed.stdout.slice(0, 400) + fixed.stderr.slice(0, 400))
+    for (const item of expected) assert.equal(existsSync(item.file) ? readFileSync(item.file, 'utf8') : null, item.text)
+    assert.equal(existsSync(gate), false, 'the gate is moved aside')
+    const asides = readdirSync(w.dir).filter(name => name.startsWith(`${basename(gate)}.doctor-`) && name.endsWith('.aside'))
+    assert.equal(asides.length, 1)
+    assert.equal(readFileSync(join(w.dir, asides[0]), 'utf8'), unreadable)
+  } finally {
+    await server?.stop().catch(() => undefined)
+    w.cleanup()
   }
 })
 

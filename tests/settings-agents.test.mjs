@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
@@ -51,6 +52,7 @@ const fixture = (isLan = false) => {
     env[name] = join(home, name)
     mkdirSync(env[name], { recursive: true, mode: 0o700 })
   }
+  Object.assign(env, codexHomes(env.CODEX_HOME))
   for (const name of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'AGENT_BOARD_AGENT', 'AGENT_BOARD_SESSION_ID', 'AGENT_BOARD_SETUP_TTY', 'AGENT_BOARD_TEST_CODEX_FAIL', 'AGENT_BOARD_TEST_CLAUDE_FAIL']) delete env[name]
   for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
   env.PATH = [dirname(process.execPath), ...(process.platform === 'win32' ? [join(process.env.SystemRoot || 'C:\\Windows', 'System32'), process.env.SystemRoot || 'C:\\Windows'] : ['/usr/bin', '/bin'])].join(delimiter)
@@ -251,7 +253,7 @@ test('Settings keeps every agent row when an install record or the connect recor
     assert.deepEqual(rows.map(row => row.agent), setupAgents)
     for (const agent of ['cursor', 'opencode', 'grok']) {
       const row = rows.find(one => one.agent === agent)
-      assert.equal(row.note, EN.setupErrorRecord(`install-${agent}.json`), agent)
+      assert.equal(row.note, EN.setupErrorRecord(`install-${agent}.json`, join('~', '.agent-board')), agent)
       assert.deepEqual({ state: row.state, button: row.button }, { state: EN.settingsAgentStart, button: 'remove' }, agent)
     }
     assert.equal(rows.find(row => row.agent === 'muse').note, undefined)
@@ -260,7 +262,7 @@ test('Settings keeps every agent row when an install record or the connect recor
     for (const request of [() => board.call('GET', '/api/agents?agent=cursor&action=remove'), () => board.call('POST', '/api/agents/remove', { agent: 'cursor' })]) {
       const pressed = await request()
       assert.equal(pressed.status, 409, pressed.text)
-      assert.equal(pressed.json().note, EN.setupErrorRecord('install-cursor.json'))
+      assert.equal(pressed.json().note, EN.setupErrorRecord('install-cursor.json', join('~', '.agent-board')))
       assert.deepEqual(files(f.home), before)
     }
   } finally { await board.close() }
@@ -654,6 +656,19 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   assert.equal(dom.node('settings-result').className, 'alert')
   assert.equal(dom.node('settings-agent-list').querySelectorAll('button')[0].getAttribute('aria-label'), 'Remove Cursor')
   assert.equal(dom.requests.filter(one => one.path === '/api/agents').length, 3)
+})
+
+test('Settings opens with the AIs, and each switch stands in a row with its name and its state in words (#2683)', () => {
+  for (const words of [EN, ZH_TW, ZH_CN]) {
+    for (const isLan of [false, true]) {
+      const html = settingsPanel(words, 'en', isLan)
+      assert.match(/<section[^>]*>/.exec(html)[0], /id="settings-agents"/)
+      const rows = [...html.matchAll(/<section class="settings-row"[^>]*><h3>([^<]*)<\/h3><button type="button" class="settings-switch"[^>]* role="switch" aria-checked="(true|false)" aria-label="([^"]*)">([^<]*)<\/button><\/section>/g)].map(found => found.slice(1))
+      const row = (name, isOn) => [name, String(isOn), name, isOn ? words.settingsOn : words.settingsOff]
+      const local = [row(words.settingsApprovals, true), row(words.settingsVersionCheck, true)]
+      assert.deepEqual(rows, [row(words.settingsNotifications, false), ...(isLan ? [] : local)])
+    }
+  }
 })
 
 test('Settings keeps phone agent rows read only and uses wrapping lists with 48 pixel controls at 375 pixels', async () => {

@@ -1,7 +1,8 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { request } from 'node:http'
+import { createServer, request } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
@@ -403,8 +404,8 @@ const runWith = (f, executable, args, { input, timeoutMs, env }) => new Promise(
 })
 
 // Runs setup-agent.mjs with a given Node, like setup() but not the test's Node.
-const setupFrom = async (f, executable, args = []) => {
-  const result = await runWith(f, executable, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--lang', 'en', ...args], { timeoutMs: 120000 })
+const setupFrom = async (f, executable, args = [], env) => {
+  const result = await runWith(f, executable, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--lang', 'en', ...args], { timeoutMs: 120000, env })
   checked(result, `setup from ${executable} ${args.join(' ')}`)
   const plan = JSON.parse(result.stdout)
   for (const target of plan.plans) {
@@ -558,37 +559,225 @@ test('setup from a Node in another folder keeps the hook commands it wrote for a
   assert.equal(readFileSync(sharedSkill(f), 'utf8'), before.skill, 'the shared skill still names the Node it was set up from')
 })
 
-test('setup does not wait on a recorded program that ignores the stop signal, and keeps its commands as for a slow Node (#1662, #625)', { skip: process.platform === 'win32' && 'POSIX signals only' }, async () => {
+test('setup does not start or wait on a recorded non-Node script that ignores stop signals, and replaces it (#1662, #625, #2215)', { skip: process.platform === 'win32' && 'POSIX signals only' }, async () => {
   const f = fixture(['.codex'])
   const firstNode = copyNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const config = join(f.home, '.codex', 'hooks.json')
-  const before = readFileSync(config, 'utf8')
-  // Where the Node was, a program that ignores SIGTERM and never answers: only SIGKILL ends its probe.
+  // Where the Node was, a non-Node script that ignores SIGTERM and never answers: file inspection never starts it (#2215).
   renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
   writeFileSync(firstNode, "#!/bin/sh\ntrap '' TERM\nexec sleep 90\n")
   chmodSync(firstNode, 0o755)
   const started = performance.now()
-  await setupFrom(f, copyNode(f, 'moved-node'), ['--apply', '--json'])
-  assert.ok(performance.now() - started < 60_000, 'setup ends the probe at its time limit instead of waiting for the program')
-  assert.equal(readFileSync(config, 'utf8'), before, 'a probe that runs out of time keeps the commands (#625)')
+  const movedNode = copyNode(f, 'moved-node')
+  const plan = await setupFrom(f, movedNode, ['--apply', '--json'])
+  assert.ok(performance.now() - started < 30_000, 'setup inspects the file without waiting for the program')
+  assert.ok(plan.plans[0].changes.length > 0, 'the non-Node script is replaced')
+  assert.ok(hookCommands(config).every(command => !command.includes(firstNode) && command.includes(movedNode)), 'hook commands switch to the running Node')
 })
 
-test('the recorded Node is the only program asked before the yes', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+// Preloads a CJS spy into child Node runs that marks both child entry as targetNode and any parent-process child_process launch of targetNode (including --version).
+const nodeStartSpy = (f, targetNode, marker) => {
+  const spy = join(f.world.root, 'node-start-spy.cjs')
+  writeFileSync(spy, [
+    "const cp = require('node:child_process');",
+    "const { appendFileSync, realpathSync } = require('node:fs');",
+    "const { syncBuiltinESMExports } = require('node:module');",
+    "const { resolve } = require('node:path');",
+    'const target = process.env.AGENT_BOARD_SPY_NODE;',
+    'const markerFile = process.env.AGENT_BOARD_SPY_MARKER;',
+    'const cmp = text => process.platform === "win32" ? String(text).toLowerCase() : String(text);',
+    'const norm = file => { let real; try { real = realpathSync.native(file) } catch { real = resolve(String(file)) } return cmp(real) };',
+    'const want = target ? norm(target) : "";',
+    'const wantRaw = target ? cmp(target) : "";',
+    'const note = label => { if (markerFile) appendFileSync(markerFile, `${label}\\n`) };',
+    'if (want && norm(process.execPath) === want) note("exec");',
+    'if (want) {',
+    '  const wrap = (name, check) => {',
+    '    const orig = cp[name];',
+    '    cp[name] = function (...args) { if (check(...args)) note(name); return orig.apply(this, args); };',
+    '  };',
+    '  wrap("spawn", file => norm(file) === want);',
+    '  wrap("spawnSync", file => norm(file) === want);',
+    '  wrap("execFile", file => norm(file) === want);',
+    '  wrap("execFileSync", file => norm(file) === want);',
+    '  wrap("exec", cmd => cmp(cmd).includes(want) || cmp(cmd).includes(wantRaw));',
+    '  wrap("execSync", cmd => cmp(cmd).includes(want) || cmp(cmd).includes(wantRaw));',
+    '  wrap("fork", (_mod, args, opts) => { const given = Array.isArray(args) || args == null ? opts : args; return norm((given && given.execPath) || process.execPath) === want });',
+    '  syncBuiltinESMExports();',
+    '}',
+    '',
+  ].join('\n'))
+  const preload = spy.replaceAll('\\', '/')
+  const requireFlag = preload.includes(' ') ? `--require "${preload}"` : `--require ${preload}`
+  const existing = f.env.NODE_OPTIONS ? `${f.env.NODE_OPTIONS} ` : ''
+  return {
+    NODE_OPTIONS: `${existing}${requireFlag}`,
+    AGENT_BOARD_SPY_NODE: targetNode,
+    AGENT_BOARD_SPY_MARKER: marker,
+  }
+}
+
+test('setup preview and interactive question start no recorded Node stand-in and reject a non-Node file in its place (#2215)', async () => {
   const f = fixture(['.codex'])
   const firstNode = copyNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
-  // Where the recorded Node was, a stand-in that writes down the folder it runs in and its PATH, then answers as Node does.
-  const seen = join(f.world.root, 'probe-seen')
-  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-  writeFileSync(firstNode, `#!/bin/sh\necho "$PWD" >> '${seen}'\necho "$PATH" >> '${seen}'\nexec '${process.execPath}' "$@"\n`)
-  chmodSync(firstNode, 0o755)
+  const config = join(f.home, '.codex', 'hooks.json')
+  const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
+  const skillPath = sharedSkill(f)
+  const beforeConfig = readFileSync(config, 'utf8')
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  const beforeSkill = readFileSync(skillPath, 'utf8')
   const movedNode = copyNode(f, 'moved-node')
-  await setupFrom(f, movedNode, ['--apply', '--json'])
-  const [cwd, path] = readFileSync(seen, 'utf8').trim().split('\n')
-  assert.equal(realpathSync.native(cwd), realpathSync.native(join(f.home, '.agent-board')), 'the probe ran in the data folder')
-  assert.deepEqual(path.split(delimiter).slice(0, 2), [dirname(movedNode), dirname(firstNode)], 'with a PATH that names Node\'s folder, then its own')
-  assert.ok(!path.split(delimiter).some(entry => entry === '' || entry === '.'), 'and no empty or relative entry')
+
+  // Part A: valid recorded Node in another folder keeps hook commands unchanged in both preview and declined interactive setup, without starting it.
+  const validMarker = join(f.world.root, 'valid-node-ran')
+  const validSpyEnv = nodeStartSpy(f, firstNode, validMarker)
+  const fakeCodex = join(f.world.root, 'fake-codex')
+  writeFileSync(fakeCodex, 'not run\n')
+  const validPreview = await setupFrom(f, movedNode, ['--json'], validSpyEnv)
+  assert.deepEqual(validPreview.plans[0].changes, [], 'valid moved Node preview reports no changes')
+  assert.equal(existsSync(validMarker), false, 'valid recorded Node must not start during preview')
+  const declined = await runWith(f, movedNode, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--codex-bin', fakeCodex, '--lang', 'en'], { input: 'n\n', timeoutMs: 60000, env: { ...validSpyEnv, AGENT_BOARD_SETUP_TTY: '1' } })
+  assert.equal(declined.status, 0, `${declined.stdout}\n${declined.stderr}`)
+  assert.ok(declined.stdout.includes('Set these up? [Y/n]'), `interactive setup must show the confirmation question:\n${declined.stdout}`)
+  assert.equal(existsSync(validMarker), false, 'valid recorded Node must not start during preview or declined interactive question')
+  assert.equal(readFileSync(config, 'utf8'), beforeConfig, 'declined question keeps hooks unchanged')
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest, 'declined question keeps install manifest unchanged')
+  assert.equal(readFileSync(skillPath, 'utf8'), beforeSkill, 'declined question keeps shared skill unchanged')
+  const spyProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; const r = spawnSync(${JSON.stringify(firstNode)}, ['--version'], { stdio: 'ignore' }); if (r.error || r.status !== 0) process.exit(1)`], { timeoutMs: 30000, env: validSpyEnv })
+  assert.equal(spyProbe.status, 0, `${spyProbe.stdout}\n${spyProbe.stderr}`)
+  assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').includes('spawnSync'), 'parent-process spy must detect starting firstNode even with --version')
+  // The two-argument fork form (options second) with --version exits before any preload, so only the parent's wrapper can see it (#2215).
+  rmSync(validMarker, { force: true })
+  const forkModule = join(f.world.root, 'fork-child.mjs')
+  writeFileSync(forkModule, 'process.exit(0)\n')
+  const forkProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { fork } from 'node:child_process'; const child = fork(${JSON.stringify(forkModule)}, { execPath: ${JSON.stringify(firstNode)}, execArgv: ['--version'], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }); child.on('exit', code => process.exit(code === 0 ? 0 : 1)); child.on('error', () => process.exit(1))`], { timeoutMs: 30000, env: validSpyEnv })
+  assert.equal(forkProbe.status, 0, `${forkProbe.stdout}\n${forkProbe.stderr}`)
+  assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').split('\n').includes('fork'), 'parent-process spy must detect fork(module, options) of firstNode with --version')
+
+  // Part B: marker-writing stand-in at the recorded Node path must never start before the yes and must be rejected.
+  const marker = join(f.world.root, 'stand-in-ran')
+  const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'stand-in.cmd') : firstNode
+  if (process.platform === 'win32') {
+    writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
+    writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
+    writeFileSync(firstNode, 'not a program\n')
+  } else {
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
+    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
+    chmodSync(firstNode, 0o755)
+  }
+  const standInConfig = readFileSync(config, 'utf8')
+  const standInManifest = readFileSync(manifestPath, 'utf8')
+  const standInSkill = readFileSync(skillPath, 'utf8')
+  const rejectedPreview = await setupFrom(f, movedNode, ['--json'])
+  const rejectedQuestion = await runWith(f, movedNode, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--lang', 'en'], { input: 'n\n', timeoutMs: 60000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+  assert.equal(rejectedQuestion.status, 0, `${rejectedQuestion.stdout}\n${rejectedQuestion.stderr}`)
+  assert.ok(rejectedQuestion.stdout.includes('Set these up? [Y/n]'), `rejected stand-in question must be shown:\n${rejectedQuestion.stdout}`)
+  assert.equal(existsSync(marker), false, 'recorded Node stand-in must never run during preview or before the yes')
+  assert.ok(rejectedPreview.plans[0].changes.some(change => change.file === config), 'non-Node stand-in in recorded path is rejected and scheduled for replacement')
+  assert.equal(readFileSync(config, 'utf8'), standInConfig, 'declined replacement keeps hooks byte-identical')
+  assert.equal(readFileSync(manifestPath, 'utf8'), standInManifest, 'declined replacement keeps install manifest byte-identical')
+  assert.equal(readFileSync(skillPath, 'utf8'), standInSkill, 'declined replacement keeps shared skill byte-identical')
+})
+
+// An installed 0.25.1 board starts the Node its install recorded to check it. Before the yes setup reads Hermes's approvals
+// itself, so neither a preview nor a no reaches that board.
+test('an upgrade from 0.25.1 for Hermes starts no recorded Node in its preview or when the person says no (#2215)', async t => {
+  const old = sharedRelease(t, 'agent-board--v0.25.1', '0.25.1')
+  if (!old) return
+  const f = fixture(['.hermes'])
+  const firstNode = copyNode(f, 'first-node'), movedNode = copyNode(f, 'moved-node')
+  const oldSetup = await runWith(f, firstNode, [join(old, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en', '--apply', '--json'], { timeoutMs: 120000 })
+  checked(oldSetup, 'setup by 0.25.1')
+  const config = join(f.home, '.hermes', 'config.yaml'), allowlist = join(f.home, '.hermes', 'shell-hooks-allowlist.json')
+  const before = readFileSync(config, 'utf8')
+  const marker = join(f.world.root, 'hermes-node-ran')
+  const spyEnv = nodeStartSpy(f, firstNode, marker)
+  const setupArgs = [join(repoRoot, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en']
+  const preview = async () => {
+    const shown = checked(await runWith(f, movedNode, setupArgs, { timeoutMs: 120000, env: spyEnv }), 'the plain preview')
+    assert.equal(existsSync(marker), false, 'the preview starts no recorded Node')
+    return shown
+  }
+  assert.match(await preview(), /--hermes-trust/, 'hooks Hermes does not trust keep their trust step')
+  checked(await runWith(f, firstNode, [f.script, ...isolatedArgs(f), '--agent', 'hermes', '--hermes-trust', '--apply', '--json'], { timeoutMs: 60000 }), '0.25.1 approves its Hermes hooks')
+  const trust = readFileSync(allowlist, 'utf8')
+  assert.doesNotMatch(await preview(), /--hermes-trust/, 'hooks Hermes trusts, and this upgrade leaves as they are, need no trust step')
+
+  const declined = checked(await runWith(f, movedNode, setupArgs, { input: 'n\n', timeoutMs: 120000, env: { ...spyEnv, AGENT_BOARD_SETUP_TTY: '1' } }), 'a no at the question')
+  assert.ok(declined.includes('Set these up? [Y/n]'), `setup asks first:\n${declined}`)
+  assert.equal(existsSync(marker), false, 'a no starts no recorded Node')
+  assert.deepEqual([readFileSync(config, 'utf8'), readFileSync(allowlist, 'utf8')], [before, trust], 'a no writes nothing')
+  // The spy sees the old board's own check, so a marker that stays away means no start.
+  await runWith(f, movedNode, [f.script, ...isolatedArgs(f), '--agent', 'hermes', '--codex-doctor', '--json'], { timeoutMs: 60000, env: spyEnv })
+  assert.ok(existsSync(marker), 'the installed 0.25.1 board starts the recorded Node when it is asked')
+})
+
+// A setup stopped after config.yaml and before its record: the record names the old commands, which Hermes approved, and the
+// file holds the new ones, which it did not.
+test('a Hermes setup stopped before its record was written keeps the trust step when it runs again (#2215)', async () => {
+  const f = fixture(['.hermes'])
+  const firstNode = copyNode(f, 'first-node'), movedNode = copyNode(f, 'moved-node')
+  const marker = join(f.world.root, 'hermes-node-ran')
+  const setupArgs = progress => [join(repoRoot, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en', '--progress-file', progress]
+  const run = async (args, label, node = firstNode, options = {}) => checked(await runWith(f, node, args, { timeoutMs: 120000, ...options }), label)
+  const first = join(f.home, 'first', 'progress.md'), second = join(f.home, 'second', 'progress.md')
+  await run([...setupArgs(first), '--apply', '--json'], 'setup with the first progress file')
+  await run([f.script, ...isolatedArgs(f), '--agent', 'hermes', '--progress-file', first, '--hermes-trust', '--apply', '--json'], 'the board approves its Hermes hooks')
+  assert.doesNotMatch(await run(setupArgs(first), 'the preview after the approval'), /--hermes-trust/, 'approved hooks need no trust step')
+  const record = join(dirname(f.script), 'install-hermes.json')
+  const old = readFileSync(record)
+  await run([...setupArgs(second), '--apply', '--json'], 'setup with the second progress file')
+  assert.notDeepEqual(readFileSync(record), old, 'the second setup wrote its record')
+  writeFileSync(record, old)
+  const again = await run(setupArgs(second), 'the preview after the stop', movedNode, { env: nodeStartSpy(f, firstNode, marker) })
+  assert.match(again, /--hermes-trust/, 'the new commands are not approved, so the trust step shows')
+  assert.equal(existsSync(marker), false, 'the preview starts no recorded Node')
+})
+
+test('doctor checks a recorded Node in another folder from its file and never starts that Node (#2215)', async () => {
+  const f = fixture(['.codex'])
+  const firstNode = copyNode(f, 'first-node')
+  await setupFrom(f, firstNode, ['--apply', '--json'])
+  const movedNode = copyNode(f, 'moved-node')
+  const runDoctor = async env => {
+    const res = await runWith(f, movedNode, [f.script, '--doctor', '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--json'], { timeoutMs: 60000, env })
+    const parsed = JSON.parse(res.stdout)
+    return parsed.checks.find(check => check.check === 'setup' && check.agent === 'codex')
+  }
+  const validMarker = join(f.world.root, 'doctor-valid-node-ran')
+  const validSpyEnv = nodeStartSpy(f, firstNode, validMarker)
+  const okCheck = await runDoctor(validSpyEnv)
+  assert.equal(existsSync(validMarker), false, 'doctor must inspect valid recorded Node from files without starting it')
+  assert.equal(okCheck?.installed, true, `doctor must inspect valid recorded Node from files as installed: ${JSON.stringify(okCheck)}`)
+  assert.notEqual(okCheck?.code, 'NOT_CHECKED', 'doctor must not defer recorded Node check to NOT_CHECKED')
+  const doctorSpyProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; const r = spawnSync(${JSON.stringify(firstNode)}, ['--version'], { stdio: 'ignore' }); if (r.error || r.status !== 0) process.exit(1)`], { timeoutMs: 30000, env: validSpyEnv })
+  assert.equal(doctorSpyProbe.status, 0, `${doctorSpyProbe.stdout}\n${doctorSpyProbe.stderr}`)
+  assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').includes('spawnSync'), 'parent-process spy must detect starting firstNode even with --version in doctor test')
+
+  const marker = join(f.world.root, 'doctor-stand-in-ran')
+  const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'doctor-stand-in.cmd') : firstNode
+  if (process.platform === 'win32') {
+    writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
+    const config = join(f.home, '.codex', 'hooks.json')
+    writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
+    writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
+    writeFileSync(firstNode, 'not a program\n')
+  } else {
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
+    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
+    chmodSync(firstNode, 0o755)
+  }
+  const badCheck = await runDoctor()
+  assert.equal(existsSync(marker), false, 'doctor must never execute the recorded Node stand-in')
+  assert.equal(badCheck?.installed, false, `non-Node recorded path must report installed=false: ${JSON.stringify(badCheck)}`)
+  assert.equal(badCheck?.code, 'SETUP_INCOMPLETE', `non-Node recorded path must report SETUP_INCOMPLETE: ${JSON.stringify(badCheck)}`)
 })
 
 test('on Windows setup from a Node in another folder keeps the encoded launch it wrote for a Node whose path needs one (#1662)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
@@ -1226,7 +1415,7 @@ test('an update of a Codex installed with --codex-dir updates it there without t
   const mock = mockCodexEnv(f)
   writeFileSync(join(folder, 'mock-codex-state.json'), JSON.stringify({ trusted: true }))
   olderScript(f)
-  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable], { env: { CODEX_HOME: other } }), 'setup --update')
+  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable], { env: { ...codexHomes(other) } }), 'setup --update')
   assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
   assert.deepEqual([...new Set(JSON.parse(readFileSync(mock.homesFile, 'utf8')))], [folder], 'Codex was asked about the recorded folder only')
   assert.equal(output.includes('conflict'), false, output)
@@ -1286,7 +1475,7 @@ test('an update of a record from before hostDir takes the folder of its recorded
   assert.equal(readRecord(f, 'codex').config, join(codexFolder, 'hooks.json'), 'the Codex record names its config')
   assert.equal(readRecord(f, 'opencode').config, undefined, 'the OpenCode record names no config')
   olderScript(f)
-  const result = await bareUpdate(f, [], { terminal: false, env: { CODEX_HOME: other } })
+  const result = await bareUpdate(f, [], { terminal: false, env: { ...codexHomes(other) } })
   // With no Codex program there is nothing to ask (#2146): the update writes, and each record names the folder it updated.
   assert.match(result.stdout, /^Agent Board updated to 99\.0\.0\.\n/, `${result.stderr}\n${result.stdout}`)
   assert.equal(readRecord(f, 'codex').hostDir, codexFolder, result.stdout)
@@ -1384,7 +1573,7 @@ test('a changed host-loaded file is named in the details file, not in the questi
   assert.equal(updateSteps(output), 1, 'one step: the yes')
 })
 
-test('J11a: 0.25.0 to current release asks one question for the changed board script in 3 steps without unshipped uses', async t => {
+test('J11a: 0.25.0 to current release asks one question for the changed board script and the daily check in 3 steps (#1819)', async t => {
   const old = taggedRelease(t, 'agent-board--v0.25.0', '0.25.0')
   if (!old) return
   const f = await oldCodexHome(old)
@@ -1393,7 +1582,8 @@ test('J11a: 0.25.0 to current release asks one question for the changed board sc
   assert.equal(questions(output), 1, output)
   assertShort(questionText(output))
   assert.match(readFileSync(detailsFile(f), 'utf8'), /agent-board\.mjs/)
-  for (const unshipped of ['Once a day, the board asks npm for the newest version number.', '"Check for new versions"', 'the list of your Codex sessions', '"Show Codex sessions"']) {
+  for (const shipped of ['Once a day, the board asks npm for the newest version number.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
+  for (const unshipped of ['the list of your Codex sessions', '"Show Codex sessions"']) {
     assert.equal(output.includes(unshipped), false, `unshipped use must not appear: ${unshipped}\n${output}`)
   }
   assert.match(output, /Agent Board updated to /, output)
@@ -1458,6 +1648,55 @@ test('a no-question update puts the kept-file lines in the details file and name
   assert.ok(lines[2].length <= 90 && lines[2].includes(join('~', '.agent-board', 'update-details.txt')), output)
   assert.ok(readFileSync(detailsFile(f), 'utf8').includes(join('~', '.agents', 'skills', 'agent-board', 'SKILL.md')), 'the details file names the kept file')
   assert.ok(readFileSync(skill, 'utf8').includes('My own note.'), 'the edited file is kept')
+})
+
+// #2455: an update that asked nothing leaves a details file that says what was done, in the past tense, with no question
+// text and no raw hook command.
+test('the details file of an update that asked nothing is in the past tense, in each language (#2455)', async () => {
+  const wants = {
+    en: { done: 'was updated. What was done:', ask: 'Before it updates', kept: 'the new version was written to' },
+    'zh-TW': { done: '已更新。做了這些事：', ask: '需要你同意', kept: '新版已寫在' },
+    'zh-CN': { done: '已更新。做了这些事：', ask: '需要你同意', kept: '新版已写在' },
+  }
+  for (const [lang, want] of Object.entries(wants)) {
+    const f = fixture(['.cursor', '.config/opencode'])
+    await apply(f, ['cursor', 'opencode'])
+    olderScript(f)
+    const skill = sharedSkill(f)
+    writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+    const result = await run(f, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', lang, '--update'], { input: '', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+    checked(result, `setup --update in ${lang}`)
+    const details = readFileSync(detailsFile(f), 'utf8')
+    assert.ok(details.startsWith('Agent Board '), details)
+    assert.ok(details.includes(want.done), `${lang}: says what was done\n${details}`)
+    assert.ok(details.includes(want.kept) && details.includes('SKILL.md.new'), `${lang}: names where the new text went\n${details}`)
+    assert.equal(details.includes(want.ask), false, `${lang}: no question text\n${details}`)
+    assert.equal(details.includes('Buffer.from('), false, `${lang}: no raw command\n${details}`)
+  }
+})
+
+// #2455 review: an update whose file write failed does not leave a details file that says the files were written.
+test('an update whose write failed writes no "was updated" details file (#2455)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  const skill = sharedSkill(f)
+  writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const preload = join(f.home, 'failing-write.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+for (const name of ['linkSync', 'renameSync']) {
+  const real = fs[name]
+  fs[name] = function (from, to, ...rest) {
+    if (String(to).endsWith('.new')) throw new Error('disk full')
+    return real.call(this, from, to, ...rest)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, [], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.notEqual(result.status, 0, `the update reports the failure\n${result.stdout}\n${result.stderr}`)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'Agent Board 0.0.1 is ready.\n', `no details file claims a write that failed\n${result.stdout}`)
 })
 
 // #2317: the update asks nothing (#2242) and still says which AIs' files it wrote, on one line after the version line.
@@ -1595,10 +1834,10 @@ test('a 0.25.1 home keeps its language, theme, window place, progress.md and que
       [queued]: `${JSON.stringify({ id: 'm1', text: 'a queued message' })}\n`,
     }
     for (const [file, text] of Object.entries(kept)) writeFileSync(file, text)
-    const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root })
+    const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root, input: 'y\n' })
     assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
-    assert.equal(questions(result.stdout), 0, result.stdout)
-    assert.match(result.stdout, /^Agent Board 已更新到 [\d.]+。\n已更新 OpenCode 的看板檔案。\n$/, 'the version line and the one naming the AI, in the language the person chose')
+    assert.equal(questions(result.stdout), 1, 'the one question names the daily check (#1819)')
+    assert.match(result.stdout, /Agent Board 已更新到 [\d.]+。\n已更新 OpenCode 的看板檔案。\n$/, 'the version line and the one naming the AI, in the language the person chose')
     assert.equal(isBoardOf(readFileSync(board, 'utf8')), false, 'the update replaced the 0.25.1 board')
     for (const [file, text] of Object.entries(kept)) assert.equal(readFileSync(file, 'utf8'), text, `${file} keeps its bytes`)
   } finally { await world.close() }
@@ -1610,11 +1849,11 @@ test('an update from a 0.25.1 home names each AI whose files changed on one line
   const { runProcess } = await import('./e2e/lib/surfaces.mjs')
   const { world, board } = await home0251({ agent: 'cursor,opencode', lang: 'en' })
   try {
-    const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root })
+    const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root, input: 'y\n' })
     assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
-    assert.equal(questions(result.stdout), 0, result.stdout)
+    assert.equal(questions(result.stdout), 1, 'the one question names the daily check (#1819)')
     assert.equal(isBoardOf(readFileSync(board, 'utf8')), false, 'the update replaced the 0.25.1 board')
-    assert.match(result.stdout, /^Agent Board updated to [\d.]+\.\nUpdated the board's files for Cursor and OpenCode\.\n$/, result.stdout)
+    assert.match(result.stdout, /Agent Board updated to [\d.]+\.\nUpdated the board's files for Cursor and OpenCode\.\n$/, result.stdout)
   } finally { await world.close() }
 })
 
@@ -1627,12 +1866,13 @@ const missingSwitches = (uses, html) => uses.filter(entry => !hasSettingsSwitch(
 
 test('every newUses entry has a matching switch on the Settings page', () => {
   const html = settingsPanel(EN, 'en')
+  assert.deepEqual(newUses.map(one => [one.id, one.version, one.switchId]), [['version-check', '0.27.0', 'settings-version-check-toggle']], 'the daily check is the one use 0.27.0 starts (#1819)')
   assert.deepEqual(missingSwitches(newUses, html), [], 'every active newUses entry must have a switch in Settings')
   assert.deepEqual(missingSwitches([{ id: 'version-check', version: '0.25.1', use: 'useVersionCheck', off: 'useVersionCheckOff' }], html), ['version-check'])
   assert.deepEqual(missingSwitches([{ id: 'notify', version: '0.25.0', use: 'useNotify', off: 'useNotifyOff', switchId: 'settings-notify' }], html), [])
 })
 
-test('updating a 0.25.0 or 0.25.1 home asks nothing about unshipped uses, only the one Codex question, and keeps a 0.25.1 record version (#2195)', async () => {
+test('updating a 0.25.0 home asks the daily check with the one Codex question, and a higher record version stays (#2195, #1819)', async () => {
   const f = fixture(['.codex', '.config/opencode'])
   const mock = mockCodex(f)
   await apply(f, ['codex', 'opencode'])
@@ -1640,58 +1880,68 @@ test('updating a 0.25.0 or 0.25.1 home asks nothing about unshipped uses, only t
   const from0250 = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from 0.25.0 record')
   assert.equal(questions(from0250), 1, from0250)
   assert.match(from0250, askCodex, from0250)
-  for (const unshipped of ['Check for new versions', 'Show Codex sessions']) {
-    assert.equal(from0250.includes(unshipped), false, from0250)
-  }
+  assert.match(from0250, /Once a day, the board asks npm/, from0250)
+  assert.equal(from0250.includes('Show Codex sessions'), false, from0250)
 
-  for (const agent of ['codex', 'opencode']) editRecord(f, agent, record => { record.version = '0.25.1' })
-  const from0251 = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from 0.25.1 record')
-  assert.ok(from0251.endsWith('Agent Board is up to date (99.0.0).\n'), from0251)
-  assert.equal(questions(from0251), 1, from0251)
-  assert.match(from0251, askCodex, from0251)
+  for (const agent of ['codex', 'opencode']) editRecord(f, agent, record => { record.version = '0.28.0' })
+  const higher = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from a higher record')
+  assert.ok(higher.endsWith('Agent Board is up to date (99.0.0).\n'), higher)
+  assert.equal(questions(higher), 1, higher)
+  assert.match(higher, askCodex, higher)
+  assert.equal(higher.includes('Check for new versions'), false, higher)
   for (const agent of ['codex', 'opencode']) {
-    assert.equal(readRecord(f, agent).version, '0.25.1', `${agent}: keep 0.25.1 instead of downgrading to ${newestUse}`)
+    assert.equal(readRecord(f, agent).version, '0.28.0', `${agent}: keep 0.28.0 instead of going down to ${newestUse}`)
   }
 })
 
-test('a 0.25.1 home is asked once when a later release ships a real new use and not asked again', async () => {
-  assert.deepEqual(newUses, [], 'current release has no unshipped uses in newUses')
+test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not (#1819)', async t => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
-  editRecord(f, 'codex', record => { record.version = '0.25.1' })
+  assert.equal(readRecord(f, 'codex').version, '0.27.0', 'a home set up by this release is at 0.27.0')
+  const current = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update of a 0.27.0 record')
+  assert.equal(current.includes('Check for new versions') || current.includes('Once a day'), false, `a 0.27.0 home is not asked\n${current}`)
 
-  const future = tempFolder()
-  cpSync(nextBuild(), future, { recursive: true })
-  const discoveryFile = join(future, 'scripts', 'setup-discovery.mjs')
-  writeFileSync(
-    discoveryFile,
-    readFileSync(discoveryFile, 'utf8').replace(
-      /export const newUses = \[\s*\]/,
-      "export const newUses = [{ id: 'version-check', version: '0.26.0', use: 'useVersionCheck', off: 'useVersionCheckOff', switchId: 'settings-version-check' }]",
-    ),
-  )
-  const setupFile = join(future, 'scripts', 'setup-agent.mjs')
-  writeFileSync(
-    setupFile,
-    readFileSync(setupFile, 'utf8').replace(
-      '"updateUse": "New: {use} Off switch: {off}",',
-      '"updateUse": "New: {use} Off switch: {off}",\n    "useVersionCheck": "Once a day, the board asks npm for the newest version number.",\n    "useVersionCheckOff": "\\"Check for new versions\\" in the board\'s Settings.",',
-    ),
-  )
+  // The 0.26.0 home is the published release's own setup, from its tag, with no daily check in it.
+  const old = sharedRelease(t, 'agent-board--v0.26.0', '0.26.0')
+  if (!old) return
+  const g = fixture(['.codex'])
+  const oldMock = mockCodex(g)
+  await apply(g, ['codex'], old)
+  const script = join(g.home, '.agent-board', 'agent-board.mjs')
+  assert.ok(existsSync(script), 'the board script is where setup put it')
+  assert.equal(readFileSync(script, 'utf8').includes('version-check'), false, 'the 0.26.0 board script has no daily check')
+  assert.equal(readRecord(g, 'codex').version, '0.0.0', 'the 0.26.0 setup kept no use version')
+  // A registry on this computer: nothing the update does may reach it.
+  let hits = 0
+  const registry = createServer((req, res) => { hits += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"version":"99.0.0"}') })
+  await new Promise(done => registry.listen(0, '127.0.0.1', done))
+  const env = { npm_config_registry: `http://127.0.0.1:${registry.address().port}` }
+  try {
+    const scriptBefore = readFileSync(script), recordBefore = readFileSync(recordOf(g, 'codex'))
+    const before = snapshot(g.home)
+    const declined = await update(g, ['--codex-bin', oldMock.executable], { input: 'n\n', env })
+    assert.equal(declined.status, 1, declined.stderr)
+    assert.ok(readFileSync(script).equals(scriptBefore), 'a no leaves the 0.26.0 board script byte for byte as it was')
+    assert.ok(readFileSync(recordOf(g, 'codex')).equals(recordBefore), 'a no leaves the install record byte for byte as it was')
+    assert.deepEqual(withoutDetails(snapshot(g.home)), withoutDetails(before), 'a no changes nothing: the old board stays')
+    assert.equal(readFileSync(script, 'utf8').includes('version-check'), false, 'and it still has no daily check')
+    assert.equal(hits, 0, 'a no sent no request')
 
-  const first = checked(await update(f, ['--codex-bin', mock.executable], { source: future, input: 'y\n' }), 'first upgrade to 0.26.0 use')
-  assert.equal(questions(first), 1, first)
-  assertShort(questionText(first))
-  assert.match(questionText(first), /Once a day, the board asks npm/, first)
-  assert.match(readFileSync(detailsFile(f), 'utf8'), /Check for new versions/)
-  assert.equal(readRecord(f, 'codex').version, '0.26.0')
+    const first = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'first update from 0.26.0')
+    assert.equal(questions(first), 1, first)
+    assertShort(questionText(first))
+    assert.match(questionText(first), /Once a day, the board asks npm for the newest version number\./, first)
+    assert.match(readFileSync(detailsFile(g), 'utf8'), /"Check for new versions" in the board's Settings/)
+    assert.equal(readRecord(g, 'codex').version, '0.27.0')
+    assert.equal(readFileSync(script, 'utf8').includes('version-check'), true, 'after the yes the board has the daily check')
 
-  const second = checked(await update(f, ['--codex-bin', mock.executable], { source: future, input: 'y\n' }), 'second upgrade after accepting 0.26.0 use')
-  // Only the Codex question is left (#2195); the new use is not asked again.
-  assert.equal(questions(second), 1, second)
-  assert.equal(second.includes('Check for new versions'), false, second)
-  assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
+    const second = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'second update after the yes')
+    assert.equal(questions(second), 1, 'only the Codex question is left (#2195)')
+    assert.equal(second.includes('Check for new versions') || second.includes('Once a day'), false, second)
+    assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
+    assert.equal(hits, 0, 'setup never asks npm: only the page server does')
+  } finally { await new Promise(done => registry.close(done)) }
 })
 
 test('an update from a Node in another folder asks only the one Codex question (#2195)', async () => {
