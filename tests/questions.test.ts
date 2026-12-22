@@ -1434,10 +1434,32 @@ test('two reports of the same words read together keep the time of the newer one
   }
 })
 
+test('a report without a time of its own does not count as an asking from when the board read it', () => {
+  // The board reads both files at 10:04: the older one names no time, and the newer one was written at 10:02.
+  const report = (name: string) => ({ name, body: JSON.stringify({ session_id: inboxSession, cwd: '/demo', last_assistant_message: 'Blue or green?' }), at: NOW + 240_000 })
+  const asks = peekInbox([report('codex-turn-unknown.json'), report(`codex-turn-${NOW + 120_000}-1.json`)])
+  expect(asks.map(turn => turn.sourceAt)).toEqual([NOW + 120_000])
+  const answer: Pass = { asks, answers: [{ agent: 'codex', id: asks[0]!.id!, session: inboxSession, event: 'turn', at: NOW + 180_000 }] }
+  expect(openAfter([answer, {}])).toBe(0)
+})
+
+test('a question asked again shows the age of its newest asking, also when the older report came last', () => {
+  const now = NOW + 180_000
+  const report = (asked: number, came: number) => ({ name: `codex-turn-${asked}-1.json`, body: JSON.stringify({ session_id: inboxSession, cwd: '/demo', last_assistant_message: 'Blue or green?' }), at: came })
+  // First asked six days ago, which alone would file it under Older, and again two minutes after NOW.
+  const pending = peekInbox([report(NOW - 6 * 24 * 60 * 60 * 1000, NOW + 130_000), report(NOW + 120_000, NOW + 120_000)])
+  const ledger = observeQuestions(emptyQuestions(), [], null, [], now, false, 'pass', undefined, pending).ledger
+  const view = buildView([], [], null, now, 0, {}, STRINGS.en, [], {}, ledger, undefined, pending)
+  expect(view.waiting.map(item => [item.text, item.when])).toEqual([['Blue or green?', '1 min ago']])
+  expect(view.older).toEqual([])
+})
+
 test('the newest asking is read from the session that asked, and only when the last report has a time', () => {
   const between: Pass = { answers: [colorAnswer(NOW + 60_000)] }
   // Two sessions whose short ids are the same share the record (#2703): one's asking does not hold back the other's answer.
   expect(openAfter([{ asks: [colorAsk(NOW + 120_000, 'the other session', 'another-session')] }, { asks: [colorAsk(NOW, 'this session')] }, between])).toBe(0)
+  // A report that names no session is read as the same session's, as it is when an answer closes a question.
+  expect(openAfter([{ asks: [{ ...colorAsk(NOW + 120_000, 'no session'), session: undefined }] }, { asks: [colorAsk(NOW, 'this session')] }, between])).toBe(1)
   // A last report without a time: nothing shows that the answer came after it.
   expect(openAfter([{ asks: [colorAsk(NOW, 'first asking')] }, { asks: [colorAsk(Number.NaN, 'second asking')] }, between])).toBe(1)
 })

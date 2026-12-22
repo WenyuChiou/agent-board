@@ -831,7 +831,9 @@ const newestAskingOf = (source: QuestionSource, askings: readonly string[] = [])
   for (const data of askings) {
     const turn = parsedJson(data) as PendingTurn | null
     const at = turn?.sourceAt ?? turn?.at
-    if (at !== undefined && Number.isFinite(at) && turn?.session === last?.session) newest = Math.max(newest, at)
+    // A report without a session is one of the same session, as `isAnsweredBy` reads it.
+    const isSame = turn?.session === undefined || last?.session === undefined || turn.session === last.session
+    if (at !== undefined && Number.isFinite(at) && isSame) newest = Math.max(newest, at)
   }
   return newest
 }
