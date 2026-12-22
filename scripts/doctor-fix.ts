@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path'
 import { redact } from '../hooks/redact'
 import { sharedLock } from '../hooks/history'
 import { isSharedLockStuck, LOCAL_LOCK_STALE_MS } from '../hooks/lock-state'
-import { withLocalLock } from './local-lock'
+import { gateGuardOf, withLocalLock } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
 import { isQuestionProof, questionProofJson, questionProofOf } from '../hooks/questions'
 import { diagnose, doctorOutput, lockState } from './doctor'
@@ -58,10 +58,11 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
   const shared = code === 'LOCK_STUCK'
   // The board's reclaimer uses the same gate. Other doctor moves take a per-file
   // lock so a second doctor cannot rename a replacement acquired after the first move.
+  // A writer clears an abandoned recovery gate under that lock too, so it is never taken from a process that runs (#2256).
   // A proof moves under the question files lock, which the command line writers and pruners of those files hold; the pane
   // does not, and may write the same whole proof meanwhile, which loses nothing (#2625).
   const isProof = code === 'QUESTION_PROOF_TORN'
-  const guard = shared ? `${file}.recover` : isProof ? questionFilesLockPath(c.progress) : join(dirname(file), `.${basename(file)}.doctor-lock`)
+  const guard = shared ? `${file}.recover` : isProof ? questionFilesLockPath(c.progress) : gateGuardOf(file)
   let moved: string | undefined
   const check = () => repairState(c, target)
   try {
@@ -111,7 +112,7 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
           if (moved === undefined) unlinkSync(aside)
         }
       }
-    }, isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared })
+    }, isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared, proof: 'gone-or-unread' })
   } catch (error) {
     const state = moved === undefined ? check() : null
     if (errorCode(error) === 'ENOENT' && state === 'gone' || error instanceof Error && error.message === 'LOCK_BUSY' && state !== null) return { status: state }
