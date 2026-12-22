@@ -17536,11 +17536,11 @@ require('node:module').syncBuiltinESMExports()
 test('without hard links, a hook that reads a claim created but not yet written starts a second helper, which stops once the claim is written, and each queued event is replayed once (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
-  // A helper's pass waits until the second helper has finished its whole look at the claim (lstat, open, read and closing lstat),
-  // and marks when it then goes on, so the first hook's helper cannot replay or remove the claim before that closing lstat.
+  // A helper's pass waits until the second helper has finished its whole look at the claim (lstat, open, read, closing lstat
+  // and close), and marks when it then goes on, so the first hook's helper cannot replay or remove the claim before that lstat.
   const probe = recoveryProbe(f, `(n, real) => {
     hold('second helper claim look', () => {
-      try { return fs.readFileSync(process.env.AB_B_READS, 'utf8').split('\\n').filter(Boolean).length >= 4 } catch { return false }
+      try { return fs.readFileSync(process.env.AB_B_READS, 'utf8').includes('"op":"close"') } catch { return false }
     }, 6000)
     if (!fs.existsSync(process.env.AB_A_GOES_ON)) fs.writeFileSync(process.env.AB_A_GOES_ON, String(Date.now()))
     return real()
@@ -17567,7 +17567,7 @@ ${holdSource}if (process.argv.includes('--hook-version')) {
 }
 `)
   // The second hook's helper looks at the claim only once the first hook has written it, and records, in order, each step of each
-  // look at the claim (its lstat, its open, failures included, and the bytes it read), with its pid and when.
+  // look at the claim (its lstat, its open, failures included, the bytes it read and its close), with its pid and when.
   const holdHelper = join(f.home, 'hold-helper-until-written.cjs')
   f.save(holdHelper, `const fs = require('node:fs')
 ${holdSource}if (process.argv.includes('--recover-pending')) {
@@ -17591,6 +17591,11 @@ ${holdSource}if (process.argv.includes('--recover-pending')) {
     const count = readSync(fd, buffer, ...rest)
     if (claims.has(fd)) { const from = typeof rest[0] === 'number' ? rest[0] : 0; note({ op: 'read', text: Buffer.from(buffer).subarray(from, from + count).toString('utf8') }) }
     return count
+  }
+  const closeSync = fs.closeSync
+  fs.closeSync = fd => {
+    closeSync(fd)
+    if (claims.delete(fd)) note({ op: 'close' })
   }
   require('node:module').syncBuiltinESMExports()
 }
@@ -17622,10 +17627,11 @@ ${holdSource}if (process.argv.includes('--recover-pending')) {
     const starts = probe.starts()
     assert.equal(starts.length, 2, 'the second hook\'s helper and the first hook\'s own: ' + seen())
     assert.deepEqual([starts[1].by, starts[1].previous], [held.pid, starts[1].token], 'the first hook wrote its claim and started a helper that holds it: ' + JSON.stringify(starts))
-    // The second helper's first look at the claim, the one its decision rests on: lstat, open, read and closing lstat, none failing,
-    // by that helper, and the look saw the first hook's written claim and finished before the first hook's helper went on.
+    // The second helper's first look at the claim, the one its decision rests on: lstat, open, read, closing lstat and close, none
+    // failing, by that helper (a later look starts with an lstat too, but after that close). The look saw the first hook's written
+    // claim and finished before the first hook's helper went on.
     const steps = existsSync(reads) ? readFileSync(reads, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
-    assert.deepEqual(steps.slice(0, 4).map(({ pid, op, error }) => [pid, op, error]), [[starts[0].pid, 'lstat', undefined], [starts[0].pid, 'open', undefined], [starts[0].pid, 'read', undefined], [starts[0].pid, 'lstat', undefined]], 'the second helper\'s first look at the claim: ' + JSON.stringify(steps))
+    assert.deepEqual(steps.slice(0, 5).map(({ pid, op, error }) => [pid, op, error]), ['lstat', 'open', 'read', 'lstat', 'close'].map(op => [starts[0].pid, op, undefined]), 'the second helper\'s first look at the claim: ' + JSON.stringify(steps))
     const read = steps[2], lastLook = steps[3]
     let seenToken
     try { seenToken = JSON.parse(read.text).token } catch {}
