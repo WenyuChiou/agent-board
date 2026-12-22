@@ -87,7 +87,7 @@ export const settingsScript = String.raw`
     settingsResult.textContent = text;
     settingsResult.className = isError ? 'alert' : '';
   }
-  var settingsBack = null, settingsOpenedAt = 0, settingsAskedAt = 0;
+  var settingsBack = null, settingsOpenedAt = 0, settingsAskedAt = 0, settingsPressedAt = 0;
   // back finds the place the keyboard returns to when Settings closes; without one, or when it finds none, that is the gear.
   function openSettings(back) {
     settingsBack = back || null;
@@ -110,10 +110,10 @@ export const settingsScript = String.raw`
   }
   settingsButton.addEventListener('click', function () { openSettings(); });
   // A click meant for what stood there a moment ago presses nothing: the second one of a double click on the button that
-  // opened Settings, and one that lands on Confirm as the question comes up.
+  // opened Settings, and one on Confirm whose button went down as the question came up, however late it is let go.
+  settings.addEventListener('pointerdown', function () { settingsPressedAt = Date.now(); }, true);
   settings.addEventListener('click', function (event) {
-    var now = Date.now();
-    if (event.detail > 1 && now - settingsOpenedAt < 500 || event.detail > 0 && event.target.id === 'settings-agent-yes' && now - settingsAskedAt < 500) event.stopImmediatePropagation();
+    if (event.detail > 1 && Date.now() - settingsOpenedAt < 500 || event.detail > 0 && event.target.id === 'settings-agent-yes' && settingsPressedAt - settingsAskedAt < 500) event.stopImmediatePropagation();
   }, true);
   document.getElementById('settings-close').addEventListener('click', closeSettings);
   settings.addEventListener('click', function (event) { if (event.target === settings) closeSettings(); });
@@ -160,7 +160,12 @@ export const settingsScript = String.raw`
     var active = document.activeElement, agent = settingsAgentChoice && settingsAgentChoice.agent;
     var isInside = isCancel || active && ['settings-agent-ask', 'settings-agent-yes', 'settings-agent-cancel'].indexOf(active.id) !== -1;
     dropSettingsQuestion();
-    if (isInside) (settingsAgentButtons[agent] || document.getElementById('settings-close')).focus();
+    if (isInside) focusSettingsAgent(agent, false);
+  }
+  // An AI's button takes the keyboard, or Close where there is none, or none that can take it: a lost board turns them off.
+  function focusSettingsAgent(agent, isStill) {
+    var button = settingsAgentButtons[agent];
+    (button && !button.disabled ? button : document.getElementById('settings-close')).focus({ preventScroll: isStill });
   }
   // What the keyboard is on, by name: a row's button is made again when the rows change.
   function settingsPlace() {
@@ -208,7 +213,7 @@ export const settingsScript = String.raw`
         if (!isLan && row.note) { var note = document.createElement('p'); note.className = 'settings-agent-note'; note.textContent = row.note; item.appendChild(note); }
         settingsAgentList.appendChild(item);
       });
-      if (focusedAgent && !settings.hidden) (settingsAgentButtons[focusedAgent] || document.getElementById('settings-close')).focus({ preventScroll: true });
+      if (focusedAgent && !settings.hidden) focusSettingsAgent(focusedAgent, true);
     }, function () { if (read === settingsAgentRead) settingsReadFailed(); });
   }
   // The empty board reads the AIs with Settings closed: the line says a failure only to a person who sees it.

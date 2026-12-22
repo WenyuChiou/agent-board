@@ -282,8 +282,14 @@ test('a question takes the keyboard only from where the press left it, and a key
     }
     await confirm.click()
     assert.equal(await question('openclaw').isVisible(), true)
+    // A button that went down as the question came up, and is let go only later.
+    const { x, y, width, height } = await confirm.boundingBox()
+    await page.mouse.move(x + width / 2, y + height / 2)
+    await page.mouse.down()
+    await page.clock.fastForward(600)
+    await page.mouse.up()
+    assert.equal(await question('openclaw').isVisible(), true)
     assert.deepEqual(posts, [])
-    await page.clock.fastForward(500)
     await confirm.click()
     await question('openclaw').waitFor({ state: 'hidden' })
     assert.deepEqual(posts, ['openclaw'])
@@ -419,7 +425,7 @@ test('the list never says the opposite of a setup that has just worked, also whe
 })
 
 test('a lost board leaves the buttons of the list on, and Settings says what it cannot do until the board is back (#2681)', { timeout: 60_000 }, async () => {
-  await opened({ found: ['cursor'] }, async ({ page, s, press, inSettings, question, close, said, comeBack, board }) => {
+  await opened({ found: ['cursor'] }, async ({ page, s, press, inSettings, question, close, said, comeBack, focused, board }) => {
     await press('cursor').waitFor()
     board.isDown = true
     await comeBack()
@@ -435,6 +441,24 @@ test('a lost board leaves the buttons of the list on, and Settings says what it 
     await close.click()
     await press('cursor').click()
     await question('cursor').waitFor()
+    assert.equal(await focused(), 'the question')
+    board.isDown = true
+    await comeBack()
+    await question('cursor').waitFor({ state: 'hidden' })
+    assert.equal(await focused(), s.settingsClose, 'the button of that AI is off, so Close has the keyboard')
+  })
+  // The AIs come only after the board was lost, and the board stays lost for a while: their buttons come back with it.
+  const first = held()
+  await opened({ found: ['cursor'], look: () => first.until }, async ({ page, s, press, board }) => {
+    const button = page.locator('[data-settings-agent="cursor"]')
+    board.isDown = true
+    await page.getByText(s.serveOffline).first().waitFor()
+    first.release()
+    await press('cursor').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-settings-agent="cursor"]').disabled)
+    board.isDown = false
+    await page.waitForFunction(text => !document.body.innerText.includes(text), s.serveOffline)
+    assert.equal(await button.isEnabled(), true)
   })
 })
 

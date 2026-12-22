@@ -2416,12 +2416,12 @@ const PAGE_SCRIPT = String.raw`
   }
   function unreachable() {
     boardEtag = '';
-    if (!isUnreachable) offlineButtons = Array.from(document.querySelectorAll('button:not([data-local])')).filter(function (node) { return !node.disabled; });
     isUnreachable = true;
     paintLight();
     paintFresh();
     if (offline.textContent !== w('serveOffline')) offline.textContent = w('serveOffline');
-    document.querySelectorAll('button:not([data-local])').forEach(function (node) { node.disabled = true; });
+    // Each call adds the buttons made since the last one, so that all of them come back with the board.
+    document.querySelectorAll('button:not([data-local])').forEach(function (node) { if (!node.disabled) { offlineButtons.push(node); node.disabled = true; } });
   }
   function reachable() {
     if (!isUnreachable) return;
