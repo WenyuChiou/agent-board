@@ -274,7 +274,7 @@ for (const width of [1280, 375]) {
       assert.ok(left.includes(asks) && !left.includes(first) && !left.includes(second), left)
       await archiveAll.waitFor({ state: 'hidden' })
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-shelf')), 'stopped', 'the keyboard stays at the section')
-      await board.main.getByText('Archived 2 tasks. Stayed: 1 (an open question, a task of your own, or still working).', { exact: false }).waitFor({ state: 'visible' })
+      await board.main.getByText('Archived 2 tasks. Stayed: 1 (an open question, a task of your own, or recent activity).', { exact: false }).waitFor({ state: 'visible' })
       await board.main.getByRole('button', { name: 'Undo', exact: true }).click()
       for (const title of [first, second]) await board.task(title).waitFor({ state: 'visible' })
       const back = readFileSync(progress, 'utf8')
@@ -334,7 +334,7 @@ test('an Archive all with no answer in time says so under the Stopped header and
     const said = board.main.locator('.shelf', { has: page.locator('[data-shelf="stopped"]') }).getByText('did not answer the archive in time', { exact: false })
     await said.waitFor({ state: 'visible', timeout: 10_000 })
     assert.match(await said.textContent(), /Archive all/)
-    // The button takes a press again (Playwright waits until it is enabled; a trial presses nothing).
+    // The button can be pressed again: a trial waits until it is enabled and presses nothing.
     await archiveAll.click({ trial: true, timeout: 10_000 })
     assert.ok(readFileSync(progress, 'utf8').includes(first), 'the unanswered press archived the task')
     release()

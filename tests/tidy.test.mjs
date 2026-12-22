@@ -21,14 +21,13 @@ registerHooks({ resolve: resolveLocal })
 const [
   { askersOf },
   { ownBlocks, previewTidy, currentTidyCandidate, stoppedBlocks },
-  { futureTimeKey, parseProgress, STALE_MS },
+  { parseProgress, STALE_MS },
   { EN },
   { captureHashOf, captureJson, capturePath, emptyQuestions, observeQuestions, questionProofJson, questionProofOf, questionProofPath, questionsJson, questionsPath },
   { answeredJson, answeredPath },
   { sha256 },
   { withLocalLock },
   { blockId },
-  { blockKey },
 ] = await Promise.all([
   import('../hooks/board.ts'),
   import('../hooks/tidy.ts'),
@@ -39,7 +38,6 @@ const [
   import('../hooks/sha256.ts'),
   import('../scripts/local-lock.ts'),
   import('../hooks/inbox.ts'),
-  import('../hooks/session-liveness.ts'),
 ])
 
 const BOARD_CLI = fileURLToPath(new URL('../scripts/board-cli.ts', import.meta.url))
@@ -1348,9 +1346,13 @@ test('question-file pruning aborts when a capture is added before commit or the 
   } finally { w.cleanup() }
 })
 
-// What Archive all under Stopped may take (#2682), by the titles of the blocks.
-const titlesOf = (text, { askers = [], gone = [], observations = {} } = {}) =>
-  stoppedBlocks(text, ownBlocks(text, parseProgress(text)), askers, now, observations, STALE_MS, new Set(gone)).map(one => one.task.title)
+// What Archive all under Stopped may take (#2682), by the titles of the blocks: never one that `--tidy --stopped` leaves.
+const titlesOf = (text, { askers = [], staleMs = STALE_MS } = {}) => {
+  const taken = stoppedBlocks(ownBlocks(text, parseProgress(text)), askers, now, staleMs)
+  const bulk = previewTidy(text, { kind: 'stopped' }, now, EN, staleMs).candidates.map(one => one.ref.session)
+  for (const one of taken) assert.ok(bulk.includes(one.span.session), `${one.task.title}: --tidy --stopped leaves it`)
+  return taken.map(one => one.task.title)
+}
 const agoAt = ms => new Date(now - ms).toISOString()
 const OPEN = '- [x] First step\n- [ ] Next step'
 
@@ -1382,37 +1384,37 @@ test('Archive all takes only a closed block with one open task and nothing that 
   assert.deepEqual(titlesOf(`# Progress\n\n## A\n${one('d1', 'Plain')}\n### Mine\n- [?] Publish?`), ['Plain'])
 })
 
-test('Archive all leaves a session that may still work: a fresh one and one with a future time (#2682)', () => {
-  const live = (session, state, ms) => `# Progress\n\n## A\n${block(session, 'codex', state, agoAt(ms), `### T\n${OPEN}`)}`
-  assert.deepEqual(titlesOf(live('e1', 'working', 60_000)), [])
-  assert.deepEqual(titlesOf(live('e1', 'waiting', 60_000)), [])
-  assert.deepEqual(titlesOf(live('e1', 'working', -HOUR)), [], 'a time in the future proves nothing')
-  assert.deepEqual(titlesOf(live('e1', 'working', STALE_MS + HOUR)), ['T'])
-  // A minute old, but its process is gone.
-  const fresh = live('e1', 'working', 60_000), auto = parseProgress(fresh)[0].tasks[0].auto
-  assert.deepEqual(titlesOf(fresh, { gone: [blockKey(auto)] }), ['T'])
-  // The time in the future was first seen a minute ago; twelve hours later it is an old one.
-  const ahead = live('e1', 'working', -HOUR), key = futureTimeKey(parseProgress(ahead)[0].tasks[0].auto)
-  assert.deepEqual(titlesOf(ahead, { observations: { [key]: now - 60_000 } }), [])
-  assert.deepEqual(titlesOf(ahead, { observations: { [key]: now - STALE_MS - HOUR } }), ['T'])
+test('Archive all takes a session that has ended or was quiet for 12 hours, and leaves every other (#2682)', () => {
+  const live = (state, ms) => `# Progress\n\n## A\n${block('e1', 'codex', state, agoAt(ms), `### T\n${OPEN}`)}`
+  assert.deepEqual(titlesOf(live('ended', 60_000)), ['T'], 'ended a minute ago')
+  // paused: a state the board does not know, which another program may write.
+  for (const state of ['working', 'waiting', 'paused']) {
+    assert.deepEqual(titlesOf(live(state, 60_000)), [], `${state}, a minute ago`)
+    assert.deepEqual(titlesOf(live(state, HOUR)), [], `${state}, an hour ago`)
+    assert.deepEqual(titlesOf(live(state, STALE_MS)), [], `${state}, at the limit`)
+    assert.deepEqual(titlesOf(live(state, STALE_MS + 1)), ['T'], `${state}, past the limit`)
+    assert.deepEqual(titlesOf(live(state, STALE_MS + HOUR), { staleMs: 2 * STALE_MS }), [], `${state}, under a longer limit of the person's own`)
+    assert.deepEqual(titlesOf(live(state, -HOUR)), [], `${state}, a time in the future proves nothing`)
+    assert.deepEqual(titlesOf(live(state, HOUR).replace(/ updated=\S+/, '')), [], `${state}, no time proves nothing`)
+  }
 })
 
 test('Archive all leaves the session a question belongs to, whichever of its three ids the question card has (#2682)', () => {
   const full = 'f1110001-2222-4333-8444-555566667777', fnv = blockId('codex', full)
   const text = (resume, agent = 'codex') => `# Progress\n\n## A\n${block('f1', agent, 'ended', agoAt(HOUR), `### Asks\n${OPEN}`).replace(' state=', `${resume ? ` resume=${resume}` : ''} state=`)}\n${block('f2', 'codex', 'ended', agoAt(HOUR), `### Without id\n${OPEN}`)}\n${block('f3', 'grok', 'ended', agoAt(HOUR), `### Other agent\n${OPEN}`)}`
   const all = ['Asks', 'Without id', 'Other agent'], card = (session, more = {}) => ({ agent: 'codex', session, where: 'other', ...more })
-  const left = (written, view, late = []) => titlesOf(written, { askers: askersOf({ waiting: [], ...view }, late) })
+  const left = (written, view) => titlesOf(written, { askers: askersOf({ waiting: [], ...view }) })
   assert.deepEqual(left(text(full), { waiting: [card('f1')] }), ['Without id', 'Other agent'], 'the id of the block')
   assert.deepEqual(left(text(full), { waiting: [card('f1110001', { nativeSession: full })] }), ['Without id', 'Other agent'], 'the full id, beside the short name a card shows')
   for (const list of ['waiting', 'reminder', 'older', 'provisional']) assert.deepEqual(left(text(full), { [list]: [card(fnv, { isInbox: true })] }), ['Without id', 'Other agent'], `the id made from the full one, on a card under ${list}`)
   assert.deepEqual(left(text(full), { waiting: [{ ...card('f1'), agent: 'grok' }] }), all, 'another agent with that id is another session')
   // An inbox question whose session no block names may be of any block of its agent that lacks the full id.
-  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true })] }), ['Other agent'], 'on a card')
-  assert.deepEqual(left(text(), {}, [{ agent: 'codex', id: fnv, isQuestion: true }]), ['Other agent'], 'or too new for a card')
-  assert.deepEqual(left(text(), {}, [{ agent: 'codex', id: fnv, isQuestion: false }]), all, 'a reply that asks nothing holds nothing')
-  // A question that is hidden, kept from an archived session, left by a block that is gone, or written by hand holds nothing.
+  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true })] }), ['Other agent'])
+  // One kept from an archived session keeps that session when it is on the board again, and no other.
+  assert.deepEqual(left(text(full), { older: [card(fnv, { isInbox: true, isKept: true })] }), ['Without id', 'Other agent'], 'kept, its session back')
+  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true, isKept: true })] }), all, 'kept, its session gone')
+  // A question that is hidden, left by a block that is gone, or written by hand holds nothing.
   assert.deepEqual(left(text(), { hidden: [card(fnv, { isInbox: true })] }), all, 'hidden')
-  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true, isKept: true })] }), all, 'kept from an archived session')
   assert.deepEqual(left(text(), { older: [card('f9')] }), all, 'of a block that is gone')
   assert.deepEqual(left(text(), { waiting: [{ agent: '', session: '', where: 'manual' }] }), all, 'by hand')
 })

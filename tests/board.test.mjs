@@ -4905,7 +4905,7 @@ test('every serve page action on every card kind from every agent answers with a
         openBoardView(dom, 'all', ...folds)
         // Copy again lives inside .state and only appears once something was copied; it is not an offered action.
         const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain]
-        const actionButtons = dom.buttons().filter(button => !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
+        const actionButtons = dom.buttons().filter(button => button.hidden !== true && !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
           button.className === 'answer-send'
             ? pressWalk(pageCard(button)).filter(node => node.className === 'choice').map(choice => ({ button, choice }))
             : [{ button, choice: null }],
@@ -10595,10 +10595,10 @@ test('tidy --stopped with a long configured stale timeout keeps a 13-hour workin
     writeFileSync(f.path, `## Synthetic\n${f.block('a1b2c351', 'Still working', 'working', 13, '- [~] Working')}\n`)
     const plain = f.command(['--tidy', '--stopped'])
     assert.equal(plain.status, 0, plain.stderr)
-    assert.equal(plain.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal, or use the board page.\n')
+    assert.equal(plain.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal.\n')
     const configured = f.command(['--tidy', '--stopped', '--stale-ms', '172800000'])
     assert.equal(configured.status, 0, configured.stderr)
-    assert.equal(configured.stdout, 'Preview: 0 blocks would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal, or use the board page.\n')
+    assert.equal(configured.stdout, 'Preview: 0 blocks would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal.\n')
     const twice = f.command(['--keys', 'A A', '--stale-ms', '172800000'])
     assert.equal(twice.status, 0, twice.stderr)
     const after = readFileSync(f.path, 'utf8')
@@ -10624,7 +10624,7 @@ test('--tidy --stopped without a terminal only previews, and conflicting or inva
     writeFileSync(f.path, file)
     const preview = f.command(['--tidy', '--stopped'])
     assert.equal(preview.status, 0, preview.stderr)
-    assert.equal(preview.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal, or use the board page.\n')
+    assert.equal(preview.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal.\n')
     assert.equal(readFileSync(f.path, 'utf8'), file)
     assert.deepEqual(readdirSync(f.dir).filter(name => name.startsWith('progress-archive-')), [])
     const conflict = f.command(['--tidy', '--stopped', '--agent', 'grok'])
