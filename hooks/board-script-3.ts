@@ -8775,6 +8775,8 @@ export const LINES = [
 "    // goes too. Clearing the selection also releases the phone sheet and prevents a resize reopening it.",
 "    selectedKey = '';",
 "    renderDetailRail();",
+"    // Settings covers the page: open, it would hide the sentence that says what to do now (#2705).",
+"    if (!settings.hidden) closeSettings();",
 "  }",
 "  // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).",
 "  if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {",

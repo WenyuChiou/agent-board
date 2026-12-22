@@ -121,3 +121,47 @@ test('a press of Space turns each switch in Settings, shows it, and leaves the f
     }
   })
 })
+
+test('a page whose session ended or moved closes Settings, so the sentence that says what to do shows (#2705)', { timeout: 120_000 }, async () => {
+  await browserFixture('settings-session-lost', async ({ page, progress, startServer }) => {
+    const step = count => writeProgress(progress, `## Synthetic project\n### Synthetic task\n- [ ] Check the ended page ${count}\n`)
+    step(0)
+    const board = new BoardPage(page)
+    const url = await startServer({ language: null })
+    const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
+    const refused = route => route.fulfill({ status: 403, json: {} })
+    const endings = [
+      ['a press the board refuses', /Run agent-board again for a fresh link/, async () => {
+        await page.route(/\/api\/version-check\/switch/, refused)
+        await panel.getByRole('switch', { name: 'Check for new versions', exact: true }).click()
+      }],
+      ['a check for news the board refuses', /Run agent-board again for a fresh link/, async count => {
+        await page.route(/\/api\/board/, refused)
+        step(count)
+      }],
+      ['a newer page takes over', /moved to a newer tab/, async count => {
+        await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true } }))
+        step(count)
+      }],
+    ]
+    let count = 0
+    for (const [width, height] of [[1280, 800], [375, 700]]) for (const [name, words, end] of endings) {
+      count += 1
+      await page.setViewportSize({ width, height })
+      await board.open(url)
+      await page.locator('[data-settings-toggle]:visible').first().click()
+      await panel.waitFor({ state: 'visible' })
+      await end(count)
+      const line = page.locator('main > p').first()
+      await line.waitFor({ state: 'visible' })
+      assert.match(await line.innerText(), words)
+      assert.equal(await panel.isVisible(), false, `${name}, ${width}px`)
+      const isOnTop = await line.evaluate(element => {
+        const { left, top, height } = element.getBoundingClientRect()
+        return element.contains(document.elementFromPoint(left + 4, top + height / 2))
+      })
+      assert.equal(isOnTop, true, `${name}, ${width}px: nothing covers the sentence`)
+      await page.unrouteAll({ behavior: 'ignoreErrors' })
+    }
+  })
+})
