@@ -336,42 +336,53 @@ test('a question that asks again in the same words after it was answered is a ne
   assert.deepEqual(home.records(words).map(record => [record.id === start.records[0].id, record.isUnresolved]), seen)
 }))
 
-test('a press resolves only an open question that still reads as it did, and a hand-over over 15 minutes old is not used and over a day old is removed', () => inHome(home => {
+for (const [where, isInbox] of [['handed over together', false], ['still in the inbox', true]]) {
+  test(`two askings of the same words, ${where}, are one open question when the only answer came between them`, () => inHome(home => {
+    const words = 'Shall I rename the synthetic folder?'
+    const files = [10, 6].map(minutes => report(NOW - minutes * MINUTE, CURSOR, words))
+    const askings = files.map(file => turnsOf(file)[0])
+    if (isInbox) for (const file of files) home.report(file)
+    home.hand(OWN, 1, { captured: isInbox ? [] : askings, answered: [answerBy(askings[0], NOW - 8 * MINUTE)] })
+    assert.deepEqual(home.pass(), OK)
+    assert.deepEqual(home.records(words).filter(record => record.isUnresolved).length, 1)
+    assert.deepEqual(home.ack(OWN).recorded, isInbox ? [] : askings.map(keyOf))
+    // An answer to the second closes it.
+    home.hand(OWN, 2, { answered: [answerBy(askings[1], NOW - 5 * MINUTE)] })
+    assert.deepEqual(home.pass(), OK)
+    assert.deepEqual(home.records(words).filter(record => record.isUnresolved), [])
+  }))
+}
+
+test('a turn whose block is cut off is not recorded, and the same hand-over is taken once the block is whole', () => inHome(home => {
+  const words = 'Which synthetic colour?'
+  const asking = { ...savedTurn(CODEX, words), agent: 'codex', id: CODEX.slice(0, 8) }
+  const whole = block('- [~] Go on', 'working')
+  home.write('progress.md', whole.slice(0, whole.indexOf('<!-- /auto')))
+  home.hand(OWN, 1, { captured: [asking] })
+  assert.deepEqual(home.pass(), OK)
+  assert.deepEqual(home.ack(OWN), { seq: 1, outcome: 'ok', resolve: null, recorded: [] })
+  assert.equal(existsSync(home.ledgerFile) ? home.records(words).length : 0, 0)
+  home.write('progress.md', whole)
+  assert.deepEqual(home.pass(), OK)
+  assert.deepEqual(home.ack(OWN).recorded, [keyOf(asking)])
+  assert.deepEqual(home.records(words).map(record => record.isUnresolved), [true])
+}))
+
+test('a press resolves only an open question that still reads as it did, and a hand-over over 15 minutes old is not used', () => inHome(home => {
   const start = askedBy(turnsOf(report(NOW - 20 * MINUTE, CURSOR, 'Shall I rename the synthetic folder?'))[0])
   const { id, words } = start.records[0]
   home.write('progress-questions.json', q.compactQuestionsJson(start))
   home.hand(OWN, 1, { resolve: { id, text: 'Another synthetic question?' } })
   const late = home.hand(PEER, 1, { at: NOW - 16 * MINUTE, resolve: { id, text: words } })
-  const left = [CURSOR, CODEX].map(session => home.hand(session, 1, { at: NOW - 1500 * MINUTE }))
-  for (const [index, minutes] of [1430, 1450].entries()) utimesSync(left[index], new Date(NOW - minutes * MINUTE), new Date(NOW - minutes * MINUTE))
-  // Only a hand-over is ever removed: any other file in the folder stays.
-  const others = ['in-notes.txt', 'in-.json', 'other.json'].map(name => join(home.folder, name))
-  for (const file of others) { writeFileSync(file, 'synthetic'); utimesSync(file, new Date(NOW - 1450 * MINUTE), new Date(NOW - 1450 * MINUTE)) }
+  // The pass removes no file: each belongs to its session.
+  const others = ['in-notes.txt', 'in-.json', 'in-!.json', 'old'].map(name => join(home.folder, name))
+  for (const file of others) writeFileSync(file, 'synthetic')
   assert.deepEqual(home.pass(), OK)
-  assert.deepEqual([late, ...left, ...others].map(file => existsSync(file)), [true, true, false, true, true, true])
+  assert.deepEqual([late, ...others].filter(file => !existsSync(file)), [])
   assert.deepEqual(home.records(words).map(record => record.isUnresolved), [true])
   assert.deepEqual(home.ack(OWN).resolve, { id, kind: 'changed' })
   assert.equal(home.ack(PEER), undefined)
 }))
-
-for (const [when, rename] of [
-  ['just before it is taken', `const day = file => /in-[^\\\\/]+\\.json$/.test(String(file))
-fs.renameSync = (from, to) => { if (day(from)) fs.copyFileSync(FRESH, from); return rename(from, to) }`],
-  ['just after it is taken', `const day = file => /in-[^\\\\/]+\\.json$/.test(String(file))
-fs.renameSync = (from, to) => { rename(from, to); if (day(from)) fs.copyFileSync(FRESH, from) }`],
-]) {
-  test(`a new hand-over written over a day-old one ${when} is used, not removed`, () => inHome(home => {
-    const file = home.hand(OWN, 2, { captured: [savedTurn(OWN, 'Which synthetic colour?')] })
-    const fresh = join(home.dir, 'fresh.json')
-    writeFileSync(fresh, readFileSync(file))
-    home.hand(OWN, 1, { at: NOW - 1500 * MINUTE })
-    utimesSync(file, new Date(NOW - 1450 * MINUTE), new Date(NOW - 1450 * MINUTE))
-    assert.deepEqual(home.pass({ fault: rename.replace('FRESH', JSON.stringify(fresh)) }), OK)
-    assert.equal(home.ack(OWN)?.seq, 2)
-    assert.deepEqual(home.records('Which synthetic colour?').map(record => record.isUnresolved), [true])
-    assert.equal(readFileSync(file, 'utf8'), readFileSync(fresh, 'utf8'))
-  }))
-}
 
 test('a turn its own block moved past is named and not opened again, and one asked after that block was written is', () => inHome(home => {
   const words = 'Blue or green?'
@@ -386,6 +397,18 @@ test('a turn its own block moved past is named and not opened again, and one ask
   assert.deepEqual(home.pass(), OK)
   assert.deepEqual([open(), home.ack(OWN).recorded], [1, [keyOf(before), keyOf(after)]])
 }))
+
+for (const [what, step, resume] of [['has not started that step', ' ', CODEX], ['belongs to another session with the same short id', 'x', `${CODEX.slice(0, 8)}-9999-4999-8999-999999999999`]]) {
+  test(`a turn whose block ${what} is opened`, () => inHome(home => {
+    const words = 'Blue or green?'
+    const asking = { ...savedTurn(CODEX, words, NOW - 10 * MINUTE), agent: 'codex', id: CODEX.slice(0, 8) }
+    home.write('progress.md', block(`- [${step}] ${words}\n- [~] Go on`, 'working').replace(`resume=${CODEX}`, `resume=${resume}`))
+    home.hand(OWN, 1, { captured: [asking] })
+    assert.deepEqual(home.pass(), OK)
+    assert.deepEqual(home.records(words).filter(record => record.isPresent).map(record => record.isUnresolved), [true])
+    assert.deepEqual(home.ack(OWN).recorded, [keyOf(asking)])
+  }))
+}
 
 test('the pass makes the ledger the pane\'s own order of steps makes from the same inputs', () => inHome(home => {
   // One of each: a block's question answered in its block, one resolved by a press, one answered by a later turn, a saved
@@ -438,23 +461,29 @@ test('a hand-over or a receipt that is not wholly known is not read', () => {
   assert.deepEqual(handover.parseHandover(handover.handoverJson(good)), good)
   const bad = [
     { v: 2 }, { seq: 1.5 }, { at: -1 }, { at: '1' },
-    { captured: {} }, { captured: [{ ...turn, text: null }] }, { captured: [{ ...turn, id: undefined }] }, { captured: [{ ...turn, isQuestion: false }] }, { captured: [{ ...turn, sourceRevisions: ['x'] }] }, { answered: [{ ...answerBy(turn, NOW), event: 'end' }] }, { answered: [{ ...answerBy(turn, NOW), event: ['turn'] }] }, { resolve: { id: 'question:1', text: 'Which?' } }, { resolve: undefined },
+    { captured: {} }, { captured: [{ ...turn, text: null }] }, { captured: [{ ...turn, id: undefined }] }, { captured: [{ ...turn, isQuestion: false }] }, { captured: [{ ...turn, sourceRevisions: ['x'] }] }, { answered: [{ ...answerBy(turn, NOW), event: 'end' }] }, { answered: [{ ...answerBy(turn, NOW), event: ['turn'] }] }, { answered: [{ ...answerBy(turn, NOW), answer: 7 }] }, { captured: Array(201).fill(turn) }, { resolve: { id: 'question:1', text: 'Which?' } }, { resolve: undefined },
     ...['', '..', 'a/b', 'a\\b', '__proto__', 'x'.repeat(200), 'a:b'].map(session => ({ session })),
   ]
   for (const one of bad) assert.equal(handover.parseHandover(JSON.stringify({ ...good, ...one })), null, JSON.stringify(one).slice(0, 80))
   assert.equal(handover.parseHandover(JSON.stringify(good).slice(0, -1)), null)
   assert.equal(handover.parseHandover(JSON.stringify({ ...good, captured: [{ ...turn, fullText: 'x'.repeat(1024 * 1024) }] })), null)
-  // Over the bound a session leaves out its newest turns, never an answer or a press.
-  const small = handover.parseHandover(handover.handoverJson({ ...good, captured: [{ ...turn, at: NOW + 1, fullText: 'x'.repeat(1024 * 1024) }, turn] }))
-  assert.deepEqual(small, good)
+  // A turn there is no room for is left out, never an answer or a press; over 200 turns the oldest go first.
+  const read = captured => handover.parseHandover(handover.handoverJson({ ...good, captured }))
+  for (const at of [NOW - 1, NOW, NOW + 1]) assert.deepEqual(read([{ ...turn, at, fullText: 'x'.repeat(1024 * 1024) }, turn]), good)
+  assert.equal(handover.handoverJson({ ...good, resolve: { ...good.resolve, text: 'x'.repeat(1024 * 1024) } }), null)
+  const many = Array.from({ length: 1000 }, (_, n) => ({ ...turn, at: NOW - n, sourceRevisions: [sha256(String(n))] }))
+  const first = read(many)
+  assert.deepEqual(first.captured, many.slice(-200).reverse())
+  const named = { v: 1, at: NOW, covered: { progress: null, ledger: null, answered: null }, acks: { [OWN]: { seq: 1, outcome: 'ok', resolve: null, recorded: first.captured.map(keyOf) } } }
+  assert.deepEqual(handover.parseReceipt(handover.receiptJson(named)), named, 'the receipt has room to name them all')
 
   const receipt = { v: 1, at: NOW, covered: { progress: { size: 1, mtimeMs: 2.5 }, ledger: null, answered: null }, acks: { [OWN]: { seq: 1, outcome: 'ok', resolve: { id: good.resolve.id, kind: 'changed' }, recorded: ['a'.repeat(64)] } } }
   assert.deepEqual(handover.parseReceipt(handover.receiptJson(receipt)), receipt)
   for (const one of [{ v: 2 }, { covered: null }, { acks: [] }, { acks: { [OWN]: { ...receipt.acks[OWN], outcome: 'done' } } }, { acks: { [OWN]: { ...receipt.acks[OWN], outcome: ['ok'] } } }, { acks: { '../x': receipt.acks[OWN] } }]) assert.equal(handover.parseReceipt(JSON.stringify({ ...receipt, ...one })), null)
   // The newest 32 sessions, and never 64 KB.
-  const many = Object.fromEntries(Array.from({ length: 40 }, (_, n) => [`s${n}`, { ...receipt.acks[OWN], recorded: Array(50).fill('a'.repeat(64)) }]))
-  const text = handover.receiptJson({ ...receipt, acks: many })
+  const sessions = Object.fromEntries(Array.from({ length: 40 }, (_, n) => [`s${n}`, { ...receipt.acks[OWN], recorded: Array(50).fill('a'.repeat(64)) }]))
+  const text = handover.receiptJson({ ...receipt, acks: sessions })
   assert.ok(text.length < 64_000)
   assert.ok(Object.keys(handover.parseReceipt(text).acks).includes('s39'))
-  assert.deepEqual(Object.keys(handover.parseReceipt(handover.receiptJson({ ...receipt, acks: Object.fromEntries(Object.keys(many).map(name => [name, receipt.acks[OWN]])) })).acks), Array.from({ length: 32 }, (_, n) => `s${n + 8}`))
+  assert.deepEqual(Object.keys(handover.parseReceipt(handover.receiptJson({ ...receipt, acks: Object.fromEntries(Object.keys(sessions).map(name => [name, receipt.acks[OWN]])) })).acks), Array.from({ length: 32 }, (_, n) => `s${n + 8}`))
 })

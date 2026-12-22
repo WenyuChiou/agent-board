@@ -10,6 +10,8 @@ export const PASS_LOCK = 'lock'
 export const PASS_RECEIPT = 'receipt.json'
 export const handoverFile = (session: string): string => `in-${session}.json`
 export const HANDOVER_MAX = 1024 * 1024
+// So many turns at once that the receipt has room to name each of them.
+const CAPTURED_MAX = 200
 const [RECEIPT_MAX, RECEIPT_SESSIONS] = [64_000, 32]
 
 // `seq` is another number for each hand-over of a session; the receipt names the one it took. `captured` are the question
@@ -36,7 +38,8 @@ export type QuestionReceipt = {
 export const handedTurnKey = (turn: PendingTurn): string => sha256(JSON.stringify([turn.id, turn.sourceRevisions]))
 
 type Check = (value: unknown) => boolean
-const isOver = (text: string, limit: number): boolean => text.length > limit || new TextEncoder().encode(text).length > limit
+const bytesOf = (text: string): number => new TextEncoder().encode(text).length
+const isOver = (text: string, limit: number): boolean => text.length > limit || bytesOf(text) > limit
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const isText = (value: unknown): value is string => typeof value === 'string'
 const isTime: Check = value => typeof value === 'number' && Number.isFinite(value) && value >= 0
@@ -52,7 +55,7 @@ const isSession: Check = value => isText(value) && /^[A-Za-z0-9][\w.-]{0,127}$/.
 const isAskingTurn: Check = value => isObject(value) && [value.id, value.agent, value.project, value.text].every(isText) && value.isQuestion === true && isTime(value.at)
   && isLeftOutOr(value.sourceAt, isTime) && isLeftOutOr(value.session, isText) && isLeftOutOr(value.sourceRevisions, one => isListOf(one, isHash))
 const isAnswer: Check = value => isObject(value) && [value.agent, value.id].every(isText) && isLeftOutOr(value.session, isText)
-  && (value.event === 'prompt' || value.event === 'turn') && isTime(value.at)
+  && (value.event === 'prompt' || value.event === 'turn') && isTime(value.at) && isLeftOutOr(value.answer, isText)
 const isMark: Check = value => value === null || (isObject(value) && isTime(value.size) && isTime(value.mtimeMs))
 const isAck: Check = value => isObject(value) && isCount(value.seq) && (value.outcome === 'ok' || value.outcome === 'race' || value.outcome === 'fault') && isListOf(value.recorded, isHash)
   && (value.resolve === null || (isObject(value.resolve) && isQuestionId(value.resolve.id) && (value.resolve.kind === 'resolved' || value.resolve.kind === 'changed')))
@@ -67,7 +70,7 @@ const fileOf = (text: string, limit: number): Record<string, unknown> | null => 
 // Null for a file cut short or in any shape this version does not know.
 export const parseHandover = (text: string): QuestionHandover | null => {
   const value = fileOf(text, HANDOVER_MAX)
-  const isKnown = value !== null && isSession(value.session) && isCount(value.seq) && isListOf(value.captured, isAskingTurn) && isListOf(value.answered, isAnswer)
+  const isKnown = value !== null && isSession(value.session) && isCount(value.seq) && isListOf(value.captured, isAskingTurn) && (value.captured as unknown[]).length <= CAPTURED_MAX && isListOf(value.answered, isAnswer)
     && (value.resolve === null || (isObject(value.resolve) && isQuestionId(value.resolve.id) && isText(value.resolve.text)))
   return isKnown ? value as QuestionHandover : null
 }
@@ -78,15 +81,19 @@ export const parseReceipt = (text: string): QuestionReceipt | null => {
   return isKnown ? value as QuestionReceipt : null
 }
 
-// Over the limit it leaves out the newest turns: a session keeps each turn until a receipt names it. An answer or a press is
-// never left out; null when the rest alone is too big.
+// The oldest turns go first, and one there is no room for waits: a session keeps each turn until a receipt names it. An answer
+// or a press is never left out; null when they alone are too big.
 export const handoverJson = (handover: QuestionHandover): string | null => {
-  for (let { captured } = handover; ;) {
-    const text = JSON.stringify({ ...handover, captured })
-    if (!isOver(text, HANDOVER_MAX)) return text
-    if (captured.length === 0) return null
-    captured = captured.filter(turn => captured.some(other => other.at > turn.at))
+  const captured: PendingTurn[] = []
+  let room = HANDOVER_MAX - bytesOf(JSON.stringify({ ...handover, captured }))
+  if (room < 0) return null
+  for (const turn of [...handover.captured].sort((a, b) => a.at - b.at)) {
+    const size = bytesOf(JSON.stringify(turn)) + 1
+    if (captured.length === CAPTURED_MAX || size > room) continue
+    captured.push(turn)
+    room -= size
   }
+  return JSON.stringify({ ...handover, captured })
 }
 // The sessions answered last stay: a later answer goes to the end of `acks`.
 export const receiptJson = (receipt: QuestionReceipt): string => {
