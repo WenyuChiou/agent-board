@@ -2456,6 +2456,63 @@ test('a connector-wired Codex home hands a queued message over at its next turn 
   assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))
 
+// The connector's Antigravity hooks must hand a queued board answer over at the next turn start, as the Codex ones do: the
+// owner's shape-P run showed Queue and Send on the card while the next turn got nothing (#1838, part 7 of #2430).
+test('a connector-wired Antigravity home hands a queued message over at its next turn start', () => fixture(async f => {
+  const session = 'synthetic-agy-connector-session'
+  const text = 'Synthetic connector hand-over text'
+  mkdirSync(join(f.home, '.gemini', 'antigravity'), { recursive: true })
+  f.run(f.request('connect'))
+  const config = join(f.home, '.gemini', 'config', 'hooks.json')
+  const prompt = JSON.parse(readFileSync(config, 'utf8'))['agent-board']?.PreInvocation?.[0]?.command
+  assert.ok(prompt, 'the connector wrote a PreInvocation hook')
+
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'), HERMES_HOME: join(f.home, '.hermes'),
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'antigravity', session, 'IDE', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'antigravity' && one.session === session)
+  const queued = queueMessage(enrolled, { id: 'SYNTHETIC-AGY-1', target: target.id, turn: 'session', text }, 'board', target, now).state
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
+  const status = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8')).messages.find(one => one.id === 'SYNTHETIC-AGY-1').status
+
+  // The hook worker drops the board script's stderr, so this preload notes each deferral the script reports there.
+  const deferrals = join(f.home, 'deferrals.txt')
+  const preload = join(f.home, 'note-deferrals.cjs')
+  writeFileSync(deferrals, '')
+  writeFileSync(preload, `const { appendFileSync } = require('node:fs'), write = process.stderr.write
+process.stderr.write = function (chunk, ...rest) {
+  if (String(chunk) === 'board: mailbox deferred\\n') appendFileSync(${JSON.stringify(deferrals)}, 'deferred\\n')
+  return write.call(this, chunk, ...rest)
+}
+`)
+  env.NODE_OPTIONS = `--require="${preload.replaceAll('\\', '/')}"`
+  const deferred = () => readFileSync(deferrals, 'utf8').split('\n').length - 1
+
+  const transcript = join(f.home, '.gemini', 'antigravity', 'brain', 'synthetic-conversation', '.system_generated', 'logs', 'transcript.jsonl')
+  const call = () => spawnSync(prompt, { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ conversationId: session, hook_event_name: 'PreInvocation', transcriptPath: transcript }) })
+  const handed = result => JSON.parse(result.stdout || '{}').injectSteps?.[0]?.ephemeralMessage?.includes(text) === true
+  // A slow store defers a turn start by design (#902) and leaves the message for the next one. Only a turn start that
+  // says it was deferred may be followed by another: one that skips the message in silence fails here.
+  let result = call()
+  for (let turn = 1; turn < 5 && !handed(result); turn++) {
+    assert.deepEqual([result.status, status(), deferred()], [0, 'queued', turn], `turn start ${turn}: ${result.stdout}\n${result.stderr}`)
+    result = call()
+  }
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(handed(result), `the turn start gives Antigravity the message: ${result.stdout}\n${result.stderr}`)
+  // The print hands it over. The board is told after it, and on a busy computer that can miss its time: the card then reads Unsure.
+  assert.ok(['accepted', 'uncertain'].includes(status()), `the board no longer holds the message for a later turn: ${status()}`)
+}))
+
 // A Codex home the connector wired before this change has the reporter alone on three events. After the upgrade the
 // worker runs first and the reporter still runs after it, so every turn still reaches the inbox and its summary (#1838).
 test('a Codex home the connector wired with the reporter alone keeps it beside the worker after an upgrade, and a turn end still reaches the inbox', () => fixture(async f => {
@@ -2612,10 +2669,8 @@ test('with the connect record missing, a Codex worker command that differs from 
 }))
 
 test('reconnecting a Codex home after a second home connected with another Node replaces its old worker, and removal leaves none', () => fixture(async f => {
-  const other = join(f.home, 'node-b', basename(process.execPath))
-  mkdirSync(dirname(other))
-  // A hard link is a second path to the same program, with nothing new for a virus scanner to read; a copy where the folders are on different drives.
-  try { linkSync(process.execPath, other) } catch { copyFileSync(process.execPath, other) }
+  // Outside the home, as the other Node tests keep theirs: the runner holds a program that just ran, so the home could not be removed (#2127).
+  const other = nodeCopy('reconnect-node-b')
   const homeB = join(f.home, 'codex-b'), configB = join(homeB, 'hooks.json')
   mkdirSync(homeB)
   writeFileSync(configB, JSON.stringify(f.foreign))
