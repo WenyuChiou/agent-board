@@ -1,4 +1,4 @@
-import { statSync, watch as fsWatch } from 'node:fs'
+import { existsSync, statSync, watch as fsWatch } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 
 // What the page server reads on an idle poll, kept while a folder watch says nothing changed (#254).
@@ -103,6 +103,12 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       current = watch(directory, (_event, name) => {
         if (folder.watcher !== current) return
         events += 1
+        // Windows can keep reporting a removed folder until its own watcher is closed (#2675). A name that is
+        // not one of the kept files is the only event that looks; the next check() watches the folder again.
+        if ((name === null || name === undefined || !folder.files.has(String(name))) && !existsSync(directory)) {
+          disarm(folder)
+          return
+        }
         if (name === null || name === undefined) {
           folder.files.clear()
           for (const file of [...turnStamps.keys()]) if (dirname(file) === directory) turnStamps.delete(file)

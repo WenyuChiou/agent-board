@@ -201,6 +201,9 @@ const CJK = /[㐀-鿿]/
 // not a list: null.
 const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
   const run = (before.split(/[：:；;。]/).at(-1) ?? '').trim()
+  // After a colon (not a time such as `10:30`), a comma run of short items is the list itself:
+  // `Pick a layout: A, B or C?` offers A, B and C (#2676).
+  const isAfterColon = /(?<!\d)[:：](?!\d)[^：:；;。]*$/.test(before)
   const isListed = run.includes('、')
   if (!isListed && (CJK.test(run) || !run.includes(','))) return null
   const items = run.split(isListed ? '、' : ',').map(one => one.trim())
@@ -217,7 +220,7 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
     items.shift()
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
-  const isList = isListed || items.length >= 3 || isSerial || isAsked
+  const isList = isListed || items.length >= 3 || isSerial || isAsked || isAfterColon
   // A list-shaped run with a bad entry is refused whole: falling through to the pairing
   // below would salvage a shorter list from the valid remainder (#1500).
   if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS

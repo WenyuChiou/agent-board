@@ -12,7 +12,7 @@
 // calls onRearm so the server takes a fresh read (#2153).
 // A watch can also set up fine and never report (WSL's /mnt/c, some network mounts): probe() stats the two paths,
 // and a change it sees with no event for it, still none WATCH_DEAF_MS later, counts as the watch stopping.
-import { statSync, watch as fsWatch } from 'node:fs'
+import { existsSync, statSync, watch as fsWatch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { basename, dirname, extname } from 'node:path'
 
@@ -92,8 +92,14 @@ export const watchBoard = ({
     for (const one of watchers.splice(0)) { try { one.close() } catch {} }
     inboxWatcher = null
   }
-  const open = (path: string, listener: (name: string | null) => void): FSWatcher => {
+  // `onGone` runs when an event comes and the folder no longer exists: Windows goes on reporting a removed
+  // folder until its watcher is closed (#2675). An event naming `progress.md` itself skips the look.
+  const open = (path: string, listener: (name: string | null) => void, onGone: () => void): FSWatcher => {
     const one = watch(path, (_event, name) => {
+      if ((name === null || name === undefined || String(name) !== progressName) && !existsSync(path)) {
+        onGone()
+        return
+      }
       events += 1
       clearDeaf()
       listener(name === null || name === undefined ? null : String(name))
@@ -106,7 +112,14 @@ export const watchBoard = ({
   const armInbox = (): boolean => {
     if (inboxWatcher !== null || isFailed || isClosed) return true
     try {
-      inboxWatcher = open(inbox, () => onChange())
+      const opened: FSWatcher = open(inbox, () => onChange(), () => {
+        // A closed inbox watch is armed again by the next event of the home folder, once the inbox is back.
+        try { opened.close() } catch {}
+        const index = watchers.indexOf(opened)
+        if (index >= 0) watchers.splice(index, 1)
+        if (inboxWatcher === opened) inboxWatcher = null
+      })
+      inboxWatcher = opened
       return true
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === 'ENOENT'
@@ -128,7 +141,7 @@ export const watchBoard = ({
         }
         if (name === null || name === inboxName) onInboxError()
         onChange()
-      })
+      }, fail)
       if (!armInbox()) {
         closeAll()
         return false

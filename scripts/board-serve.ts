@@ -4,7 +4,7 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -2110,7 +2110,17 @@ export const startServer = (o: ServeOptions): void => {
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch
-          const watcher = watchFn(dirname(o.addressFile), () => {
+          const addressFolder = dirname(o.addressFile)
+          const addressName = basename(o.addressFile)
+          const watcher = watchFn(addressFolder, (_event, name) => {
+            // Windows goes on reporting a removed folder until its watcher is closed (#2675).
+            if ((name === null || name === undefined || String(name) !== addressName) && !existsSync(addressFolder)) {
+              isApprovalWatchLive = false
+              isApprovalFilesDirty = true
+              try { watcher.close() } catch {}
+              if (approvalWatcher === watcher) approvalWatcher = null
+              return
+            }
             isApprovalFilesDirty = true
             // The version record lives here too: another server's answer shows at the next read.
             forgetPending()
