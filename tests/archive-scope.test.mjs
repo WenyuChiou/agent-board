@@ -1671,12 +1671,15 @@ test('#2682: a project that is renamed while the press writes keeps its session 
   } finally { await board.close() }
 })
 
+// The reply of one Codex session that asks, as its hook leaves it in the inbox.
+const askReply = board => {
+  const inbox = join(board.dir, 'progress-inbox'), file = join(inbox, `codex-turn-${NOW - 60_000}-1.json`)
+  mkdirSync(inbox, { recursive: true })
+  return { file, text: JSON.stringify({ session_id: FULL_ID, cwd: '/work/alpha', last_assistant_message: 'Blue or green?' }) }
+}
+const wholeModel = async board => (await board.call('GET', '/api/board?shelves=all')).json().model
+
 test('#2682: a question that is only in the inbox keeps its session, or all of that agent\'s sessions without a full id when none is named', { timeout: 60_000 }, async () => {
-  const ask = board => {
-    const inbox = join(board.dir, 'progress-inbox')
-    mkdirSync(inbox, { recursive: true })
-    writeFileSync(join(inbox, `codex-turn-${NOW - 60_000}-1.json`), JSON.stringify({ session_id: FULL_ID, cwd: '/work/alpha', last_assistant_message: 'Blue or green?' }))
-  }
   const others = `${codexBlock('c3330001', 'Other session', { resume: 'c3330001-2222-4333-8444-555566667777' })}\n${ended('d4440001', 'Other agent').replaceAll('agent=codex', 'agent=grok')}`
   // The board's own id of a Codex session is not the one its card in the inbox has, so the full id has to join them.
   assert.notEqual(blockId('codex', FULL_ID), 'a1110001')
@@ -1686,20 +1689,58 @@ test('#2682: a question that is only in the inbox keeps its session, or all of t
       const fps = printsOf(await stoppedModel(board))
       assert.equal(fps.length, 3)
       // The reply comes after the page's read, so the board has to look at the press.
-      ask(board)
+      const reply = askReply(board)
+      writeFileSync(reply.file, reply.text)
       const pressed = await pressStopped(board, fps)
       assert.equal(pressed.status, 200, pressed.body)
       assert.equal(pressed.json().note, 'Archived 2 tasks. 1 more was not archived: it changed just now.')
       const stayed = await stoppedModel(board)
       assert.deepEqual(stayed.map(row => [row.title, row.canArchive, row.stoppedFp]), [['Asks', true, undefined]], 'the page offers no Archive all for it')
-      const model = (await board.call('GET', '/api/board?shelves=all')).json().model
-      assert.ok(JSON.stringify(model).includes('Blue or green?'), 'the question is still on the board')
+      assert.ok(JSON.stringify(await wholeModel(board)).includes('Blue or green?'), 'the question is still on the board')
+      // The report was taken in and its file is gone; the board still lists the question from its own copy.
+      rmSync(reply.file)
+      assert.equal((await pressStopped(board, fps)).status, 409)
+      assert.deepEqual((await stoppedModel(board)).map(row => [row.title, row.stoppedFp]), [['Asks', undefined]])
+      assert.ok(JSON.stringify(await wholeModel(board)).includes('Blue or green?'), 'the question is still on the board without its file')
       const row = await board.rowOf('Asks')
       const single = await board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
       assert.equal(single.status, 200, single.body)
       assert.ok(!readFileSync(board.path, 'utf8').includes('### Asks'), 'Archive on the row itself still takes it')
     } finally { await board.close() }
   }
+})
+
+test('#2682: a question the person has hidden keeps no session, also with its reply still in the inbox; shown again it does', { timeout: 60_000 }, async () => {
+  for (const isShownAgain of [false, true]) {
+    const board = await startBoard(`# Progress\n\n## alpha\n${codexBlock('a1110001', 'Asked before')}\n`)
+    try {
+      const reply = askReply(board), before = readFileSync(board.path, 'utf8')
+      writeFileSync(reply.file, reply.text)
+      const drawn = await wholeModel(board), ask = [...drawn.asks, ...drawn.reminder ?? [], ...drawn.older ?? []].find(one => one.text === 'Blue or green?')
+      assert.deepEqual(drawn.stopped.map(row => row.stoppedFp), [undefined])
+      assert.equal((await board.call('POST', '/api/act', { key: ask.key, type: 'hide' })).status, 200)
+      const after = await wholeModel(board), fps = printsOf(after.stopped)
+      assert.deepEqual(after.hidden.map(one => one.text), ['Blue or green?'])
+      if (isShownAgain) assert.equal((await board.call('POST', '/api/act', { key: after.hidden[0].key, type: 'unhide' })).status, 200)
+      const pressed = await pressStopped(board, fps)
+      assert.equal(pressed.status, isShownAgain ? 409 : 200, pressed.body)
+      if (!isShownAgain) assert.equal((await undoOf(board, pressed)).status, 200)
+      assert.equal(readFileSync(board.path, 'utf8'), before)
+      assert.equal((await wholeModel(board)).hidden?.length ?? 0, isShownAgain ? 0 : 1)
+    } finally { await board.close() }
+  }
+})
+
+test('#2682: a question that reaches the inbox while the press writes is on the board after it', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${codexBlock('a1110001', 'Goes', { resume: FULL_ID })}\n`, { faults: true })
+  try {
+    const fps = printsOf(await stoppedModel(board)), reply = askReply(board)
+    board.writeAfter(ARCHIVE, reply.text, reply.file)
+    const pressed = await pressStopped(board, fps)
+    assert.equal(pressed.status, 200, pressed.body)
+    assert.ok(existsSync(reply.file), 'the reply came during the press')
+    assert.ok(JSON.stringify(await wholeModel(board)).includes('Blue or green?'))
+  } finally { await board.close() }
 })
 
 test('#2682: a copy of the session that may still work, under another project, does not leave with the one that ended', { timeout: 40_000 }, async () => {
@@ -1712,6 +1753,12 @@ test('#2682: a copy of the session that may still work, under another project, d
     const [left, archive] = readBoth(board)
     assert.ok(left.includes(copy) && !left.includes('Ended copy'), left)
     assert.deepEqual([archive.match(/^### /gm)?.length, archive.includes('Still at work')], [1, false], archive)
+    // The copy was there all along, so another write to the board does not stop Undo.
+    const later = '\n## gamma\n### Came later\n- [ ] Something new\n'
+    writeFileSync(board.path, left + later)
+    assert.equal((await undoOf(board, pressed)).status, 200)
+    const [now] = readBoth(board)
+    assert.ok(now.includes('### Ended copy') && now.includes(copy.trim()) && now.includes(later.trim()), now)
   } finally { await board.close() }
 })
 
@@ -1751,6 +1798,18 @@ test('#2682: Undo after other writes puts each session back at the end of its pr
       assert.ok(archive.includes(entry.trim()) && !archive.includes('### Alpha one') && !archive.includes('### Beta one'), archive)
     } finally { await board.close() }
   }
+})
+
+test('#2682: Undo is refused when the session is on the board again under another short id with the same full id', { timeout: 40_000 }, async () => {
+  const board = await startBoard(`# Progress\n\n## alpha\n${codexBlock('a1110001', 'Left', { resume: FULL_ID })}\n${ended('a1110002', 'Alpha two')}\n`)
+  try {
+    const pressed = await pressStopped(board, printsOf(await stoppedModel(board)))
+    assert.equal(pressed.status, 200, pressed.body)
+    writeFileSync(board.path, `${readFileSync(board.path, 'utf8')}\n## alpha\n${codexBlock('c3330009', 'Back', { state: 'working', resume: FULL_ID })}`)
+    const drawn = readBoth(board), undone = await undoOf(board, pressed)
+    assert.equal(undone.status, 409, undone.body)
+    assert.deepEqual(readBoth(board), drawn, 'a refused Undo writes nothing')
+  } finally { await board.close() }
 })
 
 test('#2682: a board with Windows line endings is the same, byte for byte, after Archive all and Undo', { timeout: 40_000 }, async () => {

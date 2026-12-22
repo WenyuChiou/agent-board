@@ -334,7 +334,8 @@ test('an Archive all with no answer in time says so under the Stopped header and
     const said = board.main.locator('.shelf', { has: page.locator('[data-shelf="stopped"]') }).getByText('did not answer the archive in time', { exact: false })
     await said.waitFor({ state: 'visible', timeout: 10_000 })
     assert.match(await said.textContent(), /Archive all/)
-    assert.ok(await archiveAll.isEnabled())
+    // The button takes a press again (Playwright waits until it is enabled; a trial presses nothing).
+    await archiveAll.click({ trial: true, timeout: 10_000 })
     assert.ok(readFileSync(progress, 'utf8').includes(first), 'the unanswered press archived the task')
     release()
     const undo = board.main.getByRole('button', { name: 'Undo', exact: true })

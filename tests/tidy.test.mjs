@@ -19,6 +19,7 @@ const resolveLocal = (specifier, context, nextResolve) => {
 registerHooks({ resolve: resolveLocal })
 
 const [
+  { askersOf },
   { ownBlocks, previewTidy, currentTidyCandidate, stoppedBlocks },
   { futureTimeKey, parseProgress, STALE_MS },
   { EN },
@@ -29,6 +30,7 @@ const [
   { blockId },
   { blockKey },
 ] = await Promise.all([
+  import('../hooks/board.ts'),
   import('../hooks/tidy.ts'),
   import('../hooks/parse.ts'),
   import('../hooks/strings-en.ts'),
@@ -1357,12 +1359,14 @@ test('Archive all takes only a closed block with one open task and nothing that 
   const takes = {
     'a plain stopped one': one('a1', 'Plain'),
     'one with a line the board does not know': one('a2', 'Noted', { body: `### Noted\nA line of text.\n${OPEN}` }),
+    'one whose context only writes about the mark': one('a3', 'Writes', { body: `### Writes\n> Context: a step with [?] asks\n${OPEN}` }),
   }
   const leaves = {
     'a second task that asks': one('b1', 'Holds', { body: `### Holds\n${OPEN}\n### Mine\n- [?] Publish?` }),
     'a second task that is finished': one('b2', 'Holds done', { body: `### Holds done\n${OPEN}\n### Mine\n- [x] Done` }),
     'a second heading without a step': one('b3', 'Holds a heading', { body: `### Holds a heading\n${OPEN}\n### Mine` }),
     'a step that asks': one('b4', 'Asks', { body: '### Asks\n- [?] Publish?' }),
+    'a step that asks, with a comment in its brackets': one('b9', 'Asks quietly', { body: `### Asks quietly\n${OPEN}\n- [<!--tag-->?] Publish?` }),
     'a finished one': one('b5', 'Finished', { body: '### Finished\n- [x] First step' }),
     'a state of done': one('b6', 'Done', { state: 'done' }),
     'no title': one('b7', '', { body: OPEN }),
@@ -1393,14 +1397,24 @@ test('Archive all leaves a session that may still work: a fresh one and one with
   assert.deepEqual(titlesOf(ahead, { observations: { [key]: now - STALE_MS - HOUR } }), ['T'])
 })
 
-test('Archive all leaves the session a question belongs to, whichever of its two ids the question has (#2682)', () => {
+test('Archive all leaves the session a question belongs to, whichever of its three ids the question card has (#2682)', () => {
   const full = 'f1110001-2222-4333-8444-555566667777', fnv = blockId('codex', full)
   const text = (resume, agent = 'codex') => `# Progress\n\n## A\n${block('f1', agent, 'ended', agoAt(HOUR), `### Asks\n${OPEN}`).replace(' state=', `${resume ? ` resume=${resume}` : ''} state=`)}\n${block('f2', 'codex', 'ended', agoAt(HOUR), `### Without id\n${OPEN}`)}\n${block('f3', 'grok', 'ended', agoAt(HOUR), `### Other agent\n${OPEN}`)}`
-  assert.deepEqual(titlesOf(text(full), { askers: [{ agent: 'codex', session: fnv, isInbox: true }] }), ['Without id', 'Other agent'], 'by the id of the full one')
-  assert.deepEqual(titlesOf(text(full), { askers: [{ agent: 'codex', session: 'f1' }] }), ['Without id', 'Other agent'], 'by the id of the block')
-  assert.deepEqual(titlesOf(text(full), { askers: [{ agent: 'grok', session: 'f1' }] }), ['Asks', 'Without id', 'Other agent'], 'another agent with that id is another session')
-  assert.deepEqual(titlesOf(text(), { askers: [{ agent: 'codex', session: fnv, isInbox: true }] }), ['Other agent'], 'no block names it: any Codex block without a full id may be the one')
-  assert.deepEqual(titlesOf(text(), { askers: [{ agent: 'codex', session: fnv }] }), ['Asks', 'Without id', 'Other agent'], 'an old question of a session that is gone holds nothing')
+  const all = ['Asks', 'Without id', 'Other agent'], card = (session, more = {}) => ({ agent: 'codex', session, where: 'other', ...more })
+  const left = (written, view, late = []) => titlesOf(written, { askers: askersOf({ waiting: [], ...view }, late) })
+  assert.deepEqual(left(text(full), { waiting: [card('f1')] }), ['Without id', 'Other agent'], 'the id of the block')
+  assert.deepEqual(left(text(full), { waiting: [card('f1110001', { nativeSession: full })] }), ['Without id', 'Other agent'], 'the full id, beside the short name a card shows')
+  for (const list of ['waiting', 'reminder', 'older', 'provisional']) assert.deepEqual(left(text(full), { [list]: [card(fnv, { isInbox: true })] }), ['Without id', 'Other agent'], `the id made from the full one, on a card under ${list}`)
+  assert.deepEqual(left(text(full), { waiting: [{ ...card('f1'), agent: 'grok' }] }), all, 'another agent with that id is another session')
+  // An inbox question whose session no block names may be of any block of its agent that lacks the full id.
+  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true })] }), ['Other agent'], 'on a card')
+  assert.deepEqual(left(text(), {}, [{ agent: 'codex', id: fnv, isQuestion: true }]), ['Other agent'], 'or too new for a card')
+  assert.deepEqual(left(text(), {}, [{ agent: 'codex', id: fnv, isQuestion: false }]), all, 'a reply that asks nothing holds nothing')
+  // A question that is hidden, kept from an archived session, left by a block that is gone, or written by hand holds nothing.
+  assert.deepEqual(left(text(), { hidden: [card(fnv, { isInbox: true })] }), all, 'hidden')
+  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true, isKept: true })] }), all, 'kept from an archived session')
+  assert.deepEqual(left(text(), { older: [card('f9')] }), all, 'of a block that is gone')
+  assert.deepEqual(left(text(), { waiting: [{ agent: '', session: '', where: 'manual' }] }), all, 'by hand')
 })
 
 test('the fingerprint of a block changes with its project and with every line of it (#2682)', () => {
