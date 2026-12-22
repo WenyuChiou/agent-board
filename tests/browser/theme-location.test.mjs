@@ -121,3 +121,84 @@ test('a press of Space turns each switch in Settings, shows it, and leaves the f
     }
   })
 })
+
+test('a page whose session ended or moved closes Settings, so the sentence that says what to do shows (#2705)', { timeout: 120_000 }, async () => {
+  await browserFixture('settings-session-lost', async ({ page, progress, startServer }) => {
+    const step = count => writeProgress(progress, `## Synthetic project\n### Synthetic task\n- [ ] Check the ended page ${count}\n`)
+    step(0)
+    const board = new BoardPage(page)
+    const url = await startServer({ language: null })
+    const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
+    const refused = route => route.fulfill({ status: 403, json: {} })
+    const endings = [
+      ['a press the board refuses', /Run agent-board again for a fresh link/, async () => {
+        await page.route(/\/api\/version-check\/switch/, refused)
+        await panel.getByRole('switch', { name: 'Check for new versions', exact: true }).click()
+      }],
+      ['a check for news the board refuses', /Run agent-board again for a fresh link/, async count => {
+        await page.route(/\/api\/board/, refused)
+        step(count)
+      }],
+      // The board's own two answers: a newer tab took over (this one then tries to close itself, which a browser may
+      // refuse), and the board started again.
+      ['a newer tab takes over, and the browser keeps this one', /moved to a newer tab/, async count => {
+        await page.evaluate(() => { window.close = () => { document.documentElement.dataset.closing = 'asked' } })
+        await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true, superseded: true } }))
+        step(count)
+        await page.locator('html[data-closing="asked"]').waitFor({ state: 'attached' })
+      }],
+      ['the board started again', /moved to a newer tab/, async count => {
+        await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true } }))
+        step(count)
+      }],
+      // Close the board is pressed, and Settings opened before the board answers.
+      ['the board was closed', /closed/, async () => {
+        let answer
+        const held = new Promise(resolve => { answer = resolve })
+        await page.route(/\/api\/close/, async route => { await held; await route.fulfill({ json: { ok: true } }) })
+        await page.keyboard.press('Escape')
+        await page.locator('#close:visible').click()
+        await page.locator('[data-settings-toggle]:visible').first().click()
+        await panel.waitFor({ state: 'visible' })
+        answer()
+      }],
+    ]
+    let count = 0
+    for (const [width, height] of [[1280, 800], [375, 700]]) for (const [name, words, end] of endings) {
+      count += 1
+      await page.setViewportSize({ width, height })
+      await board.open(url)
+      await page.locator('[data-settings-toggle]:visible').first().click()
+      await panel.waitFor({ state: 'visible' })
+      await end(count)
+      const line = page.locator('main > p').first()
+      await line.waitFor({ state: 'visible' })
+      assert.match(await line.innerText(), words)
+      assert.equal(await panel.isVisible(), false, `${name}, ${width}px`)
+      const isOnTop = await line.evaluate(element => {
+        const { left, top, height } = element.getBoundingClientRect()
+        return element.contains(document.elementFromPoint(left + 4, top + height / 2))
+      })
+      assert.equal(isOnTop, true, `${name}, ${width}px: nothing covers the sentence`)
+      await page.unrouteAll({ behavior: 'ignoreErrors' })
+    }
+  })
+})
+
+test('closing the board on a wide window keeps an answer that was typed and not sent (#2705)', { timeout: 60_000 }, async () => {
+  await browserFixture('close-keeps-typed-answer', async ({ page, progress, startServer }) => {
+    writeProgress(progress, `## Synthetic project\n<!-- auto session=48490001 agent=claude state=waiting updated=${new Date().toISOString()} -->\n### Synthetic task\n- [?] Retry the synthetic upload?\n  - Yes\n  - No\n<!-- /auto session=48490001 -->\n`)
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await board.open(await startServer({ language: null }))
+    const panel = await board.openQuestion('Retry the synthetic upload?')
+    await board.question('Retry the synthetic upload?').getByRole('button', { name: 'Write your own', exact: true }).click()
+    const typed = panel.getByRole('textbox')
+    await typed.fill('Synthetic words, not sent')
+    await page.route(/\/api\/close/, route => route.fulfill({ json: { ok: true } }))
+    await page.locator('#close:visible').click()
+    await page.locator('main > p').filter({ hasText: /closed/ }).waitFor({ state: 'visible' })
+    assert.equal(await typed.isVisible(), true)
+    assert.equal(await typed.inputValue(), 'Synthetic words, not sent')
+  })
+})
