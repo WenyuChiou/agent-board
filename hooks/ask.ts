@@ -191,15 +191,29 @@ const lastOption = (text: string): string => {
 const CLAUSE_OPENING =
   /^(?:i|we|you|he|she|they|should|shall|can|could|may|might|will|would|do|does|did|is|are|was|were|which|what|how|who|where|when|why|whether|if|once|after|before|since|because|unless|although|though|while|so|then|but|and)\b/i
 const CJK = /[㐀-鿿]/
+// One word that reports a state or answers something leads a choice and is none (`Status: done, merge or wait?`), unless
+// the next word is one too (`Proceed: yes, no or later?`).
+const STATE_WORD = /^(?:done|ready|passed|passing|failed|failing|fixed|finished|completed|merged|deployed|shipped|released|approved|ok|okay|yes|no|sure|thanks)$/i
+// After a colon that opens it, `X, Y or Z` is a list of three when each is one word (`Pick a layout: A, B or C?`, #2676).
+// More words before the comma can be a lead-in (`Status: tests pass, merge or wait?`) that nothing tells from an option,
+// and Chinese has no spaces to count words by, so those read as before. A colon with no space after it is one inside a
+// time, a link, a folder or a name (`10:30`, `https://`, `C:\app`, `node:20`), unless only numbers follow a word
+// (`count:3, 5 or 7`). A comma inside a number (`1,000 or 2,000`) parts nothing.
+const isShortList = (before: string, items: readonly string[], last: string): boolean => {
+  const options = [...items, last]
+  if (options.length !== 3 || options.some(one => /\s/.test(one) || CJK.test(one))) return false
+  if (STATE_WORD.test(items[0] ?? '') && !STATE_WORD.test(items[1] ?? '') || /\d,\d{3}(?!\d)[^：:；;。]*$/.test(before)) return false
+  return /(?:：|:\s)[^：:；;。]*$/.test(before) || options.every(one => /^\d+$/.test(one)) && /\D:[^：:；;。]*$/.test(before)
+}
 // `Small, medium, large or huge?` and `A、B 還是 C？` list every option before the last one
 // (#1111). The list is the run after the last colon or full stop: items split at `、`, or at
 // commas in a text with no Chinese (where a comma joins clauses). Short words opening a
 // question (`Which size, small, medium or large?`) lead it and are dropped. A comma also
 // follows a lead-in (`Great, ship or hold?`, `Tests pass, merge now or wait?`), so a comma
 // run is a list only with three items before `or`, a comma before `or`, or a question that
-// opens it. Anything else, such as a clause (`A first, or B?`, `先開旗標，還是全部開？`), is
-// not a list: null.
-const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
+// opens it, or a colon before three one-word options (`isShortList`). Anything else, such as a
+// clause (`A first, or B?`, `先開旗標，還是全部開？`), is not a list: null.
+const listBefore = (before: string, last: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
   const run = (before.split(/[：:；;。]/).at(-1) ?? '').trim()
   const isListed = run.includes('、')
   if (!isListed && (CJK.test(run) || !run.includes(','))) return null
@@ -217,7 +231,7 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
     items.shift()
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
-  const isList = isListed || items.length >= 3 || isSerial || isAsked
+  const isList = isListed || items.length >= 3 || isSerial || isAsked || isShortList(before, items, last)
   // A list-shaped run with a bad entry is refused whole: falling through to the pairing
   // below would salvage a shorter list from the valid remainder (#1500).
   if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS
@@ -247,7 +261,7 @@ const optionsOf = (text: string): string[] => {
     if (isOneClause && !isPermission && isShort && isSingle && isEarlier) return options
   }
   if (match === null) return []
-  const listed = listBefore(match[1] ?? '')
+  const listed = listBefore(match[1] ?? '', lastOption(match[2] ?? ''))
   if (listed === UNCLEAR_AMOUNTS) return UNCLEAR_AMOUNTS
   if (listed !== null) return [...listed, lastOption(match[2] ?? '')].filter(one => one !== '')
   const clauses = (match[1] ?? '')
