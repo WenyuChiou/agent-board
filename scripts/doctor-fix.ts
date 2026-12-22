@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path'
 import { redact } from '../hooks/redact'
 import { sharedLock } from '../hooks/history'
 import { isSharedLockStuck, LOCAL_LOCK_STALE_MS } from '../hooks/lock-state'
-import { withLocalLock, withRightToGate } from './local-lock'
+import { gateGuardOf, withLocalLock } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
 import { isQuestionProof, questionProofJson, questionProofOf } from '../hooks/questions'
 import { diagnose, doctorOutput, lockState } from './doctor'
@@ -56,25 +56,23 @@ const statIfPresent = (file: string) => lstatSync(file, { throwIfNoEntry: false 
 const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, test?: DoctorTest): Outcome => {
   const { file, code } = target
   const shared = code === 'LOCK_STUCK'
-  // The board's reclaimer uses the same gate, and an abandoned gate moves under the same right a writer clears it with
-  // (#2256). Other doctor moves take a per-file lock so a second doctor cannot rename a replacement acquired after the
-  // first move.
+  // The board's reclaimer uses the same gate. Other doctor moves take a per-file
+  // lock so a second doctor cannot rename a replacement acquired after the first move.
+  // A writer clears an abandoned recovery gate under that lock too (#2256).
   // A proof moves under the question files lock, which the command line writers and pruners of those files hold; the pane
   // does not, and may write the same whole proof meanwhile, which loses nothing (#2625).
   const isProof = code === 'QUESTION_PROOF_TORN'
-  const guard = shared ? `${file}.recover` : isProof ? questionFilesLockPath(c.progress) : join(dirname(file), `.${basename(file)}.doctor-lock`)
+  const guard = shared ? `${file}.recover` : isProof ? questionFilesLockPath(c.progress) : gateGuardOf(file)
   let moved: string | undefined
   const check = () => repairState(c, target)
   try {
     test?.('before-move', file)
     const state = check()
     if (state !== null) return { status: state }
-    const move = (isSame = () => true): Outcome => {
-      // A writer may have cleared the gate and left another one since: the one doctor found is gone then.
-      const look = () => check() ?? (isSame() ? null : 'gone')
+    return withLocalLock<Outcome>(guard, () => {
       for (let suffix = 1; ; suffix += 1) {
         const aside = `${file}.doctor-${time}${suffix === 1 ? '' : `-${suffix}`}.aside`
-        const state = look()
+        const state = check()
         if (state !== null) return { status: state }
         // Reserve the name exclusively. renameSync may replace a destination;
         // it must only replace the empty file created by this attempt.
@@ -87,7 +85,7 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
         try {
           closeSync(fd)
           test?.('move', file)
-          const latest = look()
+          const latest = check()
           if (latest !== null) return { status: latest }
           if (isProof) {
             // The name says what the proof proves, so the damaged copy is kept beside it and the proof is written whole:
@@ -114,9 +112,7 @@ const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, tes
           if (moved === undefined) unlinkSync(aside)
         }
       }
-    }
-    if (code === 'RECOVERY_GATE_STUCK') return withRightToGate<Outcome>(file, move)
-    return withLocalLock<Outcome>(guard, () => move(), isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared })
+    }, isProof ? { waitMs: 1000, reclaimGone: true } : { isRecoveryDisabled: shared })
   } catch (error) {
     const state = moved === undefined ? check() : null
     if (errorCode(error) === 'ENOENT' && state === 'gone' || error instanceof Error && error.message === 'LOCK_BUSY' && state !== null) return { status: state }
