@@ -191,20 +191,20 @@ const lastOption = (text: string): string => {
 const CLAUSE_OPENING =
   /^(?:i|we|you|he|she|they|should|shall|can|could|may|might|will|would|do|does|did|is|are|was|were|which|what|how|who|where|when|why|whether|if|once|after|before|since|because|unless|although|though|while|so|then|but|and)\b/i
 const CJK = /[㐀-鿿]/
-// `X, Y or Z` after a colon is a list of three when each is one word and the whole sentence before the colon is a short
-// request to pick (`Pick a layout: A, B or C?`, `Which color: red, blue or green?`, `選一個版面：…`, #2676), or when they
-// are `A, B or C`. After any other words the first part can be a lead-in (`CI: pending, merge or wait?`), which nothing
-// tells from an option, so the forms read here are these few, and any other sentence reads as it did before them. They
-// hold no number (`Pick a slot after 10：30, noon or night?`) and no quote (`I ran “Go!” which returned: …`).
+// `Pick a layout: A, B or C?`, `Which color: red, blue or green?`, `選一個版面：…` (#2676): a short request to pick, a colon
+// and three options of one word each, with nothing before and nothing after. After any other words the first part can be a
+// lead-in (`CI: pending, merge or wait?`), which nothing tells from an option, so only these few forms are read here, and
+// any other text reads as it did before them. `A, B or C` is a list after any words. Each part between two ` — ` is read
+// alone, with no `#` in front of the text: a board that reads the file has them so (`splitStepText`, `oneLine`), and every
+// board gives the same buttons.
+const SHORT_LIST = /^(.*?) ?(?:: |： ?)([^\s,:：;；。]+), ([^\s,:：;；。]+) ?(?:還是|还是|或是|\bor\b) ?([^\s,?？]+?) ?[呢嗎吗吧]? ?[?？]$/iu
 const PICK_REQUEST =
-  /(?:^|[.!?]\s+|[。！？\n]\s*)(?:(?:please\s+)?(?:pick|choose|select)\s+(?:one|an?|the|your)(?:\s+\p{L}+){0,2}|which\s+\p{L}+|[請请]?[選选挑][擇择]?一\p{Script=Han}{0,6}|哪\p{Script=Han}{1,6})$/iu
-const isShortList = (before: string, last: string): boolean => {
-  const list = /^(.*)(?::\s+|：\s*)([^\s,:：;；。]+),\s+([^\s,:：;；。]+)$/s.exec(before.trim())
-  if (list === null) return false
-  const options = [list[2] ?? '', list[3] ?? '', last]
-  if (options.join().toUpperCase() === 'A,B,C') return true
-  const asked = list[1] ?? ''
-  return PICK_REQUEST.test(asked) && !/["“”「」『』«»]/.test(asked) && options.every(one => /^[^\s,]+$/.test(one) && !CJK.test(one))
+  /^(?:(?:[Pp]lease )?(?:[Pp]ick|[Cc]hoose|[Ss]elect) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+|[請请]?[選选挑][擇择]?一\p{Script=Han}{0,6}|哪\p{Script=Han}{1,6})$/u
+const shortList = (part: string): string[] | null => {
+  const alone = questionWords(part).replace(/\s+/g, ' ')
+  const [, asked = '', ...options] = SHORT_LIST.exec(alone) ?? []
+  const isRead = options.join().toUpperCase() === 'A,B,C' || (PICK_REQUEST.test(asked) && !options.some(one => CJK.test(one)))
+  return isRead ? options : null
 }
 // `Small, medium, large or huge?` and `A、B 還是 C？` list every option before the last one
 // (#1111). The list is the run after the last colon or full stop: items split at `、`, or at
@@ -212,14 +212,13 @@ const isShortList = (before: string, last: string): boolean => {
 // question (`Which size, small, medium or large?`) lead it and are dropped. A comma also
 // follows a lead-in (`Great, ship or hold?`, `Tests pass, merge now or wait?`), so a comma
 // run is a list only with three items before `or`, a comma before `or`, or a question that
-// opens it, or a pick asked for before a colon (`isShortList`). Anything else, such as a
-// clause (`A first, or B?`, `先開旗標，還是全部開？`), is not a list: null.
-const listBefore = (before: string, last: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
+// opens it. Anything else, such as a clause (`A first, or B?`, `先開旗標，還是全部開？`), is
+// not a list: null.
+const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
   const run = (before.split(/[：:；;。]/).at(-1) ?? '').trim()
   const isListed = run.includes('、')
   if (!isListed && (CJK.test(run) || !run.includes(','))) return null
   const items = run.split(isListed ? '、' : ',').map(one => one.trim())
-  if (isShortList(before, last)) return items
   const isSerial = items.at(-1) === ''
   if (isSerial) items.pop()
   const first = firstOption(items[0] ?? '')
@@ -263,7 +262,10 @@ const optionsOf = (text: string): string[] => {
     if (isOneClause && !isPermission && isShort && isSingle && isEarlier) return options
   }
   if (match === null) return []
-  const listed = listBefore(match[1] ?? '', lastOption(match[2] ?? ''))
+  // Only the choice found first is read as a short list, so an earlier question keeps its own options.
+  const short = text.includes(',') ? text.replace(/^#+\s*/, '').split(/\s—\s/).map(shortList).find(list => list !== null) : undefined
+  if (short != null && lastOption(match[2] ?? '') === short[2] && (match[1] ?? '').endsWith(`, ${short[1]}`)) return short
+  const listed = listBefore(match[1] ?? '')
   if (listed === UNCLEAR_AMOUNTS) return UNCLEAR_AMOUNTS
   if (listed !== null) return [...listed, lastOption(match[2] ?? '')].filter(one => one !== '')
   const clauses = (match[1] ?? '')

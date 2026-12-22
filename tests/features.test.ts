@@ -1262,17 +1262,22 @@ test('a pick asked for before a colon offers all three one-word options, with no
     ['Layout: A, B or C?', ['A', 'B', 'C']],
     ['Which one: x, y or z?', ['x', 'y', 'z']],
     ['Which layout: red, blue or green?', ['red', 'blue', 'green']],
-    ['Tests pass. Please choose one: merge, rebase or wait?', ['merge', 'rebase', 'wait']],
+    ['Please choose one: merge, rebase or wait?', ['merge', 'rebase', 'wait']],
     ['Pick a count: 3, 5 or 7?', ['3', '5', '7']],
     // An option may be a word that opens a clause elsewhere.
     ['Pick a month: April, May or June?', ['April', 'May', 'June']],
     ['Pick a mode: always, once or never?', ['always', 'once', 'never']],
     ['選一個版面：red, blue 還是 green？', ['red', 'blue', 'green']],
-    ['测试通过。请选择一种：merge, rebase 还是 wait？', ['merge', 'rebase', 'wait']],
+    ['请选择一种：merge, rebase 还是 wait？', ['merge', 'rebase', 'wait']],
     ['哪個版面：red, blue 還是 green？', ['red', 'blue', 'green']],
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
-    expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
+    // A board that reads the file splits the words at ` — `; the pane can have them whole. Both offer the same.
+    for (const [first, second] of [['Pick the theme', question], [question, 'the site needs it']] as const) {
+      expect(askOf(first, second, { guessed: guessBinding('', first, second) })).toMatchObject({ kind: 'choose', options: [...options] })
+      const whole = `${first} — ${second}`
+      expect(askOf(whole, '', { guessed: guessBinding('', whole, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    }
   }
 })
 
@@ -1290,6 +1295,13 @@ test('after a colon, a lead-in before the comma is still not an option, and an u
     // A word that asks for a pick elsewhere, in a sentence that does not: a clause, a status, a heading.
     ['I ran “Go!” which returned: timeout, retry or cancel?', ['retry', 'cancel']],
     ['It said “Go! Pick one: timeout, retry or cancel?', ['retry', 'cancel']],
+    ["It said 'Go! Pick one: timeout, retry or cancel?'", ['retry', 'cancel']],
+    ['It said ‘Go! Pick one: timeout, retry or cancel?’', ['retry', 'cancel']],
+    ['I ran “Go!” — which returned: timeout, retry or cancel?', ['retry', 'cancel']],
+    // A sentence before the request, or words after it: it reads as before.
+    ['Pick one: merge, rebase or wait? I would wait.', ['rebase', 'wait']],
+    ['Tests pass. Pick one: merge, rebase or wait?', ['rebase', 'wait']],
+    ['测试通过。请选择一种：merge, rebase 还是 wait？', ['rebase', 'wait']],
     ['Select failed: timeout, retry or cancel?', ['retry', 'cancel']],
     ['Pick option 2: x, y or z?', ['y', 'z']],
     ['Which build failed: pending, retry or cancel?', ['retry', 'cancel']],
@@ -1314,6 +1326,7 @@ test('after a colon, a lead-in before the comma is still not an option, and an u
     ['Great, ship or hold?', ['ship', 'hold']],
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Next', question, { guessed: guessBinding('', 'Next', question) })).toMatchObject({ kind: 'choose', options: [...options] })
   }
   for (const question of ['Choose a size: 1,000 or 2,000?', 'Choose a price in euros: 1,50 or 2,50?', 'Pick a wait: 1 day, 12 hours or 2 days?']) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'reply', options: [] })
