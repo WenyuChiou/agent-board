@@ -14433,9 +14433,15 @@ test('a page send refused with 503 BOARD_STOPPING shows the copy-first note and 
       await page.flush()
       assert.equal(page.requests.length, 1, `${kind} one POST, no retry`)
       assert.ok(page.text().includes(s.messagesStopping), `${kind} shows the note: ${page.text()}`)
-      await page.redraw(modelOf(view))
+      assert.deepEqual(await page.runTimers('retrySend'), [], `${kind} has no retry waiting`)
+      // The page redraws only when the board's answer changed, so the next one names another version.
+      const next = structuredClone(modelOf(view)), boxOf = () => page.inputs(page.cards().find(one => page.inputs(one).length))[0], typedIn = boxOf()
+      next.view.versions = { ...next.view.versions, package: '99.0.0' }
+      await page.redraw(next)
+      assert.notEqual(boxOf(), typedIn, `${kind} was redrawn with a new box`)
       assert.ok(page.text().includes(s.messagesStopping), `${kind} keeps the note after a redraw`)
-      assert.equal(page.inputs(page.cards().find(one => page.inputs(one).length))[0].value, words, `${kind} keeps the words`)
+      assert.equal(boxOf().value, words, `${kind} keeps the words`)
+      assert.deepEqual(await page.runTimers('retrySend'), [], `${kind} has no retry waiting after the redraw`)
       assert.equal(page.requests.length, 1, `${kind} no retry after the redraw`)
     }
   }
