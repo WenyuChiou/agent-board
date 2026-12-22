@@ -1011,11 +1011,18 @@ test('a board script killed or failing after it printed a hand-over leaves the c
 
 test('a board script that outlives the worker deadline after printing a hand-over is queued and its claim is not accepted', async () => mailboxFixture(async f => {
   f.seed('codex')
-  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline: () => Date.now() + 6000, preload: `if (isScript) onceClaimed(() => process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)))` })
+  // What the hook log held when the message was claimed: a first run that found the store busy may have queued its own event.
+  const log = JSON.stringify(join(f.home, '.agent-board', 'hook-errors.log'))
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline: () => Date.now() + 6000, preload: `if (isScript) onceClaimed(() => {
+  fs.writeFileSync(probe, fs.existsSync(${log}) ? fs.readFileSync(${log}, 'utf8') : '')
+  process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000))
+})` })
   assert.equal(result.status, 0, result.stderr)
   assert.ok(!result.stdout.includes('Synthetic mailbox payload'))
   assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status), f.state().messages[0].status)
-  assert.match(hookErrors(f), /REPORTER_QUEUED/)
+  const before = readFileSync(hookProbe(f), 'utf8'), after = hookErrors(f)
+  assert.ok(after.startsWith(before), after)
+  assert.match(after.slice(before.length), /REPORTER_QUEUED/, 'the run that claimed the message queued its event')
   // The queued copy and the next hook hand nothing out again.
   const next = workerHook(f, 'codex', 'UserPromptSubmit')
   assert.equal(next.status, 0, next.stderr)
