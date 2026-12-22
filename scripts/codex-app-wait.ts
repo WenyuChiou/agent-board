@@ -16,11 +16,13 @@ type Wait = WaitInput & { page: string; ref: string; until: number; drawBy: numb
 
 // The HTTP response is the hook's lease. Only the page that was visible at Stop can start the wait by drawing its card.
 // `take` claims an answer to the bound question that the board saved before the bind, or returns undefined.
+// `opened` hears each wait before its bind.
 export const createCodexAppWait = (
   spend: (one: Wait, question: string, now: number) => boolean,
   giveBack: (one: Wait, now: number) => void,
   changed: () => void = () => {},
   take: (one: Wait, question: string, now: number) => Message | undefined = () => undefined,
+  opened: (one: Wait, now: number) => void = () => {},
 ) => {
   const waits = new Map<string, Wait>()
   const returning = new Set<Wait>()
@@ -96,7 +98,7 @@ export const createCodexAppWait = (
       if (!page || page.visibleSince === null || page.visibleSince > input.started || now - page.seen > PAGE_MS || waits.has(input.session) || now >= input.started + CODEX_APP_WAIT_MS) return null
       const one: Wait = { ...input, page: page.id, ref: randomBytes(6).toString('hex'), until: input.started + CODEX_APP_WAIT_MS, drawBy: now + DRAW_MS, sink }
       waits.set(one.session, one)
-      try { bind(one, now) } catch (error) { close(one, now); throw error }
+      try { opened(one, now); bind(one, now) } catch (error) { close(one, now); throw error }
       if (waits.get(one.session) !== one) return null
       changed()
       return one

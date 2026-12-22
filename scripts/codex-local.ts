@@ -1726,8 +1726,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const record = object(JSON.parse(saved))
       return (entry.at ?? Date.parse(entry.now)) < (typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)))
     }
-    // Only hooks have the 2.4 s cap to stay within their 3 s timeout.
-    const retryDeadline = mode === '--codex-report' || isRecovery ? performance.now() + 1800 : Math.min(performance.now() + 1800, 2400)
+    // Only hooks have the 2.4 s cap to stay within their 3 s timeout. A Codex Stop that may hold the app wait has 610 s, and
+    // finding the app can take 8 s of it (#1840): capped, it would queue its question and the page would have no card to answer.
+    const isLongStop = isLiveHook && agent === 'codex' && canHoldAppWait(hookDeadline, started)
+    const retryDeadline = mode === '--codex-report' || isRecovery || isLongStop ? performance.now() + 1800 : Math.min(performance.now() + 1800, 2400)
     const inheritedDeadline = performance.now() + (hookDeadline - Date.now())
     // Stop 200 ms before the inherited deadline, when the hook worker kills this process:
     // a process killed while holding the board lock blocks every hook until the lock goes stale.

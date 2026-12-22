@@ -422,6 +422,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // Put first only so the claim picks it; the store keeps the answer where it was.
     save({ ...claimed.state, messages: state.messages.map(message => message.id === taken.id ? taken : message) }, now)
     return taken
+  }, (one, now) => {
+    // A busy computer can lose a prompt hook's take, so the mailbox may still name an earlier turn (#1840). Each take renews
+    // the mailbox for STALE_MS: one last renewed before this Stop started names no newer turn, so this Stop names its own.
+    const box = codexBox(one.session)
+    if (box?.hostTurn === undefined || box.hostTurn === one.hostTurn || box.expires - STALE_MS >= one.started) return
+    save({ ...state, mailboxes: state.mailboxes!.map(other => other === box ? { ...box, hostTurn: one.hostTurn } : other) }, now)
   })
   // A store that cannot be read gives its lock back, so fixing the file is all a retry needs.
   try {
