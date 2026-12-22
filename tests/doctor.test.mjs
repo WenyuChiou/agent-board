@@ -1070,6 +1070,17 @@ test('--fix and a writer that meet at an abandoned recovery gate: the writer cle
   assert.deepEqual(meetAt('move'), { said: 'LOCK_BUSY', statuses: ['LOCK_STUCK moved', 'RECOVERY_GATE_STUCK moved'], moved: [1, 1], left: [] })
 })
 
+// A writer never clears a half-written guard (its owner may only be slow), so doctor must still get past an old one (#2256).
+test('--fix moves an abandoned recovery gate although a crash left the guard for that move half written (#2256)', t => {
+  const f = fixture(t)
+  const gate = f.lock + '.recover'
+  const guard = join(dirname(gate), `.${basename(gate)}.doctor-lock`)
+  for (const [file, text] of [[gate, owner(DEAD_PID)], [f.lock, owner(DEAD_PID)], [guard, '']]) expired(file, text)
+  const { repairs } = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(repairs.results.map(entry => `${entry.code} ${entry.status}`).sort(), ['LOCK_STUCK moved', 'RECOVERY_GATE_STUCK moved'])
+  assert.deepEqual([gate, f.lock, guard].filter(existsSync), [])
+})
+
 test('--fix leaves a recovery gate whose owner is alive', t => {
   const f = fixture(t)
   expired(f.lock + '.recover', owner(process.pid))
