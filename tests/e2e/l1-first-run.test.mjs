@@ -8,8 +8,8 @@ import { inspectSurfaces, terminal, seenPageWithin, serve, run, openBoardView } 
 import { noMachineIds } from './lib/expect.mjs'
 import { PANE_MS, PAGE_EVENT_MS, PAGE_EVENT_SAMPLES, PAGE_MS } from './lib/budget.mjs'
 
-// The page's empty board: the agents that report here and what to do next, in place of the sections.
-const EMPTY_PAGE = /Your board is ready[\s\S]*Start a new session in an agent you set up; its work shows here/
+// The page's empty board: the AIs found on this computer and what to do next, in place of the sections (#2681).
+const EMPTY_PAGE = /Your board is ready[\s\S]*Set up an AI on this computer; its work shows here/
 
 describe('L1 first run', () => {
   test('L1 first run: an empty board says how to connect the first agent', async () => {
@@ -20,8 +20,9 @@ describe('L1 first run', () => {
       for (const surface of ['terminal', 'watch', 'chat', 'page', 'print']) {
         // The page has no Needs you section yet: its empty board is the "Your board is ready" card.
         assert.match(screens[surface], surface === 'page' ? EMPTY_PAGE : /Nothing needs you|No work in progress/, surface)
-        // The watch frame wraps the command onto the next row: match the words, not the rows.
-        assert.match(screens[surface].replace(/\s+/g, ' '), /\b(?:connect|set up|install)\b.*(?:agent|setup-agent)|setup-agent.*--apply/i, surface)
+        // The page gives each AI it found a Set up button, the others a command. The watch frame wraps the command
+        // onto the next row: match the words, not the rows.
+        assert.match(screens[surface].replace(/\s+/g, ' '), surface === 'page' ? /Codex Not set up Set up/ : /\b(?:connect|set up|install)\b.*(?:agent|setup-agent)|setup-agent.*--apply/i, surface)
       }
     } finally { await world.close() }
   })

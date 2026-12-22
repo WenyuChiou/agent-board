@@ -1359,6 +1359,8 @@ export const EN: Strings = {
   pgDoneWeek: (n: number): string => `${n} this week`,
   pgChipEmpty: 'No work yet',
   pgStartIn: (agent: string): string => `Start a new ${agent} session; its work shows here.`,
+  pgConnectHere: 'Set up an AI on this computer; its work shows here.',
+  pgNoAgents: 'No AI found on this computer. Once you install one, connect it with npx @wenyuchiou/agent-board setup.',
   pgStartAny: 'Start a new session in an agent you set up; its work shows here. Connect an agent with npx @wenyuchiou/agent-board setup.',
   pgConnect: 'Connect an agent: npx @wenyuchiou/agent-board setup',
   pgConnected: 'connected',

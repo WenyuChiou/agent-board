@@ -577,9 +577,11 @@ const settingsDom =(isLan, answer, words = EN) => {
   for (const [tag, id] of [['button', 'settings-close'], ['select', 'settings-lang'], ['div', 'settings-notifications'], ['ul', 'settings-agent-list'], ['p', 'settings-result']]) make(tag, id, panel)
   make('button', 'settings-notify', nodes.get('settings-notifications'))
   if (!isLan) {
-    const confirm = make('div', 'settings-agent-confirm', panel)
+    const ask = make('div', 'settings-agent-ask', panel)
+    make('p', 'settings-agent-question', ask)
+    const confirm = make('div', 'settings-agent-confirm', ask)
     confirm.hidden = true
-    for (const [tag, id] of [['p', 'settings-agent-question'], ['button', 'settings-agent-yes'], ['button', 'settings-agent-cancel']]) make(tag, id, confirm)
+    for (const id of ['settings-agent-yes', 'settings-agent-cancel']) make('button', id, confirm)
   }
   make('div', 'shell')
   make('button', 'settings-toggle')
@@ -626,7 +628,7 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   button.click()
   await dom.settle()
   assert.equal(dom.node('settings-agent-confirm').hidden, false)
-  assert.equal(dom.active(), dom.node('settings-agent-yes'))
+  assert.equal(dom.active(), dom.node('settings-agent-ask'))
   assert.match(dom.node('settings-agent-question').textContent, /7 files/)
   assert.ok(dom.requests.every(one => one.body === undefined))
   dom.node('settings-agent-cancel').click()
