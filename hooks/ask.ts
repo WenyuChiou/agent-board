@@ -297,17 +297,19 @@ const wholeList = (list: readonly string[]): string[] | null => {
 
 // `Pick a layout: A, B or C?` and `Which color: red, blue or green?` (#2676). Before a comma the first part can be a lead-in
 // (`CI: pending, merge or wait?`), and nothing in the words tells it from an option. So the question has to be this one form
-// from its first word to its last: a short request to pick, a colon and three options of one word each.
+// from its first word to its last: a short request to pick, a colon and three options of one word each, no `say` among them.
 const PICK_LINE =
-  /^(?:(?:Pick|Choose|Select|Please (?:pick|choose|select)) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+): (\p{L}[\p{L}\p{N}]*), (\p{L}[\p{L}\p{N}]*) or (\p{L}[\p{L}\p{N}]*)\?$/u
+  /^(?:(?:Pick|Choose|Select|Please (?:pick|choose|select)) (?:one|an?|the|your)(?: \p{L}+){0,2}|Which \p{L}+): (?!(?:say|like|maybe|perhaps|either|ideally|preferably),)(\p{L}[\p{L}\p{N}]*), (\p{L}[\p{L}\p{N}]*) or (\p{L}[\p{L}\p{N}]*)\?$/u
 // The pane holds the words as the agent wrote them, every other board holds the block's line split at its first ` — `. So
-// that line is read here, whoever asks, and all boards see the same words. Each reading of a block takes one more run of `#`
-// from the front of a part, so all of them go, and a dash with no note left behind it. Only the one part with options is
-// read, and only when it gives exactly the last two without this: any other text keeps the options it had.
+// that line is read here, whoever asks, and all boards see the same words. Each reading of a block takes more `#` and dashes
+// from the ends of a part, so all of them go. A question carried in a step's note (`stampGuessed`) comes as both parts. Only
+// the one part with options is read, and only when it gives exactly the last two without this: any other text keeps the
+// options it had.
 const pickedOptions = (subject: string, note: string): string[] | null => {
-  const bare = (text: string): string => text.replace(/^[#\s]+/, '')
-  const held = splitStepText(bare(cutLine(stepLine(subject, note)).text.trim().replace(/ —$/, '')))
-  const parts = [held.text, bare(held.note)] as const
+  if (![subject, note].some(one => one.includes(':') && /which|pick|choose|select/i.test(one))) return null
+  const bare = (text: string): string => text.replace(/^[#\s—]+/, '').replace(/[\s—]+$/, '')
+  const held = splitStepText(bare(cutLine(stepLine(subject, note === subject ? '' : note)).text))
+  const parts = [questionWords(bare(held.text)), questionWords(bare(held.note))] as const
   const asking = parts.filter(one => optionsOf(one).length > 0)
   const options = asking.length === 1 ? PICK_LINE.exec(asking[0] ?? '')?.slice(1) : undefined
   if (options === undefined || new Set(options.map(one => one.toLowerCase())).size < 3) return null

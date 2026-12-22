@@ -7,7 +7,7 @@ const loader = registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context)
 } })
 const { askOf, guessBinding } = await import('../hooks/ask.ts')
-const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, markAnswered, questionToken } = await import('../hooks/mirror.ts')
+const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, markAnswered, questionToken, stampGuessed } = await import('../hooks/mirror.ts')
 const { answerTurns, applyDigest, applyLateDigest, clearAsked, lastQuestion, markAsked, parseDigest, withReplyQuestion } = await import('../hooks/digest.ts')
 const { emptyQuestions, observeQuestions, resolveQuestion } = await import('../hooks/questions.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
@@ -1089,4 +1089,20 @@ test('a short list after a colon gives the same buttons on every board, wherever
     }
   }
   assert.ok(threes > 1000, String(threes))
+})
+
+test('a short list after a colon keeps its three buttons when it is carried in a note, and a note or a lead-in that says something else still decides (#2676)', () => {
+  const asked = 'Pick a layout: A, B or C?'
+  const step = { id: '1', subject: 'Set layout', status: 'in_progress', activeForm: '', waiting: 'you', why: asked, ask: null, options: [], blocked: null, blockedBy: [], command: null, link: null, questionRevision: '1' }
+  assert.deepEqual(stampGuessed({ ...step, carried: true }).guessed?.options, ['A', 'B', 'C'])
+  // The step's own list is never offered for the question carried in its note.
+  assert.deepEqual(stampGuessed({ ...step, subject: asked, why: 'Anything else?', carried: true }).guessed?.options, [])
+  const read = (subject, note) => { const { kind, options } = askOf(subject, note, { guessed: guessBinding('', subject, note) }); return [kind, options] }
+  for (const note of ['(Can I use B?)', '(Check the preview)']) assert.deepEqual(read(asked, note), read('Set layout', note), note)
+  assert.deepEqual(read('Which color: say, red or blue?', ''), ['choose', ['red', 'blue']])
+  for (const note of ['#', '# # —', '# # # —', '— —']) {
+    const once = splitStepText(stepWords({ subject: asked, why: note, status: 'waiting', blocked: null }).trim())
+    const twice = splitStepText(stepWords({ subject: once.text, why: once.note, status: 'waiting', blocked: null }).trim())
+    assert.deepEqual([read(asked, note), read(once.text, once.note), read(twice.text, twice.note)], Array(3).fill(['choose', ['A', 'B', 'C']]), note)
+  }
 })
