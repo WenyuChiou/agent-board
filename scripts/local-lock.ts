@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -271,61 +271,102 @@ const isDeadOwner = (
   return false
 }
 
+type Found = { stat: Stats; text: string }
+type Judge = { isWanted: (stat: Stats) => boolean; isAbandoned: (found: Found, timeoutMs: number) => boolean }
+
+// A claim is given up when its owner is gone and it is older than staleMs, or, with reclaimGone, as soon as its owner
+// is gone. The lock, its recovery gate and a right to clear that gate are all judged by this one rule.
+const judgeOf = (staleMs: number, startedCache: Map<number, ProcessStart>, reclaimGone: boolean): Judge => {
+  const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
+  return {
+    isWanted: stat => reclaimGone || !isYoung(stat),
+    isAbandoned: ({ stat, text }, timeoutMs) => isYoung(stat) ? reclaimGone && isGoneOwner(text) : isDeadOwner(text, stat.mtimeMs, staleMs, startedCache, timeoutMs),
+  }
+}
+
+// The claim at `file` now. Null when nothing is there, when it is no regular file, or when `isWanted` turns it down.
+const claimAt = (file: string, isWanted: (stat: Stats) => boolean = () => true): Found | null => {
+  try {
+    const stat = lstatSync(file)
+    return stat.isFile() && isWanted(stat) ? { stat, text: readFileSync(file, 'utf8') } : null
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return null
+    throw error
+  }
+}
+
+const isUnchanged = (file: string, { stat, text }: Found): boolean => {
+  const now = claimAt(file)
+  return now !== null && now.stat.dev === stat.dev && now.stat.ino === stat.ino && now.stat.mtimeMs === stat.mtimeMs && now.text === text
+}
+
 // The judging of an owner (a probe of its pid, sometimes a process-start lookup) takes time, and the owner may have
 // released the lock and a new owner taken the path meanwhile. So the lock is read again after the probe and removed only
 // if it is still the same file with the same text. That is enough because of three facts: the text holds a random
 // token, so the same text is the same claim; it was judged after the probe, so its owner was gone at that point; and
 // only an owner (in release) or the holder of the gate removes a lock, so nothing changes the path before the unlink.
-// A lock that is no longer there needs no removal.
-const unlinkIfUnchanged = (file: string, judged: Stats, text: string): void => {
-  try {
-    const again = lstatSync(file)
-    if (!again.isFile() || again.dev !== judged.dev || again.ino !== judged.ino || readFileSync(file, 'utf8') !== text) return
-  } catch (error) {
-    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-    throw error
+// A lock that is no longer there needs no removal. A gate is removed the same way under the right to clear it.
+const unlinkIfUnchanged = (file: string, judged: Found): void => {
+  if (isUnchanged(file, judged)) unlinkSync(file)
+}
+
+// A process killed while it held the gate leaves it behind, and no writer could then take a dead lock back (#2256).
+// Two processes that both find the gate abandoned must not both remove it: the slower one would remove the gate the
+// faster one has taken since. So one abandoned claim is removed only under the right to it, a claim file of its own,
+// named after the claim's text (with its random token) and time. A new gate has another text, so whoever gets the
+// right late finds the gate changed and leaves it.
+const rightTo = (gate: string, { stat, text }: Found): string =>
+  `${gate}.${createHash('sha256').update(`${Math.trunc(stat.mtimeMs)}\n${text}`).digest('hex').slice(0, 32)}`
+
+// A process can be killed while it holds a right too. That right is then an abandoned claim like the gate, cleared under
+// the right to it. Each level needs one more such kill, so few levels are enough.
+const RIGHT_LEVELS = 4
+
+const clearAbandoned = (gate: string, file: string, judge: Judge, timeoutMs: number, level = 0): void => {
+  const found = claimAt(file, judge.isWanted)
+  // A gate with no readable owner is judged by age alone, which a sleeping computer passes too: doctor --fix moves it.
+  if (found === null || file === gate && !isOwnerRecord(lockRecordOf(found.text)) || !judge.isAbandoned(found, timeoutMs)) return
+  const right = rightTo(gate, found)
+  let owner = claim(right)
+  if (owner === null && level < RIGHT_LEVELS) {
+    clearAbandoned(gate, right, judge, timeoutMs, level + 1)
+    owner = claim(right)
   }
-  unlinkSync(file)
+  if (owner === null) return
+  try { unlinkIfUnchanged(file, found) } finally { release(right, owner) }
+}
+
+// Runs `action` while no other process may clear the gate, for doctor --fix, which moves an abandoned gate aside instead.
+// `isSame` says whether the gate is still the one this right is for.
+export const withRightToGate = <T>(gate: string, action: (isSame: () => boolean) => T & Synchronous<T>): T => {
+  const found = claimAt(gate)
+  if (found === null) throw new Error('LOCK_BUSY')
+  const right = rightTo(gate, found)
+  clearAbandoned(gate, right, judgeOf(LOCAL_LOCK_STALE_MS, new Map(), true), 0)
+  return withLocalLock(right, () => action(() => isUnchanged(gate, found)), { isRecoveryDisabled: true })
 }
 
 const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, reclaimGone = false): void => {
-  const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
-  // Probe outside the non-recoverable gate so an external timeout or SIGKILL during
-  // a process-start lookup never leaves an abandoned .recover file behind.
-  let observed
-  try { observed = lstatSync(file) } catch (error) {
-    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-    throw error
-  }
-  if (!observed.isFile() || isYoung(observed) && !reclaimGone) return
-  let observedText: string
-  try { observedText = readFileSync(file, 'utf8') } catch (error) {
-    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-    throw error
-  }
-  if (isYoung(observed) ? !isGoneOwner(observedText) : !isDeadOwner(observedText, observed.mtimeMs, staleMs, startedCache, timeoutMs)) return
+  const judge = judgeOf(staleMs, startedCache, reclaimGone)
+  const begun = performance.now()
+  // Probe outside the gate so an external timeout or SIGKILL during a process-start lookup never leaves an abandoned
+  // .recover file behind.
+  const observed = claimAt(file, judge.isWanted)
+  if (observed === null || !judge.isAbandoned(observed, timeoutMs)) return
   // A single recovery owner rereads the lock after taking this gate. A reclaimer
-  // that waited for another must never act on its earlier observation. A crashed
-  // recovery gate is deliberately retained: age cannot prove it safe to replace.
+  // that waited for another must never act on its earlier observation.
   const gate = `${file}.recover`
-  const owner = claim(gate)
+  let owner = claim(gate)
+  if (owner === null) {
+    clearAbandoned(gate, gate, judge, Math.max(0, timeoutMs - (performance.now() - begun)))
+    owner = claim(gate)
+  }
   if (owner === null) return
   try {
-    let current
-    try { current = lstatSync(file) } catch (error) {
-      if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-      throw error
-    }
-    if (!current.isFile() || isYoung(current) && !reclaimGone) return
-    let text: string
-    try { text = readFileSync(file, 'utf8') } catch (error) {
-      if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-      throw error
-    }
-    if (isYoung(current) ? !isGoneOwner(text) : !isDeadOwner(text, current.mtimeMs, staleMs, startedCache, 0)) return
+    const current = claimAt(file, judge.isWanted)
     // Every cooperating reclaimer holds the gate; a dead owner cannot resume its
     // release. Ordinary acquisition cannot replace the still-existing lock.
-    unlinkIfUnchanged(file, current, text)
+    if (current !== null && judge.isAbandoned(current, 0)) unlinkIfUnchanged(file, current)
   } finally {
     release(gate, owner)
   }
