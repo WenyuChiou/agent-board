@@ -1260,7 +1260,7 @@ test('a pick asked for before a colon offers all three one-word options, with no
   for (const [question, options] of [
     ['Pick a layout: A, B or C?', ['A', 'B', 'C']],
     ['Layout: A, B or C?', ['A', 'B', 'C']],
-    ['Pick option 2: x, y or z?', ['x', 'y', 'z']],
+    ['Which one: x, y or z?', ['x', 'y', 'z']],
     ['Which layout: red, blue or green?', ['red', 'blue', 'green']],
     ['Tests pass. Please choose one: merge, rebase or wait?', ['merge', 'rebase', 'wait']],
     ['Pick a count: 3, 5 or 7?', ['3', '5', '7']],
@@ -1268,6 +1268,8 @@ test('a pick asked for before a colon offers all three one-word options, with no
     ['Pick a month: April, May or June?', ['April', 'May', 'June']],
     ['Pick a mode: always, once or never?', ['always', 'once', 'never']],
     ['選一個版面：red, blue 還是 green？', ['red', 'blue', 'green']],
+    ['测试通过。请选择一种：merge, rebase 还是 wait？', ['merge', 'rebase', 'wait']],
+    ['哪個版面：red, blue 還是 green？', ['red', 'blue', 'green']],
   ] as const) {
     expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
     expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
@@ -1285,12 +1287,22 @@ test('after a colon, a lead-in before the comma is still not an option, and an u
     ['Pick one soon. Build: blocked, retry or abort?', ['retry', 'abort']],
     ['Pick “Deploy.” CI: pending, wait or cancel?', ['wait', 'cancel']],
     ['Pick a step: tests pass, merge or wait?', ['merge', 'wait']],
-    // A stop inside a name ends the sentence too, so the words before it are not read.
+    // A word that asks for a pick elsewhere, in a sentence that does not: a clause, a status, a heading.
+    ['I ran “Go!” which returned: timeout, retry or cancel?', ['retry', 'cancel']],
+    ['It said “Go! Pick one: timeout, retry or cancel?', ['retry', 'cancel']],
+    ['Select failed: timeout, retry or cancel?', ['retry', 'cancel']],
+    ['Pick option 2: x, y or z?', ['y', 'z']],
+    ['Which build failed: pending, retry or cancel?', ['retry', 'cancel']],
+    ['選項 A 失敗：done, merge 還是 wait？', ['merge', 'wait']],
+    ['選擇失敗：done, merge 還是 wait？', ['merge', 'wait']],
+    // Three words after `the`, or a stop inside a name: not one of the short forms, so it reads as before.
+    ['Choose the default color scheme: light, dark or auto?', ['dark', 'auto']],
     ['Which U.S. state: California, Oregon or Washington?', ['Oregon', 'Washington']],
     ['狀態：OK, merge 還是 wait？', ['merge', 'wait']],
     // The colon inside a time, a link, a folder or a name with a tag opens no list.
     ['Pick a slot after 10:30, noon or night?', ['noon', 'night']],
     ['Pick a slot after 10：30, noon or night?', ['noon', 'night']],
+    ['Pick a slot after １０：３０, noon or night?', ['noon', 'night']],
     ['Which one, https://example.com, staging or prod?', ['staging', 'prod']],
     ['Use C:\\app, staging or prod?', ['staging', 'prod']],
     ['Use node:20, main or dev?', ['main', 'dev']],
