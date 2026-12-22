@@ -10,9 +10,9 @@ export const PASS_LOCK = 'lock'
 export const PASS_RECEIPT = 'receipt.json'
 export const handoverFile = (session: string): string => `in-${session}.json`
 export const HANDOVER_MAX = 1024 * 1024
-// So many turns at once that the receipt has room to name each of them.
+// The receipt has room to name every turn of so many sessions.
 const CAPTURED_MAX = 200
-const [RECEIPT_MAX, RECEIPT_SESSIONS] = [64_000, 32]
+const [RECEIPT_MAX, RECEIPT_SESSIONS] = [512_000, 32]
 
 // `seq` is another number for each hand-over of a session; the receipt names the one it took. `captured` are the question
 // turns the session took out of the inbox, `answered` what it saw of answers in the last minutes, `resolve` a press on
@@ -88,7 +88,7 @@ export const handoverJson = (handover: QuestionHandover): string | null => {
   let room = HANDOVER_MAX - bytesOf(JSON.stringify({ ...handover, captured }))
   if (room < 0) return null
   for (const turn of [...handover.captured].sort((a, b) => a.at - b.at)) {
-    const size = bytesOf(JSON.stringify(turn)) + 1
+    const size = bytesOf(JSON.stringify(turn)) + (captured.length === 0 ? 0 : 1)
     if (captured.length === CAPTURED_MAX || size > room) continue
     captured.push(turn)
     room -= size

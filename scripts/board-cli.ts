@@ -85,7 +85,7 @@ import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../ho
 import { answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, manualDoneSeen, parseAnswered, parseSeen, seenJson, seenPath, withAnswered, withSeen } from '../hooks/view'
 import type { TaskRef, View } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
-import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, isTurnRecorded, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, questionWords, resolvedQuestionsToRetire, resolveQuestion, runQuestionsClosed } from '../hooks/questions'
+import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, isTurnRecorded, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionScope, questionsPath, questionWords, resolvedQuestionsToRetire, resolveQuestion, runQuestionsClosed } from '../hooks/questions'
 import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from '../hooks/questions'
 import { sha256, useSha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
@@ -992,7 +992,7 @@ const saveQuestions = ({ source, projects, now, isSettled, frozen, turns, answer
   const observe = (ledger: QuestionLedger, held: QuestionProofs | null): QuestionLedger => {
     const observed = observeWriterQuestions(ledger, projects, null, answered, now, isSettled, incarnation, held ?? undefined, turns, over?.answered ?? [], frozen).ledger
     if (askedAt.size === 0) return observed
-    const firstOf = (record: QuestionRecord): number => Math.min(record.firstObserved, ...(record.producerSources ?? []).map(from => askedAt.get(from) ?? Infinity))
+    const firstOf = (record: QuestionRecord): number => (record.producerSources ?? []).reduce((first, from) => Math.min(first, askedAt.get(from) ?? first), record.firstObserved)
     return { ...observed, records: observed.records.map(record => ({ ...record, firstObserved: firstOf(record) })) }
   }
   const wrote = rewrite(file, before => {
@@ -1088,7 +1088,10 @@ const passHanded = (over: HandedOver): HandedPass | 'race' | 'fault' => {
     const seen = new Set(turns.flatMap(turn => turn.sourceRevisions ?? []))
     const passed = new Set<PendingTurn>()
     const askedOf = (turn: PendingTurn): number => turn.sourceAt ?? turn.at
+    const frozen = cutOffScopes(projects, cutOffSpans(source, isCutSettled))
     for (const turn of over.handed.flatMap(one => one.captured)) {
+      // A cut-off block says nothing yet about its session's turns: they are handed over again until it is whole.
+      if (frozen.has(questionScope(turn.project, turn.agent, turn.id ?? ''))) continue
       const revisions = turn.sourceRevisions ?? []
       if (revisions.length > 0 && revisions.every(revision => seen.has(revision))) continue
       // As in the pane, a turn whose own block already moved past that question does not open it again. A block written before
@@ -1101,10 +1104,10 @@ const passHanded = (over: HandedOver): HandedPass | 'race' | 'fault' => {
       turns.push(turn)
     }
     // Askings of the same words become one question that carries the first one's time: the newest goes first, so an answer
-    // given before it was asked again does not close it.
+    // given before it was asked again does not close it. Across passes the last one read counts, as in the pane (#2702).
     turns.sort((a, b) => askedOf(b) - askedOf(a))
     const answered = parseAnswered(read(answeredPath(path))) ?? []
-    const { questions, ledgerText } = saveQuestions({ source, projects, now, isSettled, frozen: cutOffScopes(projects, cutOffSpans(source, isCutSettled)), turns, answered, proofs, over })
+    const { questions, ledgerText } = saveQuestions({ source, projects, now, isSettled, frozen, turns, answered, proofs, over })
     if (questions === null) return read(path) === source ? 'fault' : 'race'
     const ledger = fileMark(questionsPath(path))
     // Read from the ledger, so a pass made again after a stop answers a press that already worked as one that worked.
