@@ -723,7 +723,7 @@ test('the page on the network cannot switch the version check', async t => {
 
 test('the Settings page draws the switch for the computer only', async () => {
   const { settingsPanel } = await import('../hooks/page-settings.ts')
-  assert.match(settingsPanel(EN, 'en'), /<section id="settings-version-check">.*<button type="button" id="settings-version-check-toggle" role="switch" aria-checked="true"/)
+  assert.match(settingsPanel(EN, 'en'), /<section class="settings-row" id="settings-version-check">.*<button type="button" class="settings-switch" id="settings-version-check-toggle" role="switch" aria-checked="true"/)
   assert.equal(settingsPanel(EN, 'en', true).includes('settings-version-check'), false)
 })
 

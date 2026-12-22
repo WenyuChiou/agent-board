@@ -18227,6 +18227,27 @@ test('Settings notifications start off, ask permission once, notify each new wai
   assert.equal(storage.get('agent-board.notifications'), 'off')
 })
 
+test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
+  let prompts = 0
+  let grant
+  class Notification {
+    static permission = 'default'
+    static requestPermission() { prompts += 1; return new Promise(resolve => { grant = () => { this.permission = 'granted'; resolve('granted') } }) }
+  }
+  const dom = await pageDom(await sourcePage(), redesignModel(), { storage: new Map(), notification: Notification })
+  const toggle = dom.node('settings-notify')
+  toggle.click()
+  assert.equal(Boolean(toggle.disabled), false, 'a disabled button loses the focus')
+  toggle.click()
+  await dom.flush()
+  assert.equal(dom.node('settings-result').textContent, '', 'a second press says nothing while the browser still asks')
+  grant()
+  await dom.flush()
+  assert.equal(prompts, 1)
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.equal(toggle.textContent, EN.settingsOn)
+})
+
 test('Settings notifications stay off after denial or dismissal without another prompt and unavailable phone notifications are hidden', async () => {
   for (const answer of ['denied', 'default']) {
     let prompts = 0
