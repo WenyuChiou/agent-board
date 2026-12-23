@@ -860,6 +860,7 @@ const importMailboxWithClaim = async (name, wrap) => {
   url.searchParams.set('claim', name)
   const claim = new URL('../scripts/message-store-claim.ts', import.meta.url)
   const injected = 'data:text/javascript,' + encodeURIComponent(`import { claimMessageStore as original } from ${JSON.stringify(claim.href)}
+export * from ${JSON.stringify(claim.href)}
 export const claimMessageStore = directory => (${wrap})(original(directory))`)
   const resolver = registerHooks({ resolve(specifier, context, next) {
     return next(specifier === './message-store-claim' && context.parentURL === url.href ? injected : specifier, context)
