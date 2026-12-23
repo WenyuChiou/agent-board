@@ -1340,8 +1340,6 @@ export const EN: Strings = {
   pgOffline: 'closed',
   pgNotSeen: 'not heard from in 30 min',
   pgStateOpen: 'open',
-  pgViewWorking: 'In progress',
-  pgViewAll: 'All',
   // The status marks' names for screen readers (#2270); the visible label beside a mark stays.
   markNeeds: 'Needs your input',
   markWorking: 'Working',
@@ -1350,7 +1348,6 @@ export const EN: Strings = {
   pgOverflow: (n: number): string => `+${n}`,
   pgStartSession: 'Your board is ready',
   pgOverview: 'Overview',
-  pgViews: 'Views',
   pgProjects: 'Projects',
   pgSideFold: 'Collapse sidebar',
   pgSideOpen: 'Expand sidebar',

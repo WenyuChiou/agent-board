@@ -3,9 +3,8 @@ import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox
 import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
-import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
-import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
+import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { startCss, startScript } from './page-start'
 import { dockScript } from './board-dock'
@@ -1103,6 +1102,15 @@ const textFp = (text: string): string => {
   return (first >>> 0).toString(16).padStart(8, '0') + (second >>> 0).toString(16).padStart(8, '0')
 }
 
+// Running rows on the page go by project, A to Z, then by session: a row's key holds its title, and a report may
+// change the title. The pane and the printed board keep the newest first (grouping.ts).
+const steadyWorking = (model: ServeModel, refs: PageRef[]): PageRef[] => {
+  const sessions = new Map(model.groups.flatMap(group => group.rows).map(row => [row.key, String(row.sessionId ?? row.session ?? '')]))
+  const placeOf = (ref: PageRef): string => [ref.repo || ref.project, ref.project, sessions.get(ref.key) ?? '', ref.key].join('\n')
+
+  return [...refs].sort((a, b) => placeOf(a).localeCompare(placeOf(b), 'en'))
+}
+
 // The board's list as the page gets it (#2143): an item's notes are one line of LIST_ROOM characters, and the whole
 // notes come from /api/item when the item opens. `contextFp` changes with the notes, so the page asks again only then;
 // `isContextCut` says the line is not all of them. A task's notes can be hundreds of kilobytes, and one task's notes
@@ -1122,6 +1130,7 @@ export const listModel = (model: ServeModel): ServeModel => {
       item.contextFp = textFp(context)
     }
   }
+  if (list.view) list.view = { ...list.view, working: steadyWorking(list, list.view.working) }
   return list
 }
 
@@ -1474,7 +1483,7 @@ const PAGE_WORDS = [
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
-  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
@@ -1531,7 +1540,8 @@ ${agentRowCss}
 .link:hover{background:none}
 .page{flex:1;display:flex;flex-direction:column;gap:var(--s4);padding-top:var(--s4);padding-bottom:var(--s5)}
 #board{display:flex;flex-direction:column;gap:0;min-width:0}
-.shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s5)}
+#board>:not(.gone)~:not(.gone){margin-top:var(--s5)}
+#board>*,#board .shelf{scroll-margin-top:var(--s2)}
 .sec>.fx.gone,.sheet>.fx.gone{display:none}
 .fold-in>.fx.gone,.row-open>.fx.gone{display:none}
 .sr-lbl,.drawer-btn .drawer-label,#settings-toggle>span,.c-meta .surf-pill .surf-lbl,.r-meta .surf-pill .surf-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -1643,7 +1653,6 @@ textarea:focus{border-color:var(--ink);outline:2px solid var(--ink);outline-offs
 .empty p{margin:0}.empty .sub{font-size:var(--text-xs);color:var(--muted)}.empty .btn{justify-self:start}
 .sec{display:flex;flex-direction:column;gap:var(--s2)}
 .sec-head{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
-.view-title{margin:0 0 var(--s4);font-size:var(--text-lg);line-height:1.4}
 .sec-head h2{margin:0;font-size:var(--text-2xs);line-height:1.4;font-weight:600;color:var(--muted)}
 .sec-head .count,.shelf-head .count{min-width:20px;padding:0 var(--s1);border-radius:var(--radius-round);background:var(--inset);color:var(--muted);font-size:var(--text-2xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
 .sec-head .count:empty,.shelf-head .count:empty{display:none}
@@ -1750,7 +1759,7 @@ ${CLIP_CSS}
 .side{display:none}
 .stage{min-width:0}
 .detail-rail{display:none}
-.view-tabs,.detail-backdrop{display:none}
+.detail-backdrop{display:none}
 .d-head{display:flex;align-items:center;gap:var(--s2);padding:var(--s3) var(--s3) var(--s3) var(--s4);border-bottom:1px solid var(--line);font-size:var(--text-xs);color:var(--muted)}
 .d-head .ag{flex:none}
 .d-meta{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -1782,8 +1791,6 @@ ${ICON_CSS}
 .s-item>svg.i{width:18px;height:18px;margin-inline:var(--s1)}
 .s-item .ag{position:relative;width:24px;height:24px;border-radius:var(--radius-s);flex:none}
 
-.s-item>.stmk{width:18px;height:18px;margin-inline:var(--s1)}
-.s-item>.stmk[data-mark][data-on]{-webkit-mask-size:14px;mask-size:14px}
 .list-more{margin:var(--s1) var(--s2);align-self:start}
 .s-project::before{content:"";flex:none;width:18px;height:18px;margin-inline:var(--s1);background:var(--muted);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat}
 .s-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -1791,9 +1798,8 @@ ${ICON_CSS}
 .s-agent .s-txt{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .s-n{flex:none;font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
 .s-n:empty{display:none}
-.s-n.hot,.side .badge{position:static;flex:none;min-width:22px;height:22px;padding:0 var(--s1);border:0;border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:22px;text-align:center;font-variant-numeric:tabular-nums}
+.side .badge{margin-left:auto;position:static;flex:none;min-width:22px;height:22px;padding:0 var(--s1);border:0;border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:22px;text-align:center;font-variant-numeric:tabular-nums}
 .side .badge:not(.bad)::before{content:"";display:inline-block;margin-right:var(--s1);width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
-.side .badge{margin-left:auto}
 .side .badge.bad{background:var(--alert);color:var(--on-accent)}
 .s-agent[data-presence] .ag::after,.s-agent.working .ag::after{content:"";position:absolute;right:-5px;bottom:-5px;width:9px;height:9px;border:2px solid var(--ground);border-radius:var(--radius-round)}
 .s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after{border-color:var(--alive);background:var(--ground)}
@@ -1801,7 +1807,7 @@ ${ICON_CSS}
 .s-agent[data-presence="notseen"] .ag::after{background:linear-gradient(var(--muted),var(--muted)) center/6px 2px no-repeat var(--ground)}
 .s-agent.working .ag::after{border-color:var(--ground);border-radius:var(--radius-round);background:var(--alive)}
 .s-agent[aria-pressed="true"].working .ag::after,.s-agent[aria-pressed="true"][data-presence="offline"] .ag::after,.s-agent[aria-pressed="true"][data-presence="notseen"] .ag::after{border-color:var(--current)}
-.shell[data-empty="1"] :is(.s-views,.s-projects,.s-search,.f-bar,.pulse-bar,.hud-filter-btn){display:none}
+.shell[data-empty="1"] :is(.s-projects,.s-search,.f-bar,.pulse-bar,.hud-filter-btn){display:none}
 .hud-filter-btn{margin-left:auto}
 .hud-filter-btn[data-active="1"],.hud-filter-btn[aria-expanded="true"]{background:var(--current);color:var(--ink)}
 .context-loading{margin:var(--s1) 0 0;color:var(--muted);font-size:var(--text-xs)}
@@ -1833,7 +1839,6 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 .pulse-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1);margin-left:auto}
 .pulse-bar button{display:inline-flex;align-items:center;gap:var(--s1);min-height:28px;padding:0 var(--s2);border:1px solid var(--line-strong);border-radius:var(--radius-round);background:var(--surface);color:var(--muted);font:inherit;font-size:var(--text-xs);font-weight:600;line-height:1.4;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 .pulse-bar button:hover{border-color:var(--muted);color:var(--ink)}
-.pulse-bar button[aria-pressed="true"]{border-color:var(--ink);color:var(--ink);background:var(--current)}
 .pulse-bar svg.i{width:12px;height:12px}
 .pulse-bar .p-need::before{content:"";width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
 .pulse-bar .sync-btn{font-weight:500}
@@ -1868,22 +1873,14 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 .drawer-btn>svg.i{width:18px;height:18px}
 .drawer-close{display:none}
 .drawer-backdrop{display:none}
-/* one view at a time; Overview shows them all */
-.shell[data-view="needs"] #board>[data-sec]:not([data-sec="needs"]),
-.shell[data-view="working"] #board>[data-sec]:not([data-sec="working"]){display:none}
 
 @media (max-width:639px){
-  .view-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s1)}
-  .view-tabs .s-item{justify-content:center;gap:var(--s2);min-height:44px}
-  .view-tabs .s-item[aria-selected="true"]{background:var(--current);color:var(--ink)}
-  .shell[data-empty="1"] .view-tabs{display:none}
   body:has(.shell[data-sheet="1"]){overflow:hidden}
   .shell[data-sheet="1"] .detail-backdrop{display:block;position:fixed;inset:0;z-index:9;background:color-mix(in srgb,var(--ink) 45%,transparent)}
   .shell[data-sheet="1"] .detail-rail:not([hidden]){display:flex;flex-direction:column;position:fixed;inset:auto 0 0;max-height:85dvh;overflow:auto;overscroll-behavior:contain;z-index:10;border-top:1px solid var(--line-strong);border-radius:var(--radius-m) var(--radius-m) 0 0;background:var(--ground);padding-bottom:env(safe-area-inset-bottom,0px)}
   .detail-rail :is(.answers button,.acts button,.composer button,.d-close){min-height:44px}
   .detail-rail .answers .answer-send{min-width:44px}
 }
-@media (min-width:560px) and (max-width:639px){#side-views{display:none}}
 
 @media (min-width:560px){
   .shell{display:grid;grid-template-columns:232px minmax(0,1fr);align-items:start;transition:grid-template-columns var(--dur-layout) var(--ease-out)}
@@ -1898,15 +1895,17 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .shell[data-rail="1"] .s-brand .b-icon{display:block}
   .shell[data-rail="1"] .s-brand{flex-direction:column;gap:var(--s2);padding:0}
   .shell[data-rail="1"] .s-group{align-items:center;width:100%}
-  .shell[data-rail="1"] :is(.s-views,.s-views+.s-group){border-top:1px solid var(--line);padding-top:var(--s3)}
+  .shell[data-rail="1"] #side-agent-group{border-top:1px solid var(--line);padding-top:var(--s3)}
   .shell[data-rail="1"] .s-item{width:44px;height:44px;min-height:44px;padding:0;justify-content:center}
   .shell[data-rail="1"] .s-item>:is(svg.i,.stmk){margin:0}
   .shell[data-rail="1"] .s-txt{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .shell[data-rail="1"] .s-agent .surf-wrap{display:none}
-  .shell[data-rail="1"] .s-n:not(.hot){display:none}
-  .shell[data-rail="1"] :is(.s-n.hot,.side .badge){position:absolute;top:-3px;right:-5px;margin-left:0;border:2px solid var(--ground);line-height:18px}
+  .shell[data-rail="1"] .s-n{display:none}
+  .shell[data-rail="1"] .side .badge{position:absolute;top:-3px;right:-5px;margin-left:0;border:2px solid var(--ground);line-height:18px}
 }
 @media (max-width:559px){
+  /* The row of agents stays at the top here, so a part a count brings into sight stops below it. */
+  #board>*,#board .shelf{scroll-margin-top:calc(var(--agents-h) + var(--s2))}
   /* A narrow window shows the same sidebar as a drawer from the left, over the work, with a backdrop behind it.
      It stays hidden and off screen until opened, so closed offscreen controls never catch focus or visibility checks. */
   .side{display:flex;flex-direction:column;gap:var(--s4);position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);overflow-x:hidden;overflow-y:auto;padding:var(--s4) var(--s3) 0;border-right:1px solid var(--line);background:var(--ground);z-index:8;transform:translateX(-102%);pointer-events:none;visibility:hidden;transition:transform var(--dur-layout) var(--ease-out),visibility var(--dur-layout) step-end}
@@ -1939,7 +1938,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .c-line2{flex-wrap:wrap}
   .c-line2 .c-meta{min-width:min(100%,11rem)}
   .page{gap:var(--s3);padding-top:var(--s2);padding-bottom:var(--s3)}
-  .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s4)}
+  #board>:not(.gone)~:not(.gone){margin-top:var(--s4)}
   .row-btn{padding:var(--s2)}
   .r-meta .r-step{order:2;flex:1 1 100%;max-width:100%}
   .pfoot{padding-top:var(--s3)}
@@ -2006,19 +2005,10 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 ${motionCss}
 `
 
-const ALL_ICON = '<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>'
-type ViewId = 'needs' | 'working' | 'all'
-// Needs you and In progress lead with their status mark (#2270); All keeps its grid icon.
-const viewMark = (s: Strings, id: ViewId, where: 'side' | 'tab'): string =>
-  id === 'all' ? (where === 'side' ? ALL_ICON : '') : statusMark(id, `${where}-mark-${id}`, esc(id === 'needs' ? s.markNeeds : s.markWorking))
-
-// One view in the sidebar: pressing it selects the matching view. It works without the server.
-const sideView = (s: Strings, id: ViewId, label: string): string =>
-  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}">${viewMark(s, id, 'side')}<span class="s-txt">${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>`}</button>`
-
-// One view in the narrow window's tabs: its mark, its label and, above 0, its count.
-const viewTab = (s: Strings, id: ViewId, label: string): string =>
-  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${viewMark(s, id, 'tab')}<span>${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n" id="tab-count-${id}"></span>`}</button>`
+// Running rows shown before "N more", and the stopped rows open with them: three, so that a board of thousands of tasks
+// stays under the page's element limit (tests/e2e/lifecycle.test.mjs).
+const RUNNING_SHOWN = 30
+const STOPPED_SHOWN = 3
 
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
@@ -2042,13 +2032,12 @@ ${startCss}
 </style>
 </head>
 <body>
-<div class="shell" id="shell" data-view="needs">
+<div class="shell" id="shell">
 <aside class="side" id="side" aria-label="Agent Board">
 <button type="button" class="s-item drawer-close" id="drawer-close" data-local><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg><span class="s-txt">${esc(s.sideClose)}</span></button>
 <div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
 <div class="s-search" id="side-search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="side-search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="s-search-key" aria-hidden="true">/</kbd></div>
 <button type="button" class="s-search-retry" id="side-search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button>
-<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView(s, 'needs', s.pgNeeds)}${sideView(s, 'working', s.pgViewWorking)}${sideView(s, 'all', s.pgViewAll)}</nav>
 <div class="s-group s-agents" id="side-agent-group" role="group" aria-labelledby="side-agents-label" hidden><p class="s-label" id="side-agents-label">${esc(s.pgAgents)}</p><div class="s-group" id="side-agents"></div></div>
 <div class="s-group s-projects" id="side-project-group" role="group" aria-labelledby="side-projects-label" hidden><p class="s-label" id="side-projects-label">${esc(s.pgProjects)}</p><div class="s-group" id="side-projects"></div></div>
 <div class="s-foot" id="side-foot"></div>
@@ -2060,9 +2049,7 @@ ${startCss}
 <div id="offline" role="status" aria-live="polite"></div>
 <nav class="agents" id="agents" aria-label="${esc(s.pgAgents)}" hidden><div class="col agents-in" id="chips"></div><div class="col agent-note fx gone" id="away-line" role="status" hidden><div class="fx-in" id="away-line-in"></div></div><div class="col agent-note" id="agent-note"></div></nav>
 <main class="col page">
-<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab(s, 'needs', s.pgNeeds)}${viewTab(s, 'working', s.pgViewWorking)}${viewTab(s, 'all', s.pgViewAll)}</div>
 <div class="f-row"><div class="f-bar" id="filter-bar" role="region" aria-label="${esc(s.pgFilterBar)}"></div><div class="pulse-bar" id="pulse" role="group" aria-label="${esc(s.pgPulse)}"></div></div>
-<h1 id="view-title" class="view-title">${esc(s.pgNeeds)}</h1>
 <div id="board"></div>
 <details id="tidy-bulk"><summary>${esc(s.tidyBulk)}</summary><div class="fold-in"><p><label>${esc(s.tidyBulk)} <select id="tidy-kind"><option value="stopped">${esc(s.tidyStopped)}</option><option value="agent">${esc(s.tidyAgent)}</option><option value="older">${esc(s.tidyOlder)}</option></select> <input id="tidy-value" type="text" inputmode="text" placeholder="${esc(s.tidyValue)}" aria-label="${esc(s.tidyValue)}"></label></p><div class="acts"><button type="button" id="tidy-preview" data-local>${esc(s.tidyPreviewButton)}</button><button type="button" id="tidy-confirm" data-local disabled>${esc(s.tidyConfirmButton)}</button><button type="button" id="tidy-cancel" data-local disabled>${esc(s.tidyCancelButton)}</button></div></div></details><footer class="pfoot" id="pfoot"><a class="ver-link" href="https://github.com/WenyuChiou/agent-board" target="_blank" rel="noopener" title="${esc(s.pgGithub)}"><svg class="i" viewBox="0 0 16 16" role="img" aria-label="GitHub"><path d="${GITHUB_PATH}"/></svg><span id="versions"></span></a><span class="grow"></span>${isLan ? `<p>${esc(s.serveLanIdle)}</p>` : idleMs > 0 ? `<p>${esc(s.serveIdleTimed(idleMs / 60_000))}</p>` : ''}<span class="set-row">${settingsToggle(s)}</span><button type="button" class="icon-btn" id="close" data-static aria-label="${esc(s.serveClose)}" title="${esc(s.serveClose)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="${POWER_PATH}"/></svg></button></footer>
 <div id="note" role="status" aria-live="polite"></div>
@@ -2234,7 +2221,6 @@ const PAGE_SCRIPT = String.raw`
   var latest = null;
   var awaySnap = null;
   var connections = [];
-  ${filterStore}
   ${agentFade}
   var fadeChips = agentFade(document.getElementById('chips'));
   function w(key, a, b) {
@@ -3387,7 +3373,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, keptReasons: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, orderSessions: {}, lis: [], groups: [], drafts: {}, keptReasons: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -4363,13 +4349,18 @@ const PAGE_SCRIPT = String.raw`
     li.setAttribute('data-k', ref.key);
     var fold = el('div', 'fold');
     fold.inert = !isOpen;
-    if (!isRailSelected) add(fold, add(el('div', 'fold-in'), inner));
+    // Stopped is open by default (#2722): a folded row there puts its body into the page at its first press, so
+    // the page's size stays in its budget.
+    var foldIn = el('div', 'fold-in');
+    if (!isRailSelected) add(fold, foldIn);
+    if (!isRailSelected && (isOpen || section !== 'stopped')) add(foldIn, inner);
     var head = isExpandable ? navButton('', function () {
       if (isWideDetail()) {
         selectDetailRail(ref.key, true);
         return;
       }
       var now = !hasClass(li, 'open');
+      if (now && !inner.parentNode) add(foldIn, inner);
       toggleClass(li, 'open', now);
       head.setAttribute('aria-expanded', String(now));
       fold.inert = !now;
@@ -4683,11 +4674,10 @@ const PAGE_SCRIPT = String.raw`
     if (!box) return;
     reveal(box, false, function () { clearAwayLine(); });
   }
-  // The finished part opens the Done list: Overview first, then the list, scrolled into
-  // view, with the rows that finished while away lit with the arrive glow.
+  // The finished part opens the Done list, scrolled into view, with the rows that finished
+  // while away lit with the arrive glow.
   function openDoneFromAway(keys) {
-    if (pg.view !== 'all') setView('all');
-    if (pg.openShelf.done) pg.openShelf.done(true);
+    jumpShelf('done');
     if (moving()) (keys || []).forEach(function (key) {
       pg.lis.forEach(function (one) {
         if (one.list === 'done' && one.key === key && one.li) toggleClass(one.li, 'arrived', true);
@@ -4758,7 +4748,6 @@ const PAGE_SCRIPT = String.raw`
   function setFilter(id) {
     pg.filters.agents = !id || (pg.filters.agents.length === 1 && pg.filters.agents[0] === id) ? [] : [id];
     syncFilterMirrors();
-    saveFilter(pg.filter);
     paintFilter();
     if (latest && latest.view) drawNote(chipEntries(latest.view));
     layout();
@@ -4774,7 +4763,6 @@ const PAGE_SCRIPT = String.raw`
     else list.splice(index, 1);
     syncFilterMirrors();
     if (kind === 'agents') {
-      saveFilter(pg.filter);
       paintFilter();
       if (latest && latest.view) drawNote(chipEntries(latest.view));
     }
@@ -4789,7 +4777,6 @@ const PAGE_SCRIPT = String.raw`
     pg.filters.interfaces = [];
     pg.openMenu = '';
     syncFilterMirrors();
-    saveFilter('');
     paintFilter();
     if (latest && latest.view) drawNote(chipEntries(latest.view));
     layout();
@@ -4984,19 +4971,17 @@ const PAGE_SCRIPT = String.raw`
     ['older', 'waitingOthers', 'stopped', 'done'].forEach(function (name) {
       // Where the shelf was seen is read from layouts whose rows had their data, so a filter pressed and undone while its
       // rows wait does not lose a place the person saw it (#2467).
-      // A shelf the view leaves off the board is not seen there, so the view adds nothing to where it was seen (#2412).
-      var inView = pg.view !== 'working' && (pg.view !== 'needs' || name === 'older' || name === 'waitingOthers');
       var seen = shelfSeen[name];
       if (waiting[name] !== true) {
         var revision = shelfRevision(name) || '';
         if (!seen || seen.revision !== revision) seen = shelfSeen[name] = { revision: revision, keys: Object.create(null) };
-        if (count[name] > 0 && inView) seen.keys[seenKey] = true;
-        else if (inView) delete seen.keys[seenKey];
+        if (count[name] > 0) seen.keys[seenKey] = true;
+        else delete seen.keys[seenKey];
       }
       kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || !!seen && seen.keys[seenKey] === true);
       // A search says nothing matches only once every shelf it covers has answered (#2467). A shelf whose load failed has
       // answered: its rows will not come until it changes or is retried (#2412).
-      if ((waiting[name] === true && !shelfFailed(name) || tokens.length > 0 && shelfLoading(name)) && inView) pending = true;
+      if (waiting[name] === true && !shelfFailed(name) || tokens.length > 0 && shelfLoading(name)) pending = true;
     });
     // Nor while the whole notes it reads are on their way (#2467).
     if (tokens.length > 0 && searchLoad) pending = true;
@@ -5010,10 +4995,9 @@ const PAGE_SCRIPT = String.raw`
     var searchOnly = pg.query.trim() && !scope;
     var hasNeedsMatch = count.shown + count.older + count.waitingOthers > 0;
     var hasBoardMatch = hasNeedsMatch || count.working + count.others + count.stopped + count.done > 0;
-    var hasViewMatch = pg.view === 'needs' ? hasNeedsMatch : pg.view === 'working' ? count.working > 0 : hasBoardMatch;
-    var filterIsEmpty = isFiltered && !hasViewMatch && !pending;
+    var filterIsEmpty = isFiltered && !hasBoardMatch && !pending;
     var emptyText = filterIsEmpty ? (searchOnly ? w('pgSearchEmpty', pg.query.trim()) : w('pgNoOthersFor', scope)) : '';
-    var showNeedsEmpty = pg.view !== 'working' && !!pg.nodes.needsEmpty;
+    var showNeedsEmpty = !!pg.nodes.needsEmpty;
     var showFilterEmpty = filterIsEmpty && !showNeedsEmpty;
     setText(pg.nodes.filterText, showFilterEmpty ? emptyText : '');
     reveal(pg.nodes.filterEmpty, showFilterEmpty);
@@ -5045,11 +5029,11 @@ const PAGE_SCRIPT = String.raw`
     pg.sections.forEach(function (section) {
       reveal(section.block, count[section.list] > 0 || kept[section.list] === true || section.list === 'working' && !isFiltered);
     });
-    drawSide(Object.assign({}, count, { cards: needsCount }), projects, allProjects);
+    drawSide(projects, allProjects);
     drawFilterBar(tokens);
-    paintPulse(count);
+    paintPulse(Object.assign({}, count, { cards: needsCount }));
   }
-  // #1023: the first line. A count for each view, the same counts as the sidebar's, each one press from its list,
+  // #1023: the first line. A count for each part of the list, one press from it,
   // and the board's freshness, which refreshes on a press. Built once; each layout only sets its numbers.
   var pulse = null;
   var pulseCount = null;
@@ -5066,26 +5050,45 @@ const PAGE_SCRIPT = String.raw`
     node.appendChild(node.numberNode);
     return node;
   }
-  function jumpShelf(name) {
-    opened['shelf:' + name] = true;
-    setView('all');
+  // Every section is on the page, so a count at the top only brings its own into sight. The focus goes with it, so the
+  // next Tab goes on from there and does not scroll back up.
+  function scrollToPart(node) {
+    if (!node) return;
+    if (typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start', behavior: moving() ? 'smooth' : 'auto' });
+    var head = node.querySelector('[data-part]') || node.querySelector('button[data-shelf]');
+    if (head) head.focus({ preventScroll: true });
+  }
+  // A section's heading, which a count at the top gives the focus: no Tab stops at it.
+  function partHeading(heading, name) {
+    heading.setAttribute('data-part', name);
+    heading.setAttribute('tabindex', '-1');
+    return heading;
+  }
+  function sectionNode(name) {
+    return Array.from(board.childNodes).filter(function (node) { return node.getAttribute && node.getAttribute('data-sec') === name; })[0];
+  }
+  function shelfNode(name) {
     var node = pg.nodes.counts && pg.nodes.counts[name];
     while (node && !hasClass(node, 'shelf')) node = node.parentNode;
-    if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start', behavior: moving() ? 'smooth' : 'auto' });
+    return node;
+  }
+  function jumpShelf(name) {
+    if (pg.openShelf[name]) pg.openShelf[name](true);
+    scrollToPart(shelfNode(name));
   }
   function ensurePulse() {
     var bar = document.getElementById('pulse');
     if (!bar) return null;
     if (pulse && pulse.bar === bar) return pulse;
     pulse = { bar: bar };
-    pulse.needs = pulseButton('p-need', '', function () { setView('needs'); });
+    pulse.needs = pulseButton('p-need', '', function () { scrollToPart(sectionNode('needs')); });
     pulse.needs.id = 'jump-needs';
-    pulse.run = pulseButton('p-pill', 'run', function () { setView('working'); });
+    pulse.run = pulseButton('p-pill', 'run', function () { scrollToPart(sectionNode('working')); });
     pulse.run.id = 'jump-run';
-    // The count holds idle and stopped rows, so the press opens both shelves in All.
+    // The count holds idle and stopped rows, so the press opens both shelves.
     pulse.stop = pulseButton('p-pill', 'stop', function () {
-      opened['shelf:others'] = true;
-      jumpShelf('stopped');
+      if (pg.openShelf.others) pg.openShelf.others(true);
+      jumpShelf(pulseCount && pulseCount.stopped > 0 ? 'stopped' : 'others');
     });
     pulse.stop.id = 'jump-stop';
     pulse.done = pulseButton('p-pill', 'done', function () { jumpShelf('done'); });
@@ -5112,9 +5115,8 @@ const PAGE_SCRIPT = String.raw`
     count = pulseCount;
     if (!ui || !count) return;
     setPill(ui.needs, count.cards, w('pgPulseNeeds', count.cards));
-    ui.needs.hidden = pg.view === 'needs' || count.cards === 0;
+    ui.needs.hidden = count.cards === 0;
     setPill(ui.run, count.working, w('pgPulseWorking', count.working));
-    ui.run.setAttribute('aria-pressed', String(pg.view === 'working'));
     var others = count.others + count.stopped;
     setPill(ui.stop, others, w('pgOthers') + ' ' + others);
     setPill(ui.done, count.done, w('pgPulseDone', count.done));
@@ -5153,19 +5155,8 @@ const PAGE_SCRIPT = String.raw`
     lastGood = Date.now();
     paintFresh();
   }
-  // The sidebar's numbers come from the same counts as the headings, so every number on the page agrees.
-  function drawSide(count, projects, allProjects) {
-    var shown = { needs: count.cards, working: count.working };
-    // Each view's mark is coloured, and named for screen readers, only while it counts something (#2270).
-    Object.keys(shown).forEach(function (name) {
-      ['count-', 'tab-count-'].forEach(function (prefix) { setText(document.getElementById(prefix + name), shown[name] > 0 ? shown[name] : ''); });
-      ['side-mark-', 'tab-mark-'].forEach(function (prefix) {
-        var mark = document.getElementById(prefix + name);
-        if (!mark) return;
-        mark.setAttribute('data-on', shown[name] > 0 ? '1' : '0');
-        mark.setAttribute('aria-hidden', String(!(shown[name] > 0)));
-      });
-    });
+  // The sidebar's projects, each with the number of what is open in it.
+  function drawSide(projects, allProjects) {
     var group = document.getElementById('side-project-group');
     var list = document.getElementById('side-projects');
     if (!list) return;
@@ -5220,34 +5211,6 @@ const PAGE_SCRIPT = String.raw`
     // A pick made in the drawer applies at once and closes it.
     if (drawerOpen) setDrawer(false);
   }
-  // A view leaves the agent and project filters as they were (#809).
-  var VIEWS = ['needs', 'working', 'all'];
-  function enter(node) {
-    if (!node || !moving()) return;
-    toggleClass(node, 'enter', false);
-    node.offsetWidth;
-    toggleClass(node, 'enter', true);
-    node.addEventListener('animationend', function () { toggleClass(node, 'enter', false); }, { once: true });
-  }
-  function setView(name) {
-    pg.view = name;
-    var shell = document.getElementById('shell');
-    shell.setAttribute('data-view', name);
-    VIEWS.forEach(function (one) {
-      var selected = one === name;
-      document.getElementById('view-' + one).setAttribute('aria-pressed', String(selected));
-      var tab = document.getElementById('tab-' + one);
-      tab.setAttribute('aria-selected', String(selected));
-      tab.setAttribute('tabindex', selected ? '0' : '-1');
-    });
-    if (isPhoneDetail()) board.setAttribute('aria-labelledby', 'tab-' + name);
-    setText(document.getElementById('view-title'), w(name === 'needs' ? 'pgNeeds' : name === 'working' ? 'pgViewWorking' : 'pgViewAll'));
-    if (pg.model) draw(pg.model);
-    enter(board);
-    if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
-    // A pick made in the drawer applies at once and closes it.
-    if (drawerOpen) setDrawer(false);
-  }
   // The sidebar folds to a rail of icons at any width from 560px up; the pick is kept. Below 800px it starts folded.
   // The footer (version link, theme, Close the board) lives at the foot of the full sidebar, and under the work otherwise.
   function savedSide() {
@@ -5276,7 +5239,6 @@ const PAGE_SCRIPT = String.raw`
     if (close) list.push(close);
     var search = document.getElementById('side-search');
     if (!isEmpty && search) list.push(search);
-    if (!isEmpty) VIEWS.forEach(function (name) { var node = document.getElementById('view-' + name); if (node) list.push(node); });
     var agents = document.getElementById('side-agents');
     if (agents) agents.querySelectorAll('[data-agent]').forEach(function (node) { list.push(node); });
     var projects = document.getElementById('side-projects');
@@ -5304,9 +5266,6 @@ const PAGE_SCRIPT = String.raw`
       btn.focus({ preventScroll: true });
     }
   }
-  function isFreshAiRef(ref, now) {
-    return !(source(ref).isOwn || ref.isOwn) && ref.at > 0 && now - ref.at <= 15 * 60 * 1000;
-  }
   function fitSide() {
     var width = window.innerWidth;
     var shell = document.getElementById('shell');
@@ -5326,13 +5285,6 @@ const PAGE_SCRIPT = String.raw`
     if (drawerBtn) drawerBtn.setAttribute('aria-expanded', String(drawerOpen));
     var side = document.getElementById('side');
     if (side) side.inert = shell.getAttribute('data-sheet') === '1' || (!hasSide && !drawerOpen);
-    if (isPhoneDetail()) {
-      board.setAttribute('role', 'tabpanel');
-      board.setAttribute('aria-labelledby', 'tab-' + pg.view);
-    } else if (board.getAttribute('role') === 'tabpanel') {
-      board.removeAttribute('role');
-      board.removeAttribute('aria-labelledby');
-    }
     var layoutNow = detailLayout();
     if (layoutNow !== lastDetailLayout) {
       lastDetailLayout = layoutNow;
@@ -5364,20 +5316,55 @@ const PAGE_SCRIPT = String.raw`
     if (inSide) home.appendChild(foot);
     else home.insertBefore(foot, document.getElementById('note'));
   }
-  // While a row is open the list it is in keeps its order, so what is being read does not move; anything new comes first.
+  // While a row is open the list it is in keeps its order, so what is being read does not move; anything new comes first,
+  // except a session's next row, which takes the place its last one left, and a new running row, which comes after the row
+  // it follows in the running list's own order, so it does not move to its project later (#2722).
+  // While an answer is half typed, anything new comes last, so the box being typed in stays where it is (#2722).
+  // A reply box's words are held under its card's key, session and question (replyBox): words left for an earlier
+  // question of the same key hold nothing.
+  function hasDraft(ref) {
+    var one = source(ref);
+    var asked = String(one.text || one.question || '');
+    return Object.keys(pg.drafts).some(function (held) {
+      var parts = held.split('\u0001');
+      return (parts[0] === ref.key || parts[0] === one.key) && parts[2] === asked && String(pg.drafts[held]).trim() !== '';
+    });
+  }
+  function sessionOf(ref) {
+    var one = source(ref);
+    return String(one.sessionId || one.session || '');
+  }
   function settle(name, refs) {
     var before = pg.order[name] || [];
+    var sessions = pg.orderSessions[name] || {};
     var ordered = refs;
-    if (refs.some(function (ref) { return opened[ref.key] === true; })) {
+    var isTyping = refs.some(hasDraft);
+    if (isTyping || refs.some(function (ref) { return opened[ref.key] === true; })) {
       var place = {};
       before.forEach(function (key, index) { place[key] = index; });
-      ordered = refs.map(function (ref, index) { return { ref: ref, index: index }; }).sort(function (a, b) {
-        var left = a.ref.key in place ? place[a.ref.key] : -1;
-        var right = b.ref.key in place ? place[b.ref.key] : -1;
-        return left === right ? a.index - b.index : left - right;
+      // A report that renames a task changes its row's key, so the row takes the place its session's old key left (#2722).
+      var gone = before.filter(function (key) { return !refs.some(function (ref) { return ref.key === key; }); });
+      refs.forEach(function (ref) {
+        var session = sessionOf(ref);
+        if (ref.key in place || !session) return;
+        var old = gone.filter(function (key) { return sessions[key] === session; })[0];
+        if (old === undefined) return;
+        place[ref.key] = place[old];
+        gone.splice(gone.indexOf(old), 1);
+      });
+      var last = -1;
+      ordered = refs.map(function (ref, index) {
+        if (ref.key in place) last = place[ref.key];
+        else if (isTyping) last = before.length;
+        else if (name !== 'working') last = -1;
+        return { ref: ref, index: index, place: last };
+      }).sort(function (a, b) {
+        return a.place === b.place ? a.index - b.index : a.place - b.place;
       }).map(function (one) { return one.ref; });
     }
     pg.order[name] = ordered.map(function (ref) { return ref.key; });
+    pg.orderSessions[name] = {};
+    ordered.forEach(function (ref) { pg.orderSessions[name][ref.key] = sessionOf(ref); });
     return ordered;
   }
   function entry(ref, list) {
@@ -5400,7 +5387,7 @@ const PAGE_SCRIPT = String.raw`
       setText(group.more, rest ? w(group.moreWord || 'pgOverflow', rest) : '');
       group.more.hidden = rest === 0;
     }
-    var isShown = (!group.isOpen || group.isOpen()) && (!group.sec || pg.view === 'all' || pg.view === group.sec);
+    var isShown = !group.isOpen || group.isOpen();
     var chosen = shown.slice(0, limit);
     if (group.isNewest && shown.length > limit) {
       var newest = new Set(shown.slice().sort(function (a, b) { return byTime(a.ref, b.ref); }).slice(0, limit));
@@ -5443,11 +5430,10 @@ const PAGE_SCRIPT = String.raw`
       if (lostResults.length) drawLostResults();
     });
   }
-  function capButton(foldKey, redraw) {
+  function capButton(foldKey) {
     var more = navButton('', function () {
       opened[foldKey] = true;
-      if (redraw) draw(pg.model);
-      else layout();
+      layout();
     });
     more.className = 'link list-more';
     return more;
@@ -5478,7 +5464,7 @@ const PAGE_SCRIPT = String.raw`
     toggle.setAttribute('data-shelf', name);
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
     var isOpen = function () { return opened[key] === true; };
-    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } });
+    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { isOpen: function () { return isOpen() && shelfReady(name); } });
     pg.nodes[name + 'Toggle'] = toggle;
     fold.inert = !isOpen();
     var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), shelfStatus(name), list, extra))));
@@ -5490,7 +5476,7 @@ const PAGE_SCRIPT = String.raw`
     pg.nodes.counts[name] = count;
     var heading = el('h2', '', title);
     if (name === 'working') heading.setAttribute('title', w('pgWorkingHint'));
-    return add(el('div', 'sec-head'), heading, count);
+    return add(el('div', 'sec-head'), partHeading(heading, name), count);
   }
   function needsSection(view) {
     var wrap = el('section', 'needs-wrap');
@@ -5510,19 +5496,16 @@ const PAGE_SCRIPT = String.raw`
     var list = el('ul', 'cards');
     pg.cardList = list;
     pg.cardNodes = {};
-    var more = capButton('needs:all', true);
     var current = view.needs.cards.filter(function (ref) { return !isSent(ref); });
-    listGroup(list, settle('cards', current), 'cards', cardItem, {
-      sec: 'needs', foldKey: 'needs:all', more: more, moreWord: 'groupMore', limit: Math.max(0, ${NEEDS_SHOWN} - pg.approvalCount), extra: Math.max(0, pg.approvalCount - ${NEEDS_SHOWN}),
-    });
+    listGroup(list, settle('cards', current), 'cards', cardItem);
     pg.nodes.needsText = el('p', '');
     pg.nodes.needsSub = el('p', 'sub');
     pg.nodes.needsEmpty = fx(add(el('div', 'empty'), pg.nodes.needsText, pg.nodes.needsSub));
-    add(sheet, list, more, pg.nodes.needsEmpty);
+    add(sheet, list, pg.nodes.needsEmpty);
     var handled = view.needs.cards.filter(isSent);
     if (handled.length) {
       var receipts = el('ul', 'cards');
-      listGroup(receipts, handled, 'cards', cardItem, { sec: 'needs' });
+      listGroup(receipts, handled, 'cards', cardItem);
       add(sheet, receipts);
     }
     var foot = el('div', 'sheet-foot');
@@ -5557,7 +5540,7 @@ const PAGE_SCRIPT = String.raw`
     });
     add(foot, cardShelf(view.needs.older, 'older', true));
     add(sheet, foot);
-    add(wrap, add(el('div', 'sec-head'), needsTitle, total, onWay), sheet);
+    add(wrap, add(el('div', 'sec-head'), partHeading(needsTitle, 'needs'), total, onWay), sheet);
     return wrap;
   }
   function workingSection(view, workingKeys) {
@@ -5566,9 +5549,9 @@ const PAGE_SCRIPT = String.raw`
     var sec = el('section', 'sec');
     sec.id = 'working-now';
     var list = el('ul', 'rows');
-    var more = capButton('working:all', false);
+    var more = capButton('working:all');
     listGroup(list, refs, 'working', function (ref) { return buildRow(ref, 'working', true); }, {
-      sec: 'working', limit: 5, more: more, foldKey: 'working:all',
+      limit: ${RUNNING_SHOWN}, more: more, foldKey: 'working:all',
     });
     pg.nodes.workingEmpty = fx(el('p', '', w('pgNoWorking')));
     add(sec, sectionHead(w('pgWorking'), 'working'), list, more, pg.nodes.workingEmpty);
@@ -5614,13 +5597,19 @@ const PAGE_SCRIPT = String.raw`
     groups.forEach(function (rows, project) {
       var list = el('ul', 'rows');
       var heading = project ? fx(el('p', 'proj', project)) : null;
-      var options = { sec: 'all', isOpen: function () { return isOpen() && shelfReady(name); }, heading: heading };
+      var options = { isOpen: function () { return isOpen() && shelfReady(name); }, heading: heading };
       if (byProject && rows.length > ${PROJECT_SHOWN}) {
         options.foldKey = 'more:project:' + project;
-        options.more = capButton(options.foldKey, false);
+        options.more = capButton(options.foldKey);
         options.moreWord = 'groupMore';
         options.limit = ${PROJECT_SHOWN};
         options.isNewest = true;
+      }
+      if (name === 'stopped' && rows.length > ${STOPPED_SHOWN}) {
+        options.foldKey = 'more:stopped';
+        options.more = capButton(options.foldKey);
+        options.moreWord = 'groupMore';
+        options.limit = ${STOPPED_SHOWN};
       }
       listGroup(list, rows, name, function (ref) { return buildRow(ref, section, !byProject); }, options);
       add(body, heading, list, options.more);
@@ -5892,7 +5881,7 @@ const PAGE_SCRIPT = String.raw`
     if (!hasCards && !kept.length) return wrap;
     var list = el('ul', 'cards');
     var drawn = [];
-    (isEarlier || opened['needs:all'] ? cards : cards.slice(0, ${NEEDS_SHOWN})).forEach(function (card) {
+    cards.forEach(function (card) {
       var box = el('article', 'card approval-card');
       var body = el('div', 'c-body');
       add(body, add(el('div', 'c-meta'), el('span', 'who', agentName(card.agent)), el('span', '', card.title), card.isSubagent ? el('span', '', w('approvalSubagent')) : null));
@@ -6003,6 +5992,7 @@ const PAGE_SCRIPT = String.raw`
     keepDrafts();
     var active = document.activeElement;
     var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
+    var partFocus = active && active.getAttribute && active.getAttribute('data-part');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
     var railFocus = null;
     var boardTriggerFocus = null;
@@ -6062,6 +6052,8 @@ const PAGE_SCRIPT = String.raw`
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
     shelfCached = Object.create(null);
+    // Stopped is open until the person closes it, so its rows are asked for with the first draw.
+    if (opened['shelf:stopped'] === undefined) opened['shelf:stopped'] = true;
     Object.keys(model.shelves || {}).forEach(function (name) {
       var load = shelfLoad(name);
       if (load && load.items) load.items.forEach(function (item) { pg.sources[item.key] = item; delete shelfCached[item.key]; });
@@ -6078,11 +6070,6 @@ const PAGE_SCRIPT = String.raw`
     var questionKeys = Object.create(null);
     (model.asks || []).forEach(function (ask) { questionKeys[ask.key] = true; });
     Object.keys(cardChoices).forEach(function (key) { if (!questionKeys[key]) delete cardChoices[key]; });
-    if (!hasDrawn) {
-      var initialAgent = savedFilter();
-      pg.filter = initialAgent;
-      pg.filters.agents = initialAgent ? [initialAgent] : [];
-    }
     // An answer that was sent stops counting as waiting for the person (tab title, inbox dot, agent badges) until it comes back.
     pg.sentBy = Object.create(null);
     pg.sentTotal = 0;
@@ -6101,7 +6088,6 @@ const PAGE_SCRIPT = String.raw`
     var priorCards = pg.cardNodes;
     var priorOrder = pg.order.cards || [];
     var priorRows = pg.rowKeys;
-    var priorDone = pg.doneKeys;
     pg.lis = [];
     pg.groups = [];
     pg.sections = [];
@@ -6125,14 +6111,13 @@ const PAGE_SCRIPT = String.raw`
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });
     pg.cardList = null;
-    var asked = pg.view === 'working' ? null : approvalSection(latestApprovals);
+    var asked = approvalSection(latestApprovals);
     var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
     if (asked) parts.push(asked);
     var hasWork = Object.keys(view.all.counts).some(function (key) { return view.all.counts[key] > 0; });
     document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork && !inWindow ? '1' : '');
     if (!view.agents.length && !hasWork && !asked) {
       parts.push(freshPage(view));
-      pg.doneKeys = Object.create(null);
     } else {
       var titleCounts = Object.create(null);
       var seenKeys = Object.create(null);
@@ -6153,22 +6138,12 @@ const PAGE_SCRIPT = String.raw`
       var stopped = shelf('stopped', w('pgStopped'), view.all.stopped.slice().sort(byTime), 'stopped');
       if (stopped) parts.push(sectionBlock(stopped, 'stopped'));
       var finished = view.all.done.slice().sort(byTime);
-      var nextDone = Object.create(null);
-      finished.forEach(function (ref) { nextDone[ref.key] = true; });
-      // Auto-surface freshly completed AI tasks while respecting any manual collapse by the user.
-      if (opened['shelf:done'] === undefined && finished.length) {
-        var justFinishedAi = priorDone !== null && finished.some(function (ref) {
-          return !priorDone[ref.key] && isFreshAiRef(ref, view.now);
-        });
-        if (justFinishedAi) opened['shelf:done'] = true;
-      }
       if (opened['shelf:done']) loadShelf('done', false);
       var done = shelf('done', w('pgDone'), finished, 'done', finished.length ? doneExtra() : null);
       if (done) parts.push(sectionBlock(done, 'done'));
       var hidden = hiddenShelf(model);
       if (hidden) parts.push(hidden);
       pg.rowKeys = workingKeys;
-      pg.doneKeys = nextDone;
     }
     if (inWindow) parts.push(inWindow);
     if (view.agents.length || hasWork || asked) {
@@ -6200,7 +6175,7 @@ const PAGE_SCRIPT = String.raw`
       // A card that left the sheet folds away where it was; its task arrives lit in Working now.
       priorOrder.forEach(function (key, index) {
         var node = priorCards[key];
-        if (!node || pg.cardNodes[key] || !pg.cardList || pg.view === 'working' || view.needs.cards.some(function (ref) { return ref.key === key; }) || hasClass(node.firstChild, 'gone')) return;
+        if (!node || pg.cardNodes[key] || !pg.cardList || view.needs.cards.some(function (ref) { return ref.key === key; }) || hasClass(node.firstChild, 'gone')) return;
         pg.cardList.insertBefore(node, pg.cardList.childNodes[index] || null);
         node.firstChild.offsetHeight;
         reveal(node.firstChild, false, function () { node.remove(); });
@@ -6251,6 +6226,10 @@ const PAGE_SCRIPT = String.raw`
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
       if (shelfHead) shelfHead.focus({ preventScroll: true });
+    }
+    if (partFocus) {
+      var partHead = board.querySelector('[data-part="' + partFocus + '"]');
+      if (partHead) partHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
       var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
@@ -6623,23 +6602,9 @@ const PAGE_SCRIPT = String.raw`
   if (typeof ResizeObserver === 'function' && document.documentElement) {
     var head = document.getElementById('head');
     new ResizeObserver(function () { document.documentElement.style.setProperty('--head-h', head.offsetHeight + 'px'); }).observe(head);
+    var agentBar = document.getElementById('agents');
+    new ResizeObserver(function () { document.documentElement.style.setProperty('--agents-h', agentBar.offsetHeight + 'px'); }).observe(agentBar);
   }
-  VIEWS.forEach(function (name, index) {
-    document.getElementById('view-' + name).addEventListener('click', function () { setView(name); });
-    var tab = document.getElementById('tab-' + name);
-    tab.addEventListener('click', function () { setView(name); });
-    tab.addEventListener('keydown', function (event) {
-      var next = index;
-      if (event.key === 'ArrowRight') next = (index + 1) % VIEWS.length;
-      else if (event.key === 'ArrowLeft') next = (index + VIEWS.length - 1) % VIEWS.length;
-      else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = VIEWS.length - 1;
-      else return;
-      event.preventDefault();
-      setView(VIEWS[next]);
-      document.getElementById('tab-' + VIEWS[next]).focus();
-    });
-  });
   document.getElementById('side-toggle').addEventListener('click', function () {
     sidePick = document.getElementById('shell').getAttribute('data-rail') === '1' ? 'full' : 'rail';
     try { localStorage.setItem('agent-board.side', sidePick); } catch (e) {}

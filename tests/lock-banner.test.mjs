@@ -122,7 +122,7 @@ describe('lock banner', { concurrency: 4 }, () => {
 
   test("a busy lock shows the banner, not 'another program has it open'", fixture(async f => {
     const page = await f.draw()
-    // The page opens on Needs you (#2254); the step's tick is under All.
+    // The step's tick is in the closed Other work shelf.
     openBoardView(page, 'all', EN.pgOthers)
     const tick = page.buttons(page.node('board')).find(button => button.textContent === EN.serveTickNext('Finish the step'))
     assert.ok(tick)

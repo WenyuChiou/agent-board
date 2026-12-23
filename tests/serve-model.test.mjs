@@ -183,9 +183,11 @@ test('the page loads the full model’s folded shelf rows on open and on search'
       const rows = { ...model, asks: [] }
       assert.ok(!valuesOf(rows, 'title').includes(words) && !valuesOf(rows, 'text').some(text => typeof text === 'string' && text.includes(words)), `${name} rows are omitted from the first answer`)
       const button = toggle(page, name)
-      assert.equal(button?.getAttribute('aria-expanded'), 'false', name)
-      const before = page.requests.length
-      button.click()
+      // Stopped is open from the start, so the first draw asked for its rows; the other shelves wait for a press (#2722).
+      const isOpenAtStart = name === 'stopped'
+      assert.equal(button?.getAttribute('aria-expanded'), String(isOpenAtStart), name)
+      const before = isOpenAtStart ? 0 : page.requests.length
+      if (!isOpenAtStart) button.click()
       await page.flush()
       assert.equal(page.requests.length, before + 1, name)
       assert.ok(page.visible().includes(words), name)
@@ -201,7 +203,7 @@ test('the page loads the full model’s folded shelf rows on open and on search'
     input.value = 'Older-marker'
     input.events.input()
     await searching.flush()
-    assert.ok(searching.requests.length > 0, 'search loads folded rows')
+    assert.ok(searching.requests.some(request => request.path.includes('shelf=older')), 'search loads folded rows')
     toggle(searching, 'older').click()
     await searching.flush()
     assert.ok(searching.visible().includes('Older-marker'))
@@ -279,7 +281,6 @@ ${more}`
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     assert.ok(page.visible().includes('Stop-marker'), 'the open shelf shows its row')
     writeFileSync(world.path, md('Stop-marker-two', second))
@@ -333,7 +334,6 @@ test('a closed shelf whose only row changed while it was closed keeps counting i
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows its row')
     toggle('stopped').click()
@@ -385,7 +385,6 @@ test('an agent whose session ended while its row sat on a closed shelf reads clo
     const presence = () => page.buttons(page.node('side-agents')).find(button => button.getAttribute('data-agent') === 'codex')?.getAttribute('data-presence')
     openBoardView(page, 'all')
     assert.equal(presence(), 'open', 'the session with its window open reads open')
-    toggle('stopped').click()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic long task'), 'the open shelf shows its row')
     toggle('stopped').click()
@@ -421,7 +420,6 @@ ${block('aa001111', 'moving', isDone ? 'done' : 'ended', isDone ? 'x' : ' ')}${b
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     toggle('done').click()
     await page.flush()
@@ -466,7 +464,6 @@ test('an open shelf whose only row changed stays on the board while its new row 
       return true
     }
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows its row')
     writeFileSync(world.path, md('Synthetic renamed title'))
@@ -562,7 +559,6 @@ test('a moved row does not reveal a folded shelf under a search its old text mat
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     toggle('done').click()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic earlier done title'), 'Done is open with its row')
@@ -596,7 +592,6 @@ test('a folded shelf shown under a filter stays while its only row reloads, and 
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
     agentChip(page, 'codex').click()
-    toggle('stopped').click()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows the Codex row')
     writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
@@ -622,7 +617,6 @@ test('an open shelf whose only row is loading shows its retry press when the loa
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
     const next = (await server.get('/api/board', { first: true })).json().model
@@ -655,7 +649,6 @@ test('an open shelf whose only row changed keeps its count while the new row loa
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     assert.equal(shelfCount(toggle('stopped')), '1', 'the open shelf counts its row')
     writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
@@ -681,7 +674,6 @@ test('a search does not say nothing matches while a shelf it covers loads (#2467
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
     // Opened once and closed again: the shelf keeps its old rows, so it counts as loaded.
-    toggle('stopped').click()
     await page.flush()
     toggle('stopped').click()
     await page.flush()
@@ -704,20 +696,20 @@ test('a search does not show a shelf that never loaded as matching before its ro
   const world = makeWorld()
   try {
     const stamp = new Date(world.now - 5 * 60_000).toISOString()
-    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic done title', 'Done-marker'))
     const server = await serve.start(world)
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    assert.ok(shelfBoard(toggle('stopped')), 'the closed shelf is on the board')
+    assert.ok(shelfBoard(toggle('done')), 'the closed shelf is on the board')
     state.hold = true
     await searchFor(page, 'Zulu')
     assert.ok(state.release, 'the search asks for the shelf rows')
-    assert.ok(isHidden(toggle('stopped')), 'a row with no words yet is not a match')
+    assert.ok(isHidden(toggle('done')), 'a row with no words yet is not a match')
     assert.ok(!page.visible().includes(EN.pgSearchEmpty('Zulu')), 'and nothing says no row matches before they come')
     await state.release()
     await page.flush()
-    assert.ok(isHidden(toggle('stopped')), 'its loaded row does not match')
+    assert.ok(isHidden(toggle('done')), 'its loaded row does not match')
     assert.ok(page.visible().includes(EN.pgSearchEmpty('Zulu')), 'so the search says nothing matches')
   } finally { await world.close() }
 })
@@ -731,7 +723,6 @@ test('a shelf load that gets no answer ends as failed, with its retry press (#24
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
     const next = (await server.get('/api/board', { first: true })).json().model
@@ -776,16 +767,16 @@ test('a search over a shelf whose load timed out shows the shelf again, with the
   const world = makeWorld()
   try {
     const stamp = new Date(world.now - 5 * 60_000).toISOString()
-    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic done title', 'Done-marker'))
     const server = await serve.start(world)
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
     state.hold = true
     await searchFor(page, 'Zulu')
-    assert.ok(isHidden(toggle('stopped')), 'while the shelf loads, its rows are not matches')
+    assert.ok(isHidden(toggle('done')), 'while the shelf loads, its rows are not matches')
     assert.equal((await page.runTimers('shelfTimedOut')).length, 1, 'the load passes its time limit')
-    assert.ok(shelfBoard(toggle('stopped')), 'the shelf comes back, since the search cannot read its rows')
+    assert.ok(shelfBoard(toggle('done')), 'the shelf comes back, since the search cannot read its rows')
     const retry = page.node('side-search-retry')
     assert.ok(retry && !retry.hidden && String(retry.textContent).includes(EN.pressFailed), 'and the retry press shows under the search')
   } finally { await world.close() }
@@ -801,7 +792,6 @@ test('an open shelf seen under a filter comes back when that filter is pressed a
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
     agentChip(page, 'codex').click()
-    toggle('stopped').click()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic stopped title'), 'Stopped shows under the Codex filter')
     writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
@@ -822,34 +812,6 @@ test('an open shelf seen under a filter comes back when that filter is pressed a
   } finally { await world.close() }
 })
 
-// A shelf counts as seen under a filter only where the view puts it on the board (#2412).
-test('a shelf the Working view hides under a filter is not taken as seen there when its row reloads (#2412)', async () => {
-  const world = makeWorld()
-  try {
-    const stamp = new Date(world.now - 5 * 60_000).toISOString()
-    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
-    const server = await serve.start(world)
-    const first = (await server.get('/api/board', { first: true })).json().model
-    const { page, state, toggle } = await shelfPage(server, first)
-    openBoardView(page, 'all')
-    toggle('stopped').click()
-    await page.flush()
-    assert.ok(page.visible().includes('Synthetic stopped title'), 'Stopped is open and loaded')
-    // Under the Codex filter only in the Working view, which leaves Stopped off the board.
-    openBoardView(page, 'working')
-    agentChip(page, 'codex').click()
-    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
-    const next = (await server.get('/api/board', { first: true })).json().model
-    state.hold = true
-    await page.redraw(next)
-    openBoardView(page, 'all')
-    assert.ok(isHidden(toggle('stopped')), 'in All, under a filter it was never seen under, Stopped waits for its rows')
-    await state.release()
-    await page.flush()
-    assert.ok(shelfBoard(toggle('stopped')) && page.visible().includes('Synthetic renamed title'), 'then shows with its new row')
-  } finally { await world.close() }
-})
-
 test('a search says nothing matches once the load of a shelf it covers has failed (#2412)', async () => {
   const world = makeWorld()
   try {
@@ -859,7 +821,6 @@ test('a search says nothing matches once the load of a shelf it covers has faile
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
-    toggle('stopped').click()
     await page.flush()
     writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
     const next = (await server.get('/api/board', { first: true })).json().model

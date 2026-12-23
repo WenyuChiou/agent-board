@@ -35,9 +35,6 @@ test('one word finds a card by project name', { concurrency: false, timeout: 120
     await cardHidden(board, 'Round totals per line or invoice?')
     await page.locator('#filter-clear').waitFor({ state: 'visible' })
 
-    await page.locator('#view-all').click()
-    assert.equal(await search.inputValue(), 'weather', 'All keeps the existing search')
-    await cardShown(board, 'Use ECMWF or GFS grid?')
     await search.fill('UTF-8 phrases')
     await cardHidden(board, 'Use ECMWF or GFS grid?')
     await cardHidden(board, 'Round totals per line or invoice?')
@@ -99,14 +96,14 @@ test("the AI chip set to Codex hides the other AIs' cards", { concurrency: false
     await cardShown(board, 'Merge Antigravity fix?')
     await page.locator('#filter-clear').waitFor({ state: 'hidden' })
 
-    // Narrow drawer: Tab moves forward and backward across Close, search and Needs you without trapping.
+    // Narrow drawer: Tab moves forward and backward across Close, search and the first agent without trapping.
     await page.setViewportSize({ width: 400, height: 800 })
     await page.locator('#drawer-btn').click()
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'drawer-close')
     await page.keyboard.press('Tab')
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'side-search')
     await page.keyboard.press('Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'view-needs')
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('#side-agents') !== null), true)
     await page.keyboard.press('Shift+Tab')
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'side-search')
     await page.keyboard.press('Shift+Tab')
@@ -123,7 +120,6 @@ test('done-only project selection persists and stays uncheckable when zero-count
     await page.setViewportSize({ width: 1280, height: 800 })
     const board = new BoardPage(page)
     await board.open(await startServer())
-    await page.locator('#view-all').click()
     await cardShown(board, 'Merge PR now?')
 
     const projectChip = page.locator('#filter-bar [data-filter-kind="project"] button.f-chip')

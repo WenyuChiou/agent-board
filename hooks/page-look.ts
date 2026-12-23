@@ -39,6 +39,8 @@ export const pageTokens = (headHeight = '54px'): string => {
     'bar-done': 'color-mix(in srgb,var(--ink) 60%,var(--surface))', 'bar-now': 'var(--ink)',
     'btn-line': 'color-mix(in srgb,var(--ink) 55%,var(--surface))',
     'head-h': headHeight,
+    // The row of agents on a phone; the page measures it once it is drawn.
+    'agents-h': '56px',
     ...Object.fromEntries(AGENT_ICONS.map(icon => [`ag-${icon.file}`, icon.tile])),
   }
   const dark = `${cssVars(DARK)};${cssVars(PAGE_DARK)};color-scheme:dark`
@@ -235,25 +237,7 @@ export const motionCss = `
 .open>.fold,.open>.fx>.fx-in>.fold,.card.open>.c-body>.fold{grid-template-rows:1fr}
 @keyframes glow{from{background:var(--current)}to{background:transparent}}
 @keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}
-/* switching a view: the new content rises 6px and fades in; nothing else moves */
-@keyframes enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.enter{animation:enter var(--dur-layout) var(--ease-out)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.dots i{opacity:.7}}
-`
-
-// The agent filter is kept the way the theme is: in a cookie, which every port of the live page shares,
-// and in storage for a page that is a file. The reader and writer are text for the page's own script.
-export const filterStore = String.raw`
-  function savedFilter() {
-    var kept = '';
-    try { var found = /(?:^|;\s*)agent-board\.filter=([a-z0-9-]+)(?:;|$)/.exec(document.cookie || ''); if (found) kept = found[1]; } catch (e) {}
-    if (!kept) { try { kept = localStorage.getItem('agent-board.filter') || ''; } catch (e) {} }
-    return kept;
-  }
-  function saveFilter(agent) {
-    try { if (agent) localStorage.setItem('agent-board.filter', agent); else localStorage.removeItem('agent-board.filter'); } catch (e) {}
-    try { document.cookie = 'agent-board.filter=' + agent + '; Path=/; SameSite=Strict; Max-Age=' + (agent ? 365 * 24 * 3600 : 0); } catch (e) {}
-  }
 `
 
 // The row of agent icons never wraps: when it is full it scrolls sideways, and the edge that has more fades.

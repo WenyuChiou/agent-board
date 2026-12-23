@@ -63,8 +63,6 @@ try {
       await tab.goto(page.url)
       await tab.waitForSelector('body')
       await tab.evaluate(() => document.fonts.ready)
-      // The page opens on Needs you, one card here. All shows the question and the tasks at work together.
-      await tab.click('#view-all')
       await tab.mouse.move(700, 740)
       await pause(1500)
       await tab.screenshot({ path: join(images, `page-${lang}-dark.png`) })
