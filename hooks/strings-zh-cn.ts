@@ -749,6 +749,7 @@ export const ZH_CN: Strings = {
   undoneMany: (n: number): string => `已恢复 ${n} 个任务。`,
   archiveStoppedLeft: (n: number): string => `另有 ${n} 个没有归档：刚刚有变动。`,
   undoChanged: '无法撤销：这项工作在按下后已变更。',
+  undoAllChanged: '无法撤销：你按下之后，看板或归档文件有了变动。这些工作仍在归档里。',
   undoGone: '无法撤销：找不到这项工作了。',
   undoNothing: '没有可撤销的操作。',
   journalNoticeTitle: '完成记录没有保存成功',

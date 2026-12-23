@@ -795,6 +795,7 @@ export const ZH_TW = {
   undoneMany: (n: number): string => `已復原 ${n} 個任務。`,
   archiveStoppedLeft: (n: number): string => `另有 ${n} 個沒有封存：剛剛有變動。`,
   undoChanged: '無法復原：這項工作在按下後已變更。',
+  undoAllChanged: '無法復原：你按下之後，看板或封存檔有了變動。這些工作仍在封存裡。',
   undoGone: '無法復原：找不到這項工作了。',
   undoNothing: '沒有可復原的操作。',
   journalNoticeTitle: '完成紀錄沒有存成功',

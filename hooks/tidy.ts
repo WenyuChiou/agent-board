@@ -67,9 +67,9 @@ export type Asker = { agent: string; ids: readonly string[]; isInbox: boolean }
 type Owner = { agent: string; names: string[]; hasFullId: boolean }
 export type OwnBlock = Owner & { span: BlockSpan; task: ProgressTask; lines: string[]; print: string }
 
-export const agentOf = (agent: string | undefined): string => (agent || 'claude').toLowerCase()
+const agentOf = (agent: string | undefined): string => (agent || 'claude').toLowerCase()
 // The session's full id: `resume=`, or the block's own id when that is longer than the short form (as `matchesSpan` reads it).
-export const fullIdOf = (span: Pick<BlockSpan, 'session' | 'resume'>): string | null => span.resume ?? (span.session.length > 8 ? span.session : null)
+const fullIdOf = (span: Pick<BlockSpan, 'session' | 'resume'>): string | null => span.resume ?? (span.session.length > 8 ? span.session : null)
 
 // What Archive all under Stopped may take from a text (#2682): whole closed blocks that hold their session's one task, not
 // finished (that is a Done row), and no step that asks. It counts the lines as written: a second `###` is a task of the

@@ -1,7 +1,6 @@
-import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf, shortId } from './blocks'
+import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
 import { readable } from './parse'
 import { sha256 } from './sha256'
-import { agentOf, fullIdOf } from './tidy'
 
 const TASK = /^###\s+(.+?)\s*#*\s*$/, PROJECT = /^##\s+(.+?)\s*#*\s*$/
 export type UndoKind = 'archive' | 'done'
@@ -236,19 +235,17 @@ export const recordBlocks = (before: string, after: string, spans: readonly Bloc
 }
 
 // Undo of that press. Right after it, the file as it was, byte for byte. After another write, every block goes to the end of its
-// project's section, and the result must read as `current` with exactly those blocks added; a session that is on the board
-// again, or a project with two sections of its name (the owner's call on #2512), refuses the whole Undo. A block that was not
-// there before the press is such a session by the rule of `matchesSpan`: the same AI and the same full id, or the same short id
-// when one of the two has no full id.
+// project's section, and the result must read as `current` with exactly those blocks added. A project with two sections of its
+// name (the owner's call on #2512) refuses the whole Undo, and so does any block whose marker the press did not leave there. It
+// may be one of those sessions, back under an id written another way: an old hook, a hand and the inbox each write their own.
 const restoreBlocks = (current: string, record: UndoRecord, blocks: NonNullable<UndoRecord['blocks']>): UndoOutcome => {
   if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
   const changed = { ok: false, reason: 'changed' } as const, eol = eolOf(current), lines = linesOf(current), seen = seenOf(lines)
-  const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>(), old = scanBlocks(linesOf(record.before))
-  const fullOf = (one: BlockSpan): string => `${agentOf(one.agent)}\n${fullIdOf(one) ?? ''}`, shortOf = (one: BlockSpan): string => `${agentOf(one.agent)}\n${shortId(one.session)}`
-  const pairOf = (one: BlockSpan): string => `${one.session}\n${fullOf(one)}`, was = new Set(old.map(pairOf)), left = old.filter(one => names.has(one.session))
-  const fulls = new Set(left.filter(one => fullIdOf(one) !== null).map(fullOf)), shorts = new Set(left.map(shortOf)), bare = new Set(left.filter(one => fullIdOf(one) === null).map(shortOf))
-  const isBack = (one: BlockSpan): boolean => names.has(one.session) || !was.has(pairOf(one)) && (fulls.has(fullOf(one)) || (fullIdOf(one) === null ? shorts : bare).has(shortOf(one)))
-  if (record.isUnplaced || scanBlocks(lines).some(isBack)) return changed
+  const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>(), stayed = new Map<string, number>()
+  const markOf = (one: BlockSpan): string => JSON.stringify([one.session, one.agent ?? '', one.resume ?? ''])
+  for (const one of scanBlocks(linesOf(record.before))) if (!names.has(one.session)) stayed.set(markOf(one), (stayed.get(markOf(one)) ?? 0) + 1)
+  const isNewcomer = (one: BlockSpan): boolean => { const count = stayed.get(markOf(one)) ?? 0; stayed.set(markOf(one), count - 1); return count < 1 }
+  if (record.isUnplaced || scanBlocks(lines).some(isNewcomer)) return changed
   for (const one of blocks) byProject.set(one.project, [...(byProject.get(one.project) ?? []), '', ...one.lines])
   const places = [...byProject].map(([project, own]) => ({ project, own, secs: sectionsOf(seen, project) }))
   if (places.some(one => one.secs.length > 1)) return changed

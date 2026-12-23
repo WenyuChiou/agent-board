@@ -1905,7 +1905,7 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
       }
       return reverted.text
     })
-    if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? s.undoChanged : s.boardWriteFailed }
+    if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? record.blocks === undefined ? s.undoChanged : s.undoAllChanged : s.boardWriteFailed }
   }
   const failStage = (stage: 'archive' | 'journal' | 'done') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
   // The archive step is one write for the whole press. Once the file is replaced it is done, even if reading it back failed:

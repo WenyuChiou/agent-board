@@ -752,6 +752,7 @@ export const EN: Strings = {
   undoneMany: (n: number): string => `Restored ${n} ${n === 1 ? 'task' : 'tasks'}.`,
   archiveStoppedLeft: (n: number): string => n === 1 ? '1 more was not archived: it changed just now.' : `${n} more were not archived: they changed just now.`,
   undoChanged: 'Could not undo: that task changed since your press.',
+  undoAllChanged: 'Could not undo: the board or its archive changed after your press. The tasks stay archived.',
   undoGone: 'Could not undo: that task is no longer on the board.',
   undoNothing: 'Nothing to undo.',
   journalNoticeTitle: 'Step history not saved',
