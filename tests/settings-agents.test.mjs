@@ -355,6 +355,11 @@ test('Settings takes the approval setup recorded only for the Codex this board w
       assert.equal(result.json().rows.find(row => row.agent === 'codex').state, state, args.join(' '))
     } finally { await board.close() }
   }
+  writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex'))
+  const board = await f.start()
+  try {
+    assert.equal((await board.call('GET', '/api/agents')).json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentOnBoard, 'approved, with a card of its own (#2451)')
+  } finally { await board.close() }
   assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
 })
 
