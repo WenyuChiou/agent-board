@@ -68,7 +68,10 @@ const claimWhole = (file: string, busy?: (code: string) => void): Claim | null |
       writeFileSync(fd, text)
       identity = fstatSync(fd)
     } finally { closeSync(fd) }
-    linkSync(own, file)
+    try { linkSync(own, file) } catch (error) {
+      // A network disk can lose the answer to a link it made: the file then has two names, and this program has the lock.
+      if (lstatSync(own).nlink < 2) throw error
+    }
     return { fd: null, text, device: identity.dev, inode: identity.ino }
   } catch (error) {
     if ((error as { code?: string }).code !== 'EEXIST') return undefined
