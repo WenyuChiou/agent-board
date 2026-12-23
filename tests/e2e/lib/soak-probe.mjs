@@ -10,7 +10,8 @@ import { runInNewContext } from 'node:vm'
 // operations by kind and requests served) and appends one JSON line every 10 s (or every
 // E2E_SOAK_PROBE_EVERY_MS) and at exit. With E2E_SOAK_PROBE_PATHS=1 it also counts each kind for
 // each file under the board's folder, keyed by its path relative to that folder, so a check can
-// say which files were read. It
+// say which files were read, and the folder watch's events for each file there ("?" for one with no
+// name), so a check can tell a stretch in which something was reported from an idle one. It
 // changes nothing the board does: every wrapper returns and throws what the original does. Its own
 // writes are left out of the counts by file name, since Node's appendFileSync writes through the
 // wrapped exports. It counts no process launches, so it never touches the process module the L0
@@ -36,6 +37,17 @@ if (dir && role !== 'other') {
     const key = inside.split(sep).join('/')
     const counts = paths[key] ??= {}
     counts[kind] = (counts[kind] ?? 0) + 1
+  }
+
+  // The board opens each watch as watch(folder, listener).
+  const events = {}
+  if (board !== undefined) {
+    const watch = fs.watch
+    fs.watch = (folder, listener) => watch(folder, (event, name) => {
+      const inside = name === null ? '?' : relative(board, join(folder, String(name))).split(sep).join('/')
+      events[inside] = (events[inside] ?? 0) + 1
+      return listener(event, name)
+    })
   }
 
   const kinds = ['open', 'read', 'readFile', 'write', 'writeFile', 'appendFile', 'stat', 'lstat', 'fstat', 'readdir', 'opendir', 'exists', 'access', 'rename', 'unlink', 'rm', 'rmdir', 'mkdir', 'copyFile', 'realpath', 'link', 'chmod', 'utimes']
@@ -90,7 +102,7 @@ if (dir && role !== 'other') {
     try {
       const heapAfterGc = collect === undefined ? undefined : (collect(), process.memoryUsage().heapUsed)
       const memory = process.memoryUsage()
-      const line = JSON.stringify({ at: Math.round(performance.timeOrigin + performance.now()), pid: process.pid, role, rss: memory.rss, heapUsed: memory.heapUsed, heapAfterGc, external: memory.external, arrayBuffers: memory.arrayBuffers, ops: { ...ops }, requests, ...(paths === undefined ? {} : { paths: structuredClone(paths) }) })
+      const line = JSON.stringify({ at: Math.round(performance.timeOrigin + performance.now()), pid: process.pid, role, rss: memory.rss, heapUsed: memory.heapUsed, heapAfterGc, external: memory.external, arrayBuffers: memory.arrayBuffers, ops: { ...ops }, requests, ...(paths === undefined ? {} : { paths: structuredClone(paths), events: { ...events } }) })
       append(file, `${line}\n`)
     } catch {
       // A probe that cannot write stays silent; the board must not notice it.
