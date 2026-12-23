@@ -536,7 +536,17 @@ describe('L4 time and scale', () => {
         }
         assert.fail(`The probe wrote no line in 5 s: ${JSON.stringify(lines().at(-1))}`)
       }
-      const start = await lineAfter(lastAnswered)
+      // An event the folder watch reports after a poll makes the next poll read that file again, and change
+      // times that stand still do not show it (#2736). So the stretch starts after a poll with no event from
+      // before it to the line after it.
+      let before = await lineAfter(lastAnswered)
+      let start = before
+      for (let quiet = false; !quiet; before = start) {
+        await poll()
+        start = await lineAfter(lastAnswered)
+        quiet = isDeepStrictEqual(start.events, before.events)
+        assert.ok(quiet || Date.now() - began < 60000, `The folder watch did not go quiet in 60 s. Events by file ${JSON.stringify(start.events)}`)
+      }
       // S6: the probe counts by file (and, after the stretch, it counted progress.md's stats).
       assert.ok(start.paths, 'The probe counted no file: E2E_SOAK_PROBE_PATHS is off')
       // S4: the server has read the seeded journal.
@@ -569,8 +579,9 @@ describe('L4 time and scale', () => {
       const perPoll = (total(end.ops) - total(start.ops)) / POLLS
       const kinds = Object.fromEntries(Object.keys(end.ops).map(kind => [kind, end.ops[kind] - (start.ops[kind] ?? 0)]).filter(([, count]) => count > 0))
       const files = Object.fromEntries(Object.keys(end.paths).map(name => [name, total(end.paths[name]) - total(start.paths[name] ?? {})]).filter(([, count]) => count > 0))
-      assert.ok(perPoll <= PAGE_IDLE_POLL_FILE_OPS, `${perPoll} file operations per idle poll on a board of ${BLOCKS} tasks, ${LIVE_SESSIONS} live and ${asks} asking, with ${JOURNAL_LINES} journal lines; the ceiling is ${PAGE_IDLE_POLL_FILE_OPS}. By kind over ${POLLS} polls: ${JSON.stringify(kinds)}; by file: ${JSON.stringify(files)}`)
-      t.diagnostic(`D24 idle poll: ${perPoll} file operations per poll over ${POLLS} polls; by kind ${JSON.stringify(kinds)}; by file ${JSON.stringify(files)}`)
+      const events = Object.fromEntries(Object.keys(end.events).map(name => [name, end.events[name] - (start.events[name] ?? 0)]).filter(([, count]) => count > 0))
+      assert.ok(perPoll <= PAGE_IDLE_POLL_FILE_OPS, `${perPoll} file operations per idle poll on a board of ${BLOCKS} tasks, ${LIVE_SESSIONS} live and ${asks} asking, with ${JOURNAL_LINES} journal lines; the ceiling is ${PAGE_IDLE_POLL_FILE_OPS}. By kind over ${POLLS} polls: ${JSON.stringify(kinds)}; by file: ${JSON.stringify(files)}; events of the folder watch: ${JSON.stringify(events)}`)
+      t.diagnostic(`D24 idle poll: ${perPoll} file operations per poll over ${POLLS} polls; by kind ${JSON.stringify(kinds)}; by file ${JSON.stringify(files)}; events of the folder watch ${JSON.stringify(events)}`)
     } finally { await world.close() }
   })
 

@@ -548,16 +548,8 @@ test('StopWait worker preserves complete continue stdout when child exits non-ze
     const queued = existsSync(pendingDir) ? readdirSync(pendingDir).filter(name => name.endsWith('.json')) : []
     assert.deepEqual(queued, [])
 
+    // A script that hangs after its print, cut at the deadline: the wait-hook test below, whose deadline fits two Node starts (#2718).
     writeFileSync(fakeScript, `globalThis.AGENT_BOARD = {"hookVersion":${tsMod.HOOK_VERSION},"x":1}\nprocess.stdout.write(JSON.stringify({ decision: 'continue', reason: 'Accepted before timeout' }) + '\\n')\nsetTimeout(() => {}, 10000)\n`)
-    const resTimeout = spawnSync(process.execPath, [
-      worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', 'StopWait', '--hook-deadline', String(Date.now() + 800),
-      '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'StopWait', '--progress-file', progress,
-    ], { cwd: home, encoding: 'utf8', windowsHide: true, timeout: 10000, input: JSON.stringify({ conversationId: session, hook_event_name: 'Stop' }) })
-    assert.equal(resTimeout.status, 0, resTimeout.stderr)
-    const timeoutOut = JSON.parse(resTimeout.stdout.trim())
-    assert.equal(timeoutOut.decision, 'continue')
-    assert.equal(timeoutOut.reason, 'Accepted before timeout')
-    assert.match(readFileSync(logFile, 'utf8'), /antigravity StopWait REPORTER_TIMEOUT\r?\n/)
     // A deliver-only run (Codex's connector, #1838) is held like a wait, and its line says Deliver (#2392).
     const resDeliver = spawnSync(process.execPath, [
       worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', 'Stop', '--hook-deadline', String(Date.now() + 800),
@@ -686,6 +678,10 @@ test('a wait hook that timed out or failed after printing continue is forwarded 
       assert.match(out.reason, /Choose Green/)
       const status = f.one('msg-worker-cut').status
       assert.ok(!['accepted', 'queued'].includes(status), `${ending}: ${status}`)
+      const log = readFileSync(join(f.home, '.agent-board', 'hook-errors.log'), 'utf8')
+      assert.match(log, deadline === undefined ? /antigravity StopWait REPORTER_FAILED\r?\n/ : /antigravity StopWait REPORTER_TIMEOUT\r?\n/, ending)
+      const pending = join(f.root, 'pending')
+      assert.deepEqual(existsSync(pending) ? readdirSync(pending).filter(name => name.endsWith('.json')) : [], [], ending)
     })
   }
 })
