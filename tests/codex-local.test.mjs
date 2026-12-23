@@ -17708,10 +17708,7 @@ test('a hook that meets a young claim whose own second name cannot be removed st
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
-for (const [what, title] of [
-  ['held', 'an old claim whose own second name cannot be removed is taken over by the next hook\'s job (#2743)'],
-  ['gone', 'a claim whose own second name another reader removes while it is read is still read as its holder\'s (#2743)'],
-]) test(title, { timeout: 30000 }, () => fixture(async f => {
+const takeOverTwoNamedClaim = async (f, what) => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
   const probe = recoveryProbe(f)
@@ -17727,7 +17724,9 @@ for (const [what, title] of [
     // Held names stay behind, the old claim's and the hook's own; no claim does.
     assert.deepEqual(claimFiles(recovery).filter(left => what === 'gone' || !left.endsWith('.new')), [])
   } finally { await stopRecoveryHelpers(probe) }
-}))
+}
+test('an old claim whose own second name cannot be removed is taken over by the next hook\'s job (#2743)', { timeout: 30000 }, () => fixture(f => takeOverTwoNamedClaim(f, 'held')))
+test('a claim whose own second name another reader removes while it is read is still read as its holder\'s (#2743)', { timeout: 30000 }, () => fixture(f => takeOverTwoNamedClaim(f, 'gone')))
 
 test('a recovery pass takes a claim over with its writer\'s own second name still there, and refuses one with any other second name (#2743)', () => fixture(f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
