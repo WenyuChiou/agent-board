@@ -4758,8 +4758,10 @@ test('a store rename refused for another reason is not retried, and the receiver
 // decides whether a message was durably claimed before the response was lost.
 const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => true) => {
   const upstream = new URL(board.address)
-  let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null
+  let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null, letPolls
   const lost = []
+  // held-after-starting: once the board has taken a starting receipt, later polls wait here until letPolls(), then reach the board (#2753).
+  const held = mode === 'held-after-starting' ? new Promise(done => { letPolls = done }) : null
   const server = createServer(async (req, res) => {
     // Every answer closes its connection: a client keeps no idle socket here, so no keep-alive timer of its own can fire
     // after the test has ended (Node 22's undici 6 under a later test's mocked clearTimeout, #1507).
@@ -4777,6 +4779,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
       }
       // forbidden-after-claim: the poll that hands a message out is answered, every later poll is refused for good (403).
       if (isPoll && mode === 'forbidden-after-claim' && hasClaimed) return fail(403)
+      if (isPoll && held && startedBy !== null) await held
       // A starting receipt (#1507). starting-busy: the first is answered as a busy store that saved nothing (503); starting-lost:
       // each reaches the board and its answer is lost; forbidden-after-starting: once the fake daemon has turn/start (isStarted),
       // every later poll of the connection that said it is refused for good, and the polls of any other connection reach the
@@ -4796,7 +4799,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
       // starting-dropped: the first starting receipt never reaches the board. starting-lost-unsent-dropped: no unsent receipt does (#2751).
       const isUnsent = req.url === '/api/messages/receipt' && JSON.parse(body).status === 'unsent'
       if (isStarting && mode === 'starting-dropped' && startings === 1 || isUnsent && mode === 'starting-lost-unsent-dropped') { faults += 1; req.socket.destroy(); return }
-      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && !String(mode).startsWith('claim-') && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
+      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && mode !== 'held-after-starting' && !String(mode).startsWith('claim-') && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
         if (mode === 'network' || mode === 'timeout') {
           faults += 1
           if (mode === 'network') req.socket.destroy()
@@ -4842,7 +4845,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
   await new Promise(done => server.listen(0, '127.0.0.1', done))
   return {
     address: `http://127.0.0.1:${server.address().port}/?t=${upstream.searchParams.get('t')}`,
-    faults: () => faults, lost: () => lost, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed,
+    faults: () => faults, lost: () => lost, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed, letPolls: () => letPolls?.(),
     close: () => new Promise(done => { server.close(done); server.closeAllConnections() }),
   }
 }
@@ -8780,18 +8783,24 @@ test('a delivered Codex turn that waits on an approval when another connection c
 const codexInterrupts = daemon => daemon.calls().filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId)
 
 test('a Codex turn whose acceptance the board refuses, because another connection contested the session while turn/start was out, is still interrupted at the limit, and its message settles uncertain once the receiver is back (#318)', () => codexFixture(async (board, dir) => {
-  // The turn begins and waits on an approval at once, and says so; the answer to turn/start comes 1.2 s later. This receiver asks
-  // the board every 2 seconds, as the page's does, so it learns of the contest only from the refused receipt.
-  const daemon = codexDaemon(dir, { approval: 'hold', startDelay: 1200 })
+  // The turn begins and waits on an approval at once, and says so. The test decides what comes first, not a clock (#2753): turn/start is
+  // answered only once the other connection is registered, and the polls the receiver sends after it said `starting` wait until the board
+  // has refused its receipt, for a poll would tell it of the contest too and it would send no receipt.
+  const startHold = join(dir, 'start-hold')
+  writeFileSync(startHold, '')
+  const daemon = codexDaemon(dir, { approval: 'hold', startHold })
+  const proxy = await pollingProxy(board, 'held-after-starting')
   const errors = []
-  const receiver = codexReceiver(board, daemon, { approvalMs: 3000, pollMs: 2000, onError: error => errors.push(error.message) })
+  const receiver = codexReceiver(board, daemon, { boardUrl: proxy.address, approvalMs: 3000, onError: error => errors.push(error.message) })
   let holder
   try {
     assert.equal(await codexSend(board, await codexConnection(board)), 200)
     await waitFor(async () => codexStarts(daemon) === 1)
     holder = (await board.call('/api/messages/register', { agent: 'codex', session: codexCurrent, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session' })).body
+    rmSync(startHold)
     // The board refuses the `accepted` receipt of a contested connection. The turn runs all the same.
     await waitFor(async () => errors.includes('CONTESTED'))
+    proxy.letPolls()
     // The receiver lets its contested connection go, and the board settles the claim that connection held.
     await codexUncertain(board, 'AB-CX-001', 'DISCONNECTED')
     assert.deepEqual(codexInterrupts(daemon), [])
@@ -8804,7 +8813,9 @@ test('a Codex turn whose acceptance the board refuses, because another connectio
     assert.equal(codexStarts(daemon), 1)
   } finally {
     if (holder) await board.call('/api/messages/disconnect', { connection: holder.id, secret: holder.secret, turn: 'session' })
+    proxy.letPolls()
     await receiver.close()
+    await proxy.close()
   }
 }))
 

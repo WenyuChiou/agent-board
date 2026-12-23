@@ -11,10 +11,8 @@ export class BoardPage {
     await this.page.locator('#board > *').first().waitFor()
   }
 
-  async openView(view, ...shelves) {
-    if ((await this.page.locator('#shell').getAttribute('data-view')) !== view) {
-      await this.page.locator(`#view-${view}:visible, #tab-${view}:visible`).click()
-    }
+  // The page is one list (#2722): `_part` names what a caller goes on to read, and only the folds are pressed.
+  async openView(_part, ...shelves) {
     for (const shelf of shelves) {
       const head = this.main.locator(`button[data-shelf="${shelf}"]`)
       await head.waitFor()

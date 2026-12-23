@@ -385,11 +385,16 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
   }
 }
 
-// Open the same view and folds a person uses before reading their rows.
-export const openBoardView = (dom, view, ...folds) => {
-  const shell = dom.node('shell')
-  if (shell.getAttribute('data-view') !== view) dom.node('view-' + view).click()
-  assert.equal(shell.getAttribute('data-view'), view)
+// Open the same folds a person uses before reading their rows. The page is one list (#2722): `_part` names what a
+// caller goes on to read, and nothing is pressed for it.
+// A folded row under Other work or Stopped puts its body into the page at its first press (#2722): press each one
+// open, as a person does before using what it holds.
+const openFoldedRows = dom => {
+  const bare = node => node.childNodes.flatMap(child => [...(String(child.className).split(' ')[0] === 'row-btn' && child.getAttribute('aria-expanded') === 'false' ? [child] : []), ...bare(child)])
+  for (const head of bare(dom.node('board'))) head.click()
+}
+
+export const openBoardView = (dom, _part, ...folds) => {
   const buttons = node => node.childNodes.flatMap(child => [...(child.tag === 'button' ? [child] : []), ...buttons(child)])
   for (const fold of folds) {
     const { root = 'board', label = fold } = fold
@@ -401,6 +406,7 @@ export const openBoardView = (dom, view, ...folds) => {
     const hasMore = toggle.className === 'link list-more' && !toggle.hidden
     if (isClosed || hasMore) toggle.click()
   }
+  if (folds.length) openFoldedRows(dom)
 }
 
 export const serve = {

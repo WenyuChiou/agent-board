@@ -1332,8 +1332,6 @@ export const ZH_CN: Strings = {
   pgOffline: '已关闭',
   pgNotSeen: '30 分钟没有消息',
   pgStateOpen: '开着',
-  pgViewWorking: '进行中',
-  pgViewAll: '全部',
   // The status marks' names for screen readers (#2270); the visible label beside a mark stays.
   markNeeds: '需要你回应',
   markWorking: '进行中',
@@ -1342,7 +1340,6 @@ export const ZH_CN: Strings = {
   pgOverflow: (n: number): string => `+${n}`,
   pgStartSession: '你的看板准备好了',
   pgOverview: '总览',
-  pgViews: '视图',
   pgProjects: '项目',
   pgSideFold: '收起侧栏',
   pgSideOpen: '展开侧栏',

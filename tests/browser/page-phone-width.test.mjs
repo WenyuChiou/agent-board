@@ -79,17 +79,6 @@ test('at phone widths nothing on the page runs past its edge', { timeout: 180_00
     await page.waitForFunction(() => scrollY > 0)
     const top = await page.locator('nav#agents').evaluate(element => element.getBoundingClientRect().top)
     assert.ok(Math.abs(top) <= 2, `the icon row is at ${top}px`)
-
-    // Picking a view from the phone drawer closes the drawer and hides the other sections.
-    await page.evaluate(() => scrollTo(0, 0))
-    await page.locator('#drawer-btn').click()
-    await page.locator('#view-working').waitFor({ state: 'visible' })
-    await page.locator('#view-working').click()
-    await page.locator('#drawer-btn[aria-expanded="false"]').waitFor({ state: 'attached' })
-    await page.locator('[data-sec="needs"]').waitFor({ state: 'hidden' })
-    await page.locator('#drawer-btn').click()
-    await page.locator('#view-needs').click()
-    await page.locator('[data-sec="needs"]').waitFor({ state: 'visible' })
   })
 })
 
@@ -120,40 +109,6 @@ test('pressing a waiting question opens its sheet with its answers', { timeout: 
       const target = await answer.boundingBox()
       assert.ok(target.height >= 44, `${name}: ${target.height}px`)
     }
-  })
-})
-
-test('below 640 px the three views are tabs', { timeout: 120_000 }, async () => {
-  await browserFixture('phone-view-tabs', async ({ page, progress, startServer }) => {
-    writeProgress(progress, block(0, 'codex'))
-    await page.setViewportSize({ width: 639, height: 812 })
-    const board = new BoardPage(page)
-    await board.open(await startServer())
-
-    const tablist = page.getByRole('tablist')
-    const tabs = tablist.getByRole('tab')
-    await tablist.waitFor({ state: 'visible' })
-    assert.equal(await tabs.count(), 3)
-    // Each tab keeps its label; Needs you shows its count and a named mark, In progress at 0 neither (#2270).
-    assert.deepEqual(await tabs.allTextContents(), ['Needs you1', 'In progress', 'All'])
-    assert.equal(await tablist.getByRole('img', { name: 'Needs your input' }).count(), 1)
-    assert.equal(await tablist.getByRole('img', { name: 'Working' }).count(), 0)
-    const panel = page.getByRole('tabpanel')
-    const needs = tablist.getByRole('tab', { name: 'Needs you' })
-    assert.equal(await needs.getAttribute('aria-selected'), 'true')
-    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
-    const working = tablist.getByRole('tab', { name: 'In progress' })
-    await working.click()
-    assert.equal(await working.getAttribute('aria-selected'), 'true')
-    assert.equal(await needs.getAttribute('aria-selected'), 'false')
-    assert.equal(await panel.getAttribute('aria-labelledby'), 'tab-working')
-    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'hidden' })
-    await tablist.getByRole('tab', { name: 'All', exact: true }).click()
-    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
-
-    await page.setViewportSize({ width: 640, height: 812 })
-    await tablist.waitFor({ state: 'hidden' })
-    await page.locator('#side-views').waitFor({ state: 'visible' })
   })
 })
 
@@ -239,10 +194,7 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
       await page.setViewportSize({ width: 480, height: 900 })
       await page.locator('#hud-filter-btn').waitFor({ state: 'visible' })
       assert.equal(await page.locator('#filter-bar').isVisible(), false, '480px HUD hides idle #filter-bar')
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in Needs you')
-      await page.locator('#drawer-btn').click()
-      await page.locator('#view-all').click()
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in All')
+      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk')
       await page.locator('[data-sec="done"] .shelf').waitFor({ state: 'visible' })
       assert.equal(await page.locator('[data-sec="done"] .shelf.open').count(), 0, '480px HUD keeps Done collapsed on initial load to preserve Working rows')
       await page.locator('[data-sec="done"] .shelf-head').click()
@@ -272,5 +224,25 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
     } finally {
       await Promise.all([cliRecv.close(), appRecv.close()])
     }
+  })
+})
+
+test('a count at the top of a phone page brings its part into sight below the row of agents (#2722)', { timeout: 120_000 }, async () => {
+  await browserFixture('count-below-agents', async ({ page, progress, startServer }) => {
+    const working = index => block(index, index % 2 ? 'claude' : 'codex').replace('state=waiting', 'state=working').replace('- [?] Choose', '- [~] Read')
+    writeProgress(progress, [...Array.from({ length: 4 }, (_, index) => block(index, 'claude')), ...Array.from({ length: 14 }, (_, index) => working(index + 4))].join('\n'))
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 375, height: 700 })
+    await board.open(await startServer())
+    await page.locator('#jump-run').press('Enter')
+    const heading = page.locator('#board [data-sec="working"] .sec-head')
+    await page.waitForFunction(() => document.querySelector('#board [data-sec="working"] .sec-head').getBoundingClientRect().top < 120)
+    const [bar, top] = [await page.locator('nav#agents').boundingBox(), await heading.boundingBox()]
+    assert.equal(bar.y, 0, 'the row of agents stays at the top')
+    assert.ok(top.y >= bar.height, `heading at ${top.y}, under a row that ends at ${bar.height}`)
+    // The keyboard goes on from the part the count brought in, so nothing scrolls back up.
+    await page.keyboard.press('Tab')
+    assert.equal(await page.evaluate(() => Boolean(document.activeElement.closest('[data-sec="working"]'))), true, 'the next Tab is in the running part')
+    assert.ok((await heading.boundingBox()).y < 120, 'the part stays in sight')
   })
 })

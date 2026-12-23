@@ -51,9 +51,8 @@ export const rowBoard = now => {
   })]).join('\n')
 }
 
-// Keep the row layout checks on every fixture row as the page starts in Needs you and caps Working.
+// Keep the row layout checks on every fixture row: the page caps the running rows and folds its shelves.
 export const SHOW_ROWS = `
-  if (document.getElementById('shell').getAttribute('data-view') !== 'all') document.getElementById('view-all').click()
   document.querySelector('#working-now .list-more:not([hidden])')?.click()
   document.querySelectorAll('.shelf-head[aria-expanded="false"]').forEach(head => head.click())
   if (document.querySelector('.shelf-head[aria-expanded="true"] + .fold > .fold-in > p.t-quiet[role="status"]')) return null
