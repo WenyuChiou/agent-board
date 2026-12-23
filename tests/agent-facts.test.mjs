@@ -75,6 +75,16 @@ test('an event still in the queue a minute later, after its last saved report, s
   assert.equal(kind(10, { log }), 'stopped')
 })
 
+// Some cards keep their time in whole seconds; the queue and the log keep milliseconds.
+test('an event of the same second as the last saved report is that report, not a lost one (#2684)', () => {
+  const second = Date.parse(at(30))
+  assert.equal(second % 1000, 0)
+  for (const [ms, expected] of [[450, 'yes'], [999, 'yes'], [1000, 'stopped']]) {
+    assert.equal(facts({ lines: block('cursor', 30), queued: [{ agent: 'cursor', at: second + ms }] }).reports.kind, expected, `queued ${ms} ms later`)
+    assert.equal(facts({ lines: block('cursor', 30), log: `${new Date(second + ms).toISOString()} cursor REPORTER_FAILED LOCK_BUSY` }).reports.kind, expected, `failed ${ms} ms later`)
+  }
+})
+
 test('a card with no readable time is no report (#2684)', () => {
   const lines = block('cursor', 5).map(line => line.replace(/ updated=\S+/, ''))
   assert.equal(facts({ lines }).reports.kind, 'notYet')

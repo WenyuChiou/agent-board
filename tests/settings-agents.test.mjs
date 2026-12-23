@@ -1,7 +1,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -341,7 +341,7 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
 
 test('events of two AIs left in one queue show on both rows, and another board\'s event on none (#2684)', { timeout: 25_000 }, async () => {
   const f = fixture()
-  for (const agent of ['cursor', 'muse', 'opencode']) f.setup('--agent', agent, '--apply')
+  for (const agent of ['cursor', 'muse', 'opencode', 'grok']) f.setup('--agent', agent, '--apply')
   const pending = join(f.data, 'pending'), at = Date.now() - 10 * 60_000
   mkdirSync(pending)
   const queue = (index, entry, ending = '.json') => writeFileSync(join(pending, `${String(at + index).padStart(15, '0')}-synthetic-${index}${ending}`), JSON.stringify(entry))
@@ -349,14 +349,18 @@ test('events of two AIs left in one queue show on both rows, and another board\'
   queue(2, { version: 1, kind: 'raw', at, argv: ['--agent-status', '--agent', 'muse', '--progress-file', f.progress], payload: {} }, '.raw.json')
   queue(3, { version: 1, mode: '--agent-status', agent: 'opencode', session: 'a1b2c3d4', status: 'working', progress: join(f.root, 'another', 'progress.md') })
   writeFileSync(join(pending, 'broken.json'), '{')
+  // A link is no event of the queue: both read files only. Windows may not let this account make one.
+  const kept = join(f.root, 'linked-event.json')
+  writeFileSync(kept, JSON.stringify({ version: 1, mode: '--agent-status', agent: 'grok', session: 'a1b2c3d4', status: 'working', progress: f.progress }))
+  try { symlinkSync(kept, join(pending, `${String(at + 4).padStart(15, '0')}-synthetic-4.json`), 'file') } catch (error) { if (error.code !== 'EPERM') throw error }
   const board = await f.start()
   try {
     const { rows } = (await board.call('GET', '/api/agents')).json()
-    const kinds = Object.fromEntries(['cursor', 'muse', 'opencode'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
-    assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet' })
+    const kinds = Object.fromEntries(['cursor', 'muse', 'opencode', 'grok'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
+    assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet', grok: 'notYet' })
   } finally { await board.close() }
   const { checks } = JSON.parse(spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }).stdout)
-  assert.deepEqual(['cursor', 'muse', 'opencode'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet'], 'doctor says the same')
+  assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet', 'notYet'], 'doctor says the same')
 })
 
 test('an AI set up for another board, with others beside it, is not offered a setup that would refuse (#2684)', { timeout: 25_000 }, async () => {
