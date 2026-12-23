@@ -160,7 +160,8 @@ export const boardClient = address => {
             if (started >= leaseUntil) throw new Error('CONNECTION_EXPIRED')
             // holds: the board puts back every claim this list does not name and nobody said `starting` for, so an answer this
             // client never read does not lose its message (#2751). A board that did not offer it refuses the field.
-            const holds = marksStart && registered.holds === true ? { holds: [...inFlight.values()] } : {}
+            // The board takes at most eight and has one open claim of a session at a time, so the newest eight always name it.
+            const holds = marksStart && registered.holds === true ? { holds: [...inFlight.values()].slice(-8) } : {}
             const asked = { ...credentials, turn, ...(canReceive ? { receive } : {}), ...holds }
             let result
             if (reason === undefined || !saysReason) result = await call('poll', asked)

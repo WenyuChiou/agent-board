@@ -11454,6 +11454,33 @@ test('a message handed out again while its first delivery is still ending is not
   } finally { release(); await receiver.close(); await proxy.close() }
 }))
 
+test('nine dismissed messages whose deliveries still hang do not end the connection (#2751)', () => fixture(async (board, dir) => {
+  const proxy = await pollingProxy(board, 'pass')
+  const handed = []
+  let release
+  const ending = new Promise(done => { release = done })
+  const receiver = await holdingReceiver(board, dir, proxy.address, async (message, _accept, begin, _unsent, starting) => {
+    handed.push(message.id)
+    if (message.id !== 'hang-last') { await ending; return }
+    await starting()
+    begin()
+    return 'ACK ' + message.nonce
+  })
+  try {
+    for (let index = 1; index <= 9; index += 1) {
+      const id = 'hang-' + index
+      await board.call('/api/messages/send', { ...input, id, target: receiver.id })
+      await waitFor(() => handed.includes(id))
+      await board.call('/api/messages/dismiss', { id })
+    }
+    const polls = proxy.polls()
+    await waitFor(() => proxy.polls() >= polls + 2)
+    await board.call('/api/messages/send', { ...input, id: 'hang-last', target: receiver.id })
+    await waitFor(async () => await statusOf(board, 'hang-last') === 'acknowledged')
+    assert.deepEqual([receiver.isClosed(), handed.length], [false, 10])
+  } finally { release(); await receiver.close(); await proxy.close() }
+}))
+
 test('a poll does not put back an unstarted claim past the open limit (#2751)', () => startHub((hub, _reopen, saved) => {
   const now = Date.now()
   const one = m5aRegister(hub(), now)

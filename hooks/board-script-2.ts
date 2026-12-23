@@ -4815,7 +4815,7 @@ export const LINES = [
 "            const started = Date.now();",
 "            if (started >= leaseUntil)",
 "              throw new Error(\"CONNECTION_EXPIRED\");",
-"            const holds = marksStart && registered.holds === true ? { holds: [...inFlight.values()] } : {};",
+"            const holds = marksStart && registered.holds === true ? { holds: [...inFlight.values()].slice(-8) } : {};",
 "            const asked = { ...credentials, turn, ...canReceive ? { receive } : {}, ...holds };",
 "            let result;",
 "            if (reason === undefined || !saysReason)",
