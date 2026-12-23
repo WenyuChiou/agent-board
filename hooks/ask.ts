@@ -135,10 +135,12 @@ const UNIT = /^(?:ms|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks
 // than a button that starts with the question's words or sends a different amount (#1640).
 const UNCLEAR_AMOUNTS: string[] = []
 const parallelAmounts = (first: string, last: string): [string, string] | typeof UNCLEAR_AMOUNTS | null => {
-  if (!CLAUSE_OPENING.test(first) || CJK.test(first) || CJK.test(last)) return null
   const lastWords = last.split(/\s+/)
-  if (!NUMBER.test(lastWords[0] ?? '')) return null
   const firstWords = first.split(/\s+/)
+  // Two times are parallel after any lead (`Meet at 10:30 or 11:00?`), not only after a question's words.
+  const areTimes = isTime(firstWords.at(-1) ?? '') && isTime(lastWords[0] ?? '')
+  if ((!CLAUSE_OPENING.test(first) && !areTimes) || CJK.test(first) || CJK.test(last)) return null
+  if (!NUMBER.test(lastWords[0] ?? '')) return null
   const from = firstWords.findLastIndex(word => NUMBER.test(word))
   if (from <= 0) return null
   // When the last number is part of a longer amount, its start is unclear, so there are no buttons
@@ -186,6 +188,20 @@ const lastOption = (text: string): string => {
   return withoutParticle || option
 }
 
+// The colon inside a time (`10:30`) does not open a list, so the reader below gets a stand-in there
+// and never cuts at it (#2690). A colon after a numbered label still cuts: one with a space after it
+// (`Step 3: 5 or 7?`), with a unit after its number (`Plan 2:30 days or 60 days?`), or a full-width
+// one (`選項1：30 還是 60？`). Two such numbers in one text (`10：30 還是 11：00？`, `16:9 or 4:3?`) are
+// the choices themselves, whatever the colon.
+const COLONED = /(?<!\d|\d[:：])\d+(?:[:：]\d+)+(?!\d|[:：]\d|\s*(?:[%天日週周月年個个分秒次元]|小時|小时|(?:ms|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]b)\b))/gi
+const TIME = /^(?:[01]?\d|2[0-3])(?::[0-5]\d){1,2}$/
+const hideColons = (text: string): string => {
+  const isPair = (text.match(COLONED)?.length ?? 0) >= 2
+  return text.replace(COLONED, one => isPair || TIME.test(one) ? one.replaceAll(':', '\uFDD0').replaceAll('：', '\uFDD1') : one)
+}
+const showColons = (text: string): string => text.replaceAll('\uFDD0', ':').replaceAll('\uFDD1', '：')
+const isTime = (text: string): boolean => /^\d+(?:[\uFDD0\uFDD1]\d+)+$/.test(text)
+
 // A list item never opens like a clause or a question: a subject, an auxiliary, a question
 // word or a joining word marks the words before the list (`Which size`, `If it fails`).
 const CLAUSE_OPENING =
@@ -217,7 +233,7 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
     items.shift()
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
-  const isList = isListed || items.length >= 3 || isSerial || isAsked
+  const isList = isListed || items.length >= 3 || isSerial || isAsked || items.every(isTime)
   // A list-shaped run with a bad entry is refused whole: falling through to the pairing
   // below would salvage a shorter list from the valid remainder (#1500).
   if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS
@@ -227,6 +243,10 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
 // Splits `0.6.0 還是 1.0.0？` or a list Claude gave into options. The first option is the
 // clause right before 還是 / or, so `先開旗標，還是全部開？` and `A first, or B?` read too.
 const optionsOf = (text: string): string[] => {
+  const read = optionsIn(hideColons(text))
+  return read === UNCLEAR_AMOUNTS ? read : read.map(showColons)
+}
+const optionsIn = (text: string): string[] => {
   const hasChoice = CHOICE_MARKER.test(text)
   const hasBareChoice = BARE_MARKER.test(text)
   if (!hasChoice && !hasBareChoice) return []
