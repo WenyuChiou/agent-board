@@ -1,8 +1,19 @@
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 export type HookRecoveryOwner = { token: string; previous: string; pid: number; created: number }
+
+// As the job reads it (hooks/hook-recovery.ts): a claim may still have the name its own writer made it under, and no other.
+// `own` is that name while it is there, for the caller to remove.
+const secondName = (fd: number, claim: Stats, name: string | undefined): { isSafe: boolean; own?: string } => {
+  if (claim.nlink !== 2 || name === undefined) return { isSafe: claim.nlink === 1 }
+  const own = lstatSync(name, { throwIfNoEntry: false })
+  // Gone since the claim was looked at: its writer or another reader removed it.
+  if (own === undefined) return { isSafe: fstatSync(fd).nlink === 1 }
+  return own.dev === claim.dev && own.ino === claim.ino ? { isSafe: true, own: name } : { isSafe: false }
+}
 
 // Called only while the selected board's existing native write lock is held.
 // A second recovery gate would itself need crash recovery and can strand every job.
@@ -16,10 +27,10 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
   let fd: number | undefined, temporary: string | undefined
   try {
     const before = lstatSync(file)
-    if (!before.isFile() || before.nlink !== 1 || before.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
+    if (!before.isFile() || before.nlink > 2 || before.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
     fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
     const actual = fstatSync(fd)
-    if (!actual.isFile() || actual.nlink !== 1 || actual.dev !== before.dev || actual.ino !== before.ino || actual.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
+    if (!actual.isFile() || actual.nlink > 2 || actual.dev !== before.dev || actual.ino !== before.ino || actual.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
     const bytes = Buffer.alloc(2049)
     const count = readSync(fd, bytes, 0, bytes.length, 0)
     if (count > 2048 || count !== actual.size) throw new Error('RECOVERY_CLAIM_CHANGED')
@@ -30,6 +41,10 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
       && typeof owner.pid === 'number' && Number.isSafeInteger(owner.pid) && owner.pid > 0
       && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token)
       && typeof owner.created === 'number' && Number.isSafeInteger(owner.created) && owner.created >= 0
+    const name = isOwner ? `${file}.${owner!.pid}.${owner!.token}.new` : undefined
+    const second = secondName(fd, actual, name)
+    if (!second.isSafe) throw new Error('UNSAFE_RECOVERY_CLAIM')
+    if (second.own !== undefined) { try { unlinkSync(second.own) } catch {} }
     if (!isOwner) {
       // A torn claim names no holder: the takeover that read these very bytes replaces it, at any age.
       const fingerprint = createHash('sha256').update(bytes.subarray(0, count)).digest('hex').slice(0, 32)
@@ -46,7 +61,7 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
     const current = lstatSync(file)
     const checked = Buffer.alloc(2049)
     const checkedCount = readSync(fd, checked, 0, checked.length, 0)
-    if (!current.isFile() || current.nlink !== 1 || current.dev !== actual.dev || current.ino !== actual.ino
+    if (!current.isFile() || !secondName(fd, current, name).isSafe || current.dev !== actual.dev || current.ino !== actual.ino
       || checkedCount !== count || !checked.subarray(0, checkedCount).equals(bytes.subarray(0, count))) throw new Error('RECOVERY_CLAIM_CHANGED')
     closeSync(fd)
     fd = undefined

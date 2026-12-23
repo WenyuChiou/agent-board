@@ -17,7 +17,7 @@ const isRecoveryOwner = owner => owner !== null && typeof owner === 'object' && 
 const isYoung = (created, now) => created <= now && now - created <= 10000
 // A claim that is cut short or fails its field checks is not read as a claim: it comes back as unreadable with a fingerprint of its
 // bytes, which names exactly this file to the takeover that replaces it. A claim with a second name is refused, unless that name is
-// the one its own writer made and left behind.
+// the one its own writer made: that one is removed on the way, and a claim whose name cannot be removed now is read all the same.
 const readRecoveryClaim = file => {
   let fd
   try {
@@ -33,15 +33,16 @@ const readRecoveryClaim = file => {
     try { owner = JSON.parse(text) } catch {}
     const isOwner = isRecoveryOwner(owner)
     if (actual.nlink !== 1) {
-      // A crash between the link and the removal of the writer's own name leaves two names: finishing that removal is safe, any other link is not.
+      // Its writer has not removed its own name yet, or could not: it ended in between, or on Windows another program (a virus scanner, a
+      // backup) holds the new file for a moment (#2743). Finishing that removal is safe, and so is leaving the name; any other link is not.
       let isOwn = false
       if (isOwner && actual.nlink === 2) {
         const name = file + '.' + owner.pid + '.' + owner.token + '.new'
-        try {
-          const own = fs.lstatSync(name)
-          isOwn = own.dev === actual.dev && own.ino === actual.ino
-          if (isOwn) fs.unlinkSync(name)
-        } catch (error) { if (error.code !== 'ENOENT') throw error }
+        let own
+        try { own = fs.lstatSync(name) } catch (error) { if (error.code !== 'ENOENT') throw error }
+        // Gone since the claim was opened: its writer or another reader removed it.
+        isOwn = own === undefined ? fs.fstatSync(fd).nlink === 1 : own.dev === actual.dev && own.ino === actual.ino
+        if (own !== undefined && isOwn) { try { fs.unlinkSync(name) } catch {} }
       }
       if (!isOwn) throw Error('UNSAFE_RECOVERY_CLAIM')
     }
