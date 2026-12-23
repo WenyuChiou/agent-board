@@ -5,7 +5,7 @@ import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync,
 import { request } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -213,7 +213,7 @@ test('two Settings reads with unknown hook trust start no Codex program', { time
         assert.equal(result.status, 200, result.text)
         const { rows } = result.json()
         assert.deepEqual(rows.map(row => row.agent), setupAgents)
-        assert.equal(rows.find(row => row.agent === 'codex').state, EN.localSummary.trustUnknown)
+        assert.equal(rows.find(row => row.agent === 'codex').state, EN.settingsAgentApprovalUnknown)
       }
       assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
     } finally { await board.close() }
@@ -232,7 +232,7 @@ test('Settings keeps every agent when the Codex doctor itself throws', { timeout
     const result = await board.call('GET', '/api/agents')
     assert.equal(result.status, 200, result.text)
     assert.deepEqual(result.json().rows.map(row => row.agent), setupAgents)
-    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.localSummary.trustUnknown)
+    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentApprovalUnknown)
   } finally { await board.close() }
 })
 
@@ -297,6 +297,9 @@ test('Settings sets up an agent in the home and data folder a normal --serve sta
     assert.ok(existsSync(join(otherData, 'install-cursor.json')), 'setup keeps its record in the data folder the start was given')
     assert.ok(!existsSync(join(f.data, 'install-cursor.json')), 'nothing is set up in the account home')
     assert.ok(!existsSync(join(f.home, '.cursor')), 'nothing is set up in the account home')
+    const last = await transport(url, 'GET', '/api/agents?agent=cursor&action=remove')
+    assert.equal(last.status, 409, last.text)
+    assert.ok(last.json().note.includes('--codex-remove') && last.json().note.includes('other home'), `the command to remove it names the folders this board was given: ${last.json().note}`)
   } finally {
     await transport(url, 'POST', '/api/close', {}).catch(() => undefined)
     // The detached page exits once closed; wait until it no longer answers, on Windows too.
@@ -332,6 +335,32 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
       }
     } finally { await board.close() }
   }
+})
+
+test('Settings takes the approval setup recorded only for the Codex this board was started with (#2611)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  const programs = setupPrograms(f.root, f.env, ['codex'])
+  const executable = nativeCodex(f)
+  f.local('--codex-setup', '--agent', 'codex', '--apply')
+  f.local('--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--apply')
+  const other = join(f.root, 'other bin', basename(executable))
+  mkdirSync(dirname(other))
+  cpSync(executable, other)
+  programs.clear()
+  for (const [args, state] of [[[], EN.settingsAgentStart], [['--codex-bin', executable], EN.settingsAgentStart], [['--codex-bin', other], EN.settingsAgentApprovalUnknown]]) {
+    const board = await f.start(...args)
+    try {
+      const result = await board.call('GET', '/api/agents')
+      assert.equal(result.status, 200, result.text)
+      assert.equal(result.json().rows.find(row => row.agent === 'codex').state, state, args.join(' '))
+    } finally { await board.close() }
+  }
+  writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex'))
+  const board = await f.start()
+  try {
+    assert.equal((await board.call('GET', '/api/agents')).json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentOnBoard, 'approved, with a card of its own (#2451)')
+  } finally { await board.close() }
+  assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
 })
 
 test('Settings detects real synthetic installs once, trusts Codex and Hermes, refuses concurrent presses and guards the phone routes', { timeout: 30_000 }, async () => {
@@ -386,7 +415,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.equal(row(await getRows(), 'codex').state, EN.localSummary.trustUnknown)
+    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentStart, 'the approval setup just recorded reads as given (#2611)')
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)
@@ -403,7 +432,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     }
     const claude = await board.call('POST', '/api/agents/remove', { agent: 'claude' })
     assert.equal(claude.status, 409)
-    assert.match(claude.json().note, /Close the board.*claude plugin uninstall/)
+    assert.match(claude.json().note, /^To remove Claude Code, close the board.*claude plugin uninstall/)
     assert.equal((await board.call('GET', '/api/agents', undefined, { 'x-board-token': 'wrong' })).status, 403)
     assert.equal((await board.call('POST', '/api/agents/setup', { agent: 'cursor' }, { origin: 'https://example.invalid' })).status, 403)
     const opened = await board.call('POST', '/api/lan', { address: '192.168.42.2' })
@@ -460,8 +489,8 @@ test('Settings setup and removal match terminal setup byte for byte and refuse t
     for (const request of [() => board.call('GET', '/api/agents?agent=muse&action=remove'), () => board.call('POST', '/api/agents/remove', { agent: 'muse' })]) {
       const refused = await request()
       assert.equal(refused.status, 409, refused.text)
-      assert.match(refused.json().note, /Close the board.*--codex-remove/)
-      assert.ok(refused.json().note.includes('muse'))
+      assert.equal(refused.json().note, EN.settingsAgentCloseFirst('Muse Code', 'npx @wenyuchiou/agent-board remove --agent muse'), 'the short command the guide gives, with no folder in it (#2611)')
+      assert.equal(rows.find(row => row.agent === 'muse').note, refused.json().note)
       assert.deepEqual(files(f.home), afterRemove, 'a last-agent refusal changes no file')
     }
     assert.ok(existsSync(join(f.data, 'agent-board.mjs')))
@@ -508,8 +537,7 @@ test('Settings shows an earlier Gemini CLI install with Remove only, and counts 
     for (const request of [() => board.call('GET', '/api/agents?agent=gemini&action=remove'), () => board.call('POST', '/api/agents/remove', { agent: 'gemini' })]) {
       const refused = await request()
       assert.equal(refused.status, 409, refused.text)
-      assert.match(refused.json().note, /Close the board.*--codex-remove/)
-      assert.ok(refused.json().note.includes('gemini'))
+      assert.equal(refused.json().note, EN.settingsAgentCloseFirst('Gemini CLI', 'npx @wenyuchiou/agent-board remove --agent gemini'))
       assert.deepEqual(files(f.home), afterRemove, 'a last-install refusal changes no file')
     }
   } finally { await board.close() }

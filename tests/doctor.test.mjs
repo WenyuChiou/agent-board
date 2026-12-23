@@ -1871,8 +1871,14 @@ test('plain doctor keeps an agent whose hook approval it could not tell on the s
   const record = '{"files":{}}'
   const { text } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }))
   noInternals(text)
-  const line = text.split('\n').find(one => one.startsWith('OK Agent setup'))
+  const line = text.split('\n').find(one => one.includes('Agent setup'))
   assert.ok(line?.includes('Cursor') && line.includes('Codex: hook approval unknown'), text)
+  assert.ok(!line.startsWith('OK'), `an approval doctor could not tell is not OK (#2396): ${text}`)
+  const { text: unchecked } = await plainDoctor({ 'install-muse.json': record, 'install-cursor.json': record }, async agent => ({ installed: agent === 'muse' ? null : true }))
+  const other = unchecked.split('\n').find(one => one.includes('Agent setup'))
+  assert.ok(other?.includes('Cursor') && other.includes(': not checked') && !other.startsWith('OK'), unchecked)
+  const { text: sure } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }), { trust: async () => true })
+  assert.ok(sure.split('\n').some(one => one.startsWith('OK Agent setup')), `every agent is known: ${sure}`)
 })
 
 test('plain doctor offers remove, not setup, for a retired agent left half set up (#2133)', async () => {
