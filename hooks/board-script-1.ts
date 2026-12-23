@@ -5635,7 +5635,7 @@ export const LINES = [
 "  return withoutParticle || option;",
 "};",
 "var TIME = /(?<!\\d|\\d[:：])(?:[01]?\\d|2[0-3])(?::[0-5]\\d){1,2}(?!\\d|[:：]\\d|\\s*(?:[%天日週周月年個个分秒次元]|小時|小时|(?:ms|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]b)\\b))/gi;",
-"var COLONED_PAIR = /(?<!\\d)\\d+[:：]\\d+\\s*(?:還是|还是|或是?|\\bor\\b)\\s*\\d+[:：]\\d+/gi;",
+"var COLONED_PAIR = /(?<!\\d|\\d[:：])\\d+(?:[:：]\\d+)+\\s*(?:還是|还是|或是?|\\bor\\b)\\s*\\d+(?:[:：]\\d+)+/gi;",
 "var hideColons = (text) => {",
 "  const hidden = (part) => part.replaceAll(\":\", \"﷐\").replaceAll(\"：\", \"﷑\");",
 "  return text.replace(COLONED_PAIR, hidden).replace(TIME, hidden);",

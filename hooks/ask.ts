@@ -194,7 +194,7 @@ const lastOption = (text: string): string => {
 // (`Plan 2:30 days or 60 days?`) or a full-width one (`選項1：30 還是 60？`). Two numbers with a colon
 // right around the choice word (`16:9 or 4:3?`, `10：30 還是 11：00？`) are the choices themselves.
 const TIME = /(?<!\d|\d[:：])(?:[01]?\d|2[0-3])(?::[0-5]\d){1,2}(?!\d|[:：]\d|\s*(?:[%天日週周月年個个分秒次元]|小時|小时|(?:ms|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]b)\b))/gi
-const COLONED_PAIR = /(?<!\d)\d+[:：]\d+\s*(?:還是|还是|或是?|\bor\b)\s*\d+[:：]\d+/gi
+const COLONED_PAIR = /(?<!\d|\d[:：])\d+(?:[:：]\d+)+\s*(?:還是|还是|或是?|\bor\b)\s*\d+(?:[:：]\d+)+/gi
 const hideColons = (text: string): string => {
   const hidden = (part: string): string => part.replaceAll(':', '\uFDD0').replaceAll('：', '\uFDD1')
   return text.replace(COLONED_PAIR, hidden).replace(TIME, hidden)
