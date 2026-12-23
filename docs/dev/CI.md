@@ -48,7 +48,7 @@ does `installers_os`. Pushes to main, the weekly run, a manual run and a release
 run Node 22 and 24 on both systems and plugin on both. Browser checks use
 Node 24/Chromium on both systems. Plugin checks keep the pinned offline Claude
 runner. They run in two parts on Ubuntu and three on Windows, each file in one part (`scripts/plugin-tests.mjs`):
-in one part Ubuntu took 585 to 892 s of its 15 minutes and was cancelled at them twice with no failing test (#998). Legacy installers and the Python reporter run without installing Claude.
+in one part Ubuntu took 563 to 890 s of its 15 minutes in 18 runs on 12-22 and 12-23, and was cancelled at them twice with no failing test (#998). Legacy installers and the Python reporter run without installing Claude.
 Board and messaging have separate ten-minute jobs. On Windows the board set runs in seventeen parts
 and the journeys in three (#1059: Windows runners vary 1.5-1.9x between jobs of one commit, and
 four parts left `tests/codex-local.test.mjs` too close to its budget; #1718: part 5 of six ran
