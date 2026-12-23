@@ -217,6 +217,9 @@ const openMessaging = (directory: string, isDefault = false, gate?: MessageGate)
     }
   } catch (error) {
     if (isFreshDefault) try { rmdirSync(root) } catch {}
+    // The line above takes the empty folder away again. A start that had just found it there meets its loss as a missing folder:
+    // it met another start, and nothing is damaged, so it says so and is tried again (#2618).
+    if (isDefault && (error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('MESSAGE_STORE_IN_USE', { cause: error })
     throw error
   }
 }

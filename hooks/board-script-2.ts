@@ -10346,6 +10346,8 @@ export const LINES = [
 "      try {",
 "        rmdirSync4(root);",
 "      } catch {}",
+"    if (isDefault && error.code === \"ENOENT\")",
+"      throw new Error(\"MESSAGE_STORE_IN_USE\", { cause: error });",
 "    throw error;",
 "  }",
 "};",
