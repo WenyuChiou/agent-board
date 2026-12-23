@@ -4147,14 +4147,15 @@ test('receiver polls do not keep an idle page open', async () => fixture(async b
 // #2624: the idle exit's case table for a page started with no --idle-minutes: it closes 60 minutes after the last page request or
 // the last register or poll of an ordinary session, whichever is later. The board's clock moves forward by the milliseconds a request
 // names in `x-synthetic-jump`, once that request's body is read, so the request itself runs on the new time; the check that comes
-// every 30 s comes every 100 ms here. Receiver calls (/api/messages/*) never count as a page asking.
+// every 30 s comes every 100 ms here, and so do the polls the board's own Codex receiver makes every 2 s. Receiver calls
+// (/api/messages/*) never count as a page asking.
 const connectionOf = one => ({ connection: one.id, secret: one.secret, turn: one.turn })
 const whoOf = one => ({ connection: one.id, secret: one.secret })
 const idleClock = `const http = require('node:http')
 const real = Date.now, every = global.setInterval
 let jump = 0
 Date.now = () => real() + jump
-global.setInterval = (run, ms, ...rest) => every(run, ms === 30000 ? 100 : ms, ...rest)
+global.setInterval = (run, ms, ...rest) => every(run, ms === 30000 || ms === 2000 ? 100 : ms, ...rest)
 const emit = http.Server.prototype.emit
 http.Server.prototype.emit = function (event, req, ...rest) {
   const by = event === 'request' ? Number(req.headers['x-synthetic-jump'] ?? 0) : 0
@@ -4227,6 +4228,7 @@ test('a session that works keeps a default page past its 60 minutes, its message
   assert.equal(stored('AB-2624-STEP').status, 'queued')
   const claimed = await idleTake(board, one, 'AB-2624-STEP')
   await idleReceipt(board, one, claimed, 'accepted')
+  assert.deepEqual([stored('AB-2624-STEP').status, stored('AB-2624-STEP').error], ['accepted', ''])
   // The turn the message started runs on.
   await idlePolls(board, 90, one)
   await idleStays(board)
@@ -4250,8 +4252,29 @@ test('a default page is still there for a session that stopped polling for 20 mi
   // 65 minutes after the last page request, 20 after the last poll.
   await idleStays(board)
   await idleReceipt(board, again[1], claimed[1], 'accepted')
+  assert.deepEqual([stored(ids[1]).status, stored(ids[1]).error], ['accepted', ''])
+  // Both turns run on, on the new connections, and the board looks whether it is idle all the while.
+  await idlePolls(board, 5, ...again)
+  await idleStays(board)
   for (const [index, one] of again.entries()) await idleReceipt(board, one, claimed[index], 'acknowledged')
   assert.deepEqual(ids.map(id => [stored(id).status, stored(id).error]), [['acknowledged', ''], ['acknowledged', '']])
+  await idleCloses(board)
+}))
+
+test('a turn that starts late, after its message was reported unsure, keeps a default page while its session polls, and its ACK is saved (#2624)', () => idleWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  transportRow(dir, 'claude', 'late-turn-session')
+  const one = await idleJoin(board, 'late-turn-session')
+  await idlePolls(board, 45, one)
+  assert.equal((await idleSend(board, one, 'AB-2624-LATE')).status, 200)
+  const claimed = await idleTake(board, one, 'AB-2624-LATE')
+  // hooks/receiver.ts says so 30 s after it handed the message over and no turn began; the turn may still come.
+  assert.equal((await board.call('/api/messages/receipt', { id: claimed.id, nonce: claimed.nonce, status: 'uncertain', error: 'DELIVERY_UNCERTAIN', ...whoOf(one) })).status, 200)
+  assert.deepEqual([stored('AB-2624-LATE').status, stored('AB-2624-LATE').error], ['uncertain', 'DELIVERY_UNCERTAIN'])
+  await idlePolls(board, 20, one)
+  await idleStays(board)
+  await idleReceipt(board, one, claimed, 'acknowledged')
+  assert.deepEqual([stored('AB-2624-LATE').status, stored('AB-2624-LATE').error], ['acknowledged', ''])
   await idleCloses(board)
 }))
 
@@ -4316,6 +4339,40 @@ test("an automatic receiver's polls do not keep a default page, and after the ex
   await open('0')
   assert.deepEqual([stored('AB-2624-AUTO').status, stored('AB-2624-AUTO').text], ['queued', idleText('AB-2624-AUTO')])
 }))
+
+// The board's own Codex receiver starts a turn that waits on an approval (#1516) in the last two minutes before the limit: a wait
+// is no delivery under way, and an automatic receiver's polls do not count, so the page goes on time and stops the turn.
+test("a Codex turn that waits on an approval does not keep a default page: it closes at its 60 minutes, interrupts the turn and leaves the message unsure (#2624)", { timeout: 90_000 }, () => idleWorld(async ({ dir, open, stored }) => {
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
+  const pidFile = join(dir, 'proxy.pid')
+  const daemon = codexDaemon(dir, { approval: 'hold', pidFile })
+  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
+  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
+  codexShortWait()
+  const saved = () => { const one = stored(codexId('AB-CX-001')); return [one?.status, one?.error] }
+  try {
+    const board = await open(null, ['--codex-send'])
+    delete process.env.AGENT_BOARD_CODEX_BIN
+    const first = await codexConnection(board)
+    // From here on no page asks. The jump ends the receiver's 15 s lease, so it registers again.
+    await idlePass(board, 58)
+    const connection = await waitFor(async () => (await board.call('/api/messages/targets', {})).body.connections.find(one => one.session === codexCurrent && one.id !== first.id))
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(() => saved()[0] === 'accepted')
+    // The last two minutes in steps of 8 s, each once the receiver's own poll has renewed its 15 s lease after the one before.
+    const lease = async () => { try { return (await board.call('/api/messages/targets', {})).body.connections.find(one => one.id === connection.id)?.expires } catch { return undefined } }
+    for (let step = 0; step < 30 && !board.isGone; step++) {
+      const before = await lease()
+      await board.call('/api/messages/targets', {}, jumpBy(8000)).catch(() => undefined)
+      for (const until = Date.now() + 5000; !board.isGone && Date.now() < until && await lease() < before + 7000;) await pause(50)
+    }
+    await idleExits(board, 10_000)
+    const proxy = Number(readFileSync(pidFile, 'utf8'))
+    await waitFor(async () => { try { process.kill(proxy, 0); return false } catch { return true } })
+    assert.deepEqual(codexInterrupts(daemon), ['turn-delivery'])
+    assert.deepEqual(saved(), ['uncertain', 'APPROVAL_TIMEOUT'])
+  } finally { delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false) }
+}, codexRoutes))
 
 test('a limit the person set, 60 minutes too, runs from the last page request while a session polls (#2624)', { timeout: 60_000 }, () => idleWorld(async ({ open }) => {
   const board = await open('60')
