@@ -75,10 +75,10 @@ test('an event still in the queue a minute later, after its last saved report, s
   assert.equal(kind(10, { log }), 'stopped')
 })
 
-// Some cards keep their time in whole seconds, others in milliseconds, as the queue and the log do.
-test('an event of the same second as a card that names whole seconds is that card\'s report; beside a card with milliseconds each one after it is lost (#2684)', () => {
+// A saved event's card holds its time, cut to the second, or the later time the card had before. So its second is never after the card's.
+test('an event counts as lost only when its second is after the last saved report\'s, whichever of the two keeps milliseconds (#2684)', () => {
   const second = Date.parse(at(30))
-  for (const [updated, ms, expected] of [['.000Z', 450, 'yes'], ['Z', 999, 'yes'], ['Z', 1000, 'stopped'], ['.800Z', 450, 'yes'], ['.800Z', 800, 'yes'], ['.800Z', 1200, 'stopped'], ['.800Z', 801, 'stopped']]) {
+  for (const [updated, ms, expected] of [['.000Z', 450, 'yes'], ['Z', 999, 'yes'], ['Z', 1000, 'stopped'], ['.400Z', 800, 'yes'], ['.800Z', 450, 'yes'], ['.800Z', 1000, 'stopped'], ['.800Z', 1200, 'stopped']]) {
     const lines = block('cursor', 30).map(line => line.replace('.000Z', updated)), said = `${updated}, ${ms} ms`
     assert.equal(facts({ lines, queued: [{ agent: 'cursor', at: second + ms }] }).reports.kind, expected, `queued: ${said}`)
     assert.equal(facts({ lines, log: `${new Date(second + ms).toISOString()} cursor REPORTER_FAILED LOCK_BUSY` }).reports.kind, expected, `failed: ${said}`)
