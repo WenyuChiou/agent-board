@@ -213,7 +213,7 @@ test('two Settings reads with unknown hook trust start no Codex program', { time
         assert.equal(result.status, 200, result.text)
         const { rows } = result.json()
         assert.deepEqual(rows.map(row => row.agent), setupAgents)
-        assert.equal(rows.find(row => row.agent === 'codex').state, EN.settingsAgentApprovalUnknown)
+        assert.equal(rows.find(row => row.agent === 'codex').state, `${EN.settingsAgentApprovalUnknown} · ${EN.factPaste}`)
       }
       assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
     } finally { await board.close() }
@@ -232,7 +232,7 @@ test('Settings keeps every agent when the Codex doctor itself throws', { timeout
     const result = await board.call('GET', '/api/agents')
     assert.equal(result.status, 200, result.text)
     assert.deepEqual(result.json().rows.map(row => row.agent), setupAgents)
-    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentApprovalUnknown)
+    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, `${EN.settingsAgentApprovalUnknown} · ${EN.factPaste}`)
   } finally { await board.close() }
 })
 
@@ -254,7 +254,7 @@ test('Settings keeps every agent row when an install record or the connect recor
     for (const agent of ['cursor', 'opencode', 'grok']) {
       const row = rows.find(one => one.agent === agent)
       assert.equal(row.note, EN.setupErrorRecord(`install-${agent}.json`, join('~', '.agent-board')), agent)
-      assert.deepEqual({ state: row.state.split(' · ')[0], button: row.button }, { state: EN.factNotYet, button: 'remove' }, agent)
+      assert.deepEqual({ state: row.state.split(' · ')[0], button: row.button }, { state: EN.factRepair, button: 'remove' }, agent)
     }
     assert.equal(rows.find(row => row.agent === 'muse').note, undefined)
     // A press on a damaged row gets setup's own refusal for that record and changes nothing in the home.
@@ -323,7 +323,7 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
       const rows = await board.call('GET', '/api/agents')
       assert.equal(rows.status, 200, rows.text)
       const cursor = rows.json().rows.find(row => row.agent === 'cursor')
-      assert.match(cursor.state, /^Reports: /)
+      assert.ok(cursor.state.startsWith(EN.factRepair + ' · '), 'the connect record names a hook that is not there')
       assert.equal(cursor.note, EN.settingsAgentConnector('Cursor'))
       if (hasOtherInstall) assert.equal(rows.json().rows.find(row => row.agent === 'muse').note, undefined)
       const before = files(f.home)
@@ -487,7 +487,7 @@ test('Settings setup and removal match terminal setup byte for byte and refuse t
     afterRemove = files(f.home)
     assert.equal(readFileSync(history, 'utf8'), '# Synthetic history\n')
     const rows = (await board.call('GET', '/api/agents')).json().rows
-    assert.equal(rows.find(row => row.agent === 'cursor').state, EN.settingsAgentNotSetUp)
+    assert.equal(rows.find(row => row.agent === 'cursor').state, EN.factNotYet)
     for (const request of [() => board.call('GET', '/api/agents?agent=muse&action=remove'), () => board.call('POST', '/api/agents/remove', { agent: 'muse' })]) {
       const refused = await request()
       assert.equal(refused.status, 409, refused.text)
@@ -675,7 +675,7 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   await dom.settle()
   assert.equal(dom.node('settings-result').textContent, EN.settingsAgentSetupDone('Cursor'))
   assert.equal(dom.node('settings-result').className, '')
-  assert.match(dom.node('settings-agent-list').textContent, /Open a new session/)
+  assert.match(dom.node('settings-agent-list').textContent, /Reports: not yet/)
   button = dom.node('settings-agent-list').querySelectorAll('button')[0]
   assert.equal(button.getAttribute('aria-label'), 'Remove Cursor')
   assert.equal(dom.active(), button)
@@ -710,7 +710,7 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
     assert.doesNotMatch(html, /settings-agent-(yes|cancel)/)
     assert.ok(html.includes(words.settingsAgents))
     const dom = settingsDom(true, () => ({ ok: true, rows: [
-      { agent: 'cursor', name: 'Cursor', state: words.settingsAgentNotSetUp, button: 'setup' },
+      { agent: 'cursor', name: 'Cursor', state: words.factNotYet, button: 'setup' },
       { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove' },
     ] }), words)
     dom.node('settings-toggle').click()

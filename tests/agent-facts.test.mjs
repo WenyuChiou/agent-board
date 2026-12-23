@@ -66,12 +66,12 @@ test('a failed run whose event was kept in the queue stops an AI only well after
 
 test('a live connection reads Right away; else a recorded mailbox route At its next turn; else Only by pasting (#2684)', () => {
   const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexDaemon, turn: 't', expires: now + 1000, scope: 'session' }
-  const link = (connections, state = 'idle') => ({ connections, mailboxes: [], stateOfSession: () => state })
+  const link = (connections, stateOfSession = () => 'idle') => ({ connections, mailboxes: [], stateOfSession })
   const of = more => facts({ agent: 'codex', trust: true, ...more }).receives
   assert.equal(of({ link: link([live]) }), 'now')
   // The connection ends: the next look reads the mailbox route.
   assert.equal(of({ link: link([{ ...live, expires: now }]) }), 'nextTurn')
-  assert.equal(of({ link: link([live], undefined) }), 'nextTurn')
+  assert.equal(of({ link: link([live], () => undefined) }), 'nextTurn')
   assert.equal(of({}), 'nextTurn')
   assert.equal(of({ routes: [] }), 'paste')
   // Hooks not approved have no next turn that reads a mailbox.
@@ -90,7 +90,7 @@ test('the three languages carry the same facts (#2684)', () => {
     assert.ok(lines.slice(1).every(line => line.split(' · ').length === 2), lines.join('\n'))
     assert.ok(lines[1].includes(words.doctor.plain.ago.minutes(5)))
   }
-  assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Reports: yes, last 5 min ago · Can receive an answer: right away')
+  assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Reports: yes, last 5 minutes ago · Can receive an answer: right away')
   assert.equal(factsLine(cases[2], EN, 'cursor', now), 'Reports: stopped, its last report could not be saved · Can receive an answer: at its next turn')
   assert.equal(factsLine(cases[4], EN, 'codex', now), `${EN.settingsAgentApproval} · Can receive an answer: only by pasting`)
 })

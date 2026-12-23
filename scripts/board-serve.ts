@@ -23,7 +23,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isHostTurn, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName, sessionStates } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -1390,7 +1390,13 @@ export const startServer = (o: ServeOptions): void => {
             const result = await o.agents.preview(url.searchParams.get('agent'), url.searchParams.get('action'))
             return json(res, result.status, result)
           }
-          const rows = await o.agents.rows()
+          // What the cards offer Send from; a message store that cannot be read is no live connection.
+          let link
+          try {
+            const { connections, mailboxes, sidecar, holds } = messaging.snapshot(Date.now())
+            link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
+          } catch {}
+          const rows = await o.agents.rows(link, o.routes)
           return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })

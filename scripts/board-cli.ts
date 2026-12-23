@@ -101,6 +101,8 @@ import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
+import type { AgentFacts } from '../hooks/agent-facts'
+import { hasBoardPlugin, isBoardPluginDisabled } from './setup-discovery.mjs'
 import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
 // Node's own SHA-256 gives the same hashes as the module's loop, faster on a task's long notes (#2656).
@@ -4690,6 +4692,7 @@ const doctor = async (): Promise<void> => {
     const value = flag(name)
     if (value !== undefined) setupArgs.push(name, value)
   }
+  let answering: Running | null = null
   const context: DoctorContext = { ...lockContext, home, data,
     claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
     connected: () => {
@@ -4718,6 +4721,18 @@ const doctor = async (): Promise<void> => {
       }
     },
     versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    hasClaude: () => {
+      const claude = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
+      return hasBoardPlugin(claude) && !isBoardPluginDisabled(claude) && connector?.disabled !== true
+    },
+    // The running page's rows, read as its ping is: from this board's address file, on loopback. Nothing is sent to an AI.
+    boardFacts: async () => {
+      if ((await context.server()).state !== 'running' || answering === null) return null
+      const res = await fetch(`http://127.0.0.1:${answering.port}/api/agents`, { headers: { 'x-board-token': tokenOf(answering.url) }, signal: AbortSignal.timeout(DOCTOR_PING_MS) })
+      if (!res.ok) return null
+      const { rows } = await res.json() as { rows: { agent: string; facts?: AgentFacts }[] }
+      return Object.fromEntries(rows.flatMap(row => row.facts === undefined ? [] : [[row.agent, row.facts]]))
+    },
     server: async () => {
       const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
@@ -4742,6 +4757,7 @@ const doctor = async (): Promise<void> => {
       // A page has named its version since 0.26.0 (#2238); one that names none was started by an earlier release, whose
       // ping carried the script's modified time where later ones carry its hash, so no release table can name it (#2453).
       if (version === undefined && answer.version === undefined) return { state: 'older' }
+      answering = running
       return { state: 'running', version }
     },
   }

@@ -1,3 +1,6 @@
+import { agentFacts, factsLine, hookLine, isDamagedRecord, isRecentHook, waitEvents } from '../hooks/agent-facts'
+import type { AgentFacts } from '../hooks/agent-facts'
+import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { isSharedLockAging, isSharedLockHalfWritten, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
@@ -27,6 +30,10 @@ export type Context = {
   // busy: the page's program is alive but did not answer in time.
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'older' | 'busy' | 'unknown'; version?: string }>
   versions: Versions
+  // Claude Code's board plugin is installed and on, as Settings reads it.
+  hasClaude?: () => boolean
+  // The facts the running board page shows, which alone knows its live connections; null when none answers.
+  boardFacts?: () => Promise<Record<string, AgentFacts> | null>
 }
 // A temporary write is named after the file it was writing: one of the board's own file names, then the exact tail its
 // writer adds (the board script's shared write, `atomic`, the proof and window writes, settings, the archive move, the
@@ -81,8 +88,6 @@ const setupRecordOf = (error: unknown): { file: string; agent: string; folder?: 
 }
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
-const hookLine = /^(\S+) ([a-z][a-z-]*) (?:([A-Za-z][\w-]*) )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|MAILBOX_UNREACHABLE|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
-const hookWindowMs = 24 * 60 * 60 * 1000
 const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
 const progressName = '<board>/progress.md'
 const claudeRunFix = '0.26.0'
@@ -157,11 +162,14 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   })
 
   const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string; event?: string }>()
-  const isRecent = (at: string): boolean => age(c.now, Date.parse(at)) <= hookWindowMs
+  const isRecent = (at: string): boolean => isRecentHook(c.now, at)
+  let hookLog = ''
+  const checked = new Map<string, { isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
   let isLogRead = false
   await group('hooks', add => {
     const log = fs.read(join(c.home, '.agent-board', 'hook-errors.log')) ?? ''
     isLogRead = true
+    hookLog = log
     for (const line of log.split(/\r?\n/)) {
       const match = hookLine.exec(line)
       if (!match?.[1] || !match[2] || !match[4] || !agents.includes(match[2]) && match[2] !== 'unknown') continue
@@ -212,15 +220,18 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
         let text: string | null
         try { text = fs.read(join(c.data, `install-${agent}.json`)) } catch (error) {
           // Doctor's reader refuses a folder or a link at the record's path; setup says which it cannot read, if any.
+          checked.set(agent, { isBroken: true, installed: null, trust: undefined })
           await c.setup(agent, false)
           throw error
         }
         if (text === null && !connected.includes(agent)) continue
+        checked.set(agent, { isBroken: text !== null && isDamagedRecord(text), installed: null, trust: agent === 'codex' ? 'unknown' : undefined })
         // Setup reads every agent's record, so it names a record it refuses before the files list below is looked at.
         const { installed, hermesTrust, codexTrust } = await c.setup(agent, text === null)
         if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
         const trust = agent === 'codex' && installed ? codexTrust === true || await readTrust(c.trust, c.trustMs) : hermesTrust
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
+        checked.set(agent, { isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
         const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
         if (installed === false) add(data, d.setup, 'SETUP_INCOMPLETE', detail)
@@ -371,6 +382,21 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     else if (server !== undefined && installed !== undefined && versionNumber(server) < versionNumber(installed)) add(versions, d.server, 'SERVER_OLDER', detail)
     else add(versions, undefined, undefined, detail)
   })
+  // Each AI's two facts, the ones its Settings row shows (#2684). They are told, not judged: no exit code changes.
+  try {
+    const lines = (readProgress() ?? '').split('\n')
+    const hasClaude = c.hasClaude?.() === true
+    const page = await c.boardFacts?.().catch(() => null)
+    for (const agent of [...setupAgents, ...retiredAgents.filter(one => checked.has(one)), ...(hasClaude ? ['claude'] : [])]) {
+      const isSetUp = agent === 'claude' || checked.has(agent)
+      // Claude Code's plugin and a retired agent's old hooks have no setup check.
+      const found = retiredAgents.includes(agent) || agent === 'claude' ? { isBroken: false, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
+      const facts = agentFacts({ agent, isSetUp, ...found, lines, log: hookLog, routes: RECEIVER_ROUTES, now: c.now })
+      // Only the running page knows its live connections.
+      if (isSetUp && page?.[agent]?.receives === 'now') facts.receives = 'now'
+      checks.push({ check: 'ai', status: 'ok', agent, facts, isShown: isSetUp })
+    }
+  } catch { checks.push({ check: 'ai', status: 'unavailable', code: 'CHECK_UNAVAILABLE', breaks: d.unavailable[0], fix: d.unavailable[1] }) }
   return checks
 }
 
@@ -415,7 +441,6 @@ export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
 export const hookCodePrefixes: Readonly<Record<string, HookKind>> = { PENDING_DROPPED_: 'report' }
 // The events of a hook run that waits for, holds or hands over an answer: what goes wrong there may be an answer that did
 // not reach the agent, so a code that otherwise means a failed report reads as delivery (#2392).
-const waitEvents: readonly string[] = ['StopWait', 'StopHold', 'Deliver']
 const hookKind = (code: string, event?: unknown): HookKind => {
   const name = code.split(' ')[0] ?? ''
   const kind = hookCodeKinds[name] ?? Object.entries(hookCodePrefixes).find(([prefix]) => name.startsWith(prefix))?.[1] ?? 'report'
@@ -530,6 +555,7 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
     const found = plainProblems(problems, s, now)
     const unknown = key === 'setup' ? group.flatMap(check => setupUnknown(s, check)) : []
     return s.doctor.plain.line(label, [...found.problems, ...unknown].join(s.doctor.plain.and), found.breaks.join(s.doctor.plain.and), s.doctor.plain.next(found.steps.join(s.doctor.plain.and)))
-  }).filter(line => line !== '').join('\n')
+  }).concat(checks.flatMap(check => check.check === 'ai' && check.isShown === true ? [`${agentName(s, String(check.agent))} — ${factsLine(check.facts as AgentFacts, s, String(check.agent), now)}`] : []))
+    .filter(line => line !== '').join('\n')
   return { text: `${text}\n`, status }
 }

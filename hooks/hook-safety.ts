@@ -260,7 +260,7 @@ const policies = ${JSON.stringify(HOOK_TIMEOUTS)}
 const safeAgent = Object.hasOwn(policies, agent) ? agent : 'unknown'
 // A wait, hold or deliver-only run names itself on its hook-errors.log lines, so doctor reads its timeout or failure as an
 // answer that may not have reached the agent rather than a failed report (#2392). Other runs write no event, as before.
-const hookLogEvent = () => args.includes('--deliver-only') ? 'Deliver' : ['StopWait', 'StopHold'].includes(value('--hook-event')) ? value('--hook-event') : undefined
+const hookLogEvent = () => args.includes('--deliver-only') ? 'Deliver' : args.includes('--plan-event') ? 'Plan' : ['StopWait', 'StopHold'].includes(value('--hook-event')) ? value('--hook-event') : undefined
 ${hookLogSource(home, '__AGENT__', true, 'hookLogEvent()').replace(JSON.stringify('__AGENT__'), 'safeAgent')}
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
