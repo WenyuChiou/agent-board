@@ -97,18 +97,24 @@ const fixture = async (folder, fn) => {
       input: JSON.stringify({ conversationId: session, hook_event_name: event === 'StopWait' || event === 'StopHold' ? 'Stop' : event, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }),
     })
 
+    // A file no test writes: a take to a running board then ends only with the board's answer (#2551). A test that needs the hook's
+    // own timer to end a take passes `AGENT_BOARD_TEST_TAKE_GATE: ''` in its env.
+    const takeGate = join(home, 'take-gate')
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
         '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)), ...(opts.args ?? []),
-      ], { cwd: home, env: { ...env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      ], { cwd: home, env: { ...env, AGENT_BOARD_TEST_TAKE_GATE: takeGate, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
+      // A hook that outlives its deadline plus a margin is killed, so a hang can only fail the test that started it.
+      const deadline = opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)
+      const watchdog = setTimeout(() => { child.kill(); reject(new Error(`the hook outlived its deadline by 10 s: ${stderr}`)) }, Math.max(0, deadline - Date.now()) + 10_000)
       child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
       child.stdout.on('data', d => { stdout += d })
       child.stderr.on('data', d => { stderr += d })
-      child.on('error', err => { children.delete(child); reject(err) })
-      child.on('close', (status, signal) => { children.delete(child); resolve({ status, signal, stdout, stderr }) })
+      child.on('error', err => { clearTimeout(watchdog); children.delete(child); reject(err) })
+      child.on('close', (status, signal) => { clearTimeout(watchdog); children.delete(child); resolve({ status, signal, stdout, stderr }) })
       // `stdinAt`: the hook starts its work when its input ends, so a test that sends it late knows when the hold starts.
       const sendInput = () => child.stdin.end(JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }))
       if (opts.stdinAt === undefined) sendInput()
@@ -827,7 +833,8 @@ test('agy hold near the hook deadline stops waiting while it still has time to s
       return now + 240
     },
   })
-  const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
+  // This test is about the deadline itself, so the take keeps its real timer and the board's real `before` (no gate).
+  const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt, env: { AGENT_BOARD_TEST_TAKE_GATE: '' } })
   assert.equal(res.status, 0, res.stderr)
   // The hold started, and its wait ended without a look at the board: the board heard the page check, the hold's first word
   // and its last.
@@ -2667,50 +2674,37 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
   }))
 })
 
-test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", async () => {
-  // The look waits 150 ms for the board, and here the board runs in the test process. When either process does not get to run for
-  // so long (#2205), the look stops waiting, asks the board to put the claim back itself (#990), and the hold's own give-back is
-  // never reached. Such a try must still end with the answer queued and nothing handed over; the hold's give-back is then tried
-  // again in a new world.
-  let isReached = false
-  for (let tries = 0; tries < 5 && !isReached; tries += 1) {
-    await fixture('antigravity-cli', async f => {
-      f.say('Blue or green?')
-      f.writeWaitingBlock()
-      let isBusy = false
-      const srv = await f.startStandInServer(100, {
-        // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
-        // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers within the
-        // look's 150 ms: a write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
-        onApplied: action => {
-          if (action === 'mailbox-turn' && !isBusy) {
-            isBusy = true
-            truncateSync(f.agyLog, statSync(f.agyLog).size + 17 * 1_048_576)
-          }
-          return null
-        },
-      })
-      srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
-      const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
-      const status = () => srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status
-      assert.equal(res.status, 0, res.stderr)
-      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-      // Said only by a look that stopped waiting. The log may not have grown yet then, so the hold may have begun, and the board
-      // may read what the look sent it only after the hook has ended.
-      if (/mailbox deferred/.test(res.stderr)) {
-        await waitFor(() => srv.mailboxTurnCalls.length > 0 && status() === 'queued')
-        return
+test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
+  // The fixture's hook waits for the board's answer until a gate file appears (AGENT_BOARD_TEST_TAKE_GATE), which no test here writes, and
+  // sends a `before` the board reads as not passed, so a loaded runner cannot make the board answer with no claim or the hook stop
+  // waiting first (#2551).
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let isBusy = false
+  const srv = await f.startStandInServer(100, {
+    // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
+    // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers at once: a
+    // write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
+    onApplied: action => {
+      if (action === 'mailbox-turn' && !isBusy) {
+        isBusy = true
+        truncateSync(f.agyLog, statSync(f.agyLog).size + 17 * 1_048_576)
       }
-      // From here on the hook read the claim, so the give-back is the hold's.
-      isReached = true
-      assert.ok(isBusy)
-      assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
-      assert.equal(status(), 'queued')
-      assert.equal(srv.pingCount, 0)
-    })
-  }
-  assert.ok(isReached, 'the first look\'s answer reached the hook')
-})
+      return null
+    },
+  })
+  srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  const status = () => srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  // The look read the claim, so the give-back is the hold's.
+  assert.doesNotMatch(res.stderr, /mailbox deferred/, 'the first look stopped waiting for the board')
+  assert.ok(isBusy)
+  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(status(), 'queued')
+  assert.equal(srv.pingCount, 0)
+}))
 
 test("agy hold gives back an answer queued before the turn ended when agy's log can no longer be read as the hook claims it", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')

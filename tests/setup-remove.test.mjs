@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -24,7 +25,7 @@ const makeEnv = home => {
     LOCALAPPDATA: join(home, 'AppData', 'Local'),
     APPDATA: join(home, 'AppData', 'Roaming'),
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
-    CODEX_HOME: join(home, '.codex'),
+    ...codexHomes(join(home, '.codex')),
     GROK_HOME: join(home, '.grok'),
     HERMES_HOME: join(home, '.hermes'),
     XDG_CONFIG_HOME: join(home, '.config'),

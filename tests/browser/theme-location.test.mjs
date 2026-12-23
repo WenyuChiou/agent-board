@@ -72,3 +72,133 @@ test('at 375 px Settings is beside Close the board, traps focus, and fits every 
     assert.equal(await footer.count(), 1, 'collapsing the sidebar returns its footer below the tasks')
   }, { hasTouch: true })
 })
+
+test('a press of Space turns each switch in Settings, shows it, and leaves the focus on it (#2683)', { timeout: 120_000 }, async () => {
+  await browserFixture('settings-switches', async ({ page, progress, startServer, evidence }) => {
+    writeProgress(progress, '## Synthetic project\n### Synthetic task\n- [ ] Check the switches\n')
+    // A headless browser refuses notifications whatever it is told, so this page gets one that is allowed.
+    await page.addInitScript(() => { window.Notification = class { static permission = 'granted'; static requestPermission() { return Promise.resolve('granted') } } })
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await board.open(await startServer({ language: null }))
+    // A page opened by a test may not switch these two on the real board, so they are answered here, after a moment: a button
+    // disabled for that long loses the focus. The board is not read again meanwhile, since it would say what it still has.
+    await page.route(/\/api\/(?:approvals|version-check)\/switch/, async route => {
+      await page.route(/\/api\/board/, () => {})
+      await new Promise(resolve => setTimeout(resolve, 300))
+      await route.fulfill({ json: { isOff: !route.request().postDataJSON().enabled } })
+    })
+    await page.locator('[data-settings-toggle]:visible').first().click()
+    const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
+    await panel.waitFor({ state: 'visible' })
+    assert.equal(await panel.locator('section').first().getAttribute('id'), 'settings-agents')
+    for (const name of ['Notifications', 'Approvals on the board', 'Check for new versions']) {
+      const toggle = panel.getByRole('switch', { name, exact: true })
+      const shown = async () => ({ word: (await toggle.textContent()).trim(), track: await toggle.evaluate(element => getComputedStyle(element, '::before').backgroundColor), knob: await toggle.evaluate(element => getComputedStyle(element, '::after').left) })
+      const wasOn = await toggle.getAttribute('aria-checked') === 'true'
+      const before = await shown()
+      assert.equal(before.word, wasOn ? 'On' : 'Off')
+      await toggle.focus()
+      await page.keyboard.press('Space')
+      await panel.getByRole('switch', { name, exact: true, checked: !wasOn }).waitFor()
+      const after = await shown()
+      assert.equal(after.word, wasOn ? 'Off' : 'On')
+      assert.notEqual(after.track, before.track, `${name}: the track changes its colour`)
+      assert.notEqual(after.knob, before.knob, `${name}: the knob moves`)
+      assert.equal(await toggle.evaluate(element => element === document.activeElement), true, `${name}: the focus stays on the switch`)
+      await page.screenshot({ path: join(evidence, `switch-${name.toLowerCase().replaceAll(' ', '-')}.png`) })
+    }
+    // What the last press did stays in view with the panel scrolled back to the AIs, on a small window and on a phone.
+    for (const [width, height] of [[1280, 420], [375, 500]]) {
+      await page.setViewportSize({ width, height })
+      const seen = await panel.locator('.settings-panel').evaluate(element => {
+        element.scrollTop = 0
+        const [box, line] = [element, document.getElementById('settings-result')].map(one => one.getBoundingClientRect())
+        return { text: document.getElementById('settings-result').textContent.trim(), isLonger: element.scrollHeight > element.clientHeight + 100, isIn: line.height > 0 && line.top >= box.top && line.bottom <= Math.min(box.bottom, innerHeight) + 1 }
+      })
+      assert.notEqual(seen.text, '')
+      assert.deepEqual({ isLonger: seen.isLonger, isIn: seen.isIn }, { isLonger: true, isIn: true }, `${width}px`)
+    }
+  })
+})
+
+test('a page whose session ended or moved closes Settings, so the sentence that says what to do shows (#2705)', { timeout: 120_000 }, async () => {
+  await browserFixture('settings-session-lost', async ({ page, progress, startServer }) => {
+    const step = count => writeProgress(progress, `## Synthetic project\n### Synthetic task\n- [ ] Check the ended page ${count}\n`)
+    step(0)
+    const board = new BoardPage(page)
+    const url = await startServer({ language: null })
+    const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
+    const refused = route => route.fulfill({ status: 403, json: {} })
+    const endings = [
+      ['a press the board refuses', /Run agent-board again for a fresh link/, async () => {
+        await page.route(/\/api\/version-check\/switch/, refused)
+        await panel.getByRole('switch', { name: 'Check for new versions', exact: true }).click()
+      }],
+      ['a check for news the board refuses', /Run agent-board again for a fresh link/, async count => {
+        await page.route(/\/api\/board/, refused)
+        step(count)
+      }],
+      // The board's own two answers: a newer tab took over (this one then tries to close itself, which a browser may
+      // refuse), and the board started again.
+      ['a newer tab takes over, and the browser keeps this one', /moved to a newer tab/, async count => {
+        await page.evaluate(() => { window.close = () => { document.documentElement.dataset.closing = 'asked' } })
+        await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true, superseded: true } }))
+        step(count)
+        await page.locator('html[data-closing="asked"]').waitFor({ state: 'attached' })
+      }],
+      ['the board started again', /moved to a newer tab/, async count => {
+        await page.route(/\/api\/board/, route => route.fulfill({ json: { moved: true } }))
+        step(count)
+      }],
+      // Close the board is pressed, and Settings opened before the board answers.
+      ['the board was closed', /closed/, async () => {
+        let answer
+        const held = new Promise(resolve => { answer = resolve })
+        await page.route(/\/api\/close/, async route => { await held; await route.fulfill({ json: { ok: true } }) })
+        await page.keyboard.press('Escape')
+        await page.locator('#close:visible').click()
+        await page.locator('[data-settings-toggle]:visible').first().click()
+        await panel.waitFor({ state: 'visible' })
+        answer()
+      }],
+    ]
+    let count = 0
+    for (const [width, height] of [[1280, 800], [375, 700]]) for (const [name, words, end] of endings) {
+      count += 1
+      await page.setViewportSize({ width, height })
+      await board.open(url)
+      await page.locator('[data-settings-toggle]:visible').first().click()
+      await panel.waitFor({ state: 'visible' })
+      await end(count)
+      const line = page.locator('main > p').first()
+      await line.waitFor({ state: 'visible' })
+      assert.match(await line.innerText(), words)
+      assert.equal(await panel.isVisible(), false, `${name}, ${width}px`)
+      const isOnTop = await line.evaluate(element => {
+        const { left, top, height } = element.getBoundingClientRect()
+        return element.contains(document.elementFromPoint(left + 4, top + height / 2))
+      })
+      assert.equal(isOnTop, true, `${name}, ${width}px: nothing covers the sentence`)
+      await page.unrouteAll({ behavior: 'ignoreErrors' })
+    }
+  })
+})
+
+test('closing the board on a wide window keeps an answer that was typed and not sent (#2705)', { timeout: 60_000 }, async () => {
+  await browserFixture('close-keeps-typed-answer', async ({ page, progress, startServer }) => {
+    writeProgress(progress, `## Synthetic project\n<!-- auto session=48490001 agent=claude state=waiting updated=${new Date().toISOString()} -->\n### Synthetic task\n- [?] Retry the synthetic upload?\n  - Yes\n  - No\n<!-- /auto session=48490001 -->\n`)
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await board.open(await startServer({ language: null }))
+    const panel = await board.openQuestion('Retry the synthetic upload?')
+    await board.question('Retry the synthetic upload?').getByRole('button', { name: 'Write your own', exact: true }).click()
+    const typed = panel.getByRole('textbox')
+    await typed.fill('Synthetic words, not sent')
+    await page.route(/\/api\/close/, route => route.fulfill({ json: { ok: true } }))
+    await page.locator('#close:visible').click()
+    await page.locator('main > p').filter({ hasText: /closed/ }).waitFor({ state: 'visible' })
+    assert.equal(await typed.isVisible(), true)
+    assert.equal(await typed.inputValue(), 'Synthetic words, not sent')
+  })
+})

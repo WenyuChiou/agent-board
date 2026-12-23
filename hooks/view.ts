@@ -97,6 +97,7 @@ export type WaitingItem = {
   askedAt?: number
   isApproval?: true
   questionId?: string
+  questionToken?: string
   ageStage?: 'pending' | 'reminder' | 'older'
   nativeSession?: string
   at?: number
@@ -174,6 +175,12 @@ export type Focus =
 
 export type TaskRow = {
   nativeSession?: string
+  // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
+  doneOf?: string
+  // idle when the Done row's block waits (state=waiting), is alive (neither stale nor its process gone) and is the only block of
+  // its agent that names the session; absent otherwise. serve.ts reads it only for a session with no live row, and sends from a
+  // Done row only when the session reads idle.
+  doneState?: 'idle'
   at?: number
   dir?: string | null
   key: string
@@ -963,6 +970,24 @@ export const buildView = (
   // card had been hidden. Only buildView's second pass passes these.
   alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
+  // How many blocks of one agent name each session, counted before the fold below drops a twin or a run and before a quiet
+  // block reads as ended (#2504): a Done row speaks for its session only when its block is the only one that names it.
+  // A Claude Done row can send, so a Claude block is counted by the short id of every id it carries (its block id and its
+  // full id): a block that names the session by its full id, its short id or both always shares it (round cap of #2515),
+  // and two Claude sessions whose ids share their first eight characters offer no Send from Done. Other agents' Done rows
+  // send nothing, so their blocks are counted by each id as written plus the short id of the full id: another session whose
+  // id only starts the same way leaves an idle Done row idle for peer messages (owner's call on #2515).
+  const namesOf = (auto: ProgressAuto): Set<string> => new Set(((auto.agent || 'claude') === 'claude'
+    ? [auto.resume, auto.session].map(id => id === null ? null : shortId(id))
+    : [auto.resume, auto.session, auto.resume === null ? null : shortId(auto.resume)]).flatMap(id => id === null ? [] : [`${auto.agent}\n${id}`]))
+  const blocksNaming = new Map<string, number>()
+  for (const project of projects) {
+    for (const task of project.tasks) {
+      if (task.auto === null) continue
+      for (const named of namesOf(task.auto)) blocksNaming.set(named, (blocksNaming.get(named) ?? 0) + 1)
+    }
+  }
+  const isOnlyBlock = (auto: ProgressAuto): boolean => [...namesOf(auto)].every(named => blocksNaming.get(named) === 1)
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.
   const folded = foldRuns(projects, { now, staleMs, gone, seen })
@@ -1311,6 +1336,7 @@ export const buildView = (
           reopen: task.auto?.resume ? resumeCommand(task.auto.resume, effectiveDir, task.auto.agent) : null,
           hideKey: isFrozen ? '' : keys[index] ?? '',
           questionId: isFrozen ? undefined : observed?.keys[slotAt(index)],
+          ...(step.questionToken === undefined ? {} : { questionToken: step.questionToken }),
           step: isManual ? { project: name, title, step: step.text, line: step.line, raw: step.raw } : null,
           target: effectiveTarget,
           ...(index < lastProgressIndex ? { isAnswerableEarlier: true as const } : {}),
@@ -1542,9 +1568,11 @@ export const buildView = (
       }
 
       if (isDoneRow) {
-        // Done-row metadata never carries nativeSession, so sessionRows in serve.ts never reads it as session liveness.
-        const { nativeSession: _nativeSession, ...doneRow } = row
-        doneRows.push(doneRow)
+        // A Done row names its session as doneOf, never as nativeSession, so it is not a live row. It says the session is idle
+        // (doneState) only while its block waits, is alive, and is the only block that names the session (#2504); else nothing.
+        const { nativeSession, ...doneRow } = row
+        const doneState = !isGone && task.auto !== null && task.auto.state === 'waiting' && isOnlyBlock(task.auto) ? 'idle' as const : undefined
+        doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(doneState === undefined ? {} : { doneState }) })
         continue
       }
       if (isComplete) {

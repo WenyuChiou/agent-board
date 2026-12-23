@@ -107,11 +107,11 @@ export const createMcpServer = (o: Options) => {
       isRevoked = true
       level = level === 'unbound' ? level : 'restricted'
     },
-    handle: async (line: string, now: number): Promise<{ frame?: unknown; accepted?: () => Promise<unknown> }> => {
+    handle: async (line: string, now: number): Promise<{ frame?: unknown; accepted?: () => Promise<unknown>; released?: () => Promise<unknown> }> => {
       const request = mcpRequest(line, o.version, o.s, now)
       if (!request.tool) return { frame: request.frame }
       const { name, args } = request.tool
-      const reply = (result: unknown, accepted?: () => Promise<unknown>) => ({ frame: { jsonrpc: '2.0', id: request.id, result }, accepted })
+      const reply = (result: unknown, accepted?: () => Promise<unknown>, released?: () => Promise<unknown>) => ({ frame: { jsonrpc: '2.0', id: request.id, result }, accepted, released })
       try {
         await start(now)
         if (name === 'board_status') {
@@ -125,8 +125,11 @@ export const createMcpServer = (o: Options) => {
           if (level !== 'leased') throw new Error('NO_LEASE')
           return reply(toolResult(await access('mailbox-ack', { agent, session, id: args.id, nonce: args.nonce, reply: `ACK ${args.nonce}${args.summary ? ` ${args.summary}` : ''}` }, now)))
         }
-        const result = await access('mailbox-turn', { ...binding(), ...(level === 'leased' ? {} : { isRestricted: true }) }, now), message = result.message as Message | null
-        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access('mailbox-accept', { agent, session, id: message.id, nonce: message.nonce, ...(level === 'leased' ? { awaitsAck: true } : {}) }, now) : undefined)
+        // The claim is named, so a reply the host never got can hand it back (#1636). An OpenCode session's named claims follow
+        // its plugin's wake rules (#724), which let an unmarked one be taken again at once, so its MCP claim stays unnamed.
+        const ref = agent === 'opencode' ? undefined : randomBytes(6).toString('hex')
+        const result = await access('mailbox-turn', { ...binding(), ...(ref === undefined ? {} : { ref }), ...(level === 'leased' ? {} : { isRestricted: true }) }, now), message = result.message as Message | null
+        return reply(toolResult({ message: message ? { id: message.id, from: senderLabel(message.from), nonce: message.nonce, envelope: deliveryText(message, o.s) } : null }), message ? () => access('mailbox-accept', { agent, session, id: message.id, nonce: message.nonce, ...(level === 'leased' ? { awaitsAck: true } : {}) }, now) : undefined, message && ref !== undefined ? () => access('mailbox-release', { agent, session, ref }, Date.now()) : undefined)
       } catch (error) {
         const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'BOARD_NOT_RUNNING'
         if (code === 'CONTESTED' && name !== 'board_send') {
@@ -147,6 +150,15 @@ export const runMcp = async (o: Options, input: Readable = process.stdin, output
   // The host has the message by now. If this cannot be recorded it stays uncertain, and the stream goes on.
   const settle = async (accepted?: () => Promise<unknown>) => { try { await accepted?.() } catch { process.stderr.write('MCP_ACCEPT_FAILED\n') } }
   const write = (frame: unknown) => new Promise<void>((done, fail) => { output.write(`${JSON.stringify(frame)}\n`, error => error ? fail(error) : done()) })
+  // A reply that could not be written never reached the host: its claim goes back, so a later take has the message (#1636).
+  const send = async (response: Awaited<ReturnType<typeof server.handle>>) => {
+    if (response.frame === undefined) return
+    try { await write(response.frame) } catch (error) {
+      try { await response.released?.() } catch { process.stderr.write('MCP_RELEASE_FAILED\n') }
+      throw error
+    }
+    await settle(response.accepted)
+  }
   try {
     input.setEncoding('utf8')
     for await (const chunk of input) {
@@ -160,19 +172,12 @@ export const runMcp = async (o: Options, input: Readable = process.stdin, output
         const response: Awaited<ReturnType<typeof server.handle>> = isOver ? { frame: rpcError(null, -32700) } : await server.handle(pending, Date.now())
         pending = ''
         isOver = false
-        if (response.frame !== undefined) {
-          await write(response.frame)
-          await settle(response.accepted)
-        }
+        await send(response)
       }
     }
     if (isOver) await write(rpcError(null, -32700))
     else if (pending) {
-      const response = await server.handle(pending, Date.now())
-      if (response.frame !== undefined) {
-        await write(response.frame)
-        await settle(response.accepted)
-      }
+      await send(await server.handle(pending, Date.now()))
     }
   } catch { process.stderr.write('MCP_TRANSPORT_FAILED\n') }
   finally {

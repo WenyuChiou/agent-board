@@ -111,6 +111,7 @@ export const extractHookDeclarations = (shape, content) => {
           type: h.type,
           ...(h.name !== undefined ? { name: h.name } : {}),
           ...(h.timeout !== undefined ? { timeout: h.timeout } : {}),
+          ...(h.statusMessage !== undefined ? { statusMessage: h.statusMessage } : {}),
           command: h.command,
         })),
       }))
@@ -230,12 +231,42 @@ const assertCodexDeclWithWorker = (label, expectedDecl, actualDecl) => {
     assert.equal(groups.length, 1, `${label}.${event}: one group runs the worker`)
     assert.ok(isWorkerCommand(groups[0].hooks[0].command), `${label}.${event}: the worker runs first in its group`)
     assert.equal(groups[0].hooks.filter(hook => isWorkerCommand(hook.command)).length, 1, `${label}.${event}: the worker once`)
+    if (event === 'Stop') {
+      assert.equal(groups[0].hooks[0].timeout, 610)
+      assert.equal(groups[0].hooks[0].statusMessage, 'Agent Board: checking the board for an answer')
+    }
   }
   for (const event of ['PermissionRequest', 'Interrupt', 'PostToolUse']) assert.equal((events[event] ?? []).filter(group => group.hooks.some(hook => isWorkerCommand(hook.command))).length, 0, `${label}.${event}: no worker, delivery needs none`)
   const stripped = Object.fromEntries(Object.entries(events)
     .map(([event, groups]) => [event, groups.map(group => ({ ...group, hooks: group.hooks.filter(hook => !isWorkerCommand(hook.command)) })).filter(group => group.hooks.length > 0)])
     .filter(([, groups]) => groups.length > 0))
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: stripped })
+}
+
+// #1840 pins the standalone Codex Stop hook to #2014's final trusted definition.
+const assertCodexDeclWithStopWait = (label, expectedDecl, actualDecl) => {
+  const stops = expectedDecl.events.Stop
+  const stop = stops.at(-1)
+  const [hook] = stop.hooks
+  assert.equal(hook.timeout, 10, `${label}: baseline Codex Stop timeout`)
+  const expectedStop = { ...hook, timeout: 610, statusMessage: 'Agent Board: checking the board for an answer' }
+  const events = { ...expectedDecl.events, Stop: [...stops.slice(0, -1), { ...stop, hooks: [expectedStop, ...stop.hooks.slice(1)] }] }
+  assertDeclarationsEqual(label, { ...expectedDecl, events }, actualDecl)
+}
+
+// #2473: the OpenCode plugin logs a failed open, take or end of its mailbox as MAILBOX_UNREACHABLE, where 0.25.1 logged
+// MAILBOX_FAILED. 0.25.1's text with exactly those three lines changed is the expected plugin, so a code changed at any
+// other place, or one of the three left as it was, still fails.
+const openCodeMailboxSites = ['isOpenFailing = true; hookError(', 'isTakeFailing = true; hookError(', 'if (round === 0) hookError(']
+const assertOpenCodeDeclWithMailboxCode = (label, expectedDecl, actualDecl) => {
+  assert.equal(typeof expectedDecl.text, 'string', `${label}: 0.25.1 wrote the OpenCode plugin`)
+  let text = expectedDecl.text
+  for (const site of openCodeMailboxSites) {
+    const before = `${site}'MAILBOX_FAILED')`
+    assert.equal(text.split(before).length - 1, 1, `${label}: 0.25.1's plugin logs MAILBOX_FAILED once at ${site}`)
+    text = text.replace(before, `${site}'MAILBOX_UNREACHABLE')`)
+  }
+  assertDeclarationsEqual(label, { ...expectedDecl, text }, actualDecl)
 }
 
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
@@ -406,7 +437,8 @@ const seedForeignLocalConfig = (agent, spec) => {
   mkdirSync(join(spec.file, '..'), { recursive: true })
   if (agent === 'codex' || agent === 'muse' || agent === 'gemini') {
     const event = agent === 'gemini' ? 'AfterTool' : 'PostToolUse'
-    writeFileSync(spec.file, writeConfig({ hooks: { [event]: [{ matcher: 'foreign_tool', hooks: [{ type: 'command', command: 'echo foreign', timeout: 7 }] }] } }))
+    const foreignStop = { Stop: [{ hooks: [{ type: 'command', command: 'echo foreign stop', timeout: 7 }] }] }
+    writeFileSync(spec.file, writeConfig({ hooks: { [event]: [{ matcher: 'foreign_tool', hooks: [{ type: 'command', command: 'echo foreign', timeout: 7 }] }], ...(agent === 'codex' ? foreignStop : {}) } }))
   } else if (agent === 'cursor') {
     writeFileSync(spec.file, writeConfig({ version: 1, hooks: { beforeSubmitPrompt: [{ command: 'echo foreign', timeout: 7 }] } }))
   } else if (agent === 'antigravity') {
@@ -488,7 +520,7 @@ test('#1825: 0.25.2 standalone setup generated hook declarations match 0.25.1 ac
   const headForeign = await runSuite(runCodexLocal, true)
 
   for (const agent of localAgents) {
-    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : assertDeclarationsEqual
+    const checkDecl = { antigravity: assertAntigravityDeclWithStopWait, codex: assertCodexDeclWithStopWait, grok: assertGrokDeclWithStopHold, opencode: assertOpenCodeDeclWithMailboxCode }[agent] ?? assertDeclarationsEqual
     checkDecl(`local/${agent} empty install`, baseEmpty.installed[agent], headEmpty.installed[agent])
     assertDeclarationsEqual(`local/${agent} empty remove`, baseEmpty.removed[agent], headEmpty.removed[agent])
     checkDecl(`local/${agent} foreign install`, baseForeign.installed[agent], headForeign.installed[agent])

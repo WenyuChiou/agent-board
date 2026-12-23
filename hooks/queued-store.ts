@@ -67,13 +67,16 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
       if (!one || !isMailboxTarget(one.id) || one.id !== mailboxId(messageId(one.agent), messageId(one.session)) || one.scope !== 'mailbox' || one.turn !== 'session' || !Number.isFinite(one.expires)) throw new Error('INVALID_MESSAGE_STORE')
       messageText(one.surface, 100)
       if (one.hostTurn !== undefined && !isHostTurn(one.hostTurn)) throw new Error('INVALID_MESSAGE_STORE')
+      if (one.waitedQuestion !== undefined && (one.agent !== 'codex' || !isAnswersId(one.waitedQuestion))) throw new Error('INVALID_MESSAGE_STORE')
       if (one.folderDigest !== undefined && (typeof one.folderDigest !== 'string' || !/^[0-9a-f]{64}$/.test(one.folderDigest)) || one.mcpOwner !== undefined && (typeof one.mcpOwner !== 'string' || !/^[1-9][0-9]*:[^\r\n\0]{1,100}$/.test(one.mcpOwner)) || one.mcpLeaseUntil !== undefined && !Number.isFinite(one.mcpLeaseUntil) || one.contested !== undefined && typeof one.contested !== 'boolean') throw new Error('INVALID_MESSAGE_STORE')
       if (one.busySeq !== undefined && !isTurnNumber(one.busySeq)) throw new Error('INVALID_MESSAGE_STORE')
       if (one.isBusyUnknown !== undefined && one.isBusyUnknown !== true) throw new Error('INVALID_MESSAGE_STORE')
     }
     if (new Set(saved.mailboxes.map(one => one.id)).size !== saved.mailboxes.length) throw new Error('INVALID_MESSAGE_STORE')
   }
-  return pruneMessages({ messages, ...(saved.mailboxes === undefined ? {} : { mailboxes: saved.mailboxes }), ...(saved.pausePeerMessages === undefined ? {} : { pausePeerMessages: saved.pausePeerMessages }) }, now)
+  // A list that is not an array of non-empty strings reads as absent: the store then behaves as a board without the list.
+  const receivers = Array.isArray(saved.receivers) && saved.receivers.length > 0 && saved.receivers.length <= 100 && saved.receivers.every(one => typeof one === 'string' && one !== '') ? saved.receivers : undefined
+  return pruneMessages({ messages, ...(saved.mailboxes === undefined ? {} : { mailboxes: saved.mailboxes }), ...(saved.pausePeerMessages === undefined ? {} : { pausePeerMessages: saved.pausePeerMessages }), ...(receivers === undefined ? {} : { receivers }) }, now)
 }
 
 // The answers waiting for a session's next turn, in the shape the page's model reads: no connection (only the

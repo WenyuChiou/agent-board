@@ -2,6 +2,7 @@
 // turn in the background with Codex's own resume command, once the app no longer holds it. Synthetic data only: a stand-in
 // board client (or, where its timing matters, the real one against a stand-in board on 127.0.0.1) and a stand-in run, so no
 // Codex program, Codex home or board server is touched.
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
@@ -43,7 +44,7 @@ const printed = id => `2026-11-22T10:19:42.258094Z ERROR codex_core::session::se
   + `2026-11-22T10:19:42.258206Z ERROR codex_core::session: Failed to create session: thread-store conflict: thread ${id} already has an active writer\n`
   + `Error: thread/resume: thread/resume failed: thread ${id} already has an active writer (code -32600)\n`
 const writerHeld = { started: true, exitCode: 1, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: '', stderr: printed(THREAD), hasStdout: false, isStderrCut: false, isOutputOpen: false }
-const answered = { started: true, exitCode: 0, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: `ACK ${NONCE}\nBlue it is.\n`, stderr: '', hasStdout: true, isStderrCut: false, isOutputOpen: false }
+const answered = { started: true, exitCode: 0, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: `ACK ${NONCE}\nBlue it is.\n`, stdoutHead: `ACK ${NONCE}\nBlue it is.\n`, stderr: '', hasStdout: true, isStderrCut: false, isOutputOpen: false }
 
 // A stand-in board client: attach() keeps what the receiver gave it, so a test can deliver a message the way the board would.
 const fakeClient = () => {
@@ -99,7 +100,7 @@ const receiver = (over = {}) => {
     now: () => clock,
     run: async (program, options) => { runs.push({ program, options }); return results[Math.min(runs.length - 1, results.length - 1)] },
     giveBackWaitMs: 0, onError: over.onError, ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
-    env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, CODEX_HOME: 'synthetic-home' },
+    env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, ...codexHomes('synthetic-home') },
   })
   return { app, client, runs, state, reads: () => reads, advance: ms => { clock += ms } }
 }
@@ -442,9 +443,9 @@ test('a store that stays busy is asked for a give-back five times at most, and a
 
 test('a run that may have reached the model and gives no ACK is uncertain, never given back or tried again', async () => {
   for (const [result, code] of [
-    [{ ...answered, stdout: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
-    [{ ...answered, exitCode: null, timedOut: true, stdout: '' }, 'EXIT_TIMEOUT'],
+    [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
   ]) {
     const { app, client } = receiver({ results: [result] })
     await app.tick()

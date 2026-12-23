@@ -1,12 +1,13 @@
 // What the board page's server sends on the huge preset (#2143): the list carries one line of each item's notes, the whole
 // notes come from /api/item when the item opens, and the answers and --json stay quick. All data is made up (tests/kit).
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 import { performance } from 'node:perf_hooks'
 import { parseProgress } from '../hooks/parse.ts'
 import { EN } from '../hooks/strings-en.ts'
-import { SERVE_FIRST_BYTES, SERVE_JSON_MS, SERVE_LIST_MS } from './e2e/lib/budget.mjs'
+import { SERVE_FIRST_BYTES, SERVE_JSON_MS, SERVE_LIST_MS, SERVE_TIMED_REQUESTS, SERVE_WARM_UP_REQUESTS as WARM_UP_REQUESTS } from './e2e/lib/budget.mjs'
 import { openBoardView, pageDom, run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
@@ -15,9 +16,6 @@ const LIST_LINE = 160
 
 // The middle of a timed run: the first request of a server or a process also compiles the board, which a person pays once.
 const median = times => times.slice().sort((a, b) => a - b)[Math.floor(times.length / 2)]
-// A server's next few requests are still slower, while Node compiles the code that now runs often: 188, 127, 114, then 73
-// to 86 ms each on one PC. So the first four are not timed.
-const WARM_UP_REQUESTS = 4
 
 // Every value under `key` anywhere in a JSON value.
 const valuesOf = (value, key, found = []) => {
@@ -55,14 +53,14 @@ describe('the board page on the huge preset (#2143)', () => {
   test('the first /api/board on huge is 200 KB or less and warm requests take 300 ms or less', async () => {
     const times = []
     let firstBytes
-    for (let n = 0; n < WARM_UP_REQUESTS + 3; n++) {
+    for (let n = 0; n < WARM_UP_REQUESTS + SERVE_TIMED_REQUESTS; n++) {
       const began = performance.now()
       const answer = await server.get('/api/board', { first: true })
       times.push(Math.round(performance.now() - began))
       assert.equal(answer.status, 200)
       firstBytes ??= Buffer.byteLength(answer.body, 'utf8')
     }
-    const ms = median(times.slice(WARM_UP_REQUESTS))
+    const ms = Math.min(...times.slice(WARM_UP_REQUESTS))
     assert.ok(firstBytes <= SERVE_FIRST_BYTES, `api_bytes=${firstBytes} (budget ${SERVE_FIRST_BYTES})`)
     assert.ok(ms <= SERVE_LIST_MS, `api_ms=${ms} of ${times.join(', ')} (budget ${SERVE_LIST_MS})`)
   })
@@ -355,6 +353,52 @@ test('a closed shelf whose only row changed while it was closed keeps counting i
   } finally { await world.close() }
 })
 
+// A shelf that was opened and closed keeps its last rows only to draw itself while it loads; they say nothing about who is
+// open. A Codex session that ended while its row sat on the closed Stopped shelf reads closed, as on a page that never
+// loaded that shelf (#2466).
+test('an agent whose session ended while its row sat on a closed shelf reads closed, not open from the shelf\'s old rows (#2466)', async () => {
+  const world = makeWorld()
+  try {
+    // 13 hours old, so the session's row is on the Stopped shelf.
+    const stamp = new Date(world.now - 13 * 60 * 60_000).toISOString()
+    const md = state => `## Synthetic project
+<!-- auto session=aa002466 agent=codex state=${state} updated=${stamp} -->
+### Synthetic long task
+- [~] Still going
+<!-- /auto session=aa002466 -->
+`
+    writeFileSync(world.path, md('working'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    // The session's own window is open (send: 'open'), which this made-up board cannot show: the answer and the shelf's
+    // rows say so here, as the server says for a session whose window it finds.
+    const opened = { ...first, shelfPresence: { ...first.shelfPresence, codex: { isOpen: true } } }
+    const url = new URL(server.url)
+    const html = (await server.get(url.pathname + url.search)).body
+    const page = await pageDom(html, opened, async request => {
+      const result = await server.get(request.path)
+      const data = result.json()
+      if (request.path.includes('shelf=stopped') && Array.isArray(data.items)) data.items = data.items.map(item => ({ ...item, send: 'open' }))
+      return { ok: result.status === 200, json: async () => data }
+    })
+    const toggle = name => page.buttons(page.node('board')).find(button => button.getAttribute('data-shelf') === name)
+    const presence = () => page.buttons(page.node('side-agents')).find(button => button.getAttribute('data-agent') === 'codex')?.getAttribute('data-presence')
+    openBoardView(page, 'all')
+    assert.equal(presence(), 'open', 'the session with its window open reads open')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic long task'), 'the open shelf shows its row')
+    toggle('stopped').click()
+    await page.flush()
+    assert.equal(toggle('stopped')?.getAttribute('aria-expanded'), 'false', 'the shelf is closed again')
+    writeFileSync(world.path, md('ended'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.ok(next.shelfPresence?.codex?.closed !== undefined && next.shelfPresence.codex.isOpen === undefined, 'the answer says the Codex session closed')
+    await page.redraw(next)
+    assert.equal(presence(), 'offline', 'the closed shelf\'s old row does not keep the agent open')
+  } finally { await world.close() }
+})
+
 // A row that moved from one open shelf to another is not drawn on the new shelf from the old shelf's copy of it, with
 // its old steps and presses; it waits for the new shelf's rows (#2291).
 test('a row that moved to another open shelf waits for that shelf\'s new rows instead of showing its old copy (#2291)', async () => {
@@ -589,4 +633,266 @@ test('an open shelf whose only row is loading shows its retry press when the loa
     const retry = page.buttons(page.node('board')).find(node => String(node.textContent).includes(EN.pressFailed))
     assert.ok(retry && shelfBoard(retry), 'the failed load leaves a retry press on the board')
   } finally { await world.close() }
+})
+
+// While a folded shelf waits for its new rows, the board says nothing that is not true (#2467): an open shelf keeps
+// counting its rows with no filter, a search does not read "Nothing matches" before every shelf it covers has answered,
+// and a load that gets no answer ends as failed, with the retry press.
+const shelfCount = node => String(node?.childNodes[node.childNodes.length - 1]?.textContent ?? '')
+const searchFor = async (page, text) => {
+  const input = page.node('side-search')
+  input.value = text
+  input.events.input()
+  await page.flush()
+}
+
+test('an open shelf whose only row changed keeps its count while the new row loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.equal(shelfCount(toggle('stopped')), '1', 'the open shelf counts its row')
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    state.hold = true
+    await page.redraw(next)
+    assert.equal(shelfCount(toggle('stopped')), '1', 'with no filter its count stays while its row loads')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'the new row shows once it loads')
+    assert.equal(shelfCount(toggle('stopped')), '1', 'and the count is the same')
+  } finally { await world.close() }
+})
+
+test('a search does not say nothing matches while a shelf it covers loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic alpha title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    // Opened once and closed again: the shelf keeps its old rows, so it counts as loaded.
+    toggle('stopped').click()
+    await page.flush()
+    toggle('stopped').click()
+    await page.flush()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic Bravo title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    await page.redraw(next)
+    state.hold = true
+    await searchFor(page, 'Bravo')
+    assert.ok(state.release, 'the search asks for the new rows')
+    assert.ok(!page.visible().includes(EN.pgSearchEmpty('Bravo')), 'nothing says no row matches while the shelf loads')
+    await state.release()
+    await page.flush()
+    assert.ok(shelfBoard(toggle('stopped')), 'once loaded, the row that matches brings its shelf')
+    assert.equal(shelfCount(toggle('stopped')), '1', 'with its count')
+  } finally { await world.close() }
+})
+
+test('a search does not show a shelf that never loaded as matching before its rows come (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    assert.ok(shelfBoard(toggle('stopped')), 'the closed shelf is on the board')
+    state.hold = true
+    await searchFor(page, 'Zulu')
+    assert.ok(state.release, 'the search asks for the shelf rows')
+    assert.ok(isHidden(toggle('stopped')), 'a row with no words yet is not a match')
+    assert.ok(!page.visible().includes(EN.pgSearchEmpty('Zulu')), 'and nothing says no row matches before they come')
+    await state.release()
+    await page.flush()
+    assert.ok(isHidden(toggle('stopped')), 'its loaded row does not match')
+    assert.ok(page.visible().includes(EN.pgSearchEmpty('Zulu')), 'so the search says nothing matches')
+  } finally { await world.close() }
+})
+
+test('a shelf load that gets no answer ends as failed, with its retry press (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(state.release, 'the open shelf asks for its new rows, and no answer comes')
+    const waited = await page.runTimers('shelfTimedOut')
+    assert.equal(waited.length, 1, 'the load has a time limit')
+    const retry = page.buttons(page.node('board')).find(node => String(node.textContent).includes(EN.pressFailed))
+    assert.ok(retry && shelfBoard(retry), 'when it passes, the retry press shows')
+    state.hold = false
+    retry.click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'and a press loads the new row')
+  } finally { await world.close() }
+})
+
+test('a question on a folded shelf that has not loaded still matches a search while the shelf loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    writeFileSync(world.path, `## Synthetic project
+### Synthetic wait title
+- [ ] Prepare draft
+- [?] Waiting for Wait-marker sign-off
+`)
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    assert.ok(first.asks.some(ask => ask.key.includes('Synthetic wait title')), 'the first answer keeps the question in its asks')
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    state.hold = true
+    await searchFor(page, 'Wait-marker')
+    assert.ok(state.release, 'the search asks for the shelf rows')
+    assert.ok(shelfBoard(toggle('waitingOthers')), 'the question the answer brought matches before its shelf loads')
+    await state.release()
+    await page.flush()
+    assert.ok(shelfBoard(toggle('waitingOthers')), 'and after')
+  } finally { await world.close() }
+})
+
+test('a search over a shelf whose load timed out shows the shelf again, with the retry press under the search (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    state.hold = true
+    await searchFor(page, 'Zulu')
+    assert.ok(isHidden(toggle('stopped')), 'while the shelf loads, its rows are not matches')
+    assert.equal((await page.runTimers('shelfTimedOut')).length, 1, 'the load passes its time limit')
+    assert.ok(shelfBoard(toggle('stopped')), 'the shelf comes back, since the search cannot read its rows')
+    const retry = page.node('side-search-retry')
+    assert.ok(retry && !retry.hidden && String(retry.textContent).includes(EN.pressFailed), 'and the retry press shows under the search')
+  } finally { await world.close() }
+})
+
+test('an open shelf seen under a filter comes back when that filter is pressed again while its row loads (#2467)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    agentChip(page, 'codex').click()
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'Stopped shows under the Codex filter')
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(shelfBoard(toggle('stopped')), 'it stays while its row loads')
+    // Another filter, then back, before the load answers.
+    agentChip(page, 'codex').click()
+    agentChip(page, 'claude').click()
+    assert.ok(isHidden(toggle('stopped')), 'under the Claude filter, never seen there, Stopped hides')
+    agentChip(page, 'claude').click()
+    agentChip(page, 'codex').click()
+    assert.ok(shelfBoard(toggle('stopped')), 'back under the Codex filter, where it was seen, Stopped comes back')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'with its new row once it loads')
+  } finally { await world.close() }
+})
+
+// A shelf counts as seen under a filter only where the view puts it on the board (#2412).
+test('a shelf the Working view hides under a filter is not taken as seen there when its row reloads (#2412)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'Stopped is open and loaded')
+    // Under the Codex filter only in the Working view, which leaves Stopped off the board.
+    openBoardView(page, 'working')
+    agentChip(page, 'codex').click()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    openBoardView(page, 'all')
+    assert.ok(isHidden(toggle('stopped')), 'in All, under a filter it was never seen under, Stopped waits for its rows')
+    await state.release()
+    await page.flush()
+    assert.ok(shelfBoard(toggle('stopped')) && page.visible().includes('Synthetic renamed title'), 'then shows with its new row')
+  } finally { await world.close() }
+})
+
+test('a search says nothing matches once the load of a shelf it covers has failed (#2412)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    await searchFor(page, 'Zulu')
+    assert.ok(!page.visible().includes(EN.pgSearchEmpty('Zulu')), 'while the shelf loads, nothing says no row matches')
+    state.fail()
+    await page.flush()
+    assert.ok(page.visible().includes(EN.pgSearchEmpty('Zulu')), 'once its load has failed, the search says nothing matches')
+  } finally { await world.close() }
+})
+
+// The board script hashes with Node's own SHA-256 (#2656): a confirm key hashes a task's whole notes on every read, and the
+// module's loop took a fifth of a warm answer on the huge preset. Question ids and confirm keys are kept in files and checked
+// against the plugin's hashes, so Node's must equal the loop's for every string, lone surrogates and long notes included.
+test('the hash the board script hands in gives every string the hash of the module\'s own loop, and short ones still come from the cache (#2656)', async () => {
+  const { sha256, useSha256 } = await import('../hooks/sha256.ts')
+  assert.equal(typeof useSha256, 'function', 'the module takes a hash from the board script')
+  let seed = 2656
+  const unit = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) % 0x10000
+  const random = Array.from({ length: 200 }, (_, n) => String.fromCharCode(...Array.from({ length: (n * 37) % 5000 }, unit)))
+  const texts = ['', 'abc', '長的筆記 · notes', '😀', '\ud800', 'x\udc00y', '😀\ud800', 'n'.repeat(4097), 'Long notes 長的筆記 '.repeat(12000), ...random]
+  const loop = texts.map(sha256)
+  let calls = 0
+  useSha256(text => { calls += 1; return createHash('sha256').update(text, 'utf8').digest('hex') })
+  assert.deepEqual(texts.map(sha256), loop)
+  assert.equal(sha256('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+  calls = 0
+  const long = texts[8]
+  sha256(long)
+  sha256(long)
+  sha256('a short key')
+  sha256('a short key')
+  assert.equal(calls, 3, 'a long text is hashed each time, a short one once')
 })

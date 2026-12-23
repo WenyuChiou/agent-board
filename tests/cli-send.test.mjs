@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -118,7 +119,7 @@ const baseChildEnv = (root, extra = {}, omit = []) => {
     HOME: home,
     USERPROFILE: home,
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
-    CODEX_HOME: join(home, '.codex'),
+    ...codexHomes(join(home, '.codex')),
     XDG_RUNTIME_DIR: runtimeDir,
     AGENT_BOARD_AGENT: '',
     AGENT_BOARD_SESSION_ID: '',

@@ -746,7 +746,8 @@ describe('L4 time and scale', () => {
       // The budget is the host's own limit (HOOK_TIMEOUTS in hooks/hook-safety.ts), so a change
       // there fails here instead of leaving this check pointing at an old figure.
       assert.equal(HOOK_TIMEOUT_MS, hookTimeout('antigravity'))
-      assert.equal(hookTimeout('codex', 'Stop'), hookTimeout('codex', 'UserPromptSubmit'))
+      // The Stop limit adds only the Codex app's 600 s wait (#1840), which a CLI Stop like these never starts.
+      assert.equal(hookTimeout('codex', 'Stop'), hookTimeout('codex', 'UserPromptSubmit') + 600000)
       const call = (world, event, payload) => hook(world, 'codex', event, { session_id: 'l4-big-file-session', cwd: world.root, ...payload })
       // The first call installs the hooks into the isolated home. It is not what is timed.
       for (const world of [small, big]) {

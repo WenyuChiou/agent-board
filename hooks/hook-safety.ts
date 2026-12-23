@@ -1,4 +1,7 @@
 import { hookRecoverySource } from './hook-recovery.ts'
+import { EN } from './strings-en.ts'
+import { PENDING_LIMIT, queuedNames } from './pending-queue.ts'
+import { redactionKit } from './redact.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
 // Keep the existing per-event host floors until the host descriptors own this table.
@@ -10,6 +13,8 @@ export const BACKGROUND_TURN_ENV = 'AGENT_BOARD_BACKGROUND_TURN'
 // 0.172.0, #2037): a SessionEnd with it is the daemon unloading a thread, which a background resume may still reach. Only that
 // it is there and not empty is kept (the same test the hook read at once makes, scripts/codex-local.ts), never its value.
 export const CODEX_DAEMON_ENV = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
+// The name the Codex desktop app gives itself in the first record of a conversation's history file (`originator`).
+export const CODEX_APP_ORIGINATOR = 'Codex Desktop'
 // Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the two marks above for Codex.
 // Other lifecycle identities come from stdin; configuration and credentials stay out.
 export const HOOK_SESSION_ENV: Record<string, string[]> = {
@@ -33,9 +38,15 @@ export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
 export const HOOK_LATE_INPUT_GRACE = 500
+// Keep the trusted Codex definition fixed while the app's wait policy evolves.
+export const CODEX_STOP_STATUS = EN.codexStopStatus
+// How long a Codex Stop may take when it waits for nothing. The host's own limit adds the 600 s a Codex app's Stop may wait
+// for its card's answer (#1840); the hook worker keeps this limit for every Codex Stop that cannot be that wait (canWaitForApp
+// below), and for reading any Stop's input, so a board script that hangs is stopped and its event queued within it.
+export const CODEX_STOP_TIMEOUT = 10000
 export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<string, number> }> = {
   // The plan hooks fire only on a plan update and take ~240 ms warm, but a cold Windows start can pass 3 s and would drop that update.
-  codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
+  codex: { timeout: 3000, events: { Stop: CODEX_STOP_TIMEOUT + 600000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
   // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).
@@ -258,6 +269,8 @@ const isPlan = args.includes('--plan-event')
 const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.includes('--deliver-only')
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
+// The queue's count, shared with the board script (hooks/pending-queue.ts, #2622).
+const queuedNames = ${queuedNames}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
@@ -339,6 +352,31 @@ const markTurn = (payload, sizes) => {
   endTurn = () => append(() => endMarkLine(size, own))
   return isAppended ? { file, mark, token: own } : { file, mark, size, id: own }
 }
+// Whether this Codex Stop can be a Codex app card's wait (#1840): on Windows, not the board's own background turn, not under
+// Codex's daemon, not a Stop a hook already continued, and the app started the session by the first line of its own history
+// file. The file must be named for this session, and at most 256 KB of it is read, as the board script reads it (firstPayload
+// in scripts/codex-history.ts). Anything else, a file that cannot be read too, keeps the short limit.
+const canWaitForApp = payload => {
+  if (process.platform !== 'win32' || payload.stop_hook_active !== false || process.env.${BACKGROUND_TURN_ENV} === '1' || process.env.${CODEX_DAEMON_ENV} !== undefined) return false
+  const file = payload.transcript_path, session = payload.session_id, time = /^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-/
+  if (typeof file !== 'string' || typeof session !== 'string' || !time.test(path.basename(file)) || path.basename(file).replace(time, '') !== session + '.jsonl') return false
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    if (!fs.fstatSync(fd).isFile()) return false
+    const bytes = Buffer.alloc(262144)
+    let length = 0, end = -1
+    while (end < 0 && length < bytes.length) {
+      const got = fs.readSync(fd, bytes, length, Math.min(4096, bytes.length - length), length)
+      if (got === 0) { end = length; break }
+      end = bytes.subarray(0, length + got).indexOf(10, length)
+      length += got
+    }
+    if (end < 0) return false
+    const first = JSON.parse(bytes.subarray(0, end).toString('utf8'))
+    return first?.type === 'session_meta' && first.payload?.originator === ${JSON.stringify(CODEX_APP_ORIGINATOR)}
+  } catch { return false } finally { if (fd !== undefined) try { fs.closeSync(fd) } catch {} }
+}
 const run = async () => {
   const sizes = readTurnSizes()
   const now = Date.now(), supplied = Number(value('--hook-started'))
@@ -356,13 +394,16 @@ const run = async () => {
   const inherited = value('--hook-deadline')
   if (inherited !== undefined && !Number.isSafeInteger(Number(inherited))) return fail('REPORTER_FAILED')
   const hostTimeout = policy.events?.[value('--hook-event')] ?? policy.timeout
-  const deadline = Math.min(started + hostTimeout - 1000, inherited === undefined ? Infinity : Number(inherited))
+  const latest = inherited === undefined ? Infinity : Number(inherited)
+  // Codex's Stop starts on the limit of a Stop that waits for nothing; only its input can show that it may wait (below).
+  const workTimeout = agent === 'codex' && value('--hook-event') === 'Stop' ? ${CODEX_STOP_TIMEOUT} : hostTimeout
+  let deadline = Math.min(started + workTimeout - 1000, latest)
   // Input may arrive until 300 ms before the host's limit, whether the worker starts before or
   // after its deadline: one starting just before it must not give up sooner. A worker that starts
   // even later, after a slow Windows PowerShell start (#241), still reads its input for a short
   // grace and queues the event, unless the host stops it first.
   // A report is never queued, so it waits only until its deadline.
-  const budget = isReport || isPlan || isWait ? deadline - Date.now() : Math.max(started + hostTimeout - 300 - Date.now(), ${HOOK_LATE_INPUT_GRACE})
+  const budget = isReport || isPlan || isWait ? deadline - Date.now() : Math.max(started + workTimeout - 300 - Date.now(), ${HOOK_LATE_INPUT_GRACE})
   if (budget <= 0) return fail('REPORTER_TIMEOUT')
   let text = '', timer, isCut = false
   process.stdin.setEncoding('utf8')
@@ -376,6 +417,7 @@ const run = async () => {
   let payload
   try { payload = isCut ? hermesPrefix(text) : JSON.parse(text.replace(/^\\uFEFF/, '')); if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error() }
   catch { return fail('INCOMPLETE_INPUT') }
+  if (workTimeout !== hostTimeout && canWaitForApp(payload)) deadline = Math.min(started + hostTimeout - 1000, latest)
   const turn = markTurn(payload, sizes)
   const internal = ['--hook-version', '--hook-event', '--hook-deadline', '--hook-started', '--home']
   const reporterArgs = args.filter((arg, index) => !internal.includes(arg) && !internal.includes(args[index - 1]))
@@ -396,8 +438,11 @@ const run = async () => {
         if (failure) hookError(failure)
         return fail('REPORTER_QUEUED')
       }
-      // Concurrent workers can pass 64 by a few because the count and write are separate.
-      if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')
+      // One policy for this worker and the board script (hooks/pending-queue.ts): a board's queue takes events while it holds fewer
+      // than ${PENDING_LIMIT}; a saved event is never taken back, so workers checking together can pass it by a few.
+      const board = String(value('--progress-file') ?? ''), isWindows = process.platform === 'win32'
+      // A refused event is told apart from a timeout in the log.
+      if (queuedNames(fs, path, pending, board, isWindows, ${PENDING_LIMIT}).length >= ${PENDING_LIMIT}) return fail('REPORTER_QUEUE_FULL')
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
@@ -413,6 +458,16 @@ const run = async () => {
       if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
+      // An approval keeps its command and description, bounded and masked here with the code the board script masks with, as a direct
+      // event shows them (#2622). Nothing read from a reply is kept: no question and no flag that a reply was there. Reading the
+      // approval fails open: an input this cannot read leaves it out, and the event is still saved with its status.
+      try {
+        const tool = payload.tool_input
+        if (args.includes('--codex-event') && agent === 'codex' && (payload.hook_event_name ?? payload.hookEventName) === 'PermissionRequest' && tool !== null && typeof tool === 'object' && !Array.isArray(tool) && typeof tool.command === 'string') {
+          const mask = (text, max) => (${redactionKit})().approvalWords(text, ${JSON.stringify(home)}, isWindows, max)
+          kept.tool_input = { command: mask(tool.command, 2000), ...(typeof tool.description === 'string' ? { description: mask(tool.description, 500) } : {}) }
+        }
+      } catch {}
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
       temporary = file + '.tmp'
       // Match normalized entries' UTC text; replay still orders by the precise source milliseconds.
@@ -514,12 +569,12 @@ const run = async () => {
       const detail = reason === 'INVALID_STEP' ? /^AGENT_BOARD_DETAIL (".*")$/m.exec(result.stderr ?? '')?.[1] : undefined
       if (detail && detail.length <= 1024) process.stderr.write('AGENT_BOARD_DETAIL ' + detail + '\\n')
     }
-    const failure = reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
+    const failure = reason === 'QUEUE_FULL' ? 'REPORTER_QUEUE_FULL' : reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
     // A report is answered to its agent, never queued. Any other event that failed is saved, so a failure nobody
     // foresaw (#241) costs a retry, not the event. A refusal of the event itself (INVALID_SESSION, say) would refuse
     // its replay too, and replay drops such an entry, so it is only logged. A refusal missing here is saved and dropped
     // at replay, which wastes a replay; a retryable code listed here would lose its event.
-    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
+    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|QUEUE_FULL$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
     return queue(failure)
   }
   if (!isReport && !isWait && result.stderr?.split(/\\r?\\n/).includes('AGENT_BOARD_HOOK_PENDING')) requestRecovery()

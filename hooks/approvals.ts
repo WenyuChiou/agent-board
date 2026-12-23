@@ -6,6 +6,7 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { redact } from './board'
+import { REASON_MAX } from './clip'
 import { sha256 } from './sha256'
 import { agentLabel } from './strings'
 import type { View } from './view'
@@ -36,7 +37,6 @@ export const APPROVAL_GRACE_MS = 10_000
 export const APPROVAL_MAX = 64
 // The command is shown in full; only a tool input far past any command is cut, and says so.
 const COMMAND_MAX = 16_000
-const REASON_MAX = 2_000
 // The journal keeps the command's first words and its hash, never the command.
 const JOURNAL_WORDS = 3
 
@@ -172,8 +172,12 @@ export const readPress = (body: Record<string, unknown>): ApprovalPress | null =
   const id = text(body.id)
   if (id === '') return null
 
-  return { id, turn: text(body.turn), state: text(body.state), behavior, reason: text(body.reason).trim().slice(0, REASON_MAX), isConfirmed: body.confirmed === true }
+  return { id, turn: text(body.turn), state: text(body.state), behavior, reason: text(body.reason).trim(), isConfirmed: body.confirmed === true }
 }
+
+// The refusal a reason for Deny too long to send gets, or '' when it fits.
+export const reasonTooLongNote = (press: ApprovalPress, s: Strings = ZH_TW): string =>
+  press.behavior === 'deny' && press.reason.length > REASON_MAX ? s.approvalReasonTooLong(press.reason.length, REASON_MAX) : ''
 
 // gone: no such request (answered, ended, or never). changed: the page drew another turn or
 // state than the server holds. Either way nothing is sent and the page redraws.

@@ -82,7 +82,7 @@ require('node:module').syncBuiltinESMExports()
 `)
   const child = spawn(process.execPath, [...(leftLock || lan ? ['--require', preload] : []), script, '--serve-child'], {
     cwd: dir,
-    env: { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', XDG_RUNTIME_DIR: run, LANG: 'en' },
+    env: { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, APPDATA: dir, LOCALAPPDATA: dir, NO_COLOR: '1', XDG_RUNTIME_DIR: run, LANG: 'en', AGENT_BOARD_TEST_PID: String(process.pid) },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let stderr = ''

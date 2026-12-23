@@ -1,16 +1,35 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { findProgram, startedIn, startOwn } from '../scripts/child-start.mjs'
 import { planUpdate, renderCommand, showPath, updateEnv } from '../scripts/install-place.mjs'
-import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
+import { isNewer, retiredAgents, setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
+// The package as the person typed it after npx (`@wenyuchiou/agent-board@next`), so a command printed for them runs the version
+// they previewed (#2563). npx records the words it was given in its cache folder's package.json (`_npx.packages`), beside
+// `node_modules` where this package sits. A record that is not this package with a plain tag or version, or no npx folder at
+// all, gives no answer (an older npm writes no record: the folder's name then stands in for it): then only a pre-release adds its own version, and a stable version is never written into a command.
+const npxSpec = () => {
+  try {
+    const parts = name.split('/').length
+    let root = resolve(pkg)
+    for (let i = 0; i <= parts; i++) root = dirname(root)
+    if (basename(dirname(root)) !== '_npx') return undefined
+    const typed = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8').replace(/^\uFEFF/, ''))?._npx?.packages
+    // npm before 11.2.0 does not write `_npx`. Its folder name is still the first 16 hex digits of a sha512 of the words typed
+    // (libnpmexec), so the words are the one of a few likely ones whose hash is this folder's name; no match gives no answer.
+    if (!Array.isArray(typed)) return [`${name}@next`, `${name}@latest`, `${name}@${v}`, name].find(one => createHash('sha512').update(one).digest('hex').slice(0, 16) === basename(root))
+    return Array.isArray(typed) ? typed.find(one => typeof one === 'string' && (one === name || (one.startsWith(`${name}@`) && /^[A-Za-z0-9][\w.-]*$/.test(one.slice(name.length + 1))))) : undefined
+  } catch { return undefined }
+}
+const typedSpec = npxSpec()
+const spec = typedSpec ?? (v.includes('-') ? `${name}@${v}` : name)
 const args = process.argv.slice(2)
 // A command typed after options (`--lang zh-CN doctor`, `--agent codex setup`) runs as it does typed first (#2306, #2464).
 // It moves only across the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's
@@ -171,7 +190,7 @@ All options: agent-board --help all (--watch, --print, --tidy, ...)
 The board runs the board script that setup installed (~/.agent-board/agent-board.mjs, or the
 Claude Code plugin's, beside its progress.md). Other options are passed to it unchanged.
 Guide: https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-Without installing: npx ${name} <the same options>`,
+Without installing: npx ${spec} <the same options>`,
   `agent-board ${v}：給程式 agent 用的本機看板。
 
 設定（每台電腦一次）：
@@ -190,7 +209,7 @@ Without installing: npx ${name} <the same options>`,
 看板執行的是 setup 安裝的看板程式（~/.agent-board/agent-board.mjs，或 Claude Code
 外掛放在 progress.md 旁的那份）。其他選項原樣交給它。
 說明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安裝也能用：npx ${name} <同樣的選項>`,
+不安裝也能用：npx ${spec} <同樣的選項>`,
   `agent-board ${v}：给编程 agent 用的本机看板。
 
 设置（每台电脑一次）：
@@ -209,7 +228,7 @@ Without installing: npx ${name} <the same options>`,
 看板运行的是 setup 安装的看板程序（~/.agent-board/agent-board.mjs，或 Claude Code
 插件放在 progress.md 旁的那份）。其他选项原样交给它。
 说明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安装也能用：npx ${name} <同样的选项>`,
+不安装也能用：npx ${spec} <同样的选项>`,
 ][at]
 const usageAll = [
   `agent-board ${v}: a local board for coding agents.
@@ -239,7 +258,7 @@ The board:
 The board runs the board script that setup installed (~/.agent-board/agent-board.mjs, or the
 Claude Code plugin's, beside its progress.md). Other options are passed to it unchanged.
 Guide: https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-Without installing: npx ${name} <the same options>`,
+Without installing: npx ${spec} <the same options>`,
   `agent-board ${v}：給程式 agent 用的本機看板。
 
 設定（每台電腦一次）：
@@ -267,7 +286,7 @@ Without installing: npx ${name} <the same options>`,
 看板執行的是 setup 安裝的看板程式（~/.agent-board/agent-board.mjs，或 Claude Code
 外掛放在 progress.md 旁的那份）。其他選項原樣交給它。
 說明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安裝也能用：npx ${name} <同樣的選項>`,
+不安裝也能用：npx ${spec} <同樣的選項>`,
   `agent-board ${v}：给编程 agent 用的本机看板。
 
 设置（每台电脑一次）：
@@ -295,7 +314,7 @@ Without installing: npx ${name} <the same options>`,
 看板运行的是 setup 安装的看板程序（~/.agent-board/agent-board.mjs，或 Claude Code
 插件放在 progress.md 旁的那份）。其他选项原样交给它。
 说明：https://github.com/WenyuChiou/agent-board/blob/main/docs/SETUP.md
-不安装也能用：npx ${name} <同样的选项>`,
+不安装也能用：npx ${spec} <同样的选项>`,
 ][at]
 const message = (en, tw, cn) => [en, tw, cn][['en', 'zh-TW', 'zh-CN'].indexOf(language)]
 const isChat = args.includes('--chat')
@@ -307,9 +326,29 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 // This is the only function that turns a path into message text.
 const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
+// Setup's records that are folders (#2540): setup cannot read one, so the setup command that reads it stops on it, and the
+// step that helps is to move it away. Each agent's setup reads every agent's record and a retired agent's (install-gemini.json);
+// only Antigravity's setup reads the sidecar's record. So what is named follows the agents the paired command runs: none, and
+// nothing is read. Another record that cannot be read is named by setup itself.
+const recordNames = [...setupAgents, ...retiredAgents].map(agent => `install-${agent}.json`)
+const sidecarRecord = 'install-antigravity-sidecar.json'
+const folderRecords = (root, agents) => agents.length === 0 ? []
+  : [...recordNames, ...(agents.includes('antigravity') ? [sidecarRecord] : [])].sort().map(name => join(root, name)).filter(isFolder)
+// The agents whose record is there, a folder too: setup's preview finds each of these (scripts/setup-discovery.mjs).
+const recordAgents = root => setupAgents.filter(agent => existsSync(join(root, `install-${agent}.json`)))
+// The agents `setup --update` runs: those, and Antigravity when the sidecar's record is there (scripts/setup-agent.mjs).
+const updateAgents = root => setupAgents.filter(agent => recordAgents(root).includes(agent) || agent === 'antigravity' && existsSync(join(root, sidecarRecord)))
+// What names them: a sentence for the notice (`isFix` false), or the start of the doctor's fix, which goes before its command.
+const folderStep = (folders, isFix) => {
+  const list = folders.map(place).join(', ')
+  const one = folders.length === 1
+  return isFix
+    ? message(`Move ${list} out of the data folder, then run`, `先把 ${list} 移到別處，再執行`, `先把 ${list} 移到别处，再运行`)
+    : message(one ? `Setup cannot read its record ${list}, because a folder has that name. Move it out of the data folder first.` : `Setup cannot read its records ${list}, because folders have those names. Move them out of the data folder first.`, `setup 讀不了安裝紀錄 ${list}，因為同名的是資料夾。請先把${one ? '它' : '它們'}移到別處。`, `setup 读不了安装记录 ${list}，因为同名的是文件夹。请先把${one ? '它' : '它们'}移到别处。`)
+}
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
-  const setupCmd = isRemove ? `npx ${name} remove` : `npx ${name} setup`
+  const setupCmd = isRemove ? `npx ${spec} remove` : `npx ${spec} setup`
   const result = startOwn(path, passed, { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
   if (result.error) {
     console.error(message(`agent-board: could not start ${place(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${place(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${place(path)}（${code(result.error)}）。`))
@@ -361,7 +400,7 @@ let installed = isFileAt(candidates)
 // Setup owns the preview and the single consent question for both entry points.
 if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
   const setup = join(pkg, 'scripts/setup-agent.mjs')
-  const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name} setup` }
+  const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${spec} setup` }
   const result = startOwn(setup, [], { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', env: setupEnv, windowsHide: true })
   process.stderr.write(result.stderr ?? (result.error ? `${result.error.message}\n` : ''))
   if (result.status !== 0) process.exit(result.status ?? 1)
@@ -379,7 +418,7 @@ const unavailableDoctor = (detail, fix) => {
 if (!installed && isDoctor) unavailableDoctor(message('Board script unavailable', '找不到看板程式', '找不到看板程序'), 'agent-board setup')
 if (!installed) {
   const list = candidates.map(path => `  ${place(path)}`).join('\n')
-  console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${name} setup\nThen apply it:               npx ${name} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${name} setup\n再套用：          npx ${name} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${name} setup\n再应用：          npx ${name} setup --apply`))
+  console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${spec} setup\nThen apply it:               npx ${spec} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${spec} setup\n再套用：          npx ${spec} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${spec} setup\n再应用：          npx ${spec} setup --apply`))
   process.exit(1)
 }
 const prelude = doctorScript?.path === installed ? earlyHead : headOf(installed)
@@ -400,7 +439,13 @@ const releasedVersion = digest => {
 if (doctorScript?.path === installed) {
   let version
   try { version = releasedVersion(hash(doctorScript.text)) } catch {}
-  if (version && isNewer(DOCTOR_SINCE, version)) unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), 'agent-board setup --update')
+  if (version && isNewer(DOCTOR_SINCE, version)) {
+    // The update stops on a record that is a folder, so the one step is to move it (#2540). The records sit where the notice below looks.
+    const named = typeof prelude.codexRoot === 'string' ? resolve(prelude.codexRoot) : undefined
+    const root = named === undefined ? undefined : isFolder(named) ? named : dirname(installed)
+    const folders = root === undefined ? [] : folderRecords(root, updateAgents(root))
+    unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), `${folders.length ? `${folderStep(folders, true)} ` : ''}agent-board setup --update`)
+  }
 }
 // --chat and --status read the board through the installed script, so on their own they skip
 // this comparison. With --json they read it as data, and the older-script guard covers them
@@ -426,31 +471,40 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         let agents = listed(root)
         // A moved data folder: the board script's own folder is where the board is now.
         if (!agents) { root = dirname(installed); agents = listed(root) ?? [] }
+        // A record that is a folder is no agent here: the update would stop on it, so the notice names the step that helps and
+        // the update is not started (#2540). With no agent listed the command is a preview: it runs at least the agents whose
+        // record is there, and one it finds on this computer otherwise names a record it cannot read itself.
+        const folders = folderRecords(root, agents.length ? agents : recordAgents(root))
         // One plan for what the update starts and what the notice prints: scripts/install-place.mjs (#1790).
         const record = agent => { try { return JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return undefined } }
         const plan = planUpdate(agents.map(agent => ({ agent, record: record(agent) })), root, { home, platform: process.platform, exists: isFolder })
         const chat = { platform: process.platform, isChat, home }
         const lines = plan.commands.map(one => renderCommand(one.argv, { ...chat, profile: process.env.USERPROFILE }))
         // With --chat no command holds a path outside this account's home: the notice then asks for a terminal on that computer.
-        const prefix = `npx ${name}@${v} `
+        const prefix = `npx ${typedSpec ?? `${name}@${v}`} `
         const shownLines = lines.map(line => `${prefix}${line}`).join('\n  ')
         const gone = plan.missing.map(one => showPath(one, chat)).filter(Boolean).join(', ')
+        // The update asks for the person's yes before it changes a host's approval, and only a terminal can take it (#1314): with
+        // none here, the command is named as one for a terminal, which is what setup says again if it is run without one (#2542).
+        const isTerminal = process.stdin.isTTY && process.stdout.isTTY
         const tail = lines.includes(null) ? message(' To update it, open the board in a terminal on that computer.', '更新請在那台電腦的終端機裡打開看板。', '更新请在那台电脑的终端里打开看板。')
           : !agents.length ? message(` To update it, preview: ${shownLines}, then add --apply.`, `更新前先預覽：${shownLines}，再加上 --apply。`, `更新前先预览：${shownLines}，再加上 --apply。`)
-            : lines.length === 1 ? message(` To update it, run: ${shownLines}`, `更新請執行：${shownLines}`, `更新请运行：${shownLines}`)
-              : message(` Its records name more than one home. To update it, run each of these:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請逐一執行：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请逐个运行：\n  ${shownLines}`)
-        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。`) + tail
+            : lines.length === 1 ? isTerminal ? message(` To update it, run: ${shownLines}`, `更新請執行：${shownLines}`, `更新请运行：${shownLines}`)
+              : message(` To update it, run this in a terminal and answer y if it asks: ${shownLines}`, `更新請在終端機執行這個命令，如果它詢問，請回答 y：${shownLines}`, `更新请在终端运行这个命令，如果它询问，请回答 y：${shownLines}`)
+              : isTerminal ? message(` Its records name more than one home. To update it, run each of these:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請逐一執行：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请逐个运行：\n  ${shownLines}`)
+                : message(` Its records name more than one home. To update it, run each of these in a terminal and answer y if it asks:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請在終端機逐一執行，如果它詢問，請回答 y：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请在终端逐个运行，如果它询问，请回答 y：\n  ${shownLines}`)
+        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。`) + (folders.length ? `${language === 'en' ? ' ' : ''}${folderStep(folders, false)}` : '') + tail
           + (gone ? `\n${message(`A recorded folder is gone: ${gone}.`, `安裝紀錄裡的資料夾不在了：${gone}。`, `安装记录里的文件夹不在了：${gone}。`)}` : '')
         // A person opening the board in a terminal gets the update itself, with setup's one question, in the install root
         // the script names (#1314). Declined or failed, the board still opens on the script that is there. Only opening
         // the board does this: stop, reports, hook events and management commands run as they are, with the notice (#1783).
         // The whole list must read as a board view (boardViews) (#1783), and the plan must have no reason against it (#1790).
-        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update') {
+        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update' && !folders.length) {
           // Setup plans before it prints, which can take seconds on a busy computer: the person hears at once (#2146).
           console.log(message('Checking update...', '正在檢查更新...', '正在检查更新...'))
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
-          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
+          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${typedSpec ?? `${name}@${v}`} setup`), windowsHide: true })
           if (update.signal) { process.kill(process.pid, update.signal); process.exit(1) }
           // A setup that could not start printed nothing, and one that did not finish (a conflict, an install it does
           // not find from here) may leave the older script as it was: then the notice names the command too (#1783).

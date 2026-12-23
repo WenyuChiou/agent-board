@@ -50,10 +50,11 @@ export const boardClient = address => {
         body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
       })
       const result = await response.json()
-      // isRefused: the board answered that it saved nothing: it refused the request (4xx, decided before any save) or its store was
-      // busy (503 MESSAGE_STORE_BUSY, a save that did not happen). Any other answer may come after a save.
+      // isRefused: the board answered that it saved nothing: it refused the request (4xx, decided before any save), its store was
+      // busy (503 MESSAGE_STORE_BUSY), or it is stopping (503 BOARD_STOPPING). Any other answer may come after a save.
       const isBusy = response.status === 503 && result.error === 'MESSAGE_STORE_BUSY'
-      if (!response.ok) throw Object.assign(new Error(result.error || 'BOARD_UNAVAILABLE'), { isRetryable: response.status >= 500 && response.status < 600, isRefused: response.status >= 400 && response.status < 500 || isBusy, isBusy })
+      const isStopping = response.status === 503 && result.error === 'BOARD_STOPPING'
+      if (!response.ok) throw Object.assign(new Error(result.error || 'BOARD_UNAVAILABLE'), { isRetryable: response.status >= 500 && response.status < 600, isRefused: response.status >= 400 && response.status < 500 || isBusy || isStopping, isBusy })
       return result
     } catch (error) {
       // Only the poller uses this hint. Sending, receipts and registration
@@ -92,7 +93,21 @@ export const boardClient = address => {
         let hasStarted = false
         inFlight += 1
         try {
-          if (!await verify()) { await receipt(message, 'rejected'); return }
+          // The check comes before anything is asked of the host. An automatic receiver (`unclaimed`) whose check fails or throws
+          // gives the message back to the board's queue, text and all, for its next receiver: its host connection ending is no
+          // sign the session did (#2487, #318). A give-back the board did not take is not followed by a refusal: the board puts
+          // the claim back when this connection ends, or refuses it at its own limit. A connector bound to one owner or turn
+          // still refuses: the owner or the turn it was made for is gone for good.
+          let isThere = false
+          try { isThere = await verify() } catch (error) {
+            if (!unclaimed) throw error
+            onError(error)
+          }
+          if (!isThere) {
+            if (unclaimed) await receipt(message, 'unsent').catch(onError)
+            else await receipt(message, 'rejected')
+            return
+          }
           const begin = () => { hasStarted = true }
           const accept = () => { begin(); return receipt(message, 'accepted') }
           // For a delivery that never asked for any of the message to be sent: the board puts it back in the queue (#1578).

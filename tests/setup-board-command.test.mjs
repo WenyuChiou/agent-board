@@ -1,3 +1,4 @@
+import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -17,6 +18,7 @@ const fixture = run => {
   const env = { ...process.env }
   for (const name of ['HOME', 'USERPROFILE']) env[name] = home
   for (const name of ['APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG_DIR', 'HERMES_HOME', 'GROK_HOME', 'OPENCLAW_STATE_DIR', 'DSH_HOME', 'TMP', 'TEMP', 'TMPDIR']) env[name] = join(root, name)
+  Object.assign(env, codexHomes(env.CODEX_HOME))
   for (const directory of new Set(Object.values(env).filter(value => typeof value === 'string' && value.startsWith(root)))) mkdirSync(directory, { recursive: true, mode: 0o700 })
   env.CLAUDE_PROGRESS_FILE = ''
   env.AGENT_BOARD_SETUP_COMMAND = ''

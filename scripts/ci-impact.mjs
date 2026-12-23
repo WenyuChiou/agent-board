@@ -232,7 +232,19 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   'tests/grok-stop-hold.test.mjs': 85_000, // slowest 43.7 s
   // Grew with #2512's archive and Undo case table (44 tests, most start the board server): 51.7 s on Windows Node 24 (run
   // 49532042487), over the 42 s line of the 60 s default. By the rule of #1715: 51.7 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/archive-scope.test.mjs': 100_000, // slowest 51.7 s
+  // Grew again: main's copy took 73.2-100.9 s (#2573's run 50224623716), and #2537's journal queue tests (ten tests, 88.5 s,
+  // most hold 230 finished blocks past the queue's 200-line cap) brought it to 145.0 s on Windows Node 24 part 10/15 (run
+  // 50230492817, #2572). By the rule of #1715: 145.0 x 1.3 / 0.7, rounded up to five seconds. Since #2572 every part runs a
+  // share of this file (selfPartedTests); as for legacy-connect, the budget stays the whole file's until main's runs give share times.
+  'tests/archive-scope.test.mjs': 270_000, // slowest 145.0 s
+  // Grew with #2622's, #2625's, #2648's and #2696's tests: 49.6 s on main (run 50995397514), 60.3 s on Windows Node 24 part
+  // 12/15 (run 51011716887, #2701), over the 59.5 s line of the 85 s before. By the rule of #1715: 60.3 x 1.3 / 0.7, rounded up.
+  'tests/doctor.test.mjs': 115_000, // slowest 60.3 s
+  // New with #1819: 24.0 s on Windows Node 24 locally; 36 s (1.5x) until main measures it. By the rule of #1715, rounded up.
+  'tests/version-check.test.mjs': 70_000, // slowest 36.0 s (estimated)
+  // Grew with #2467's shelf-load tests (#2603) and #2412's two: 45.3 s on Windows Node 24 part 4/15 (run 50470211455,
+  // #2604), over the 42 s line of the 60 s default. By the rule of #1715: 45.3 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/serve-model.test.mjs': 85_000, // slowest 45.3 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 
@@ -483,7 +495,9 @@ const parsePart = part => {
 // of codex-local, and the part ran 487.9 and 494.4 s of its 480 s on main e977c727 (#1741, run 44697238483).
 // host-upgrade joined at 182.9 s in the refreshed table: Windows board part 6/10 ran 394.8 and 438.8 s of its 480 s
 // on main 6881827b (#1912, run 45920668633).
-export const selfPartedTests = ['tests/board.test.mjs', 'tests/codex-local.test.mjs', 'tests/host-upgrade.test.mjs', 'tests/legacy-connect.test.mjs', 'tests/messaging.test.mjs', 'tests/opencode-receiver.test.mjs']
+// archive-scope joined at 145.0 s in Windows Node 24 board part 10/15 (#2572's run 50230492817), where the table, which
+// still weighed it at 12 s, put a part at 318 s, 508 s on a runner 1.6 times slower, over its 480 s.
+export const selfPartedTests = ['tests/archive-scope.test.mjs', 'tests/board.test.mjs', 'tests/codex-local.test.mjs', 'tests/host-upgrade.test.mjs', 'tests/legacy-connect.test.mjs', 'tests/messaging.test.mjs', 'tests/opencode-receiver.test.mjs']
 
 // The table of times that deals both the files and the tests out to the parts (#1762): the time of each test file, and of each
 // top-level test of a self-parted file, from a main run's job logs. `node scripts/ci-test-times.mjs <job logs>` writes it; see

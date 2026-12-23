@@ -1,3 +1,4 @@
+import { codexHomes } from '../helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { spawnSync } from 'node:child_process'
@@ -32,7 +33,7 @@ const boardFromHooks = () => {
     const env = {
       ...process.env, HOME: home, USERPROFILE: home, LANG: 'en', CI: '1', AGENT_BOARD_SETUP_COMMAND: '', AGENT_BOARD_TEST_PID: String(process.pid),
       LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'), CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: join(home, '.claude'),
-      CODEX_HOME: codex, GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'), XDG_CONFIG_HOME: join(home, '.config'),
+      ...codexHomes(codex), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'), XDG_CONFIG_HOME: join(home, '.config'),
       OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'), OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'), CODEX_THREAD_ID: '',
     }
     const isolated = ['--home', home, '--codex-dir', codex, '--grok-dir', join(home, '.grok'), '--hermes-dir', join(home, '.hermes')]

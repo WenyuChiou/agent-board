@@ -1,8 +1,9 @@
 // The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -15,10 +16,12 @@ import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
 import { block } from './e2e/lib/writers.mjs'
 import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
-import { heavyProgress } from './kit/heavy-progress.mjs'
+import { companionMinimum, companionPlan, DAY, heavyCompanions, isCompanionName, PLAIN_BOARD, readCompanions, unchangedLook, writeCompanions } from './kit/heavy-companions.mjs'
+import { heavyProgress, KIT_NOW } from './kit/heavy-progress.mjs'
 import { hidePage } from './kit/hidden-page.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
+import { companionsOf } from './kit/open-time.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
 import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw } from './kit/page-measure.mjs'
 
@@ -277,5 +280,185 @@ describe('life-cycle kit', { concurrency: true }, () => {
     assert.ok(isReleaseScript('// header\nbody\n', 'body\n'))
     assert.ok(isReleaseScript('// header\nbody\n', 'globalThis.AGENT_BOARD = {}\nbody\n'))
     assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
+  })
+})
+
+// A browser that is still starting can leave its first /json/list request hanging; that request counts as no answer yet, so
+// the read asks again until its limit instead of failing on the first slow answer (#2416). `readInBrowser` waits through
+// `browserTarget`; a stand-in browser here is a profile folder naming a local server's port.
+const standInBrowser = async (answers) => {
+  const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-probe-'))
+  let asked = 0
+  const held = []
+  const server = createServer((request, answer) => {
+    if (request.url !== '/json/list') return answer.end('[]')
+    asked += 1
+    if (!answers(asked)) return held.push(answer)
+    answer.setHeader('content-type', 'application/json')
+    answer.end(JSON.stringify([{ type: 'background_page' }, { type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/page/one' }]))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  writeFileSync(join(profile, 'DevToolsActivePort'), `${server.address().port}\n/devtools/browser/one\n`)
+  return {
+    profile, asked: () => asked,
+    close: async () => {
+      for (const answer of held) answer.destroy()
+      await new Promise(done => server.close(done))
+      rmSync(profile, { recursive: true, force: true })
+    },
+  }
+}
+
+test('the browser read asks /json/list again after a request that hangs, and finds the page (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.browserTarget, 'function', 'the wait for the browser page is its own step')
+  const browser = await standInBrowser(asked => asked > 1)
+  try {
+    const target = await kit.browserTarget({ profile: browser.profile, until: Date.now() + 10_000, probeMs: 200 })
+    assert.equal(target?.webSocketDebuggerUrl, 'ws://127.0.0.1:1/devtools/page/one', 'the next request finds the page')
+    assert.equal(browser.asked(), 2, 'a request that hung past its time was asked again, once')
+  } finally { await browser.close() }
+})
+
+test('a browser whose /json/list never answers ends as no page within the read\'s limit (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.browserTarget, 'function', 'the wait for the browser page is its own step')
+  const browser = await standInBrowser(() => false)
+  try {
+    const started = Date.now()
+    await assert.rejects(kit.browserTarget({ profile: browser.profile, until: started + 1_000, probeMs: 300 }), /gave no page/)
+    assert.ok(Date.now() - started < 2_500, `it gave up near its limit, not after a 10 s probe (${Date.now() - started} ms)`)
+    assert.ok(browser.asked() >= 2, `it asked more than once (${browser.asked()})`)
+  } finally { await browser.close() }
+})
+
+test('the probe for the browser page treats a refused /json/list request as no answer yet (#2416)', async () => {
+  const kit = await import('./kit/page-measure.mjs')
+  assert.equal(typeof kit.pageTarget, 'function', 'the probe for the page is its own step')
+  const closed = createServer()
+  await new Promise(done => closed.listen(0, '127.0.0.1', done))
+  const { port } = closed.address()
+  await new Promise(done => closed.close(done))
+  assert.equal(await kit.pageTarget(port, 500), undefined, 'a refused request is no answer yet')
+})
+
+// The companion files of a used home (#417), on a small count: the time of the 14,000-file home is measured by
+// tests/kit/open-time.mjs --companions, and no limit on it is asserted here (a limit comes with the storage change).
+describe('companion files of a heavy home', () => {
+  const SMALL = 420
+  const made = (options = {}) => heavyCompanions('heavy', { files: SMALL, board: PLAIN_BOARD, ...options })
+
+  test('the mix of the measured home is the plan at 14,000 files, and a smaller count keeps its shape', () => {
+    assert.deepEqual(companionPlan(), { files: 14_000, records: 4795, asked: 247, answeredOld: 850, archivedOld: 1259, goneOld: 1122, young: 1317, youngResolved: 439, youngArchived: 439, youngGone: 439, resolved: 1289, archived: 1698, retired: 4548, copies: 6493, receipts: 2959 })
+    const small = companionPlan(SMALL)
+    assert.equal(small.files, SMALL)
+    assert.equal(small.records, small.asked + small.answeredOld + small.archivedOld + small.goneOld + small.young)
+    assert.equal(small.retired + small.copies + small.receipts, SMALL)
+    assert.throws(() => companionPlan(50), /at least 120/)
+  })
+
+  test('each preset has the minimum it advertises: it makes a home there and refuses one file fewer', () => {
+    for (const preset of ['heavy', 'huge']) {
+      const least = companionMinimum(preset)
+      assert.ok(least >= 120)
+      const home = heavyCompanions(preset, { files: least })
+      assert.equal(home.files.size, least)
+      assert.throws(() => heavyCompanions(preset, { files: least - 1 }), new RegExp(`at least ${least} files for the ${preset} preset`))
+    }
+  })
+
+  test('--companions takes no number for 14,000, and refuses zero, a word, a fraction and a number below the minimum', () => {
+    assert.equal(companionsOf(['--preset', 'huge'], 'huge'), 0)
+    assert.equal(companionsOf(['--companions'], 'huge'), 14_000)
+    assert.equal(companionsOf(['--companions', '--runs', '1'], 'huge'), 14_000)
+    assert.equal(companionsOf(['--companions', '2000'], 'huge'), 2000)
+    for (const bad of ['0', 'abc', '1.5', '-3', String(companionMinimum('heavy') - 1)]) assert.throws(() => companionsOf(['--companions', bad], 'heavy'), /whole number of at least/, bad)
+  })
+
+  test('two runs give the same bytes, and another seed does not', () => {
+    const first = made(), second = made()
+    assert.equal(first.board, second.board)
+    assert.equal(first.ledger, second.ledger)
+    assert.deepEqual([...first.files], [...second.files])
+    assert.notEqual(made({ seed: 418 }).ledger, first.ledger)
+  })
+
+  test('the real readers accept every file, and each kind has the count that was asked for', () => {
+    const home = made()
+    const read = readCompanions(home)
+    const { plan } = home
+    assert.deepEqual(read.refused, [])
+    assert.equal(home.files.size, SMALL)
+    assert.deepEqual({ records: read.records, captures: read.captures.length, retired: read.retired.length, consumed: read.consumed, receipts: read.receipts }, { records: plan.records, captures: plan.copies, retired: plan.retired, consumed: 0, receipts: plan.receipts })
+    // The ledger's own flags: asked now, and the closed ones by how they ended and how old they are.
+    const old = record => KIT_NOW - record.firstObserved > 30 * DAY
+    const closed = read.ledger.records.filter(record => !(record.isWaiting && record.isPresent))
+    assert.equal(read.ledger.records.length - closed.length, plan.asked)
+    assert.equal(closed.filter(record => record.isUnresolved === false && old(record)).length, plan.answeredOld)
+    assert.equal(closed.filter(record => record.isUnresolved && record.isArchived && old(record)).length, plan.archivedOld)
+    assert.equal(closed.filter(record => record.isUnresolved && !record.isArchived && old(record)).length, plan.goneOld)
+    assert.equal(closed.filter(record => !old(record)).length, plan.young)
+    // Some answered questions carry a producer token, and every closed question has its retired proof.
+    assert.ok(read.ledger.records.some(record => record.isUnresolved === false && record.producer))
+    assert.equal(read.retired.length, closed.length)
+    // An archive copy holds the question as it stood while its block still asked, before the block was taken away: asked and
+    // present, where the ledger's record of it is gone.
+    const archives = read.captures.filter(capture => capture.disposition === 'archived')
+    assert.equal(archives.length, plan.archived)
+    for (const { record } of archives) {
+      assert.deepEqual([record.isWaiting, record.isPresent], [true, true], 'an archive copy holds the record before its block went')
+      const now = read.ledger.records.find(other => other.id === record.id)
+      assert.deepEqual([now.isWaiting, now.isPresent, now.isArchived], [false, false, true])
+    }
+    // Every file name is one the real code writes, the ledger's included.
+    assert.ok([...home.files.keys(), home.ledgerName].every(isCompanionName))
+    assert.equal(home.ledgerName, 'progress-questions.json')
+  })
+
+  test('opening the home asks for nothing new: an unchanged look queues no copy and no proof, and a missing copy is seen', () => {
+    for (const home of [made(), heavyCompanions('huge', { files: companionMinimum('huge') })]) {
+      const look = unchangedLook(home)
+      assert.deepEqual({ ...look, ledger: undefined }, { isSettled: true, queued: 0, retiring: 0, isChanged: false, refused: [], ledger: undefined })
+    }
+    // The check is not blind: with the copies of the unresolved questions gone, the look would queue each of them.
+    const home = made()
+    const without = { ...home, files: new Map([...home.files].filter(([name]) => !name.includes('-questions-source-'))) }
+    const look = unchangedLook(without)
+    assert.equal(look.isSettled, false)
+    assert.equal(look.queued, home.plan.records - home.plan.resolved)
+  })
+
+  test('the board lists as open questions the ones its ledger says are asked, and a plain read changes no file', async () => {
+    const world = makeWorld()
+    try {
+      const counts = await writeCompanions(world, 'heavy', { files: SMALL, board: PLAIN_BOARD })
+      const contents = () => new Map(world.files().filter(name => { try { world.read(name); return true } catch { return false } }).map(name => [name, world.read(name)]))
+      const before = contents()
+      assert.equal([...before.keys()].filter(isCompanionName).length, SMALL + 1)
+      const result = await run(world, ['--json'])
+      assert.equal(result.status, 0, result.stderr)
+      const document = JSON.parse(result.stdout)
+      assert.deepEqual(document.notices, [])
+      const ledger = JSON.parse(world.read('progress-questions.json'))
+      const asked = ledger.records.filter(record => record.isWaiting && record.isPresent).map(record => record.source.text).sort()
+      assert.equal(asked.length, counts.plan.asked)
+      assert.deepEqual(document.needs.filter(one => one.kind === 'question').map(one => one.text).sort(), asked)
+      assert.equal(document.counts.questions, counts.plan.asked)
+      // The plain read removed and wrote none of the files, by name and by content.
+      assert.deepEqual(contents(), before)
+    } finally { await world.close() }
+  })
+
+  test('with boardOnly the same progress.md is written and no ledger and no companion file', async () => {
+    const home = made()
+    const [full, bare] = [makeWorld(), makeWorld()]
+    try {
+      await writeCompanions(full, 'heavy', { made: home })
+      await writeCompanions(bare, 'heavy', { made: home, boardOnly: true })
+      assert.equal(readFileSync(bare.path, 'utf8'), readFileSync(full.path, 'utf8'))
+      assert.deepEqual(bare.files().filter(isCompanionName), [])
+      assert.equal(full.files().filter(isCompanionName).length, SMALL + 1)
+      await assert.rejects(writeCompanions(bare, 'heavy', { made: { ...home, ledgerName: '../progress-questions.json' } }), /unexpected name/)
+    } finally { await full.close(); await bare.close() }
   })
 })

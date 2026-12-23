@@ -12,10 +12,11 @@
 // while the board reads a turn running, a dated live record before Send, and card wording that says the turn runs in the
 // background. A run that may have reached the model and shows no `ACK <code>` line is `uncertain` and never run again.
 import { isAbsolute } from 'node:path'
-import { MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseResumeOutput, runBackgroundProcess } from './background-resume'
+import { MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, parseRunOutput, runBackgroundProcess } from './background-resume'
 import type { Program, ProcessResult } from './background-resume'
 import { boardClient, deliveryPrompt } from './message-client.mjs'
 import { BACKGROUND_TURN_ENV } from '../hooks/hook-safety'
+export { CODEX_APP_ORIGINATOR } from '../hooks/hook-safety'
 import { SURFACE_IDS } from '../hooks/messaging'
 import type { RowState } from '../hooks/messaging'
 
@@ -28,8 +29,6 @@ import type { RowState } from '../hooks/messaging'
 // surface it is read again before each attach and right before a run, so a conversation archived, deleted, removed or ended
 // another way meanwhile gets nothing.
 // The receiver's record is hooks/receivers/codex-app.ts (the board's route table and the messaging matrix read it there).
-// The name the desktop app gives itself in the first record of a conversation's history file (`originator`).
-export const CODEX_APP_ORIGINATOR = 'Codex Desktop'
 const THREAD = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const TICK_MS = 3000
 const RETRY_MS = 30_000
@@ -210,7 +209,7 @@ export const startCodexAppReceiver = ({
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
           if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
-          const parsed = parseResumeOutput(result.stdout, message.nonce ?? '')
+          const parsed = parseRunOutput(result, message.nonce ?? '')
           if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
           return parsed.receiptReply
         } finally {

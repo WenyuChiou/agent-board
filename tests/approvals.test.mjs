@@ -1208,6 +1208,29 @@ test('a deny with a reason reaches the hook output as the message the model read
   assert.match(board.journal[0].step, /^Approval on the board: Denied · Bash · psql synthetic-production … #[0-9a-f]{12}$/)
 })
 
+test('a reason for Deny over 2,000 characters is refused whole, with its length and the limit, and none of it reaches the agent (#2496)', async () => {
+  const board = await startBoard()
+  const page = await openPage(board)
+  const waiting = runHook(board, request('psql synthetic-long-reason'))
+  const card = await page.show('psql synthetic-long-reason')
+  const over = await page.press(card, 'deny', { reason: 'x'.repeat(2001), confirmed: true })
+  assert.equal(over.status, 409)
+  assert.equal(over.body.note, EN.approvalReasonTooLong(2001, 2000))
+  assert.equal(waiting.isRunning(), true, 'the request still waits for a press')
+  assert.equal(board.journal.length, 0)
+  // The count is of the reason as it is sent: the spaces at both ends do not count against it.
+  const full = `${'y'.repeat(1999)}z`
+  assert.equal((await page.press(card, 'deny', { reason: `  ${full}\n `, confirmed: true })).status, 200)
+  assert.deepEqual((await waiting.done).decision, { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: EN.approvalDeniedWhy(full) } } })
+})
+
+test('the refusal of a reason for Deny over 2,000 characters names both numbers in en, zh-TW and zh-CN (#2496)', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const note = s.approvalReasonTooLong(2001, 2000)
+    assert.ok(note.includes('2001') && note.includes('2000'), note)
+  }
+})
+
 test('no decision is made in bypassPermissions or dontAsk mode, or for a request with no turn', async () => {
   const board = await startBoard()
   const page = await openPage(board)
@@ -3416,6 +3439,45 @@ test('the local page renders the approvals switch toggle with role switch and wi
   assert.equal(switchedTo, false)
   assert.equal(switchMethod, 'POST')
   assert.equal(toggle.getAttribute('aria-checked'), 'false')
+})
+
+test('a version-check switch answer that is cut off shows the failure and leaves the switch as it was (#1819)', async () => {
+  const dom = await approvalPageDom({
+    html: servePage(EN, 'synthetic', false),
+    approvals: undefined,
+    // The board answered 200 and the page could not read the body: it has no way to know what was switched.
+    post: req => req.path === '/api/version-check/switch' ? { ok: true, status: 200, json: async () => { throw new Error('cut off') } } : { ok: true, status: 200, json: async () => ({}) },
+  })
+  const toggle = dom.node('settings-version-check-toggle')
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  toggle.click()
+  await dom.redraw(undefined)
+  assert.equal(dom.requests.some(req => req.path === '/api/version-check/switch' && req.body.enabled === false), true, 'the press reached the switch route')
+  assert.equal(toggle.getAttribute('aria-checked'), 'true', 'the switch still shows what it showed')
+  assert.equal(dom.node('settings-result').textContent, EN.versionSwitchFailed)
+})
+
+test('a switch in Settings keeps the keyboard while its press is under way, and a second press then sends nothing (#2683)', async () => {
+  for (const [id, path] of [['settings-approvals-toggle', '/api/approvals/switch'], ['settings-version-check-toggle', '/api/version-check/switch']]) {
+    let answer
+    const dom = await approvalPageDom({
+      html: servePage(EN, 'synthetic', false),
+      approvals: undefined,
+      post: req => req.path === path
+        ? new Promise(resolve => { answer = () => resolve({ ok: true, status: 200, json: async () => ({ isOff: !req.body.enabled }) }) })
+        : { ok: true, status: 200, json: async () => ({}) },
+    })
+    const toggle = dom.node(id)
+    toggle.click()
+    assert.equal(toggle.disabled, false, 'a disabled button loses the focus')
+    toggle.click()
+    assert.deepEqual(dom.requests.filter(req => req.path === path).map(req => req.body), [{ enabled: false }])
+    answer()
+    await dom.redraw(undefined)
+    assert.equal(toggle.disabled, false)
+    toggle.click()
+    assert.equal(dom.requests.filter(req => req.path === path).length, 2, 'the next press is sent')
+  }
 })
 
 test('the network page omits the approvals switch setting while the local page renders it', () => {
