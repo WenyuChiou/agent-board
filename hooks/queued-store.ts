@@ -67,6 +67,7 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
       if (!one || !isMailboxTarget(one.id) || one.id !== mailboxId(messageId(one.agent), messageId(one.session)) || one.scope !== 'mailbox' || one.turn !== 'session' || !Number.isFinite(one.expires)) throw new Error('INVALID_MESSAGE_STORE')
       messageText(one.surface, 100)
       if (one.hostTurn !== undefined && !isHostTurn(one.hostTurn)) throw new Error('INVALID_MESSAGE_STORE')
+      if (one.waitedQuestion !== undefined && (one.agent !== 'codex' || !isAnswersId(one.waitedQuestion))) throw new Error('INVALID_MESSAGE_STORE')
       if (one.folderDigest !== undefined && (typeof one.folderDigest !== 'string' || !/^[0-9a-f]{64}$/.test(one.folderDigest)) || one.mcpOwner !== undefined && (typeof one.mcpOwner !== 'string' || !/^[1-9][0-9]*:[^\r\n\0]{1,100}$/.test(one.mcpOwner)) || one.mcpLeaseUntil !== undefined && !Number.isFinite(one.mcpLeaseUntil) || one.contested !== undefined && typeof one.contested !== 'boolean') throw new Error('INVALID_MESSAGE_STORE')
       if (one.busySeq !== undefined && !isTurnNumber(one.busySeq)) throw new Error('INVALID_MESSAGE_STORE')
       if (one.isBusyUnknown !== undefined && one.isBusyUnknown !== true) throw new Error('INVALID_MESSAGE_STORE')
