@@ -17724,7 +17724,8 @@ for (const [what, title] of [
     await waitHelpersEnded(probe)
     assert.equal(name.seen()[0], 'hook')
     assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
-    assert.equal(claimFiles(recovery).length, what === 'held' ? 1 : 0)
+    // Held names stay behind, the old claim's and the hook's own; no claim does.
+    assert.deepEqual(claimFiles(recovery).filter(left => what === 'gone' || !left.endsWith('.new')), [])
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
