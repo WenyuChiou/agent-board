@@ -1905,7 +1905,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 }
 @media (max-width:559px){
   /* The row of agents stays at the top here, so a part a count brings into sight stops below it. */
-  #board>*,#board .shelf{scroll-margin-top:calc(var(--agents-h,56px) + var(--s2))}
+  #board>*,#board .shelf{scroll-margin-top:calc(var(--agents-h) + var(--s2))}
   /* A narrow window shows the same sidebar as a drawer from the left, over the work, with a backdrop behind it.
      It stays hidden and off screen until opened, so closed offscreen controls never catch focus or visibility checks. */
   .side{display:flex;flex-direction:column;gap:var(--s4);position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);overflow-x:hidden;overflow-y:auto;padding:var(--s4) var(--s3) 0;border-right:1px solid var(--line);background:var(--ground);z-index:8;transform:translateX(-102%);pointer-events:none;visibility:hidden;transition:transform var(--dur-layout) var(--ease-out),visibility var(--dur-layout) step-end}
