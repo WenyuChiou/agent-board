@@ -46,7 +46,7 @@
 //   state      file that carries the daemon's side over to the next proxy process (default: the log's name with '.state' added),
 //              since the real daemon outlives a proxy: the running turn, the unload delay, and whether the connection was
 //              subscribed. A proxy that ends leaves its thread at that moment. One that was killed outright runs no code of its
-//              own then (on Windows a kill never does), so the file also carries the time the proxy was last alive, written
+//              own then (on Windows a kill never does), so the file's own time says when the proxy was last alive, set
 //              every 50 ms: the daemon dropped its subscription at that time, and the unload delay runs from there, not from the
 //              start of the next proxy. A person found gone by the next proxy is read as gone since that time too
 //   unloadDelay  ms the thread stays listed after that (the real daemon's 60 s; default 150)
@@ -76,6 +76,8 @@
 //              'mute' (no answer, still subscribed), 'odd' (an answer with no status, left), or a number of ms the answer is held
 //              back (left when it is sent); the requests after them are answered at once
 //   pidFile    file that gets this process's id
+//   diskMs     ms the disk takes to put a new state file in place of the old one, as on a busy runner (default 0). The stand-in
+//              does nothing else meanwhile, as with the real call
 // thread/turns/list answers with the running turn alone, newest first as the real one lists them, with its first user message
 // (the summary view of the source's `TurnItemsView`; not run live), and with no turn when none runs.
 // thread/read tells the thread's true status to any connection (with `waitingOnApproval` among its `activeFlags` while a held
@@ -83,7 +85,7 @@
 // thread's last update; not run live). config/read answers with the config the daemon would give a thread in the folder asked
 // about, as the source has it (`config.thread_unload_delay_secs`; not run live).
 // Notices about a thread go only to a connection subscribed to it, as the real daemon sends them; thread/closed goes to every one.
-import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { serveWebSocketProxy, serverFrame } from './ws-proxy-mock.mjs'
 
 const config = JSON.parse(readFileSync(process.env.CODEX_MOCK_CONFIG, 'utf8'))
@@ -92,7 +94,7 @@ const log = value => appendFileSync(config.log, JSON.stringify(value) + '\n')
 if (config.pidFile) writeFileSync(config.pidFile, String(process.pid))
 log({ argv: process.argv.slice(2), env: process.env })
 const stateFile = config.state ?? config.log + '.state'
-const carried = (() => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return null } })()
+const carried = (() => { try { return { ...JSON.parse(readFileSync(stateFile, 'utf8')), seen: statSync(stateFile).mtimeMs } } catch { return null } })()
 let running = carried ? carried.running : config.status === 'active' ? config.turn : null
 let emitNow, hasRaced = false, isSubscribed = false, hadPerson = carried?.hadPerson ?? false, unloadAt = carried?.unloadAt ?? 0, isUnloaded = carried?.isUnloaded ?? false
 // A delivery turn held on an approval nobody has answered.
@@ -105,11 +107,18 @@ let first = carried?.first ?? null
 const reads = []
 // The person's turn notices that beginLate holds until its file appears.
 let lateTell = null
-// Written whole and then renamed into place: a proxy killed in the middle of a write leaves the file before it.
+// Written whole and then renamed into place: a proxy killed in the middle of a write leaves the file before it. Only a changed state
+// is written: on a busy disk each rename holds the stand-in up, and one for every request keeps the receiver's watch from ever ending (#2750).
+let saved = ''
 const save = () => {
   try {
-    writeFileSync(stateFile + '.' + process.pid, JSON.stringify({ running, hadPerson, unloadAt, isUnloaded, isSubscribed, isWaiting, stamp, first, seen: Date.now() }))
+    const state = JSON.stringify({ running, hadPerson, unloadAt, isUnloaded, isSubscribed, isWaiting, stamp, first })
+    // Read first: another proxy of this thread may have put its own state there, which this one writes over.
+    if (state === saved && existsSync(stateFile) && readFileSync(stateFile, 'utf8') === state) { const at = new Date(); utimesSync(stateFile, at, at); return }
+    writeFileSync(stateFile + '.' + process.pid, state)
+    if (config.diskMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, config.diskMs)
     renameSync(stateFile + '.' + process.pid, stateFile)
+    saved = state
   } catch { /* The next write, 50 ms on, carries the same state. */ }
 }
 // The turn/interrupt requests held back until interruptFlag appears.

@@ -3064,12 +3064,15 @@ const fixture = async (fn, fault = '', args, routes) => {
   const board = await start(dir, fault, args, routes)
   try { await fn(board, dir) } finally { await board.close().catch(() => undefined); rmSync(dir, { recursive: true, force: true }) }
 }
-const waitFor = async fn => {
+// What a wait adds to its error when it gives up: the Codex fixture says there what its message and its stand-in daemon did.
+let whatHappened = null
+const waitFor = async (fn, ms = 20000) => {
   // Poll + preflight + steer each have their own bounded request. The aggregate
   // must allow those deadlines on a busy Windows host without retrying delivery.
-  const until = Date.now() + 20000
+  const until = Date.now() + ms
   while (Date.now() < until) { const found = await fn(); if (found) return found; await pause(100) }
-  throw new Error('condition timed out')
+  const seen = await whatHappened?.().catch(error => 'and the board did not say more: ' + error.message)
+  throw new Error('condition timed out' + (seen ? '; ' + seen : ''))
 }
 
 // Exercise the LAN handler over loopback without contacting a network interface.
@@ -6771,6 +6774,16 @@ after(async () => { if (sharedCodex) { await sharedCodex.board.close().catch(() 
 // as the receiver takes only those (THREAD in scripts/codex-receiver.mjs), and a prefix of its own, so never codexThread nor
 // another fixed id. The hundredth used to get 37 characters and the fifty-fifth codexThread (#2670).
 const codexFixtureThread = n => 'c0dec0de-2222-4333-8444-' + String(n).padStart(12, '0')
+// A runner that pauses, a stand-in that answers late and a receiver that stays stuck all end in the same timeout. The status, the
+// reason the receiver holds the message back and the last requests the stand-in got tell them apart (#2750).
+const codexSoFar = async (board, dir) => {
+  const { messages, connections } = (await board.call('/api/board')).body.messaging
+  const sent = messages.filter(one => one.id.endsWith(codexSuffix)).map(one => `${one.id} is ${one.status}`)
+  const held = connections.filter(one => one.session === codexCurrent).map(one => one.reason ? `its connection holds back: ${one.reason}` : 'its connection takes messages')
+  const asked = readdirSync(dir, { recursive: true }).filter(name => name.endsWith('rpc.log'))
+    .map(name => `${name} ends with ${parseCodexLogCalls(readFileSyncSafe(join(dir, name))).map(one => one.method).filter(Boolean).slice(-8).join(', ')}`)
+  return [...sent, ...(held.length ? held : ['it has no connection']), ...asked].join('; ')
+}
 const codexFixture = async fn => {
   if (!sharedCodex) {
     const dir = mkdtempSync(join(tmpdir(), 'board-codex-shared-'))
@@ -6781,7 +6794,8 @@ const codexFixture = async fn => {
   mkdirSync(sub, { recursive: true })
   codexCurrent = codexFixtureThread(n); codexSuffix = '-' + n
   sharedCodex.threads.push(codexCurrent); codexKnown(sharedCodex.dir, ...sharedCodex.threads)
-  try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = '' }
+  whatHappened = () => codexSoFar(sharedCodex.board, sub)
+  try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = ''; whatHappened = null }
 }
 test('every Codex fixture of one run, the thousandth too, gets a thread id of its own that the Codex receiver takes (#2670)', () => {
   const ids = Array.from({ length: 1000 }, (_, i) => codexFixtureThread(i + 1))
@@ -7007,6 +7021,33 @@ test('a busy Codex thread gets the message only after its running turn ends', as
     writeFileSync(endFlag, '')
     await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
     assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
+// Likely what happened in the CI job that failed on the test above: a test a little before it, which saves the message store a few times,
+// took 805 ms there and about 10 ms in the jobs that passed. The receiver looks at a thread every 100 ms and starts its wait again when
+// two looks are more than 200 ms apart, so with a stand-in that waits on such a disk for every request the message never goes.
+test('a message to a Codex thread that was busy goes once the turn ends, also when the stand-in daemon runs on a slow disk (#2750)', async () => codexFixture(async (board, dir) => {
+  const endFlag = join(dir, 'end-turn')
+  const daemon = codexDaemon(dir, { status: 'active', endFlag, diskMs: 160 })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    writeFileSync(endFlag, '')
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
+test('a Codex test that gives up waiting says the status, why the message is held back and what the daemon was asked last (#2750)', () => codexFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, { status: 'active' })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(async () => (await codexConnection(board)).reason)
+    await assert.rejects(waitFor(async () => false, 200), /^Error: condition timed out; AB-CX-001-\d+ is queued; its connection holds back: [\w-]+; rpc\.log ends with .*thread\/\w+/)
   } finally { await receiver.close() }
 }))
 
