@@ -157,7 +157,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     do { snapshot = await detect() } while (snapshot === null)
     const blocks = scanBlocks(o.readProgress().split('\n'))
     const log = hookLog(), now = Date.now()
-    const queued = queuedReports({ readdirSync, readFileSync }, { join, resolve }, join(data, 'pending'), o.progress, process.platform === 'win32')
+    const queued = queuedReports({ readdirSync: (dir: string) => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name), readFileSync }, { join, resolve }, join(data, 'pending'), o.progress, process.platform === 'win32')
     const setUp = new Set([...snapshot.installed, ...snapshot.connected])
     const agents: string[] = [...setupAgents, ...retiredAgents.filter(agent => setUp.has(agent)), ...(snapshot.hasClaude ? ['claude'] : [])]
     return agents.map(agent => {
