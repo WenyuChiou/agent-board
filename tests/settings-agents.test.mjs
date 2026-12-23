@@ -339,6 +339,43 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
   }
 })
 
+test('events of two AIs left in one queue show on both rows, and another board\'s event on none (#2684)', { timeout: 25_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['cursor', 'muse', 'opencode']) f.setup('--agent', agent, '--apply')
+  const pending = join(f.data, 'pending'), at = Date.now() - 10 * 60_000
+  mkdirSync(pending)
+  const queue = (index, entry, ending = '.json') => writeFileSync(join(pending, `${String(at + index).padStart(15, '0')}-synthetic-${index}${ending}`), JSON.stringify(entry))
+  queue(1, { version: 1, mode: '--agent-status', agent: 'cursor', session: 'a1b2c3d4', status: 'working', progress: f.progress })
+  queue(2, { version: 1, kind: 'raw', at, argv: ['--agent-status', '--agent', 'muse', '--progress-file', f.progress], payload: {} }, '.raw.json')
+  queue(3, { version: 1, mode: '--agent-status', agent: 'opencode', session: 'a1b2c3d4', status: 'working', progress: join(f.root, 'another', 'progress.md') })
+  writeFileSync(join(pending, 'broken.json'), '{')
+  const board = await f.start()
+  try {
+    const { rows } = (await board.call('GET', '/api/agents')).json()
+    const kinds = Object.fromEntries(['cursor', 'muse', 'opencode'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
+    assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet' })
+  } finally { await board.close() }
+  const { checks } = JSON.parse(spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }).stdout)
+  assert.deepEqual(['cursor', 'muse', 'opencode'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet'], 'doctor says the same')
+})
+
+test('an AI set up for another board, with others beside it, is not offered a setup that would refuse (#2684)', { timeout: 25_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['cursor', 'muse']) f.setup('--agent', agent, '--apply')
+  const other = join(f.root, 'other board', 'progress.md')
+  mkdirSync(dirname(other))
+  writeFileSync(other, '# Progress\n')
+  f.env.CLAUDE_PROGRESS_FILE = other
+  const board = await f.start()
+  try {
+    const pressed = await board.call('GET', '/api/agents?agent=cursor&action=setup')
+    assert.equal(pressed.status, 409, pressed.text)
+    assert.equal(pressed.json().note, EN.setupErrorBoardPath)
+    const row = (await board.call('GET', '/api/agents')).json().rows.find(one => one.agent === 'cursor')
+    assert.deepEqual([row.state, row.button, row.note], [EN.factRepair, 'remove', EN.setupErrorBoardPath])
+  } finally { await board.close() }
+})
+
 const notYet = `${EN.factNotYet} · ${EN.factNextTurn}`
 
 test('Settings takes the approval setup recorded only for the Codex this board was started with (#2611)', { timeout: 30_000 }, async () => {
@@ -445,6 +482,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const phoneRows = await transport(phone, 'GET', '/api/agents')
     assert.equal(phoneRows.status, 200)
     assert.ok(phoneRows.json().rows.every(one => one.button === null && one.note === undefined))
+    assert.deepEqual(phoneRows.json().rows.filter(one => one.state.includes('Answers')), [], 'that page offers no Send (#2684)')
     for (const action of ['setup', 'remove']) {
       const denied = await transport(phone, 'POST', '/api/agents/' + action, { agent: 'cursor' })
       assert.equal(denied.status, 403)

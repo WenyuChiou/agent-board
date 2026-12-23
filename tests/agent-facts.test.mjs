@@ -20,7 +20,7 @@ loader.deregister()
 const now = Date.parse('2026-12-22T12:00:00Z')
 const at = minutes => new Date(now - minutes * 60_000).toISOString()
 const block = (agent, minutes, session = 'a1b2c3d4') => [`<!-- auto session=${session} agent=${agent} state=working updated=${at(minutes)} -->`, '### Work', '- [~] Step', `<!-- /auto session=${session} -->`]
-const facts = ({ lines = [], ...more } = {}) => agentFacts({ agent: 'cursor', isSetUp: true, isBroken: false, installed: true, trust: undefined, blocks: scanBlocks(lines), log: '', routes: RECEIVER_ROUTES, now, ...more })
+const facts = ({ lines = [], ...more } = {}) => agentFacts({ agent: 'cursor', isSetUp: true, isBroken: false, installed: true, trust: undefined, blocks: scanBlocks(lines), log: '', queued: [], routes: RECEIVER_ROUTES, now, ...more })
 const failed = (minutes, rest = 'cursor REPORTER_FAILED LOCK_BUSY') => `${at(minutes)} ${rest}`
 
 test('an AI with only an old block and no hook installed is not set up, and nothing is said about answers (#2684)', () => {
@@ -36,7 +36,7 @@ test('the first rule that holds names the reports: repair, set up again, approva
   assert.equal(facts({ installed: false, trust: false, lines, log }).reports.kind, 'setupAgain')
   assert.equal(facts({ installed: false, isManaged: true, lines, log }).reports.kind, 'needsRepair')
   // A setup that would refuse is no offer to set it up again.
-  assert.equal(facts({ installed: false, isBlocked: true, lines, log }).reports.kind, 'needsRepair')
+  assert.equal(facts({ installed: false, blocked: 'INSTALL_CONFLICT', lines, log }).reports.kind, 'needsRepair')
   assert.equal(facts({ trust: false, lines, log }).reports.kind, 'approval')
   assert.equal(facts({ trust: 'unknown', lines, log }).reports.kind, 'unchecked')
   assert.equal(facts({ installed: null, lines, log }).reports.kind, 'unchecked')
@@ -62,24 +62,28 @@ test('only a failed save of a report, later than the newest block and recent, st
   assert.equal(facts({ log: failed(25 * 60) }).reports.kind, 'notYet', 'older than doctor calls recent')
 })
 
-test('a failed run whose event was kept in the queue stops an AI only well after the last save (#2684)', () => {
-  // The queued event is saved later under the time its hook started, a few seconds before the failure line.
-  const queued = minutes => `${failed(minutes)}\n${failed(minutes, 'cursor REPORTER_QUEUED')}`
-  assert.equal(facts({ lines: block('cursor', 10.1), log: queued(10) }).reports.kind, 'yes')
-  assert.equal(facts({ lines: block('cursor', 30), log: queued(10) }).reports.kind, 'stopped')
+test('an event still in the queue a minute later, after its last saved report, stops an AI; one that is out of it does not (#2684)', () => {
+  const kind = (minutes, more = {}) => facts({ lines: block('cursor', 30), queued: [{ agent: 'cursor', at: now - minutes * 60_000 }], ...more }).reports.kind
+  assert.deepEqual(facts({ lines: block('cursor', 30), queued: [{ agent: 'cursor', at: now - 10 * 60_000 }] }).reports, { kind: 'stopped', at: now - 10 * 60_000 })
+  // The job its hook started is still trying, a later report is on the board, or the event is another AI's.
+  assert.equal(kind(0.5), 'yes')
+  assert.equal(kind(40), 'yes')
+  assert.equal(kind(10, { agent: 'codex', trust: true, lines: block('codex', 30) }), 'yes')
+  // A failed run whose event was kept is no loss by itself, and neither is what the recovery job logged: the queue says whether it is still there.
+  const log = `${failed(10)}\n${failed(10, 'cursor REPORTER_QUEUED')}\n${failed(9, 'cursor HOOK_RECOVERY_NEEDED')}`
+  assert.equal(facts({ lines: block('cursor', 30), log }).reports.kind, 'yes')
+  assert.equal(kind(10, { log }), 'stopped')
 })
 
-test('a report still in the queue after the hook tried again stops an AI, well after the last save only (#2684)', () => {
-  // While another program holds the board's lock, a hook queues its event with no failure line of its own; the job it starts
-  // writes this one line when the event is still in the queue at its end, up to about eight seconds later.
-  const left = minutes => failed(minutes, 'cursor HOOK_RECOVERY_NEEDED')
-  assert.equal(facts({ lines: block('cursor', 10.1), log: left(10) }).reports.kind, 'yes')
-  assert.deepEqual(facts({ lines: block('cursor', 30), log: left(10) }).reports, { kind: 'stopped', at: Date.parse(at(10)) })
-  assert.equal(facts({ lines: [...block('cursor', 30), ...block('cursor', 1, 'b2c3d4e5')], log: left(10) }).reports.kind, 'yes', 'the next saved report')
+test('a card with no readable time is no report (#2684)', () => {
+  const lines = block('cursor', 5).map(line => line.replace(/ updated=\S+/, ''))
+  assert.equal(facts({ lines }).reports.kind, 'notYet')
+  assert.equal(facts({ lines: block('cursor', 5).map(line => line.replace(/updated=\S+/, 'updated=soon')) }).reports.kind, 'notYet')
+  assert.deepEqual(facts({ lines: [...lines, ...block('cursor', 7, 'b2c3d4e5')] }).reports, { kind: 'yes', at: Date.parse(at(7)) })
 })
 
-test('an open connection reads right away or soon, as its card does; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
-  const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexApp, turn: 't', expires: now + 1000, scope: 'session' }
+test('an open connection reads right away, soon or once its app is quit, as its card does; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
+  const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexCli, turn: 't', expires: now + 1000, scope: 'session' }
   const link = (connections, stateOfSession = () => 'idle') => ({ connections, mailboxes: [], stateOfSession })
   const of = more => facts({ agent: 'codex', trust: true, ...more }).receives
   assert.equal(of({ link: link([live]) }), 'now')
@@ -87,6 +91,10 @@ test('an open connection reads right away or soon, as its card does; else a mail
   const daemon = { ...live, id: 'codex:session-2', session: 'session-2', surface: SURFACE_IDS.codexDaemon }
   assert.equal(of({ link: link([daemon]) }), 'soon')
   assert.equal(of({ link: link([daemon, live]) }), 'now', 'the quickest one counts')
+  // The Codex desktop app takes nothing while it runs: its card says the answer goes once the app is fully quit.
+  const app = { ...live, id: 'codex:session-4', session: 'session-4', surface: SURFACE_IDS.codexApp }
+  assert.equal(of({ link: link([app]) }), 'quit')
+  assert.equal(of({ link: link([app, daemon]) }), 'soon')
   const claude = { ...live, id: 'claude:session-3', agent: 'claude', session: 'session-3', surface: SURFACE_IDS.claude }
   assert.deepEqual(['idle', 'working'].map(state => facts({ agent: 'claude', link: link([claude], () => state) }).receives), ['now', 'soon'])
   // The connection ends: the next look reads the mailbox route.
@@ -94,6 +102,8 @@ test('an open connection reads right away or soon, as its card does; else a mail
   assert.equal(of({ link: link([live], () => undefined) }), 'nextTurn')
   assert.equal(of({}), 'nextTurn')
   assert.equal(of({ routes: [] }), 'paste')
+  // The network page offers no Send, so its rows promise nothing.
+  assert.equal(of({ routes: null, link: link([live]) }), null)
   // Hooks not approved have no next turn that reads a mailbox.
   assert.equal(of({ trust: false }), 'paste')
   // Hooks nobody could check, or from another version, may still hand answers over: nothing is said rather than guessed.
@@ -122,7 +132,7 @@ test('an AI whose open conversations all run where the board cannot send reads o
 
 test('the three languages carry the same facts (#2684)', () => {
   const cases = [{ reports: { kind: 'notSetUp' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped', at: now - 3 * 3_600_000 }, receives: 'nextTurn' },
-    { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'soon' }, { reports: { kind: 'notYet' }, receives: 'open' }, { reports: { kind: 'approval' }, receives: 'paste' },
+    { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'soon' }, { reports: { kind: 'notYet' }, receives: 'open' }, { reports: { kind: 'notYet' }, receives: 'quit' }, { reports: { kind: 'approval' }, receives: 'paste' },
     { reports: { kind: 'needsRepair' }, receives: null }, { reports: { kind: 'setupAgain' }, receives: null }, { reports: { kind: 'unchecked' }, receives: null }]
   for (const words of [EN, ZH_TW, ZH_CN]) {
     const lines = cases.map(one => factsLine(one, words, 'hermes', now))
@@ -133,5 +143,6 @@ test('the three languages carry the same facts (#2684)', () => {
   assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Last report 5 minutes ago · Answers: right away')
   assert.equal(factsLine(cases[2], EN, 'cursor', now), 'A report was not saved, 3 hours ago · Answers: at its next turn')
   assert.equal(factsLine(cases[3], EN, 'cursor', now), 'Last report 5 minutes ago · Answers: soon')
-  assert.equal(factsLine(cases[5], EN, 'codex', now), `${EN.settingsAgentApproval} · Answers: only by pasting`)
+  assert.equal(factsLine(cases[5], EN, 'codex', now), `${EN.factNotYet} · Answers: once its app is fully quit`)
+  assert.equal(factsLine(cases[6], EN, 'codex', now), `${EN.settingsAgentApproval} · Answers: only by pasting`)
 })
