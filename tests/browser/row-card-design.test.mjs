@@ -1,0 +1,190 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { test } from 'node:test'
+import { chromium } from './fixture.mjs'
+
+const loader = registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.startsWith(new URL('../../hooks/', import.meta.url).href) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) return next(`${specifier}.ts`, context)
+  return next(specifier, context)
+} })
+const { parseProgress } = await import('../../hooks/parse.ts')
+const { buildView } = await import('../../hooks/view.ts')
+const { serveModel, servePage } = await import('../../hooks/serve.ts')
+const { STRINGS } = await import('../../hooks/strings.ts')
+loader.deregister()
+
+// The design of a row and of a question (#2722), read from the boxes a real page draws. All data is made up.
+const NOW = Date.parse('2026-10-30T12:00:00Z')
+const LONG_PROJECT = 'long-named-synthetic-project-for-the-nightly-importer'
+const WORKING = [
+  ['data-pipeline', 'codex', 'Retry a failed load', 'Run the tests'],
+  ['data-pipeline', 'claude', 'Tidy the billing export', 'Compare the November figures'],
+  ['demo-site', 'cursor', 'Convert the images to WebP', 'Convert the gallery'],
+  ['demo-site', 'grok-build', 'Fix the phone menu', 'Resize the buttons'],
+  ['reservoir-paper', 'claude', 'Rewrite the second method paragraph', 'Check the wording'],
+  ['reservoir-paper', 'deepseek-harness', 'Tidy the references', 'Add the missing identifiers'],
+  [LONG_PROJECT, 'claude', 'Draw the rainfall error chart', 'Change to one colour scale for every station in the whole synthetic network, one by one'],
+  ['weather-model', 'opencode', 'Update the station list', 'Compare the coordinates'],
+]
+const STOPPED = [['weather-model', 'hermes-agent', 'Download the radar data', 'Sign in to the data site'], ['demo-site', 'codex', 'Check the dead links', 'Scan every page']]
+const ASKS = [
+  ['data-pipeline', 'claude', 'How should the failed batch be run again?', ['One large machine', 'Two batches']],
+  ['weather-model', 'codex', 'Which source should the nightly forecast use?', ['ECMWF', 'Local model']],
+]
+const at = minutes => new Date(NOW - minutes * 60_000).toISOString()
+const source = () => {
+  let n = 0
+  const projects = [...new Set([...ASKS, ...WORKING, ...STOPPED].map(one => one[0]))]
+  const block = (agent, state, minutes, title, lines) => {
+    const id = `abcd${String(1000 + n++)}`
+    return `<!-- auto session=${id} agent=${agent} state=${state} updated=${at(minutes)} -->\n### ${title}\n${lines.join('\n')}\n<!-- /auto session=${id} -->`
+  }
+  return projects.map(project => [`## ${project}`,
+    ...ASKS.filter(one => one[0] === project).map(([, agent, question, options]) => block(agent, 'waiting', 4, `Decide: ${question}`, [`- [?] ${question}`, `<!-- options=${JSON.stringify(options)} -->`])),
+    ...WORKING.filter(one => one[0] === project).map(([, agent, title, step]) => block(agent, 'working', 2, title, ['- [x] Read the files', `- [~] ${step}`, '- [ ] Write the note'])),
+    ...STOPPED.filter(one => one[0] === project).map(([, agent, title, step]) => block(agent, 'ended', 180, title, ['- [x] Read the files', `- [ ] ${step}`])),
+  ].join('\n')).join('\n\n') + '\n'
+}
+const modelOf = s => serveModel(buildView(parseProgress(source()), [], null, NOW, 0, {}, s, [], {}), [], s, new Set(), false, undefined, false, {
+  now: NOW, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [],
+})
+
+const open = async (browser, lang, options) => {
+  const s = STRINGS[lang]
+  const context = await browser.newContext({ reducedMotion: 'reduce', ...options })
+  const page = await context.newPage()
+  const model = modelOf(s)
+  for (const ask of model.asks) ask.send = 'send'
+  await page.route('**/*', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/board') await route.fulfill({ json: { model } })
+    else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+    else await route.fulfill({ status: 404, body: '' })
+  })
+  await page.goto('https://agent-board.example.test/?t=synthetic')
+  await page.locator('#working-now li.row').first().waitFor()
+  await page.evaluate(() => document.fonts.ready)
+  return { page, context, s }
+}
+
+const READ = () => {
+  const box = node => { const { top, bottom, left, right, width, height } = node.getBoundingClientRect(); return { top, bottom, left, right, width, height } }
+  const isShown = node => node.getClientRects().length > 0 && node.getBoundingClientRect().height > 1 && !node.closest('[inert]')
+  const whole = node => !!node && node.scrollWidth <= node.clientWidth + 1
+  const rows = [...document.querySelectorAll('li.row')].filter(isShown).map(row => {
+    const meta = row.querySelector('.r-meta')
+    return {
+      title: row.querySelector('.r-title').textContent, box: box(row), press: box(row.querySelector('.row-btn')),
+      parts: [...meta.children].map(node => node.className.split(' ')[0]), words: [...meta.children].map(node => node.textContent),
+      metaHeight: box(meta).height, titleHeight: box(row.querySelector('.r-title')).height,
+      isProjectWhole: whole(meta.querySelector('.r-proj')), isNameWhole: whole(meta.querySelector('.r-ai')),
+      project: meta.querySelector('.r-proj') ? box(meta.querySelector('.r-proj')) : null,
+      step: meta.querySelector('.r-step') ? { ...box(meta.querySelector('.r-step')), isCut: !whole(meta.querySelector('.r-step')) } : null,
+      extras: meta.querySelectorAll('.prog,.surf-pill').length,
+    }
+  })
+  const cards = [...document.querySelectorAll('#needs article.card')].filter(isShown).map(card => {
+    const buttons = [...card.querySelectorAll('.answers button')].filter(isShown)
+    const question = box(card.querySelector('.q'))
+    const age = card.querySelector('.c-head .c-age')
+    return {
+      box: box(card), question, age: age ? box(age) : null,
+      meta: box(card.querySelector('.c-line2 .c-meta')), metaWords: card.querySelector('.c-line2 .c-meta').textContent,
+      buttons: buttons.map(button => ({ ...box(button), words: button.textContent.trim(), name: button.getAttribute('aria-label') || button.textContent.trim(), title: button.title })),
+      extras: [...card.querySelectorAll('.route-pill:not(.route-more),.surf-pill')].filter(isShown).length,
+    }
+  })
+  const count = document.querySelector('#needs .sec-head .count')
+  const root = document.documentElement
+  return { rows, cards, gold: getComputedStyle(count).backgroundColor, sideways: root.scrollWidth - root.clientWidth, scrolled: window.scrollY, height: innerHeight, width: innerWidth }
+}
+
+test('twelve pieces of work, two of them questions, are all on a 1920 x 1080 screen with the questions first (#2722)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW']) {
+      const { page, context, s } = await open(browser, lang, { viewport: { width: 1920, height: 1080 } })
+      const seen = await page.evaluate(READ)
+      if (process.env.AB_SHOW) console.log(lang, JSON.stringify({ rows: seen.rows.map(row => row.box.height), cards: seen.cards.map(card => card.box.height), bottom: Math.max(...seen.rows.map(row => row.box.bottom)) }))
+      assert.equal(seen.cards.length, 2, lang)
+      assert.equal(seen.rows.length, 10, lang)
+      assert.equal(seen.scrolled, 0)
+      for (const one of [...seen.cards, ...seen.rows]) assert.ok(one.box.top >= 0 && one.box.bottom <= seen.height && one.box.right <= seen.width, `${lang}: inside the screen, ${JSON.stringify(one.box)}`)
+      assert.ok(Math.max(...seen.cards.map(card => card.box.bottom)) <= Math.min(...seen.rows.map(row => row.box.top)), `${lang}: the questions come first`)
+      for (const row of seen.rows) {
+        assert.equal(row.extras, 0, `${lang} ${row.title}: no bar, count or CLI / App mark on the closed row`)
+        assert.ok(row.press.height >= 38 && row.box.height <= 42, `${lang} ${row.title}: about 40 px, ${row.box.height}`)
+        assert.ok(row.titleHeight <= 21 && row.metaHeight <= 19, `${lang} ${row.title}: two lines of one line each`)
+        assert.ok(row.parts.includes('r-ai') && row.parts.includes('r-step'), `${lang} ${row.title}: ${row.parts}`)
+        assert.ok(!row.words.join(' ').includes('Stopped at') && !row.words.join(' ').includes('停止於'), row.words.join(' '))
+      }
+      assert.deepEqual(seen.rows.find(row => row.title === 'Retry a failed load').parts, ['r-proj', 'r-ai', 'r-step'], `${lang}: project, AI name, step`)
+      assert.deepEqual(seen.rows.find(row => row.title === 'Retry a failed load').words, ['data-pipeline', 'Codex', 'Run the tests'], lang)
+      for (const card of seen.cards) {
+        assert.equal(card.extras, 0, `${lang}: how the answer gets there and the CLI / App mark are not on the closed card`)
+        assert.ok(card.age && Math.abs(card.age.top - card.question.top) <= 4 && card.age.left >= card.question.right - 1, `${lang}: the age is at the right of the first line, ${JSON.stringify([card.age, card.question])}`)
+        assert.ok(card.meta.top >= card.question.bottom - 1, `${lang}: project and AI under the question`)
+        assert.match(card.metaWords, /(data-pipeline|weather-model)(Claude Code|Codex)/, lang)
+        assert.equal(card.buttons.length, 3, `${lang}: two choices and the send button`)
+        for (const button of card.buttons) assert.ok(Math.abs(button.height - 36) <= 0.5 && button.top >= card.meta.bottom - 1, `${lang} ${button.words}: 36 px high under the project, ${button.height}`)
+        assert.ok(Math.max(...card.buttons.map(b => b.top)) - Math.min(...card.buttons.map(b => b.top)) <= 0.5, `${lang}: one line`)
+        assert.ok(Math.abs(card.buttons[0].left - card.question.left) <= 1, `${lang}: the choices start where the question does`)
+        assert.ok(card.buttons[2].left - card.buttons[1].right <= 12, `${lang}: the send button follows the choices`)
+        assert.equal(card.buttons[2].name, s.pgSendChoice)
+        assert.equal(card.buttons[2].title, s.pgSendChoice)
+      }
+      assert.equal(seen.gold, 'rgb(244, 180, 26)', `${lang}: the count beside Needs you is filled gold`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('at 375 px a row is 44 px or more, its step is cut first and project and AI name stay readable (#2722)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const { page, context } = await open(browser, lang, { viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true })
+      const seen = await page.evaluate(READ)
+      if (process.env.AB_SHOW) console.log(lang, JSON.stringify({ rows: seen.rows.map(row => row.box.height), cards: seen.cards.map(card => card.box.height) }))
+      assert.ok(seen.sideways <= 0, `${lang}: no sideways scroll, ${seen.sideways}`)
+      for (const row of seen.rows) {
+        assert.ok(row.press.height >= 44 && row.box.height <= 48, `${lang} ${row.title}: ${row.box.height}`)
+        assert.ok(row.isNameWhole, `${lang} ${row.title}: the AI name is whole`)
+        if (row.project) {
+          if (row.words[0] === LONG_PROJECT) assert.ok(row.project.width >= 60, `${lang}: a very long project is cut and still readable, ${row.project.width}`)
+          else assert.ok(row.isProjectWhole, `${lang} ${row.title}: the project is whole`)
+        }
+        assert.ok(row.step && row.step.width >= 24, `${lang} ${row.title}: the step is still there, ${row.step?.width}`)
+      }
+      for (const card of seen.cards) for (const button of card.buttons) assert.ok(button.height >= 44 && button.left >= card.box.left && button.right <= card.box.right + 0.5, `${lang} ${button.words}`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('the bar, the count, the CLI / App mark and how an answer gets there are the first line of what opens (#2722)', { timeout: 60_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const width of [1280, 1600]) {
+      const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } })
+      const row = page.locator('#working-now li.row').filter({ hasText: 'Retry a failed load' })
+      await row.locator('.row-btn').click()
+      const body = width === 1280 ? row.locator('.row-open') : page.locator('#detail-rail .row-open')
+      const first = body.locator(':scope > :first-child')
+      await first.waitFor()
+      assert.equal(await first.getAttribute('class'), 'open-top')
+      assert.equal(await first.locator('.pcount').textContent(), '1/3')
+      assert.equal(await first.locator('.pbar').count(), 1)
+      assert.equal(await first.locator('.surf-lbl').textContent(), s.pgInterfaceCli)
+      assert.ok((await first.locator('.surf-lbl').boundingBox()).width > 10, `${width}: the CLI mark has its word`)
+      if (width === 1600) assert.equal(await page.locator('#detail-rail .surf-pill').count(), 1, 'the rail says it once')
+      const card = page.locator('#needs article.card').filter({ hasText: ASKS[0][2] })
+      await card.locator('button.q-toggle').click()
+      const detail = width === 1280 ? card.locator('.card-fold > .fold-in') : page.locator('#detail-rail .row-open')
+      const top = detail.locator(':scope > :first-child')
+      await top.locator('.surf-lbl').waitFor()
+      assert.equal(await top.getAttribute('class'), 'open-top')
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
