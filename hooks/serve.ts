@@ -2559,6 +2559,17 @@ const PAGE_SCRIPT = String.raw`
       });
     });
   }
+  // Every reply box on the page shows the words its card holds, also when the card comes back after a search or a filter
+  // kept it off the page (#2734).
+  function fillDrafts(onBox) {
+    [board, document.getElementById('detail-rail')].forEach(function (rootEl) {
+      if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) {
+        var key = box.getAttribute('data-key');
+        if (Object.prototype.hasOwnProperty.call(pg.drafts, key) && box.value !== pg.drafts[key]) box.value = pg.drafts[key];
+        if (onBox) onBox(box, key);
+      });
+    });
+  }
   // The person's words that may be only in this page (#2146): typed and not sent, or sent and not known to be taken. The
   // new board's page would not have them, so when in doubt they count.
   function unsentWords() {
@@ -3049,7 +3060,12 @@ const PAGE_SCRIPT = String.raw`
     // changes them, and the person's text stays; a send reads the connection that is drawn at that moment (#782).
     input.setAttribute('data-key', [key, session || '', asked || ''].join('\u0001'));
     var draftKey = input.getAttribute('data-key');
-    input.addEventListener('input', function () { draftTyped[draftKey] = { at: ++typedCount, text: input.value }; });
+    // The words are the card's, not this box's: a redraw while the card is off the page builds a new box, which starts with them (#2734).
+    input.value = pg.drafts[draftKey] || '';
+    input.addEventListener('input', function () {
+      pg.drafts[draftKey] = input.value;
+      draftTyped[draftKey] = { at: ++typedCount, text: input.value };
+    });
     // The card's route, from its receiver's record, says what the button is called and whether Copy sits beside it:
     // a route that waits for a turn or for the chat to open keeps Copy, one that goes in now, at a step's end,
     // or runs in the background does not.
@@ -4946,6 +4962,7 @@ const PAGE_SCRIPT = String.raw`
       }
     });
     pg.groups.forEach(paintList);
+    fillDrafts();
     var approvalWaiting = approvalsWaiting(latestApprovals);
     var needsCount = count.cards + approvalWaiting;
     setText(pg.nodes.needsCount, needsCount);
@@ -6238,16 +6255,10 @@ const PAGE_SCRIPT = String.raw`
         if ((trgBtns[ti].className || '') === boardTriggerFocus.cls && !trgBtns[ti].hidden) { trgBtns[ti].focus({ preventScroll: true }); break; }
       }
     }
-    [board, detailRailEl].forEach(function (rootEl) {
-      if (!rootEl) return;
-      rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) {
-        var key = box.getAttribute('data-key');
-        if (Object.prototype.hasOwnProperty.call(pg.drafts, key)) box.value = pg.drafts[key];
-        if (key === focused) {
-          box.focus({ preventScroll: true });
-          if (caret) box.setSelectionRange(caret[0], caret[1]);
-        }
-      });
+    fillDrafts(function (box, key) {
+      if (key !== focused) return;
+      box.focus({ preventScroll: true });
+      if (caret) box.setSelectionRange(caret[0], caret[1]);
     });
     paintLight();
     hasDrawn = true;
