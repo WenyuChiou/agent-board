@@ -92,6 +92,8 @@ const QUESTION_FRAMES = [
   /^(?:do|does|did|would|will|shall|should|can|could|may|might)\s+(?:you|we|they|he|she|it|i)\s+(?:want|prefer|like|need|choose|pick|take|use)\b\s+(?!to\b)/i,
   // `Which do you prefer 3` — the same direct object after a which-clause.
   /^which\b[^,]*?\b(?:prefer|like|want|choose|pick|need)\b\s+(?!to\b)/i,
+  // `What about 10:30` — asks, and its `about` bounds no number (#2690).
+  /^(?:what|how)\s+about\s+/i,
 ]
 const stripQuestionFrame = (lead: string): string => {
   for (const frame of QUESTION_FRAMES) {
@@ -156,9 +158,7 @@ const parallelAmounts = (first: string, last: string): [string, string] | typeof
   // in the subject (`the service within the cluster wait 24 hours`).
   let lead = from - 1
   while (lead > 0 && AMOUNT_LEAD.test(word(lead))) lead -= 1
-  // `What about 10:30 or 11:00?` asks; its `about` bounds nothing (#2690).
-  const isWhatAbout = lead === from - 1 && /^about$/i.test(word(lead)) && /^(?:what|how)$/i.test(word(lead - 1))
-  const bounded = (LEADING_BOUND.test(word(lead)) && !isWhatAbout) || [lead, lead - 1, lead - 2].some(index => index >= 0 && BOUND.test(word(index)))
+  const bounded = LEADING_BOUND.test(word(lead)) || [lead, lead - 1, lead - 2].some(index => index >= 0 && BOUND.test(word(index)))
   // A join word other than `to` (`between three and 5`) means no buttons too. `to` joins a range
   // only after an amount, spelled or not (`3 to 5`, `three to 5`, `up to 5`); after a noun it only
   // names the value (`limit to 3`).
@@ -201,16 +201,17 @@ const COLONED_PAIR = /(?<!\d|\d[:：])(?:\d+(?:[:：]\d+)+\s*[、,，]\s*){0,9}\
 const UNIT_NEXT = /^\s*([%天日週周月年個个分秒次元]|小時|小时|(?:ms|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]i?b)\b)/i
 // Words that open with the same character as a unit (`分享`, `天氣`, `週會`).
 const UNIT_WORD = /^\s*(?:分[享析類类組组開开]|天[氣气]|[週周月年][會会報报末底]|次要|元件)/
-const LAST_NUMBER = /(?:還是|还是|或是?|\bor\b)\s*\d+([:：]\d)?\s*([^\s\d:：])?/i
-// Whether the number after the colon is an amount, so the colon closes a label. A time after the choice word says it is not
-// (`10:30 個人會議還是 11:00？`), the same unit there says it is (`選項 2:30 次要還是 60 次要？`), and else a word that only
-// opens like a unit is none (`10:30 週會還是下午？`). Only the words of the same sentence tell.
+const LAST_NUMBER = /(?:還是|还是|或是?|\bor\b)\s*\d+([:：]\d+)?\s*([^\s\d:：])?/i
+// Whether the number after the colon is an amount, so the colon closes a label. The same unit after the choice word says it is
+// (`選項 2:30 次要還是 60 次要？`, `Plan 2:30 days or 3:30 days?`), a time with no such unit there says it is not
+// (`10:30 個人會議還是 11:00？`), and else a word that only opens like a unit is none (`10:30 週會還是下午？`). Only the words up
+// to the end of the question tell.
 const isLabelled = (after: string): boolean => {
   const unit = UNIT_NEXT.exec(after)?.[1]
   if (unit === undefined) return false
   const last = LAST_NUMBER.exec(after.split(/[。！？!?；;\n]/)[0] ?? '')
-  if (last?.[1] !== undefined) return false
-  return last?.[2]?.toLowerCase() === unit[0]?.toLowerCase() || !UNIT_WORD.test(after)
+  const isSameUnit = last?.[2]?.toLowerCase() === unit[0]?.toLowerCase()
+  return last?.[1] === undefined ? isSameUnit || !UNIT_WORD.test(after) : isSameUnit && !UNIT_WORD.test(after)
 }
 const hideColons = (text: string): string => {
   const hidden = (part: string): string => part.replaceAll(':', '\uFDD0').replaceAll('：', '\uFDD1')
