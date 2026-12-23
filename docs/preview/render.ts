@@ -21,7 +21,7 @@ import type { Strings } from '../../hooks/i18n'
 import { buildView } from '../../hooks/view'
 import { CLI_FILES, NOW, PAGE, SAMPLES, SESSION, MIN } from './samples'
 import type { PageAgent, PageSample, PageTask } from './samples'
-import { AGENT_ICONS, TESTED_ICONS } from './icons'
+import { AGENT_ICONS, TESTED_ICONS, iconShapes } from './icons'
 import type { AgentIcon } from './icons'
 import { LOCKUP, WORDMARK, lockupBody } from './brand'
 import { CELL, LINE, gridSvg, keyBox, layout, rowOf, toNode, widthCells } from './terminal'
@@ -180,20 +180,26 @@ const brandMarkFile = (): string =>
 const GLYPH = 0.7
 const num = (value: number): string => String(Math.round(value * 100) / 100)
 
-// An agent's white mark, centred in a tile `size` square at x, y: its logo, else its initial.
+// An agent's mark, centred in a tile `size` square at x, y: its logo, else its initial.
 const glyph = (icon: AgentIcon, x: number, y: number, size: number): string => {
-  if (icon.paths === undefined) {
+  const shapes = iconShapes(icon)
+  if (shapes === '') {
     return `<text x="${num(x + size / 2)}" y="${num(y + size * 0.66)}" text-anchor="middle" font-size="${Math.round(size * 0.46)}" font-weight="700" fill="#fff">${esc(icon.letter ?? '')}</text>`
   }
   const g = size * GLYPH
   const rule = icon.isEvenOdd === true ? ' fill-rule="evenodd"' : ''
   const ink = icon.ink ?? '#fff'
-  if (icon.viewBox !== undefined) return `<svg x="${num(x + (size - g) / 2)}" y="${num(y + (size - g) / 2)}" width="${num(g)}" height="${num(g)}" viewBox="${icon.viewBox}" fill="${ink}"${rule}>${icon.paths.map(d => `<path d="${d}"/>`).join('')}</svg>`
-  return `<g transform="translate(${num(x + (size - g) / 2)} ${num(y + (size - g) / 2)}) scale(${Math.round((g / 24) * 10000) / 10000})" fill="${ink}"${rule}>${icon.paths.map(d => `<path d="${d}"/>`).join('')}</g>`
+  if (icon.viewBox !== undefined) return `<svg x="${num(x + (size - g) / 2)}" y="${num(y + (size - g) / 2)}" width="${num(g)}" height="${num(g)}" viewBox="${icon.viewBox}" fill="${ink}"${rule}>${shapes}</svg>`
+  return `<g transform="translate(${num(x + (size - g) / 2)} ${num(y + (size - g) / 2)}) scale(${Math.round((g / 24) * 10000) / 10000})" fill="${ink}"${rule}>${shapes}</g>`
 }
 
-// A near-black tile gets a faint rim, or it sinks into a dark page; a coloured one needs none.
-const isDark = (tile: string): boolean => parseInt(tile.slice(1, 3), 16) + parseInt(tile.slice(3, 5), 16) + parseInt(tile.slice(5, 7), 16) < 120
+// A near-black tile gets a faint pale rim, or it sinks into a dark page, and a white one a faint dark rim for a
+// light page; a coloured one needs none.
+const rimOf = (tile: string): 'light' | 'dark' | null => {
+  const sum = parseInt(tile.slice(1, 3), 16) + parseInt(tile.slice(3, 5), 16) + parseInt(tile.slice(5, 7), 16)
+  return sum < 120 ? 'light' : sum === 765 ? 'dark' : null
+}
+const RIM_INK = { light: '#fff', dark: '#172026' } as const
 
 // An agent's tile, `size` square, from its name. A name without a tile throws: a renamed agent
 // would otherwise drop out of a picture without a word.
@@ -213,7 +219,8 @@ const iconTile = (name: string, x: number, y: number, size: number): string => {
 const tileDrawn = (name: string, x: number, y: number, size: number): string => {
   const icon = AGENT_ICONS.find(one => one.name === name)
   if (icon === undefined) throw new Error(`No tile for the agent "${name}" in AGENT_ICONS`)
-  const rim = isDark(icon.tile) ? `<rect x="${x + 0.5}" y="${y + 0.5}" width="${size - 1}" height="${size - 1}" rx="${size * 0.23 - 0.5}" fill="none" stroke="#fff" stroke-opacity="0.22"/>` : ''
+  const edge = rimOf(icon.tile)
+  const rim = edge ? `<rect x="${x + 0.5}" y="${y + 0.5}" width="${size - 1}" height="${size - 1}" rx="${size * 0.23 - 0.5}" fill="none" stroke="${RIM_INK[edge]}" stroke-opacity="0.22"/>` : ''
   return `<rect x="${x}" y="${y}" width="${size}" height="${size}" rx="${size * 0.23}" fill="${icon.tile}"/>${rim}${glyph(icon, x, y, size)}`
 }
 
@@ -590,16 +597,18 @@ ${timeline}
 `
 }
 
-// One tile per supported agent, the same in a light and a dark README: a white mark on the
-// agent's own colour. The README shows it at 24 px, half its size, so its edges sit on whole
-// units of 2: the tile fills the square, and a dark tile's rim is 2 units wide, one pixel, inside it.
-const agentIcon = (icon: AgentIcon): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" role="img" aria-label="${esc(icon.name)}" font-family="'Inter', sans-serif">
+// One tile per supported agent, the same in a light and a dark README. The README shows it at 24 px,
+// half its size, so its edges sit on whole units of 2: the tile fills the square, and the rim of a
+// dark or a white tile is 2 units wide, one pixel, inside it.
+const agentIcon = (icon: AgentIcon): string => {
+  const edge = rimOf(icon.tile)
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" role="img" aria-label="${esc(icon.name)}" font-family="'Inter', sans-serif">
 <title>${esc(icon.name)}</title>
-<rect width="48" height="48" rx="11" fill="${icon.tile}"/>${isDark(icon.tile) ? '<rect x="1" y="1" width="46" height="46" rx="10" fill="none" stroke="#fff" stroke-opacity="0.18" stroke-width="2"/>' : ''}
+<rect width="48" height="48" rx="11" fill="${icon.tile}"/>${edge ? `<rect x="1" y="1" width="46" height="46" rx="10" fill="none" stroke="${RIM_INK[edge]}" stroke-opacity="0.18" stroke-width="2"/>` : ''}
 ${glyph(icon, 0, 0, 48)}
 </svg>
 `
+}
 
 // The terminal board as it runs beside a CLI agent, with that agent's question
 // open: boardScreen's own lines, coloured as a terminal shows its ANSI codes, so the picture

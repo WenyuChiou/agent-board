@@ -15,7 +15,7 @@ import { hidePage } from '../kit/hidden-page.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
-import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser } from '../kit/page-measure.mjs'
+import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser, withBarePage } from '../kit/page-measure.mjs'
 import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS, SERVE_TIMED_REQUESTS, SERVE_WARM_UP_REQUESTS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
@@ -207,12 +207,14 @@ const steps = [
     const launchMs = Number(BigInt(records.find(one => one.kind === 'launch').at) - began) / 1e6
     // The limit covers a cold browser start too (slow on Linux runners). The browser reports the time from `began`,
     // before the board's launch, to its own start, so the total below runs from before the launch through the first drawn frame.
-    const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began })
+    // Between that start and the board's page the browser opens a page with no board, outside the total: a new browser on a
+    // Windows runner held its first request back for 1 to 19 s, whatever the page (#2531), and a person's browser is running.
+    const page = await withBarePage(first => readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began, first }))
     const failures = []
     const coldMs = coldOpenMs(page)
     // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw, and
     // the page's own times whether the board's answers or the browser around them took long.
-    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)}: ${page.times})`)
+    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)}: ${page.times}; the page before it, not counted: first draw ${page.firstPage.firstDrawnMs}: ${page.firstPage.times})`)
     // G3 (#2190) is 4,000 ms on the owner's computer. A shared CI runner gets COLD_DRAW_CI_MS (budget.ts): this total holds
     // the launch and a real browser's start and first draw, more than the page-open time the start-up journey takes.
     requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? COLD_DRAW_CI_MS : 4000)

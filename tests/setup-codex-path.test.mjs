@@ -667,6 +667,28 @@ console.log(JSON.stringify(await agents.change('codex', 'setup')))`
   assert.deepEqual(s.started(), [])
 }))
 
+test('doctor reads the approval setup recorded as given, and one that no longer matches as unknown, with no Codex started (#2611)', () => fixture((_, f) => {
+  const s = scene(f)
+  trustedOnce(s)
+  const doctor = (...extra) => {
+    const { checks } = JSON.parse(s.open('', ['--doctor', '--json', ...extra]).stdout)
+    const { trust, status } = checks.find(check => check.check === 'setup' && check.agent === 'codex')
+    return [trust, status]
+  }
+  assert.deepEqual(doctor(), ['trusted', 'ok'], 'the files are as the yes left them')
+  const other = join(f.root, 'other bin')
+  cpSync(dirname(s.system), other, { recursive: true })
+  assert.deepEqual(doctor('--codex-bin', s.system), ['trusted', 'ok'], 'the Codex the yes asked, named')
+  assert.deepEqual(doctor('--codex-bin', join(other, basename(s.system))), ['unknown', 'not-checked'], 'another Codex named: the record does not speak for it')
+  const toml = readFileSync(s.toml, 'utf8')
+  writeFileSync(s.toml, toml.replace(/sha256:a{64}/, `sha256:${'b'.repeat(64)}`))
+  assert.deepEqual(doctor(), ['unknown', 'not-checked'], 'another hash than the recorded one')
+  writeFileSync(s.toml, toml.replace(/^.*trusted_hash.*$/gm, ''))
+  assert.deepEqual(doctor(), ['untrusted', 'finding'], 'no approval in config.toml')
+  assert.deepEqual(s.started(), [], 'no program started')
+  assert.deepEqual(s.commands.calls(), [], 'no stand-in program was called')
+}))
+
 test('no program starts before the yes', () => fixture((_, f) => {
   const s = scene(f)
   const marker = join(f.root, 'stand-in-ran')

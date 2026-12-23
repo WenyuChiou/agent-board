@@ -1286,6 +1286,28 @@ test('question-file pruning fast-paths at or below the floor of 16 without readi
   } finally { w.cleanup() }
 })
 
+// The page prunes too, so one killed while it did left the same lock as one killed while it saved a question (#2250).
+test('question-file pruning takes back at once a lock whose program is gone (#2250)', async () => {
+  const { pruneQuestionFiles, questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-gone-lock-')
+  try {
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    for (let n = 0; n < 17; n += 1) {
+      const id = sha256(`ab-prune-gone-${n}`)
+      writeAt(questionProofPath(w.path, 'retired', id), questionProofJson('retired', id), now - 100_000 + n * 1_000)
+    }
+    const gone = spawnSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8', windowsHide: true })
+    writeFileSync(questionFilesLockPath(w.path), JSON.stringify({ version: 1, pid: Number(gone.stdout), started: Date.now(), token: 'c'.repeat(32) }))
+    const pruned = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(pruned.abortedReason, undefined)
+    assert.equal(pruned.proofsRemoved, 1)
+    assert.equal(existsSync(questionFilesLockPath(w.path)), false)
+  } finally {
+    w.cleanup()
+  }
+})
+
 test('question-file pruning aborts when a capture is added before commit or the question-files lock is held (#254)', async () => {
   const { pruneQuestionFiles, questionFilesLockPath } = await import('../scripts/question-prune.ts')
   const w = makeTempWorld('ab-prune-capture-race-')

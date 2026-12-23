@@ -71,6 +71,8 @@ const readClaimOnce = (file: string, isOther: boolean): string => {
 }
 
 const WAITS_MS = [10, 25, 50, 100, 200, 400]
+// The longest one step on a claim file waits in all.
+export const CLAIM_RETRY_MS = WAITS_MS.reduce((sum, wait) => sum + wait, 0)
 const pause = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
 // Windows refuses a file for a moment while another process removes it (EPERM until the remover

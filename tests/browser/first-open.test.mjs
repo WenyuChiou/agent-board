@@ -12,6 +12,8 @@ const { buildView } = await import('../../hooks/view.ts')
 const { parseProgress } = await import('../../hooks/parse.ts')
 const { serveModel, servePage } = await import('../../hooks/serve.ts')
 const { settingsAgentState } = await import('../../hooks/settings-agents.ts')
+const { agentFacts } = await import('../../hooks/agent-facts.ts')
+const { RECEIVER_ROUTES } = await import('../../hooks/receiver-routes.ts')
 const { STRINGS } = await import('../../hooks/strings.ts')
 loader.deregister()
 
@@ -33,7 +35,8 @@ const opened = async (options, run) => {
   try {
     const page = await browser.newPage({ viewport: { width, height } })
     if (isTimed) await page.clock.install({ time: NOW })
-    const agentRow = agent => ({ agent, name: s.agentNames[agent], ...settingsAgentState(joined.has(agent), false, waiting.has(agent), found.includes(agent), s), ...(notes.has(agent) ? { note: notes.get(agent) } : {}) })
+    const factsOf = agent => agentFacts({ agent, isSetUp: joined.has(agent), isBroken: false, installed: true, trust: !waiting.has(agent), blocks: [], log: board.log ?? '', queued: [], routes: RECEIVER_ROUTES, now: NOW })
+    const agentRow = agent => ({ agent, name: s.agentNames[agent], ...settingsAgentState(factsOf(agent), joined.has(agent), found.includes(agent), s, agent, NOW), facts: factsOf(agent), ...(notes.has(agent) ? { note: notes.get(agent) } : {}) })
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -145,7 +148,7 @@ test("Set up on the empty board goes to that AI's question in Settings, and the 
     await inSettings('cursor', s.settingsAgentRemove).waitFor()
     assert.deepEqual(posts, ['cursor'])
     await close.click()
-    assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.settingsAgentStart}`)
+    assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.factNotYet} · ${s.factPaste}`)
     assert.equal(await focused(), s.pgStartIn('Cursor'), 'the pressed button is gone: the keyboard is on the next step')
     await press('opencode').press('Enter')
     await confirm.press('Enter')
@@ -339,6 +342,29 @@ test('a look while Settings is open leaves the same rows and the keyboard where 
   })
 })
 
+test('a row whose time moves on shows the new one and keeps its button, with the keyboard on it (#2684)', { timeout: 60_000 }, async () => {
+  await opened({ connected: ['cursor'], found: ['opencode'] }, async ({ page, s, row, settings, inSettings, comeBack, focused, board }) => {
+    const { minutes } = s.doctor.plain.ago
+    const failed = async ago => {
+      board.log = `${new Date(NOW - ago * 60_000).toISOString()} cursor REPORTER_FAILED LOCK_BUSY`
+      const looked = page.waitForResponse('**/api/agents')
+      await comeBack()
+      await looked
+      await row('cursor').getByText(s.factStopped(minutes(ago))).waitFor()
+    }
+    await failed(30)
+    await page.locator('#settings-toggle').click()
+    const button = inSettings('cursor', s.settingsAgentRemove)
+    await button.focus()
+    const name = await focused()
+    await button.evaluate(node => { node.dataset.same = 'yes' })
+    await failed(5)
+    await settings.getByText(s.factStopped(minutes(5))).waitFor()
+    assert.equal(await focused(), name)
+    assert.equal(await button.getAttribute('data-same'), 'yes', 'the button itself stays: a press on its way is not lost')
+  })
+})
+
 test('closing Settings gives the keyboard back to the button that opened it, or to what stands there now (#2681)', { timeout: 60_000 }, async () => {
   const ways = [({ page }) => page.keyboard.press('Escape'), ({ close }) => close.press('Enter'), ({ page }) => page.mouse.click(5, 5)]
   await opened({ found: ['cursor', 'opencode'] }, async context => {
@@ -437,7 +463,7 @@ test('the list never says the opposite of a setup that has just worked, also whe
       status = 200
       await comeBack()
       await start.getByText(s.pgStartIn(names), { exact: true }).waitFor()
-      assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.settingsAgentStart}`)
+      assert.equal(await row('cursor').innerText().then(text => text.replace(/\s+/g, ' ')), `Cursor ${s.factNotYet} · ${s.factPaste}`)
       assert.equal(await press('opencode').isVisible(), true)
     })
   }

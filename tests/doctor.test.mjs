@@ -689,7 +689,7 @@ test('a torn progress.md is named', t => {
   assert.equal(readFileSync(f.progress, 'utf8'), torn)
 })
 
-const fixFixture = (t, hook = '', isTrusted = true) => fixture(t, {
+const fixFixture = (t, hook = '', isTrusted = true, more = '') => fixture(t, {
   testEnv: { AGENT_BOARD_TEST_PID: isTrusted ? String(process.pid) : '0' },
   testSource: `
     import { existsSync as testExists, statSync as testStat, unlinkSync as testUnlink, writeFileSync as testWrite } from 'node:fs'
@@ -697,6 +697,7 @@ const fixFixture = (t, hook = '', isTrusted = true) => fixture(t, {
     const lock = globalThis.AGENT_BOARD.path + '.agent-board-lock'
     const deny = () => { throw Object.assign(new Error('private ${session} ${token}'), { code: 'EACCES' }) }
     globalThis.agentBoardDoctorTest = (stage, file) => { ${hook} }
+    ${more}
   `,
 })
 const fixJson = (result, status) => {
@@ -910,6 +911,38 @@ test("a dead owner's lock found by the probe fails it", t => {
   assert.equal(probe.status, 'failed')
   assert.equal(probe.code, 'PROBE_FAILED')
   fixJson(result, 1)
+})
+
+// A writer creates the shared lock and then fills it in, so for a few system calls the file is there and empty (#2673). The doctor
+// under test reads it in just that moment once: its first read of a file with no owner is given back, and then the owner is written.
+const fillsLockAfterRead = `
+  import testFs from 'node:fs'
+  import { syncBuiltinESMExports as testSync } from 'node:module'
+  const testRead = testFs.readFileSync
+  testFs.readFileSync = (file, ...rest) => {
+    const text = testRead(file, ...rest)
+    if (text === '' && file === globalThis.AGENT_BOARD.path + '.agent-board-lock') testFs.writeFileSync(file, ${JSON.stringify(owner(process.pid))})
+    return text
+  }
+  testSync()
+`
+
+test('doctor that reads the shared lock before its writer has filled it in reads it again and calls it in use (#2673)', t => {
+  const f = fixture(t, { testSource: fillsLockAfterRead })
+  writeFileSync(f.lock, '')
+  const lock = readChecks(f.doctor('--json'), 0).find(check => check.check === 'lock')
+  assert.deepEqual([lock.status, lock.code, lock.owner], ['ok', undefined, 'alive'])
+})
+
+test("--fix that meets another program's new lock before it is filled in says in use and exits 0 (#2673)", t => {
+  // Between this doctor's plan and its move another one moved the dead lock aside and took the lock for its own write probe.
+  const f = fixFixture(t, "if (stage === 'before-move') { testUnlink(file); testWrite(file, '') }", true, fillsLockAfterRead)
+  expired(f.lock, Buffer.alloc(92))
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.planned.map(item => item.code), ['LOCK_STUCK'])
+  assert.deepEqual(result.repairs.results.map(item => item.status), ['inUse'])
+  assert.deepEqual([result.probe.status, asides(f.lock)], ['notRun', []])
+  assert.equal(readFileSync(f.lock, 'utf8'), owner(process.pid))
 })
 
 test('two --fix runs at once leave one aside file and both exit 0', { timeout: 15_000 }, async t => {
@@ -1838,8 +1871,14 @@ test('plain doctor keeps an agent whose hook approval it could not tell on the s
   const record = '{"files":{}}'
   const { text } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }))
   noInternals(text)
-  const line = text.split('\n').find(one => one.startsWith('OK Agent setup'))
+  const line = text.split('\n').find(one => one.includes('Agent setup'))
   assert.ok(line?.includes('Cursor') && line.includes('Codex: hook approval unknown'), text)
+  assert.ok(!line.startsWith('OK'), `an approval doctor could not tell is not OK (#2396): ${text}`)
+  const { text: unchecked } = await plainDoctor({ 'install-muse.json': record, 'install-cursor.json': record }, async agent => ({ installed: agent === 'muse' ? null : true }))
+  const other = unchecked.split('\n').find(one => one.includes('Agent setup'))
+  assert.ok(other?.includes('Cursor') && other.includes(': not checked') && !other.startsWith('OK'), unchecked)
+  const { text: sure } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }), { trust: async () => true })
+  assert.ok(sure.split('\n').some(one => one.startsWith('OK Agent setup')), `every agent is known: ${sure}`)
 })
 
 test('plain doctor offers remove, not setup, for a retired agent left half set up (#2133)', async () => {
@@ -2062,4 +2101,18 @@ test('every code a hook writer logs as a literal right after the log call or bui
   for (const code of logged) assert.ok(readsHookCode(code) || code in unread, `${code} is logged but the reader does not take it`)
   for (const code of Object.keys(notLogged)) assert.ok(quoted.has(code) || prefixes.has(code), `${code} is no longer found in a hook writer`)
   for (const code of Object.keys(unread)) assert.ok(logged.has(code) && !readsHookCode(code), `${code} is no longer an unread logged code`)
+})
+
+test('doctor prints the two facts of an AI that is set up, and they change no exit code (#2684)', t => {
+  const f = fixture(t, { timeout: 15_000 })
+  installAgent(f, 'opencode')
+  writeFileSync(f.progress, `## synthetic\n<!-- auto session=a1b2c3d4 agent=cursor state=working updated=${updated} -->\n### Work\n- [~] Step\n<!-- /auto session=a1b2c3d4 -->\n`)
+  const plain = f.doctor()
+  assert.equal(plain.status, 0, plain.stderr)
+  assert.match(plain.stdout, /^OpenCode — No report yet, open a new session to start · Answers: while a session is open$/m)
+  assert.doesNotMatch(plain.stdout, /^Cursor/m, 'an old block alone adds no line')
+  assert.doesNotMatch(plain.stdout, /^Muse/m)
+  const facts = readChecks(f.doctor('--json'), 0).filter(check => check.check === 'ai')
+  assert.deepEqual(facts.find(check => check.agent === 'cursor').facts, { reports: { kind: 'notSetUp' }, receives: null })
+  assert.equal(facts.find(check => check.agent === 'muse').facts.reports.kind, 'notSetUp')
 })

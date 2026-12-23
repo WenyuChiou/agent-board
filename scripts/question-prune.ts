@@ -309,7 +309,7 @@ export const pruneQuestionFiles = (options: PruneQuestionFilesOptions): PruneQue
       }
 
       return { capturesRemoved, proofsRemoved }
-    }, { waitMs: options.lockWaitMs ?? 50 })
+    }, { waitMs: options.lockWaitMs ?? 50, reclaimGone: true })
   } catch {
     return abortPrune(options, removedNames, leftoverPass.removed, 'locked')
   }

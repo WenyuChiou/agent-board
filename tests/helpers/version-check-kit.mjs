@@ -62,10 +62,12 @@ after(async () => {
 
 // `mode`: 'ok' answers `version`; 'fail' answers 500; 'junk' answers text that is not a version; 'hang' never answers;
 // 'hold' answers once `release()` is called; 'redirect' answers 302 to `second`, a stub of its own that counts what reaches it.
+// `askedAt` is when the last request got here.
 export const registry = async (mode, version = newer) => {
-  const stub = { hits: 0, urls: [], mode, version, held: [], closed: 0, second: null }
+  const stub = { hits: 0, askedAt: 0, urls: [], mode, version, held: [], closed: 0, second: null }
   const server = createServer((req, res) => {
     stub.hits += 1
+    stub.askedAt = Date.now()
     stub.urls.push(req.url)
     req.socket.on('close', () => { stub.closed += 1 })
     if (stub.mode === 'hang') return

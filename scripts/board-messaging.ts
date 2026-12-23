@@ -12,7 +12,7 @@ import { STALE_MS } from '../hooks/parse'
 import { isClaimRef, isTurnNumber, parseMessageStore, queuedMessagingOf, shownMessages, storedMessageState } from '../hooks/queued-store'
 import { isTimeout, privateFolder, takePrivateFolderHandoff } from './private-folder'
 import { workspaceDigest } from './folder-identity'
-import { claimMessageStore } from './message-store-claim'
+import { CLAIM_RETRY_MS, claimMessageStore, patiently } from './message-store-claim'
 import { readSettings } from './settings-file'
 import type { MessageStoreClaim } from './message-store-claim'
 import { createCodexAppWait } from './codex-app-wait'
@@ -132,6 +132,9 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // On Windows a virus scanner or indexer can hold a file just written, and a rename onto it then
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
+// The longest a hook that holds the store's claim still waits to save and let go, when Windows holds each file: its claim is
+// read twice and removed once, and the store is placed once.
+export const STORE_SAVE_MS = 3 * CLAIM_RETRY_MS + RENAME_WAITS_MS.reduce((sum, wait) => sum + wait, 0)
 // The question ledger's temp file is flushed to disk before it is placed, so a power loss cannot leave an empty or partial file
 // under the ledger's name (#2628). A flush that fails throws, and the caller's placing never runs: the old ledger stays. The open
 // waits out the same short holds the rename does (a scanner on Windows), so the ledger is called busy only if it stays busy.
@@ -193,14 +196,15 @@ export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
-  const isMade = mkdirSync(root, { recursive: true, mode: 0o700 }) !== undefined
-  // The default folder the command that started this server has just checked is not checked
-  // again (#799); a folder made here is new and is checked in full.
-  const handed = takePrivateFolderHandoff(root)
-  const trusted = process.platform === 'win32' && isDefault && !isMade ? handed : undefined
-  const isCreated = isMade || trusted?.isCreated === true
-  const isFreshDefault = isDefault && isCreated
+  let isFreshDefault = false
   try {
+    const isMade = patiently(() => mkdirSync(root, { recursive: true, mode: 0o700 })) !== undefined
+    // The default folder the command that started this server has just checked is not checked
+    // again (#799); a folder made here is new and is checked in full.
+    const handed = takePrivateFolderHandoff(root)
+    const trusted = process.platform === 'win32' && isDefault && !isMade ? handed : undefined
+    const isCreated = isMade || trusted?.isCreated === true
+    isFreshDefault = isDefault && isCreated
     if (lstatSync(root).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_DIRECTORY')
     // A start that created the folder secures it before any claim file is written inside it.
     // A parallel start that found the default folder already there without a handoff waits if
@@ -217,6 +221,10 @@ const openMessaging = (directory: string, isDefault = false, gate?: MessageGate)
     }
   } catch (error) {
     if (isFreshDefault) try { rmdirSync(root) } catch {}
+    // The line above takes the empty folder away again. A start that had just found it there then misses it (Windows may first
+    // refuse it, which patiently waits out): it met another start and nothing is damaged, so it says so and is tried again
+    // (#2618). A link to a folder that is not there is no such meeting.
+    if (isDefault && (error as NodeJS.ErrnoException).code === 'ENOENT' && lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() !== true) throw new Error('MESSAGE_STORE_IN_USE', { cause: error })
     throw error
   }
 }
@@ -1174,7 +1182,8 @@ export const workerTurnMark = (handed: string | undefined, directory: string, ag
   } catch { return undefined }
 }
 // A turn-start hook has little time, so its waits are short (150 ms for the board, 120 ms for the store). An
-// in-process receiver that has seconds to spare may pass longer ones, so a busy board or store is waited for.
+// in-process receiver that has seconds to spare may pass longer ones, so a busy board or store is waited for, and agy's
+// turn-end hold passes a longer store wait (stopWaitMailbox in scripts/hook-delivery.ts).
 export const hookMailbox = (directory: string, budget: number, boardWait = 150, storeWait = 120) => {
   const deadline = Date.now() + budget
   const access = mailboxAccess(directory, Math.min(boardWait, budget), Math.min(storeWait, budget))

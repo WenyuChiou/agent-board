@@ -1,3 +1,5 @@
+import { factsLine } from './agent-facts'
+import type { AgentFacts } from './agent-facts'
 import type { Strings } from './i18n'
 
 export type SettingsAgentRow = {
@@ -6,12 +8,12 @@ export type SettingsAgentRow = {
   state: string
   button: 'setup' | 'remove' | null
   note?: string
+  facts?: AgentFacts
 }
 
-// Hooks the agent has not approved come first: it skips them, so an old card of its own in progress.md does not mean it is on the board (#2433).
-export const settingsAgentState = (isSetUp: boolean, hasBlock: boolean, isUntrusted: boolean, isFound: boolean, s: Strings): Pick<SettingsAgentRow, 'state' | 'button'> =>
-  isSetUp && isUntrusted ? { state: s.settingsAgentApproval, button: 'setup' }
-    : isSetUp && hasBlock ? { state: s.settingsAgentOnBoard, button: 'remove' }
-      : isSetUp ? { state: s.settingsAgentStart, button: 'remove' }
-        : isFound ? { state: s.settingsAgentNotSetUp, button: 'setup' }
-          : { state: s.settingsAgentNotInstalled, button: null }
+// Hooks the agent has not approved, or from another version, offer setup, which asks for the approval (#2433) or writes them anew. An AI that is not set up and not found on
+// this computer has nothing to press.
+export const settingsAgentState = (facts: AgentFacts, isSetUp: boolean, isFound: boolean, s: Strings, agent: string, now: number): Pick<SettingsAgentRow, 'state' | 'button'> =>
+  isSetUp ? { state: factsLine(facts, s, agent, now), button: facts.reports.kind === 'approval' || facts.reports.kind === 'setupAgain' ? 'setup' : 'remove' }
+    : isFound ? { state: factsLine(facts, s, agent, now), button: 'setup' }
+      : { state: s.settingsAgentNotInstalled, button: null }

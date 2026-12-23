@@ -2,6 +2,7 @@
   "version": 1,
   "files": {
     "tests/accepted-disconnect.test.mjs": 2032,
+    "tests/agent-facts.test.mjs": 600,
     "tests/answer-guidance.test.mjs": 1251,
     "tests/antigravity-ack.test.mjs": 28983,
     "tests/antigravity-sidecar.test.mjs": 3726,
@@ -2601,6 +2602,7 @@
   },
   "slowest": {
     "tests/accepted-disconnect.test.mjs": 1990,
+    "tests/agent-facts.test.mjs": 900,
     "tests/answer-guidance.test.mjs": 4663,
     "tests/antigravity-ack.test.mjs": 18768,
     "tests/antigravity-sidecar.test.mjs": 4857,
@@ -2696,7 +2698,7 @@
     "tests/serve-opener.test.mjs": 18812,
     "tests/serve-watch.test.mjs": 57806,
     "tests/session-liveness.test.mjs": 8918,
-    "tests/settings-agents.test.mjs": 29248,
+    "tests/settings-agents.test.mjs": 44600,
     "tests/settings-symlink.test.mjs": 28674,
     "tests/setup-board-command.test.mjs": 4070,
     "tests/setup-claude-plugin-steps.test.mjs": 16889,
