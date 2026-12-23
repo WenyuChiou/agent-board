@@ -7078,19 +7078,21 @@ test('a refused turn/interrupt is asked again while the turn still waits, three 
 test('a second message to a thread the Codex receiver has just left waits out the unload delay its own leave began, and is not started once the person has quit (#318)', () => codexFixture(async (board, dir) => {
   const person = join(dir, 'person'), hold = join(dir, 'read-hold')
   writeFileSync(person, '')
-  // The stand-in keeps the thread listed 1.5 s after the receiver's leave and the turn's end, longer than a board poll (half a second
-  // here): a receiver that read that listing as a person would take the second message and start it.
-  const daemon = codexDaemon(dir, { person, unloadDelay: 1500, readHold: hold })
+  // The stand-in keeps the thread listed 5 s after the receiver's leave and the turn's end, longer than a board poll (half a second
+  // here) and the looks below: a receiver that read that listing as a person would take the second message and start it.
+  const daemon = codexDaemon(dir, { person, unloadDelay: 5000, readHold: hold })
   // The receiver reads the time on a clock this test moves by hand, 1 s a step, so that the wait before the first message does not
-  // need a runner that never pauses (#2708). After the leave it moves once, to just short of the whole delay: a receiver that waited
-  // less, or counted from before its leave, would start, and one that waits it out never does, however slowly the thread unloads.
+  // need a runner that never pauses (#2708). Its leave ends the steps; the acknowledgement comes after it. Then the clock moves once
+  // more, to just short of the whole delay: a receiver that waited less, or counted from before its leave, would start, and one that
+  // waits it out never does, however slowly the thread unloads.
   let clock = 0
   const receiver = codexReceiver(board, daemon, { unloadMs: 2500, now: () => clock, watchTickMs: 10_000 })
   try {
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
-    await codexSteppedToAck(board, daemon, hold, () => { clock += 1000 })
-    await waitFor(async () => codexMethods(daemon).includes('thread/unsubscribe'))
+    const hasLeft = () => codexMethods(daemon).includes('thread/unsubscribe')
+    await codexSteppedToAck(board, daemon, hold, () => { if (!hasLeft()) clock += 1000 })
+    await waitFor(async () => hasLeft())
     // The person quits right after the receiver left, and a second message comes.
     unlinkSync(person)
     assert.equal(await codexSend(board, connection, 'AB-CX-002'), 200)
