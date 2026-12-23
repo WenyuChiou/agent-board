@@ -68,6 +68,8 @@ type Owner = { agent: string; names: string[]; hasFullId: boolean }
 export type OwnBlock = Owner & { span: BlockSpan; task: ProgressTask; lines: string[]; print: string }
 
 export const agentOf = (agent: string | undefined): string => (agent || 'claude').toLowerCase()
+// The session's full id: `resume=`, or the block's own id when that is longer than the short form (as `matchesSpan` reads it).
+export const fullIdOf = (span: Pick<BlockSpan, 'session' | 'resume'>): string | null => span.resume ?? (span.session.length > 8 ? span.session : null)
 
 // What Archive all under Stopped may take from a text (#2682): whole closed blocks that hold their session's one task, not
 // finished (that is a Done row), and no step that asks. It counts the lines as written: a second `###` is a task of the
@@ -78,9 +80,9 @@ export const ownBlocks = (text: string, projects: readonly ProgressProject[]): {
   for (const span of spans) uses.set(span.session, (uses.get(span.session) ?? 0) + 1)
   const tasks = projects.flatMap(project => project.tasks)
   const owners = spans.map(span => {
-    const agent = agentOf(span.agent), hasFullId = span.resume != null
+    const agent = agentOf(span.agent), full = fullIdOf(span), hasFullId = full !== null
     // A card from the inbox names its session by the id a block gets from the full one, whatever id the block has.
-    const owner = { agent, names: [span.session, ...(span.resume != null ? [span.resume, blockId(agent, span.resume)] : [])], hasFullId }
+    const owner = { agent, names: [span.session, ...(full !== null ? [full, blockId(agent, full)] : [])], hasFullId }
     const own = lines.slice(span.start, span.end + 1), [task, other] = tasks.filter(one => one.line > span.start && one.line < span.end)
     const isFinished = task === undefined || span.state === 'done' || isTaskComplete(task) || span.state !== 'working' && isWorkDone(task.steps)
     if (span.isClosed && span.session !== '' && uses.get(span.session) === 1 && task?.auto != null && other === undefined && !isFinished && own.filter(line => /^\s*###\s/.test(line)).length === 1 && !task.steps.some(step => step.status === 'waiting')) {

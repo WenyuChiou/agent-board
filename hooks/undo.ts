@@ -1,7 +1,7 @@
-import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf } from './blocks'
+import { type BlockSpan, closingLinesOf, eolOf, linesOf, manualTaskLast, removeSpans, scanBlocks, seenOf, shortId } from './blocks'
 import { readable } from './parse'
 import { sha256 } from './sha256'
-import { agentOf } from './tidy'
+import { agentOf, fullIdOf } from './tidy'
 
 const TASK = /^###\s+(.+?)\s*#*\s*$/, PROJECT = /^##\s+(.+?)\s*#*\s*$/
 export type UndoKind = 'archive' | 'done'
@@ -237,15 +237,17 @@ export const recordBlocks = (before: string, after: string, spans: readonly Bloc
 
 // Undo of that press. Right after it, the file as it was, byte for byte. After another write, every block goes to the end of its
 // project's section, and the result must read as `current` with exactly those blocks added; a session that is on the board
-// again, also with its full id under a short id that did not have it before the press, or a project with two sections of its
-// name (the owner's call on #2512), refuses the whole Undo.
+// again, or a project with two sections of its name (the owner's call on #2512), refuses the whole Undo. A block that was not
+// there before the press is such a session by the rule of `matchesSpan`: the same AI and the same full id, or the same short id
+// when one of the two has no full id.
 const restoreBlocks = (current: string, record: UndoRecord, blocks: NonNullable<UndoRecord['blocks']>): UndoOutcome => {
   if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
   const changed = { ok: false, reason: 'changed' } as const, eol = eolOf(current), lines = linesOf(current), seen = seenOf(lines)
   const names = new Set(blocks.map(one => one.session)), byProject = new Map<string, string[]>(), old = scanBlocks(linesOf(record.before))
-  const fullOf = (one: BlockSpan): string => one.resume == null ? '' : `${agentOf(one.agent)}\n${one.resume}`, pairOf = (one: BlockSpan): string => `${one.session}\n${fullOf(one)}`
-  const took = new Set(old.filter(one => names.has(one.session)).map(fullOf).filter(one => one !== '')), was = new Set(old.map(pairOf))
-  const isBack = (one: BlockSpan): boolean => names.has(one.session) || took.has(fullOf(one)) && !was.has(pairOf(one))
+  const fullOf = (one: BlockSpan): string => `${agentOf(one.agent)}\n${fullIdOf(one) ?? ''}`, shortOf = (one: BlockSpan): string => `${agentOf(one.agent)}\n${shortId(one.session)}`
+  const pairOf = (one: BlockSpan): string => `${one.session}\n${fullOf(one)}`, was = new Set(old.map(pairOf)), left = old.filter(one => names.has(one.session))
+  const fulls = new Set(left.filter(one => fullIdOf(one) !== null).map(fullOf)), shorts = new Set(left.map(shortOf)), bare = new Set(left.filter(one => fullIdOf(one) === null).map(shortOf))
+  const isBack = (one: BlockSpan): boolean => names.has(one.session) || !was.has(pairOf(one)) && (fulls.has(fullOf(one)) || (fullIdOf(one) === null ? shorts : bare).has(shortOf(one)))
   if (record.isUnplaced || scanBlocks(lines).some(isBack)) return changed
   for (const one of blocks) byProject.set(one.project, [...(byProject.get(one.project) ?? []), '', ...one.lines])
   const places = [...byProject].map(([project, own]) => ({ project, own, secs: sectionsOf(seen, project) }))
