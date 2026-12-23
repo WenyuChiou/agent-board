@@ -1035,6 +1035,7 @@ export const ZH_CN: Strings = {
   factApproval: (name: string): string => `等你在 ${name} 批准`,
   factUnchecked: '没查到',
   factNow: '回答：马上收到',
+  factSoon: '回答：等一下就收到',
   factNextTurn: '回答：下一回合收到',
   factOpen: '回答：会话开着时收到',
   factPaste: '回答：只能粘贴',

@@ -1043,6 +1043,7 @@ export const EN: Strings = {
   factApproval: (name: string): string => `Waiting for approval in ${name}`,
   factUnchecked: 'Not checked',
   factNow: 'Answers: right away',
+  factSoon: 'Answers: soon',
   factNextTurn: 'Answers: at its next turn',
   factOpen: 'Answers: while a session is open',
   factPaste: 'Answers: only by pasting',

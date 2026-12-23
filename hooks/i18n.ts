@@ -1082,6 +1082,7 @@ export const ZH_TW = {
   factApproval: (name: string): string => `等你在 ${name} 核准`,
   factUnchecked: '沒查到',
   factNow: '回答：馬上收到',
+  factSoon: '回答：等一下就收到',
   factNextTurn: '回答：下一回合收到',
   factOpen: '回答：工作階段開著時收到',
   factPaste: '回答：只能貼上',

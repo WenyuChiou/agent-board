@@ -69,11 +69,17 @@ test('a failed run whose event was kept in the queue stops an AI only well after
   assert.equal(facts({ lines: block('cursor', 30), log: queued(10) }).reports.kind, 'stopped')
 })
 
-test('a live connection reads right away; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
-  const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexDaemon, turn: 't', expires: now + 1000, scope: 'session' }
+test('an open connection reads right away or soon, as its card does; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
+  const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexApp, turn: 't', expires: now + 1000, scope: 'session' }
   const link = (connections, stateOfSession = () => 'idle') => ({ connections, mailboxes: [], stateOfSession })
   const of = more => facts({ agent: 'codex', trust: true, ...more }).receives
   assert.equal(of({ link: link([live]) }), 'now')
+  // The Codex daemon starts a turn after a wait, and Claude Code at work takes an answer when its step ends: soon, not right away.
+  const daemon = { ...live, id: 'codex:session-2', session: 'session-2', surface: SURFACE_IDS.codexDaemon }
+  assert.equal(of({ link: link([daemon]) }), 'soon')
+  assert.equal(of({ link: link([daemon, live]) }), 'now', 'the quickest one counts')
+  const claude = { ...live, id: 'claude:session-3', agent: 'claude', session: 'session-3', surface: SURFACE_IDS.claude }
+  assert.deepEqual(['idle', 'working'].map(state => facts({ agent: 'claude', link: link([claude], () => state) }).receives), ['now', 'soon'])
   // The connection ends: the next look reads the mailbox route.
   assert.equal(of({ link: link([{ ...live, expires: now }]) }), 'nextTurn')
   assert.equal(of({ link: link([live], () => undefined) }), 'nextTurn')
@@ -89,9 +95,22 @@ test('a live connection reads right away; else a mailbox at its next turn; else 
   assert.equal(facts({ agent: 'cursor' }).receives, 'paste')
 })
 
+test('an AI whose open conversations all run where the board cannot send reads only by pasting, as their cards do (#2684)', () => {
+  const mailbox = (session, surface) => ({ id: `mailbox_${session}`, agent: 'codex', session, surface, turn: 'mailbox', expires: now + 60_000, scope: 'mailbox' })
+  const of = (mailboxes, more = {}, stateOfSession = () => 'idle') => facts({ agent: 'codex', trust: true, link: { connections: [], mailboxes, stateOfSession }, ...more }).receives
+  const app = mailbox('session-1', SURFACE_IDS.unknown)
+  assert.equal(of([app]), 'paste')
+  assert.equal(of([app, mailbox('session-2', SURFACE_IDS.cli)]), 'nextTurn', 'one that can take it')
+  // One that is over, or no longer on the board, says nothing about the next one.
+  assert.equal(of([app], {}, () => 'ended'), 'nextTurn')
+  assert.equal(of([app], {}, () => undefined), 'nextTurn')
+  assert.equal(of([{ ...app, expires: now }]), 'nextTurn')
+  assert.equal(of([app], { installed: false }), null)
+})
+
 test('the three languages carry the same facts (#2684)', () => {
   const cases = [{ reports: { kind: 'notSetUp' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped', at: now - 3 * 3_600_000 }, receives: 'nextTurn' },
-    { reports: { kind: 'notYet' }, receives: 'open' }, { reports: { kind: 'approval' }, receives: 'paste' },
+    { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'soon' }, { reports: { kind: 'notYet' }, receives: 'open' }, { reports: { kind: 'approval' }, receives: 'paste' },
     { reports: { kind: 'needsRepair' }, receives: null }, { reports: { kind: 'setupAgain' }, receives: null }, { reports: { kind: 'unchecked' }, receives: null }]
   for (const words of [EN, ZH_TW, ZH_CN]) {
     const lines = cases.map(one => factsLine(one, words, 'hermes', now))
@@ -101,5 +120,6 @@ test('the three languages carry the same facts (#2684)', () => {
   }
   assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Last report 5 minutes ago · Answers: right away')
   assert.equal(factsLine(cases[2], EN, 'cursor', now), 'A report was not saved, 3 hours ago · Answers: at its next turn')
-  assert.equal(factsLine(cases[4], EN, 'codex', now), `${EN.settingsAgentApproval} · Answers: only by pasting`)
+  assert.equal(factsLine(cases[3], EN, 'cursor', now), 'Last report 5 minutes ago · Answers: soon')
+  assert.equal(factsLine(cases[5], EN, 'codex', now), `${EN.settingsAgentApproval} · Answers: only by pasting`)
 })

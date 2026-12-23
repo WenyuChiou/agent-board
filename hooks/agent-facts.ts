@@ -1,12 +1,12 @@
 import type { BlockSpan } from './blocks'
 import type { Strings } from './i18n'
 import { holdRoutes, sendDecision, sidecarRoutes } from './messaging'
-import type { Connection, ReceiverRoutes, RowState } from './messaging'
+import type { Connection, ReceiverRoutes, RouteLine, RowState } from './messaging'
 
 // Two facts about each AI, for its Settings row and for doctor (#2684): does it report now, and can an answer pressed on
 // the page reach it. Both are decided here, from what the caller read: no file is opened and no clock is asked.
 export type Reports = { kind: 'notSetUp' | 'needsRepair' | 'setupAgain' | 'approval' | 'unchecked' | 'notYet' } | { kind: 'yes' | 'stopped'; at: number }
-export type Receives = 'now' | 'nextTurn' | 'open' | 'paste' | null
+export type Receives = 'now' | 'soon' | 'nextTurn' | 'open' | 'paste' | null
 export type AgentFacts = { reports: Reports; receives: Receives }
 // What the page's own cards read to offer Send: the board server holds it; a command with no server has none.
 export type FactsLink = { connections: readonly Connection[]; mailboxes: readonly Connection[]; stateOfSession: (agent: string, session: string) => RowState | undefined; sidecar?: boolean; holds?: readonly string[] }
@@ -63,27 +63,31 @@ const reportsOf = (o: FactsInput): Reports => {
   return Number.isFinite(updated) ? { kind: 'yes', at: updated } : { kind: 'notYet' }
 }
 
-// An answer goes through now on a connection the page would offer Send for, and not only at a later turn.
-const isReachedNow = (o: FactsInput): boolean => {
+// What the cards of its open conversations offer, the quickest first: one that takes an answer with no new turn from the
+// person, right away or after a step or a short wait; paste when each runs where the board cannot send (a Codex outside its
+// own terminal, say). Undefined: they tell nothing more than the AI's own routes do.
+const openReceives = (o: FactsInput): 'now' | 'soon' | 'paste' | undefined => {
   const link = o.link
-  if (link === undefined) return false
+  if (link === undefined) return undefined
   const offered = sidecarRoutes(o.routes, link.sidecar === true)
-  return [...link.connections, ...link.mailboxes].some(one => {
-    if ((one.agent || 'claude') !== o.agent) return false
-    const decision = sendDecision(one.id, link.connections, link.mailboxes, link.stateOfSession, holdRoutes(offered, link.holds?.includes(one.id) === true), o.now)
-    return decision.canSend && decision.line !== 'nextTurn' && decision.line !== 'chatOpen'
-  })
+  const decisions = [...link.connections, ...link.mailboxes].filter(one => (one.agent || 'claude') === o.agent && link.stateOfSession(one.agent, one.session) !== 'ended')
+    .map(one => sendDecision(one.id, link.connections, link.mailboxes, link.stateOfSession, holdRoutes(offered, link.holds?.includes(one.id) === true), o.now))
+  const hasLine = (...lines: readonly RouteLine[]): boolean => decisions.some(one => one.canSend && lines.includes(one.line))
+  if (hasLine('now', 'reopen')) return 'now'
+  if (hasLine('stepEnd', 'afterWait')) return 'soon'
+  return !decisions.some(one => one.canSend) && decisions.some(one => !one.canSend && one.reason === 'SURFACE_UNKNOWN') ? 'paste' : undefined
 }
 
 export const agentFacts = (o: FactsInput): AgentFacts => {
   const reports = reportsOf(o)
   if (!o.isSetUp) return { reports, receives: null }
-  if (isReachedNow(o)) return { reports, receives: 'now' }
+  const open = openReceives(o)
+  if (open === 'now' || open === 'soon') return { reports, receives: open }
   // Hooks that are damaged, from another version or not checked say nothing about answers, so nothing is guessed.
   if (['needsRepair', 'setupAgain', 'unchecked'].includes(reports.kind)) return { reports, receives: null }
   const hasRoute = (kind: ReceiverRoutes['kind']): boolean => o.routes.some(one => one.agent === o.agent && one.kind === kind && !one.sidecar && !one.hold
     && Object.values(one.routes).some(route => route.record !== null && route.line !== 'none'))
-  return { reports, receives: reports.kind === 'approval' ? 'paste' : hasRoute('mailbox') ? 'nextTurn' : hasRoute('live') ? 'open' : 'paste' }
+  return { reports, receives: reports.kind === 'approval' || open === 'paste' ? 'paste' : hasRoute('mailbox') ? 'nextTurn' : hasRoute('live') ? 'open' : 'paste' }
 }
 
 const agoWords = (s: Strings, ms: number): string => {
@@ -101,5 +105,5 @@ export const factsLine = ({ reports, receives }: AgentFacts, s: Strings, agent: 
     unchecked: agent === 'codex' ? s.settingsAgentApprovalUnknown : s.factUnchecked,
     notYet: s.factNotYet,
   }[reports.kind]
-  return receives === null ? first : `${first} · ${{ now: s.factNow, nextTurn: s.factNextTurn, open: s.factOpen, paste: s.factPaste }[receives]}`
+  return receives === null ? first : `${first} · ${{ now: s.factNow, soon: s.factSoon, nextTurn: s.factNextTurn, open: s.factOpen, paste: s.factPaste }[receives]}`
 }

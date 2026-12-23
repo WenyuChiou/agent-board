@@ -826,21 +826,36 @@ test('Settings and doctor give the same two facts for every AI from one home (#2
   } finally { await later.close() }
 })
 
-test('Settings and doctor say an answer goes through right away while a connection is live, and no longer once it ends (#2684)', { timeout: 30_000 }, async () => {
+test('Settings and doctor say how an answer reaches the open conversations, as their cards do, and no longer once they end (#2684)', { timeout: 60_000 }, async () => {
   const f = fixture()
   claudePlugin(f, { installed: true, enabled: true })
-  const updated = Date.now()
-  writeFileSync(f.progress, `# Progress\n\n## Synthetic project\n<!-- auto session=a1b2c3d4 agent=claude state=waiting updated=${new Date(updated).toISOString()} -->\n### Synthetic work\n- [ ] Waiting for the next instruction\n<!-- /auto session=a1b2c3d4 -->\n`)
+  f.local('--codex-setup', '--agent', 'opencode', '--apply')
+  const updated = Date.now(), resume = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
+  const write = state => writeFileSync(f.progress, `# Progress\n\n## Synthetic project\n<!-- auto session=a1b2c3d4 agent=claude state=${state} updated=${new Date(updated).toISOString()} -->\n### Synthetic work\n- [ ] Waiting for the next instruction\n<!-- /auto session=a1b2c3d4 -->\n<!-- auto session=b2c3d4e5 agent=opencode resume=${resume} state=waiting updated=${new Date(updated).toISOString()} -->\n### Other work\n- [ ] Waiting for the next instruction\n<!-- /auto session=b2c3d4e5 -->\n`)
+  write('waiting')
   const board = await f.start()
   try {
-    const both = async () => [(await settingsFacts(board)).get('claude'), doctorFacts(f).get('claude')]
-    const registered = await board.call('POST', '/api/messages/register', { agent: 'claude', session: 'a1b2c3d4', surface: 'Claude Code', turn: 'session', scope: 'session' })
-    assert.equal(registered.status, 200, registered.text)
-    const reports = { kind: 'yes', at: updated }
-    assert.deepEqual(await both(), [{ reports, receives: 'now' }, { reports, receives: 'now' }])
-    const { id, secret } = registered.json()
-    const ended = await board.call('POST', '/api/messages/disconnect', { connection: id, secret, turn: 'session' })
-    assert.equal(ended.status, 200, ended.text)
-    assert.deepEqual(await both(), [{ reports, receives: 'open' }, { reports, receives: 'open' }])
+    // What both say: the same fact, or the test fails.
+    const both = async agent => {
+      const [settings, doctor] = [(await settingsFacts(board)).get(agent), doctorFacts(f).get(agent)]
+      assert.deepEqual(settings, doctor)
+      assert.deepEqual(settings.reports, { kind: 'yes', at: updated })
+      return settings.receives
+    }
+    const post = async (path, body) => {
+      const answer = await board.call('POST', path, body)
+      assert.equal(answer.status, 200, answer.text)
+      return answer.json()
+    }
+    const { id, secret } = await post('/api/messages/register', { agent: 'claude', session: 'a1b2c3d4', surface: 'Claude Code', turn: 'session', scope: 'session' })
+    assert.equal(await both('claude'), 'now')
+    write('working')
+    assert.equal(await both('claude'), 'soon')
+    await post('/api/messages/disconnect', { connection: id, secret, turn: 'session' })
+    assert.equal(await both('claude'), 'open')
+    assert.equal(await both('opencode'), 'nextTurn')
+    // Its only open conversation runs where the board cannot send.
+    await post('/api/messages/mailbox-turn', { agent: 'opencode', session: resume, surface: 'unknown' })
+    assert.equal(await both('opencode'), 'paste')
   } finally { await board.close() }
 })

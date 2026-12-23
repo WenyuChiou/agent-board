@@ -391,10 +391,11 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     for (const agent of [...setupAgents, ...retiredAgents.filter(one => checked.has(one)), ...(hasClaude ? ['claude'] : [])]) {
       const isSetUp = agent === 'claude' || checked.has(agent)
       // Claude Code's plugin and a retired agent's old hooks have no setup check.
-      const found = retiredAgents.includes(agent) || agent === 'claude' ? { isBroken: checked.get(agent)?.isBroken === true, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
+      const found = retiredAgents.some(one => one === agent) || agent === 'claude' ? { isBroken: checked.get(agent)?.isBroken === true, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
       const facts = agentFacts({ agent, isSetUp, ...found, blocks, log: hookLog, routes: RECEIVER_ROUTES, now: c.now })
-      // Only the running page knows its live connections.
-      if (isSetUp && page?.[agent]?.receives === 'now') facts.receives = 'now'
+      // Only the running page knows the open conversations.
+      const open = page?.[agent]?.receives
+      if (isSetUp && (open === 'now' || open === 'soon' || open === 'paste' && facts.receives !== null)) facts.receives = open
       checks.push({ check: 'ai', status: 'ok', agent, facts, isShown: isSetUp })
     }
   } catch { checks.push({ check: 'ai', status: 'unavailable', code: 'CHECK_UNAVAILABLE', breaks: d.unavailable[0], fix: d.unavailable[1] }) }
