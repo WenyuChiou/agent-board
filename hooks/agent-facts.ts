@@ -34,8 +34,9 @@ const unsaved = new Set(['REPORTER_FAILED', 'REPORTER_TIMEOUT', 'REPORTER_INTERR
 // How long an event may be in the queue while the job its hook started still tries to save it (about eight seconds).
 const QUEUED_RETRY_MS = 60_000
 
-// The newest report that was not saved, or is still in the queue, after the last one that is on the board. Beside a card that names
-// whole seconds, one of the same second is that card's own report.
+// The newest report that was not saved, or is still in the queue, after the last one that is on the board. A saved event's card holds
+// that event's time, cut to the second for some AIs, or the later time it had before: so times are compared by the second, and an
+// event of the last saved report's own second is taken for saved.
 const unsavedReportAt = ({ agent, log, queued, now }: FactsInput, updated: number): number | undefined => {
   const own = log.split(/\r?\n/).flatMap(line => {
     const match = hookLine.exec(line)
@@ -44,7 +45,7 @@ const unsavedReportAt = ({ agent, log, queued, now }: FactsInput, updated: numbe
   const lost = own.flatMap(([, time = '', , event = '', code = ''], index) =>
     waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time) || own[index + 1]?.[4] === 'REPORTER_QUEUED' ? [] : [Date.parse(time)])
   const kept = queued.flatMap(one => one.agent === agent && now - one.at > QUEUED_RETRY_MS ? [one.at] : [])
-  const isAfter = (at: number): boolean => (updated % 1000 === 0 ? at - at % 1000 : at) > updated
+  const isAfter = (at: number): boolean => Math.floor(at / 1000) > Math.floor(updated / 1000)
   return [...lost, ...kept].filter(isAfter).sort((a, b) => b - a)[0]
 }
 

@@ -6658,7 +6658,7 @@ export const LINES = [
 "  });",
 "  const lost = own.flatMap(([, time = \"\", , event = \"\", code = \"\"], index) => waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time) || own[index + 1]?.[4] === \"REPORTER_QUEUED\" ? [] : [Date.parse(time)]);",
 "  const kept = queued.flatMap((one) => one.agent === agent && now - one.at > QUEUED_RETRY_MS ? [one.at] : []);",
-"  const isAfter = (at) => (updated % 1000 === 0 ? at - at % 1000 : at) > updated;",
+"  const isAfter = (at) => Math.floor(at / 1000) > Math.floor(updated / 1000);",
 "  return [...lost, ...kept].filter(isAfter).sort((a, b) => b - a)[0];",
 "};",
 "var isDamagedRecord = (text) => {",
