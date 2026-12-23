@@ -13,18 +13,18 @@ import { questionFilesLockPath } from './question-prune'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
 import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
+import type { SetupInspection } from './codex-local'
 
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
 type ReadTrust = (deadline: number) => Promise<boolean | 'unknown'>
-type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }
 export type Context = {
   home: string; data: string; progress: string; claude: string; now: number; words: Strings
   // readLinked: like read, but a link to a regular file is followed (a dotfiles-managed Claude Code file).
   fs: { read: (file: string) => string | null; readLinked?: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
   owner: (pid: number) => 'alive' | 'dead' | 'unknown'
   connected: () => string[]
-  setup: (agent: string, connector: boolean) => Promise<Setup>
+  setup: (agent: string, connector: boolean) => Promise<SetupInspection>
   trust: ReadTrust
   trustMs?: number
   // older: a page of this board that names no version, so a release from before pages named theirs started it.
@@ -165,7 +165,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string; event?: string }>()
   const isRecent = (at: string): boolean => isRecentHook(c.now, at)
   let hookLog = ''
-  const checked = new Map<string, { isManaged?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
+  const checked = new Map<string, { isManaged?: boolean; isBlocked?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
   let isLogRead = false
   await group('hooks', add => {
     const log = fs.read(join(c.home, '.agent-board', 'hook-errors.log')) ?? ''
@@ -228,11 +228,11 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
         if (text === null && !connected.includes(agent)) continue
         checked.set(agent, { isBroken: text !== null && isDamagedRecord(text), installed: null, trust: agent === 'codex' ? 'unknown' : undefined })
         // Setup reads every agent's record, so it names a record it refuses before the files list below is looked at.
-        const { installed, hermesTrust, codexTrust } = await c.setup(agent, text === null)
+        const { installed, isBlocked, hermesTrust, codexTrust } = await c.setup(agent, text === null)
         if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
         const trust = agent === 'codex' && installed ? codexTrust === true || await readTrust(c.trust, c.trustMs) : hermesTrust
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
-        checked.set(agent, { isManaged: text === null, isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
+        checked.set(agent, { isManaged: text === null, isBlocked, isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
         const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
         if (installed === false) add(data, d.setup, 'SETUP_INCOMPLETE', detail)
@@ -391,7 +391,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     for (const agent of [...setupAgents, ...retiredAgents.filter(one => checked.has(one)), ...(hasClaude ? ['claude'] : [])]) {
       const isSetUp = agent === 'claude' || checked.has(agent)
       // Claude Code's plugin and a retired agent's old hooks have no setup check.
-      const found = retiredAgents.includes(agent) || agent === 'claude' ? { isBroken: false, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
+      const found = retiredAgents.includes(agent) || agent === 'claude' ? { isBroken: checked.get(agent)?.isBroken === true, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
       const facts = agentFacts({ agent, isSetUp, ...found, blocks, log: hookLog, routes: RECEIVER_ROUTES, now: c.now })
       // Only the running page knows its live connections.
       if (isSetUp && page?.[agent]?.receives === 'now') facts.receives = 'now'

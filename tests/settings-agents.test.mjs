@@ -163,7 +163,7 @@ test('Settings agent states and buttons come from the two facts in all three lan
     const state = (facts, isSetUp, isFound) => settingsAgentState(facts, isSetUp, isFound, words, 'codex', 0)
     assert.deepEqual(state(of('approval'), true, true), { state: `${words.settingsAgentApproval} · ${words.factPaste}`, button: 'setup' })
     assert.deepEqual(state(of('notYet'), true, false), { state: `${words.factNotYet} · ${words.factPaste}`, button: 'remove' })
-    assert.deepEqual(state(of('stopped', 'nextTurn'), true, true), { state: `${words.factStopped} · ${words.factNextTurn}`, button: 'remove' })
+    assert.deepEqual(state({ reports: { kind: 'stopped', at: -5 * 60_000 }, receives: 'nextTurn' }, true, true), { state: `${words.factStopped(words.doctor.plain.ago.minutes(5))} · ${words.factNextTurn}`, button: 'remove' })
     assert.deepEqual(state(of('setupAgain', null), true, true), { state: words.factSetupAgain, button: 'setup' })
     assert.deepEqual(state(of('needsRepair', null), true, true), { state: words.factRepair, button: 'remove' })
     assert.deepEqual(state(of('notSetUp', null), false, true), { state: words.settingsAgentNotSetUp, button: 'setup' })
@@ -781,27 +781,66 @@ test('a held settings lock names its full path on the local page and only its fi
   } finally { await Promise.all([board.close(), lanBoard.close()]) }
 })
 
+const doctorFacts = f => {
+  // Doctor exits 1 where one of its other checks finds something.
+  const result = spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data, '--progress-file', f.progress, '--lang', 'en'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+  return new Map(JSON.parse(result.stdout).checks.filter(check => check.check === 'ai').map(check => [check.agent, check.facts]))
+}
+const settingsFacts = async board => new Map((await board.call('GET', '/api/agents')).json().rows.map(row => [row.agent, row.facts]))
+
 test('Settings and doctor give the same two facts for every AI from one home (#2684)', { timeout: 30_000 }, async () => {
   const f = fixture()
   setupPrograms(f.root, f.env, ['codex'])
-  for (const agent of ['codex', 'opencode', 'muse']) f.local('--codex-setup', '--agent', agent, '--apply')
+  for (const agent of ['codex', 'opencode', 'muse', 'cursor']) f.local('--codex-setup', '--agent', agent, '--apply')
   claudePlugin(f, { installed: true, enabled: true })
-  writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode') + block('cursor', 'b2c3d4e5'))
-  writeFileSync(join(f.data, 'hook-errors.log'), `${new Date().toISOString()} muse REPORTER_FAILED LOCK_BUSY\n`)
-  // Doctor exits 1 here for the failed save.
-  const doctorFacts = () => {
-    const result = spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data, '--progress-file', f.progress, '--lang', 'en'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
-    return new Map(JSON.parse(result.stdout).checks.filter(check => check.check === 'ai').map(check => [check.agent, check.facts]))
-  }
+  writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode') + block('grok', 'b2c3d4e5'))
+  const failedAt = new Date().toISOString()
+  writeFileSync(join(f.data, 'hook-errors.log'), `${failedAt} muse REPORTER_FAILED LOCK_BUSY\n`)
+  // Setup would refuse this one.
+  writeFileSync(join(f.home, '.cursor', 'hooks.json'), '{broken')
   const board = await f.start()
   try {
-    const rows = (await board.call('GET', '/api/agents')).json().rows
+    const { rows } = (await board.call('GET', '/api/agents')).json()
     const alone = new Map(rows.map(row => [row.agent, row.facts]))
-    assert.equal(alone.get('muse').reports.kind, 'stopped')
+    assert.deepEqual(alone.get('muse').reports, { kind: 'stopped', at: Date.parse(failedAt) })
     assert.equal(alone.get('codex').reports.kind, 'approval')
     assert.equal(alone.get('opencode').reports.kind, 'yes')
-    assert.deepEqual(alone.get('cursor'), { reports: { kind: 'notSetUp' }, receives: null })
+    assert.deepEqual(alone.get('grok'), { reports: { kind: 'notSetUp' }, receives: null })
     assert.deepEqual(alone.get('claude'), { reports: { kind: 'notYet' }, receives: 'open' })
-    assert.deepEqual(doctorFacts(), alone)
+    const cursor = rows.find(row => row.agent === 'cursor')
+    assert.deepEqual([cursor.state, cursor.button, cursor.note], [EN.factRepair, 'remove', EN.setupErrorConflict('Cursor')])
+    assert.deepEqual(doctorFacts(f), alone)
+    // Without progress.md the hooks are as they were: the next report makes the file again.
+    renameSync(f.progress, `${f.progress}.away`)
+    assert.equal(doctorFacts(f).get('opencode').reports.kind, 'notYet')
+    assert.equal((await settingsFacts(board)).get('opencode').reports.kind, 'notYet')
+  } finally { await board.close() }
+  // An earlier release's Gemini CLI left a record nobody can read: it needs repair, and setup cannot check any other AI beside it.
+  writeFileSync(join(f.data, 'install-gemini.json'), '{bad')
+  const later = await f.start()
+  try {
+    const beside = await settingsFacts(later)
+    assert.deepEqual(beside.get('gemini'), { reports: { kind: 'needsRepair' }, receives: null })
+    assert.equal(beside.get('muse').reports.kind, 'unchecked')
+    assert.deepEqual(doctorFacts(f), beside)
+  } finally { await later.close() }
+})
+
+test('Settings and doctor say an answer goes through right away while a connection is live, and no longer once it ends (#2684)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  claudePlugin(f, { installed: true, enabled: true })
+  const updated = Date.now()
+  writeFileSync(f.progress, `# Progress\n\n## Synthetic project\n<!-- auto session=a1b2c3d4 agent=claude state=waiting updated=${new Date(updated).toISOString()} -->\n### Synthetic work\n- [ ] Waiting for the next instruction\n<!-- /auto session=a1b2c3d4 -->\n`)
+  const board = await f.start()
+  try {
+    const both = async () => [(await settingsFacts(board)).get('claude'), doctorFacts(f).get('claude')]
+    const registered = await board.call('POST', '/api/messages/register', { agent: 'claude', session: 'a1b2c3d4', surface: 'Claude Code', turn: 'session', scope: 'session' })
+    assert.equal(registered.status, 200, registered.text)
+    const reports = { kind: 'yes', at: updated }
+    assert.deepEqual(await both(), [{ reports, receives: 'now' }, { reports, receives: 'now' }])
+    const { id, secret } = registered.json()
+    const ended = await board.call('POST', '/api/messages/disconnect', { connection: id, secret, turn: 'session' })
+    assert.equal(ended.status, 200, ended.text)
+    assert.deepEqual(await both(), [{ reports, receives: 'open' }, { reports, receives: 'open' }])
   } finally { await board.close() }
 })

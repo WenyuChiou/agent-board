@@ -1076,7 +1076,7 @@ export const ZH_TW = {
   settingsAgentNotInstalled: '沒有安裝',
   factNotYet: '還沒回報，開一個新的工作階段就會開始',
   factYes: (ago: string): string => `上次回報：${ago}`,
-  factStopped: '上一次回報沒存成',
+  factStopped: (ago: string): string => `有一次回報沒存成：${ago}`,
   factRepair: '需要修復',
   factSetupAgain: '要再接一次：它的 hook 檔案不是現在這一版',
   factApproval: (name: string): string => `等你在 ${name} 核准`,

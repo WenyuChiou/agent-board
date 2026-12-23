@@ -5,15 +5,16 @@ import type { Connection, ReceiverRoutes, RowState } from './messaging'
 
 // Two facts about each AI, for its Settings row and for doctor (#2684): does it report now, and can an answer pressed on
 // the page reach it. Both are decided here, from what the caller read: no file is opened and no clock is asked.
-export type Reports = { kind: 'notSetUp' | 'needsRepair' | 'setupAgain' | 'approval' | 'unchecked' | 'stopped' | 'notYet' } | { kind: 'yes'; at: number }
+export type Reports = { kind: 'notSetUp' | 'needsRepair' | 'setupAgain' | 'approval' | 'unchecked' | 'notYet' } | { kind: 'yes' | 'stopped'; at: number }
 export type Receives = 'now' | 'nextTurn' | 'open' | 'paste' | null
 export type AgentFacts = { reports: Reports; receives: Receives }
 // What the page's own cards read to offer Send: the board server holds it; a command with no server has none.
 export type FactsLink = { connections: readonly Connection[]; mailboxes: readonly Connection[]; stateOfSession: (agent: string, session: string) => RowState | undefined; sidecar?: boolean; holds?: readonly string[] }
 // installed: setup's own check of the files: true, false when a setup would change one (missing, or from another version), null
-// when it could not be made. isManaged: Claude Code's plugin set it up and keeps it, so Settings cannot set it up again.
+// when it could not be made. isBlocked: that setup would refuse, over a file it cannot read or that is not its own any more.
+// isManaged: Claude Code's plugin set it up and keeps it, so Settings cannot set it up again.
 export type FactsInput = {
-  agent: string; isSetUp: boolean; isManaged?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined
+  agent: string; isSetUp: boolean; isManaged?: boolean; isBlocked?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined
   blocks: readonly Pick<BlockSpan, 'agent' | 'updated'>[]; log: string; routes: readonly ReceiverRoutes[]; link?: FactsLink; now: number
 }
 
@@ -29,16 +30,18 @@ const unsaved = new Set(['REPORTER_FAILED', 'REPORTER_TIMEOUT', 'REPORTER_INTERR
 // An event kept in the queue is saved later under the time its hook started, a little before its failure line.
 const QUEUED_GRACE_MS = 60_000
 
-const hasUnsavedReport = (log: string, agent: string, updated: number, now: number): boolean => {
+// The newest save that failed after the last one that is on the board.
+const unsavedReportAt = (log: string, agent: string, updated: number, now: number): number | undefined => {
   const own = log.split(/\r?\n/).flatMap(line => {
     const match = hookLine.exec(line)
     return match?.[2] === agent ? [match] : []
   })
-  return own.some((match, index) => {
+  return own.flatMap((match, index) => {
     const [, time = '', , event = '', code = ''] = match
-    if (waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time)) return false
-    return Date.parse(time) - updated > (own[index + 1]?.[4] === 'REPORTER_QUEUED' ? QUEUED_GRACE_MS : 0)
-  })
+    if (waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time)) return []
+    const at = Date.parse(time)
+    return at - updated > (own[index + 1]?.[4] === 'REPORTER_QUEUED' ? QUEUED_GRACE_MS : 0) ? [at] : []
+  }).sort((a, b) => b - a)[0]
 }
 
 export const isDamagedRecord = (text: string): boolean => {
@@ -50,12 +53,13 @@ export const isDamagedRecord = (text: string): boolean => {
 
 const reportsOf = (o: FactsInput): Reports => {
   if (!o.isSetUp) return { kind: 'notSetUp' }
-  if (o.isBroken || o.installed === false && o.isManaged === true) return { kind: 'needsRepair' }
+  if (o.isBroken || o.isBlocked === true || o.installed === false && o.isManaged === true) return { kind: 'needsRepair' }
   if (o.installed === false) return { kind: 'setupAgain' }
   if (o.trust === false) return { kind: 'approval' }
   if (o.trust === 'unknown' || o.installed === null) return { kind: 'unchecked' }
   const updated = Math.max(-Infinity, ...o.blocks.flatMap(one => (one.agent || 'claude') === o.agent && Number.isFinite(one.updated) ? [one.updated] : []))
-  if (hasUnsavedReport(o.log, o.agent, updated, o.now)) return { kind: 'stopped' }
+  const unsavedAt = unsavedReportAt(o.log, o.agent, updated, o.now)
+  if (unsavedAt !== undefined) return { kind: 'stopped', at: unsavedAt }
   return Number.isFinite(updated) ? { kind: 'yes', at: updated } : { kind: 'notYet' }
 }
 
@@ -89,13 +93,12 @@ const agoWords = (s: Strings, ms: number): string => {
 }
 
 export const factsLine = ({ reports, receives }: AgentFacts, s: Strings, agent: string, now: number): string => {
-  const first = reports.kind === 'yes' ? s.factYes(agoWords(s, now - reports.at)) : {
+  const first = 'at' in reports ? s[reports.kind === 'yes' ? 'factYes' : 'factStopped'](agoWords(s, now - reports.at)) : {
     notSetUp: s.settingsAgentNotSetUp,
     needsRepair: s.factRepair,
     setupAgain: s.factSetupAgain,
     approval: agent === 'codex' ? s.settingsAgentApproval : s.factApproval((s.agentNames as Record<string, string>)[agent] ?? agent),
     unchecked: agent === 'codex' ? s.settingsAgentApprovalUnknown : s.factUnchecked,
-    stopped: s.factStopped,
     notYet: s.factNotYet,
   }[reports.kind]
   return receives === null ? first : `${first} · ${{ now: s.factNow, nextTurn: s.factNextTurn, open: s.factOpen, paste: s.factPaste }[receives]}`

@@ -9,6 +9,7 @@
 // "down x"` plays keys without a terminal and prints the board after them, for tests and checks.
 import type { ChildProcess } from 'node:child_process'
 import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
+import type { SetupInspection } from './codex-local'
 import { codexTrustFromToml } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
@@ -4701,7 +4702,7 @@ const doctor = async (): Promise<void> => {
       return connector.disabled ? [] : (connector.setup?.agents ?? []).filter(agent => agent.hook === 'configured').map(agent => agent.agent)
     },
     setup: async (agent, isConnector) => {
-      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' } | undefined
+      let result: SetupInspection | undefined
       await runCodexLocal([...setupArgs, '--agent', agent], path, s, undefined, {
         output: () => { throw new Error() },
         inspectSetup: value => { result = value },
@@ -4725,9 +4726,9 @@ const doctor = async (): Promise<void> => {
       const claude = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
       return hasBoardPlugin(claude) && !isBoardPluginDisabled(claude) && connector?.disabled !== true
     },
-    // The running page's rows, read as its ping is: from this board's address file, on loopback. Nothing is sent to an AI.
+    // The rows of the page that answered doctor's ping, on loopback and with that page's own token. Nothing is sent to an AI.
     boardFacts: async () => {
-      if ((await context.server()).state !== 'running' || answering === null) return null
+      if (answering === null) return null
       const res = await fetch(`http://127.0.0.1:${answering.port}/api/agents`, { headers: { 'x-board-token': tokenOf(answering.url) }, signal: AbortSignal.timeout(DOCTOR_PING_MS) })
       if (!res.ok) return null
       const { rows } = await res.json() as { rows: { agent: string; facts?: AgentFacts }[] }

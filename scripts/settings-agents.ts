@@ -14,7 +14,7 @@ import type { SettingsAgentRow } from '../hooks/settings-agents'
 import { findProgram } from './child-start.mjs'
 import { codexTrustFromToml, discoverCodexBinary } from './codex-host'
 import { homeShown, runCodexLocal, setupFailure } from './codex-local'
-import type { LocalPlan } from './codex-local'
+import type { LocalPlan, SetupInspection } from './codex-local'
 import { ConnectTransaction } from './connect-transaction'
 import { discoverSetupAgents, hasBoardPlugin, isBoardPluginDisabled, retiredAgents, setupAgents, setupRecordChanges } from './setup-discovery.mjs'
 
@@ -60,11 +60,11 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     if (result === undefined) throw new Error('UNKNOWN')
     return result as AgentPlan
   }
-  type Inspected = { installed: boolean | null; trust: boolean | 'unknown' | undefined }
+  type Inspected = { installed: boolean | null; isBlocked?: boolean; trust: boolean | 'unknown' | undefined }
   // Doctor's own reading of a set-up agent (scripts/doctor.ts): its files, and the approval they show. It starts no program.
   const inspect = async (agent: string, connector: ConnectTransaction['state'] | undefined): Promise<Inspected> => {
     try {
-      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' } | undefined
+      let result: SetupInspection | undefined
       const binary = flag('--codex-bin')
       await runCodexLocal([...context, '--codex-doctor', '--agent', agent, ...(binary === undefined ? [] : ['--codex-bin', binary])], o.progress, o.words(), undefined, {
         output: () => { throw new Error('UNKNOWN') },
@@ -72,7 +72,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
         connector,
       })
       if (result === undefined) throw new Error('UNKNOWN')
-      if (agent !== 'codex' || !result.installed) return { installed: result.installed, trust: result.hermesTrust }
+      if (agent !== 'codex' || !result.installed) return { installed: result.installed, isBlocked: result.isBlocked, trust: result.hermesTrust }
       if (result.codexTrust === true) return { installed: true, trust: true }
       const config = join(resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex'))), 'config.toml')
       return { installed: true, trust: existsSync(config) ? codexTrustFromToml(readFileSync(config, 'utf8')) : false }
@@ -163,6 +163,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const name = o.words().agentNames[agent] ?? agent
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? facts.reports.kind === 'needsRepair' ? o.words().localSummary.connectRepair : o.words().settingsAgentConnector(name)
+        : snapshot.inspected.get(agent)?.isBlocked === true ? setupFailure(new Error('INSTALL_CONFLICT'), agent, o.words()).message
         : isSetUp && (agent === 'claude' || setUp.size === 1) ? refusal(agent) : undefined
       return { agent, name, ...state, facts, ...(note === undefined ? {} : { note }) }
     })

@@ -1037,7 +1037,7 @@ export const EN: Strings = {
   settingsAgentNotInstalled: 'Not installed',
   factNotYet: 'No report yet, open a new session to start',
   factYes: (ago: string): string => `Last report ${ago}`,
-  factStopped: 'Its last report was not saved',
+  factStopped: (ago: string): string => `A report was not saved, ${ago}`,
   factRepair: 'Needs repair',
   factSetupAgain: 'Set it up again: its hook files are not the current ones',
   factApproval: (name: string): string => `Waiting for approval in ${name}`,

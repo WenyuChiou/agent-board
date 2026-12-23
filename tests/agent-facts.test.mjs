@@ -35,6 +35,8 @@ test('the first rule that holds names the reports: repair, set up again, approva
   // A setup would change its files: one is missing, or they are another version's. What Claude Code's plugin keeps cannot be set up from here.
   assert.equal(facts({ installed: false, trust: false, lines, log }).reports.kind, 'setupAgain')
   assert.equal(facts({ installed: false, isManaged: true, lines, log }).reports.kind, 'needsRepair')
+  // A setup that would refuse is no offer to set it up again.
+  assert.equal(facts({ installed: false, isBlocked: true, lines, log }).reports.kind, 'needsRepair')
   assert.equal(facts({ trust: false, lines, log }).reports.kind, 'approval')
   assert.equal(facts({ trust: 'unknown', lines, log }).reports.kind, 'unchecked')
   assert.equal(facts({ installed: null, lines, log }).reports.kind, 'unchecked')
@@ -56,7 +58,7 @@ test('only a failed save of a report, later than the newest block and recent, st
     'cursor HOOK_RECOVERY_NEEDED', 'cursor REPORTER_QUEUED', 'cursor CLEANUP_FAILED', 'cursor Stop PENDING_DROPPED_OVERDUE', 'cursor HOOK_WRITE_FAILED', 'codex REPORTER_FAILED LOCK_BUSY']) assert.equal(kind(failed(10, rest)), 'yes', rest)
   assert.equal(kind(failed(40)), 'yes', 'earlier than the newest block')
   assert.equal(facts({ lines: [...lines, ...block('cursor', 1, 'b2c3d4e5')], log: failed(10) }).reports.kind, 'yes', 'the next saved report')
-  assert.equal(facts({ log: failed(10) }).reports.kind, 'stopped', 'no block at all')
+  assert.deepEqual(facts({ log: `${failed(20)}\n${failed(10)}\n${failed(15)}` }).reports, { kind: 'stopped', at: Date.parse(at(10)) }, 'no block at all: the newest failure is the one named')
   assert.equal(facts({ log: failed(25 * 60) }).reports.kind, 'notYet', 'older than doctor calls recent')
 })
 
@@ -88,7 +90,7 @@ test('a live connection reads right away; else a mailbox at its next turn; else 
 })
 
 test('the three languages carry the same facts (#2684)', () => {
-  const cases = [{ reports: { kind: 'notSetUp' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped' }, receives: 'nextTurn' },
+  const cases = [{ reports: { kind: 'notSetUp' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped', at: now - 3 * 3_600_000 }, receives: 'nextTurn' },
     { reports: { kind: 'notYet' }, receives: 'open' }, { reports: { kind: 'approval' }, receives: 'paste' },
     { reports: { kind: 'needsRepair' }, receives: null }, { reports: { kind: 'setupAgain' }, receives: null }, { reports: { kind: 'unchecked' }, receives: null }]
   for (const words of [EN, ZH_TW, ZH_CN]) {
@@ -98,6 +100,6 @@ test('the three languages carry the same facts (#2684)', () => {
     assert.ok(lines[1].includes(words.doctor.plain.ago.minutes(5)))
   }
   assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Last report 5 minutes ago · Answers: right away')
-  assert.equal(factsLine(cases[2], EN, 'cursor', now), 'Its last report was not saved · Answers: at its next turn')
+  assert.equal(factsLine(cases[2], EN, 'cursor', now), 'A report was not saved, 3 hours ago · Answers: at its next turn')
   assert.equal(factsLine(cases[4], EN, 'codex', now), `${EN.settingsAgentApproval} · Answers: only by pasting`)
 })

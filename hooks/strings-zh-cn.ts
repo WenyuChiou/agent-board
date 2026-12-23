@@ -1029,7 +1029,7 @@ export const ZH_CN: Strings = {
   settingsAgentNotInstalled: '没有安装',
   factNotYet: '还没上报，开一个新的会话就会开始',
   factYes: (ago: string): string => `上次上报：${ago}`,
-  factStopped: '上一次上报没存成',
+  factStopped: (ago: string): string => `有一次上报没存成：${ago}`,
   factRepair: '需要修复',
   factSetupAgain: '要再接入一次：它的 hook 文件不是现在这一版',
   factApproval: (name: string): string => `等你在 ${name} 批准`,

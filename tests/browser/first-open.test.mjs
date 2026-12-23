@@ -35,7 +35,7 @@ const opened = async (options, run) => {
   try {
     const page = await browser.newPage({ viewport: { width, height } })
     if (isTimed) await page.clock.install({ time: NOW })
-    const factsOf = agent => agentFacts({ agent, isSetUp: joined.has(agent), isBroken: false, installed: true, trust: !waiting.has(agent), blocks: [], log: '', routes: RECEIVER_ROUTES, now: NOW })
+    const factsOf = agent => agentFacts({ agent, isSetUp: joined.has(agent), isBroken: false, installed: true, trust: !waiting.has(agent), blocks: [], log: board.log ?? '', routes: RECEIVER_ROUTES, now: NOW })
     const agentRow = agent => ({ agent, name: s.agentNames[agent], ...settingsAgentState(factsOf(agent), joined.has(agent), found.includes(agent), s, agent, NOW), facts: factsOf(agent), ...(notes.has(agent) ? { note: notes.get(agent) } : {}) })
     await page.route('**/*', async route => {
       const request = route.request()
@@ -339,6 +339,24 @@ test('a look while Settings is open leaves the same rows and the keyboard where 
     await page.waitForTimeout(200)
     assert.equal(await focused(), s.settingsClose)
     assert.deepEqual(asked, ['opencode', 'cursor'], 'one setup at a time: OpenCode has no question yet')
+  })
+})
+
+test('a row whose time moves on shows the new one and leaves the keyboard on its button (#2684)', { timeout: 60_000 }, async () => {
+  await opened({ connected: ['cursor'], found: ['opencode'] }, async ({ page, s, row, press, comeBack, focused, board }) => {
+    const { minutes } = s.doctor.plain.ago
+    const failed = async ago => {
+      board.log = `${new Date(NOW - ago * 60_000).toISOString()} cursor REPORTER_FAILED LOCK_BUSY`
+      const looked = page.waitForResponse('**/api/agents')
+      await comeBack()
+      await looked
+      await row('cursor').getByText(s.factStopped(minutes(ago))).waitFor()
+    }
+    await failed(30)
+    await press('opencode').focus()
+    const name = await focused()
+    await failed(5)
+    assert.equal(await focused(), name)
   })
 })
 
