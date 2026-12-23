@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3]
+        copy: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 14
     steps:
@@ -23,5 +23,5 @@ jobs:
       - name: The page ended round after round, and what its lock looks like
         shell: bash
         env:
-          PROOF_ROUNDS: 400
+          PROOF_ROUNDS: 2000
         run: node --test --test-name-pattern="killing the page mid-flush" tests/board.test.mjs | grep -E "PROOF|^(not )?ok|error:" | head -80

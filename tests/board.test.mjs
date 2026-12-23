@@ -2426,6 +2426,9 @@ ${BOARD_SCRIPT}`, (_dir, path) => writeFileSync(path + '.hold-captures', ''))
 // Linux-only: kill/restart timing is racy on Windows file locks.
 test('killing the page mid-flush and restarting it re-queues the missing captures from the ledger', { timeout: 780_000, skip: process.platform !== 'linux' && 'kill/restart timing is racy on Windows file locks (#921 T6)' }, async () => {
   const seen = {}
+  const slow = []
+  let state0 = ''
+  const until = Date.now() + 11 * 60_000
   for (let round = 1; round <= Number(process.env.PROOF_ROUNDS ?? 1); round++) {
   const dir = mkdtempSync(join(tmpdir(), 'board-921-t6-'))
   const path = join(dir, 'progress.md')
@@ -2474,6 +2477,7 @@ test('killing the page mid-flush and restarting it re-queues the missing capture
     try {
       const reply = await first.call('GET', '/api/board')
       assert.equal(reply.status, 200, reply.body)
+      await delay(round % 24)
       // Kill it mid-flush: the drain needs ~100 ticks, so only a few captures
       // have landed this soon after the first view.
       first.child.kill()
@@ -2482,9 +2486,13 @@ test('killing the page mid-flush and restarting it re-queues the missing capture
       const locks = readdirSync(dir).filter(name => name.includes('agent-board-lock'))
       const states = locks.map(name => { const text = readFileSync(join(dir, name), 'utf8'); return `${name}: ${text === '' ? 'EMPTY' : 'whole'}` })
       const state = states.join(', ') || 'none'
+      state0 = state
+      if (Date.now() > until) break
       seen[state] = (seen[state] ?? 0) + 1
       if (round % 50 === 0) console.log(`PROOF round ${round} captures ${atKill} ${JSON.stringify(seen)}`)
-      if (!state.includes('EMPTY')) continue
+      if (state === 'none') continue
+      const text = readFileSync(join(dir, locks[0]), 'utf8')
+      globalThis.leftLock = `${state}, ${text.length} characters, pid is the ended page's: ${text.includes(`"pid":${first.child.pid},`)}`
     } finally {
       if (first.child.exitCode === null) first.child.kill()
     }
@@ -2503,7 +2511,9 @@ test('killing the page mid-flush and restarting it re-queues the missing capture
         if (first === 0 && captures() > before) first = Date.now() - from
         await delay(25)
       }
-      console.log(`PROOF EMPTY LOCK round ${round}: ${before} captures at the restart, the next one after ${first} ms, ${captures()} after ${Date.now() - from} ms`)
+      const took = Date.now() - from
+      slow.push(first)
+      if (first === 0 || first > 1500 || captures() < 500 || state0.includes('EMPTY')) console.log(`PROOF LEFT LOCK round ${round} (${globalThis.leftLock}): ${before} captures at the restart, the next one after ${first} ms, ${captures()} after ${took} ms; page said: ${second.stderr().slice(0, 600)}`)
     } finally {
       await second.call('POST', '/api/close', {}).catch(() => undefined)
       await Promise.race([second.exited, delay(5000)])
@@ -2513,7 +2523,7 @@ test('killing the page mid-flush and restarting it re-queues the missing capture
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
   }
-  console.log(`PROOF END ${JSON.stringify(seen)}`)
+  console.log(`PROOF END ${JSON.stringify(seen)}; restarts with a lock left: ${slow.length}, first capture after (ms) ${[...slow].sort((a, b) => a - b).filter((_, i, all) => i % Math.max(1, Math.floor(all.length / 12)) === 0 || i === all.length - 1).join(' ')}`)
 })
 
 // #921: a resolved capture is written synchronously inside the resolving view,
