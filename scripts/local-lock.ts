@@ -40,8 +40,7 @@ export const pause = (ms: number): void => { Atomics.wait(new Int32Array(new Sha
 
 // Until its record is in, a new lock is an empty file, which another program may take back once it is old enough: this one
 // may have been stopped that long. A stat only, so no other program that has the file open can make it fail.
-const isStillAt = (file: string, fd: number): boolean => {
-  const own = fstatSync(fd, { bigint: true })
+const isStillAt = (file: string, own: { dev: bigint; ino: bigint }): boolean => {
   try {
     const current = lstatSync(file, { bigint: true })
     return current.dev === own.dev && current.ino === own.ino
@@ -69,8 +68,8 @@ const claimWhole = (file: string, busy?: (code: string) => void): Claim | null |
       identity = fstatSync(fd)
     } finally { closeSync(fd) }
     try { linkSync(own, file) } catch (error) {
-      // A network disk can lose the answer to a link it made: the file then has two names, and this program has the lock.
-      if (lstatSync(own).nlink < 2) throw error
+      // A network disk can lose the answer to a link it made: the lock is then this very file, and this program has it.
+      if (!isStillAt(file, lstatSync(own, { bigint: true }))) throw error
     }
     return { fd: null, text, device: identity.dev, inode: identity.ino }
   } catch (error) {
@@ -99,7 +98,7 @@ const claim = (file: string, busy?: (code: string) => void, isWhole = false): Cl
   try {
     writeFileSync(fd, text)
     identity = fstatSync(fd)
-    if (isStillAt(file, fd)) return { fd, text, device: identity.dev, inode: identity.ino }
+    if (isStillAt(file, fstatSync(fd, { bigint: true }))) return { fd, text, device: identity.dev, inode: identity.ino }
   } catch (error) {
     // A failed first write can still identify its descriptor; when fstat itself
     // fails, a complete random ownership token can identify the created file.
