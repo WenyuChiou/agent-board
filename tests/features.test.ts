@@ -1351,6 +1351,8 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['10:30 分享還是 11:00？', ['10:30 分享', '11:00']],
     ['10:30 天氣好還是 11:00？', ['10:30 天氣好', '11:00']],
     ['10:30 週會還是下午？', ['10:30 週會', '下午']],
+    ['10:30 分享還是 11 點？', ['10:30 分享', '11 點']],
+    ['10:30 個人會議還是 11:00？', ['10:30 個人會議', '11:00']],
     // One time alone is not cut either.
     ['10:30 or later?', ['10:30', 'later']],
     // A range or a bound gives no buttons, so a button never drops it (#1640).
@@ -1367,6 +1369,9 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['Plan 2:30 days or 60 days?', ['30 days', '60 days']],
     ['Retry delay 2:30s or 60s?', ['30s', '60s']],
     ['Size 1:30MiB or 60MiB?', ['30MiB', '60MiB']],
+    ['選項 2:30 次要還是 60 次要？', ['30 次要', '60 次要']],
+    ['方案 1:12 月底還是 6 月底？', ['12 月底', '6 月底']],
+    ['方案 2:30 天還是 60 天？10:30 或 11:00 開始', ['30 天', '60 天']],
     ['選項 2:30 天試用還是 60 天試用？', ['30 天試用', '60 天試用']],
     ['選項 2:30 天內還是 60 天內？', ['30 天內', '60 天內']],
     // Another number with a colon elsewhere in the words changes nothing.

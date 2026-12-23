@@ -195,18 +195,27 @@ const lastOption = (text: string): string => {
 // (`Step 3: 5 or 7?`), one that makes no time (`Step 3:5 or 7?`), one with a unit after its number
 // (`Plan 2:30 days or 60 days?`) or a full-width one (`選項1：30 還是 60？`). Two numbers with a colon
 // right around the choice word (`16:9 or 4:3?`, `10：30 還是 11：00？`) are the choices themselves, and so
-// are the ones listed before them (`10：30、11：00 還是 12：00？`). A time after the choice word makes the
-// one before it a time too, whatever follows it (`10:30 分享還是 11:00？`), and a word that only opens
-// like a unit (`分享`, `週會`) is no unit.
+// are the ones listed before them (`10：30、11：00 還是 12：00？`).
 const TIME = /(?<!\d|\d[:：])(?:[01]?\d|2[0-3])(?::[0-5]\d){1,2}(?!\d|[:：]\d)/g
-const UNIT_NEXT = /^\s*(?:[%日個个秒]|分(?![享析類类組组開开])|天(?![氣气])|[週周月年](?![會会報报末底])|次(?!要)|元(?!件)|小時|小时|(?:ms|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]i?b)\b)/i
-const COLONED_PAIR = /(?<!\d|\d[:：])(?:\d+(?:[:：]\d+)+\s*[、,，]\s*){0,9}\d+(?:[:：]\d+)+\s*[,，]?\s*(?:還是|还是|或是?|\bor\b)\s*\d+(?:[:：]\d+)+/gi
-const TIME_LAST = /(?:還是|还是|或是?|\bor\b)\s*\d+(?:[:：]\d+)+/i
+const COLONED_PAIR = /(?<!\d|\d[:：])(?:\d+(?:[:：]\d+)+\s*[、,，]\s*){0,9}\d+(?:[:：]\d+)+\s*(?:[,，]\s*)?(?:還是|还是|或是?|\bor\b)\s*\d+(?:[:：]\d+)+/gi
+const UNIT_NEXT = /^\s*([%天日週周月年個个分秒次元]|小時|小时|(?:ms|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]i?b)\b)/i
+// Words that open with the same character as a unit (`分享`, `天氣`, `週會`).
+const UNIT_WORD = /^\s*(?:分[享析類类組组開开]|天[氣气]|[週周月年][會会報报末底]|次要|元件)/
+const LAST_NUMBER = /(?:還是|还是|或是?|\bor\b)\s*\d+([:：]\d)?\s*([^\s\d:：])?/i
+// Whether the number after the colon is an amount, so the colon closes a label. A time after the choice word says it is not
+// (`10:30 個人會議還是 11:00？`), the same unit there says it is (`選項 2:30 次要還是 60 次要？`), and else a word that only
+// opens like a unit is none (`10:30 週會還是下午？`). Only the words of the same sentence tell.
+const isLabelled = (after: string): boolean => {
+  const unit = UNIT_NEXT.exec(after)?.[1]
+  if (unit === undefined) return false
+  const last = LAST_NUMBER.exec(after.split(/[。！？!?；;\n]/)[0] ?? '')
+  if (last?.[1] !== undefined) return false
+  return last?.[2]?.toLowerCase() === unit[0]?.toLowerCase() || !UNIT_WORD.test(after)
+}
 const hideColons = (text: string): string => {
   const hidden = (part: string): string => part.replaceAll(':', '\uFDD0').replaceAll('：', '\uFDD1')
-  const areTimes = TIME_LAST.test(text)
   return text.replace(COLONED_PAIR, hidden)
-    .replace(TIME, (time, at: number) => !areTimes && UNIT_NEXT.test(text.slice(at + time.length, at + time.length + 12)) ? time : hidden(time))
+    .replace(TIME, (time, at: number) => isLabelled(text.slice(at + time.length, at + time.length + 200)) ? time : hidden(time))
 }
 const showColons = (text: string): string => text.replaceAll('\uFDD0', ':').replaceAll('\uFDD1', '：')
 const isColoned = (text: string): boolean => /^\d+(?:[\uFDD0\uFDD1]\d+)+$/.test(text)
