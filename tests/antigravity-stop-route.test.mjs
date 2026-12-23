@@ -43,6 +43,7 @@ const tsMod = await (async () => ({
 
 // The hold's loop with its clock and its board passed in (#2078): read through the module, so a missing export fails inside a test.
 const delivery = await importTs('../scripts/hook-delivery.ts')
+const claims = await importTs('../scripts/message-store-claim.ts')
 
 // The built board script, read once for the file: each fixture writes the same text into its own home (#2402).
 const boardScript = bundleFromDir(new URL('..', import.meta.url))
@@ -2875,3 +2876,159 @@ test('agy card goes back to nextTurn at once when the hold says it ended', () =>
   for (const id of [w.idOf('synthetic-hold-unknown'), 'not-a-mailbox', 7]) assert.equal(w.hub.holdEnd(id), false, String(id))
   assert.deepEqual(w.hub.snapshot(T + 200).holds, [w.idOf('synthetic-hold-b')])
 }))
+
+// A turn-end take with no board writes the store itself, and may wait longer for its claim than a turn-start hook's 120 ms,
+// up to its own time less the 600 ms kept to print the answer (#2128). The hook's clock is the test's
+// (tests/helpers/agy-store-clock.mjs): a claim takes exactly the milliseconds the test names, on any runner.
+const storeClock = (f, deadlineMs, jumps, extra = {}) => {
+  const at = Date.now()
+  const log = join(f.home, 'claim-log.txt')
+  writeFileSync(log, '')
+  return {
+    deadline: at + deadlineMs,
+    env: {
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import="${new URL('./helpers/agy-store-clock.mjs', import.meta.url).href}"`.trim(),
+      AGENT_BOARD_TEST_CLOCK_AT: String(at), AGENT_BOARD_TEST_CLAIM_JUMPS: jumps, AGENT_BOARD_TEST_CLAIM_LOG: log, ...extra,
+    },
+    // The status of the stored message as each of the hook's store claims began.
+    claims: () => readFileSync(log, 'utf8').split('\n').filter(Boolean),
+  }
+}
+// One StopWait with no board and an answer queued before the turn ended.
+const slowTake = async (f, deadlineMs, jumps, extra) => {
+  f.seed('msg-slow-claim', 'agy TUI', 'Blue after a slow claim')
+  const clock = storeClock(f, deadlineMs, jumps, extra)
+  const res = await f.spawnAsync('StopWait', {}, clock)
+  assert.equal(res.status, 0, res.stderr)
+  return { res, clock, out: JSON.parse(res.stdout.trim() || '{}') }
+}
+const assertHandedOver = (res, out) => {
+  assert.equal(out.decision, 'continue', res.stderr)
+  assert.match(out.reason, /Blue after a slow claim/)
+  assert.ok(!res.stderr.includes(tsMod.EN.localAgentMailboxDeferred), res.stderr)
+}
+const assertDeferred = (f, res, out, id = 'msg-slow-claim') => {
+  assert.deepEqual(out, {}, res.stderr)
+  assert.ok(res.stderr.includes(tsMod.EN.localAgentMailboxDeferred), res.stderr)
+  assert.equal(f.one(id).status, 'queued')
+}
+
+test('a turn-end take with no board hands over an answer whose store claim took longer than 120 ms', () => fixture('antigravity-cli', async f => {
+  const { res, out } = await slowTake(f, 6000, '500')
+  assertHandedOver(res, out)
+  assert.equal(res.stdout.trim().split('\n').length, 1, res.stdout)
+  assert.notEqual(f.one('msg-slow-claim').status, 'queued')
+}))
+
+test('a turn-end take whose store claim outlasts the hook\'s limit leaves the answer queued', () => fixture('antigravity-cli', async f => {
+  // 6 s of hook time: the take waits at most 1.5 s, and the store at most 600 ms less.
+  const { res, out, clock } = await slowTake(f, 6000, '1000')
+  assertDeferred(f, res, out)
+  assert.equal(clock.claims()[0], 'queued')
+  assert.deepEqual(readdirSync(f.directory).filter(name => name.startsWith('.message-')), [])
+}))
+
+test('a turn-end take with 300 ms left keeps the 120 ms store limit', async () => {
+  await fixture('antigravity-cli', async f => {
+    const { res, out, clock } = await slowTake(f, 300, '150')
+    assertDeferred(f, res, out)
+    assert.equal(clock.claims()[0], 'queued')
+  })
+  // Not less than 120 ms either.
+  await fixture('antigravity-cli', async f => {
+    const { res, out } = await slowTake(f, 300, '100')
+    assertHandedOver(res, out)
+  })
+})
+
+test('a turn-end take defers while another writer holds the store', () => fixture('antigravity-cli', async f => {
+  f.seed('msg-slow-claim', 'agy TUI', 'Blue after a slow claim')
+  const held = claims.claimMessageStore(f.directory)
+  try {
+    const res = await f.spawnAsync('StopWait', {}, storeClock(f, 6000, '0'))
+    assert.equal(res.status, 0, res.stderr)
+    assertDeferred(f, res, JSON.parse(res.stdout.trim() || '{}'))
+  } finally { held.release() }
+}))
+
+test('a board that starts during a slow store claim gets the answer unclaimed', () => fixture('antigravity-cli', async f => {
+  f.seed('msg-slow-claim', 'agy TUI', 'Blue after a slow claim')
+  const before = readFileSync(join(f.directory, 'messages.json'), 'utf8')
+  // The claim is slow, yet within the take's limit: only the board's lock, there as the claim lands, stops the write.
+  const res = await f.spawnAsync('StopWait', {}, storeClock(f, 6000, '300', { AGENT_BOARD_TEST_CLAIM_LOCK: String(process.pid) }))
+  assert.equal(res.status, 0, res.stderr)
+  assertDeferred(f, res, JSON.parse(res.stdout.trim() || '{}'))
+  assert.equal(readFileSync(join(f.directory, 'messages.json'), 'utf8'), before)
+}))
+
+const escWhileClaiming = f => ({ AGENT_BOARD_TEST_CLAIM_ESC_LOG: f.agyLog, AGENT_BOARD_TEST_CLAIM_ESC_LINE: escLine })
+const assertGivenBack = (f, res, out, clock) => {
+  assert.deepEqual(out, {}, res.stderr)
+  assert.ok(!res.stderr.includes(tsMod.EN.localAgentMailboxDeferred), res.stderr)
+  // The take claimed the answer, and the give-back's claim found it claimed.
+  assert.deepEqual(clock.claims(), ['queued', 'uncertain'])
+  const one = f.one('msg-slow-claim')
+  assert.equal(one.status, 'queued', res.stderr)
+  assert.equal(one.error, '')
+  assert.equal(one.ref, undefined)
+}
+
+test('an answer claimed slowly after the turn was taken is given back', () => fixture('antigravity-cli', async f => {
+  const { res, out, clock } = await slowTake(f, 6000, '500,0', escWhileClaiming(f))
+  assertGivenBack(f, res, out, clock)
+}))
+
+test('a give-back with no board waits out a slow store claim', () => fixture('antigravity-cli', async f => {
+  const { res, out, clock } = await slowTake(f, 6000, '500', escWhileClaiming(f))
+  assertGivenBack(f, res, out, clock)
+}))
+
+// A hold with a running board and nothing queued, whose board queues an answer and stops at the look or the end word `when` names.
+const holdUntilBoardStops = async (f, deadlineMs, jumps, when) => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  const stop = () => {
+    if (isStopped) return
+    isStopped = true
+    srv.queueReply('msg-slow-claim', 'Blue after a slow claim')
+    srv.stop()
+  }
+  srv = await f.startStandInServer(100, when === 'end'
+    ? { onHoldEnd: stop }
+    : { pingAt: headers => { if (headers['x-board-hold'] !== undefined) stop() } })
+  const clock = storeClock(f, deadlineMs, jumps)
+  const res = await f.spawnAsync('StopWait', {}, clock)
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped, 'the board stopped during the hold')
+  return { res, clock, out: JSON.parse(res.stdout.trim() || '{}') }
+}
+
+test('a hold\'s poll hands over after a slow store claim once the board is gone', () => fixture('antigravity-cli', async f => {
+  const { res, out } = await holdUntilBoardStops(f, 6000, '500', 'look')
+  assertHandedOver(res, out)
+  assert.notEqual(f.one('msg-slow-claim').status, 'queued')
+}))
+
+test('the hold\'s last poll defers a claim that leaves no time to print', () => fixture('antigravity-cli', async f => {
+  // The hold's wait ends 1 s before the hook does, so the last poll may wait 1 s, and its store claim 120 ms to 600 ms less.
+  const { res, out, clock } = await holdUntilBoardStops(f, 3000, '800', 'end')
+  assertDeferred(f, res, out)
+  assert.equal(clock.claims()[0], 'queued')
+}))
+
+test('a turn-start take keeps the 120 ms store limit', async () => {
+  for (const [jump, status] of [['150', 'queued'], ['50', 'accepted']]) {
+    await fixture('antigravity-cli', async f => {
+      f.seed('msg-slow-claim', 'agy TUI', 'Blue after a slow claim')
+      const clock = storeClock(f, 6000, jump)
+      Object.assign(f.env, clock.env)
+      const res = f.call('PreInvocation', {}, { deadlineMs: 6000 })
+      assert.equal(res.status, 0, res.stderr)
+      assert.equal(clock.claims()[0], 'queued')
+      assert.equal(f.one('msg-slow-claim').status, status, res.stderr)
+      assert.equal(res.stderr.includes(tsMod.EN.localAgentMailboxDeferred), status === 'queued', res.stderr)
+    })
+  }
+})
