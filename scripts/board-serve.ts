@@ -1752,11 +1752,14 @@ export const startServer = (o: ServeOptions): void => {
         if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
         if (typeof body.enabled !== 'boolean') return json(res, 400, {})
         let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
-        // A settings file that cannot be read or written throws: the press says it could not save.
-        try { saved = o.setVersionCheck?.(body.enabled) } catch {}
+        // A settings file that cannot be read or written throws: the press says it could not save, and names a held lock (#2632).
+        let heldLock: string | null = null
+        try { saved = o.setVersionCheck?.(body.enabled) } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === 'SETTINGS_LOCKED') heldLock = o.failure(error, isLan)
+        }
         // Read again whatever the save said: a failure after the new file was in place still changed it.
         forgetPending()
-        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        if (saved?.result !== 'ok') return json(res, 409, { note: heldLock ?? o.s.versionSwitchFailed })
         // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
         if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
         const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`
