@@ -1397,8 +1397,7 @@ export const startServer = (o: ServeOptions): void => {
             link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
           } catch {}
           const rows = await o.agents.rows(link, isLan ? null : o.routes)
-          // A note may name a folder or a command of this computer; only the one that says to send a message leaves it.
-          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null, ...(row.facts?.reports.kind === 'stopped' ? { note: row.note } : {}) })) : rows })
+          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })
         }

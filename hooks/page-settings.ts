@@ -226,7 +226,7 @@ export const settingsScript = String.raw`
           button.addEventListener('click', function () { previewSettingsAgent(row); });
           settingsAgentButtons[row.agent] = button; item.appendChild(button);
         }
-        if (row.note) { var note = document.createElement('p'); note.className = 'settings-agent-note'; note.textContent = row.note; item.appendChild(note); }
+        if (!isLan && row.note) { var note = document.createElement('p'); note.className = 'settings-agent-note'; note.textContent = row.note; item.appendChild(note); }
         settingsAgentList.appendChild(item);
       });
       if (focusedAgent && !settings.hidden) focusSettingsAgent(focusedAgent, true);
@@ -252,10 +252,7 @@ export const settingsScript = String.raw`
       settingsAskedAt = Date.now();
       // The keyboard goes to the question, never to a button of it, and only from where the press left it: a key meant for
       // something else confirms nothing.
-      // What an earlier press said keeps the panel's lower edge: the question comes into sight above it.
-      var ask = document.getElementById('settings-agent-ask');
-      ask.style.scrollMarginBottom = settingsResult.offsetHeight + 'px';
-      if (settingsPlace() === choice.place) ask.focus();
+      if (settingsPlace() === choice.place) document.getElementById('settings-agent-ask').focus();
     };
     call('/api/agents?agent=' + encodeURIComponent(row.agent) + '&action=' + row.button).then(asked, function () { asked({}); });
   }
