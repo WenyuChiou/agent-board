@@ -1124,7 +1124,7 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
     assert.notEqual(row.lineText, s.serveCodexResumePrompt, lang)
     assert.doesNotMatch(row.lineText, /window is closed|視窗已關閉|窗口已关闭/, lang)
     const dom = await pageDom(servePage(s, 'synthetic-ended'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-    // The page opens on Needs you (#2254); an ended row sits in All's Stopped fold, so open it as a person would.
+    // An ended row sits in the Stopped shelf: open its row as a person would (#2722).
     openBoardView(dom, 'all', s.pgStopped)
     assert.ok(dom.text().includes(s.serveLineReopenCodexEnded), `${lang}: drawn on the page`)
     // Queued: it runs in the background. Running, with its receiver still there: delivered, not Unsure.

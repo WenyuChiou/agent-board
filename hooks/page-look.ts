@@ -39,6 +39,8 @@ export const pageTokens = (headHeight = '54px'): string => {
     'bar-done': 'color-mix(in srgb,var(--ink) 60%,var(--surface))', 'bar-now': 'var(--ink)',
     'btn-line': 'color-mix(in srgb,var(--ink) 55%,var(--surface))',
     'head-h': headHeight,
+    // The row of agents on a phone; the page measures it once it is drawn.
+    'agents-h': '56px',
     ...Object.fromEntries(AGENT_ICONS.map(icon => [`ag-${icon.file}`, icon.tile])),
   }
   const dark = `${cssVars(DARK)};${cssVars(PAGE_DARK)};color-scheme:dark`

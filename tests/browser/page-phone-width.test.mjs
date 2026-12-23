@@ -234,11 +234,15 @@ test('a count at the top of a phone page brings its part into sight below the ro
     const board = new BoardPage(page)
     await page.setViewportSize({ width: 375, height: 700 })
     await board.open(await startServer())
-    await page.locator('#jump-run').click()
+    await page.locator('#jump-run').press('Enter')
     const heading = page.locator('#board [data-sec="working"] .sec-head')
     await page.waitForFunction(() => document.querySelector('#board [data-sec="working"] .sec-head').getBoundingClientRect().top < 120)
     const [bar, top] = [await page.locator('nav#agents').boundingBox(), await heading.boundingBox()]
     assert.equal(bar.y, 0, 'the row of agents stays at the top')
     assert.ok(top.y >= bar.height, `heading at ${top.y}, under a row that ends at ${bar.height}`)
+    // The keyboard goes on from the part the count brought in, so nothing scrolls back up.
+    await page.keyboard.press('Tab')
+    assert.equal(await page.evaluate(() => Boolean(document.activeElement.closest('[data-sec="working"]'))), true, 'the next Tab is in the running part')
+    assert.ok((await heading.boundingBox()).y < 120, 'the part stays in sight')
   })
 })

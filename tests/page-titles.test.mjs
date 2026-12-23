@@ -23,12 +23,8 @@ test('the shipped page renders the stopped shelf title through its production AP
   try {
     const model = await fixture.api()
     const dom = await pageDom(fixture.runtime.servePage(fixture.runtime.s, 'synthetic'), model)
-    openBoardView(dom, 'all')
-    assert.equal(dom.cards().some(card => card.textContent.includes(title)), false, 'closed Stopped shelf draws no rows')
-    const shelf = dom.buttons(dom.node('board')).find(button => button.textContent.includes(fixture.runtime.s.pgStopped))
-    assert.ok(shelf)
-    openBoardView(dom, 'all', fixture.runtime.s.pgStopped)
-    await dom.flush()
+    // Stopped opens with its newest rows, so the title is there without a press (#2722).
+    assert.ok(dom.buttons(dom.node('board')).find(button => button.textContent.includes(fixture.runtime.s.pgStopped)))
     assert.ok(dom.cards().some(card => card.textContent.includes(title)), dom.node('board').readText)
     assert.ok(dom.node('board').visibleText.includes(title), dom.node('board').visibleText)
   } finally { await fixture.close() }

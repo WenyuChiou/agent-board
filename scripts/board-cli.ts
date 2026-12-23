@@ -9,6 +9,7 @@
 // "down x"` plays keys without a terminal and prints the board after them, for tests and checks.
 import type { ChildProcess } from 'node:child_process'
 import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
+import type { SetupInspection } from './codex-local'
 import { codexTrustFromToml } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
@@ -101,6 +102,8 @@ import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
+import type { AgentFacts } from '../hooks/agent-facts'
+import { hasBoardPlugin, isBoardPluginDisabled } from './setup-discovery.mjs'
 import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
 // Node's own SHA-256 gives the same hashes as the module's loop, faster on a task's long notes (#2656).
@@ -4690,6 +4693,7 @@ const doctor = async (): Promise<void> => {
     const value = flag(name)
     if (value !== undefined) setupArgs.push(name, value)
   }
+  let answering: Running | null = null
   const context: DoctorContext = { ...lockContext, home, data,
     claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
     connected: () => {
@@ -4698,7 +4702,7 @@ const doctor = async (): Promise<void> => {
       return connector.disabled ? [] : (connector.setup?.agents ?? []).filter(agent => agent.hook === 'configured').map(agent => agent.agent)
     },
     setup: async (agent, isConnector) => {
-      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' } | undefined
+      let result: SetupInspection | undefined
       await runCodexLocal([...setupArgs, '--agent', agent], path, s, undefined, {
         output: () => { throw new Error() },
         inspectSetup: value => { result = value },
@@ -4718,6 +4722,18 @@ const doctor = async (): Promise<void> => {
       }
     },
     versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    hasClaude: () => {
+      const claude = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
+      return hasBoardPlugin(claude) && !isBoardPluginDisabled(claude) && connector?.disabled !== true
+    },
+    // The rows of the page that answered doctor's ping, on loopback and with that page's own token. Nothing is sent to an AI.
+    boardFacts: async () => {
+      if (answering === null) return null
+      const res = await fetch(`http://127.0.0.1:${answering.port}/api/agents`, { headers: { 'x-board-token': tokenOf(answering.url) }, redirect: 'error', signal: AbortSignal.timeout(DOCTOR_PING_MS) })
+      if (!res.ok) return null
+      const { rows } = await res.json() as { rows: { agent: string; facts?: AgentFacts }[] }
+      return Object.fromEntries(rows.flatMap(row => row.facts === undefined ? [] : [[row.agent, row.facts]]))
+    },
     server: async () => {
       const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
@@ -4742,6 +4758,7 @@ const doctor = async (): Promise<void> => {
       // A page has named its version since 0.26.0 (#2238); one that names none was started by an earlier release, whose
       // ping carried the script's modified time where later ones carry its hash, so no release table can name it (#2453).
       if (version === undefined && answer.version === undefined) return { state: 'older' }
+      answering = running
       return { state: 'running', version }
     },
   }
@@ -4863,10 +4880,15 @@ const run = async (): Promise<void> => {
     const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
     const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
     const hadBoard = boardFile !== '' && existsSync(boardFile)
-    const done = await legacyConnect(asked, bundle)
-    // A remove that took the board script stops the page it served, as setup --remove does (#2146). The child looks for the
-    // page's address record itself, so no read of the address folder can hold this reply.
-    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    let done: Awaited<ReturnType<typeof legacyConnect>>
+    try {
+      done = await legacyConnect(asked, bundle)
+    } finally {
+      // A remove that took the board script stops the page it served, as setup --remove does (#2146), also when a later write of it
+      // failed: the next remove finds no script to stop a page for (#2418). The child looks for the page's address record itself,
+      // so no read of the address folder can hold this reply.
+      if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    }
     process.stdout.write(`${JSON.stringify(done)}\n`)
     return
   }

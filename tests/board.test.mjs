@@ -15240,6 +15240,21 @@ test('while a running row is open, a report that renames another row leaves ever
   } finally { await first.board.close(); await second.board.close() }
 })
 
+test('while a running row is open, a new session takes its project\'s place at once, not the top (#2722)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  const second = await groupedPage([...tenRunning(), running(10, 'beta-demo', 0)].join('\n'))
+  try {
+    const dom = await pageDom(first.html, first.model, { width: 800 })
+    const before = runningTitles(dom)
+    rowsIn(dom.node('working-now'))[4].querySelectorAll('button')[0].click()
+    await dom.redraw(second.model)
+    const held = runningTitles(dom)
+    assert.deepEqual(held.filter(title => title !== 'Sample run 10'), before)
+    assert.deepEqual(held, runningTitles(await pageDom(second.html, second.model, { width: 800 })), 'the row is where it is with nothing open')
+    assert.notEqual(held[0], 'Sample run 10')
+  } finally { await first.board.close(); await second.board.close() }
+})
+
 test('every question that waits shows, without a press (#2722)', async () => {
   const { board, model, html } = await groupedPage(Array.from({ length: 8 }, (_, index) => asking(index, index + 1)).join('\n'))
   try {
@@ -15334,6 +15349,24 @@ test('a count at the top scrolls to its section and hides nothing (#2722)', asyn
     dom.node('jump-stop').click()
     assert.equal(pressWalk(dom.node('board')).find(node => String(node.className).split(' ').includes('shelf') && shownWords(node).includes(EN.pgStopped)).scrolled, true)
     assert.equal(questionsIn(dom).length, 1)
+  } finally { await board.close() }
+})
+
+test('the keyboard goes with a count at the top: the next Tab starts from the part it opened, also after a redraw (#2722)', async () => {
+  const stopped = groupedBlock('49950009', 'codex', 'ended', 'alpha-demo', 'Stopped run', ['- [~] Last step'], 100)
+  const done = groupedBlock('49960002', 'codex', 'done', 'alpha-demo', 'Finished run', ['- [x] Finished'], 60)
+  const { board, model, html } = await groupedPage([asking(1, 3), running(1, 'alpha-demo'), stopped, done].join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    for (const [id, part] of [['jump-needs', 'needs'], ['jump-run', 'working'], ['jump-stop', 'stopped'], ['jump-done', 'done']]) {
+      dom.node(id).focus()
+      dom.node(id).click()
+      const isAtPart = () => [dom.active()?.getAttribute('data-part'), dom.active()?.getAttribute('data-shelf')].includes(part)
+      assert.ok(isAtPart(), `${id}: the focus is on ${dom.active()?.id || dom.active()?.textContent}`)
+      await dom.redraw({ ...model, version: `${id} drawn again` })
+      assert.ok(isAtPart(), `${id}, after a redraw`)
+      assert.ok(pressWalk(dom.node('board')).includes(dom.active()), `${id}: the focus is on a part that is on the page`)
+    }
   } finally { await board.close() }
 })
 
