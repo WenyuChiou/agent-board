@@ -1174,7 +1174,8 @@ export const workerTurnMark = (handed: string | undefined, directory: string, ag
   } catch { return undefined }
 }
 // A turn-start hook has little time, so its waits are short (150 ms for the board, 120 ms for the store). An
-// in-process receiver that has seconds to spare may pass longer ones, so a busy board or store is waited for.
+// in-process receiver that has seconds to spare may pass longer ones, so a busy board or store is waited for, and agy's
+// turn-end hold passes a longer store wait (stopWaitMailbox in scripts/hook-delivery.ts).
 export const hookMailbox = (directory: string, budget: number, boardWait = 150, storeWait = 120) => {
   const deadline = Date.now() + budget
   const access = mailboxAccess(directory, Math.min(boardWait, budget), Math.min(storeWait, budget))

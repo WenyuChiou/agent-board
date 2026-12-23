@@ -54,7 +54,7 @@ All other surfaces retain an honest `Copy` or mailbox next-turn delivery fallbac
    - **Revocation / reconnect**: Contested registration marks both sessions `contested`; capability lease is immediately revoked, falling back to honest `Copy` mode.
    - Model-supplied text, prompt arguments, and client JSON-RPC request IDs are **not** identity proof.
    - Callers without authenticated host binding fall back to restricted unprivileged mailbox/polling mode, and never receive the privileged two-waits-per-turn lease.
-6. **Fail-open lifecycle hooks (`<= 120 ms` lock budget)**: Message store errors or lock contention inside a host lifecycle hook must be caught and ignored so progress reporting and user prompts never fail or time out.
+6. **Fail-open lifecycle hooks (`<= 120 ms` lock budget)**: Message store errors or lock contention inside a host lifecycle hook must be caught and ignored so progress reporting and user prompts never fail or time out. Antigravity's turn-end hold may wait longer for its store claim, up to its own time less 600 ms, since no turn start waits on it.
 7. **Preserve Codex `/hooks` command strings byte-for-byte**: Installed hook command strings in `hooks/local-agents.ts` must remain byte-identical so existing Codex `/hooks` trust hashes stay valid across upgrades.
 
 ---

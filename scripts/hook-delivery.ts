@@ -4,7 +4,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, MAILBOX_LEASE_MS, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, STOP_WAIT_END_MS, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import type { PushResult } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
@@ -694,6 +694,13 @@ const questionState = (progress: string, session: string, readLocal: (file: stri
 const hasWaitingQuestion = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string, agent = 'antigravity'): boolean =>
   questionState(progress, session, readLocal, hash, agent) === true
 
+// The mailbox of one take by agy's turn-end hold, with `left` of the hook's time. No turn start waits on it, so its store claim
+// may take longer than a turn-start hook's 120 ms, keeping STOP_WAIT_END_MS to print the answer (#2128).
+const stopWaitMailbox = (messages: string, left: number): ReturnType<typeof hookMailbox> => {
+  const wait = Math.min(1500, left)
+  return hookMailbox(messages, wait, undefined, Math.max(120, wait - STOP_WAIT_END_MS))
+}
+
 // Route H (#1841): second sequential agy Stop handler (`StopWait`, 30 s budget).
 // Claims an already-queued board message or waits while a waiting `[?]` block and a visible board page are active,
 // returning `{"decision":"continue","reason":...}` without holding any mailbox claim during the wait.
@@ -780,7 +787,7 @@ export const deliverAntigravityStopWait = async (
     const releaseError = await runGiveBack(giveBackDeadline(hookDeadline, keep, claimed, giveBackLease()), 0, {
       now: () => Date.now(),
       sleep: ms => new Promise(done => setTimeout(done, ms)),
-      release: wait => hookMailbox(messages, wait, wait).release('antigravity', session, ref, Date.now()),
+      release: wait => hookMailbox(messages, wait, wait, wait).release('antigravity', session, ref, Date.now()),
     })
     if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
   }
@@ -790,7 +797,7 @@ export const deliverAntigravityStopWait = async (
   let immediateError: string | null = null
   const immediateAt = Date.now()
   try {
-    immediateBox = hookMailbox(messages, Math.min(1500, hookDeadline - Date.now()))
+    immediateBox = stopWaitMailbox(messages, hookDeadline - Date.now())
     immediate = await immediateBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
   } catch (error) {
     immediateError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
@@ -891,7 +898,7 @@ export const deliverAntigravityStopWait = async (
     let pollError: string | null = null
     const pollAt = Date.now()
     try {
-      pollBox = hookMailbox(messages, Math.min(1500, left))
+      pollBox = stopWaitMailbox(messages, left)
       polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
     } catch (error) {
       pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
