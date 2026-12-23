@@ -2918,6 +2918,24 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardTurn(said('how many tasks are open?', 'Five are in progress and two wait on you.')!)).toBe(false)
 })
 
+test('a list beside the board is work, whichever mark it has and whichever marks the board has (#2471)', () => {
+  const wrong: string[] = []
+  for (const s of Object.values(STRINGS)) {
+    const board = boardText(buildView(parseProgress(BOARD_FILE), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, s), [], s, { width: 80, isColor: false })
+    const count = board.split('\n')[0] ?? ''
+    const told = s.lang === 'en' ? ['Fixed the retry handler', 'Added regression tests'] : s.lang === 'zh-TW' ? ['修好重試', '加上回歸測試'] : ['修好重试', '加上回归测试']
+    for (const [marks, line] of [['today’s marks', count], ['the old marks', count.replace('◐', '▸').replace('⚠', '●')]] as const) {
+      if (!isBoardAnswer(line)) wrong.push(`${s.lang} ${marks} alone`)
+      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '1. ', '1、']) {
+        if (isBoardAnswer(`${line}\n\n${told.map(words => `${mark}${words}`).join('\n')}`)) wrong.push(`${s.lang} ${marks}: ${mark}`)
+      }
+      // The board's own lines stay the board's, the tasks done today with their `✓` among them.
+      for (const own of [`⚠ ${s.sectionWaiting}`, `✓ docs · Fix the links${s.pairSep}Links fixed`]) if (!isBoardAnswer(`${line}\n\n${own}`)) wrong.push(`${s.lang} ${marks}, its own line: ${own}`)
+    }
+  }
+  expect(wrong).toEqual([])
+})
+
 test('a short report before the printed board is work, a lead-in line or a blank line inside its fence is still a look, and a bullet or a long wrap-up after it keeps its block', () => {
   const said = (answer: string) => readTurn('grok-turn-1-1.json', JSON.stringify({ session_id: 's', cwd: '/w/app', prompt: 'where do things stand?', last_assistant_message: answer }))
   const board = 'Progress  ● 2 waiting  ▸ 5 in progress  ⚑ 0 due soon  ✓ 1 done today\n\n● Waiting on you\n  api-gateway › Rate limits\n'
