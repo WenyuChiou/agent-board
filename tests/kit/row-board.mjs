@@ -87,13 +87,12 @@ export const READ_ROWS = `(() => {
     }
   })
   const root = document.documentElement
-  return { rows, width: innerWidth, isRail: document.getElementById('shell').getAttribute('data-rail') === '1', overflowPx: Math.max(0, root.scrollWidth - root.clientWidth) }
+  return { rows, width: innerWidth, overflowPx: Math.max(0, root.scrollWidth - root.clientWidth) }
 })()`
 
-// The four loads, in this order: the folded sidebar is a press on the page and comes last, since the page keeps it.
+// The three loads.
 export const ROW_VIEWS = [
   { name: 'wide', width: 1280, read: READ_ROWS },
-  { name: 'side', width: 800, read: READ_ROWS },
-  { name: 'phone', width: 480, read: READ_ROWS },
-  { name: 'rail', width: 800, press: '#side-toggle', read: READ_ROWS },
+  { name: 'mid', width: 800, read: READ_ROWS },
+  { name: 'phone', width: 480, read: READ_ROWS },
 ]

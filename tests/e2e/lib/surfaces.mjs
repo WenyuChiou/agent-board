@@ -165,7 +165,7 @@ export const chat = (world, args = []) => run(world, ['--chat', ...args])
 // The state-first page draws a question as an article.card under Needs you and every task as a
 // li.row; cards() returns both, and a row's steps and buttons live inside its own node.
 // The page's own parts a person reads: the sidebar, the sections, the notes, the notices and the footer.
-const PAGE_PARTS = ['side', 'needs-n', 'board', 'note', 'offline', 'main', '.pfoot']
+const PAGE_PARTS = ['needs-n', 'board', 'note', 'offline', 'main', '.pfoot']
 export const pageDom = async (source, first, post, { clipboard = true, legacyCopy = false } = {}) => {
   const nodes = new Map()
   class Element {

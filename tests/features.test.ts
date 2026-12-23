@@ -5427,7 +5427,7 @@ test('quoted connection paths after equals and opening parentheses decode their 
 
 test("the redesigned pages speak the page's language in every new word", () => {
   // The words the page script fills in; the words the server writes into the page itself are checked below.
-  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgSideFold', 'pgSideOpen', 'showAllQuestions'] as const
+  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'showAllQuestions'] as const
   for (const s of Object.values(STRINGS)) {
     const live = servePage(s, 'synthetic')
     // Settings holds the look (#1163), in the page's language.
@@ -5435,7 +5435,7 @@ test("the redesigned pages speak the page's language in every new word", () => {
     expect(live).toContain('data-settings-toggle')
     expect(live).not.toContain('data-theme-toggle')
     expect(live).not.toContain('data-theme-pick')
-    for (const label of [s.pgNeeds, s.pgWorking, s.pgOthers, s.pgDone, s.pgSearchLabel, s.pgSideFold]) expect(live).toContain(label)
+    for (const label of [s.pgNeeds, s.pgWorking, s.pgOthers, s.pgDone, s.pgSearchLabel]) expect(live).toContain(label)
     expect(live).toContain(s.serveLiveHint)
     expect(live).toContain(s.sideClose)
     const words = pageWords(s)

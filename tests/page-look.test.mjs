@@ -347,40 +347,35 @@ const withoutTemplates = html => html.replace(/<template\b[\s\S]*?<\/template>/g
 const logosOf = html => [...withoutTemplates(html).matchAll(/<svg\b(?=[^>]*\bclass="ab-(?:logo|icon)\b)[^>]*>[\s\S]*?<\/svg>/g)].map(match => match[0])
 const isLogoRule = rule => /^\.ab-(?:logo|icon)(?=$|[\s.:])/.test(rule.selector)
 
-test('the sidebar, the rail and the top bar carry the Corner Light logo, scoped and in the page’s theme', () => {
+test('the top bar carries the Corner Light logo, scoped and in the page’s theme', () => {
   assert.equal(boardPath, BOARD_PATH, 'the board is the Corner Light outline')
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
     const { html } = renders(lang)[0]
     const s = STRINGS[lang]
     const logos = logosOf(html)
-    assert.equal(logos.length, 3, lang + ': the name in the sidebar, the icon for the rail and the icon in the top bar')
-    const [name, rail, bar] = logos
-    for (const [where, svg] of [['the sidebar', name]]) {
-      assert.match(svg, /^<svg class="ab-logo is-idle" width="108" height="18" viewBox="-3 -103 830\.63 135\.66" role="img" aria-label="Agent Board">/, lang + ': ' + where + ' shows the designed name as one labelled picture, idle to begin with')
-      assert.ok(svg.includes('<title>' + s.serveLiveHint + '</title>'), lang + ': the live hint is the name’s tooltip in ' + where)
-    }
-    assert.match(rail, /^<svg class="ab-icon is-idle" width="28" height="28" viewBox="0 0 64 64" role="img" aria-label="Agent Board">/, lang + ': the rail icon')
-    assert.match(bar, /^<svg class="ab-icon is-idle" width="24" height="24" viewBox="0 0 64 64" role="img" aria-label="Agent Board">/, lang + ': the top bar icon')
+    assert.equal(logos.length, 1, lang + ': the icon in the top bar is the one picture on the page')
+    const [bar] = logos
+    assert.match(bar, /^<svg class="ab-icon is-idle" width="24" height="24" viewBox="0 0 64 64" role="img" aria-label="Agent Board">/, lang + ': the top bar icon, idle to begin with')
+    assert.ok(bar.includes('<title>' + s.serveLiveHint + '</title>'), lang + ': the live hint is the icon’s tooltip')
     assert.ok(html.includes('<h1 class="brand">' + bar + '</h1>'), lang + ': the top bar’s heading is the board’s icon, not typed text')
     assert.doesNotMatch(html, /<h1>Agent Board<\/h1>/, lang + ': no typed name is left in the top bar')
     for (const svg of logos) {
       assert.ok(Buffer.byteLength(svg) < 8192, lang + ': each inline picture stays under 8 KB')
       assert.doesNotMatch(svg, /<style|xmlns|<image|<text|font/i, lang + ': paths and circles only; the page’s stylesheet carries the motion')
     }
-    for (const svg of [rail, bar]) assert.ok(svg.includes('d="' + BOARD_PATH + '"') && svg.includes('<circle class="ab-dot" cx="44" cy="20" r="12"/>'), lang + ': the icon is the board with its light')
+    for (const svg of [bar]) assert.ok(svg.includes('d="' + BOARD_PATH + '"') && svg.includes('<circle class="ab-dot" cx="44" cy="20" r="12"/>'), lang + ': the icon is the board with its light')
     assert.doesNotMatch(html, /class="live"|class="b-name"|lg-mark|class="mark"/, lang + ': the live pill, the typed name and the old mark are gone')
     const template = /<template id="fresh-mark">(<svg[^>]*>)/.exec(html)?.[1] ?? ''
     assert.match(template, /class="ab-icon is-idle is-arriving"[^>]*width="44"|width="44"[^>]*class="ab-icon is-idle is-arriving"|class="ab-icon is-idle is-arriving" width="44"/, lang + ': the first run’s 44 px mark waits in a template')
     const rules = styleRules(html)
     const logoRules = rules.filter(isLogoRule)
-    assert.ok(logoRules.length > 20, lang + ': the logo’s rules are in the page’s stylesheet')
+    assert.ok(logoRules.length > 10, lang + ': the logo’s rules are in the page’s stylesheet')
     const keyframes = [...html.matchAll(/@keyframes ([\w-]+)/g)].map(match => match[1]).filter(keyName => keyName.startsWith('ab-'))
-    assert.ok(keyframes.length >= 10 && keyframes.every(keyName => /^ab-[li]-/.test(keyName)), lang + ': the keyframes are named ab-l-* and ab-i-*')
+    assert.ok(keyframes.length >= 5 && keyframes.every(keyName => /^ab-i-/.test(keyName)), lang + ': the keyframes are named ab-i-*')
     for (const state of ['is-working', 'is-waiting', 'is-offline']) {
-      assert.ok(logoRules.some(rule => rule.selector.includes('.ab-logo.' + state)), lang + ': the name has a ' + state + ' look')
       assert.ok(logoRules.some(rule => rule.selector.includes('.ab-icon.' + state)), lang + ': the icon has a ' + state + ' look')
     }
-    for (const owner of ['.ab-logo', '.ab-icon']) {
+    for (const owner of ['.ab-icon']) {
       assert.ok(rules.some(rule => rule.selector === owner + ' *' && rule.ancestors.some(ancestor => ancestor.includes('prefers-reduced-motion:reduce')) && rule.declarations.some(item => item.property === 'animation' && item.value.startsWith('none'))), lang + ': reduced motion stops ' + owner)
     }
     assert.doesNotMatch(html, PRIVACY, lang + ': the full output satisfies the privacy contract')
@@ -998,7 +993,6 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
   assert.equal(ruleFor('#board')?.declarations.find(d => d.property === 'gap')?.value, '0')
   assert.ok(ruleFor('#board>:not(.gone)~:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
   assert.equal(ruleFor('.sec>.fx.gone,.sheet>.fx.gone')?.declarations.find(d => d.property === 'display')?.value, 'none')
-  assert.match(html, /<button[^>]*class="icon-btn drawer-btn"[^>]*id="drawer-btn"/)
   assert.match(html, new RegExp(`<button[^>]*id="settings-toggle"[^>]*title="${s.settingsTitle}"`))
   for (const id of ['copy-icon', 'rail-peek-icon', 'archive-icon']) {
     assert.match(html, new RegExp(`<template id="${id}"><svg[^>]*>`))
@@ -1514,13 +1508,12 @@ test('pressing the strip grey count shows the stopped rows it counts', async () 
 })
 
 // The folded row's layout (#2722), read from the boxes a headless browser draws for one synthetic board
-// (tests/kit/row-board.mjs): fourteen rows at 1280 px, at 800 px with the sidebar shown and folded, and at 480 px.
+// (tests/kit/row-board.mjs): fourteen rows at 1280 px, at 800 px and at 480 px.
 // One load serves them all. With no browser these skip on a computer and fail in CI, so none is read as a pass.
 const noBrowser = !browserPath() && !process.env.CI ? 'no Chromium browser on this computer' : false
 let drawnRows
 const rowViews = () => drawnRows ??= measurePage({ text: rowBoard, requests: 1, width: 1280, views: ROW_VIEWS }).then(({ views }) => {
   for (const [load, view] of Object.entries(views)) assert.deepEqual(view.rows.map(row => [row.name, row.isOpen]).sort(), ROW_NAMES.map(name => [name, false]).sort(), `${load}: every row is drawn, folded`)
-  assert.deepEqual([views.side.isRail, views.rail.isRail], [false, true], 'one 800 px load shows the sidebar and one folds it')
   return views
 })
 const isInside = (box, outer) => box !== null && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5
@@ -1575,7 +1568,7 @@ const READ_OPEN = `(() => {
   })
 })()`
 test('an open row with sixty-four cancelled steps keeps its bar inside the row and its step in full', { skip: noBrowser }, async () => {
-  const loads = [['wide', 1280], ['side', 800], ['phone', 480]]
+  const loads = [['wide', 1280], ['mid', 800], ['phone', 480]]
   const { views } = await measurePage({ text: rowBoard, requests: 1, width: 1280, views: loads.map(([name, width]) => ({ name, width, read: READ_OPEN })) })
   for (const [load] of loads) {
     assert.equal(views[load].length, 2, `${load}: both rows with 64 cancelled steps are drawn`)

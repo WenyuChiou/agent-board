@@ -169,7 +169,7 @@ test('a saved sidebar choice changes nothing and is left as it was', { timeout: 
   await withBrowser(async browser => {
     for (const saved of ['rail', 'full']) {
       const { page, context } = await open(browser, 'en', { width: 1280, height: 800 }, `localStorage.setItem('agent-board.side', '${saved}')`)
-      assert.equal(await page.locator('#filter-bar, #agents').count(), 0)
+      assert.equal(await page.locator('#side, #drawer-btn, #side-toggle, #filter-bar, #agents').count(), 0)
       assert.equal(await page.evaluate(() => localStorage.getItem('agent-board.side')), saved)
       await context.close()
     }

@@ -4,7 +4,7 @@ import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
-import { AGENT_ALIASES, agentMarkCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
+import { AGENT_ALIASES, agentMarkCss, boardIcon, faviconLink, ICON_CSS, LOGO_STATES, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { startCss, startScript } from './page-start'
 import { dockScript } from './board-dock'
@@ -1486,7 +1486,7 @@ const PAGE_WORDS = [
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
-  'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
+  'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
@@ -1555,7 +1555,7 @@ button:disabled,button[aria-disabled="true"]{color:var(--muted);border-color:var
 #board>:not(.gone)~:not(.gone){margin-top:var(--s5)}
 .sec>.fx.gone,.sheet>.fx.gone{display:none}
 .fold-in>.fx.gone,.row-open>.fx.gone{display:none}
-.sr-lbl,.drawer-btn .drawer-label,#settings-toggle>span,.c-meta .surf-pill .surf-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.sr-lbl,#settings-toggle>span,.c-meta .surf-pill .surf-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .t-alert{color:var(--alert)}.t-quiet{color:var(--muted)}
 ${sheetCss}
 .sheet-foot{display:grid;gap:var(--s2);padding:0 var(--s4) var(--s3)}
@@ -1618,7 +1618,7 @@ ${sheetCss}
 button.primary{background:var(--act);border-color:var(--act);color:var(--on-act)}
 button.quiet{border-color:transparent;background:transparent;color:var(--ink);text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
 .btn:hover:not(.primary):not(:disabled),.answers button:hover:not(.primary):not(:disabled),.acts button:hover:not(.primary):not(:disabled),.state button:hover:not(.primary):not(:disabled),.composer button:hover:not(.primary):not(:disabled){background-color:color-mix(in srgb,var(--ink) 6%,var(--surface))}
-button.quiet:hover:not(:disabled),.side .pfoot .btn:hover:not(:disabled){background-color:var(--hover)}
+button.quiet:hover:not(:disabled){background-color:var(--hover)}
 button.primary:hover:not(:disabled){background:color-mix(in srgb,var(--ink) 84%,var(--surface));border-color:color-mix(in srgb,var(--ink) 84%,var(--surface))}
 button.primary:disabled{background:var(--act);border-color:var(--act);color:var(--on-act);opacity:1;cursor:not-allowed}
 button.chk{position:relative;width:20px;height:20px;margin:0;padding:0;border:1.5px solid var(--line-strong);border-radius:var(--radius-round);background:var(--surface);color:transparent;display:grid;place-items:center;cursor:pointer;font-size:var(--text-xs);line-height:1;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
@@ -1770,9 +1770,7 @@ div.row-btn .r-chev{visibility:hidden}
 .lost .where{font-weight:600}
 .notices{display:grid;gap:var(--s2)}.notices p{margin:0}
 ${CLIP_CSS}
-/* The sidebar, the rail and the work beside them. */
-.shell{display:block}
-.side{display:none}
+/* The work, and the panel beside it on a wide window. */
 .stage{min-width:0}
 .detail-rail{display:none}
 .detail-backdrop{display:none}
@@ -1788,21 +1786,9 @@ ${CLIP_CSS}
 .d-body .row-open{opacity:1;background:transparent;padding:0;border-radius:0}
 .row.selected .row-btn,.card.selected{background:var(--current)}
 .card-detail-btn{display:none}
-.s-brand{display:flex;align-items:center;gap:var(--s2);min-height:40px;padding:0 var(--s2)}
-.s-brand .b-logo{flex:1 1 auto;display:flex;align-items:center;min-width:0}.s-brand .b-logo svg,.s-brand .b-icon svg{display:block}
-.s-brand .b-icon{display:none}
-/* the logo and the icon: the light is the board's status (is-idle, is-working, is-waiting, is-offline) */
-${LOGO_CSS}
+/* the icon: the light is the board's status (is-idle, is-working, is-waiting, is-offline) */
 ${ICON_CSS}
 .ab-icon.is-arriving .ab-board{transform-box:view-box;transform-origin:32px 32px}
-.s-toggle{flex:none;width:32px;height:32px;display:inline-grid;place-items:center;padding:0;border:0;border-radius:var(--radius-m);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
-.s-toggle:hover{background:var(--hover);color:var(--ink)}
-.s-toggle:active{background:var(--press)}
-
-.s-item{position:relative;display:flex;align-items:center;gap:var(--s3);width:100%;max-width:none;min-height:36px;padding:4px var(--s2);border:0;border-radius:var(--radius-m);background:transparent;color:var(--ink);font-size:var(--text-sm);line-height:1.3;text-align:left;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out)}
-.s-item:hover{background:var(--hover)}
-.s-item:active{background:var(--press)}
-.s-item>svg.i{width:18px;height:18px;margin-inline:var(--s1)}
 .list-more{margin:var(--s1) var(--s2);align-self:start}
 .shell[data-empty="1"] :is(.search,.pulse-bar){display:none}
 .context-loading{margin:var(--s1) 0 0;color:var(--muted);font-size:var(--text-xs)}
@@ -1821,29 +1807,15 @@ ${ICON_CSS}
 @media (prefers-reduced-motion:reduce){.pulse-bar .sync-btn.is-spin svg.i{animation:none}}
 /* A page that has not heard from the board dims its rows until the next good answer; the first line stays clear. */
 #board.stale :is(.rows,.cards){opacity:.55;transition:opacity var(--dur-fast) var(--ease-out)}
-/* Settings occupies the reserved sidebar row and follows the work when the sidebar folds. */
-.s-foot{margin-top:auto;position:sticky;bottom:0;background:var(--ground);padding:var(--s1) 0 max(var(--s1),env(safe-area-inset-bottom,0px));border-top:1px solid var(--line)}
-.side .pfoot{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:var(--s1) var(--s2);border-top:0;padding:0 0 0 var(--s2)}
-.side .pfoot .grow{display:none}
 /* Close the board shows its name beside the icon (#1145): an X alone did not say it stops the board */
 .pfoot #close{display:inline-flex;gap:var(--s1);width:auto;height:var(--hit);min-width:var(--hit);min-height:var(--hit);padding:0 var(--s2);font:inherit;font-size:var(--text-xs)}
 /* Close the board is a red power sign with no words: its name is the tooltip and what a screen reader says. */
 .pfoot #close{justify-content:center;align-items:center;padding:0;color:var(--alert)}.pfoot #close svg.i{width:18px;height:18px;stroke-width:2}
 .pfoot #close:hover{color:var(--alert);background-color:color-mix(in srgb,var(--alert) 12%,transparent)}
-.side .pfoot .btn{min-height:24px;padding-inline:var(--s2);font-size:var(--text-xs);color:var(--muted)}
-.side .pfoot .btn:hover{color:var(--ink)}
-.side .pfoot p{order:3;flex-basis:100%}
 .ver-link{display:inline-flex;align-items:center;gap:var(--s1);color:color-mix(in srgb,var(--muted) 75%,var(--surface));font-size:var(--text-xs);line-height:1.2;text-decoration:none;border-radius:var(--radius-s);white-space:nowrap}
 .ver-link:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
 .ver-link svg.i{width:16px;height:16px;fill:currentColor;stroke:none}
 .pfoot .grow{flex:1 1 auto}
-/* The drawer button in the header (an outlined button, so it reads on the ground) and the drawer's Close button.
-   The header is hidden from 560px, so the button only ever shows on a narrow window; the Close button only inside the open drawer. */
-.drawer-btn{gap:var(--s2);flex:none}
-.drawer-btn>svg.i{width:18px;height:18px}
-.drawer-close{display:none}
-.drawer-backdrop{display:none}
-
 @media (max-width:639px){
   body:has(.shell[data-sheet="1"]){overflow:hidden}
   .shell[data-sheet="1"] .detail-backdrop{display:block;position:fixed;inset:0;z-index:9;background:color-mix(in srgb,var(--ink) 45%,transparent)}
@@ -1852,32 +1824,12 @@ ${ICON_CSS}
   .detail-rail .answers .answer-send{min-width:44px}
 }
 
-@media (min-width:560px){
-  .shell{display:grid;grid-template-columns:232px minmax(0,1fr);align-items:start;transition:grid-template-columns var(--dur-layout) var(--ease-out)}
-  .shell[data-rail="1"]{grid-template-columns:64px minmax(0,1fr)}
-  .side{display:flex;flex-direction:column;gap:var(--s4);position:sticky;top:0;height:100dvh;overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;padding:var(--s4) var(--s3) 0;border-right:1px solid var(--line);background:var(--ground)}
-  /* the rail: the views and the agents as 44px icons with their badges; names in the tooltip; the project link, the theme and Close the board in the footer */
-  .shell[data-rail="1"] .side{padding:var(--s3) var(--s2);align-items:center}
-  .shell[data-rail="1"] :is(.s-foot,.s-brand .b-logo){display:none}
-  .shell[data-rail="1"] .s-brand .b-icon{display:block}
-  .shell[data-rail="1"] .s-brand{flex-direction:column;gap:var(--s2);padding:0}
-}
 @media (max-width:559px){
-  /* A narrow window shows the same sidebar as a drawer from the left, over the work, with a backdrop behind it.
-     It stays hidden and off screen until opened, so closed offscreen controls never catch focus or visibility checks. */
-  .side{display:flex;flex-direction:column;gap:var(--s4);position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);overflow-x:hidden;overflow-y:auto;padding:var(--s4) var(--s3) 0;border-right:1px solid var(--line);background:var(--ground);z-index:8;transform:translateX(-102%);pointer-events:none;visibility:hidden;transition:transform var(--dur-layout) var(--ease-out),visibility var(--dur-layout) step-end}
-  .shell[data-drawer="1"] .side{transform:none;pointer-events:auto;visibility:visible;transition:transform var(--dur-layout) var(--ease-out),visibility var(--dur-layout) step-start}
-  .drawer-backdrop{display:block;position:fixed;inset:0;z-index:7;background:color-mix(in srgb,var(--ink) 45%,transparent);opacity:0;pointer-events:none;transition:opacity var(--dur-layout) var(--ease-out)}
-  .shell[data-drawer="1"] .drawer-backdrop{opacity:1;pointer-events:auto}
-  .shell[data-drawer="1"] .drawer-close{display:flex}
-  /* The rail toggle has nothing to fold in a drawer; the Close button is the way out. */
-  .shell[data-drawer="1"] .s-toggle{display:none}
   .pbar{min-width:52px}
   .pbar.cont{width:52px}
 }
 @media (min-width:1440px){
-  .shell[data-detail="1"]{grid-template-columns:232px minmax(0,1fr) 340px}
-  .shell[data-rail="1"][data-detail="1"]{grid-template-columns:64px minmax(0,1fr) 340px}
+  .shell[data-detail="1"]{display:grid;grid-template-columns:minmax(0,1fr) 340px;align-items:start}
   .shell[data-detail="1"] .detail-rail{display:flex;flex-direction:column;position:sticky;top:0;height:100dvh;overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;border-left:1px solid var(--line);background:var(--ground);width:340px;max-width:340px}
   .card[data-rail-item="1"]{cursor:pointer}
   .card-detail-btn{display:inline-grid;place-items:center;margin-left:auto;width:26px;height:26px;min-height:26px;padding:0;border:0;border-radius:var(--radius-s);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
@@ -1932,7 +1884,7 @@ ${ICON_CSS}
   .answers button.answer-send[data-copy="1"] .sr-lbl,.done-archive-btn .sr-lbl{position:static;width:auto;height:auto;overflow:visible;clip-path:none;white-space:nowrap;font-size:var(--text-xs);font-weight:600}
   .pfoot #close{width:auto;height:48px;min-width:48px;min-height:48px;gap:var(--s1);padding:0 var(--s3)}
   .pfoot #close::after{content:attr(aria-label);font-size:var(--text-xs);font-weight:600;white-space:nowrap}
-  .s-toggle,.d-close,.card-detail-btn,.done-archive-btn{width:44px;height:44px}
+  .d-close,.card-detail-btn,.done-archive-btn{width:44px;height:44px}
   .done-archive-btn{width:auto;min-width:44px;padding:0 var(--s3);gap:var(--s1)}
   #away-line .away-x{width:44px;height:44px}
   textarea{min-height:96px}
@@ -1968,14 +1920,8 @@ ${startCss}
 </head>
 <body>
 <div class="shell" id="shell">
-<aside class="side" id="side" aria-label="Agent Board">
-<button type="button" class="s-item drawer-close" id="drawer-close" data-local><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg><span class="s-txt">${esc(s.sideClose)}</span></button>
-<div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
-<div class="s-foot" id="side-foot"></div>
-</aside>
-<div class="drawer-backdrop" id="drawer-backdrop"></div>
 <div class="stage" id="stage">
-<header class="head" id="head"><div class="col topbar"><button type="button" class="icon-btn drawer-btn" id="drawer-btn" data-local aria-expanded="false" aria-controls="side" aria-label="${esc(s.sideTitle)}" title="${esc(s.sideTitle)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><span class="drawer-label">${esc(s.sideTitle)}</span></button><h1 class="brand">${boardIcon(24, esc(s.serveLiveHint))}</h1><div class="search" id="search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="search-key" aria-hidden="true">/</kbd></div>${settingsToggle(s)}</div><div class="col"><button type="button" class="search-retry" id="search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button></div></header>
+<header class="head" id="head"><div class="col topbar"><h1 class="brand">${boardIcon(24, esc(s.serveLiveHint))}</h1><div class="search" id="search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="search-key" aria-hidden="true">/</kbd></div>${settingsToggle(s)}</div><div class="col"><button type="button" class="search-retry" id="search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button></div></header>
 <template id="fresh-mark">${boardIcon(44, '', true, ' is-arriving')}</template>
 <div id="offline" role="status" aria-live="polite"></div>
 <div class="col agent-note fx gone" id="away-line" role="status" hidden><div class="fx-in" id="away-line-in"></div></div><div class="col agent-note" id="agent-note"></div>
@@ -2376,7 +2322,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function paintLight() {
     var next = lightState();
-    document.querySelectorAll('.ab-logo,.ab-icon').forEach(function (node) {
+    document.querySelectorAll('.ab-icon').forEach(function (node) {
       var names = String(node.getAttribute('class') || '').split(' ').filter(function (one) { return one && LIGHT_STATES.indexOf(one) === -1; });
       var value = names.concat(next).join(' ');
       if (node.getAttribute('class') !== value) node.setAttribute('class', value);
@@ -2516,7 +2462,6 @@ const PAGE_SCRIPT = String.raw`
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
-    if (drawerOpen) setDrawer(false, true);
     paintLight();
     var movedMain = document.querySelector('main');
     movedMain.textContent = '';
@@ -2533,7 +2478,6 @@ const PAGE_SCRIPT = String.raw`
         add(movedMain, area, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(text); }, '', true, true)));
       });
     }
-    document.getElementById('side').hidden = true;
     clearClosedDetail();
     // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
     // A browser that refuses (a tab with history, Firefox) leaves the line above.
@@ -2549,13 +2493,11 @@ const PAGE_SCRIPT = String.raw`
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
-    if (drawerOpen) setDrawer(false, true);
     paintLight();
     offline.textContent = '';
     var lostMain = document.querySelector('main');
     lostMain.textContent = '';
     add(lostMain, el('p', '', w('serveSessionLost')));
-    document.getElementById('side').hidden = true;
     clearClosedDetail();
   }
   function clearClosedDetail() {
@@ -3412,7 +3354,6 @@ const PAGE_SCRIPT = String.raw`
     var isSheet = Boolean(entry && isPhoneDetail() && entry.kind === 'card');
     shell.setAttribute('data-sheet', isSheet ? '1' : '');
     document.getElementById('stage').inert = isSheet;
-    document.getElementById('side').inert = isSheet || (window.innerWidth < 560 && !drawerOpen);
     if (isSheet) {
       rail.setAttribute('role', 'dialog');
       rail.setAttribute('aria-modal', 'true');
@@ -4777,72 +4718,9 @@ const PAGE_SCRIPT = String.raw`
     add(box, made);
     return made;
   }
-  // The sidebar folds to a rail of icons at any width from 560px up; the pick is kept. Below 800px it starts folded.
-  // The footer (version link, theme, Close the board) lives at the foot of the full sidebar, and under the work otherwise.
-  function savedSide() {
-    var kept = '';
-    try { kept = localStorage.getItem('agent-board.side') || ''; } catch (e) {}
-    return kept === 'rail' || kept === 'full' ? kept : '';
-  }
-  var sidePick = savedSide();
-  // A narrow window has no sidebar on the page, so the same aside opens as a drawer over the work: the shell
-  // says it is open, the backdrop covers the rest, and the page behind does not scroll. Focus moves into the
-  // drawer when it opens and back to its button when it closes; Tab stays inside while it is open.
-  var drawerOpen = false;
-  function focusablesIn(node, list) {
-    if (!node || !node.childNodes) return list;
-    node.childNodes.forEach(function (child) {
-      if (child.tagName === 'BUTTON' || (child.tagName === 'A' && child.getAttribute && child.getAttribute('href'))) list.push(child);
-      focusablesIn(child, list);
-    });
-    return list;
-  }
-  function drawerFocusable() {
-    var list = [];
-    var close = document.getElementById('drawer-close');
-    if (close) list.push(close);
-    var foot = document.getElementById('pfoot');
-    var footHome = document.getElementById('side-foot');
-    if (foot && footHome && foot.parentNode === footHome) focusablesIn(foot, list);
-    return list.filter(function (node) { return !node.disabled && !(node.closest ? node.closest('[hidden]') : node.hidden); });
-  }
-  function setDrawer(open, keepFocus) {
-    var shell = document.getElementById('shell');
-    var side = document.getElementById('side');
-    var btn = document.getElementById('drawer-btn');
-    if (!shell || !side || !btn) return;
-    // A wide window shows the sidebar itself, so there is no drawer to open.
-    if (open && typeof window.innerWidth === 'number' && window.innerWidth >= 560) return;
-    if (drawerOpen === open) return;
-    drawerOpen = open;
-    document.body.style.overflow = open ? 'hidden' : '';
-    fitSide();
-    if (open) {
-      var first = drawerFocusable()[0];
-      if (first) first.focus({ preventScroll: true });
-    } else if (!keepFocus) {
-      btn.focus({ preventScroll: true });
-    }
-  }
-  function fitSide() {
-    var width = window.innerWidth;
-    var shell = document.getElementById('shell');
-    if (typeof width !== 'number' || !shell) return;
-    var hasSide = width >= 560;
-    // A wide window shows the sidebar itself, so a drawer left open by a resize closes without taking focus.
-    if (hasSide && drawerOpen) { setDrawer(false, true); return; }
-    var isRail = hasSide && (sidePick === 'rail' || (sidePick !== 'full' && width < 800));
-    shell.setAttribute('data-rail', isRail ? '1' : '');
-    shell.setAttribute('data-drawer', drawerOpen ? '1' : '');
-    var toggle = document.getElementById('side-toggle');
-    var label = w(isRail ? 'pgSideOpen' : 'pgSideFold');
-    toggle.setAttribute('aria-expanded', String(!isRail));
-    toggle.setAttribute('aria-label', label);
-    toggle.setAttribute('title', label);
-    var drawerBtn = document.getElementById('drawer-btn');
-    if (drawerBtn) drawerBtn.setAttribute('aria-expanded', String(drawerOpen));
-    var side = document.getElementById('side');
-    if (side) side.inert = shell.getAttribute('data-sheet') === '1' || (!hasSide && !drawerOpen);
+  // A resize that changes where an opened item shows (beside the list, as a sheet, or in its row) moves it there.
+  function fitDetail() {
+    if (typeof window.innerWidth !== 'number') return;
     var layoutNow = detailLayout();
     if (layoutNow !== lastDetailLayout) {
       lastDetailLayout = layoutNow;
@@ -4866,13 +4744,6 @@ const PAGE_SCRIPT = String.raw`
         railTransferredKey = '';
       }
     }
-    var foot = document.getElementById('pfoot');
-    // The footer lives at the foot of the sidebar when it is shown full, or in the drawer when that is open; otherwise under the work.
-    var inSide = (hasSide && !isRail) || (!hasSide && drawerOpen);
-    var home = inSide ? document.getElementById('side-foot') : document.querySelector('main');
-    if (!foot || !home || foot.parentNode === home) return;
-    if (inSide) home.appendChild(foot);
-    else home.insertBefore(foot, document.getElementById('note'));
   }
   // While a row is open the list it is in keeps its order, so what is being read does not move; anything new comes first,
   // except a session's next row, which takes the place its last one left, and a new running row, which comes after the row
@@ -6036,7 +5907,7 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   if (typeof document.addEventListener === 'function') document.addEventListener('keydown', function (event) {
-    // Let Settings own Escape and Tab while it sits modal above an open drawer.
+    // Settings keeps Escape and Tab while it is open.
     var settings = document.getElementById('settings');
     if (event.defaultPrevented || (settings && !settings.hidden)) return;
     if (selectedKey && isPhoneDetail() && document.getElementById('shell').getAttribute('data-sheet') === '1') {
@@ -6066,21 +5937,6 @@ const PAGE_SCRIPT = String.raw`
         searchBox.focus();
         return;
       }
-    }
-    // The drawer takes Esc to close and keeps Tab inside it; the page behind is not reachable while it is open.
-    if (drawerOpen) {
-      if (event.key === 'Escape') { setDrawer(false); return; }
-      if (event.key !== 'Tab') return;
-      var list = drawerFocusable();
-      if (!list.length) return;
-      var at = list.indexOf(document.activeElement);
-      var wrap = null;
-      if (event.shiftKey) { if (at <= 0) wrap = list[list.length - 1]; }
-      else if (at === -1 || at === list.length - 1) { wrap = list[0]; }
-      if (!wrap) return;
-      wrap.focus({ preventScroll: true });
-      if (typeof event.preventDefault === 'function') event.preventDefault();
-      return;
     }
     if (shortcut && (event.key === 'j' || event.key === 'k')) {
       var items = Array.from(board.querySelectorAll('.q-toggle, button.row-btn')).filter(function (node) {
@@ -6139,31 +5995,20 @@ const PAGE_SCRIPT = String.raw`
     var head = document.getElementById('head');
     new ResizeObserver(function () { document.documentElement.style.setProperty('--head-h', head.offsetHeight + 'px'); }).observe(head);
   }
-  document.getElementById('side-toggle').addEventListener('click', function () {
-    sidePick = document.getElementById('shell').getAttribute('data-rail') === '1' ? 'full' : 'rail';
-    try { localStorage.setItem('agent-board.side', sidePick); } catch (e) {}
-    fitSide();
-  });
-  // The drawer: its button toggles it, its Close button and the backdrop shut it.
-  document.getElementById('drawer-btn').addEventListener('click', function () { setDrawer(!drawerOpen); });
-  document.getElementById('drawer-close').addEventListener('click', function () { setDrawer(false); });
-  document.getElementById('drawer-backdrop').addEventListener('click', function () { setDrawer(false); });
   document.getElementById('detail-backdrop').addEventListener('click', function () { closeDetailRail(true); });
-  if (typeof window.addEventListener === 'function') window.addEventListener('resize', fitSide);
-  fitSide();
+  if (typeof window.addEventListener === 'function') window.addEventListener('resize', fitDetail);
+  fitDetail();
   document.getElementById('close').addEventListener('click', function () {
     if (isUnreachable) return;
     beginPress();
     say(w('pressPending'), '', 'close');
     var shut = function () {
       isClosed = true;
-      if (drawerOpen) setDrawer(false, true);
-      paintLight();
+        paintLight();
       clearTimeout(timer);
       var main = document.querySelector('main');
       main.textContent = '';
       add(main, el('p', '', w('serveClosed')));
-      document.getElementById('side').hidden = true;
       // The panel beside main stays: it may hold an answer that was typed and not sent (#2705).
       if (!settings.hidden) closeSettings();
     };
