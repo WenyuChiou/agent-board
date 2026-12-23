@@ -516,7 +516,8 @@ const readsAsBoard = (answer: string): boolean => {
   const after = lines.slice(end).join('\n')
   // A code block or a list beside the board (a test log, a diff, what was done) is work.
   // The indent stays on its line, so a run of blank lines is not crossed again from each one.
-  const isAside = (text: string): boolean => !/```|^[ \t]*(?:[-*+]|\d+[.)])\s/m.test(text)
+  // Any mark a list is written with counts (#2471), except `✓`: the board's own lines about today start with it.
+  const isAside = (text: string): boolean => !/```|^[ \t]*(?:(?:[-*+•◦‣·–—]|\d+[.)])\s|✅|\d+、)/m.test(text)
 
   return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after)
 }

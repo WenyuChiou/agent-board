@@ -6191,7 +6191,7 @@ export const LINES = [
 "`);",
 "  const after = lines.slice(end).join(`",
 "`);",
-"  const isAside = (text) => !/```|^[ \\t]*(?:[-*+]|\\d+[.)])\\s/m.test(text);",
+"  const isAside = (text) => !/```|^[ \\t]*(?:(?:[-*+•◦‣·–—]|\\d+[.)])\\s|✅|\\d+、)/m.test(text);",
 "  return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after);",
 "};",
 "var isBoardAnswer = (answer) => {",
