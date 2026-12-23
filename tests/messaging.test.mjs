@@ -4268,9 +4268,12 @@ test('a turn that starts late, after its message was reported unsure, keeps a de
   await idlePolls(board, 45, one)
   assert.equal((await idleSend(board, one, 'AB-2624-LATE')).status, 200)
   const claimed = await idleTake(board, one, 'AB-2624-LATE')
-  // hooks/receiver.ts says so 30 s after it handed the message over and no turn began; the turn may still come.
+  await idleReceipt(board, one, claimed, 'accepted')
+  assert.equal(stored('AB-2624-LATE').status, 'accepted')
+  // hooks/receiver.ts accepts a message, hands it over, and says so when no turn began within 30 s; the turn may still come.
+  await idlePolls(board, 0.5, one)
   assert.equal((await board.call('/api/messages/receipt', { id: claimed.id, nonce: claimed.nonce, status: 'uncertain', error: 'DELIVERY_UNCERTAIN', ...whoOf(one) })).status, 200)
-  assert.deepEqual([stored('AB-2624-LATE').status, stored('AB-2624-LATE').error], ['uncertain', 'DELIVERY_UNCERTAIN'])
+  assert.deepEqual([stored('AB-2624-LATE').status, stored('AB-2624-LATE').error, stored('AB-2624-LATE').hasAccepted], ['uncertain', 'DELIVERY_UNCERTAIN', true])
   await idlePolls(board, 20, one)
   await idleStays(board)
   await idleReceipt(board, one, claimed, 'acknowledged')
@@ -4354,18 +4357,28 @@ test("a Codex turn that waits on an approval does not keep a default page: it cl
     const board = await open(null, ['--codex-send'])
     delete process.env.AGENT_BOARD_CODEX_BIN
     const first = await codexConnection(board)
-    // From here on no page asks. The jump ends the receiver's 15 s lease, so it registers again.
+    // From here on no page asks: the board's clock is `since()` past the last page request, and it answered last at `seen`.
+    const quiet = Date.now(), limit = 60 * MINUTE
+    let jumped = 58 * MINUTE, seen = 0
+    const since = () => Date.now() - quiet + jumped
+    // The jump ends the receiver's 15 s lease, so it registers again.
     await idlePass(board, 58)
     const connection = await waitFor(async () => (await board.call('/api/messages/targets', {})).body.connections.find(one => one.session === codexCurrent && one.id !== first.id))
     assert.equal(await codexSend(board, connection), 200)
     await waitFor(() => saved()[0] === 'accepted')
     // The last two minutes in steps of 8 s, each once the receiver's own poll has renewed its 15 s lease after the one before.
-    const lease = async () => { try { return (await board.call('/api/messages/targets', {})).body.connections.find(one => one.id === connection.id)?.expires } catch { return undefined } }
-    for (let step = 0; step < 30 && !board.isGone; step++) {
+    const lease = async () => {
+      const at = since()
+      try { const { connections } = (await board.call('/api/messages/targets', {})).body; seen = at; return connections.find(one => one.id === connection.id)?.expires } catch { return undefined }
+    }
+    while (!board.isGone && since() < limit) {
       const before = await lease()
+      jumped += 8000
       await board.call('/api/messages/targets', {}, jumpBy(8000)).catch(() => undefined)
       for (const until = Date.now() + 5000; !board.isGone && Date.now() < until && await lease() < before + 7000;) await pause(50)
     }
+    // One step before the limit it still answered; past it the clock is not moved again, and the page goes.
+    assert.ok(seen >= limit - 10_000, `gone ${Math.round((limit - seen) / 1000)} s before the limit; ${board.stderr()}`)
     await idleExits(board, 10_000)
     const proxy = Number(readFileSync(pidFile, 'utf8'))
     await waitFor(async () => { try { process.kill(proxy, 0); return false } catch { return true } })
