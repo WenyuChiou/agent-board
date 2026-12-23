@@ -57,6 +57,7 @@ const READ_PAGE = `(() => {
   const shown = all.filter(one => one.getClientRects().length > 0)
   const values = pick => [...new Set(shown.map(one => pick(getComputedStyle(one))))].sort()
   return {
+    origin: location.origin,
     // The page's frame has an empty board; it is filled when the board's data is drawn.
     isBoardDrawn: Boolean(document.getElementById('board')?.childElementCount),
     elements: all.length,
@@ -214,37 +215,26 @@ export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000
 }
 
 // The cold-open total of a `readInBrowser` read made with `since`: from that moment (before the launch) to the browser's
-// start, and from its start through the first drawn frame. With more reads of the same page after it, the launch and the
-// board's own answers are still the first read's, the cold ones, and the browser's time around them is the quickest of
-// all: a runner can hold any one browser for seconds around the board's answers (#2531).
-export const coldOpenMs = (first, ...again) => {
-  const browserMs = ({ startMs, firstDrawnMs, boardMs = 0 }) => startMs + firstDrawnMs - boardMs
-  return (first.beforeLaunchMs ?? 0) + (first.boardMs ?? 0) + Math.min(...[first, ...again].map(browserMs))
-}
+// start, and from its start through the first drawn frame.
+export const coldOpenMs = ({ beforeLaunchMs = 0, startMs, firstDrawnMs }) => beforeLaunchMs + startMs + firstDrawnMs
 
 // The page's own clock, in ms from the navigation: when its address was asked for and answered, and the same for the
 // board's data. A slow board shows in the answers; a slow browser shows in the gaps around them.
 const READ_TIMES = `(() => {
   const page = performance.getEntriesByType('navigation')[0]
   const data = performance.getEntriesByType('resource').find(one => new URL(one.name).pathname === '/api/board')
-  return { origin: performance.timeOrigin, fetchStart: page?.fetchStart, connectStart: page?.connectStart, connectEnd: page?.connectEnd, first: page?.responseStart, interactive: page?.domInteractive, asked: page?.requestStart, answered: page?.responseEnd, dataAsked: data?.requestStart, dataAnswered: data?.responseEnd }
+  return { origin: performance.timeOrigin, asked: page?.requestStart, answered: page?.responseEnd, dataAsked: data?.requestStart, dataAnswered: data?.responseEnd }
 })()`
 export const pageTimes = (times, navigatedAt) => {
   const at = value => Number.isFinite(value) ? Math.round(times.origin + value - navigatedAt) : '?'
   return 'page asked at ' + at(times?.asked) + ' and answered at ' + at(times?.answered) + '; data asked at ' + at(times?.dataAsked) + ' and answered at ' + at(times?.dataAnswered)
 }
 
-// How long the board took to answer for the page and for its data. A time the browser never had counts as none.
-export const answerMs = times => {
-  const took = times ? [times.answered - times.asked, times.dataAnswered - times.dataAsked] : []
-  return took.reduce((sum, ms) => sum + (Number.isFinite(ms) ? ms : 0), 0)
-}
-
 // A page with no board on it: what any page here needs of the browser (a style, both scripts of text, a script, one
 // request for data), so its time is the browser's and the computer's alone. `tellBarePage` says it in one line.
 const BARE_PAGE = '<!doctype html><meta charset="utf-8"><title>no board</title><style>body{font:16px system-ui,sans-serif}</style><div id="shell"><div id="board"></div></div>'
   + '<script>fetch("/api/board").then(answer => answer.text()).then(text => { const line = document.createElement("p"); line.textContent = text; document.getElementById("board").append(line) })</script>'
-export const readBarePage = async (options = {}) => {
+export const withBarePage = async fn => {
   const page = createServer((request, answer) => {
     const isData = request.url === '/api/board'
     answer.setHeader('content-type', isData ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8')
@@ -252,7 +242,7 @@ export const readBarePage = async (options = {}) => {
   })
   try {
     await new Promise((done, failed) => { page.once('error', failed); page.listen(0, '127.0.0.1', done) })
-    return await readInBrowser('http://127.0.0.1:' + page.address().port + '/', options)
+    return await fn('http://127.0.0.1:' + page.address().port + '/')
   } finally {
     page.closeAllConnections()
     await new Promise(done => page.close(done))
@@ -262,7 +252,7 @@ export const tellBarePage = async options => {
   const began = performance.now()
   const took = () => Math.round(performance.now() - began) + ' ms'
   try {
-    const page = await readBarePage(options)
+    const page = await withBarePage(url => readInBrowser(url, options))
     return took() + ' (browser start ' + Math.round(page.startMs) + '; first draw ' + Math.round(page.firstDrawnMs) + ': ' + page.times + ')'
   } catch (error) {
     return 'failed after ' + took() + ' (' + error.name + ')'
@@ -299,18 +289,20 @@ export const browserTarget = async ({ profile, until, hasExited = () => false, p
 // closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
 // With `since` (a process.hrtime.bigint() from before the launch) the read also gives `beforeLaunchMs`; `startMs` is the
 // browser's own start, and a browser that never started or connected throws a BrowserStartError.
+// With `first` (another page's address) the browser opens that page before `url`, in none of the times above: the read says
+// how it went in `firstPage`. A browser with a new profile can hold its first request back for seconds, whatever the page (#2531).
 // Each of `views` (`{name, width, press?, read}`) then resizes that page, presses an element if asked and evaluates its `read`.
-export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [], since, extraArgs = [] } = {}) => {
+export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [], since, first } = {}) => {
   if (!executable) throw new Error('No Chromium browser found: set AGENT_BOARD_KIT_BROWSER to one')
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
-  const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', ...extraArgs, 'about:blank']
+  const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
   if (process.platform === 'linux') args.unshift('--no-sandbox')
   // A process group of its own off Windows, so that closing can end every process of it.
   const spawnedAt = process.hrtime.bigint()
   const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile), detached: process.platform !== 'win32' })
   let socket, send, isConnected = false
   const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
-  const until = Date.now() + limitMs
+  let until = Date.now() + limitMs
   const waitFor = async (what, probe) => {
     for (;;) {
       const value = await probe()
@@ -326,23 +318,26 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     send = devtools(socket, exited)
     isConnected = true
     if (width) await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
-    const navigated = performance.now()
-    const navigatedAt = performance.timeOrigin + navigated
     // From `since` to the browser's spawn, and from its spawn to the navigation: the first draw is timed from the navigation.
     const startMs = Number(process.hrtime.bigint() - spawnedAt) / 1e6
     const beforeLaunchMs = since === undefined ? 0 : Number(spawnedAt - since) / 1e6
-    await send('Page.navigate', { url })
-    const settle = settledDraw()
-    const read = { ...await waitFor('drawn page', async () => {
-      await pause(pollMs)
-      const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
-      return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
-    }), startMs, beforeLaunchMs }
     const evaluate = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value
-    const times = await evaluate(READ_TIMES)
-    read.times = pageTimes(times, navigatedAt)
-    read.boardMs = answerMs(times)
-    read.raw = { ...times, origin: times.origin - navigatedAt }
+    const open = async address => {
+      const navigated = performance.now()
+      const navigatedAt = performance.timeOrigin + navigated
+      await send('Page.navigate', { url: address })
+      const settle = settledDraw()
+      const drawn = await waitFor('drawn page', async () => {
+        await pause(pollMs)
+        const { origin, ...value } = await evaluate(READ_PAGE) ?? {}
+        // The page before this one can still be there for a moment, drawn.
+        return origin === new URL(address).origin ? settle(value, Math.round(performance.now() - navigated)) : undefined
+      })
+      return { ...drawn, times: pageTimes(await evaluate(READ_TIMES), navigatedAt) }
+    }
+    const firstPage = first === undefined ? undefined : await open(first)
+    until = Date.now() + limitMs
+    const read = { ...await open(url), startMs, beforeLaunchMs, ...(firstPage && { firstPage }) }
     if (!width) return read
     const look = await evaluate(READ_LOOK)
     if (!look) throw new Error('The headless browser gave no look of the page')

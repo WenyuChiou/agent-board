@@ -15,8 +15,8 @@ import { hidePage } from '../kit/hidden-page.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
-import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser } from '../kit/page-measure.mjs'
-import { COLD_DRAW_CI_MS, COLD_DRAW_READS, SERVE_FIRST_BYTES, SERVE_LIST_MS, SERVE_TIMED_REQUESTS, SERVE_WARM_UP_REQUESTS } from './lib/budget.mjs'
+import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser, withBarePage } from '../kit/page-measure.mjs'
+import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS, SERVE_TIMED_REQUESTS, SERVE_WARM_UP_REQUESTS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
 import { spawnIsolated } from './lib/spawn.mjs'
@@ -207,23 +207,21 @@ const steps = [
     const launchMs = Number(BigInt(records.find(one => one.kind === 'launch').at) - began) / 1e6
     // The limit covers a cold browser start too (slow on Linux runners). The browser reports the time from `began`,
     // before the board's launch, to its own start, so the total below runs from before the launch through the first drawn frame.
-    const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began })
-    // The same page in new browsers, always as many, whatever the first read took (COLD_DRAW_READS in budget.ts).
-    const again = []
-    while (again.length < COLD_DRAW_READS - 1) again.push(await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40 }))
+    // Between that start and the board's page the browser opens a page with no board, outside the total: a new browser on a
+    // Windows runner held its first request back for 1 to 19 s, whatever the page (#2531), and a person's browser is running.
+    const page = await withBarePage(first => readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began, first }))
     const failures = []
-    const coldMs = coldOpenMs(page, ...again)
+    const coldMs = coldOpenMs(page)
     // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw, and
     // the page's own times whether the board's answers or the browser around them took long.
-    const parts = [page, ...again].map(read => `browser start ${Math.round(read.startMs)}, first draw ${Math.round(read.firstDrawnMs)}: ${read.times}`).join(' | ')
-    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}; ${parts})`)
+    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)}: ${page.times}; the page before it, not counted: first draw ${page.firstPage.firstDrawnMs}: ${page.firstPage.times})`)
     // G3 (#2190) is 4,000 ms on the owner's computer. A shared CI runner gets COLD_DRAW_CI_MS (budget.ts): this total holds
     // the launch and a real browser's start and first draw, more than the page-open time the start-up journey takes.
     requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? COLD_DRAW_CI_MS : 4000)
     // Past the limit on CI, the same browser draws a page with no board, right after and outside the timed part. It changes
     // no verdict: the failure says whether this runner was slow for any page, which is what #1827 asks before a rerun.
     if (failures.length && process.env.CI) {
-      failures[0] += ` (${parts}; a page with no board right after: ${await tellBarePage({ limitMs: 60_000, pollMs: 40 })}; before the first world: ${warmUp})`
+      failures[0] += ` (${page.times}; a page with no board right after: ${await tellBarePage({ limitMs: 60_000, pollMs: 40 })}; before the first world: ${warmUp})`
     }
     if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
