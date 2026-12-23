@@ -15254,7 +15254,7 @@ test('running rows show up to thirty before "N more" (#2722)', async () => {
   } finally { await board.close() }
 })
 
-test('Stopped opens with the newest five, the rest behind "N more", and Finished stays one closed line (#2722)', async () => {
+test('Stopped opens with the newest three, the rest behind "N more", and Finished stays one closed line (#2722)', async () => {
   const stopped = Array.from({ length: 8 }, (_, index) => groupedBlock(String(49950000 + index), 'codex', 'ended', 'alpha-demo', `Stopped run ${index}`, ['- [~] Last step'], 100 + index))
   const done = groupedBlock('49960001', 'codex', 'done', 'alpha-demo', 'Just finished run', ['- [x] Finished'], 1)
   const before = await groupedPage(stopped.join('\n'))
@@ -15262,8 +15262,8 @@ test('Stopped opens with the newest five, the rest behind "N more", and Finished
   try {
     const dom = await pageDom(before.html, before.model, { width: 1280 })
     const section = () => dom.node('board').childNodes.find(node => shownWords(node).includes(EN.pgStopped))
-    assert.deepEqual(rowsIn(section()).map(titleIn), [0, 1, 2, 3, 4].map(index => `Stopped run ${index}`))
-    const more = section().querySelectorAll('button').find(node => node.textContent === EN.groupMore(3))
+    assert.deepEqual(rowsIn(section()).map(titleIn), [0, 1, 2].map(index => `Stopped run ${index}`))
+    const more = section().querySelectorAll('button').find(node => node.textContent === EN.groupMore(5))
     assert.ok(more, 'a press shows the older ones')
     more.click()
     assert.equal(rowsIn(section()).length, 8)
@@ -15274,13 +15274,16 @@ test('Stopped opens with the newest five, the rest behind "N more", and Finished
   } finally { await before.board.close(); await after.board.close() }
 })
 
-test('a saved agent filter is cleared when the page opens, so it hides no question (#2722)', async () => {
+test('an agent filter that an earlier page saved hides no question, and a pick is not saved (#2722)', async () => {
   const { board, model, html } = await groupedPage([asking(1, 3), running(1, 'alpha-demo')].join('\n'))
   try {
     const storage = new Map([['agent-board.filter', 'codex']])
     const dom = await pageDom(html, model, { width: 1280, storage })
     assert.deepEqual(questionsIn(dom), ['Ship sample 1?'])
-    assert.equal(storage.has('agent-board.filter'), false)
+    // A pick narrows this page only: what an earlier page saved stays as it was, read by nobody.
+    dom.node('side-agents').querySelectorAll('[data-agent]').find(node => node.getAttribute('data-agent') !== 'codex').click()
+    assert.equal(dom.node('filter-clear').hidden, false)
+    assert.equal(storage.get('agent-board.filter'), 'codex')
   } finally { await board.close() }
 })
 
@@ -15466,7 +15469,7 @@ test('stale saved agent filter clears cleanly and LAN models preserve interface 
   assert.equal(lanModel.asks[0].surface, 'Codex desktop app')
   assert.equal(lanModel.groups[0].rows[0].surface, 'Codex desktop app')
   const dom = await pageDom(await sourcePage(), lanModel, { width: 1280, storage: new Map([['agent-board.filter', 'gemini']]) })
-  // Absent stored agent 'gemini' is cleared from pg.filters.agents so Codex questions still show.
+  // A stored agent is not read, so Codex questions still show.
   assert.ok(shownWords(dom.node('needs')).includes('Approve desktop edit?'))
   assert.equal(dom.node('filter-clear').hidden, true)
   // On LAN, Codex desktop app session still counts under App (2 items: 1 question + 1 working row).

@@ -4,7 +4,7 @@ import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
-import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
+import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { startCss, startScript } from './page-start'
 import { dockScript } from './board-dock'
@@ -2003,9 +2003,10 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 ${motionCss}
 `
 
-// Running rows shown before "N more", and the stopped rows open with them.
+// Running rows shown before "N more", and the stopped rows open with them: three, so that a board of thousands of tasks
+// stays under the page's element limit (tests/e2e/lifecycle.test.mjs).
 const RUNNING_SHOWN = 30
-const STOPPED_SHOWN = 5
+const STOPPED_SHOWN = 3
 
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
@@ -2218,7 +2219,6 @@ const PAGE_SCRIPT = String.raw`
   var latest = null;
   var awaySnap = null;
   var connections = [];
-  ${filterStore}
   ${agentFade}
   var fadeChips = agentFade(document.getElementById('chips'));
   function w(key, a, b) {
@@ -4746,7 +4746,6 @@ const PAGE_SCRIPT = String.raw`
   function setFilter(id) {
     pg.filters.agents = !id || (pg.filters.agents.length === 1 && pg.filters.agents[0] === id) ? [] : [id];
     syncFilterMirrors();
-    saveFilter(pg.filter);
     paintFilter();
     if (latest && latest.view) drawNote(chipEntries(latest.view));
     layout();
@@ -4762,7 +4761,6 @@ const PAGE_SCRIPT = String.raw`
     else list.splice(index, 1);
     syncFilterMirrors();
     if (kind === 'agents') {
-      saveFilter(pg.filter);
       paintFilter();
       if (latest && latest.view) drawNote(chipEntries(latest.view));
     }
@@ -4777,7 +4775,6 @@ const PAGE_SCRIPT = String.raw`
     pg.filters.interfaces = [];
     pg.openMenu = '';
     syncFilterMirrors();
-    saveFilter('');
     paintFilter();
     if (latest && latest.view) drawNote(chipEntries(latest.view));
     layout();
@@ -6038,8 +6035,6 @@ const PAGE_SCRIPT = String.raw`
     var questionKeys = Object.create(null);
     (model.asks || []).forEach(function (ask) { questionKeys[ask.key] = true; });
     Object.keys(cardChoices).forEach(function (key) { if (!questionKeys[key]) delete cardChoices[key]; });
-    // An agent filter an earlier page kept could hide a question, so it is dropped as the page opens (#2722).
-    if (!hasDrawn) saveFilter('');
     // An answer that was sent stops counting as waiting for the person (tab title, inbox dot, agent badges) until it comes back.
     pg.sentBy = Object.create(null);
     pg.sentTotal = 0;

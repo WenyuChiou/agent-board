@@ -235,17 +235,7 @@ export const motionCss = `
 .open>.fold,.open>.fx>.fx-in>.fold,.card.open>.c-body>.fold{grid-template-rows:1fr}
 @keyframes glow{from{background:var(--current)}to{background:transparent}}
 @keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}
-/* switching a view: the new content rises 6px and fades in; nothing else moves */
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.dots i{opacity:.7}}
-`
-
-// The agent filter is written the way the theme is: in a cookie, which every port of the live page shares,
-// and in storage for a page that is a file. The page does not read it back (#2722). Text for the page's own script.
-export const filterStore = String.raw`
-  function saveFilter(agent) {
-    try { if (agent) localStorage.setItem('agent-board.filter', agent); else localStorage.removeItem('agent-board.filter'); } catch (e) {}
-    try { document.cookie = 'agent-board.filter=' + agent + '; Path=/; SameSite=Strict; Max-Age=' + (agent ? 365 * 24 * 3600 : 0); } catch (e) {}
-  }
 `
 
 // The row of agent icons never wraps: when it is full it scrolls sideways, and the edge that has more fades.
