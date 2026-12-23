@@ -248,7 +248,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       const texts: string[] = []
       records = localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
         current = record
-        const saved = readLocal(record)
+        const saved = transaction.readStrict(record)
         texts.push(saved)
         return { record, names: typeof setupRecordUpdate(saved, worker, sha256(before), sha256(after), isWin) === 'string', update: setupRecordUpdate(saved, worker, null, sha256(after), isWin) }
       })
