@@ -31,7 +31,7 @@ test('/ j k Enter Esc work', { concurrency: false, timeout: 120_000 }, async () 
     await firstItem.waitFor({ state: 'visible' })
     await secondItem.waitFor({ state: 'visible' })
 
-    const search = page.locator('#side-search')
+    const search = page.locator('#search')
     await page.keyboard.press('/')
     assert.equal(await focused(search), true)
     await page.keyboard.press('Escape')

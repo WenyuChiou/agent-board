@@ -17,11 +17,12 @@ export const pageTokens = (headHeight = '54px'): string => {
     // JhengHei UI on Windows. A CJK web font would be megabytes, so none is embedded.
     'font-sans': 'Inter,"PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif',
     'font-mono': 'ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Menlo,Consolas,"Liberation Mono",monospace',
-    // Four sizes (#2144), each growing with the reader's own font size (max of a floor and a rem value). 2xs (12) is
+    // Four sizes (#2144) and, under a finger, one for the search field's words: a phone zooms into a field whose words
+    // are under 16px (#2722). Each growing with the reader's own font size (max of a floor and a rem value). 2xs (12) is
     // section headings and their counts; xs (13) is ages, meta lines and small labels; sm (14) is body, buttons, row
     // titles, steps, inputs and the brand; lg (18) is the empty-page and Settings headings. A heading is quiet,
     // secondary text: it is told apart by its place and its count, not by size or colour.
-    'text-2xs': 'max(12px,.75rem)', 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-lg': 'max(18px,1.125rem)',
+    'text-2xs': 'max(12px,.75rem)', 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-lg': 'max(18px,1.125rem)', 'text-field': 'max(16px,1rem)',
     'radius-s': '6px', 'radius-m': '10px', 'radius-round': '999px',
     // Spacing on a 4px scale; a control is at least 36px tall (44px under a coarse pointer, in the page's CSS).
     's1': '4px', 's2': '8px', 's3': '12px', 's4': '16px', 's5': '24px', 's6': '32px', 's7': '48px', 'hit': '36px',
@@ -39,8 +40,6 @@ export const pageTokens = (headHeight = '54px'): string => {
     'bar-done': 'color-mix(in srgb,var(--ink) 60%,var(--surface))', 'bar-now': 'var(--ink)',
     'btn-line': 'color-mix(in srgb,var(--ink) 55%,var(--surface))',
     'head-h': headHeight,
-    // The row of agents on a phone; the page measures it once it is drawn.
-    'agents-h': '56px',
     ...Object.fromEntries(AGENT_ICONS.map(icon => [`ag-${icon.file}`, icon.tile])),
   }
   const dark = `${cssVars(DARK)};${cssVars(PAGE_DARK)};color-scheme:dark`
@@ -240,23 +239,6 @@ export const motionCss = `
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.dots i{opacity:.7}}
 `
 
-// The row of agent icons never wraps: when it is full it scrolls sideways, and the edge that has more fades.
-// Returns the function that works that out again (after a redraw or a press); for the page's own script.
-export const agentFade = String.raw`
-  function agentFade(row) {
-    if (!row) return function () {};
-    function sync() {
-      var tail = row.scrollWidth - row.clientWidth - row.scrollLeft > 2;
-      var head = row.scrollLeft > 2;
-      var next = String(row.className || '').replace(/\s*\bmore-(?:left|right)\b/g, '') + (head ? ' more-left' : '') + (tail ? ' more-right' : '');
-      if (next !== row.className) row.className = next;
-    }
-    if (typeof row.addEventListener === 'function') row.addEventListener('scroll', sync);
-    if (typeof window.addEventListener === 'function') window.addEventListener('resize', sync);
-    return sync;
-  }
-`
-
 export const pageBaseCss = `
 @font-face{font-family:Inter;src:url(data:font/woff2;base64,${FONT_REGULAR}) format('woff2');font-weight:400;font-display:swap;/* ${FONT_LICENSE} */}
 @font-face{font-family:Inter;src:url(data:font/woff2;base64,${FONT_SEMIBOLD}) format('woff2');font-weight:600;font-display:swap}
@@ -281,34 +263,6 @@ button:hover,.btn:hover,summary:hover{background-color:var(--hover)}
 @media (prefers-reduced-motion:no-preference){.theming,.theming *,.theming *::before,.theming *::after{transition:background-color var(--dur-theme) ease,border-color var(--dur-theme) ease,color var(--dur-theme) ease,fill var(--dur-theme) ease,box-shadow var(--dur-theme) ease!important}}
 @media (max-width:600px){.brand h1{font-size:var(--text-sm)}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
-`
-
-// The row of agent icons, used by the live page.
-export const agentRowCss = `
-.agents{position:sticky;top:var(--head-h,56px);z-index:4;background:var(--ground);border-bottom:1px solid var(--line)}
-.agents-in{display:flex;gap:var(--s2);overflow-x:auto;scrollbar-width:none;scroll-snap-type:x proximity;padding-top:var(--s2);padding-bottom:var(--s2)}
-.agents-in::-webkit-scrollbar{display:none}
-/* When the icons do not fit the row scrolls sideways and the edge that has more fades, so the last icon shows partly; it never wraps. */
-.agents-in.more-right{-webkit-mask-image:linear-gradient(to right,var(--ink) calc(100% - 28px),transparent);mask-image:linear-gradient(to right,var(--ink) calc(100% - 28px),transparent)}
-.agents-in.more-left{-webkit-mask-image:linear-gradient(to left,var(--ink) calc(100% - 28px),transparent);mask-image:linear-gradient(to left,var(--ink) calc(100% - 28px),transparent)}
-.agents-in.more-left.more-right{-webkit-mask-image:linear-gradient(to right,transparent,var(--ink) 28px,var(--ink) calc(100% - 28px),transparent);mask-image:linear-gradient(to right,transparent,var(--ink) 28px,var(--ink) calc(100% - 28px),transparent)}
-.chip{position:relative;flex:none;scroll-snap-align:start;display:inline-flex;align-items:center;gap:var(--s1);min-width:44px;height:44px;padding:0 var(--s2);border:1px solid transparent;border-radius:var(--radius-m);background:transparent;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
-.chip .ag{width:28px;height:28px}
-/* A presence dot at the icon's bottom-right; a ring around the icon would read as selected. */
-.chip[data-presence]::after,.chip.working::after{content:'';position:absolute;left:25px;top:25px;width:14px;height:14px;border:2px solid var(--ground);border-radius:var(--radius-round);pointer-events:none}
-.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after{border-color:var(--alive);background:var(--ground)}
-.chip[data-presence="offline"]::after{border-radius:var(--radius-s);background:var(--muted)}
-.chip[data-presence="notseen"]::after{background:linear-gradient(var(--muted),var(--muted)) center/8px 2px no-repeat var(--ground)}
-.chip.working::after{border-color:var(--ground);border-radius:var(--radius-round);background:var(--alive)}
-.chip .c-name{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-.chip[aria-pressed="true"]{border-color:var(--ink);background:var(--current)}
-.badge{position:absolute;top:-2px;right:-2px;min-width:22px;height:22px;padding:0 var(--s1);border:2px solid var(--ground);border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
-.chip .badge{position:static;flex:none;border:0;line-height:22px}
-.badge:not(.bad)::before{content:"";display:inline-block;margin-right:var(--s1);width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
-.badge.bad{background:var(--alert);color:var(--on-accent)}
-.agent-note{display:grid;gap:var(--s1);padding-top:var(--s2);padding-bottom:var(--s2);color:var(--muted)}
-.agent-note:empty{display:none}
-.agent-note p{margin:0}.agent-note summary{cursor:pointer;display:inline}.agent-note summary::before{content:none}
 `
 
 // The Needs you sheet: the same section heading as every other section, then one raised sheet.
