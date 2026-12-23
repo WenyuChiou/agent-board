@@ -192,8 +192,9 @@ worker wrote it to the agent within the hook's time limit. When the board script
 before it finishes, the worker's write fails (`HOOK_WRITE_FAILED` in the local hook
 diagnostics), or the board does not take the acceptance (`HOOK_ACCEPT_FAILED`), the message is not handed out
 again: it reads Unsure. It turns Read once the agent's reply acknowledges it only where the hook kept the message's
-code for the end of the turn: Antigravity's hand-overs, Codex's at a step end in a terminal, and Grok's hold. One
-handed over at a Codex, Cursor, Gemini or Muse turn start stays Unsure.
+code for the end of the turn: Antigravity's hand-overs, Codex's at a step end in a terminal, an answer Codex's hook
+waited for in the desktop app, and Grok's hold. One handed over at a Codex, Cursor, Gemini or Muse turn start stays
+Unsure.
 
 This direct path also stops working if `remove --apply` removes its script. Use
 `npx @wenyuchiou/agent-board --recover-hooks` instead; with no board installed, it

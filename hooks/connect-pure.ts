@@ -1269,21 +1269,6 @@ export const setupWorkerPaths = (text: string): { home: string; script: string }
   try { return { home: JSON.parse(home) as string, script: JSON.parse(script) as string } } catch { return null }
 }
 
-// The command that updates setup's files in `folder` for `setupHome`, the home setup's worker names (#2488). Setup run for
-// another spelling of that home, such as a link to it, finds its records' paths outside that home and refuses to update, so
-// a home that is not the connect's is named. Setup --update looks for its records only in the data folder it is given, so a
-// folder that is not that home's default is named too. Each is quoted as setup quotes the commands it prints (`quote` in
-// scripts/setup-agent.mjs): PowerShell ends a single-quoted string at the curly single quotes too, so on Windows each is
-// doubled like ' (#1303).
-export const setupUpdateCommand = (folder: string, home: string, sep: string, setupHome: string = home): string => {
-  const isWindows = sep === '\\'
-  const quote = (value: string): string => /^[\w./:@=,-]+$/.test(value) ? value : isWindows
-    ? `'${value.replace(/['‘’‚‛]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
-  const isHome = connectPath(setupHome, isWindows) === connectPath(home, isWindows)
-  const isDefault = connectPath(folder, isWindows) === connectPath([setupHome, '.agent-board'].join(sep), isWindows)
-  return `npx @wenyuchiou/agent-board setup --update${isHome ? '' : ` --home ${quote(setupHome)}`}${isDefault ? '' : ` --data-dir ${quote(folder)}`}`
-}
-
 // Another folder's unfinished connection whose file stays unreadable names that file error.
 export const recoveryUnreadableCode = (problem: string): string | undefined => /^RECOVERY_UNREADABLE_(E[A-Z]{2,15})$/.exec(problem)?.[1]
 export const connectRecordPath = (home: string): string => [home.replace(/[\\/]+$/, ''), '.agent-board', 'legacy-connect.json'].join(home.includes('\\') ? '\\' : '/')
@@ -1396,7 +1381,7 @@ export const PROBLEM_ARGS = {
   connectRemoveFailed: ['string'],
   connectBoardRetained: ['string'],
   connectSetupBoardKept: ['string'],
-  connectSetupWorkerKept: ['string', 'string'],
+  connectSetupWorkerKept: ['string'],
   connectBoardReadFailed: ['string'],
   connectBoardFailed: ['string'],
   connectReporterFailed: ['string'],
@@ -1437,7 +1422,6 @@ export const setupProblemText = (problem: SetupProblem, s: Strings = ZH_TW): str
     case 'connectTooOld': return s[problem.message](...problem.args)
     case 'connectReadFailed':
     case 'connectSkipped':
-    case 'connectSetupWorkerKept':
     case 'connectFailed': return s[problem.message](problem.args[0], problem.args[1])
     default: return s[problem.message](problem.args[0])
   }
@@ -1457,15 +1441,6 @@ const setupRecordPaths = (text: string | null): string[] | null => {
     const { files, config } = record as { files?: unknown; config?: unknown }
     return [...(files !== null && typeof files === 'object' ? Object.keys(files) : []), ...(typeof config === 'string' ? [config] : [])]
   } catch { return null }
-}
-
-// The home setup ran for, of `homes` in order, as setup's records in `folder` show it: the first under which a record names a
-// file outside that folder, an agent's config or skill, which setup writes under its home (#2488). A hook worker names a home
-// too, but the person can edit that text; setup's records name what setup itself wrote. Null when no record shows one.
-export const setupRecordHome = (records: readonly (string | null)[], folder: string, homes: readonly string[], isWindows: boolean): string | null => {
-  const isUnder = (file: string, dir: string): boolean => connectPath(file, isWindows).startsWith(`${connectPath(dir, isWindows).replace(/\/$/, '')}/`)
-  const files = records.flatMap(text => setupRecordPaths(text) ?? []).filter(file => !isUnder(file, folder))
-  return homes.find(home => files.some(file => isUnder(file, home))) ?? null
 }
 
 // The data folders a config's setup hooks run from.

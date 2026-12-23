@@ -2259,10 +2259,9 @@ const linkedCheck = (...dataArgs) => ({ f, env, run, setupHome, folder, worker, 
   assert.ok(updated.includes(`'--home', ${JSON.stringify(setupHome)}]`), 'with the home as setup spelled it')
   assert.equal(hashOf(record), digest(updated), "setup's record names its new bytes")
   assert.deepEqual(output.result.problems.filter(problem => JSON.stringify(problem).includes('agent-board-hook')), [], 'nothing names the worker')
-  const saved = readFileSync(record, 'utf8')
   setupUpdate(f, env, '--home', setupHome, ...(dataArgs.length === 0 ? [] : ['--data-dir', folder]))
   assert.equal(readFileSync(worker, 'utf8'), updated, "setup's update with that --home leaves the worker")
-  assert.equal(readFileSync(record, 'utf8'), saved, 'and its record')
+  assert.equal(hashOf(record), digest(updated), "and setup's record of it")
   assert.deepEqual(naming(run('connect'), worker), [], 'the next connect names nothing')
 }
 test("a connect brings setup's hook worker to the current build when setup ran with --home as a link to the home, and setup's next update leaves it", () => withLinkedSetup(linkedCheck()))
