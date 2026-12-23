@@ -44,7 +44,8 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     && (agent === 'claude' || setupAgents.some(one => one === agent) || action === 'remove' && retiredAgents.some(one => one === agent))
   const execute = async (agent: string, mode: string, isApplying = false): Promise<AgentPlan> => {
     let result: unknown
-    const binary = agent === 'codex' && mode === '--codex-trust'
+    // Setup's record of an approval speaks for one Codex, so the check names the one this board was started with, if any (#2611).
+    const binary = agent !== 'codex' ? undefined : mode === '--codex-doctor' ? flag('--codex-bin') : mode === '--codex-trust'
       ? findProgram('codex', { named: flag('--codex-bin'), searches: [[discoverCodexBinary, process.env, process.platform, process.arch], 'path'] }) : undefined
     const extra = binary === undefined ? [] : ['--codex-bin', binary]
     await runCodexLocal([...context, mode, '--agent', agent, ...extra, ...(isApplying ? ['--apply'] : [])], o.progress, o.words(), undefined, {

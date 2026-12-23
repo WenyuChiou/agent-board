@@ -4686,7 +4686,7 @@ const doctor = async (): Promise<void> => {
   const lockContext = doctorLockContext(test)
   let connector: ConnectTransaction['state'] | undefined
   const setupArgs = ['--codex-doctor', '--home', home, '--data-dir', data, '--progress-file', path, '--json']
-  for (const name of ['--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir']) {
+  for (const name of ['--codex-bin', '--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir']) {
     const value = flag(name)
     if (value !== undefined) setupArgs.push(name, value)
   }

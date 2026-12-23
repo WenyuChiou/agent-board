@@ -5,7 +5,7 @@ import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync,
 import { request } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -335,6 +335,27 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
       }
     } finally { await board.close() }
   }
+})
+
+test('Settings takes the approval setup recorded only for the Codex this board was started with (#2611)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  const programs = setupPrograms(f.root, f.env, ['codex'])
+  const executable = nativeCodex(f)
+  f.local('--codex-setup', '--agent', 'codex', '--apply')
+  f.local('--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--apply')
+  const other = join(f.root, 'other bin', basename(executable))
+  mkdirSync(dirname(other))
+  cpSync(executable, other)
+  programs.clear()
+  for (const [args, state] of [[[], EN.settingsAgentStart], [['--codex-bin', executable], EN.settingsAgentStart], [['--codex-bin', other], EN.settingsAgentApprovalUnknown]]) {
+    const board = await f.start(...args)
+    try {
+      const result = await board.call('GET', '/api/agents')
+      assert.equal(result.status, 200, result.text)
+      assert.equal(result.json().rows.find(row => row.agent === 'codex').state, state, args.join(' '))
+    } finally { await board.close() }
+  }
+  assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
 })
 
 test('Settings detects real synthetic installs once, trusts Codex and Hermes, refuses concurrent presses and guards the phone routes', { timeout: 30_000 }, async () => {
