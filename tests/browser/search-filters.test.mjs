@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { BoardPage } from './board-page.mjs'
-import { browserFixture, writeProgress } from './fixture.mjs'
+import { browserFixture, replaceProgress, writeProgress } from './fixture.mjs'
 
 const block = (session, agent, state, project, title, steps) => `## ${project}
 <!-- auto session=${session} agent=${agent} state=${state} updated=${new Date().toISOString()} -->
@@ -148,5 +148,63 @@ test('done-only project selection persists and stays uncheckable when zero-count
     await doneOpt.click()
     assert.equal(await projectChip.getAttribute('data-active'), '0')
     await cardShown(board, 'Merge PR now?')
+  })
+})
+
+// #2734: an answer typed and not sent stays with its card while a search or a filter keeps the card off the page.
+const TYPED = 'Use GFS, not sent yet'
+const waitingBoard = more => [
+  block('s2734001', 'codex', 'waiting', 'weather-model', 'Forecast calibration', ['- [?] Use ECMWF or GFS grid?', '  - ECMWF', '  - GFS']),
+  block('s2734002', 'claude', 'waiting', 'billing-api', 'Invoice tax audit', ['- [?] Round totals per line or invoice?']),
+  ...more,
+].join('\n\n')
+
+const typeAndHide = async ({ page, progress, startServer }, width, hide) => {
+  writeProgress(progress, waitingBoard([]))
+  await page.setViewportSize({ width, height: 900 })
+  const board = new BoardPage(page)
+  await board.open(await startServer({ language: null }))
+  const panel = await board.openQuestion('Use ECMWF or GFS grid?')
+  await panel.getByRole('button', { name: 'Write your own', exact: true }).click()
+  await panel.getByRole('textbox').fill(TYPED)
+  await hide()
+  await cardHidden(board, 'Use ECMWF or GFS grid?')
+  // A report draws the board again while the card is off the page: its new question shows once that has happened.
+  replaceProgress(progress, waitingBoard([
+    block('s2734003', 'claude', 'waiting', 'billing-api', 'Invoice export', ['- [?] Export as CSV or JSON?']),
+  ]))
+  await cardShown(board, 'Export as CSV or JSON?')
+  return board
+}
+const typedAnswer = async board => (await board.openQuestion('Use ECMWF or GFS grid?')).getByRole('textbox').inputValue()
+
+for (const width of [1000, 1440]) {
+  test(`an answer typed and not sent is still in its box after a search hid the card and a report came in, at ${width} px (#2734)`, { concurrency: false, timeout: 120_000 }, async () => {
+    await browserFixture(`search-keeps-typed-${width}`, async fixture => {
+      const search = fixture.page.locator('#side-search')
+      const board = await typeAndHide(fixture, width, () => search.fill('billing-api'))
+      await search.press('Escape')
+      await cardShown(board, 'Use ECMWF or GFS grid?')
+      assert.equal(await typedAnswer(board), TYPED)
+      // The next draw keeps them as well.
+      replaceProgress(fixture.progress, waitingBoard([
+        block('s2734004', 'claude', 'waiting', 'billing-api', 'Invoice layout', ['- [?] Portrait or landscape?']),
+      ]))
+      await cardShown(board, 'Portrait or landscape?')
+      assert.equal(await typedAnswer(board), TYPED, 'after one more report')
+    })
+  })
+}
+
+test('an answer typed and not sent is still in its box after the AI filter hid the card and a report came in (#2734)', { concurrency: false, timeout: 120_000 }, async () => {
+  await browserFixture('ai-filter-keeps-typed', async fixture => {
+    const { page } = fixture
+    const board = await typeAndHide(fixture, 1280, async () => {
+      await page.locator('#filter-bar [data-filter-kind="agent"] button.f-chip').click()
+      await page.locator('#filter-bar [data-filter-kind="agent"] .f-menu').getByRole('menuitemcheckbox', { name: /Claude/ }).click()
+    })
+    await page.locator('#filter-clear').click()
+    await cardShown(board, 'Use ECMWF or GFS grid?')
+    assert.equal(await typedAnswer(board), TYPED)
   })
 })
