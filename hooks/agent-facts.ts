@@ -75,7 +75,7 @@ const openReceives = (o: FactsInput): 'now' | 'soon' | 'paste' | undefined => {
   const hasLine = (...lines: readonly RouteLine[]): boolean => decisions.some(one => one.canSend && lines.includes(one.line))
   if (hasLine('now', 'reopen')) return 'now'
   if (hasLine('stepEnd', 'afterWait')) return 'soon'
-  return !decisions.some(one => one.canSend) && decisions.some(one => !one.canSend && one.reason === 'SURFACE_UNKNOWN') ? 'paste' : undefined
+  return !decisions.some(one => one.canSend) && decisions.some(one => !one.canSend && ['SURFACE_UNKNOWN', 'NO_RECORD'].includes(one.reason)) ? 'paste' : undefined
 }
 
 export const agentFacts = (o: FactsInput): AgentFacts => {

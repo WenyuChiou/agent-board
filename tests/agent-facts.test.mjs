@@ -106,6 +106,9 @@ test('an AI whose open conversations all run where the board cannot send reads o
   assert.equal(of([app], {}, () => undefined), 'nextTurn')
   assert.equal(of([{ ...app, expires: now }]), 'nextTurn')
   assert.equal(of([app], { installed: false }), null)
+  // DeepSeek has a recorded route on its web page only, and only while idle: its terminal reads the same at work and idle.
+  const deepseek = state => facts({ agent: 'deepseek', link: { connections: [], mailboxes: [{ ...app, agent: 'deepseek', surface: SURFACE_IDS.tui }], stateOfSession: () => state } }).receives
+  assert.deepEqual(['idle', 'working'].map(deepseek), ['paste', 'paste'])
 })
 
 test('the three languages carry the same facts (#2684)', () => {

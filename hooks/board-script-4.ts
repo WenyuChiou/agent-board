@@ -6700,7 +6700,7 @@ export const LINES = [
 "    return \"now\";",
 "  if (hasLine(\"stepEnd\", \"afterWait\"))",
 "    return \"soon\";",
-"  return !decisions.some((one) => one.canSend) && decisions.some((one) => !one.canSend && one.reason === \"SURFACE_UNKNOWN\") ? \"paste\" : undefined;",
+"  return !decisions.some((one) => one.canSend) && decisions.some((one) => !one.canSend && [\"SURFACE_UNKNOWN\", \"NO_RECORD\"].includes(one.reason)) ? \"paste\" : undefined;",
 "};",
 "var agentFacts = (o) => {",
 "  const reports = reportsOf(o);",
