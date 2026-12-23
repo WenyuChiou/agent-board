@@ -1967,7 +1967,7 @@ test("after setup 0.25.1 whose only record is DeepSeek's, a connect brings setup
   assert.equal(existsSync(worker), false, "setup's removal takes the worker")
 }))
 
-test("a connect leaves setup's edited hook worker as it is and names it in one line with the command that updates it", () => withOldSetup(['codex'], ({ run, setup, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
+test("a connect leaves setup's edited hook worker as it is and names it in one line that says to rename it and run setup again", () => withOldSetup(['codex'], ({ run, setup, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
   // The worker edited after setup wrote it; then the worker as setup wrote it, with setup's record of it edited.
   for (const [text, hash] of [[`${oldWorker}// Synthetic personal edit\n`, digest(oldWorker)], [oldWorker, 'e'.repeat(64)]]) {
     writeFileSync(worker, text)
@@ -1980,8 +1980,8 @@ test("a connect leaves setup's edited hook worker as it is and names it in one l
       assert.equal(hashOf(record), hash, `${time}: and setup's record of it`)
       assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']], time)
       assert.equal(linesNaming(output, worker), 1, `${time}: one line names it`)
-      assert.ok(output.result.text.includes('npx @wenyuchiou/agent-board setup --update'), `${time}: with the command that updates it`)
-      assert.equal(output.result.text.includes('--data-dir'), false, `${time}: setup's default folder needs no --data-dir`)
+      const line = output.result.text.split('\n').find(one => one.includes(worker))
+      assert.match(line, /rename it and run setup again, with the same --home and --data-dir as before if you gave it any/, `${time}: it says what to do`)
     }
   }
   // What the line says: with the edited copy renamed, setup writes this build's worker.
@@ -1992,7 +1992,10 @@ test("a connect leaves setup's edited hook worker as it is and names it in one l
 }))
 
 test("a connect leaves a hook worker written for another home or another board script as it is and names it in one line", () => withOldSetup(['codex'], ({ f, run, script, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
-  for (const [from, to] of [[f.home, join(f.home, 'another-home')], [script, join(f.home, 'elsewhere', 'agent-board.mjs')]]) {
+  // A folder that is not there (a link since deleted reads the same), then the same folder there.
+  const home = join(f.home, 'another-home'), folder = join(f.home, 'elsewhere')
+  for (const [from, to, made] of [[f.home, home], [f.home, home, home], [script, join(folder, 'agent-board.mjs')], [script, join(folder, 'agent-board.mjs'), folder]]) {
+    if (made !== undefined) mkdirSync(made)
     const text = oldWorker.split(JSON.stringify(from)).join(JSON.stringify(to))
     assert.notEqual(text, oldWorker, `the worker names ${basename(from)}`)
     writeFileSync(worker, text)
@@ -2140,6 +2143,25 @@ fs.renameSync = function (from, to) {
   assert.equal(existsSync(worker), false, "setup's removal takes the worker")
 }))
 
+// The record still names the old bytes there, and the worker holds exactly what setup writes, so setup's removal takes it.
+test("setup's removal right after a connect that could not move the worker's hash takes the worker", () => withOldSetup(['cursor'], ({ f, command, setup, worker, records: [record], oldWorker, hashOf }) => {
+  const result = command('connect', withPreload(f, 'record-refused', `const options = ${JSON.stringify({ worker, record })}
+let isLanded = false
+fs.renameSync = function (from, to) {
+  if (isLanded && same(to, options.record)) throw denied()
+  const result = rename.call(this, from, to)
+  if (same(to, options.worker)) isLanded = true
+  return result
+}`))
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const landed = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(landed), 'the worker landed')
+  assert.equal(hashOf(record), digest(oldWorker), "setup's record still names the old bytes")
+  setup('cursor', 'remove')
+  assert.equal(existsSync(record), false, 'the removal ran')
+  assert.equal(existsSync(worker), false, 'and took the worker')
+}))
+
 test("a connect whose worker write lands but whose state save then fails keeps setup's records on the new bytes, so setup's removal takes the worker", () => withOldSetup(['codex'], ({ f, command, setup, worker, records: [record], hashOf }) => {
   // The rename over the worker lands; the connect's next save of its own state (legacy-connect.json) is refused once.
   const result = command('connect', withPreload(f, 'save-after-worker', `const options = ${JSON.stringify({ worker })}
@@ -2192,9 +2214,15 @@ test("on Windows a connect brings setup's hook worker to the current build when 
   assert.equal(readFileSync(worker, 'utf8'), updated, "setup's next run with that spelling leaves the worker")
 }, { homeAs: home => home.toUpperCase() }))
 
-// Setup run with --data-dir keeps its records there, and setup --update looks for them only in the folder it is given.
-// Cursor's: an update asks no host about its hooks and starts no Codex; its one question is the daily check's (#1819), answered y.
-test("a connect names setup's edited hook worker in a data folder of setup's own with the command that updates that folder, and that command does", () => withOldSetup(['cursor'], ({ f, env, run, folder, worker, records: [record], hashOf }) => {
+// Setup's own update, from this tree: it asks no host about its hooks and starts no Codex for an agent like Cursor; its one
+// question is the daily check's (#1819), answered y.
+const setupUpdate = (f, env, ...args) => {
+  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', ...args], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  assert.equal(done.status, 0, done.stderr + done.stdout)
+}
+
+// Setup run with --data-dir keeps its records there, and looks for them only in the folder it is given.
+test("a connect updates setup's hook worker in a data folder of setup's own and names an edited one there, and setup run again for that folder writes it", () => withOldSetup(['cursor'], ({ f, env, run, folder, worker, records: [record], hashOf }) => {
   assert.notEqual(folder, join(f.home, '.agent-board'), "setup's data folder is not the home's default")
   const first = run('connect')
   const updated = readFileSync(worker, 'utf8')
@@ -2205,86 +2233,63 @@ test("a connect names setup's edited hook worker in a data folder of setup's own
   const output = run('connect')
   assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
   assert.equal(linesNaming(output, worker), 1, 'one line names it')
-  // Quoted as setup quotes the commands it prints (scripts/setup-agent.mjs `quote`).
-  const quoted = `'${folder.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''")}'`
-  assert.ok(output.result.text.includes(`npx @wenyuchiou/agent-board setup --update --data-dir ${quoted}`), 'the command names that folder')
-  // What the line says, done: with the edited copy renamed, that command writes this build's worker in that folder.
+  // What the line says, done with the --data-dir setup was given.
   renameSync(worker, `${worker}.mine`)
-  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--data-dir', folder], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
-  assert.equal(done.status, 0, done.stderr + done.stdout)
+  setupUpdate(f, env, '--data-dir', folder)
   assert.ok(existsSync(worker) && isCurrentWorker(readFileSync(worker, 'utf8')), "setup's update writes the current worker in that folder")
   assert.equal(existsSync(join(f.home, '.agent-board', 'agent-board-hook.mjs')), false, 'and none in the default folder')
+  assert.deepEqual(naming(run('connect'), worker), [], 'the next connect names nothing')
 }, { data: home => join(home, 'setup data') }))
 
-// PowerShell ends a single-quoted string at a curly single quote too (U+2018 to U+201B, #1303), so the folder the printed
-// command names must come back whole when PowerShell reads that command's text.
-test("on Windows a connect names setup's hook worker in a data folder whose name has a curly apostrophe with a command PowerShell reads as that folder", { skip: process.platform === 'win32' ? false : 'only PowerShell ends a quoted string at a curly apostrophe' }, () => withOldSetup(['cursor'], ({ run, folder, worker }) => {
-  assert.ok(folder.includes('’'), "the folder's name has a curly apostrophe")
-  run('connect')
-  writeFileSync(worker, `${readFileSync(worker, 'utf8')}// Synthetic personal edit\n`)
-  const output = run('connect')
-  assert.deepEqual(naming(output, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
-  const line = output.result.text.split('\n').find(one => one.includes('--data-dir '))
-  assert.ok(line, 'the line names the folder')
-  const quoted = line.slice(line.indexOf('--data-dir ') + '--data-dir '.length).replace(/\.\s*$/, '')
-  const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output ${quoted}`
-  const read = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 30000 })
-  assert.equal(read.status, 0, read.stderr)
-  assert.equal(read.stdout.trim(), folder, 'PowerShell reads the folder back whole')
-}, { data: home => join(home, 'Sam’s board') }))
-
-// Setup run with --home as a link to the home: its worker names that path, which the connect does not take for its own.
-// Setup run without --home then finds its records' paths under the link and refuses to update, so the line names the
-// worker's own home; and the worker setup writes then, this build's for the paths it names, is left unnamed (#2488).
-test("a connect names setup's hook worker written for its home under another path with a command for that path, and after that command the next connect names nothing", () => {
+// Setup run with --home as a link to the home: its worker and records name the files under the link. The connect reads the
+// two paths as the one folder they are, and keeps setup's spelling, so setup's next run with that --home changes nothing.
+const withLinkedSetup = (check, options = () => ({})) => {
   let link
-  return withOldSetup(['cursor'], ({ f, env, run, worker, records: [record], hashOf }) => {
-    assert.ok(worker.startsWith(link), "setup's worker is under the linked home")
-    const first = run('connect')
-    assert.deepEqual(naming(first, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
-    assert.equal(linesNaming(first, worker), 1, 'one line names it')
-    // Quoted as setup quotes the commands it prints (scripts/setup-agent.mjs `quote`).
-    const quote = value => /^[\w./:@=,-]+$/.test(value) ? value : process.platform === 'win32'
-      ? `'${value.replace(/['‘’‚‛]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
-    assert.ok(first.result.text.includes(`npx @wenyuchiou/agent-board setup --update --home ${quote(link)}.`), "the command names the worker's home and setup's own folder for it")
-    // What the line says, done: with the kept copy renamed, that command writes this build's worker for that home.
-    renameSync(worker, `${worker}.mine`)
-    const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--home', link], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
-    assert.equal(done.status, 0, done.stderr + done.stdout)
-    const written = readFileSync(worker, 'utf8')
-    assert.ok(isCurrentWorker(written), "setup's update writes the current worker")
-    assert.equal(hashOf(record), digest(written), "setup's record names its bytes")
-    const second = run('connect')
-    assert.deepEqual(naming(second, worker), [], 'the next connect names nothing')
-    assert.equal(readFileSync(worker, 'utf8'), written, 'and leaves the worker as setup wrote it')
-  }, { homeAs: home => { link = `${home}-link`; symlinkSync(home, link, 'junction'); return link } }).finally(() => {
+  return withOldSetup(['cursor'], check, { homeAs: home => { link = `${home}-link`; symlinkSync(home, link, 'junction'); return link }, ...options(() => link) }).finally(() => {
     // The link only: never a removal that follows it into the home.
     if (link !== undefined) try { rmdirSync(link) } catch { try { unlinkSync(link) } catch {} }
   })
-})
+}
+const linkedCheck = (...dataArgs) => ({ f, env, run, setupHome, folder, worker, records: [record], hashOf }) => {
+  assert.notEqual(setupHome, f.home, 'setup ran with the link')
+  assert.ok(worker.startsWith(setupHome), "setup's worker is under the link")
+  const output = run('connect')
+  const updated = readFileSync(worker, 'utf8')
+  assert.ok(isCurrentWorker(updated), "setup's worker runs the current build")
+  assert.ok(updated.includes(`'--home', ${JSON.stringify(setupHome)}]`), 'with the home as setup spelled it')
+  assert.equal(hashOf(record), digest(updated), "setup's record names its new bytes")
+  assert.deepEqual(output.result.problems.filter(problem => JSON.stringify(problem).includes('agent-board-hook')), [], 'nothing names the worker')
+  const saved = readFileSync(record, 'utf8')
+  setupUpdate(f, env, '--home', setupHome, ...(dataArgs.length === 0 ? [] : ['--data-dir', folder]))
+  assert.equal(readFileSync(worker, 'utf8'), updated, "setup's update with that --home leaves the worker")
+  assert.equal(readFileSync(record, 'utf8'), saved, 'and its record')
+  assert.deepEqual(naming(run('connect'), worker), [], 'the next connect names nothing')
+}
+test("a connect brings setup's hook worker to the current build when setup ran with --home as a link to the home, and setup's next update leaves it", () => withLinkedSetup(linkedCheck()))
 
-// A worker edited to name another home: setup's records still name the files it wrote under the home it ran for, so the
-// command names that home, not the edited one, and setup's update then writes the worker again (#2488).
-test("a connect names setup's hook worker edited to name another home with a command for the home setup's records name, and that command does", () => withOldSetup(['cursor'], ({ f, env, run, worker, records: [record], oldWorker, hashOf }) => {
+test("a connect brings setup's hook worker to the current build when setup ran with a link to the home as both --home and --data-dir, and setup's next update leaves it", () => withLinkedSetup(linkedCheck('--data-dir'), link => ({ data: () => link() })))
+
+// A worker edited to name another home: setup's record still names setup's bytes, so it is kept as an edit.
+test("a connect names setup's hook worker edited to name another home, and setup run again writes the worker for its own home", () => withOldSetup(['cursor'], ({ f, env, run, worker, records: [record], oldWorker, hashOf }) => {
   const elsewhere = join(f.home, 'another-home')
   const edited = oldWorker.split(`'--home', ${JSON.stringify(f.home)}]`).join(`'--home', ${JSON.stringify(elsewhere)}]`)
   assert.notEqual(edited, oldWorker, 'the worker names another home')
   writeFileSync(worker, edited)
   const first = run('connect')
+  assert.equal(readFileSync(worker, 'utf8'), edited, 'the worker stays')
   assert.deepEqual(naming(first, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
-  assert.ok(first.result.text.includes('npx @wenyuchiou/agent-board setup --update.'), "the command is setup's own update, for the home setup ran for")
+  assert.equal(first.result.text.includes(elsewhere), false, 'the line does not send the person to the edited home')
   renameSync(worker, `${worker}.mine`)
-  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update'], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
-  assert.equal(done.status, 0, done.stderr + done.stdout)
+  setupUpdate(f, env)
   const written = readFileSync(worker, 'utf8')
   assert.ok(isCurrentWorker(written), "setup's update writes the current worker")
   assert.equal(hashOf(record), digest(written), "setup's record names its bytes")
   assert.deepEqual(naming(run('connect'), worker), [], 'the next connect names nothing')
 }))
 
-// The same worker on this build, as setup run for it would write it, is still named while it names a home setup's records
-// do not, so a hand edit of the home never goes quiet (#2488).
-test("a connect names setup's hook worker on this build that names a home setup's records do not", () => withOldSetup(['cursor'], ({ f, run, worker }) => {
+// The same worker on this build, as setup run for that home would write it, is still named, so a hand edit of the home never
+// goes quiet (#2488).
+test("a connect names setup's hook worker on this build that names another home", () => withOldSetup(['cursor'], ({ f, run, worker }) => {
   run('connect')
   const current = readFileSync(worker, 'utf8')
   assert.ok(isCurrentWorker(current), 'the connect brings the worker to this build')
