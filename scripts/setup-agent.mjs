@@ -177,7 +177,6 @@ const summaries = [
     "updateHook": "{host}: the {event} hook runs another command.\n    Now: {before}\n    New: {after}",
     "updateLoaded": "Code your agents run changes: {files}",
     "updateUse": "New: {use} Off switch: {off}",
-    "updateUses": "New: {uses}",
     "updateDetails": "Details: {file}",
     "updateDetailsFailed": "Details could not be saved to {file}.",
     "updateKept": "Setup kept files you edited. Details: {file}",
@@ -294,7 +293,6 @@ const summaries = [
     "updateHook": "{host}：{event} hook 會改跑另一個命令。\n    現在：{before}\n    更新後：{after}",
     "updateLoaded": "agent 會執行的程式碼有變更：{files}",
     "updateUse": "新功能：{use}關閉方式：{off}",
-    "updateUses": "新功能：{uses}",
     "updateDetails": "詳細資料：{file}",
     "updateDetailsFailed": "詳細資料無法存到 {file}。",
     "updateKept": "setup 保留了你改過的檔案。詳細資料：{file}",
@@ -411,7 +409,6 @@ const summaries = [
     "updateHook": "{host}：{event} hook 会改为运行另一个命令。\n    现在：{before}\n    更新后：{after}",
     "updateLoaded": "agent 会运行的代码有变更：{files}",
     "updateUse": "新功能：{use}关闭方式：{off}",
-    "updateUses": "新功能：{uses}",
     "updateDetails": "详细信息：{file}",
     "updateDetailsFailed": "详细信息无法保存到 {file}。",
     "updateKept": "setup 保留了你改过的文件。详细信息：{file}",
@@ -1045,6 +1042,8 @@ const main = () => {
     let { approvals, revoked, unread } = decide()
     // A sidecar the connector manages has no install version to compare, so it is never a reason to ask about a new use (#1819).
     const uses = newUses.filter(one => own.some(agent => !isSidecarOnly(agent) && (typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version))))
+    // The person decides at the question, so it says how to turn a new use off, as the details file does (#2608).
+    const useLines = uses.map(one => words('updateUse', { use: words(one.use), off: words(one.off) }))
     const hooks = own.flatMap(agent => facts(agent).hooks.map(hook => ({ agent, ...hook })))
     const files = [...new Set(own.flatMap(agent => facts(agent).loaded))]
     // The release's own files, a hook's command among them, are the release's to change: only a host's approval and a new use
@@ -1053,7 +1052,7 @@ const main = () => {
     const asks = [
       // Every approval of Codex asks the one Codex named here, so the question names it (#2195, #2212).
       ...approvals.map(agent => agent === 'codex' && updateCodex ? words('trustPartAt', { host: names[agent], codex: shortPath(updateCodex) }) : words('trustPart', { host: names[agent] })),
-      ...(uses.length ? [words('updateUses', { uses: uses.map(one => words(one.use)).join(' ') })] : []),
+      ...useLines,
     ]
     const kept = keptLines(own.map(planOf))
     // The file an update that asked nothing leaves says what was done, in the past tense: a replaced hook command is one
@@ -1066,7 +1065,7 @@ const main = () => {
     const details = [
       ...hooks.map(hook => words('updateHook', { host: names[hook.agent], event: hook.event, before: hook.before.join(' ; ') || '-', after: hook.after.join(' ; ') || '-' })),
       ...(files.length ? [words('updateLoaded', { files: files.map(shortPath).join(', ') })] : []),
-      ...uses.map(one => words('updateUse', { use: words(one.use), off: words(one.off) })),
+      ...useLines,
       ...kept,
     ]
     const detailsFile = join(data, 'update-details.txt')
