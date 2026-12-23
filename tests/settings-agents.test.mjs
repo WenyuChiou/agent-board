@@ -1,7 +1,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -157,15 +157,17 @@ const claudePlugin = (f, { installed, enabled }) => {
   writeFileSync(join(f.env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify({ enabledPlugins: { 'agent-board@agent-board': enabled } }))
 }
 
-test('Settings agent states follow their order in all three languages', () => {
+test('Settings agent states and buttons come from the two facts in all three languages', () => {
+  const of = (kind, receives = 'paste') => ({ reports: { kind }, receives })
   for (const words of [EN, ZH_TW, ZH_CN]) {
-    // Hooks Codex has not approved wait for approval even when an old Codex card is in progress.md (#2433).
-    assert.deepEqual(settingsAgentState(true, true, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
-    assert.deepEqual(settingsAgentState(true, true, false, true, words), { state: words.settingsAgentOnBoard, button: 'remove' })
-    assert.deepEqual(settingsAgentState(true, false, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
-    assert.deepEqual(settingsAgentState(true, false, false, false, words), { state: words.settingsAgentStart, button: 'remove' })
-    assert.deepEqual(settingsAgentState(false, true, false, true, words), { state: words.settingsAgentNotSetUp, button: 'setup' })
-    assert.deepEqual(settingsAgentState(false, false, false, false, words), { state: words.settingsAgentNotInstalled, button: null })
+    const state = (facts, isSetUp, isFound) => settingsAgentState(facts, isSetUp, isFound, words, 'codex', 0)
+    assert.deepEqual(state(of('approval'), true, true), { state: `${words.settingsAgentApproval} · ${words.factPaste}`, button: 'setup' })
+    assert.deepEqual(state(of('notYet'), true, false), { state: `${words.factNotYet} · ${words.factPaste}`, button: 'remove' })
+    assert.deepEqual(state({ reports: { kind: 'stopped', at: -5 * 60_000 }, receives: 'nextTurn' }, true, true), { state: `${words.factStopped(words.doctor.plain.ago.minutes(5))} · ${words.factNextTurn}`, button: 'remove' })
+    assert.deepEqual(state(of('setupAgain', null), true, true), { state: words.factSetupAgain, button: 'setup' })
+    assert.deepEqual(state(of('needsRepair', null), true, true), { state: words.factRepair, button: 'remove' })
+    assert.deepEqual(state(of('notSetUp', null), false, true), { state: words.settingsAgentNotSetUp, button: 'setup' })
+    assert.deepEqual(state(of('notSetUp', null), false, false), { state: words.settingsAgentNotInstalled, button: null })
   }
 })
 
@@ -254,7 +256,7 @@ test('Settings keeps every agent row when an install record or the connect recor
     for (const agent of ['cursor', 'opencode', 'grok']) {
       const row = rows.find(one => one.agent === agent)
       assert.equal(row.note, EN.setupErrorRecord(`install-${agent}.json`, join('~', '.agent-board')), agent)
-      assert.deepEqual({ state: row.state, button: row.button }, { state: EN.settingsAgentStart, button: 'remove' }, agent)
+      assert.deepEqual({ state: row.state, button: row.button }, { state: EN.factRepair, button: 'remove' }, agent)
     }
     assert.equal(rows.find(row => row.agent === 'muse').note, undefined)
     // A press on a damaged row gets setup's own refusal for that record and changes nothing in the home.
@@ -323,8 +325,8 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
       const rows = await board.call('GET', '/api/agents')
       assert.equal(rows.status, 200, rows.text)
       const cursor = rows.json().rows.find(row => row.agent === 'cursor')
-      assert.equal(cursor.state, EN.settingsAgentStart)
-      assert.equal(cursor.note, EN.settingsAgentConnector('Cursor'))
+      assert.equal(cursor.state, EN.factRepair, 'the connect record names a hook that is not there')
+      assert.equal(cursor.note, EN.localSummary.connectRepair, 'the note says how to repair it; a press on Remove still says how to remove it')
       if (hasOtherInstall) assert.equal(rows.json().rows.find(row => row.agent === 'muse').note, undefined)
       const before = files(f.home)
       for (const request of [() => board.call('GET', '/api/agents?agent=cursor&action=remove'), () => board.call('POST', '/api/agents/remove', { agent: 'cursor' })]) {
@@ -337,6 +339,49 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
   }
 })
 
+test('events of two AIs left in one queue show on both rows, and another board\'s event on none (#2684)', { timeout: 25_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['cursor', 'muse', 'opencode', 'grok']) f.setup('--agent', agent, '--apply')
+  const pending = join(f.data, 'pending'), at = Date.now() - 10 * 60_000
+  mkdirSync(pending)
+  const queue = (index, entry, ending = '.json') => writeFileSync(join(pending, `${String(at + index).padStart(15, '0')}-synthetic-${index}${ending}`), JSON.stringify(entry))
+  queue(1, { version: 1, mode: '--agent-status', agent: 'cursor', session: 'a1b2c3d4', status: 'working', progress: f.progress })
+  queue(2, { version: 1, kind: 'raw', at, argv: ['--agent-status', '--agent', 'muse', '--progress-file', f.progress], payload: {} }, '.raw.json')
+  queue(3, { version: 1, mode: '--agent-status', agent: 'opencode', session: 'a1b2c3d4', status: 'working', progress: join(f.root, 'another', 'progress.md') })
+  writeFileSync(join(pending, 'broken.json'), '{')
+  // A link is no event of the queue: both read files only. Windows may not let this account make one.
+  const kept = join(f.root, 'linked-event.json')
+  writeFileSync(kept, JSON.stringify({ version: 1, mode: '--agent-status', agent: 'grok', session: 'a1b2c3d4', status: 'working', progress: f.progress }))
+  try { symlinkSync(kept, join(pending, `${String(at + 4).padStart(15, '0')}-synthetic-4.json`), 'file') } catch (error) { if (error.code !== 'EPERM') throw error }
+  const board = await f.start()
+  try {
+    const { rows } = (await board.call('GET', '/api/agents')).json()
+    const kinds = Object.fromEntries(['cursor', 'muse', 'opencode', 'grok'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
+    assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet', grok: 'notYet' })
+  } finally { await board.close() }
+  const { checks } = JSON.parse(spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }).stdout)
+  assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet', 'notYet'], 'doctor says the same')
+})
+
+test('an AI set up for another board, with others beside it, is not offered a setup that would refuse (#2684)', { timeout: 25_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['cursor', 'muse']) f.setup('--agent', agent, '--apply')
+  const other = join(f.root, 'other board', 'progress.md')
+  mkdirSync(dirname(other))
+  writeFileSync(other, '# Progress\n')
+  f.env.CLAUDE_PROGRESS_FILE = other
+  const board = await f.start()
+  try {
+    const pressed = await board.call('GET', '/api/agents?agent=cursor&action=setup')
+    assert.equal(pressed.status, 409, pressed.text)
+    assert.equal(pressed.json().note, EN.setupErrorBoardPath)
+    const row = (await board.call('GET', '/api/agents')).json().rows.find(one => one.agent === 'cursor')
+    assert.deepEqual([row.state, row.button, row.note], [EN.factRepair, 'remove', EN.setupErrorBoardPath])
+  } finally { await board.close() }
+})
+
+const notYet = `${EN.factNotYet} · ${EN.factNextTurn}`
+
 test('Settings takes the approval setup recorded only for the Codex this board was started with (#2611)', { timeout: 30_000 }, async () => {
   const f = fixture()
   const programs = setupPrograms(f.root, f.env, ['codex'])
@@ -347,7 +392,7 @@ test('Settings takes the approval setup recorded only for the Codex this board w
   mkdirSync(dirname(other))
   cpSync(executable, other)
   programs.clear()
-  for (const [args, state] of [[[], EN.settingsAgentStart], [['--codex-bin', executable], EN.settingsAgentStart], [['--codex-bin', other], EN.settingsAgentApprovalUnknown]]) {
+  for (const [args, state] of [[[], notYet], [['--codex-bin', executable], notYet], [['--codex-bin', other], EN.settingsAgentApprovalUnknown]]) {
     const board = await f.start(...args)
     try {
       const result = await board.call('GET', '/api/agents')
@@ -358,7 +403,7 @@ test('Settings takes the approval setup recorded only for the Codex this board w
   writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex'))
   const board = await f.start()
   try {
-    assert.equal((await board.call('GET', '/api/agents')).json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentOnBoard, 'approved, with a card of its own (#2451)')
+    assert.equal((await board.call('GET', '/api/agents')).json().rows.find(row => row.agent === 'codex').state, `${EN.factYes(EN.doctor.plain.ago.days(Math.floor((Date.now() - Date.parse('2020-01-01T00:00:00Z')) / 86_400_000)))} · ${EN.factNextTurn}`, 'approved, with a card of its own (#2451)')
   } finally { await board.close() }
   assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
 })
@@ -390,10 +435,10 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const row = (rows, agent) => rows.find(one => one.agent === agent)
     assert.equal(row(first, 'antigravity').state, EN.settingsAgentNotInstalled)
     assert.equal(row(first, 'cursor').state, EN.settingsAgentNotSetUp)
-    assert.equal(row(first, 'opencode').state, EN.settingsAgentOnBoard)
-    assert.equal(row(first, 'muse').state, EN.settingsAgentStart)
-    assert.equal(row(first, 'codex').state, EN.settingsAgentApproval)
-    assert.equal(row(first, 'claude').state, EN.settingsAgentStart)
+    assert.match(row(first, 'opencode').state, /^Last report /)
+    assert.match(row(first, 'muse').state, /^No report yet, open a new session to start · /)
+    assert.ok(row(first, 'codex').state.startsWith(EN.settingsAgentApproval + ' · '))
+    assert.match(row(first, 'claude').state, /^No report yet, open a new session to start · /)
     const codexPreview = await board.call('GET', '/api/agents?agent=codex&action=setup')
     assert.equal(codexPreview.status, 200, codexPreview.text)
     assert.equal(codexPreview.json().note, EN.settingsAgentSetupConfirm('Codex', codexPreview.json().count, true))
@@ -402,7 +447,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(before, 0)
     await getRows()
     writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex', 'b2c3d4e5'))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentApproval, 'untrusted hooks wait for approval even with an old Codex block, without waiting for detection (#2433)')
+    assert.ok(row(await getRows(), 'codex').state.startsWith(EN.settingsAgentApproval), 'untrusted hooks wait for approval even with an old Codex block, without waiting for detection (#2433)')
     assert.equal(checks(), before, 'polling does not query Codex')
     writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode'))
     const setup = board.call('POST', '/api/agents/setup', { agent: 'codex' })
@@ -415,7 +460,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentStart, 'the approval setup just recorded reads as given (#2611)')
+    assert.match(row(await getRows(), 'codex').state, /^No report yet, open a new session to start · /, 'the approval setup just recorded reads as given (#2611)')
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)
@@ -441,6 +486,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const phoneRows = await transport(phone, 'GET', '/api/agents')
     assert.equal(phoneRows.status, 200)
     assert.ok(phoneRows.json().rows.every(one => one.button === null && one.note === undefined))
+    assert.deepEqual(phoneRows.json().rows.filter(one => one.state.includes('Answers')), [], 'that page offers no Send (#2684)')
     for (const action of ['setup', 'remove']) {
       const denied = await transport(phone, 'POST', '/api/agents/' + action, { agent: 'cursor' })
       assert.equal(denied.status, 403)
@@ -517,7 +563,7 @@ test('Settings shows an earlier Gemini CLI install with Remove only, and counts 
   try {
     let rows = (await board.call('GET', '/api/agents')).json().rows
     const gemini = rows.find(row => row.agent === 'gemini')
-    assert.deepEqual({ state: gemini?.state, button: gemini?.button }, { state: EN.settingsAgentStart, button: 'remove' })
+    assert.deepEqual({ state: gemini?.state.split(' · ')[0], button: gemini?.button }, { state: EN.factNotYet, button: 'remove' })
     assert.equal(rows.find(row => row.agent === 'cursor').note, undefined, 'Cursor is not the last install')
     const before = files(f.home)
     for (const request of [() => board.call('GET', '/api/agents?agent=gemini&action=setup'), () => board.call('POST', '/api/agents/setup', { agent: 'gemini' })]) {
@@ -623,7 +669,7 @@ const settingsDom =(isLan, answer, words = EN) => {
     addEventListener: (name, callback) => { keyEvents[name] = callback },
     get activeElement() { return active },
   }
-  runInNewContext(settingsScript, {
+  const page = {
     document, window: { isSecureContext: false }, encodeURIComponent,
     w: key => words[key], agentName: agent => words.agentNames[agent],
     call: (path, body) => {
@@ -633,16 +679,17 @@ const settingsDom =(isLan, answer, words = EN) => {
       promise.then(() => pending.delete(promise), () => pending.delete(promise))
       return promise
     },
-  }, { timeout: 1000 })
+  }
+  runInNewContext(settingsScript, page, { timeout: 1000 })
   const settle = async () => { do { await Promise.allSettled([...pending]); await new Promise(done => setImmediate(done)) } while (pending.size) }
-  return { node: id => nodes.get(id), active: () => active, requests, settle, key: event => keyEvents.keydown(event) }
+  return { node: id => nodes.get(id), active: () => active, requests, settle, refresh: () => page.refreshSettingsAgents(), key: event => keyEvents.keydown(event) }
 }
 
 test('Settings previews before confirming, restores keyboard focus, displays the result and refreshes actual rows after success and failure', async () => {
   let isSetUp = false
   let isFailing = false
   const dom = settingsDom(false, (path, body) => {
-    if (path === '/api/agents') return { ok: true, rows: [{ agent: 'cursor', name: 'Cursor', state: isSetUp ? EN.settingsAgentStart : EN.settingsAgentNotSetUp, button: isSetUp ? 'remove' : 'setup' }] }
+    if (path === '/api/agents') return { ok: true, rows: [{ agent: 'cursor', name: 'Cursor', state: isSetUp ? EN.factNotYet : EN.settingsAgentNotSetUp, button: isSetUp ? 'remove' : 'setup' }] }
     if (path.startsWith('/api/agents?')) return { ok: true, count: 7, note: isSetUp ? EN.settingsAgentRemoveConfirm('Cursor') : EN.settingsAgentSetupConfirm('Cursor', 7, false) }
     assert.deepEqual(JSON.parse(JSON.stringify(body)), { agent: 'cursor' })
     if (isFailing) return { ok: false, note: 'Synthetic setup refusal' }
@@ -673,7 +720,7 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   await dom.settle()
   assert.equal(dom.node('settings-result').textContent, EN.settingsAgentSetupDone('Cursor'))
   assert.equal(dom.node('settings-result').className, '')
-  assert.match(dom.node('settings-agent-list').textContent, /Open a new session/)
+  assert.match(dom.node('settings-agent-list').textContent, /No report yet/)
   button = dom.node('settings-agent-list').querySelectorAll('button')[0]
   assert.equal(button.getAttribute('aria-label'), 'Remove Cursor')
   assert.equal(dom.active(), button)
@@ -686,6 +733,29 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   assert.equal(dom.node('settings-result').className, 'alert')
   assert.equal(dom.node('settings-agent-list').querySelectorAll('button')[0].getAttribute('aria-label'), 'Remove Cursor')
   assert.equal(dom.requests.filter(one => one.path === '/api/agents').length, 3)
+})
+
+test('a row whose time moves on keeps its button and an open question, and shows the new time (#2684)', async () => {
+  let minutes = 5, button = 'remove'
+  const dom = settingsDom(false, path => path === '/api/agents'
+    ? { ok: true, rows: [{ agent: 'cursor', name: 'Cursor', state: EN.factYes(EN.doctor.plain.ago.minutes(minutes)), button, facts: { reports: { kind: 'yes', at: minutes }, receives: 'paste' } }] }
+    : { ok: true, count: 7, note: EN.settingsAgentRemoveConfirm('Cursor') })
+  const list = dom.node('settings-agent-list')
+  const again = async () => { dom.refresh(); await dom.settle() }
+  dom.node('settings-toggle').click()
+  await dom.settle()
+  const first = list.querySelectorAll('button')[0]
+  first.click()
+  await dom.settle()
+  minutes = 6
+  await again()
+  assert.equal(list.querySelectorAll('button')[0], first, 'the same button')
+  assert.equal(dom.node('settings-agent-confirm').hidden, false, 'the question stays')
+  assert.match(list.textContent, /6 minutes ago/)
+  button = 'setup'
+  await again()
+  assert.notEqual(list.querySelectorAll('button')[0], first)
+  assert.equal(dom.node('settings-agent-confirm').hidden, true, 'a row with another button is another question')
 })
 
 test('Settings opens with the AIs, and each switch stands in a row with its name and its state in words (#2683)', () => {
@@ -709,7 +779,7 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
     assert.ok(html.includes(words.settingsAgents))
     const dom = settingsDom(true, () => ({ ok: true, rows: [
       { agent: 'cursor', name: 'Cursor', state: words.settingsAgentNotSetUp, button: 'setup' },
-      { agent: 'codex', name: 'Codex', state: words.settingsAgentOnBoard, button: 'remove' },
+      { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove' },
     ] }), words)
     dom.node('settings-toggle').click()
     await dom.settle()
@@ -751,4 +821,96 @@ test('a held settings lock names its full path on the local page and only its fi
     assert.ok(!phone.text.includes(network.data), 'the network page never shows the data folder')
     for (const f of [home, network]) assert.equal(readFileSync(lockOf(f), 'utf8'), 'synthetic held lock\n')
   } finally { await Promise.all([board.close(), lanBoard.close()]) }
+})
+
+const doctorFacts = f => {
+  // Doctor exits 1 where one of its other checks finds something.
+  const result = spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data, '--progress-file', f.progress, '--lang', 'en'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+  return new Map(JSON.parse(result.stdout).checks.filter(check => check.check === 'ai').map(check => [check.agent, check.facts]))
+}
+const settingsFacts = async board => new Map((await board.call('GET', '/api/agents')).json().rows.map(row => [row.agent, row.facts]))
+
+test('Settings and doctor give the same two facts for every AI from one home (#2684)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  setupPrograms(f.root, f.env, ['codex'])
+  for (const agent of ['codex', 'opencode', 'muse', 'cursor']) f.local('--codex-setup', '--agent', agent, '--apply')
+  claudePlugin(f, { installed: true, enabled: true })
+  writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode') + block('grok', 'b2c3d4e5'))
+  const failedAt = new Date().toISOString()
+  writeFileSync(join(f.data, 'hook-errors.log'), `${failedAt} muse REPORTER_FAILED LOCK_BUSY\n`)
+  // Setup would refuse this one.
+  writeFileSync(join(f.home, '.cursor', 'hooks.json'), '{broken')
+  const board = await f.start()
+  try {
+    const { rows } = (await board.call('GET', '/api/agents')).json()
+    const alone = new Map(rows.map(row => [row.agent, row.facts]))
+    assert.deepEqual(alone.get('muse').reports, { kind: 'stopped', at: Date.parse(failedAt) })
+    assert.equal(alone.get('codex').reports.kind, 'approval')
+    assert.equal(alone.get('opencode').reports.kind, 'yes')
+    assert.deepEqual(alone.get('grok'), { reports: { kind: 'notSetUp' }, receives: null })
+    assert.deepEqual(alone.get('claude'), { reports: { kind: 'notYet' }, receives: 'open' })
+    const cursor = rows.find(row => row.agent === 'cursor')
+    assert.deepEqual([cursor.state, cursor.button, cursor.note], [EN.factRepair, 'remove', EN.setupErrorConflict('Cursor')])
+    assert.deepEqual(doctorFacts(f), alone)
+    // Without progress.md the hooks are as they were: the next report makes the file again.
+    renameSync(f.progress, `${f.progress}.away`)
+    assert.equal(doctorFacts(f).get('opencode').reports.kind, 'notYet')
+    assert.equal((await settingsFacts(board)).get('opencode').reports.kind, 'notYet')
+  } finally { await board.close() }
+  // An earlier release's Gemini CLI left a record nobody can read: it needs repair, and setup cannot check any other AI beside it.
+  writeFileSync(join(f.data, 'install-gemini.json'), '{bad')
+  const later = await f.start()
+  try {
+    const beside = await settingsFacts(later)
+    assert.deepEqual(beside.get('gemini'), { reports: { kind: 'needsRepair' }, receives: null })
+    assert.equal(beside.get('muse').reports.kind, 'unchecked')
+    assert.deepEqual(doctorFacts(f), beside)
+  } finally { await later.close() }
+})
+
+test('the page server answers others while it checks each AI for Settings (#2684)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['opencode', 'muse', 'cursor']) f.local('--codex-setup', '--agent', agent, '--apply')
+  const board = await f.start()
+  try {
+    const answered = []
+    const ask = path => board.call('GET', path).then(({ status }) => { answered.push(`${path} ${status}`) })
+    await Promise.all(['/api/agents', '/api/ping', '/api/ping', '/api/ping'].map(ask))
+    assert.deepEqual(answered.slice(0, 1), ['/api/ping 200'], 'a hook that asks in the middle need not wait for every AI to be checked')
+    assert.equal(answered.filter(one => one === '/api/agents 200').length, 1)
+  } finally { await board.close() }
+})
+
+test('Settings and doctor say how an answer reaches the open conversations, as their cards do, and no longer once they end (#2684)', { timeout: 60_000 }, async () => {
+  const f = fixture()
+  claudePlugin(f, { installed: true, enabled: true })
+  f.local('--codex-setup', '--agent', 'opencode', '--apply')
+  const updated = Date.now(), resume = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
+  const write = state => writeFileSync(f.progress, `# Progress\n\n## Synthetic project\n<!-- auto session=a1b2c3d4 agent=claude state=${state} updated=${new Date(updated).toISOString()} -->\n### Synthetic work\n- [ ] Waiting for the next instruction\n<!-- /auto session=a1b2c3d4 -->\n<!-- auto session=b2c3d4e5 agent=opencode resume=${resume} state=waiting updated=${new Date(updated).toISOString()} -->\n### Other work\n- [ ] Waiting for the next instruction\n<!-- /auto session=b2c3d4e5 -->\n`)
+  write('waiting')
+  const board = await f.start()
+  try {
+    // What both say: the same fact, or the test fails.
+    const both = async agent => {
+      const [settings, doctor] = [(await settingsFacts(board)).get(agent), doctorFacts(f).get(agent)]
+      assert.deepEqual(settings, doctor)
+      assert.deepEqual(settings.reports, { kind: 'yes', at: updated })
+      return settings.receives
+    }
+    const post = async (path, body) => {
+      const answer = await board.call('POST', path, body)
+      assert.equal(answer.status, 200, answer.text)
+      return answer.json()
+    }
+    const { id, secret } = await post('/api/messages/register', { agent: 'claude', session: 'a1b2c3d4', surface: 'Claude Code', turn: 'session', scope: 'session' })
+    assert.equal(await both('claude'), 'now')
+    write('working')
+    assert.equal(await both('claude'), 'soon')
+    await post('/api/messages/disconnect', { connection: id, secret, turn: 'session' })
+    assert.equal(await both('claude'), 'open')
+    assert.equal(await both('opencode'), 'open')
+    // Its only open conversation runs where the board cannot send.
+    await post('/api/messages/mailbox-turn', { agent: 'opencode', session: resume, surface: 'unknown' })
+    assert.equal(await both('opencode'), 'paste')
+  } finally { await board.close() }
 })
