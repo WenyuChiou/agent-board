@@ -2320,6 +2320,24 @@ test("a connect changes only the worker's hash in setup's record, and leaves the
   assert.equal(linesNaming(output, worker), 1, 'one line names it')
 }))
 
+// A record is read as main reads it for the script (#2554): one holding a byte that is not UTF-8 would be written back with
+// U+FFFD in it, so it stays as it is, and the worker it names stays with it.
+test("a connect leaves setup's hook worker, and a record naming it that holds an invalid UTF-8 byte, as they are and names the record", () => withOldSetup(['codex'], ({ run, worker, records: [record], oldWorker, recordWorker }) => {
+  run('connect')
+  assert.equal(isCurrentWorker(readFileSync(worker, 'utf8')), true, 'the first connect updated the worker')
+  writeFileSync(worker, oldWorker)
+  recordWorker(record, oldWorker)
+  const text = `${JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')), note: 'before after' }, null, 2)}\n`
+  const at = text.indexOf('before after') + 'before'.length
+  const bytes = Buffer.concat([Buffer.from(text.slice(0, at)), Buffer.from([0xff]), Buffer.from(text.slice(at))])
+  writeFileSync(record, bytes)
+  const output = run('connect')
+  assert.ok(readFileSync(record).equals(bytes), "the record's bytes are as they were")
+  assert.equal(readFileSync(worker, 'utf8'), oldWorker, 'the worker stays as it was')
+  assert.deepEqual(naming(output, record), [[`unreadable:${record}`, 'connectBoardReadFailed']])
+  assert.equal(linesNaming(output, record), 1, 'one line names it')
+}))
+
 // With the progress file in setup's own data folder the plugin's board script is setup's script, so the plugin's writer
 // refuses it (its first line is setup's) and setup's own update has to take it (#2538).
 test("a connect whose progress file is in setup's data folder brings setup's script, which is also the plugin's board file, to the current build", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
