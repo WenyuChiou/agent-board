@@ -185,7 +185,7 @@ export const autoOf = (raw: string): ProgressAuto | null => {
     ...(isRun ? { isRun: true as const } : {}),
     ...(isRun && attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {}),
     ...(replied !== null && Number.isFinite(replied) ? { replied } : {}),
-    ...(reported <= updated && attrs.reported === `${new Date(reported).toISOString()}/${attrs.updated}` ? { reported } : {}),
+    ...(reported <= updated && attrs.reported === [reported, updated].map(at => new Date(at).toISOString()).join('/') ? { reported } : {}),
     ...(attrs.endedby === 'daemon' ? { isDaemonEnd: true as const } : {}),
     ...(attrs.source !== undefined && attrs.source !== '' ? { source: attrs.source } : {}),
   }

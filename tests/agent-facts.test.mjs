@@ -111,6 +111,9 @@ test('a person who presses Done on a stopped task is no report of its AI: the li
   // Not exactly two times, one that is no full timestamp, or one later than the press: the card's own time stands.
   const end = `/${new Date(now).toISOString()}`
   for (const wrong of ['soon', '1', at(90), `1${end}`, `soon${end}`, `${new Date(now + 60_000).toISOString()}${end}`, `${at(90)}${end}/extra`, `${at(90)}${end}${end}`]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
+  // A time written by hand in another form is no press of the board, though both places hold it.
+  const byHand = lines.map(line => line.replace(/updated=\S+/, 'updated=2026/12/22').replace(/reported=\S+/, `reported=${at(4 * 24 * 60)}/2026/12/22`))
+  assert.deepEqual(facts({ lines: byHand }).reports, { kind: 'yes', at: Date.parse('2026/12/22') })
 })
 
 test('an open connection reads right away, soon or once its app is quit, as its card does; else at the next turn where its mailbox waits for one; else while a session is open; else only by pasting (#2684)', () => {
