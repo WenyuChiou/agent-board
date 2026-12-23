@@ -23,7 +23,7 @@ import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
 import { companionsOf } from './kit/open-time.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
-import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw } from './kit/page-measure.mjs'
+import { answerMs, BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -211,6 +211,24 @@ describe('life-cycle kit', { concurrency: true }, () => {
   test('the cold-open total runs from before the browser launch through the first drawn frame', () => {
     assert.equal(coldOpenMs({ beforeLaunchMs: 1200, startMs: 800, firstDrawnMs: 1500 }), 3500)
     assert.equal(coldOpenMs({ startMs: 800, firstDrawnMs: 1500 }), 2300)
+  })
+
+  test('a cold open read more than once keeps the first launch and board answers, and takes the quickest browser (#2531)', () => {
+    const cold = { beforeLaunchMs: 1200, startMs: 600, firstDrawnMs: 1900, boardMs: 100 }
+    const again = { startMs: 500, firstDrawnMs: 1700, boardMs: 30 }
+    // The runner held the first browser, or a later one, for seconds: not the board's time.
+    assert.equal(coldOpenMs({ ...cold, firstDrawnMs: 9900 }, again, again), 1200 + 100 + 2170)
+    assert.equal(coldOpenMs(cold, { ...again, startMs: 7000 }, again), 1200 + 100 + 2170)
+    // A slow launch, a board that is slow to answer its first page, and a page that is slow every time all still count.
+    assert.equal(coldOpenMs({ ...cold, beforeLaunchMs: 6200 }, again, again), 6200 + 100 + 2170)
+    assert.equal(coldOpenMs({ ...cold, firstDrawnMs: 6800, boardMs: 5000 }, again, again), 1200 + 5000 + 2170)
+    assert.equal(coldOpenMs(...[cold, again, again].map(read => ({ ...read, firstDrawnMs: read.firstDrawnMs + 6000 }))), 1200 + 100 + 8170)
+  })
+
+  test("the board's own time in a page is its two answers, and a time the browser never had is none", () => {
+    assert.equal(answerMs({ asked: 12, answered: 20, dataAsked: 31, dataAnswered: 81 }), 58)
+    assert.equal(answerMs({ asked: 12, answered: 20, dataAsked: 31 }), 8)
+    assert.equal(answerMs(undefined), 0)
   })
 
   test('the times of a page are counted from its navigation, and one the browser never had is a question mark', () => {

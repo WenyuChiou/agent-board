@@ -214,8 +214,13 @@ export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000
 }
 
 // The cold-open total of a `readInBrowser` read made with `since`: from that moment (before the launch) to the browser's
-// start, and from its start through the first drawn frame.
-export const coldOpenMs = ({ beforeLaunchMs = 0, startMs, firstDrawnMs }) => beforeLaunchMs + startMs + firstDrawnMs
+// start, and from its start through the first drawn frame. With more reads of the same page after it, the launch and the
+// board's own answers are still the first read's, the cold ones, and the browser's time around them is the quickest of
+// all: a runner can hold any one browser for seconds before it asks the board for anything (#2531).
+export const coldOpenMs = (first, ...again) => {
+  const browserMs = ({ startMs, firstDrawnMs, boardMs = 0 }) => startMs + firstDrawnMs - boardMs
+  return (first.beforeLaunchMs ?? 0) + (first.boardMs ?? 0) + Math.min(...[first, ...again].map(browserMs))
+}
 
 // The page's own clock, in ms from the navigation: when its address was asked for and answered, and the same for the
 // board's data. A slow board shows in the answers; a slow browser shows in the gaps around them.
@@ -227,6 +232,12 @@ const READ_TIMES = `(() => {
 export const pageTimes = (times, navigatedAt) => {
   const at = value => Number.isFinite(value) ? Math.round(times.origin + value - navigatedAt) : '?'
   return 'page asked at ' + at(times?.asked) + ' and answered at ' + at(times?.answered) + '; data asked at ' + at(times?.dataAsked) + ' and answered at ' + at(times?.dataAnswered)
+}
+
+// How long the board took to answer for the page and for its data. A time the browser never had counts as none.
+export const answerMs = times => {
+  const took = times ? [times.answered - times.asked, times.dataAnswered - times.dataAsked] : []
+  return took.reduce((sum, ms) => sum + (Number.isFinite(ms) ? ms : 0), 0)
 }
 
 // A page with no board on it: what any page here needs of the browser (a style, both scripts of text, a script, one
@@ -328,7 +339,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
     }), startMs, beforeLaunchMs }
     const evaluate = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value
-    read.times = pageTimes(await evaluate(READ_TIMES), navigatedAt)
+    const times = await evaluate(READ_TIMES)
+    read.times = pageTimes(times, navigatedAt)
+    read.boardMs = answerMs(times)
     if (!width) return read
     const look = await evaluate(READ_LOOK)
     if (!look) throw new Error('The headless browser gave no look of the page')
