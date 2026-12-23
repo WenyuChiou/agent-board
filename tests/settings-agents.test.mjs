@@ -826,6 +826,19 @@ test('Settings and doctor give the same two facts for every AI from one home (#2
   } finally { await later.close() }
 })
 
+test('the page server answers others while it checks each AI for Settings (#2684)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['opencode', 'muse', 'cursor']) f.local('--codex-setup', '--agent', agent, '--apply')
+  const board = await f.start()
+  try {
+    const answered = []
+    const ask = path => board.call('GET', path).then(({ status }) => { answered.push(`${path} ${status}`) })
+    await Promise.all(['/api/agents', '/api/ping', '/api/ping', '/api/ping'].map(ask))
+    assert.deepEqual(answered.slice(0, 1), ['/api/ping 200'], 'a hook that asks in the middle need not wait for every AI to be checked')
+    assert.equal(answered.filter(one => one === '/api/agents 200').length, 1)
+  } finally { await board.close() }
+})
+
 test('Settings and doctor say how an answer reaches the open conversations, as their cards do, and no longer once they end (#2684)', { timeout: 60_000 }, async () => {
   const f = fixture()
   claudePlugin(f, { installed: true, enabled: true })

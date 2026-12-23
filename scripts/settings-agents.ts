@@ -136,7 +136,11 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const hasClaude = hasBoardPlugin(claudeDirectory) && !isBoardPluginDisabled(claudeDirectory) && connector?.disabled !== true
       const inspected: Snapshot['inspected'] = new Map()
       // One agent's check that cannot be made must not hide the others.
-      for (const agent of setupAgents) if (installed.has(agent) || connected.has(agent)) inspected.set(agent, await inspect(agent, installed.has(agent) ? undefined : connector))
+      for (const agent of setupAgents) if (installed.has(agent) || connected.has(agent)) {
+        inspected.set(agent, await inspect(agent, installed.has(agent) ? undefined : connector))
+        // One check reads files in one go, and a hook gives the board 150 ms to answer: what waits is answered between two checks.
+        await new Promise(done => setImmediate(done))
+      }
       if (observed !== generation) return null
       const snapshot = { at: Date.now(), installed, broken, connected, found, hasClaude, inspected }
       if (inspected.get('codex')?.trust !== 'unknown') cached = snapshot
