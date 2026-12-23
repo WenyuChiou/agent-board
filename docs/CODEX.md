@@ -112,8 +112,8 @@ line (at most 48 display columns) of the first `USER_INPUT` entry from the first
 transcript, ignoring an earlier reply if a newer user prompt has appeared. Nothing of hook stdin prompts, remaining prompt
 lines, later prompts or replies other than the closing question is saved. These local client formats are undocumented and
 were checked live on agy 1.5.2 and Antigravity desktop/CLI builds. A Stop the hook wrapper copied raw to its queue has no
-question; one the reporter queued itself keeps its one line. For Codex, what they open from `transcript_path` is the
-first record of the session's own Codex history file (the `rollout-<time>-<session id>.jsonl` file named for the
+question; one the reporter queued itself keeps its one line. Codex hooks open the
+first record of the session's own Codex history file from `transcript_path` (the `rollout-<time>-<session id>.jsonl` file named for the
 session; another session's file is never opened), at a session's start and at each prompt. The
 file is read in pieces of 4 KiB until the one that holds the first line break, so up to 4 KiB
 after the break is read into memory; only the bytes before the break are decoded, and of that
@@ -160,9 +160,11 @@ before, and only while fewer than 64 files wait; from 64 on such an event is lef
 status alone. Neither keeps a prompt or any other tool input.
 The page does not show the queue yet.
 
-This feature does not send replies to an active desktop thread. A file, mock or accepted
-RPC is not proof of delivery. Test that separately with a disposable session and actual
-ACK after the user confirms the binding.
+On Windows, from Codex app build 26.1120.6357.0 on, a turn that ends with a question can take an
+answer from a visible board page in the same turn. The card shows a countdown and
+**Let go**. The wait ends 30 seconds after the page is hidden, after at most 600 seconds,
+or when you press **Stop** in the app. If the wait ends without an answer, the card queues
+the answer until you fully quit the app. See [Codex app delivery](MESSAGING.md#codex-app-same-turn-answers).
 
 ## Inspect, repair and remove
 
