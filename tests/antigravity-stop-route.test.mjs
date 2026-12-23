@@ -2878,7 +2878,7 @@ test('agy card goes back to nextTurn at once when the hold says it ended', () =>
 }))
 
 // A turn-end take with no board writes the store itself, and may wait longer for its claim than a turn-start hook's 120 ms,
-// up to its own time less the 600 ms kept to print the answer (#2128). The hook's clock is the test's
+// as long as the slowest save and the print still fit before the hook ends (#2128). The hook's clock is the test's
 // (tests/helpers/agy-store-clock.mjs): a claim takes exactly the milliseconds the test names, on any runner.
 const storeClock = (f, deadlineMs, jumps, extra = {}) => {
   const at = Date.now()
@@ -2921,8 +2921,8 @@ test('a turn-end take with no board hands over an answer whose store claim took 
 }))
 
 test('a turn-end take whose store claim outlasts the hook\'s limit leaves the answer queued', () => fixture('antigravity-cli', async f => {
-  // 6 s of hook time: the take waits at most 1.5 s, and the store at most 600 ms less.
-  const { res, out, clock } = await slowTake(f, 6000, '1000')
+  // 6 s of hook time: the take, and its store claim, wait at most 1.5 s.
+  const { res, out, clock } = await slowTake(f, 6000, '1600')
   assertDeferred(f, res, out)
   assert.equal(clock.claims()[0], 'queued')
   assert.deepEqual(readdirSync(f.directory).filter(name => name.startsWith('.message-')), [])
@@ -2938,6 +2938,20 @@ test('a turn-end take with 300 ms left keeps the 120 ms store limit', async () =
   await fixture('antigravity-cli', async f => {
     const { res, out } = await slowTake(f, 300, '100')
     assertHandedOver(res, out)
+  })
+})
+
+test('a turn-end take claims the store only while the slowest save still fits before the hook ends', async () => {
+  // 3 s left: once the claim is made, reading and removing it and placing the store may take 2,540 ms while Windows holds each
+  // file, and 250 ms are kept to print. So 210 ms are left for the claim.
+  await fixture('antigravity-cli', async f => {
+    const { res, out } = await slowTake(f, 3000, '200')
+    assertHandedOver(res, out)
+  })
+  await fixture('antigravity-cli', async f => {
+    const { res, out, clock } = await slowTake(f, 3000, '220')
+    assertDeferred(f, res, out)
+    assert.equal(clock.claims()[0], 'queued')
   })
 })
 
@@ -2979,9 +2993,21 @@ test('an answer claimed slowly after the turn was taken is given back', () => fi
 }))
 
 test('a give-back with no board waits out a slow store claim', () => fixture('antigravity-cli', async f => {
-  const { res, out, clock } = await slowTake(f, 6000, '500', escWhileClaiming(f))
+  const { res, out, clock } = await slowTake(f, 6000, '0,500', escWhileClaiming(f))
   assertGivenBack(f, res, out, clock)
 }))
+
+test('a give-back\'s last try waits for the store as long as the claim\'s lease lasts, and no longer', async () => {
+  // The lease is 30 s. The first try's claim takes 29.4 s, too long; 150 ms later the second has the last 450 ms.
+  for (const [jump, status] of [['440', 'queued'], ['460', 'uncertain']]) {
+    await fixture('antigravity-cli', async f => {
+      const { res, out, clock } = await slowTake(f, 60_000, `0,29400,${jump}`, escWhileClaiming(f))
+      assert.deepEqual(out, {}, res.stderr)
+      assert.deepEqual(clock.claims(), ['queued', 'uncertain', 'uncertain'])
+      assert.equal(f.one('msg-slow-claim').status, status, res.stderr)
+    })
+  }
+})
 
 // A hold with a running board and nothing queued, whose board queues an answer and stops at the look or the end word `when` names.
 const holdUntilBoardStops = async (f, deadlineMs, jumps, when) => {
@@ -3012,8 +3038,9 @@ test('a hold\'s poll hands over after a slow store claim once the board is gone'
 }))
 
 test('the hold\'s last poll defers a claim that leaves no time to print', () => fixture('antigravity-cli', async f => {
-  // The hold's wait ends 1 s before the hook does, so the last poll may wait 1 s, and its store claim 120 ms to 600 ms less.
-  const { res, out, clock } = await holdUntilBoardStops(f, 3000, '800', 'end')
+  // The hold's wait ends 1 s before the hook does. An answer saved after a slow claim could still wait on the claim's removal
+  // when the hook is stopped, and would then read Unsure without having been printed: the last poll keeps the 120 ms.
+  const { res, out, clock } = await holdUntilBoardStops(f, 3000, '300', 'end')
   assertDeferred(f, res, out)
   assert.equal(clock.claims()[0], 'queued')
 }))
