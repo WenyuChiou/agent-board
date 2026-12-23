@@ -227,7 +227,7 @@ export const coldOpenMs = (first, ...again) => {
 const READ_TIMES = `(() => {
   const page = performance.getEntriesByType('navigation')[0]
   const data = performance.getEntriesByType('resource').find(one => new URL(one.name).pathname === '/api/board')
-  return { origin: performance.timeOrigin, asked: page?.requestStart, answered: page?.responseEnd, dataAsked: data?.requestStart, dataAnswered: data?.responseEnd }
+  return { origin: performance.timeOrigin, fetchStart: page?.fetchStart, connectStart: page?.connectStart, connectEnd: page?.connectEnd, first: page?.responseStart, interactive: page?.domInteractive, asked: page?.requestStart, answered: page?.responseEnd, dataAsked: data?.requestStart, dataAnswered: data?.responseEnd }
 })()`
 export const pageTimes = (times, navigatedAt) => {
   const at = value => Number.isFinite(value) ? Math.round(times.origin + value - navigatedAt) : '?'
@@ -244,7 +244,7 @@ export const answerMs = times => {
 // request for data), so its time is the browser's and the computer's alone. `tellBarePage` says it in one line.
 const BARE_PAGE = '<!doctype html><meta charset="utf-8"><title>no board</title><style>body{font:16px system-ui,sans-serif}</style><div id="shell"><div id="board"></div></div>'
   + '<script>fetch("/api/board").then(answer => answer.text()).then(text => { const line = document.createElement("p"); line.textContent = text; document.getElementById("board").append(line) })</script>'
-const readBarePage = async (options = {}) => {
+export const readBarePage = async (options = {}) => {
   const page = createServer((request, answer) => {
     const isData = request.url === '/api/board'
     answer.setHeader('content-type', isData ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8')
@@ -300,10 +300,10 @@ export const browserTarget = async ({ profile, until, hasExited = () => false, p
 // With `since` (a process.hrtime.bigint() from before the launch) the read also gives `beforeLaunchMs`; `startMs` is the
 // browser's own start, and a browser that never started or connected throws a BrowserStartError.
 // Each of `views` (`{name, width, press?, read}`) then resizes that page, presses an element if asked and evaluates its `read`.
-export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [], since } = {}) => {
+export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [], since, extraArgs = [] } = {}) => {
   if (!executable) throw new Error('No Chromium browser found: set AGENT_BOARD_KIT_BROWSER to one')
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
-  const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
+  const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', ...extraArgs, 'about:blank']
   if (process.platform === 'linux') args.unshift('--no-sandbox')
   // A process group of its own off Windows, so that closing can end every process of it.
   const spawnedAt = process.hrtime.bigint()
@@ -342,6 +342,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     const times = await evaluate(READ_TIMES)
     read.times = pageTimes(times, navigatedAt)
     read.boardMs = answerMs(times)
+    read.raw = { ...times, origin: times.origin - navigatedAt }
     if (!width) return read
     const look = await evaluate(READ_LOOK)
     if (!look) throw new Error('The headless browser gave no look of the page')
