@@ -425,10 +425,11 @@ test('a failed request after a newer latest keeps the line and spends the day (#
     assert.ok(Date.now() - before < 1_500, `${mode}: the first board answer took ${Date.now() - before} ms`)
     await waitFor('the new check time', () => recordOf(place).checkedAt !== new Date(earlier).toISOString(), 2_500)
     await waitFor('the claim to go', () => claimsOf(place).length === 0, 3_000)
-    // The limit is on the request (2 s), so its time runs from when the registry got it: a slow start of the server is not in it (#2718).
+    // The limit is on the request (2 s), so its time runs from when the registry got it: the files the board
+    // makes before it (the claim of the day's check took up to 0.5 s on a Windows runner) are not in it (#2718).
     const took = Date.now() - stub.askedAt
     assert.equal(stub.hits, 1)
-    assert.ok(took < 2_700, `${mode}: the check ended ${took} ms after its request`)
+    assert.ok(took < 2_700, `${mode}: the check ended ${took} ms after its request, which left ${stub.askedAt - before} ms after the page asked`)
     assert.equal(recordOf(place).latest, newer, `${mode}: the earlier latest stays`)
     assert.deepEqual((await board.model()).model.update, { latest: newer })
     const second = await startBoard(place)
