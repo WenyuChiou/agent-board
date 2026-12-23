@@ -17765,8 +17765,13 @@ test('a recovery pass refuses a claim that gets a new second name after its writ
     f.save(preload, `const fs = require('node:fs')
 const { unlinkSync } = fs
 fs.unlinkSync = (target, ...rest) => {
-  unlinkSync(target, ...rest)
-  if (String(target).endsWith('.new')) fs.linkSync(${JSON.stringify(lease)}, ${JSON.stringify(`${lease}.link`)})
+  if (!String(target).endsWith('.new')) return unlinkSync(target, ...rest)
+  // Gone for certain before the late link: a removal refused for a moment is made again.
+  const end = Date.now() + 2000
+  for (let isThere = true; isThere;) {
+    try { unlinkSync(target); isThere = false } catch (error) { if (error.code === 'ENOENT') isThere = false; else if (Date.now() > end) throw error }
+  }
+  fs.linkSync(${JSON.stringify(lease)}, ${JSON.stringify(`${lease}.link`)})
 }
 require('node:module').syncBuiltinESMExports()
 `)
