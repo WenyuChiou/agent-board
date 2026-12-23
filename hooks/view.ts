@@ -145,6 +145,8 @@ export type WaitingItem = {
   canHide?: boolean
   // Kept for review after its session's block was archived: nothing is running that could be archived.
   isKept?: true
+  // Came by the inbox: `session` is the id made from the full one, which the session's own block may not have (#2682).
+  isInbox?: true
   // A hand-kept step can be ticked from the pane; another session's cannot.
   step: StepRef | null
   // Another agent's session the question came from; null for Claude's and hand-kept ones.
@@ -1696,7 +1698,7 @@ export const buildView = (
     // a first-seen inbox turn gets the reply box (#1500).
     const keptRecord = observed?.ledger.records.find(record => record.id === id)
     const kept = keptRecord?.options
-    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, askedAt: turn.sourceAt ?? turn.at, ...(turn.isClosed === true ? { auto: 'ended' as const } : {}), ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
+    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, askedAt: turn.sourceAt ?? turn.at, ...(turn.isClosed === true ? { auto: 'ended' as const } : {}), ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', isInbox: true as const, sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
   })
   // A capture that has left the inbox keeps its open record, which the block's card still shows: it folds
   // as the live capture did, or the record would come back under Older as a second card.
@@ -1804,7 +1806,7 @@ export const buildView = (
     const stage = rowStopped || isMissingManualAsk ? 'older' : age.stage
     // An inbox turn carries no list, so its card reads the one its block gave (#1630); any other source reads its own.
     const retainedOptions = sourceOptions(source, record.occurrence) ?? (source.kind !== 'inbox' || record.options === undefined ? undefined : validOptions(record.options) ?? [])
-    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), at: record.firstObserved, askedAt: at, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
+    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), at: record.firstObserved, askedAt: at, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), ...(source.kind === 'inbox' ? { isInbox: true as const } : {}), step: null, target: null }
     // The inbox file can be gone while its ledger copy still waits for the report.
     // Require the full binding and a newer source clock before moving its Resolve action.
     const origin = replyRows.size > 0 && !rowStopped ? inboxQuestionOrigin(source) : null

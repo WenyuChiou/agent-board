@@ -1,4 +1,5 @@
 import { ZH_TW } from './i18n'
+import type { Asker } from './tidy'
 import type { Strings } from './i18n'
 import { boardCounts, currentBoardModel } from './board-status'
 import type { QueuedMessaging } from './board-status'
@@ -769,6 +770,11 @@ const chosen = (state: BoardState, items: readonly BoardItem[]): number => {
 // holds the key a Hide would write (`hideKey`), which changes when another copy of the question
 // arrives, so a press made before that is refused rather than taken for the new copy.
 export const olderKey = (ask: WaitingItem): string => `older:${ask.key}@${ask.questionId}@${ask.hideKey}`
+
+// Whose questions wait (#2682): those on the cards the board draws, so a hidden one is left out. A card can show a short name of
+// its session and hold the full id beside it.
+export const askersOf = (view: Pick<View, 'waiting' | 'reminder' | 'older' | 'provisional'>): Asker[] =>
+  [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? []), ...(view.provisional ?? [])].map(ask => ({ agent: ask.agent, ids: [ask.session, ask.nativeSession ?? ''], isInbox: ask.isInbox === true && ask.isKept !== true }))
 
 // The full action catalog includes idle rows for the page server. Terminal callers pass
 // their shelf state so only rows the person can see are selectable.

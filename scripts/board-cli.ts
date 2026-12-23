@@ -26,9 +26,9 @@ import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings 
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
 import type { BarStyle } from '../hooks/progress-bar'
-import { archivableAsking, blockHeading, countManualDone, isBlockArchivable, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
+import { archivableAsking, blockHeading, countManualDone, isBlockArchivable, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, removeSpans, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeRow, takeTask, takeTasks as takeManyTasks, rowText, setManualStep } from '../hooks/blocks'
 import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
-import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
+import { applyArchiveUndo, applyUndo, recordBlocks, recordUndo } from '../hooks/undo'
 import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, undoneNotesOf } from '../hooks/archived-block'
 import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
@@ -66,7 +66,7 @@ import { boardStatus } from '../hooks/board-status'
 import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 import * as nodeFs from 'node:fs'
 import * as nodePath from 'node:path'
-import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
+import { askersOf, boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
 import { RELEASED } from '../hooks/released'
@@ -86,7 +86,7 @@ import type { Strings } from '../hooks/i18n'
 import { acknowledgementKeys, archiveQuestionsKept, refTasks, captureHashOf, captureJson, capturePath, compactQuestionsJson, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, migratedAnswered, observeQuestions, parseQuestions, questionProofJson, questionProofOf, questionProofPath, questionsPath, resolvedQuestionsToRetire, runQuestionsClosed } from '../hooks/questions'
 import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from '../hooks/questions'
 import { sha256, useSha256 } from '../hooks/sha256'
-import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
+import { currentTidyCandidate, ownBlocks, previewTidy, stoppedBlocks, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
 import { runMarked } from '../hooks/codex'
 import { findSessionFile, readSessionMeta } from './codex-history'
@@ -1905,7 +1905,7 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
       }
       return reverted.text
     })
-    if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? s.undoChanged : s.boardWriteFailed }
+    if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? record.blocks === undefined ? s.undoChanged : s.undoAllChanged : s.boardWriteFailed }
   }
   const failStage = (stage: 'archive' | 'journal' | 'done') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
   // The archive step is one write for the whole press. Once the file is replaced it is done, even if reading it back failed:
@@ -1921,7 +1921,7 @@ const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?:
   // The undone block is on the board again: the session's write of it is a write like any other.
   if (record.kind === 'archive') dropNoted(undoneNotesOf(record))
   try { view() } catch {}
-  return { ok: true, note: s.undoneOne(entry.label ?? record.title) }
+  return { ok: true, note: record.blocks === undefined ? s.undoneOne(entry.label ?? record.title) : s.undoneMany(record.blocks.length) }
 }
 
 // The rows a Done section shows, taken in one press (#2499): every row was resolved against one view of the board, they
@@ -2043,6 +2043,37 @@ const archiveMany = (actions: readonly ArchiveAsk[], refusals: ReadonlyArray<{ t
   const token = randomUUID()
   lastUndo = { token, record, label: titles.join(', ') }
   return { ok: true, note, canUndo: true, undoToken: token }
+}
+
+// What Archive all under Stopped may take from the board as drawn (#2682): each session with its block's fingerprint. The blocks
+// are read once per text; whether one may go now is asked at every poll.
+let ownBlocksCache: { source: string; found: ReturnType<typeof ownBlocks> } | null = null
+const stoppedPrints = (shown: View): ReadonlyMap<string, string> => {
+  const source = drawnText()
+  if (ownBlocksCache?.source !== source) ownBlocksCache = { source, found: ownBlocks(source, progressProjectCache?.projects ?? parseProgress(source)) }
+  return new Map(stoppedBlocks(ownBlocksCache.found, askersOf(shown), Date.now(), staleTimeoutMs()).map(one => [one.span.session, one.print]))
+}
+// The press: every block with one of those fingerprints that may still go, in one write with one Undo. One that changed since the
+// page drew it, works again or asks by now stays; the block is read in the very text the write replaces.
+const archiveStopped = (prints: ReadonlySet<string>): ReturnType<typeof archiveMany> => {
+  const now = Date.now(), askers = askersOf(view())
+  let details: ArchiveCapture | null = null, failure: unknown = null, count: number | null = null
+  try {
+    count = archiveOut(text => {
+      const taken = stoppedBlocks(ownBlocks(text, parseProgress(text)), askers, now, staleTimeoutMs()).filter(one => prints.has(one.print))
+      if (taken.length === 0) return null
+      const spans = taken.map(one => one.span)
+      return { text: removeSpans(text, spans), entries: taken.map(one => [`## ${one.span.project || s.uncategorized} · ${localDay(now)}`, ...one.lines.slice(1, -1)].join('\n')), spans }
+    }, now, undefined, one => { lastUndo = null; details = one })
+  } catch (error) { failure = error }
+  const wrote = details as ArchiveCapture | null
+  if (wrote === null) {
+    if (failure !== null) throw failure
+    return { ok: false, note: count === null ? s.boardWriteFailed : s.archiveGone }
+  }
+  const { before, after, spans = [], entries, archiveFile, archiveAfter } = wrote, left = prints.size - spans.length, token = randomUUID()
+  lastUndo = { token, record: recordBlocks(before, after, spans, { archiveFile, archiveAfter, archiveEntries: entries }) }
+  return { ok: true, note: [s.tidyMoved(spans.length), ...(left > 0 ? [s.archiveStoppedLeft(left)] : [])].join(' '), canUndo: true, undoToken: token }
 }
 
 // What a key's action does to the files, and the line the board shows after it.
@@ -3171,13 +3202,14 @@ const serveChild = (): void => {
       pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,
       archiveMany,
+      stoppedPrints,
+      archiveStopped,
       undo: undoLastPress,
       undoToken: () => lastUndo?.token ?? null,
       dropUndo: () => { lastUndo = null },
       tidy,
       paste,
       clean: cleanUp,
-      bulkTidy,
       barStyle: barStyleNow,
       setBarStyle: saveBarStyle,
       // With no pick saved, the panel shows the setup language the board uses, not Automatic.

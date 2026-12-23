@@ -4194,7 +4194,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       // Identify the shipped refresh callback, independently of its delay or motion timers.
       if (run.name === 'refresh') { scheduled = run; pollMs = delay }
       // A press that gets no answer sets its own timer (#1830); a test fires it by name.
-      if (run.name === 'actTimedOut') timedOut.push(run)
+      if (run.name === 'actTimedOut' || run.name === 'archiveTimedOut') timedOut.push(run)
       if (run.name === 'contextTimedOut' || run.name === 'searchTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
       if (run.name === 'expireUndo') undoDelays.push(delay)
@@ -4905,7 +4905,7 @@ test('every serve page action on every card kind from every agent answers with a
         openBoardView(dom, 'all', ...folds)
         // Copy again lives inside .state and only appears once something was copied; it is not an offered action.
         const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain]
-        const actionButtons = dom.buttons().filter(button => !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
+        const actionButtons = dom.buttons().filter(button => button.hidden !== true && !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
           button.className === 'answer-send'
             ? pressWalk(pageCard(button)).filter(node => node.className === 'choice').map(choice => ({ button, choice }))
             : [{ button, choice: null }],
@@ -10489,68 +10489,70 @@ test('--tidy twice on the same day with one same-title same-steps done block eac
   })
 })
 
-const bulkBlock = (session, agent, state, hours, step = '- [x] Finished') => `<!-- auto session=${session} agent=${agent} state=${state} updated=${ago(hours * 3600000)} -->\n### ${agent} ${state} ${session}\n${step}\n<!-- /auto session=${session} -->\n`
+// `--tidy` with a scope asks for a typed ARCHIVE in a terminal. This answers it; `change` runs between the preview and the answer.
+const typeArchive = (f, args, change = '') => {
+  const preload = join(f.dir, 'type-archive.cjs')
+  writeFileSync(preload, `
+const fs = require('node:fs')
+const read = fs.readSync
+let isTyped = false
+Object.defineProperty(process.stdin, 'isTTY', { value: true })
+fs.readSync = function (fd, buffer, ...rest) {
+  if (fd !== 0 || isTyped) return read.call(this, fd, buffer, ...rest)
+  isTyped = true
+  ${change}
+  return buffer.write('ARCHIVE\\n')
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const run = f.command(['--tidy', ...args, '--lang', 'en'], preload)
+  assert.equal(run.status, 0, run.stderr)
+  return run.stdout.trim().split('\n')
+}
 
-test('tidy --stopped moves every stopped block and names the count', { timeout: 30_000 }, async () => {
-  const board = await page()
-  try {
-    writeFileSync(board.path, `# Progress\n\n## Synthetic\n${bulkBlock('b1c2d3e1', 'codex', 'ended', 73)}\n${bulkBlock('b1c2d3e2', 'grok', 'working', 73, '- [~] Paused')}\n${bulkBlock('b1c2d3e3', 'codex', 'working', 1, '- [ ] Next')}\n${bulkBlock('b1c2d3e4', 'codex', 'done', 11)}`)
-    const preview = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'preview', selector: { kind: 'stopped' } } })
-    assert.equal(preview.status, 200, preview.body)
-    assert.equal(preview.json().note, 'Preview: 3 blocks would be archived.')
-    assert.equal(preview.json().count, 3)
-    const confirmed = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'confirm', token: preview.json().token, preview: preview.json().preview } })
-    assert.equal(confirmed.status, 200, confirmed.body)
-    assert.equal(confirmed.json().note, 'Archived 3 blocks.')
-    const after = readFileSync(board.path, 'utf8')
+test('tidy --stopped moves every stopped block and names the count', { timeout: 30_000 }, () => {
+  tidyFixture(f => {
+    writeFileSync(f.path, `# Progress\n\n## Synthetic\n${f.block('b1c2d3e1', 'Ended', 'ended', 73)}\n${f.block('b1c2d3e2', 'Silent', 'working', 73, '- [~] Paused')}\n${f.block('b1c2d3e3', 'At work', 'working', 1, '- [ ] Next')}\n${f.block('b1c2d3e4', 'Ended too', 'ended', 73, '- [ ] Unfinished')}`)
+    const [asked, said] = typeArchive(f, ['--stopped'])
+    assert.match(asked, /3 blocks/)
+    assert.equal(said, 'Archived 3 blocks.')
+    const after = readFileSync(f.path, 'utf8')
     assert.ok(!after.includes('b1c2d3e1') && !after.includes('b1c2d3e2') && !after.includes('b1c2d3e4'), after)
     assert.ok(after.includes('b1c2d3e3'), after)
-    const archive = readdirSync(board.dir).filter(name => name.startsWith('progress-archive-'))
+    const archive = readdirSync(f.dir).filter(name => name.startsWith('progress-archive-'))
     assert.equal(archive.length, 1)
-    const history = readFileSync(join(board.dir, archive[0]), 'utf8')
-    assert.ok(history.includes('b1c2d3e1') && history.includes('b1c2d3e2') && history.includes('b1c2d3e4'), history)
-  } finally { await board.close() }
+    const history = readFileSync(join(f.dir, archive[0]), 'utf8')
+    for (const title of ['Ended', 'Silent', 'Ended too']) assert.ok(history.includes(`### ${title}\n`), history)
+  })
 })
 
-test('tidy --agent grok leaves other agents\' blocks alone', { timeout: 30_000 }, async () => {
-  const board = await page()
-  try {
-    writeFileSync(board.path, `# Progress\n\n## Synthetic\n${bulkBlock('b1c2d3f1', 'codex', 'ended', 73)}\n${bulkBlock('b1c2d3f2', 'grok', 'ended', 73)}\n${bulkBlock('b1c2d3f3', 'muse', 'ended', 73)}`)
-    const preview = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'preview', selector: { kind: 'agent', value: 'grok' } } })
-    assert.equal(preview.status, 200, preview.body)
-    assert.equal(preview.json().count, 1)
-    const confirmed = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'confirm', token: preview.json().token, preview: preview.json().preview } })
-    assert.equal(confirmed.status, 200, confirmed.body)
-    assert.equal(confirmed.json().note, 'Archived 1 block.')
-    const after = readFileSync(board.path, 'utf8')
+test('tidy --agent grok leaves other agents\' blocks alone', { timeout: 30_000 }, () => {
+  tidyFixture(f => {
+    const of = (session, agent) => f.block(session, `Of ${agent}`, 'ended', 73).replace('agent=codex', `agent=${agent}`)
+    writeFileSync(f.path, `# Progress\n\n## Synthetic\n${of('b1c2d3f1', 'codex')}\n${of('b1c2d3f2', 'grok')}\n${of('b1c2d3f3', 'muse')}`)
+    assert.equal(typeArchive(f, ['--agent', 'grok'])[1], 'Archived 1 block.')
+    const after = readFileSync(f.path, 'utf8')
     assert.ok(after.includes('b1c2d3f1') && after.includes('b1c2d3f3') && !after.includes('b1c2d3f2'), after)
-  } finally { await board.close() }
+  })
 })
 
-test('tidy --older 14 refuses a row that changed during the sweep', { timeout: 30_000 }, async () => {
-  const board = await page()
-  try {
-    const first = bulkBlock('b1c2d401', 'codex', 'ended', 24 * 20)
-    const second = bulkBlock('b1c2d402', 'codex', 'ended', 24 * 20)
-    writeFileSync(board.path, `# Progress\n\n## Synthetic\n${first}\n${second}\n${bulkBlock('b1c2d403', 'codex', 'ended', 24 * 5)}`)
-    const preview = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'preview', selector: { kind: 'older', days: 14 } } })
-    assert.equal(preview.status, 200, preview.body)
-    assert.equal(preview.json().count, 2)
-    // The row changes between the preview and the confirm: a step is reworded.
-    writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('- [x] Finished', '- [x] Finished later'))
-    const confirmed = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'confirm', token: preview.json().token, preview: preview.json().preview } })
-    assert.equal(confirmed.status, 200, confirmed.body)
-    assert.equal(confirmed.json().note, 'Archived 1 block; 1 refused because its state changed.')
-    const after = readFileSync(board.path, 'utf8')
+test('tidy --older 14 refuses a row that changed during the sweep', { timeout: 30_000 }, () => {
+  tidyFixture(f => {
+    writeFileSync(f.path, `# Progress\n\n## Synthetic\n${f.block('b1c2d401', 'First', 'ended', 24 * 20)}\n${f.block('b1c2d402', 'Second', 'ended', 24 * 20)}\n${f.block('b1c2d403', 'Newer', 'ended', 24 * 5)}`)
+    // The row changes between the preview and the typed answer: a step is reworded.
+    const [asked, said] = typeArchive(f, ['--older', '14'], "const file = process.env.CLAUDE_PROGRESS_FILE; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('- [x] Finished', '- [x] Finished later'))")
+    assert.match(asked, /2 blocks/)
+    assert.equal(said, 'Archived 1 block; 1 refused because its state changed.')
+    const after = readFileSync(f.path, 'utf8')
     assert.ok(after.includes('Finished later') && after.includes('b1c2d403'), after)
     assert.ok(!after.includes('b1c2d402'), after)
-    const journals = readdirSync(board.dir).filter(name => name.startsWith('progress-journal-'))
+    const journals = readdirSync(f.dir).filter(name => name.startsWith('progress-journal-'))
     assert.equal(journals.length, 1)
-    const journal = readFileSync(join(board.dir, journals[0]), 'utf8')
+    const journal = readFileSync(join(f.dir, journals[0]), 'utf8')
     assert.equal(journal.split('"state":"prepared"').length - 1, 1, journal)
     assert.equal(journal.split('"state":"committed"').length - 1, 1, journal)
     assert.ok(journal.includes('b1c2d402') && !journal.includes('b1c2d401'), journal)
-  } finally { await board.close() }
+  })
 })
 
 test('tidy --stopped refuses a block changed while its prepared marker lands', { timeout: 30_000 }, () => {
@@ -10593,10 +10595,10 @@ test('tidy --stopped with a long configured stale timeout keeps a 13-hour workin
     writeFileSync(f.path, `## Synthetic\n${f.block('a1b2c351', 'Still working', 'working', 13, '- [~] Working')}\n`)
     const plain = f.command(['--tidy', '--stopped'])
     assert.equal(plain.status, 0, plain.stderr)
-    assert.equal(plain.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal, or use the board page.\n')
+    assert.equal(plain.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal.\n')
     const configured = f.command(['--tidy', '--stopped', '--stale-ms', '172800000'])
     assert.equal(configured.status, 0, configured.stderr)
-    assert.equal(configured.stdout, 'Preview: 0 blocks would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal, or use the board page.\n')
+    assert.equal(configured.stdout, 'Preview: 0 blocks would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal.\n')
     const twice = f.command(['--keys', 'A A', '--stale-ms', '172800000'])
     assert.equal(twice.status, 0, twice.stderr)
     const after = readFileSync(f.path, 'utf8')
@@ -10605,37 +10607,15 @@ test('tidy --stopped with a long configured stale timeout keeps a 13-hour workin
   })
 })
 
-test('tidy --stopped refuses a block that asks when its question has no kept record, and journals the block it moves', { timeout: 30_000 }, async () => {
-  const board = await page()
-  try {
-    writeFileSync(board.path, `# Progress\n\n## Synthetic\n${bulkBlock('b1c2d411', 'codex', 'ended', 73, '- [?] Publish, OK?')}\n${bulkBlock('b1c2d412', 'codex', 'ended', 73)}`)
-    const preview = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'preview', selector: { kind: 'stopped' } } })
-    assert.equal(preview.json().count, 2)
-    const confirmed = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'confirm', token: preview.json().token, preview: preview.json().preview } })
-    assert.equal(confirmed.status, 200, confirmed.body)
-    assert.equal(confirmed.json().note, 'Archived 1 block; 1 refused because its state changed.')
-    const after = readFileSync(board.path, 'utf8')
+test('tidy --stopped refuses a block that asks when its question has no kept record, and journals the block it moves', { timeout: 30_000 }, () => {
+  tidyFixture(f => {
+    writeFileSync(f.path, `# Progress\n\n## Synthetic\n${f.block('b1c2d411', 'Asks', 'ended', 73, '- [?] Publish, OK?')}\n${f.block('b1c2d412', 'Quiet', 'ended', 73)}`)
+    const [asked, said] = typeArchive(f, ['--stopped'])
+    assert.match(asked, /2 blocks/)
+    assert.equal(said, 'Archived 1 block; 1 refused because its state changed.')
+    const after = readFileSync(f.path, 'utf8')
     assert.ok(after.includes('Publish, OK?') && !after.includes('b1c2d412'), after)
-  } finally { await board.close() }
-})
-
-test('the page shows the bulk archive section, and cancelling a preview discards its token', { timeout: 30_000 }, async () => {
-  const board = await page()
-  try {
-    writeFileSync(board.path, `# Progress\n\n## Synthetic\n${bulkBlock('b1c2d421', 'codex', 'ended', 73)}`)
-    const html = (await board.call('GET', `/?t=${board.token}`)).body
-    assert.ok(html.includes('id="tidy-bulk"'), html)
-    assert.ok(html.includes('Bulk archive') && html.includes('Stopped sessions') && html.includes('One agent') && html.includes('Older than'), html)
-    const preview = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'preview', selector: { kind: 'stopped' } } })
-    assert.equal(preview.json().count, 1)
-    const cancelled = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'cancel', token: preview.json().token } })
-    assert.equal(cancelled.status, 200, cancelled.body)
-    assert.equal(cancelled.json().note, 'Cancelled. Nothing was archived.')
-    const confirmed = await board.call('POST', '/api/tidy-bulk', { body: { kind: 'confirm', token: preview.json().token, preview: preview.json().preview } })
-    assert.equal(confirmed.status, 409, confirmed.body)
-    assert.equal(confirmed.json().note, 'The preview expired. Preview again.')
-    assert.ok(readFileSync(board.path, 'utf8').includes('b1c2d421'))
-  } finally { await board.close() }
+  })
 })
 
 test('--tidy --stopped without a terminal only previews, and conflicting or invalid selectors change nothing', () => {
@@ -10644,7 +10624,7 @@ test('--tidy --stopped without a terminal only previews, and conflicting or inva
     writeFileSync(f.path, file)
     const preview = f.command(['--tidy', '--stopped'])
     assert.equal(preview.status, 0, preview.stderr)
-    assert.equal(preview.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal, or use the board page.\n')
+    assert.equal(preview.stdout, 'Preview: 1 block would be archived.\nA terminal confirmation is needed. Preview and type ARCHIVE in a terminal.\n')
     assert.equal(readFileSync(f.path, 'utf8'), file)
     assert.deepEqual(readdirSync(f.dir).filter(name => name.startsWith('progress-archive-')), [])
     const conflict = f.command(['--tidy', '--stopped', '--agent', 'grok'])
@@ -15889,6 +15869,83 @@ test('a filter or a view press keeps hidden-question and recent-action results b
   await dom.settle()
   assert.equal(pageCardResults(dom, 'recent')[0].textContent, 'Synthetic refusal')
   assert.equal(dom.node('note').textContent, '')
+})
+
+const stoppedRow = (title, agent, more = {}) => ({ ...redesignModel().stopped[0], key: `row:${title}`, title, agent, canArchive: true, stoppedFp: `print-${title}`, fp: `fp-${title}`, ...more })
+const archiveAllOf = dom => dom.buttons().find(button => button.className === 'archive-all')
+
+test('Archive all in the Stopped header takes the rows the filter shows, also one that is quiet for a week, counts what stays, and offers Undo (#2682)', async () => {
+  const model = redesignModel()
+  model.stopped = [
+    stoppedRow('One', 'gemini'), stoppedRow('Two', 'gemini'), stoppedRow('Three', 'codex'),
+    stoppedRow('Asks', 'gemini', { stoppedFp: undefined }), stoppedRow('Mine', 'gemini', { isOwn: true, stoppedFp: undefined }),
+  ]
+  model.idle = [stoppedRow('Quiet', 'gemini')]
+  const posts = []
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, post: async request => {
+    posts.push(request)
+    return { ok: true, json: async () => ({ ok: true, note: 'Archived 3 tasks.', canUndo: true, undoToken: 'synthetic-undo' }) }
+  } })
+  openBoardView(dom, 'all')
+  assert.equal(archiveAllOf(dom).hidden, true, 'a closed section shows no Archive all: its rows are not on screen')
+  openBoardView(dom, 'all', EN.pgStopped)
+  sideAgent(dom, 'gemini').click()
+  assert.equal(archiveAllOf(dom).hidden, false)
+  assert.equal(archiveAllOf(dom).textContent, 'Archive all')
+  assert.notEqual(archiveAllOf(dom).parentNode.tag, 'button', 'it sits beside the header button, not inside it')
+  archiveAllOf(dom).click()
+  assert.equal(pageCardResults(dom, 'stoppedAll')[0].textContent, EN.pressPending)
+  archiveAllOf(dom).click()
+  await dom.settle()
+  assert.deepEqual(posts.map(one => [one.path, one.body]), [['/api/archive-stopped', { fps: ['print-Quiet', 'print-One', 'print-Two'] }]], 'one request, with the three rows the filter shows and nothing of the others')
+  const said = `Archived 3 tasks. ${EN.archiveAllKept(2)}`
+  assert.ok(pageCardResults(dom, 'stoppedAll')[0].textContent.startsWith(said), pageCardResults(dom, 'stoppedAll')[0].textContent)
+  assert.equal(dom.undoDelays.at(-1), 8000 + said.replace(/\s/g, '').length * 60, 'Undo stays 8 s after the time the notice takes to read')
+  // The section goes when its last row went: the answer and its Undo then stand at the top of the board.
+  await dom.redraw({ ...model, stopped: [], idle: [] })
+  const undo = dom.allButtons().find(button => button.textContent === EN.serveUndo)
+  assert.ok(undo, 'Undo stays when the section is gone')
+  undo.click()
+  await dom.settle()
+  assert.deepEqual([posts.at(-1).path, posts.at(-1).body.token], ['/api/undo', 'synthetic-undo'])
+})
+
+test('Archive all is not shown when Stopped holds nothing it would take (#2682)', async () => {
+  const model = redesignModel()
+  model.stopped = [stoppedRow('Asks', 'gemini', { stoppedFp: undefined }), stoppedRow('Mine', 'gemini', { isOwn: true, stoppedFp: undefined }), stoppedRow('Live', 'codex', { canArchive: false, stoppedFp: undefined })]
+  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
+  openBoardView(dom, 'all', EN.pgStopped)
+  assert.equal(archiveAllOf(dom).hidden, true)
+  await dom.redraw({ ...model, stopped: [...model.stopped, stoppedRow('One', 'codex')] })
+  assert.equal(archiveAllOf(dom).hidden, false)
+  sideAgent(dom, 'gemini').click()
+  assert.equal(archiveAllOf(dom).hidden, true, 'the filter leaves out the only row it would take')
+})
+
+test('Archive all that got no answer in time can be pressed again, and that press sends its own request (#2682)', async () => {
+  const model = redesignModel(), posts = []
+  model.stopped = [stoppedRow('One', 'codex')]
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, post: request => { posts.push(request.path); return new Promise(() => {}) } })
+  openBoardView(dom, 'all', EN.pgStopped)
+  archiveAllOf(dom).click()
+  archiveAllOf(dom).click()
+  assert.equal(posts.length, 1, 'one request while the first is in flight')
+  dom.timePress()
+  await dom.flush()
+  assert.equal(pageCardResults(dom, 'stoppedAll')[0].textContent, EN.archiveNoAnswer(EN.pgStopped, EN.archiveAll))
+  archiveAllOf(dom).click()
+  assert.deepEqual(posts, ['/api/archive-stopped', '/api/archive-stopped'])
+})
+
+test('no answer to Archive all names the Stopped list and its own button, in every language (#2682)', async () => {
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const said = s.archiveNoAnswer(s.pgStopped, s.archiveAll)
+    assert.ok(said.includes(s.pgStopped) && said.includes(s.archiveAll) && !said.includes(s.archiveNow), `${lang}: ${said}`)
+    const html = await sourcePage(lang)
+    assert.ok(html.includes(s.archiveAll), lang)
+    assert.ok(!html.includes('tidy-bulk'), `${lang}: the old form is gone`)
+    for (const old of ['tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton']) assert.equal(s[old], undefined, `${lang}: ${old}`)
+  }
 })
 
 test('Undo after Archive now stays the time its notice takes to read and 8 s more, at most 30 s (#2578)', async () => {

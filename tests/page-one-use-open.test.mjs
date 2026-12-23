@@ -3368,13 +3368,13 @@ test('until its code is traded, a page shown again, a tab coming back and a pres
       window.addEventListener('test-tab-back', function () { tabListeners.forEach(function (fn) { fn(); }); });
       var runnerTimeout = setTimeout;
       setTimeout = function (fn, ms) { return ms >= 10000 ? 0 : runnerTimeout(fn, ms); };`)
-    // A window opened with a code: a tidy preview is pressed before the trade is answered, then the page is shown
+    // A window opened with a code: a switch in Settings is pressed before the trade is answered, then the page is shown
     // again from the cache and the tab comes back.
     const startTrade = async () => {
       const store = new Map()
       const page = await runServedPageInOrigin(html, `${origin}/#o=${'c'.repeat(32)}`, new Map([[origin, store]]))
       await waitUntil(() => held.length === 1, 'the trade reaches the board')
-      page.press('tidy-preview')
+      page.press('settings-version-check-toggle')
       for (const [label, wake] of [['shown again', () => page.fireWindow('pageshow', { persisted: true })], ['tab back', () => page.fireWindow('test-tab-back')]]) {
         wake()
         for (let round = 0; round < 5; round += 1) { page.runTimers(); await delay(20) }
@@ -3389,7 +3389,7 @@ test('until its code is traded, a page shown again, a tab coming back and a pres
     given.answer.writeHead(200, { 'content-type': 'application/json' })
     given.answer.end(JSON.stringify({ session }))
     await waitUntil(() => given.page.answers().length === 3, 'the trade, the press and the first poll are answered')
-    assert.deepEqual(given.page.answers().map(one => [one.path, one.token]).sort(), [['/api/board', session], ['/api/redeem', ''], ['/api/tidy-bulk', session]], 'the press and the poll carry the new session')
+    assert.deepEqual(given.page.answers().map(one => [one.path, one.token]).sort(), [['/api/board', session], ['/api/redeem', ''], ['/api/version-check/switch', session]], 'the press and the poll carry the new session')
     assert.equal(given.store.get('agent_board_session'), session)
 
     const refused = await startTrade()

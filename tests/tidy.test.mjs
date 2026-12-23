@@ -19,14 +19,19 @@ const resolveLocal = (specifier, context, nextResolve) => {
 registerHooks({ resolve: resolveLocal })
 
 const [
-  { previewTidy, currentTidyCandidate },
-  { parseProgress },
+  { askersOf },
+  { ownBlocks, previewTidy, currentTidyCandidate, stoppedBlocks },
+  { parseProgress, STALE_MS },
   { EN },
   { captureHashOf, captureJson, capturePath, emptyQuestions, observeQuestions, questionProofJson, questionProofOf, questionProofPath, questionsJson, questionsPath },
   { answeredJson, answeredPath },
   { sha256 },
   { withLocalLock },
+  { blockId },
+  { linesOf, removeSpans, scanBlocks },
+  { applyUndo, recordBlocks },
 ] = await Promise.all([
+  import('../hooks/board.ts'),
   import('../hooks/tidy.ts'),
   import('../hooks/parse.ts'),
   import('../hooks/strings-en.ts'),
@@ -34,6 +39,9 @@ const [
   import('../hooks/view.ts'),
   import('../hooks/sha256.ts'),
   import('../scripts/local-lock.ts'),
+  import('../hooks/inbox.ts'),
+  import('../hooks/blocks.ts'),
+  import('../hooks/undo.ts'),
 ])
 
 const BOARD_CLI = fileURLToPath(new URL('../scripts/board-cli.ts', import.meta.url))
@@ -1340,4 +1348,126 @@ test('question-file pruning aborts when a capture is added before commit or the 
     assert.equal(existsSync(questionProofPath(w.path, 'retired', sha256(oldestRecord.id))), false)
     assert.equal(listProofs(w.dir, w.path, 'retired').length, 16)
   } finally { w.cleanup() }
+})
+
+// What Archive all under Stopped may take (#2682), by the titles of the blocks: never one that `--tidy --stopped` leaves.
+const titlesOf = (text, { askers = [], staleMs = STALE_MS } = {}) => {
+  const taken = stoppedBlocks(ownBlocks(text, parseProgress(text)), askers, now, staleMs)
+  const bulk = previewTidy(text, { kind: 'stopped' }, now, EN, staleMs).candidates.map(one => one.ref.session)
+  for (const one of taken) assert.ok(bulk.includes(one.span.session), `${one.task.title}: --tidy --stopped leaves it`)
+  return taken.map(one => one.task.title)
+}
+const agoAt = ms => new Date(now - ms).toISOString()
+const OPEN = '- [x] First step\n- [ ] Next step'
+
+test('Archive all takes only a closed block with one open task and nothing that asks (#2682)', () => {
+  const one = (session, title, { state = 'ended', body = `### ${title}\n${OPEN}` } = {}) => block(session, 'codex', state, agoAt(HOUR), body)
+  const takes = {
+    'a plain stopped one': one('a1', 'Plain'),
+    'one with a line the board does not know': one('a2', 'Noted', { body: `### Noted\nA line of text.\n${OPEN}` }),
+    'one whose context only writes about the mark': one('a3', 'Writes', { body: `### Writes\n> Context: a step with [?] asks\n${OPEN}` }),
+  }
+  const leaves = {
+    'a second task that asks': one('b1', 'Holds', { body: `### Holds\n${OPEN}\n### Mine\n- [?] Publish?` }),
+    'a second task that is finished': one('b2', 'Holds done', { body: `### Holds done\n${OPEN}\n### Mine\n- [x] Done` }),
+    'a second heading without a step': one('b3', 'Holds a heading', { body: `### Holds a heading\n${OPEN}\n### Mine` }),
+    'a step that asks': one('b4', 'Asks', { body: '### Asks\n- [?] Publish?' }),
+    'a step that asks, with a comment in its brackets': one('b9', 'Asks quietly', { body: `### Asks quietly\n${OPEN}\n- [<!--tag-->?] Publish?` }),
+    'a finished one': one('b5', 'Finished', { body: '### Finished\n- [x] First step' }),
+    'a state of done': one('b6', 'Done', { state: 'done' }),
+    'no title': one('b7', '', { body: OPEN }),
+    'no end line': one('b8', 'Open').replace(/<!-- \/auto.*\n/, ''),
+  }
+  // Before the first project too, where a task the person keeps has no project to be found by.
+  for (const under of ['', '## Synthetic\n']) {
+    for (const [what, text] of Object.entries(takes)) assert.equal(titlesOf(`# Progress\n\n${under}${text}`).length, 1, `${what}, ${under || 'no project'}`)
+    for (const [what, text] of Object.entries(leaves)) assert.deepEqual(titlesOf(`# Progress\n\n${under}${text}`), [], `${what}, ${under || 'no project'}`)
+  }
+  assert.deepEqual(titlesOf(`# Progress\n\n## A\n${one('c1', 'First copy')}\n## B\n${one('c1', 'Second copy')}\n${one('c2', 'Single')}`), ['Single'], 'one session on two blocks names neither')
+  // Of a task the person keeps outside the block nothing is asked: it does not leave.
+  assert.deepEqual(titlesOf(`# Progress\n\n## A\n${one('d1', 'Plain')}\n### Mine\n- [?] Publish?`), ['Plain'])
+})
+
+test('Archive all takes a session that has ended or was quiet for 12 hours, and leaves every other (#2682)', () => {
+  const live = (state, ms) => `# Progress\n\n## A\n${block('e1', 'codex', state, agoAt(ms), `### T\n${OPEN}`)}`
+  assert.deepEqual(titlesOf(live('ended', 60_000)), ['T'], 'ended a minute ago')
+  // paused: a state the board does not know, which another program may write.
+  for (const state of ['working', 'waiting', 'paused']) {
+    assert.deepEqual(titlesOf(live(state, 60_000)), [], `${state}, a minute ago`)
+    assert.deepEqual(titlesOf(live(state, HOUR)), [], `${state}, an hour ago`)
+    assert.deepEqual(titlesOf(live(state, STALE_MS)), [], `${state}, at the limit`)
+    assert.deepEqual(titlesOf(live(state, STALE_MS + 1)), ['T'], `${state}, past the limit`)
+    assert.deepEqual(titlesOf(live(state, STALE_MS + HOUR), { staleMs: 2 * STALE_MS }), [], `${state}, under a longer limit of the person's own`)
+    assert.deepEqual(titlesOf(live(state, -HOUR)), [], `${state}, a time in the future proves nothing`)
+    assert.deepEqual(titlesOf(live(state, HOUR).replace(/ updated=\S+/, '')), [], `${state}, no time proves nothing`)
+  }
+})
+
+test('Archive all leaves the session a question belongs to, whichever of its three ids the question card has (#2682)', () => {
+  const full = 'f1110001-2222-4333-8444-555566667777', fnv = blockId('codex', full)
+  const text = (resume, agent = 'codex') => `# Progress\n\n## A\n${block('f1', agent, 'ended', agoAt(HOUR), `### Asks\n${OPEN}`).replace(' state=', `${resume ? ` resume=${resume}` : ''} state=`)}\n${block('f2', 'codex', 'ended', agoAt(HOUR), `### Without id\n${OPEN}`)}\n${block('f3', 'grok', 'ended', agoAt(HOUR), `### Other agent\n${OPEN}`)}`
+  const all = ['Asks', 'Without id', 'Other agent'], card = (session, more = {}) => ({ agent: 'codex', session, where: 'other', ...more })
+  const left = (written, view) => titlesOf(written, { askers: askersOf({ waiting: [], ...view }) })
+  assert.deepEqual(left(text(full), { waiting: [card('f1')] }), ['Without id', 'Other agent'], 'the id of the block')
+  assert.deepEqual(left(text(full), { waiting: [card('f1110001', { nativeSession: full })] }), ['Without id', 'Other agent'], 'the full id, beside the short name a card shows')
+  for (const list of ['waiting', 'reminder', 'older', 'provisional']) assert.deepEqual(left(text(full), { [list]: [card(fnv, { isInbox: true })] }), ['Without id', 'Other agent'], `the id made from the full one, on a card under ${list}`)
+  // A block may carry the full id as its session and no resume=: the inbox names it by the id made from that one.
+  const long = text().replaceAll('session=f1 ', `session=${full} `).replaceAll('session=f1 -->', `session=${full} -->`)
+  assert.deepEqual(left(long, { older: [card(fnv, { isInbox: true })] }), ['Without id', 'Other agent'], 'the full id as the id of the block')
+  assert.deepEqual(left(text(full), { waiting: [{ ...card('f1'), agent: 'grok' }] }), all, 'another agent with that id is another session')
+  // An inbox question whose session no block names may be of any block of its agent that lacks the full id.
+  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true })] }), ['Other agent'])
+  // One kept from an archived session keeps that session when it is on the board again, and no other.
+  assert.deepEqual(left(text(full), { older: [card(fnv, { isInbox: true, isKept: true })] }), ['Without id', 'Other agent'], 'kept, its session back')
+  assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true, isKept: true })] }), all, 'kept, its session gone')
+  // A question that is hidden, left by a block that is gone, or written by hand holds nothing.
+  assert.deepEqual(left(text(), { hidden: [card(fnv, { isInbox: true })] }), all, 'hidden')
+  assert.deepEqual(left(text(), { older: [card('f9')] }), all, 'of a block that is gone')
+  assert.deepEqual(left(text(), { waiting: [{ agent: '', session: '', where: 'manual' }] }), all, 'by hand')
+})
+
+test('the fingerprint of a block changes with its project and with every line of it (#2682)', () => {
+  const printOf = text => ownBlocks(text, parseProgress(text)).blocks[0].print
+  const text = `# Progress\n\n## A\n${block('g1', 'codex', 'ended', agoAt(HOUR), `### T\n> Context: apple\n${OPEN}`)}`
+  assert.match(printOf(text), /^[0-9a-f]{32}$/)
+  assert.equal(printOf(text), printOf(`${text}\n### Another\n- [ ] x\n`))
+  for (const [from, to] of [['## A', '## B'], ['apple', 'pear'], ['state=ended', 'state=waiting'], ['First step', 'First  step']]) assert.notEqual(printOf(text), printOf(text.replace(from, to)), from)
+})
+
+// After another write, Undo of Archive all judges no session's identity: a marker that was not there right after the press refuses.
+test('Undo of Archive all after another write puts the blocks back when every block on the board stood there before, and is refused for any other (#2682)', () => {
+  const full = 'a1110001-2222-4333-8444-555566667777'
+  const one = (title, session, more = '', body = OPEN) => `<!-- auto session=${session}${more} state=ended updated=${agoAt(HOUR)} -->\n### ${title}\n${body}\n<!-- /auto session=${session} -->`
+  const undo = (left, write, there = []) => {
+    const before = `# Progress\n\n## A\n${[left, ...there].join('\n\n')}\n\n### Mine\n- [ ] Open\n`
+    const spans = scanBlocks(linesOf(before)).slice(0, 1), after = removeSpans(before, spans), now = write(after)
+    assert.notEqual(now, after, 'the write changed something')
+    return applyUndo(now, recordBlocks(before, after, spans, { archiveEntries: [] }), false)
+  }
+  const adds = block => text => text.replace('### Mine', `${block}\n\n### Mine`)
+  const left = one('Left', 'a1110001', ` agent=codex resume=${full}`), beside = one('Beside', 'b2220001', ' agent=codex')
+  const goesOn = {
+    'a session that stayed writes its next step': [left, text => text.replace('### Beside', '### Beside, next step').replace(/updated=\S+/, `updated=${agoAt(0)}`), [beside]],
+    'a task kept by hand is edited': [left, text => text.replace('- [ ] Open\n', '- [x] Open\n- [ ] Next\n'), [beside]],
+    'another session leaves': [left, text => text.replace(beside, ''), [beside]],
+    'a copy with the same full id, there before the press, stays as it is': [left, text => `${text}- [ ] More\n`, [one('Copy', 'c3330009', ` agent=codex resume=${full}`)]],
+  }
+  for (const [what, [own, write, there]] of Object.entries(goesOn)) {
+    const undone = undo(own, write, there)
+    assert.ok(undone.ok && undone.text.includes(own), `${what}: ${JSON.stringify(undone)}`)
+  }
+  const refused = {
+    'the same block again': [left, adds(left)],
+    'the same id with another AI': [left, adds(one('Back', 'a1110001', ' agent=grok'))],
+    'the full id under another short id': [left, adds(one('Back', 'c3330009', ` agent=codex resume=${full}`))],
+    'resume= after the full id as its session': [one('Left', full), adds(one('Back', 'a1110001', ` agent=claude resume=${full}`))],
+    'the full id as its session after resume=': [one('Left', 'a1110001', ` agent=claude resume=${full}`), adds(one('Back', full))],
+    'an old block that names its session by a digest, back from the inbox': [one('Left', '6cff5a7b', ` agent=codex owner=${'0'.repeat(64)}`), adds(one('Back', '638cf3ea', ` agent=codex resume=${full}`))],
+    'a session of another AI that nobody has seen': [left, adds(one('New', 'd4440001', ' agent=grok'))],
+    'a block that stayed, now with a full id': [left, text => text.replace('session=b2220001 agent=codex', `session=b2220001 agent=codex resume=${full}`), [beside]],
+    'a second block with the marker of one that stayed': [left, adds(beside), [beside]],
+    'a second section of the project\'s name since the press': [left, text => `${text}\n## A\n### Twin\n- [ ] Open\n`],
+    'a second section of the project\'s name from before the press': [left, text => `${text}- [ ] More\n`, ['## A\n### Twin\n- [ ] Open']],
+  }
+  for (const [what, [own, write, there]] of Object.entries(refused)) assert.deepEqual(undo(own, write, there), { ok: false, reason: 'changed' }, what)
 })

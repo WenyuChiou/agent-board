@@ -86,8 +86,10 @@ export type ServeOptions = {
   tidy: () => string
   // The rows a Done section shows, archived together under one Undo offer (#2499).
   archiveMany?: (actions: ReadonlyArray<Extract<BoardAction, { type: 'archive' }>>, refusals: ReadonlyArray<{ title: string; note: string }>) => { ok: boolean; note: string; canUndo?: true; undoToken?: string }
-  // A bulk archive in two steps: a preview names the count, a confirm archives it.
-  bulkTidy?: (request: { kind: 'preview'; selector: import('../hooks/tidy').TidySelector } | { kind: 'confirm'; token: string; preview: import('../hooks/tidy').TidyPreview } | { kind: 'cancel'; token: string }) => { ok: boolean; note: string; token?: string; preview?: import('../hooks/tidy').TidyPreview; count?: number }
+  // Archive all under Stopped (#2682): what it may take now, a fingerprint for each session, and the press, which gets those of
+  // the rows the page shows.
+  stoppedPrints?: (view: View) => ReadonlyMap<string, string>
+  archiveStopped?: (prints: ReadonlySet<string>) => ReturnType<NonNullable<ServeOptions['archiveMany']>>
   // The Clean up button: the sweep `--tidy` runs (agent blocks by age; hand-kept tasks only once the
   // move is on, #464), the line to show.
   clean: () => string
@@ -1400,7 +1402,7 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
@@ -1461,7 +1463,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(o.stoppedPrints === undefined ? {} : { stopped: o.stoppedPrints(view) }), ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
@@ -1935,9 +1937,9 @@ export const startServer = (o: ServeOptions): void => {
         const note = o.tidy()
         return json(res, note === o.s.boardWriteFailed ? 409 : 200, { note })
       }
-      if (url.pathname === '/api/tidy-bulk') {
-        if (o.bulkTidy === undefined) return json(res, 400, { note: o.s.pressFailed })
-        const result = o.bulkTidy(body as unknown as Parameters<Exclude<typeof o.bulkTidy, undefined>>[0])
+      if (url.pathname === '/api/archive-stopped') {
+        if (o.archiveStopped === undefined) return json(res, 400, { note: o.s.pressFailed })
+        const result = o.archiveStopped(new Set(Array.isArray(body.fps) ? body.fps.filter(one => typeof one === 'string') : []))
         return json(res, result.ok ? 200 : 409, result)
       }
       if (url.pathname === '/api/style') {

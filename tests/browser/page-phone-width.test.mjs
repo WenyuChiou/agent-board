@@ -235,14 +235,12 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
       assert.equal(overflow.page <= 0, true, JSON.stringify(overflow))
       assert.deepEqual(overflow.out, [])
 
-      // Right-1/4 cockpit widths (480px and 560px): idle filter bar and bulk archive collapse on narrow HUD and toggle open cleanly.
+      // Right-1/4 cockpit widths (480px and 560px): the idle filter bar collapses on a narrow HUD and toggles open cleanly.
       await page.setViewportSize({ width: 480, height: 900 })
       await page.locator('#hud-filter-btn').waitFor({ state: 'visible' })
       assert.equal(await page.locator('#filter-bar').isVisible(), false, '480px HUD hides idle #filter-bar')
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in Needs you')
       await page.locator('#drawer-btn').click()
       await page.locator('#view-all').click()
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in All')
       await page.locator('[data-sec="done"] .shelf').waitFor({ state: 'visible' })
       assert.equal(await page.locator('[data-sec="done"] .shelf.open').count(), 0, '480px HUD keeps Done collapsed on initial load to preserve Working rows')
       await page.locator('[data-sec="done"] .shelf-head').click()
@@ -265,7 +263,6 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
 
       await page.setViewportSize({ width: 560, height: 900 })
       await page.locator('#side').waitFor({ state: 'visible' })
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '560px HUD hides #tidy-bulk in All')
       const hud560 = await page.evaluate(pastTheEdge)
       assert.equal(hud560.page <= 0, true, JSON.stringify(hud560))
       assert.deepEqual(hud560.out, [])
