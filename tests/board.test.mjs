@@ -13780,16 +13780,19 @@ test('More opens and closes by keyboard and keeps its state across a refresh', a
 })
 
 // Each drawing's outlines in order, as its source has them, and its colours. Seven are the badges of
-// github.com/WenyuChiou/reply-like-me (assets/agents); two are the products' own files.
+// github.com/WenyuChiou/reply-like-me (assets/agents); hooks/agent-icons.ts names the source of the others.
 const AGENT_DRAWINGS = {
-  'claude-code': { tile: '#D97757', outlines: '02f35c1348fb49b088ec071ee2055ca525fac9f46469c9c0059c69aa7049b4e7', colours: ['white'] },
-  codex: { tile: '#FFFFFF', outlines: '3464d2c5713c54bf8da1e1c87b239497787ddc5474249d7707b2b428db04e43c', colours: ['#B1A7FF', '#7A9DFF', '#3941FF'] },
-  'gemini-cli': { tile: '#FFFFFF', outlines: '238294a76ea7ae78da1180d53ce0a523e5235e3abc720e870dec0728ec968d8e', colours: ['#EE4D5D', '#B381DD', '#207CFE', '#1E1E2E'] },
-  'hermes-agent': { tile: '#FFFFFF', outlines: '187bd1fc0882eb310c3a6b2eae2ace49889bb8440afec63b5e4b4becacf5cfaa', colours: ['#0A0A0A'] },
+  'claude-code': { tile: '#D97757', isEvenOdd: true, outlines: '02f35c1348fb49b088ec071ee2055ca525fac9f46469c9c0059c69aa7049b4e7', colours: ['white'] },
+  codex: { tile: '#FFFFFF', viewBox: '2 2 20 20', outlines: '3464d2c5713c54bf8da1e1c87b239497787ddc5474249d7707b2b428db04e43c', colours: ['#B1A7FF', '#7A9DFF', '#3941FF'] },
+  'gemini-cli': { tile: '#FFFFFF', isEvenOdd: true, outlines: '238294a76ea7ae78da1180d53ce0a523e5235e3abc720e870dec0728ec968d8e', colours: ['#EE4D5D', '#B381DD', '#207CFE', '#1E1E2E'] },
+  'hermes-agent': { tile: '#FFFFFF', isEvenOdd: true, outlines: '187bd1fc0882eb310c3a6b2eae2ace49889bb8440afec63b5e4b4becacf5cfaa', colours: ['#0A0A0A'] },
   'muse-code': { tile: '#FFFFFF', outlines: 'f8bffc5fd6188e1dbbc34e95fcef3e35c20450857252bc35c1a5af07f85b321f', colours: ['#0082FB', '#0064E0', '#0040DC'] },
   antigravity: { tile: '#FFFFFF', outlines: 'cdaaf098dbf4f6d55770126f5a6f57e42ebc76bdf2b75c8e3a0d944b81208a80', colours: ['#FFE432', '#FC413D', '#00B95C', '#3186FF', '#FBBC04', '#749BFF', '#FFEE48'] },
   openclaw: { tile: '#FFFFFF', outlines: 'fd7ade1e8da65dd908bb852c7328333fbdd7b74946c5ca5e97d1c3ffee6ac880', colours: ['#FF4D4D', '#991B1B', '#050810', '#00E5CC'] },
-  'deepseek-harness': { tile: '#4D6BFE', outlines: '112fe133fd1d80bc5c7a785426e1ba6838458b1d21d3d8db9421273150c41182', colours: ['white'] },
+  'deepseek-harness': { tile: '#4D6BFE', viewBox: '0 0 50 50', outlines: '112fe133fd1d80bc5c7a785426e1ba6838458b1d21d3d8db9421273150c41182', colours: ['white'] },
+  cursor: { tile: '#0B0B0F', outlines: '85eaa79be69a55d712a4843bf8d65a217d0e5b648177c8e5f2ad67fe9a46d9ad', colours: ['white'] },
+  opencode: { tile: '#0B0B0F', outlines: 'f4f11e1603a4a49ca387925840ed9ebb4505786d6db512225205e076e54b4676', colours: ['white'] },
+  'grok-build': { tile: '#0B0B0F', isEvenOdd: true, outlines: 'b1c7535771ab4ca56c3678ac60cdbaccbcf7f7e53c6343717332e20bbb0c546b', colours: ['white'] },
 }
 const outlinesOf = svg => [...svg.matchAll(/<path[^>]*? d=["']([^"']+)["']/g)].map(match => match[1])
 const inRgb = colour => (colour.startsWith('#') ? `rgb(${colour.slice(1).match(/../g).map(part => parseInt(part, 16)).join(',')})` : colour)
@@ -13797,6 +13800,9 @@ const inRgb = colour => (colour.startsWith('#') ? `rgb(${colour.slice(1).match(/
 test("every agent's icon is its product's own drawing, in its colours, on the page and in the README's pictures (#2723)", async () => {
   const { agentMarkCss } = await sourceAgentMarks()
   const css = agentMarkCss(), page = await sourcePage()
+  // High contrast colours would paint the tile and not the drawing: black on black for Hermes Agent.
+  assert.match(css, /^\.ag\{forced-color-adjust:none;/)
+  assert.deepEqual(AGENT_ICONS.map(icon => icon.file).sort(), Object.keys(AGENT_DRAWINGS).sort())
   assert.doesNotMatch(page, /\b[\da-f]{8}\b|\b[\da-f]{40}\b|\b[\da-f]{64}\b|(?<![A-Za-z])[A-Za-z]:[\\/]|\/home\/|\/Users\//i, 'brand SVG encoding keeps the default-page privacy contract')
   for (const icon of AGENT_ICONS) {
     const rule = css.match(new RegExp(`\\.ag-${icon.file}\\{([^}]+)\\}`))?.[1]
@@ -13809,12 +13815,19 @@ test("every agent's icon is its product's own drawing, in its colours, on the pa
     assert.doesNotMatch(svg, /https?:(?!\/\/www\.w3\.org\/2000\/svg)|<image|<script|href/, `${icon.file} loads nothing`)
     const drawn = outlinesOf(svg).map(path => path.replace(/\s/g, ''))
     assert.ok(drawn.length > 0, icon.file)
+    // The part of the plane the drawing shows, and how its cut-outs are filled.
+    const own = AGENT_DRAWINGS[icon.file]
+    const frame = `viewBox="${own.viewBox ?? '0 0 24 24'}"`
+    assert.ok(svg.includes(frame), `${icon.file}: ${frame} on the page`)
+    assert.equal(svg.includes('fill-rule="evenodd"'), !!own.isEvenOdd, `${icon.file}: its cut-outs on the page`)
     for (const name of [...svg.matchAll(/url\(#([^)]+)\)/g)].map(match => match[1])) assert.ok(svg.includes(` id='${name}'`) || svg.includes(` id="${name}"`), `${icon.file}: ${name} is defined`)
     // The file the README's tables show and the chip draw the same outlines.
     const files = ['', 'chip-'].map(prefix => readFileSync(new URL(`../docs/images/agents/${prefix}${icon.file}.svg`, import.meta.url), 'utf8'))
+    for (const file of files) {
+      if (own.viewBox) assert.ok(file.includes(frame), `${icon.file}: ${frame} in the picture`)
+      assert.equal(file.includes('fill-rule="evenodd"'), !!own.isEvenOdd, `${icon.file}: its cut-outs in the picture`)
+    }
     for (const file of files) assert.deepEqual(outlinesOf(file).map(path => path.replace(/\s/g, '')).filter(path => drawn.includes(path)), drawn, `picture: ${icon.file}`)
-    const own = AGENT_DRAWINGS[icon.file]
-    if (!own) continue
     assert.equal(icon.tile, own.tile, icon.file)
     const kept = outlinesOf(files[0]).filter(path => drawn.includes(path.replace(/\s/g, '')))
     assert.equal(createHash('sha256').update(kept.join('\n')).digest('hex'), own.outlines, `${icon.file}: the outlines are the source's, unchanged`)

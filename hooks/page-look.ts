@@ -169,8 +169,10 @@ const TILE_RIM = 'outline:1px solid var(--line-strong);outline-offset:-1px'
 // The signs a quoted CSS url may hold as they are stay readable, which keeps the style sheet small.
 const inUrl = (svg: string): string => encodeURIComponent(svg).replace(/%20/g, ' ').replace(/%3D/g, '=').replace(/%2F/g, '/').replace(/%3A/g, ':').replace(/%2C/g, ',')
 
+// `forced-color-adjust`: with a system's high contrast colours the browser would paint every tile black or white and leave the
+// drawing as it is, so a black drawing on a white tile, or a white one on a black tile, could vanish.
 export const agentMarkCss = (): string =>
-  '.ag{width:24px;height:24px;border-radius:var(--radius-s);display:inline-grid;place-items:center;flex:none;background:var(--muted);color:var(--on-accent);font:600 var(--text-xs)/1 var(--font-sans);vertical-align:middle}.ag-other{background:var(--inset);color:var(--muted)}' +
+  '.ag{forced-color-adjust:none;width:24px;height:24px;border-radius:var(--radius-s);display:inline-grid;place-items:center;flex:none;background:var(--muted);color:var(--on-accent);font:600 var(--text-xs)/1 var(--font-sans);vertical-align:middle}.ag-other{background:var(--inset);color:var(--muted)}' +
     `.ag-own{background:var(--inset) url("data:image/svg+xml,${encodeURIComponent(OWN_MARK)}") center/76% 76% no-repeat;${TILE_RIM}}` + AGENT_ICONS.map(icon => {
     // A hex color gains "23" in a data URL, which can resemble an eight-hex id.
     const shapes = spaced(iconShapes(icon).replace(/#[a-f\d]{6}\b/gi, rgb))
