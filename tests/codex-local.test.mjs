@@ -17663,7 +17663,12 @@ if (${JSON.stringify(what)} === 'held') fs.unlinkSync = (target, ...rest) => {
   throw Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY' })
 }
 else fs.lstatSync = (target, ...rest) => {
-  if (isOwnName(target)) { say(); try { unlinkSync(target) } catch {} }
+  // Gone for certain before the look goes on: a removal refused for a moment is made again.
+  const end = Date.now() + 2000
+  for (let isThere = isOwnName(target); isThere;) {
+    try { unlinkSync(target); isThere = false } catch (error) { if (error.code === 'ENOENT') isThere = false; else if (Date.now() > end) throw error }
+    if (!isThere) say()
+  }
   return lstatSync(target, ...rest)
 }
 require('node:module').syncBuiltinESMExports()
@@ -17728,21 +17733,47 @@ const takeOverTwoNamedClaim = async (f, what) => {
 test('an old claim whose own second name cannot be removed is taken over by the next hook\'s job (#2743)', { timeout: 30000 }, () => fixture(f => takeOverTwoNamedClaim(f, 'held')))
 test('a claim whose own second name another reader removes while it is read is still read as its holder\'s (#2743)', { timeout: 30000 }, () => fixture(f => takeOverTwoNamedClaim(f, 'gone')))
 
-test('a recovery pass takes a claim over with its writer\'s own second name still there, and refuses one with any other second name (#2743)', () => fixture(f => {
+// One claim of this process, a minute old, under the names given besides its own, and the pass that asks to take it over.
+const askWithSecondName = (f, nameOf, env) => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
-  const recovery = automaticRecoveryFixture(f)
-  const token = 'c'.repeat(32), created = Date.now()
-  const ask = second => {
-    f.save(recovery.lease, claimBytes(process.pid, token, created - 60000))
-    linkSync(recovery.lease, second)
-    return askRecoveryPass(f, { previous: token, token: 'd'.repeat(32), created })
-  }
-  assert.equal(ask(`${recovery.lease}.${process.pid}.${token}.new`).owned, true)
-  assert.equal(JSON.parse(readFileSync(recovery.lease, 'utf8')).token, 'd'.repeat(32))
-  for (const other of [`${recovery.lease}.${process.pid}.${'e'.repeat(32)}.new`, `${recovery.lease}.link`]) {
-    assert.throws(() => ask(other), /UNSAFE_RECOVERY_CLAIM/, other)
-    assert.equal(JSON.parse(readFileSync(recovery.lease, 'utf8')).token, token, 'the claim is left as it is')
-  }
+  const recovery = automaticRecoveryFixture(f), token = 'c'.repeat(32), created = Date.now()
+  f.save(recovery.lease, claimBytes(process.pid, token, created - 60000))
+  linkSync(recovery.lease, nameOf(recovery.lease, token))
+  const holder = () => JSON.parse(readFileSync(recovery.lease, 'utf8')).token
+  return { ask: () => askRecoveryPass(f, { previous: token, token: 'd'.repeat(32), created }, env?.(recovery.lease)), holder, token }
+}
+const ownSecondName = (lease, token) => `${lease}.${process.pid}.${token}.new`
+
+test('a recovery pass takes a claim over with its writer\'s own second name still there (#2743)', () => fixture(f => {
+  const { ask, holder } = askWithSecondName(f, ownSecondName)
+  assert.equal(ask().owned, true)
+  assert.equal(holder(), 'd'.repeat(32))
+}))
+
+test('a recovery pass refuses a claim with a second name that is not its writer\'s (#2743, guard)', async t => {
+  for (const [what, nameOf] of [['another token', lease => ownSecondName(lease, 'e'.repeat(32))], ['another name', lease => `${lease}.link`]]) await t.test(what, () => fixture(f => {
+    const { ask, holder, token } = askWithSecondName(f, nameOf)
+    assert.throws(ask, /UNSAFE_RECOVERY_CLAIM/)
+    assert.equal(holder(), token, 'the claim is left as it is')
+  }))
+})
+
+// Another program links the claim once the pass has removed the writer's own name: the count is two again, and no check of the first look holds.
+test('a recovery pass refuses a claim that gets a new second name after its writer\'s own one is removed (#2743, guard)', () => fixture(f => {
+  const { ask, holder, token } = askWithSecondName(f, ownSecondName, lease => {
+    const preload = join(f.home, 'late-link.cjs')
+    f.save(preload, `const fs = require('node:fs')
+const { unlinkSync } = fs
+fs.unlinkSync = (target, ...rest) => {
+  unlinkSync(target, ...rest)
+  if (String(target).endsWith('.new')) fs.linkSync(${JSON.stringify(lease)}, ${JSON.stringify(`${lease}.link`)})
+}
+require('node:module').syncBuiltinESMExports()
+`)
+    return { ...f.env, NODE_OPTIONS: `${f.env.NODE_OPTIONS ?? ''} --require ${JSON.stringify(preload)}`.trim() }
+  })
+  assert.throws(ask, /RECOVERY_CLAIM_CHANGED|UNSAFE_RECOVERY_CLAIM/)
+  assert.equal(holder(), token, 'the claim is left as it is')
 }))
 
 test('automatic hook recovery refuses an oversize or hard-linked claim at any age (#2623)', { timeout: 15000 }, () => fixture(async f => {
