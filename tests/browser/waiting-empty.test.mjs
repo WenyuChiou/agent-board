@@ -156,7 +156,7 @@ test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all 
   assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
 })
 
-test('a Needs you row with answer buttons shows its Paste needed pill and its age whole, inside the card, from 320 to 1600 px (#2452)', { timeout: 90_000 }, async () => {
+test('a Needs you row with answer buttons shows its age whole, inside the card, and its Paste needed pill once opened, from 320 to 1600 px (#2452)', { timeout: 90_000 }, async () => {
   const source = ['## Synthetic rainfall forecast and validation', [
     '<!-- auto session=abcd1234 agent=codex state=waiting updated=2026-10-30T11:54:00Z -->',
     '### Review the forecast',
@@ -185,13 +185,19 @@ test('a Needs you row with answer buttons shows its Paste needed pill and its ag
           const row = page.locator('#needs article.card:not(.open)').first()
           await row.locator('.c-line2 .answers button:visible').first().waitFor()
           await page.evaluate(() => document.fonts.ready)
-          const measured = await row.evaluate(card => [...card.querySelectorAll('.c-line2 .c-meta > .route-pill, .c-line2 .c-meta > span:not(.surf-pill, .ag, .c-project, .route-pill)')]
-            .filter(node => node.textContent.trim() !== '')
-            .map(node => ({ text: node.textContent.trim(), isPill: node.classList.contains('route-pill'), scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, past: Math.round(node.getBoundingClientRect().right - card.getBoundingClientRect().right) })))
-          seen.push({ lang, width, measured })
-          if (!measured.some(one => one.isPill)) clipped.push({ lang, width, missing: 'pill' })
-          if (measured.length < 2) clipped.push({ lang, width, missing: 'age' })
-          for (const one of measured) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth || one.past > 0) clipped.push({ lang, width, ...one })
+          const measure = (card, selector) => card.evaluate((node, selector) => [...node.querySelectorAll(selector)]
+            .filter(one => one.textContent.trim() !== '')
+            .map(one => ({ text: one.textContent.trim(), scrollWidth: one.scrollWidth, clientWidth: one.clientWidth, past: Math.round(one.getBoundingClientRect().right - node.getBoundingClientRect().right) })), selector)
+          const age = await measure(row, '.c-head .c-age')
+          // How the answer gets there is the first line of the opened card (#2722), in the side rail on a phone and from 1440 px up.
+          await page.locator('#needs article.card button.q-toggle').first().click()
+          const opened = width < 640 || width >= 1440 ? page.locator('#detail-rail') : page.locator('#needs article.card').first()
+          await opened.locator('.open-top .route-pill').waitFor()
+          const pill = await measure(opened, '.open-top .route-pill')
+          seen.push({ lang, width, age, pill })
+          if (age.length !== 1) clipped.push({ lang, width, missing: 'age' })
+          if (pill.length !== 1) clipped.push({ lang, width, missing: 'pill' })
+          for (const one of [...age, ...pill]) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth || one.past > 0) clipped.push({ lang, width, ...one })
         }
       } finally { await page.close() }
     }

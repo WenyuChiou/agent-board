@@ -1296,8 +1296,6 @@ export const ZH_CN: Strings = {
   pgCopyAnswer: '复制回答',
   pgStuck: '卡住了',
   pgTodo: '待办',
-  pgLast: (step: string): string => `上次：${step}`,
-  pgStoppedAt: (step: string): string => `停止于：${step}`,
   pgDoneSteps: (n: number): string => `${n} 个步骤已完成`,
   pgDoneStepsOne: (n: number): string => `${n} 个步骤已完成`,
   pgMoreSteps: (n: number): string => `还有 ${n} 个步骤`,
