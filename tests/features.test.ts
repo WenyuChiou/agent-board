@@ -1347,6 +1347,8 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     // `What about` opens a question here and bounds nothing.
     ['What about 10:30 or 11:00?', ['10:30', '11:00']],
     ['How about 10:30 or 11:00?', ['10:30', '11:00']],
+    ['What about 10:30, 11:00 or 12:00?', ['10:30', '11:00', '12:00']],
+    ['What about 10：30, 11：00, 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
     // A word that starts like a unit is no unit.
     ['10:30 分享還是 11:00？', ['10:30 分享', '11:00']],
     ['10:30 天氣好還是 11:00？', ['10:30 天氣好', '11:00']],
@@ -1372,6 +1374,8 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['選項 2:30 次要還是 60 次要？', ['30 次要', '60 次要']],
     ['方案 1:12 月底還是 6 月底？', ['12 月底', '6 月底']],
     ['方案 2:30 天還是 60 天？10:30 或 11:00 開始', ['30 天', '60 天']],
+    ['選項 2:30 天還是 3:30 天？', ['30 天', '3:30 天']],
+    ['Plan 2:30 days or 3:30 days?', ['30 days', '3:30 days']],
     ['選項 2:30 天試用還是 60 天試用？', ['30 天試用', '60 天試用']],
     ['選項 2:30 天內還是 60 天內？', ['30 天內', '60 天內']],
     // Another number with a colon elsewhere in the words changes nothing.
