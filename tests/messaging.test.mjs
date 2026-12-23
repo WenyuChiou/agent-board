@@ -6315,6 +6315,65 @@ test('a claim rename that stays refused blocks the start and leaves nothing behi
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+// A start that made the default folder and then lost to another takes the empty folder away again. A third start may have
+// found it there a moment before: at each moment it can be gone, that start met others, and no file is damaged (#2618).
+const openWhileFolderGoes = (dir, moment) => {
+  const { mkdirSync: mkdir, lstatSync: lstat } = fs
+  let removed = 0
+  const takeAway = () => { removed++; fs.rmdirSync(dir) }
+  try {
+    fs.mkdirSync = (target, ...rest) => {
+      const made = mkdir(target, ...rest)
+      if (String(target) === dir && removed === 0 && moment === 'found') { takeAway(); return undefined }
+      return made
+    }
+    fs.lstatSync = (target, ...rest) => {
+      if (String(target) === dir && removed === 0 && moment === 'claimed' && new Error().stack.includes('claimMessageStore')) takeAway()
+      return lstat(target, ...rest)
+    }
+    syncBuiltinESMExports()
+    try { createMessaging(dir, true).close() } catch (error) { return { removed, error } }
+    return { removed }
+  } finally {
+    Object.assign(fs, { mkdirSync: mkdir, lstatSync: lstat })
+    syncBuiltinESMExports()
+  }
+}
+for (const [moment, words] of [['found', 'just after it was found'], ['claimed', 'just before it is claimed']]) {
+  test(`a start whose message folder is taken away ${words} reports the folder in use, so it is tried again (#2618)`, () => {
+    const parent = mkdtempSync(join(tmpdir(), 'board-message-folder-gone-'))
+    const dir = join(parent, 'messages')
+    try {
+      mkdirSync(dir)
+      const { removed, error } = openWhileFolderGoes(dir, moment)
+      assert.equal(removed, 1)
+      assert.equal(error?.message, 'MESSAGE_STORE_IN_USE')
+      assert.equal(error.cause?.code, 'ENOENT')
+      // The next try makes the folder and opens it.
+      createMessaging(dir, true).close()
+    } finally { rmSync(parent, { recursive: true, force: true }) }
+  })
+}
+
+test('a message folder that cannot be opened for another reason keeps that reason (#2618)', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'board-message-folder-denied-'))
+  const dir = join(parent, 'messages')
+  const lstat = fs.lstatSync
+  try {
+    mkdirSync(dir)
+    fs.lstatSync = (target, ...rest) => {
+      if (String(target) === dir) throw Object.assign(new Error('EACCES: permission denied, lstat'), { code: 'EACCES' })
+      return lstat(target, ...rest)
+    }
+    syncBuiltinESMExports()
+    assert.throws(() => createMessaging(dir, true), { code: 'EACCES' })
+  } finally {
+    fs.lstatSync = lstat
+    syncBuiltinESMExports()
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
 // Windows answers EBUSY while another program, such as a virus scanner, holds a file.
 const held = () => Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
 const ownClaim = file => basename(String(file)).startsWith('.message-claim-' + process.pid + '-')

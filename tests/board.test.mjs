@@ -9654,6 +9654,38 @@ refusedSync620()
   }
 })
 
+// A start that lost takes the message folder it made away again, while another start has just found it there (#2618): that
+// start's page is tried again and opens, and nobody is told that a message file is damaged.
+test('a start whose message folder another start takes away tries again and opens the page (#2618)', { timeout: 90_000 }, async () => {
+  const board = serveIn()
+  const marker = join(board.dir, 'folder-taken-away')
+  const prefix = `import goneFs2618 from 'node:fs'
+import { syncBuiltinESMExports as goneSync2618 } from 'node:module'
+const goneMkdir2618 = goneFs2618.mkdirSync
+goneFs2618.mkdirSync = (target, options) => {
+  const made = goneMkdir2618(target, options)
+  if (!process.argv.includes('--serve-child') || !/-messages$/.test(String(target)) || goneFs2618.existsSync(${JSON.stringify(marker)})) return made
+  goneFs2618.writeFileSync(${JSON.stringify(marker)}, String(process.pid))
+  goneFs2618.rmdirSync(target)
+  return undefined
+}
+goneSync2618()
+`
+  writeFileSync(board.script, prefix + readFileSync(board.script, 'utf8'))
+  let url = null
+  try {
+    // As in the test above: two page children run within the launcher's own 20 s deadline.
+    const run = await board.serveFailing([], 45_000)
+    url = board.urlOf(run.out)
+    assert.ok(existsSync(marker), 'the first page met the missing folder')
+    assert.doesNotMatch(run.out, /damaged/)
+    assert.equal(run.status, 0, run.out)
+    assert.ok(url, run.out)
+  } finally {
+    await board.end([url].filter(Boolean))
+  }
+})
+
 test('Windows concurrent page startup waits for the winning address to finish publishing', { skip: process.platform !== 'win32' && 'Windows ACLs only', timeout: 60_000 }, async () => {
   const board = serveIn()
   const held = join(board.dir, 'publisher-held')
