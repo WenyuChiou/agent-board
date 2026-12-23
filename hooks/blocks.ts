@@ -612,9 +612,9 @@ export const confirmTask = (text: string, ref: ConfirmRef, now: number, s: Strin
     const marker = lines[span.start] ?? ''
     const end = marker.lastIndexOf('-->')
     let attrs = end < 0 ? marker : marker.slice(0, end).trimEnd()
-    // The press is no report: the AI's own time stays beside it, until its next report writes the marker anew (#2685).
-    const reported = span.reported ?? span.updated
-    for (const [name, value] of [['state', 'done'], ['updated', new Date(now).toISOString()], ...(reported > 0 ? [['reported', new Date(reported).toISOString()]] : [])]) {
+    // The press is no report: the AI's own time stays beside it, until the block's next update (#2685).
+    const reported = span.reported ?? span.updated, pressed = new Date(now).toISOString()
+    for (const [name, value] of [['state', 'done'], ['updated', pressed], ...(reported > 0 ? [['reported', `${new Date(reported).toISOString()}/${pressed}`]] : [])]) {
       const attr = new RegExp(`(^|\\s)${name}=(?:"[^"]*"|'[^']*'|[^\\s]+)`)
       attrs = attr.test(attrs) ? attrs.replace(attr, `$1${name}=${value}`) : `${attrs} ${name}=${value}`
     }

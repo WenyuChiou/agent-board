@@ -226,7 +226,7 @@ export const settingsScript = String.raw`
           button.addEventListener('click', function () { previewSettingsAgent(row); });
           settingsAgentButtons[row.agent] = button; item.appendChild(button);
         }
-        if (!isLan && row.note) { var note = document.createElement('p'); note.className = 'settings-agent-note'; note.textContent = row.note; item.appendChild(note); }
+        if (row.note) { var note = document.createElement('p'); note.className = 'settings-agent-note'; note.textContent = row.note; item.appendChild(note); }
         settingsAgentList.appendChild(item);
       });
       if (focusedAgent && !settings.hidden) focusSettingsAgent(focusedAgent, true);
