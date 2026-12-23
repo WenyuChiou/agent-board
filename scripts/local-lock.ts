@@ -1,15 +1,16 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { isLockPid, isOwnerRecord, LOCAL_LOCK_STALE_MS, lockRecordOf } from '../hooks/lock-state.ts'
 import type { OwnerRecord } from '../hooks/lock-state.ts'
 
-type Claim = { fd: number; text: string; device: number; inode: number }
+type Claim = { fd: number | null; text: string; device: number; inode: number }
 // reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
-// running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251).
+// running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251), so such a
+// caller makes its own lock whole (claimWhole).
 // proof: what a lock past staleMs is taken back on, for the guard of a recovery gate (#2256). 'gone': only such a record.
 // 'gone-or-unread': also a file that holds no whole record and names no running process. Without it, isDeadOwner decides.
 type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean; proof?: 'gone' | 'gone-or-unread' }
@@ -50,8 +51,39 @@ const isStillAt = (file: string, fd: number): boolean => {
   }
 }
 
-const claim = (file: string, busy?: (code: string) => void): Claim | null => {
-  const text = JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex') })
+const newRecord = (): string => JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex') })
+
+// The record is written to a file of its own, and a hard link then gives that file the lock's name, which fails when the
+// name is taken. So a program killed at any point leaves no lock or one that names it, and never the empty file that names
+// nobody and blocks every writer for staleMs (#2250). Undefined where that cannot be done, such as on a disk without hard
+// links: the caller then makes the lock the ordinary way, which also says what is wrong.
+const claimWhole = (file: string, busy?: (code: string) => void): Claim | null | undefined => {
+  const text = newRecord()
+  const own = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.board-tmp`
+  let fd: number
+  try { fd = openSync(own, 'wx', 0o600) } catch { return undefined }
+  try {
+    let identity: Stats
+    try {
+      writeFileSync(fd, text)
+      identity = fstatSync(fd)
+    } finally { closeSync(fd) }
+    linkSync(own, file)
+    return { fd: null, text, device: identity.dev, inode: identity.ino }
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'EEXIST') return undefined
+    busy?.('EEXIST')
+    return null
+  } finally {
+    // Closed by now, so on Windows too the name is gone at once.
+    try { unlinkSync(own) } catch {}
+  }
+}
+
+const claim = (file: string, busy?: (code: string) => void, isWhole = false): Claim | null => {
+  const whole = isWhole ? claimWhole(file, busy) : undefined
+  if (whole !== undefined) return whole
+  const text = newRecord()
   let fd: number
   try { fd = openSync(file, 'wx', 0o600) } catch (error) {
     if (isBusy(error)) {
@@ -90,7 +122,7 @@ const claim = (file: string, busy?: (code: string) => void): Claim | null => {
 }
 
 const release = (file: string, owner: Claim): void => {
-  closeSync(owner.fd)
+  if (owner.fd !== null) closeSync(owner.fd)
   const current = lstatSync(file)
   if (!current.isFile() || current.dev !== owner.device || current.ino !== owner.inode || readFileSync(file, 'utf8') !== owner.text) {
     throw new Error('LOCK_OWNERSHIP_LOST')
@@ -419,10 +451,10 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
   let failure: unknown
   const busy = (code: string): void => { lastCode = code }
   for (;;) {
-    owner = claim(file, busy)
+    owner = claim(file, busy, bounds.reclaimGone)
     if (owner !== null) break
     if (!bounds.isRecoveryDisabled) failure = recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds, failure)
-    owner = claim(file, busy)
+    owner = claim(file, busy, bounds.reclaimGone)
     if (owner !== null) break
     if (performance.now() - started >= waitMs) {
       // A disappearing owner can cause EPERM during the wait. Classify only the final

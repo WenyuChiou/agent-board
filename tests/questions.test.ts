@@ -1251,6 +1251,10 @@ test('torn ledgers past the newest three go by the time in their names, and temp
     { name: `${ledger}.tmp-synthetic-session-1`, mtimeMs: now - LEDGER_TEMP_MS - 1 },
     { name: `${ledger}.tmp-synthetic-session-2`, mtimeMs: now - LEDGER_TEMP_MS + 1 },
     { name: `${ledger}.4242.mf3x9k.board-tmp`, mtimeMs: now - LEDGER_TEMP_MS - 1 },
+    // Left by a program killed while it took the question files' lock (#2250).
+    { name: `${ledger}.agent-board-lock.4242.0a1b2c3d.board-tmp`, mtimeMs: now - LEDGER_TEMP_MS - 1 },
+    { name: `${ledger}.agent-board-lock.4243.0a1b2c3d.board-tmp`, mtimeMs: now - LEDGER_TEMP_MS + 1 },
+    { name: `${ledger}.agent-board-lock`, mtimeMs: 1 },
     // Not the ledger's: another file's temporary copy and the ledger itself stay.
     { name: 'progress-answered.json.tmp-synthetic-session-3', mtimeMs: 1 },
     { name: 'progress.md.4242.mf3x9k.board-tmp', mtimeMs: 1 },
@@ -1263,6 +1267,7 @@ test('torn ledgers past the newest three go by the time in their names, and temp
   ])
   expect(temps.sort()).toEqual([
     `${ledger}.4242.mf3x9k.board-tmp`,
+    `${ledger}.agent-board-lock.4242.0a1b2c3d.board-tmp`,
     `${ledger}.tmp-synthetic-session-1`,
   ])
 })

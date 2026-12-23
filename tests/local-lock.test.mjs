@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
@@ -50,19 +51,24 @@ if (options.initialFailure) {
   syncBuiltinESMExports()
 }
 if (options.busyObserved) {
-  const open = fs.openSync
-  fs.openSync = (file, ...args) => {
-    try { return open(file, ...args) } catch (error) {
-      if (file === options.lock && error.code === 'EEXIST') writeFileSync(options.busyObserved, '')
-      throw error
-    }
+  // The lock's name is taken by a create or, with reclaimGone, by a link.
+  const open = fs.openSync, link = fs.linkSync
+  const refused = (file, error) => {
+    if (file === options.lock && error.code === 'EEXIST') writeFileSync(options.busyObserved, '')
+    throw error
   }
+  fs.openSync = (file, ...args) => { try { return open(file, ...args) } catch (error) { return refused(file, error) } }
+  fs.linkSync = (from, to) => { try { return link(from, to) } catch (error) { return refused(to, error) } }
   syncBuiltinESMExports()
 }
 if (options.epermCreates || options.epermStat) {
-  // Windows refuses a create (and a stat) with EPERM while the previous owner's delete is in flight.
-  const open = fs.openSync, lstat = fs.lstatSync
+  // Windows refuses a create, a link (and a stat) with EPERM while the previous owner's delete is in flight.
+  const open = fs.openSync, lstat = fs.lstatSync, link = fs.linkSync
   let creates = 0, refused = 0
+  fs.linkSync = (from, to) => {
+    if (refused < (options.epermCreates ?? 0)) throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM', errno: -4048, syscall: 'link', path: from, dest: to })
+    return link(from, to)
+  }
   fs.openSync = (file, ...args) => {
     if (file === options.lock && args[0] === 'wx') {
       creates += 1
@@ -383,6 +389,87 @@ const probeInGate = (lock, during, code) => {
   }
   return () => { process.kill = original }
 }
+
+// #2250: a page killed between creating the question lock and writing its record left an empty file, which names nobody and
+// kept the page after it from saving for 30 s. So the program is killed here before each file call it makes, in turn.
+test('a program killed at any step of taking and freeing the lock of reclaimGone does not hold up the next one (#2250)', async () => fixture(async ({ root, lock }) => {
+  const killed = `
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { withLocalLock } from ${JSON.stringify(moduleUrl)}
+let left = Number(process.argv[2])
+for (const name of ['openSync', 'writeFileSync', 'fstatSync', 'lstatSync', 'linkSync', 'readFileSync', 'unlinkSync', 'closeSync']) {
+  const original = fs[name]
+  fs[name] = (...args) => {
+    if (left-- === 0) process.kill(process.pid, 'SIGKILL')
+    return original(...args)
+  }
+}
+syncBuiltinESMExports()
+withLocalLock(process.argv[1], () => {}, { waitMs: 0, staleMs: 30000, reclaimGone: true })
+fs.writeSync(1, 'done')
+`
+  let calls = 0
+  for (; ; calls += 1) {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', killed, lock, String(calls)], { encoding: 'utf8', windowsHide: true })
+    const left = readdirSync(root).filter(name => !name.endsWith('.board-tmp'))
+    const text = left.length > 0 ? readFileSync(lock, 'utf8') : 'no lock'
+    let isTaken = false
+    try { withLocalLock(lock, () => { isTaken = true }, { waitMs: 0, staleMs: 30000, reclaimGone: true }) } catch {}
+    assert.equal(isTaken, true, `killed before file call ${calls + 1}: the next program is held up by ${JSON.stringify(text)}; ${run.stderr}`)
+    if (run.stdout === 'done') break
+    assert.ok(calls < 40, 'the program never ran to its end')
+  }
+  assert.ok(calls >= 8, `only ${calls} file calls were tried`)
+}))
+
+test('the lock of reclaimGone is taken on a disk without hard links too, and leaves no file behind (#2250)', async () => fixture(async ({ root, lock }) => {
+  const bounds = { waitMs: 0, staleMs: 30000, reclaimGone: true }
+  const link = fs.linkSync
+  for (const code of [undefined, 'ENOTSUP', 'EPERM', 'EXDEV']) {
+    let links = 0
+    fs.linkSync = (...args) => {
+      links += 1
+      if (code !== undefined) throw Object.assign(new Error(`${code}: synthetic link`), { code })
+      return link(...args)
+    }
+    syncBuiltinESMExports()
+    try {
+      let inside
+      withLocalLock(lock, () => {
+        inside = { files: readdirSync(root), pid: JSON.parse(readFileSync(lock, 'utf8')).pid }
+        // The second caller is one that makes its lock the ordinary way, as every release before this did.
+        for (const other of [bounds, { ...bounds, reclaimGone: false }]) {
+          assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), other), /LOCK_BUSY/)
+          assert.deepEqual(readdirSync(root), inside.files, 'a refused program leaves nothing')
+        }
+      }, bounds)
+      assert.deepEqual(inside, { files: [basename(lock)], pid: process.pid }, `${code ?? 'hard links'}`)
+      assert.deepEqual(readdirSync(root), [])
+      assert.ok(links >= 1)
+    } finally {
+      fs.linkSync = link
+      syncBuiltinESMExports()
+    }
+  }
+}))
+
+test('two programs that take the lock of reclaimGone over and over never hold it together, and leave no file (#2250)', async () => fixture(async ({ root, lock }) => {
+  const count = join(root, 'count')
+  writeFileSync(count, '0')
+  const adder = `
+import { readFileSync, writeFileSync } from 'node:fs'
+import { withLocalLock } from ${JSON.stringify(moduleUrl)}
+const [lock, count] = process.argv.slice(1)
+for (let n = 0; n < 100; n += 1) {
+  withLocalLock(lock, () => { writeFileSync(count, String(Number(readFileSync(count, 'utf8')) + 1)) }, { waitMs: 20000, staleMs: 30000, reclaimGone: true })
+}
+`
+  const runs = [1, 2].map(() => spawn(process.execPath, ['--input-type=module', '-e', adder, lock, count], { stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true }))
+  assert.deepEqual((await Promise.all(runs.map(run => once(run, 'close')))).map(([code]) => code), [0, 0])
+  assert.equal(readFileSync(count, 'utf8'), '200')
+  assert.deepEqual(readdirSync(root), ['count'])
+}))
 
 test('reclaimGone keeps a young lock whose record is cut short or whose process cannot be signalled (#2251)', async () => fixture(async ({ lock }) => {
   const whole = goneRecord()
@@ -950,7 +1037,9 @@ test('an uncreatable native lock fails before the mutation runs', async () => fi
 
 test('a Windows folder that denies lock creation reports LOCK_DENIED without running the mutation', { skip: process.platform !== 'win32' && 'Windows ACLs only' }, () => fixture(async ({ root, lock }) => {
   await withDeniedCreation(root, () => {
-    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 100 }), /^Error: LOCK_DENIED$/)
+    for (const reclaimGone of [false, true]) {
+      assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 100, reclaimGone }), /^Error: LOCK_DENIED$/)
+    }
     assert.equal(existsSync(lock), false)
     assert.equal(existsSync(`${lock}.recover`), false)
   })
@@ -971,11 +1060,13 @@ test('a held Windows lock remains LOCK_BUSY when its directory also denies creat
 test('a lock create refused with EPERM while the lock file is absent takes the lock instead of reporting LOCK_DENIED', windowsOnly, () => fixture(async ({ root, lock, start }) => {
   const result = join(root, 'result')
   // Two refusals in a row, as when a releasing owner's unlink lands between the create and the stat, twice.
-  const taken = await start({ lock, result, waitMs: 0, epermCreates: 2 }).done
-  assert.equal(taken.code, 0, taken.stderr)
-  assert.equal(readFileSync(result, 'utf8'), 'written')
-  assert.equal(existsSync(lock), false)
-  assert.equal(existsSync(`${lock}.recover`), false)
+  for (const reclaimGone of [false, true]) {
+    const taken = await start({ lock, result, waitMs: 0, epermCreates: 2, reclaimGone }).done
+    assert.equal(taken.code, 0, taken.stderr)
+    assert.equal(readFileSync(result, 'utf8'), 'written')
+    rmSync(result)
+    assert.deepEqual(readdirSync(root), [], `reclaimGone ${reclaimGone}`)
+  }
 }))
 
 test('a lock create that stays refused with EPERM while the lock file is absent still reports LOCK_DENIED after a bounded number of tries', windowsOnly, () => fixture(async ({ root, lock, start }) => {
