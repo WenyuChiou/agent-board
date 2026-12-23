@@ -20,13 +20,13 @@ const WORKING = [
   ['data-pipeline', 'codex', 'Retry a failed load', 'Run the tests'],
   ['data-pipeline', 'claude', 'Tidy the billing export', 'Compare the November figures'],
   ['demo-site', 'cursor', 'Convert the images to WebP', 'Convert the gallery'],
-  ['demo-site', 'grok-build', 'Fix the phone menu', 'Resize the buttons'],
+  ['demo-site', 'grok', 'Fix the phone menu', 'Resize the buttons'],
   ['reservoir-paper', 'claude', 'Rewrite the second method paragraph', 'Check the wording'],
-  ['reservoir-paper', 'deepseek-harness', 'Tidy the references', 'Add the missing identifiers'],
+  ['reservoir-paper', 'deepseek', 'Tidy the references', 'Add the missing identifiers'],
   [LONG_PROJECT, 'claude', 'Draw the rainfall error chart', 'Change to one colour scale for every station in the whole synthetic network, one by one'],
   ['weather-model', 'opencode', 'Update the station list', 'Compare the coordinates'],
 ]
-const STOPPED = [['weather-model', 'hermes-agent', 'Download the radar data', 'Sign in to the data site'], ['demo-site', 'codex', 'Check the dead links', 'Scan every page']]
+const STOPPED = [['weather-model', 'hermes', 'Download the radar data', 'Sign in to the data site'], ['demo-site', 'codex', 'Check the dead links', 'Scan every page']]
 const ASKS = [
   ['data-pipeline', 'claude', 'How should the failed batch be run again?', ['One large machine', 'Two batches']],
   ['weather-model', 'codex', 'Which source should the nightly forecast use?', ['ECMWF', 'Local model']],
