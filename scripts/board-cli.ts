@@ -4863,10 +4863,15 @@ const run = async (): Promise<void> => {
     const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
     const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
     const hadBoard = boardFile !== '' && existsSync(boardFile)
-    const done = await legacyConnect(asked, bundle)
-    // A remove that took the board script stops the page it served, as setup --remove does (#2146). The child looks for the
-    // page's address record itself, so no read of the address folder can hold this reply.
-    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    let done: Awaited<ReturnType<typeof legacyConnect>>
+    try {
+      done = await legacyConnect(asked, bundle)
+    } finally {
+      // A remove that took the board script stops the page it served, as setup --remove does (#2146), also when a later write of it
+      // failed: the next remove finds no script to stop a page for (#2418). The child looks for the page's address record itself,
+      // so no read of the address folder can hold this reply.
+      if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    }
     process.stdout.write(`${JSON.stringify(done)}\n`)
     return
   }
