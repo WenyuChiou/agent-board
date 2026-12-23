@@ -11293,9 +11293,9 @@ const m5aReceipt = (hub, one, claim, status, now, more = {}) => hub.act('receipt
 const m5aSend = (hub, one, now, id = 'AB-M5A-1') => hub.act('send', { id, target: one.id, turn: 'session', text: 'Check the build.' }, now)
 const statusOf = async (board, id) => (await board.call('/api/board')).body.messaging.messages.find(one => one.id === id)?.status
 // A receiver that marks its start, attached by the board client, whose delivery is the test's own.
-const holdingReceiver = async (board, dir, address, deliver) => {
+const holdingReceiver = async (board, dir, address, deliver, marksStart = true) => {
   transportRow(dir, 'fixture', 'holding')
-  return boardClient(address).attach({ agent: 'fixture', session: 'holding', turn: 'turn1', surface: SURFACE_IDS.cli, marksStart: true, pollMs: 100, verify: async () => true, deliver })
+  return boardClient(address).attach({ agent: 'fixture', session: 'holding', turn: 'turn1', surface: SURFACE_IDS.cli, marksStart, pollMs: 100, verify: async () => true, deliver })
 }
 
 test('a Codex claim whose poll answer was lost is handed out again by the next poll and started once (#2751)', () => codexFixture(async (board, dir) => {
@@ -11451,6 +11451,23 @@ test('a message handed out again while its first delivery is still ending is not
     await waitFor(async () => await statusOf(board, input.id) === 'acknowledged')
     assert.deepEqual([handed.length, started.length], [2, 1])
     assert.notEqual(started[0], handed[0])
+  } finally { release(); await receiver.close(); await proxy.close() }
+}))
+
+test('a receiver that names no claims gets a given-back message again even while its first delivery is still ending (#2751)', () => fixture(async (board, dir) => {
+  const proxy = await pollingProxy(board, 'pass')
+  let handed = 0, release
+  const ending = new Promise(done => { release = done })
+  const receiver = await holdingReceiver(board, dir, proxy.address, async (message, _accept, begin, unsent) => {
+    handed += 1
+    if (handed === 1) { await unsent(); await ending; return }
+    begin()
+    return 'ACK ' + message.nonce
+  }, false)
+  try {
+    await board.call('/api/messages/send', { ...input, target: receiver.id })
+    await waitFor(async () => await statusOf(board, input.id) === 'acknowledged')
+    assert.deepEqual([handed, receiver.isSending()], [2, true])
   } finally { release(); await receiver.close(); await proxy.close() }
 }))
 
