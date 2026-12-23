@@ -908,7 +908,7 @@ test('Settings and doctor say how an answer reaches the open conversations, as t
     assert.equal(await both('claude'), 'soon')
     await post('/api/messages/disconnect', { connection: id, secret, turn: 'session' })
     assert.equal(await both('claude'), 'open')
-    assert.equal(await both('opencode'), 'nextTurn')
+    assert.equal(await both('opencode'), 'open')
     // Its only open conversation runs where the board cannot send.
     await post('/api/messages/mailbox-turn', { agent: 'opencode', session: resume, surface: 'unknown' })
     assert.equal(await both('opencode'), 'paste')

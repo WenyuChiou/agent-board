@@ -93,9 +93,11 @@ export const agentFacts = (o: FactsInput): AgentFacts => {
   if (open !== undefined && open !== 'paste') return { reports, receives: open }
   // Hooks that are damaged, from another version or not checked say nothing about answers, so nothing is guessed.
   if (['needsRepair', 'setupAgain', 'unchecked'].includes(reports.kind)) return { reports, receives: null }
-  const hasRoute = (kind: ReceiverRoutes['kind']): boolean => routes.some(one => one.agent === o.agent && one.kind === kind && !one.sidecar && !one.hold
-    && Object.values(one.routes).some(route => route.record !== null && route.line !== 'none'))
-  return { reports, receives: reports.kind === 'approval' || open === 'paste' ? 'paste' : hasRoute('mailbox') ? 'nextTurn' : hasRoute('live') ? 'open' : 'paste' }
+  // With no conversation that tells: a mailbox the AI's hooks read takes an answer at its next turn. A plugin in the AI's own process
+  // takes one right away, and a live receiver too, but only while a session is open.
+  const idle = routes.flatMap(one => one.agent === o.agent && !one.sidecar && !one.hold && one.routes.idle.record !== null && one.routes.idle.line !== 'none' ? [{ kind: one.kind, line: one.routes.idle.line }] : [])
+  const hasTurnMailbox = idle.some(one => one.kind === 'mailbox' && one.line !== 'now')
+  return { reports, receives: reports.kind === 'approval' || open === 'paste' || idle.length === 0 ? 'paste' : hasTurnMailbox ? 'nextTurn' : 'open' }
 }
 
 const agoWords = (s: Strings, ms: number): string => {

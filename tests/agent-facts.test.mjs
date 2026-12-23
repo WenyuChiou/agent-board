@@ -122,6 +122,9 @@ test('an open connection reads right away, soon or once its app is quit, as its 
   // Claude Code takes an answer only on a live connection, which a session of it that is open holds.
   assert.equal(facts({ agent: 'claude' }).receives, 'open')
   assert.equal(facts({ agent: 'cursor' }).receives, 'paste')
+  // OpenCode's and DeepSeek's plugins hand an answer over in the AI's own process: right away, but only while a session is open.
+  assert.deepEqual(['opencode', 'deepseek', 'openclaw'].map(agent => facts({ agent }).receives), ['open', 'open', 'open'])
+  assert.deepEqual(['grok', 'antigravity'].map(agent => facts({ agent }).receives), ['nextTurn', 'nextTurn'])
 })
 
 test('an AI whose open conversations all run where the board cannot send reads only by pasting, as their cards do (#2684)', () => {
