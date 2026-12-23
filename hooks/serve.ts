@@ -2559,8 +2559,17 @@ const PAGE_SCRIPT = String.raw`
       });
     });
   }
-  // Every reply box on the page shows the words its card holds, also when the card comes back after a search or a filter
-  // kept it off the page (#2734).
+  // The words typed in a box belong to its card, not to the box: they are kept as they are typed, and a box built by a
+  // redraw starts with them, also after a search or a filter kept the card off the page (#2734).
+  function holdDraft(box, key, onTyped) {
+    box.setAttribute('data-key', key);
+    box.value = pg.drafts[key] || '';
+    box.addEventListener('input', function () {
+      pg.drafts[key] = box.value;
+      if (onTyped) onTyped();
+    });
+  }
+  // Every box on the page shows the words its card holds, so one that comes back does not show words sent meanwhile.
   function fillDrafts(onBox) {
     [board, document.getElementById('detail-rail')].forEach(function (rootEl) {
       if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) {
@@ -3058,14 +3067,8 @@ const PAGE_SCRIPT = String.raw`
     // line under the same key starts an empty box, so the text is never sent to that session.
     // The connection id and turn are not part of it: a receiver that goes away and registers again
     // changes them, and the person's text stays; a send reads the connection that is drawn at that moment (#782).
-    input.setAttribute('data-key', [key, session || '', asked || ''].join('\u0001'));
-    var draftKey = input.getAttribute('data-key');
-    // The words are the card's, not this box's: a redraw while the card is off the page builds a new box, which starts with them (#2734).
-    input.value = pg.drafts[draftKey] || '';
-    input.addEventListener('input', function () {
-      pg.drafts[draftKey] = input.value;
-      draftTyped[draftKey] = { at: ++typedCount, text: input.value };
-    });
+    var draftKey = [key, session || '', asked || ''].join('\u0001');
+    holdDraft(input, draftKey, function () { draftTyped[draftKey] = { at: ++typedCount, text: input.value }; });
     // The card's route, from its receiver's record, says what the button is called and whether Copy sits beside it:
     // a route that waits for a turn or for the chat to open keeps Copy, one that goes in now, at a step's end,
     // or runs in the background does not.
@@ -5907,7 +5910,7 @@ const PAGE_SCRIPT = String.raw`
           var why = el('div', 'approval-why');
           why.hidden = !reasonOpen[card.id];
           var area = el('textarea');
-          area.setAttribute('data-key', 'approval:' + card.id);
+          holdDraft(area, 'approval:' + card.id);
           area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
           area.setAttribute('aria-label', w('approvalDenyWhy'));
           // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).

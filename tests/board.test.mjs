@@ -6396,6 +6396,25 @@ test('words sent from a card that a search then hides are not back in its box wh
   } finally { await board.close() }
 })
 
+test('a reason typed for Deny stays in its box while the person searches the board (#2734)', async () => {
+  const { servePage } = await sourceBoard()
+  const model = redesignModel()
+  const card = { id: 'synthetic-2734', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
+  const dom = await pageDom(servePage(EN, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }) })
+  const on = tag => pressWalk(dom.node('board')).filter(node => node.tag === tag)
+  const reason = () => on('textarea').find(node => String(node.getAttribute('data-key')).startsWith('approval:'))
+  on('button').find(node => node.textContent === EN.approvalDenyWhy).click()
+  // A redraw while the box is empty, then the words, then a search with no redraw between.
+  await dom.redraw({ ...model, background: 'synthetic change' })
+  reason().value = 'Synthetic reason'
+  reason().events.input?.()
+  const search = dom.node('side-search')
+  search.value = 'Synthetic'
+  search.events.input()
+  await dom.settle()
+  assert.equal(reason().value, 'Synthetic reason')
+})
+
 test('the same words typed again in one box of a card while their send is on its way stay, and the card\'s empty box takes them (#2484)', async () => {
   const board = await page(LIVE_QUESTION)
   try {
