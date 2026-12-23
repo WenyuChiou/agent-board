@@ -1054,7 +1054,6 @@ const readBoardView = (source: string, now: number) => {
       let nextText = compactQuestionsJson(next)
       const captures = readQuestionCaptures()
       if (captures === null) return null
-      let kept = current
       // Only a completed empty decision is reusable, with the same validated inputs and every
       // observed field unchanged. Missing or changed companions still force the durable-copy check.
       if (emptyCopyCache?.current !== current || emptyCopyCache.captures !== captures || emptyCopyCache.observed !== nextText) {
@@ -1065,9 +1064,7 @@ const readBoardView = (source: string, now: number) => {
         // resolved, so a queued resolved copy lost to an exit is never
         // re-derived. Unresolved copies are re-derived, so only they queue.
         const copies = copiesToKeep(current, next, [...captures, ...pendingQuestionCaptures.values()])
-        const closed = copies.filter(copy => copy.disposition === 'resolved')
-        for (const copy of closed) keepQuestionCapture(copy.record, copy.disposition)
-        kept = withCaptures(current, closed.map(copy => ({ version: 1, ...copy })))
+        for (const copy of copies) if (copy.disposition === 'resolved') keepQuestionCapture(copy.record, copy.disposition)
         queueQuestionCaptures(copies.filter(copy => copy.disposition === 'unresolved'))
         if (copies.length === 0) emptyCopyCache = { current, captures, observed: nextText }
       }
@@ -1076,10 +1073,8 @@ const readBoardView = (source: string, now: number) => {
       if (latestProofs === null) { proofs = null; return null }
       // New retirement proofs change the observation; unchanged validated proofs already produced
       // this result. Repeating it needlessly copies and hashes every retained question (#428).
-      // It starts from the closings just kept, as the plugin's does: a new proof alone would leave a closed question open
-      // in the file until the next look, and `--question-pass` ends with this one (#417).
       if (latestProofs !== proofs) {
-        next = observeWriterQuestions(kept, projects, null, answered, now, isSettled, incarnation, latestProofs, turns, [], frozen).ledger
+        next = observeWriterQuestions(current, projects, null, answered, now, isSettled, incarnation, latestProofs, turns, [], frozen).ledger
         nextText = compactQuestionsJson(next)
       }
       proofs = latestProofs
@@ -1153,28 +1148,42 @@ const view = (source = read(path), now = Date.now()) => {
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
 }
 
-// `--question-pass` (#417): the board looks once as an open board does, saves what it found and ends. It is for a question
-// file over the 4 MiB the plugin can write. The copies and proofs beside that file come first: reading thousands of them takes
-// longer than progress.md stays as it is, and a look that finds it changed saves nothing. A question that left the board is
-// closed only when progress.md has stood still for a second (`isSettled`), so each look has a second before it. It says `ok`
-// when all it found is on disk, else `fault`.
-const PASS_LOOKS = 4
+// `--question-pass` (#417): the board looks as an open board does until a look finds nothing left to save, and ends. It is for
+// a question file over the 4 MiB the plugin can write. The copies and proofs beside that file come first: reading thousands of
+// them takes longer than progress.md stays as it is, and a look that finds it changed saves nothing. A question that left the
+// board is closed only when progress.md has stood still for a second (`isSettled`), so each look has a second before it. One
+// look can leave work for the next, and progress.md can change in the middle of one. So the run says `ok` only after a look that
+// wrote nothing and before and after which progress.md read the same. With no such look among five it says `fault`.
+const PASS_LOOKS = 5
 const questionPass = async (): Promise<void> => {
-  let isSaved = false
-  readQuestionCaptures()
-  readQuestionProofs()
-  for (let look = 0; look < PASS_LOOKS && !isSaved && existsSync(path); look += 1) {
+  let isDone = false
+  let failure: unknown
+  const statNow = (): string => {
     try {
       const { mtimeMs, size } = statSync(path)
-      lastStat = { stat: `${mtimeMs}:${size}`, at: Date.now() }
-      await new Promise(resolve => setTimeout(resolve, 1010))
-      const { isUnsaved } = view()
-      flushQuestionCaptures(Number.POSITIVE_INFINITY)
-      isSaved = isUnsaved !== true && doneSaveError === null && pendingQuestionCaptures.size + pendingQuestionProofs.size === 0
-    } catch (error) { failureNote(error) }
+      return `${mtimeMs}:${size}`
+    } catch { return '' }
   }
-  process.stdout.write(isSaved ? 'ok\n' : 'fault\n')
-  process.exitCode = isSaved ? 0 : 1
+  readQuestionCaptures()
+  readQuestionProofs()
+  for (let look = 0; look < PASS_LOOKS && !isDone; look += 1) {
+    const stat = statNow()
+    lastStat = { stat, at: Date.now() }
+    await new Promise(resolve => setTimeout(resolve, 1010))
+    // Without progress.md there is no board to look at, and a look would save the inbox on its own.
+    if (statNow() === '') continue
+    try {
+      const source = read(path)
+      const landed = writes
+      const { isUnsaved } = view(source)
+      flushQuestionCaptures(Number.POSITIVE_INFINITY)
+      isDone = writes === landed && isUnsaved !== true && doneSaveError === null && pendingQuestionCaptures.size + pendingQuestionProofs.size === 0
+        && lastStat.stat === stat && read(path) === source
+    } catch (error) { failure = error }
+  }
+  if (!isDone && failure !== undefined) failureNote(failure)
+  process.stdout.write(isDone ? 'ok\n' : 'fault\n')
+  process.exitCode = isDone ? 0 : 1
 }
 
 // The text the board was last drawn from: the read a press's fingerprints were checked against (#2499). The page answers a
