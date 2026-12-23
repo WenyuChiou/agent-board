@@ -75,8 +75,10 @@ export const boardClient = address => {
       if (typeof verify !== 'function' || typeof deliver !== 'function' || canReceive !== undefined && typeof canReceive !== 'function' || !await verify()) throw new Error('HOST_NOT_CONNECTED')
       const registered = await call('register', { agent, session, surface, turn, scope, ...(replaces === undefined ? {} : { connection: replaces.connection, secret: replaces.secret }), ...(unclaimed ? { unclaimed: true } : {}), ...(marksStart ? { marksStart: true } : {}) })
       let credentials = { connection: registered.id, secret: registered.secret }, contestAfter = 0
-      let isContested = false, isClosed = false, isPolling = false, isPollDue = false, isRetried = false, inFlight = 0, leaseUntil = registered.expires
+      let isContested = false, isClosed = false, isPolling = false, isPollDue = false, isRetried = false, leaseUntil = registered.expires
       let saysReason = true
+      // The deliveries under way, message id to ACK code.
+      const inFlight = new Map()
       // ended: the caller read its session as ended. Only then does an automatic receiver's queued message go back refused.
       // Every call returns the first call's goodbye, so no caller hears the connection is closed before the board has it: a
       // poll's own close can come first, and a receiver that stops then waits for it (#2037). A later call's `ended` is not
@@ -91,7 +93,7 @@ export const boardClient = address => {
       const receipt = (message, status, reply, error) => call('receipt', { ...credentials, id: message.id, nonce: message.nonce, status, ...(reply === undefined ? {} : { reply }), ...(error === undefined ? {} : { error }) })
       const processMessage = async message => {
         let hasStarted = false
-        inFlight += 1
+        inFlight.set(message.id, message.nonce)
         try {
           // The check comes before anything is asked of the host. An automatic receiver (`unclaimed`) whose check fails or throws
           // gives the message back to the board's queue, text and all, for its next receiver: its host connection ending is no
@@ -127,7 +129,7 @@ export const boardClient = address => {
           // After delivery begins, a timeout or exception never authorizes redelivery.
           onError(error)
         } finally {
-          inFlight = Math.max(0, inFlight - 1)
+          inFlight.delete(message.id)
         }
       }
       const poll = async () => {
@@ -156,7 +158,10 @@ export const boardClient = address => {
           try {
             const started = Date.now()
             if (started >= leaseUntil) throw new Error('CONNECTION_EXPIRED')
-            const asked = { ...credentials, turn, ...(canReceive ? { receive } : {}) }
+            // holds: the board puts back every claim this list does not name and nobody said `starting` for, so an answer this
+            // client never read does not lose its message (#2751). A board that did not offer it refuses the field.
+            const holds = marksStart && registered.holds === true ? { holds: [...inFlight.values()] } : {}
+            const asked = { ...credentials, turn, ...(canReceive ? { receive } : {}), ...holds }
             let result
             if (reason === undefined || !saysReason) result = await call('poll', asked)
             else {
@@ -187,7 +192,9 @@ export const boardClient = address => {
               leaseUntil = again.expires
               isContested = again.contested === true
             }
-            if (!isClosed) for (const message of result.messages) void processMessage(message)
+            // A message given back can be handed out again before its delivery has ended. It is left unnamed by the first poll after
+            // that delivery, so the board puts it back and hands it out again then.
+            if (!isClosed) for (const message of result.messages) if (!inFlight.has(message.id)) void processMessage(message)
           } catch (error) {
             if (!error.isRetryable || Date.now() >= leaseUntil) await close()
             // A busy store (#914) costs one short wait, not a whole poll period: one quick retry until a
@@ -210,7 +217,7 @@ export const boardClient = address => {
         // True once this connection has ended for good (closed, lost ownership or lease expired), so a caller can attach again.
         isClosed: () => isClosed,
         isContested: () => isContested,
-        isSending: () => inFlight > 0,
+        isSending: () => inFlight.size > 0,
         // A function, so the secret never lands in a log of this object.
         credentials: () => ({ ...credentials }),
         // For a receiver that says what became of a message after its delivery has ended (a turn it stopped later on). The board
