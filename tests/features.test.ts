@@ -1321,6 +1321,41 @@ test('an inline "A or B?" choice whose first amount holds a comma offers no shor
   expect(askOf('Which count, 3, 5 or 7?', '', { guessed: guessBinding('', 'Which count, 3, 5 or 7?', '') }).options).toEqual(['3', '5', '7'])
 })
 
+test('a choice between times never offers a time cut in two at its colon (#2690)', () => {
+  const read = (question: string): string[] => {
+    const inSubject = askOf(question, '', { guessed: guessBinding('', question, '') })
+    const inNote = askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })
+    expect(inNote).toMatchObject({ kind: inSubject.kind, options: inSubject.options })
+    return inSubject.options
+  }
+  for (const [question, options] of [
+    ['Pick one: 10:30, 11:00 or 12:00?', ['10:30', '11:00', '12:00']],
+    ['Meet at 10:30 or 11:00?', ['10:30', '11:00']],
+    ['Should we meet at 10:30 or 11:00?', ['10:30', '11:00']],
+    ['Do you want 10:30, 11:00 or 12:00?', ['10:30', '11:00', '12:00']],
+    ['Merge at 10:30 or wait?', ['Merge at 10:30', 'wait']],
+    ['10:30 還是 11:00？', ['10:30', '11:00']],
+    ['10:30、11:00 還是 12:00？', ['10:30', '11:00', '12:00']],
+    ['時間：10:30 或 11:00？', ['10:30', '11:00']],
+    ['10：30 還是 11：00？', ['10：30', '11：00']],
+    ['Run it at 10:30:15 or 11:00:15?', ['10:30:15', '11:00:15']],
+    ['Use 16:9 or 4:3?', ['16:9', '4:3']],
+    // One time alone is not cut either.
+    ['10:30 or later?', ['10:30', 'later']],
+    // A range or a bound gives no buttons, so a button never drops it (#1640).
+    ['Meet from 9:00 to 10:30 or 11:00?', []],
+    ['Slots 10:30, 11:00 or 12:00?', []],
+  ] as const) expect([question, read(question)]).toEqual([question, [...options]])
+  // A colon that closes a label still starts the options, with or without a space after it.
+  for (const [question, options] of [
+    ['Checked at 10:30: ship or hold?', ['ship', 'hold']],
+    ['Step 3: 5 or 7?', ['5', '7']],
+    ['選項1：3 天還是 5 天？', ['3 天', '5 天']],
+    ['選項1：30 天還是 60 天？', ['30 天', '60 天']],
+    ['Plan 2:30 days or 60 days?', ['30 days', '60 days']],
+  ] as const) expect([question, read(question)]).toEqual([question, [...options]])
+})
+
 test('an English question with a relative clause keeps its words and does not strip to the clause\'s verb', () => {
   expect(askOf('Should I keep files that are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files that are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
