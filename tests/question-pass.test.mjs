@@ -172,6 +172,21 @@ for (const name of ['renameSync', 'linkSync']) {
   assert.equal(home.proofs().length, 1)
 }))
 
+test('a progress.md that a session writes again after the last look has read it, with nothing to save, is looked at once more', () => inHome(home => {
+  home.write('progress.md', block('- [ ] Blue'))
+  assert.deepEqual(home.pass(), OK)
+  home.write('new.md', block('- [?] Small or large?'), NOW)
+  // A look with nothing to save reads the file, reads it again as it opens the question file, and once more at its end.
+  assert.deepEqual(home.pass(`const read = fs.readFileSync
+let reads = 0
+fs.readFileSync = (file, ...rest) => {
+  const text = read(file, ...rest)
+  if (file === ${JSON.stringify(home.progress)} && clock > ${NOW} && ++reads === 2) fs.copyFileSync(${JSON.stringify(home.file('new.md'))}, file)
+  return text
+}`), OK)
+  assert.deepEqual(home.saved(), [['Small or large?', true]])
+}))
+
 test('a new question below a step that was ticked off, with the report of the older one still in the inbox, has one id in the question file and its copy', () => inHome(home => {
   const token = `<!-- question=${'e'.repeat(64)}:1 -->`
   const asked = steps => block(steps).replaceAll(CODEX.slice(0, 8), blockId('cursor', CODEX)).replace('agent=codex', 'agent=cursor').replace(/resume=\S+/, `resume=${CODEX}`)
