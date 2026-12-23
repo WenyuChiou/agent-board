@@ -9603,8 +9603,9 @@ test('two --serve run at the same moment open one page between them, and a serve
 // Three starts at once on a new board, fresh each round (#693): each one either opens the page or
 // reports the page another start opened. None exits 1 telling the person to fix the question list,
 // which is neither read-only nor damaged, and all of them name the same page.
-test('three --serve run at once on a new board all report one page, round after round, and none says the question list is read-only or locked (#693)', { timeout: 240_000 }, async () => {
-  for (let round = 1; round <= 15; round += 1) {
+test('three --serve run at once on a new board all report one page, round after round, and none says the question list is read-only or locked (#693)', { timeout: 720_000 }, async () => {
+  for (let round = 1; round <= Number(process.env.PROOF_ROUNDS); round += 1) {
+    if (round % 25 === 0) console.log(`PROOF round ${round}`)
     const board = serveIn()
     const urls = []
     try {
