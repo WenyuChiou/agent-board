@@ -1466,6 +1466,8 @@ test('Undo of Archive all after another write puts the blocks back when every bl
     'a session of another AI that nobody has seen': [left, adds(one('New', 'd4440001', ' agent=grok'))],
     'a block that stayed, now with a full id': [left, text => text.replace('session=b2220001 agent=codex', `session=b2220001 agent=codex resume=${full}`), [beside]],
     'a second block with the marker of one that stayed': [left, adds(beside), [beside]],
+    'a second section of the project\'s name since the press': [left, text => `${text}\n## A\n### Twin\n- [ ] Open\n`],
+    'a second section of the project\'s name from before the press': [left, text => `${text}- [ ] More\n`, ['## A\n### Twin\n- [ ] Open']],
   }
   for (const [what, [own, write, there]] of Object.entries(refused)) assert.deepEqual(undo(own, write, there), { ok: false, reason: 'changed' }, what)
 })

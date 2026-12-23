@@ -1790,17 +1790,21 @@ test('#2682: a second press for the same rows takes nothing and keeps the first 
 test('#2682: Undo after other writes puts each session back at the end of its project and leaves what came later; a session that is on the board again refuses it', { timeout: 60_000 }, async () => {
   const [one, two, stays] = [ended('a1110001', 'Alpha one'), ended('b2220001', 'Beta one'), ended('b2220002', 'Beta two')]
   const start = `# Progress\n\n## alpha\n${one}\n\n## beta\n${two}\n${stays}`
-  for (const isBack of [false, true]) {
+  // An archived entry the person has edited since refuses it too: Undo would take the edit out of the archive.
+  for (const [isBack, isEdited] of [[false, false], [true, false], [false, true]]) {
     const board = await startBoard(start)
     try {
       const pressed = await pressStopped(board, printsOf((await stoppedModel(board)).filter(row => row.title !== 'Beta two')))
       assert.equal(pressed.status, 200, pressed.body)
       const later = '\n## gamma\n### Came later\n- [ ] Something new\n', entry = '\n## gamma · 2026-12-10\n### Archived later\n- [x] Something old\n'
       writeFileSync(board.path, readFileSync(board.path, 'utf8') + later + (isBack ? `\n## alpha\n${one}` : ''))
-      writeFileSync(join(board.dir, ARCHIVE), readFileSync(join(board.dir, ARCHIVE), 'utf8') + entry)
+      const kept = readFileSync(join(board.dir, ARCHIVE), 'utf8')
+      writeFileSync(join(board.dir, ARCHIVE), (isEdited ? kept.replace('### Alpha one', '### Alpha one, my note') : kept) + entry)
       const drawn = readBoth(board), undone = await undoOf(board, pressed)
-      if (isBack) {
+      assert.equal(drawn[1].includes('my note'), isEdited)
+      if (isBack || isEdited) {
         assert.equal(undone.status, 409, undone.body)
+        assert.equal(undone.json().note, 'Could not undo: the board or its archive changed after your press. The tasks are still in the archive.')
         assert.deepEqual(readBoth(board), drawn, 'a refused Undo writes nothing')
         continue
       }
@@ -1831,7 +1835,7 @@ test('#2682: Undo is refused when the session is on the board again under anothe
       const drawn = readBoth(board), undone = await undoOf(board, pressed)
       assert.ok(drawn[0].includes('### Back'), what)
       assert.equal(undone.status, 409, `${what}: ${undone.body}`)
-      assert.equal(undone.json().note, 'Could not undo: the board or its archive changed after your press. The tasks stay archived.')
+      assert.equal(undone.json().note, 'Could not undo: the board or its archive changed after your press. The tasks are still in the archive.')
       assert.deepEqual(readBoth(board), drawn, `${what}: a refused Undo writes nothing`)
     } finally { await board.close() }
   }
