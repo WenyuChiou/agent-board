@@ -548,6 +548,20 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
 }
+// A claim of this connection that its receiver does not name in `holds` and never said `starting` for goes back to the queue: the
+// receiver never read the answer that handed it out, or has ended that delivery with nothing asked of its host (#2751). It loses its
+// ACK code, so the next hand-out gets a new one and a receipt that comes late for this one is refused. Past the open limit it
+// expires as any claim does. `state` itself when nothing goes back.
+export const returnUnheld = (state: MessageState, target: Connection, holds: readonly string[], now: number): MessageState => {
+  const isUnheld = (one: Message): boolean => one.target === target.id && one.awaitsStart === true && one.status === 'uncertain' && one.error === ''
+    && one.hasAccepted !== true && !isMailboxTarget(one.target) && now - one.updated <= OPEN_LIMIT_MS && !holds.includes(one.nonce)
+  if (!state.messages.some(isUnheld)) return state
+  return { ...state, messages: state.messages.map(one => {
+    if (!isUnheld(one)) return one
+    const { awaitsStart: _awaitsStart, holdUntil: _holdUntil, ...rest } = one
+    return { ...rest, status: 'queued' as const, claimed: 0, nonce: '', updated: now }
+  }) }
+}
 // An agent session, and when its block last said the session's turn was over (#2431), its task Done or not: the writer's own
 // time, from a block not at work and not stamped ahead of the board's clock (hooks/view.ts, `turnEnds`).
 export type DoneReport = { agent: string; session: string; at: number }
