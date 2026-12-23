@@ -7960,7 +7960,7 @@ export const LINES = [
 "@media (max-width:560px){.pbar{width:auto;min-width:72px}.pbar.cont{width:72px}}",
 ".r-right.t-alert{color:var(--alert)}",
 ".r-right.t-stale{color:var(--soon);font-weight:600}",
-".r-right{font-family:var(--font-mono);font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;max-width:9em;overflow:hidden;text-overflow:ellipsis}",
+".r-right{font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;max-width:9em;overflow:hidden;text-overflow:ellipsis}",
 ".row-open{background:var(--current);border-radius:0 0 var(--radius-s) var(--radius-s);padding:var(--s1) var(--s2) var(--s3) calc(var(--s2) + 36px);display:grid;gap:var(--s3);min-width:0;opacity:0;transition:opacity var(--dur-base) var(--ease-out)}",
 ".row.open .row-open{opacity:1}",
 ".steps{list-style:none;margin:0;padding:0;display:grid;gap:var(--s1)}",
