@@ -1949,6 +1949,9 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   #offline:not(:empty){top:0}
   .card{padding:var(--s3)}
   .row-open{padding-left:var(--s2)}
+  /* The age takes its own column beside the question, so the disclosure arrow gives its width to the words. */
+  .q-toggle .q-arrow{display:none}
+  .c-head{gap:var(--s1)}
   /* The age stays beside the title only, so the second line has the row's whole width. */
   .row-btn{row-gap:0;align-content:center}
   .r-text,.r-in{display:contents}
