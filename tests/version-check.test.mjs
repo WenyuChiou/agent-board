@@ -419,12 +419,17 @@ test('a failed request after a newer latest keeps the line and spends the day (#
     const place = homeFor()
     const earlier = Date.now() - DAY_MS - 3_600_000
     writeRecord(place, earlier, newer)
+    globalThis.probe?.reset()
     const board = await startBoard(place, { page: false })
+    globalThis.probe?.mark('started')
     const before = Date.now()
     assert.equal((await board.call('/api/board', undefined, PAGE)).status, 200)
+    globalThis.probe?.mark('answered')
     assert.ok(Date.now() - before < 1_500, `${mode}: the first board answer took ${Date.now() - before} ms`)
     await waitFor('the new check time', () => recordOf(place).checkedAt !== new Date(earlier).toISOString(), 2_500)
+    globalThis.probe?.mark('recorded')
     await waitFor('the claim to go', () => claimsOf(place).length === 0, 3_000)
+    globalThis.probe?.write({ mode, asked: stub.askedAt - before })
     // The limit is on the request (2 s), so its time runs from when the registry got it: a slow start of the server is not in it (#2718).
     const took = Date.now() - stub.askedAt
     assert.equal(stub.hits, 1)

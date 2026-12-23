@@ -1,0 +1,56 @@
+# Scratch measurement for #2718, never merged.
+name: proof 2718
+on:
+  push:
+    branches: [proof/2718-version-check-steps]
+permissions:
+  contents: read
+jobs:
+  steps:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+        copy: [1, 2, 3, 4]
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Windows Defender real-time scanning off
+        shell: pwsh
+        continue-on-error: true
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: The whole file, eight times
+        shell: bash
+        continue-on-error: true
+        env:
+          PROBE_OUT: ${{ github.workspace }}/file.jsonl
+        run: for i in 1 2 3 4 5 6 7 8; do node --import ./tests/probe-hook.mjs --test tests/version-check.test.mjs | grep -E "^✖|check ended|spends the day" || true; done
+      - name: The case alone, sixty times
+        shell: bash
+        continue-on-error: true
+        env:
+          PROBE_OUT: ${{ github.workspace }}/alone.jsonl
+          PROBE_ROUNDS: 60
+        run: node --import ./tests/probe-hook.mjs --test tests/version-check-probe.test.mjs | tail -9
+      - name: What was slow
+        if: always()
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs")
+            for (const file of ["file.jsonl", "alone.jsonl"]) {
+              if (!fs.existsSync(file)) { console.log(file, "none"); continue }
+              const rows = fs.readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line))
+              for (const mode of [...new Set(rows.map(row => row.mode))]) {
+                const own = rows.filter(row => row.mode === mode).sort((a, b) => b.total - a.total)
+                console.log("PROBE", file, mode, "n", own.length, "median", own[own.length >> 1].total, "largest", own.slice(0, 5).map(row => row.total).join(" "))
+                const usual = own[own.length >> 1].total
+                for (const row of own.filter(row => row.total > usual + 250).slice(0, 8)) console.log("SLOW", JSON.stringify(row))
+              }
+            }'
