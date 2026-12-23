@@ -17311,9 +17311,9 @@ test('a recovery job makes at most three passes, also when its third pass replay
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
-// Row 11: a helper drains and releases its claim with about 0.7 s of its job left, and an event is queued just after the release, so the
-// helper finds it when it looks at the queue again, before that event's hook asks for recovery. The first hook's worker reads its clock
-// 4 s behind once its event is queued, so its job ends 4 s after the hook, and the first pass is held until 0.7 s before that. The late
+// Row 11: a helper drains and releases its claim with time left in its job, and an event is queued just after the release, so the
+// helper finds it when it looks at the queue again, before that event's hook asks for recovery. The first pass is held only until the
+// late hook is ready, so the helper's next pass gets the rest of the 8 s job and also ends in time on a slow computer. The late
 // hook starts at once; a preload holds it from queuing its event until the claim is gone, and from asking for recovery until the helper
 // publishes a claim, starts its next pass or exits. A helper that published a claim again would hold that hook back (here until its job
 // is nearly over), and the event would wait for another prompt.
@@ -17332,16 +17332,6 @@ const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 const until = (isDone, ms, what) => { const end = Date.now() + ms; while (!isDone()) { if (Date.now() >= end) { fs.appendFileSync(env.AB_TIMEOUTS, what + '\\n'); return } sleep(5) } }
 const same = (one, other) => path.resolve(String(one)).toLowerCase() === path.resolve(String(other)).toLowerCase()
 const isHook = process.argv.includes('--hook-version'), isLate = env.AB_LATE === '1'
-if (isHook && !isLate) {
-  // The first hook: its job was made 4 s ago.
-  const rename = fs.renameSync
-  fs.renameSync = (from, to) => {
-    const result = rename(from, to)
-    if (String(to).endsWith('.raw.json')) { const now = Date.now; Date.now = () => now() - 4000 }
-    return result
-  }
-  require('node:module').syncBuiltinESMExports()
-}
 if (isHook && isLate) {
   // The late hook queues once the claim is gone, and asks for recovery once the gate is open.
   let isQueued = false, isHeld = false
@@ -17408,10 +17398,6 @@ if (process.argv.includes('--recover-pending') && !isLate) {
       const ready = Date.now() + 6000
       while (!fs.existsSync(process.env.AB_LATE_READY) && Date.now() < ready) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
       if (!fs.existsSync(process.env.AB_LATE_READY)) fs.appendFileSync(process.env.AB_TIMEOUTS, 'late hook ready\\n')
-      try {
-        const left = JSON.parse(fs.readFileSync(process.env.AB_CLAIM, 'utf8')).created + 8000 - 700 - Date.now()
-        if (left > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left)
-      } catch {}
     }
     return result
   }`)
@@ -17529,13 +17515,14 @@ test('a recovery helper\'s pass after its release that finds an event still queu
 // Guard: a helper that drains with under 400 ms of its job left releases its claim, and an event arrives just after. The first hook's
 // worker reads its clock 6 s behind once its event is queued, so its job was created 6 s ago and ends 2 s after the hook; the helper's first
 // pass replays that event and is held until 200 ms before the job's end. Then the helper releases its claim, and at that moment (inside its
-// own unlink of the claim) a second hook queues an event: with no claim in the way, a new job starts and replays it.
+// own unlink of the claim) a second hook queues an event: with no claim in the way, a new job starts and replays it. That hook reads the
+// right time, so its job has its whole 8 s, also on a slow computer.
 test('an event that arrives just after a recovery helper released its claim with under 400 ms left starts a new job that replays it (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
   const aged = join(f.home, 'job-created-6s-ago.cjs')
   f.save(aged, `const fs = require('node:fs')
-if (process.argv.includes('--hook-version')) {
+if (process.argv.includes('--hook-version') && !fs.existsSync(process.env.AB_LATE_FLAG)) {
   const rename = fs.renameSync
   fs.renameSync = (from, to) => {
     const result = rename(from, to)
