@@ -14,6 +14,8 @@ jobs:
           - { os: ubuntu-latest, node: 22, copy: 1, rounds: 150 }
           - { os: ubuntu-latest, node: 22, copy: 2, rounds: 150 }
           - { os: windows-latest, node: 24, copy: 1, rounds: 50 }
+          - { os: ubuntu-latest, node: 22, copy: 3, rounds: 150, base: a9e73363 }
+          - { os: ubuntu-latest, node: 22, copy: 4, rounds: 150, base: a9e73363 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 14
     steps:
@@ -25,9 +27,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 8
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
+      - name: The code as on main, for comparison
+        if: matrix.base
+        shell: bash
+        run: git show ${{ matrix.base }}:hooks/board-script-2.ts > hooks/board-script-2.ts && git diff --stat
       - name: Three starts at once, round after round
         shell: bash
         env:
