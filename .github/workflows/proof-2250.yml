@@ -1,0 +1,27 @@
+# Scratch proof for #2250, never merged.
+name: proof 2250
+on:
+  push:
+    branches: [proof/2250-restart-captures]
+permissions:
+  contents: read
+jobs:
+  restarts:
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: The page ended round after round, and what its lock looks like
+        shell: bash
+        env:
+          PROOF_ROUNDS: 400
+        run: node --test --test-name-pattern="killing the page mid-flush" tests/board.test.mjs | grep -E "PROOF|^(not )?ok|error:" | head -80
