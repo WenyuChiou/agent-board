@@ -7024,9 +7024,9 @@ test('a busy Codex thread gets the message only after its running turn ends', as
   } finally { await receiver.close() }
 }))
 
-// In the CI job that failed on the test above, the board's own store test that ended just before it took 805 ms instead of 10 for five
-// files put in place of another: about 160 ms each. The receiver looks at a thread every 100 ms and starts its wait again when two looks
-// are more than 200 ms apart, so a stand-in that waits on the disk for every request never gets the message.
+// Likely what happened in the CI job that failed on the test above: a test a little before it, which saves the message store a few times,
+// took 805 ms there and about 10 ms in the jobs that passed. The receiver looks at a thread every 100 ms and starts its wait again when
+// two looks are more than 200 ms apart, so with a stand-in that waits on such a disk for every request the message never goes.
 test('a message to a Codex thread that was busy goes once the turn ends, also when the stand-in daemon runs on a slow disk (#2750)', async () => codexFixture(async (board, dir) => {
   const endFlag = join(dir, 'end-turn')
   const daemon = codexDaemon(dir, { status: 'active', endFlag, diskMs: 160 })
@@ -7047,7 +7047,7 @@ test('a Codex test that gives up waiting says the status, why the message is hel
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
     await waitFor(async () => (await codexConnection(board)).reason)
-    await assert.rejects(waitFor(async () => false, 200), /^Error: condition timed out; AB-CX-001-\d+ is queued; its connection holds back: \w+; rpc\.log ends with .*thread\/\w+/)
+    await assert.rejects(waitFor(async () => false, 200), /^Error: condition timed out; AB-CX-001-\d+ is queued; its connection holds back: [\w-]+; rpc\.log ends with .*thread\/\w+/)
   } finally { await receiver.close() }
 }))
 

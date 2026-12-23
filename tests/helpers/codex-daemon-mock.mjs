@@ -113,7 +113,8 @@ let saved = ''
 const save = () => {
   try {
     const state = JSON.stringify({ running, hadPerson, unloadAt, isUnloaded, isSubscribed, isWaiting, stamp, first })
-    if (state === saved) { const at = new Date(); utimesSync(stateFile, at, at); return }
+    // Read first: another proxy of this thread may have put its own state there, which this one writes over.
+    if (state === saved && existsSync(stateFile) && readFileSync(stateFile, 'utf8') === state) { const at = new Date(); utimesSync(stateFile, at, at); return }
     writeFileSync(stateFile + '.' + process.pid, state)
     if (config.diskMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, config.diskMs)
     renameSync(stateFile + '.' + process.pid, stateFile)
