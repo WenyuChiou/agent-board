@@ -2193,7 +2193,7 @@ test("on Windows a connect brings setup's hook worker to the current build when 
 }, { homeAs: home => home.toUpperCase() }))
 
 // Setup run with --data-dir keeps its records there, and setup --update looks for them only in the folder it is given.
-// Cursor's: an update asks no host about its hooks, so the command runs here without a yes and starts no Codex.
+// Cursor's: an update asks no host about its hooks and starts no Codex; its one question is the daily check's (#1819), answered y.
 test("a connect names setup's edited hook worker in a data folder of setup's own with the command that updates that folder, and that command does", () => withOldSetup(['cursor'], ({ f, env, run, folder, worker, records: [record], hashOf }) => {
   assert.notEqual(folder, join(f.home, '.agent-board'), "setup's data folder is not the home's default")
   const first = run('connect')
@@ -2210,7 +2210,7 @@ test("a connect names setup's edited hook worker in a data folder of setup's own
   assert.ok(output.result.text.includes(`npx @wenyuchiou/agent-board setup --update --data-dir ${quoted}`), 'the command names that folder')
   // What the line says, done: with the edited copy renamed, that command writes this build's worker in that folder.
   renameSync(worker, `${worker}.mine`)
-  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--data-dir', folder], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--data-dir', folder], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
   assert.equal(done.status, 0, done.stderr + done.stdout)
   assert.ok(existsSync(worker) && isCurrentWorker(readFileSync(worker, 'utf8')), "setup's update writes the current worker in that folder")
   assert.equal(existsSync(join(f.home, '.agent-board', 'agent-board-hook.mjs')), false, 'and none in the default folder')
@@ -2249,7 +2249,7 @@ test("a connect names setup's hook worker written for its home under another pat
     assert.ok(first.result.text.includes(`npx @wenyuchiou/agent-board setup --update --home ${quote(link)}.`), "the command names the worker's home and setup's own folder for it")
     // What the line says, done: with the kept copy renamed, that command writes this build's worker for that home.
     renameSync(worker, `${worker}.mine`)
-    const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--home', link], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+    const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update', '--home', link], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
     assert.equal(done.status, 0, done.stderr + done.stdout)
     const written = readFileSync(worker, 'utf8')
     assert.ok(isCurrentWorker(written), "setup's update writes the current worker")
@@ -2274,7 +2274,7 @@ test("a connect names setup's hook worker edited to name another home with a com
   assert.deepEqual(naming(first, worker), [[`setupWorkerKept:${worker}`, 'connectSetupWorkerKept']])
   assert.ok(first.result.text.includes('npx @wenyuchiou/agent-board setup --update.'), "the command is setup's own update, for the home setup ran for")
   renameSync(worker, `${worker}.mine`)
-  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  const done = spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--update'], { cwd: f.home, env: { ...env, AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 })
   assert.equal(done.status, 0, done.stderr + done.stdout)
   const written = readFileSync(worker, 'utf8')
   assert.ok(isCurrentWorker(written), "setup's update writes the current worker")
