@@ -6,12 +6,12 @@ import { BoardPage } from './board-page.mjs'
 import { browserFixture, writeProgress } from './fixture.mjs'
 
 const guideLocations = [
-  ['docs/GUIDE.md', ['next to **Close the board**', 'bottom of the expanded sidebar', 'below the tasks on a narrow screen or when the sidebar is collapsed']],
-  ['docs/GUIDE.zh-TW.md', ['**關閉看板**旁邊', '展開的側欄底部', '窄螢幕或側欄收起時，則在工作清單下方']],
-  ['docs/GUIDE.zh-CN.md', ['**关闭看板**旁边', '展开的侧栏底部', '窄屏幕或侧栏收起时，则在任务列表下方']],
+  ['docs/GUIDE.md', ['at the right end of the bar at the top']],
+  ['docs/GUIDE.zh-TW.md', ['在頂端列的最右邊']],
+  ['docs/GUIDE.zh-CN.md', ['在顶部栏的最右边']],
 ]
 
-test('at 375 px Settings is beside Close the board, traps focus, and fits every language without sideways scrolling', { timeout: 60_000 }, async () => {
+test('at 375 px Settings is at the end of the top bar, traps focus, and fits every language without sideways scrolling', { timeout: 60_000 }, async () => {
   for (const [file, locations] of guideLocations) {
     const text = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8')
     for (const location of locations) assert.ok(text.includes(location), `${file}: missing theme location ${location}`)
@@ -23,14 +23,14 @@ test('at 375 px Settings is beside Close the board, traps focus, and fits every 
     await page.setViewportSize({ width: 375, height: 700 })
     await board.open(await startServer({ language: null }))
     const footer = page.locator('main > #pfoot')
-    const toggle = footer.locator('[data-settings-toggle]')
-    assert.equal(await toggle.count(), 1)
+    const toggle = page.locator('#head [data-settings-toggle]')
+    assert.equal(await page.locator('[data-settings-toggle]').count(), 1)
     assert.equal(await footer.getByRole('button', { name: 'Close the board', exact: true }).count(), 1)
     const belowTasks = await footer.evaluate(element => element.getBoundingClientRect().top >= document.getElementById('board').getBoundingClientRect().bottom)
     assert.equal(belowTasks, true, 'the phone footer follows the tasks')
     await toggle.scrollIntoViewIfNeeded()
     assert.equal(await toggle.isVisible(), true)
-    assert.equal((await toggle.boundingBox()).height >= 48, true)
+    assert.equal((await toggle.boundingBox()).height >= 44, true)
     assert.equal(await page.locator('[data-theme-toggle]').count(), 0)
     await toggle.click()
     const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
@@ -66,10 +66,7 @@ test('at 375 px Settings is beside Close the board, traps focus, and fits every 
     }
 
     await page.setViewportSize({ width: 960, height: 700 })
-    await page.locator('#side-foot > #pfoot [data-settings-toggle]').waitFor({ state: 'visible' })
-    await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click()
     await toggle.waitFor({ state: 'visible' })
-    assert.equal(await footer.count(), 1, 'collapsing the sidebar returns its footer below the tasks')
   }, { hasTouch: true })
 })
 

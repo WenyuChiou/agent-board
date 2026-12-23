@@ -1527,8 +1527,8 @@ body{overflow-wrap:anywhere}
 .search input{flex:1 1 auto;width:100%;height:100%;min-width:0;border:0;background:transparent;color:var(--ink);font:inherit;padding:0;outline:none}
 .search input::placeholder{color:var(--muted)}
 .search-key{flex:none;padding:0 var(--s1);border:1px solid var(--line);border-radius:var(--radius-s);color:var(--muted);font-family:var(--font-sans);font-size:var(--text-xs);line-height:1.4}
-.topbar>[data-settings-toggle]{flex:none;margin-left:auto}
-.topbar>[data-settings-toggle] svg.i{width:18px;height:18px}
+.topbar>#settings-toggle{flex:none;margin-left:auto}
+.topbar>#settings-toggle svg.i{width:18px;height:18px}
 .search-retry{display:block;padding:0 0 var(--s2);border:0;background:none;color:var(--muted);font:inherit;font-size:var(--text-xs);text-align:left;text-decoration:underline;cursor:pointer}
 .agent-note{display:grid;gap:var(--s1);padding-top:var(--s2);padding-bottom:var(--s2);color:var(--muted)}
 .agent-note:empty{display:none}
@@ -1921,7 +1921,7 @@ ${ICON_CSS}
   .btn,.acts button,.state button,.composer button,.shelf-head,.row-btn,.pfoot #close,.pulse-bar button{min-height:44px}
   .search{height:44px}
   .search input{font-size:var(--text-field)}
-  .topbar>[data-settings-toggle]{width:44px;height:44px}
+  .topbar>#settings-toggle{width:44px;height:44px}
   .link{min-height:44px}
   button.chk::after{content:"";position:absolute;top:50%;left:50%;width:44px;height:44px;transform:translate(-50%,-50%)}
   .card{padding-top:var(--s3);padding-bottom:var(--s3)}

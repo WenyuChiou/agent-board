@@ -297,7 +297,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
     })
   })
 
-  test('agent filters and light and dark themes operate on three synthetic agent cards', { concurrency: false, timeout: 120_000 }, async () => {
+  test('a search for an AI and the light and dark themes operate on three synthetic agent cards', { concurrency: false, timeout: 120_000 }, async () => {
     await browserFixture('filters-themes', async ({ page, progress, root, startServer }) => {
       writeProgress(progress, [
         block('a11ce011', 'codex', 'working', 'Synthetic filters', 'Codex fixture card', ['- [~] Codex fixture step']),

@@ -54,9 +54,9 @@ export class BoardPage {
     return task
   }
 
-  // The agent's button is in the icon row on a phone and in the sidebar from the rail up; press the one that shows.
+  // The search at the top narrows the page to one AI's work.
   async selectAgent(agent) {
-    await this.page.locator(`[data-agent="${agent}"]:visible`).first().click()
+    await this.page.locator('#search').fill(agent)
   }
 
   // Theme choices live in the shared Settings panel.
