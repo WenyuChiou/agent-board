@@ -498,6 +498,37 @@ test('a second name that another program gives the file to be linked does not co
   assert.equal(existsSync(lock), false)
 }))
 
+// A file's number is used again once the file is gone, so the present lock can carry the one a waiting program's own file had.
+test('a lock with the file number of the own file but the record of another program does not count as the lock (#2250)', async () => fixture(async ({ root, lock }) => {
+  const bounds = { waitMs: 0, staleMs: 30000, reclaimGone: true }
+  const { lstatSync, readFileSync: read } = fs
+  for (const isUnreadable of [false, true]) {
+    let looks = 0, isRead = false
+    withLocalLock(lock, () => {
+      fs.lstatSync = (file, ...rest) => {
+        if (!String(file).endsWith('.board-tmp')) return lstatSync(file, ...rest)
+        looks += 1
+        return lstatSync(lock, ...rest)
+      }
+      fs.readFileSync = (file, ...rest) => {
+        if (!isUnreadable || isRead || file !== lock) return read(file, ...rest)
+        isRead = true
+        throw Object.assign(new Error('EIO: synthetic read'), { code: 'EIO' })
+      }
+      syncBuiltinESMExports()
+      try {
+        assert.throws(() => withLocalLock(lock, () => assert.fail('two programs hold the lock'), bounds), /LOCK_BUSY/)
+      } finally {
+        Object.assign(fs, { lstatSync, readFileSync: read })
+        syncBuiltinESMExports()
+      }
+    }, bounds)
+    assert.ok(looks >= 1)
+    assert.equal(isRead, isUnreadable)
+    assert.deepEqual(readdirSync(root), [])
+  }
+}))
+
 test('two programs that take the lock of reclaimGone over and over never hold it together, and leave no file (#2250)', async () => fixture(async ({ root, lock }) => {
   const count = join(root, 'count')
   writeFileSync(count, '0')
