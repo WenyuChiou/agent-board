@@ -1353,6 +1353,10 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['選項1：3 天還是 5 天？', ['3 天', '5 天']],
     ['選項1：30 天還是 60 天？', ['30 天', '60 天']],
     ['Plan 2:30 days or 60 days?', ['30 days', '60 days']],
+    // Another number with a colon elsewhere in the words changes nothing.
+    ['Step 2:5 passed. Step 3:7 or 9?', ['7', '9']],
+    ['Since 10:30 it fails. Step 3:5 or 7?', ['5', '7']],
+    ['10:30 部署失敗了。選項1：30 還是 60？', ['30', '60']],
   ] as const) expect([question, read(question)]).toEqual([question, [...options]])
 })
 
