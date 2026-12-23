@@ -336,7 +336,8 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       return { ...drawn, times: pageTimes(await evaluate(READ_TIMES), navigatedAt) }
     }
     const firstPage = first === undefined ? undefined : await open(first)
-    until = Date.now() + limitMs
+    // The page before it has used its own time; without one, the limit holds the browser's start too.
+    if (firstPage !== undefined) until = Date.now() + limitMs
     const read = { ...await open(url), startMs, beforeLaunchMs, ...(firstPage && { firstPage }) }
     if (!width) return read
     const look = await evaluate(READ_LOOK)
