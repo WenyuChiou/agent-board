@@ -1994,7 +1994,9 @@ test("a connect leaves setup's edited hook worker as it is and names it in one l
 test("a connect leaves a hook worker written for another home or another board script as it is and names it in one line", () => withOldSetup(['codex'], ({ f, run, script, worker, records: [record], oldWorker, hashOf, recordWorker }) => {
   // A folder that is not there (a link since deleted reads the same), then the same folder there.
   const home = join(f.home, 'another-home'), folder = join(f.home, 'elsewhere')
-  for (const [from, to, made] of [[f.home, home], [f.home, home, home], [script, join(folder, 'agent-board.mjs')], [script, join(folder, 'agent-board.mjs'), folder]]) {
+  // Outside Windows a backslash is a letter of a name, so these two name other folders than the home and setup's folder.
+  const backslashed = process.platform === 'win32' ? [] : [[f.home, f.home.replace(/\/(?=[^/]+$)/, '\\')], [script, `${f.home}\\.agent-board/agent-board.mjs`]]
+  for (const [from, to, made] of [[f.home, home], [f.home, home, home], [script, join(folder, 'agent-board.mjs')], [script, join(folder, 'agent-board.mjs'), folder], ...backslashed]) {
     if (made !== undefined) mkdirSync(made)
     const text = oldWorker.split(JSON.stringify(from)).join(JSON.stringify(to))
     assert.notEqual(text, oldWorker, `the worker names ${basename(from)}`)
