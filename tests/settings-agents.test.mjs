@@ -326,7 +326,7 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
       assert.equal(rows.status, 200, rows.text)
       const cursor = rows.json().rows.find(row => row.agent === 'cursor')
       assert.equal(cursor.state, EN.factRepair, 'the connect record names a hook that is not there')
-      assert.equal(cursor.note, EN.settingsAgentConnector('Cursor'))
+      assert.equal(cursor.note, EN.localSummary.connectRepair, 'the note says how to repair it; a press on Remove still says how to remove it')
       if (hasOtherInstall) assert.equal(rows.json().rows.find(row => row.agent === 'muse').note, undefined)
       const before = files(f.home)
       for (const request of [() => board.call('GET', '/api/agents?agent=cursor&action=remove'), () => board.call('POST', '/api/agents/remove', { agent: 'cursor' })]) {

@@ -6889,7 +6889,7 @@ export const LINES = [
 "      const facts = agentFacts({ agent, isSetUp, isManaged: snapshot.connected.has(agent) && !snapshot.installed.has(agent), isBroken: snapshot.broken.has(agent), ...checked, blocks, log, routes, link, now });",
 "      const state = settingsAgentState(facts, isSetUp, snapshot.found.has(agent), o.words(), agent, now);",
 "      const name = o.words().agentNames[agent] ?? agent;",
-"      const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error(\"INVALID_INSTALL_RECORD\"), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? o.words().settingsAgentConnector(name) : isSetUp && (agent === \"claude\" || setUp.size === 1) ? refusal(agent) : undefined;",
+"      const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error(\"INVALID_INSTALL_RECORD\"), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? facts.reports.kind === \"needsRepair\" ? o.words().localSummary.connectRepair : o.words().settingsAgentConnector(name) : isSetUp && (agent === \"claude\" || setUp.size === 1) ? refusal(agent) : undefined;",
 "      return { agent, name, ...state, facts, ...note === undefined ? {} : { note } };",
 "    });",
 "  };",
