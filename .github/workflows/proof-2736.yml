@@ -1,0 +1,25 @@
+# Scratch proof for #2736, never merged.
+name: proof 2736
+on:
+  push:
+    branches: [proof/2736-idle-poll]
+permissions:
+  contents: read
+jobs:
+  polls:
+    runs-on: windows-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: The idle poll test ten times in a row
+        shell: bash
+        run: |
+          for n in 1 2 3 4 5 6 7 8 9 10; do
+            node --test --test-name-pattern="L4 D24 scale: the page server" tests/e2e/l4-time.test.mjs > out.txt 2>&1; echo "PROOF run $n exit $?"
+            grep -oE "D24 idle poll: .*|file operations per idle poll on.*|did not go quiet.*" out.txt | cut -c1-700
+          done
