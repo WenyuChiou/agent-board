@@ -99,8 +99,9 @@ export const boardClient = address => {
           // The check comes before anything is asked of the host. An automatic receiver (`unclaimed`) whose check fails or throws
           // gives the message back to the board's queue, text and all, for its next receiver: its host connection ending is no
           // sign the session did (#2487, #318). A give-back the board did not take is not followed by a refusal: the board puts
-          // the claim back when this connection ends, or refuses it at its own limit. A connector bound to one owner or turn
-          // still refuses: the owner or the turn it was made for is gone for good.
+          // the claim back at the next poll of a receiver that names its claims (#2751) or when this connection ends, or refuses
+          // it at its own limit. A connector bound to one owner or turn still refuses: the owner or the turn it was made for is
+          // gone for good.
           let isThere = false
           try { isThere = await verify() } catch (error) {
             if (!unclaimed) throw error
