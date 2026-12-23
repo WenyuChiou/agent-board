@@ -17,9 +17,10 @@ const loader = registerHooks({
     return nextResolve(specifier, context)
   },
 })
-let q, sha256
+let q, sha256, blockId
 try {
   q = await import('../hooks/questions.ts')
+  ;({ blockId } = await import('../hooks/inbox.ts'))
   ;({ sha256 } = await import('../hooks/sha256.ts'))
 } finally { loader.deregister() }
 
@@ -86,10 +87,15 @@ ${fault}`),
     },
     // Each saved question's words, and whether it is open.
     saved: () => home.ledger().records.map(record => [record.words, record.isUnresolved]).sort(),
+    // Every file beside progress.md that the run can touch, by name, with its bytes.
+    files: () => Object.fromEntries(readdirSync(dir).filter(name => name.startsWith('progress')).filter(name => name !== 'progress-inbox').sort().map(name => [name, home.text(name)])),
     copies: () => readdirSync(dir).filter(name => name.startsWith('progress-questions-source-')).map(name => {
       const { record, disposition } = JSON.parse(home.text(name))
       return [record.words, disposition]
     }).sort(),
+    // One for each question that left the board unanswered.
+    proofs: () => readdirSync(dir).filter(name => name.startsWith('progress-questions-retired-')),
+    copied: () => readdirSync(dir).filter(name => name.startsWith('progress-questions-source-')).map(name => JSON.parse(home.text(name)).record),
   }
   try {
     home.write('progress.md', QUIET)
@@ -98,7 +104,7 @@ ${fault}`),
   } finally { removeTree(dir) }
 }
 
-test('one look saves a new question into a question file over 5 MiB, with its copy, and keeps the 1,400 older ones', () => inHome(home => {
+test('a run saves a new question into a question file over 5 MiB, with its copy, and keeps the 1,400 older ones', () => inHome(home => {
   const records = Array.from({ length: 1400 }, (_, n) => {
     const scope = q.questionScope('Synthetic', 'codex', `syn${n}`)
     const words = `Synthetic closed question ${n}?`
@@ -110,11 +116,11 @@ test('one look saves a new question into a question file over 5 MiB, with its co
   const file = home.write('progress-questions.json', q.compactQuestionsJson({ ...q.emptyQuestions(), next: 1500, records }))
   assert.ok(statSync(file).size > 5 * 1024 * 1024)
   home.ask(ASKING, COLOUR)
-  // Each look has a wait of more than a second before it: a second one ends the run here.
-  const once = `const timer = globalThis.setTimeout
+  // Each look has a wait of more than a second before it. The first look saves and the second finds nothing: a third ends the run here.
+  const twice = `const timer = globalThis.setTimeout
 let looks = 0
-globalThis.setTimeout = (run, ms, ...rest) => { if (ms > 1000 && ++looks > 1) process.exit(9); return timer(run, ms, ...rest) }`
-  assert.deepEqual(home.pass(once), OK)
+globalThis.setTimeout = (run, ms, ...rest) => { if (ms > 1000 && ++looks > 2) process.exit(9); return timer(run, ms, ...rest) }`
+  assert.deepEqual(home.pass(twice), OK)
   const after = home.ledger().records
   assert.deepEqual(after.filter(record => record.words !== COLOUR), records)
   assert.deepEqual(after.filter(record => record.words === COLOUR).map(record => record.isUnresolved), [true])
@@ -149,16 +155,96 @@ fs.readFileSync = (file, ...rest) => {
   assert.deepEqual(home.saved(), [['Small or large?', true]])
 }))
 
-test('a progress.md another program holds for a moment is read at the next look', () => inHome(home => {
+test('a progress.md that a session writes again at the very moment the question file is saved is looked at once more before the run says ok', () => inHome(home => {
   home.write('progress.md', block('- [?] Blue or green?'))
-  const { word, status, notes } = home.pass(`const read = fs.readFileSync
+  home.write('new.md', block('- [?] Small or large?'), NOW)
+  // The last thing before the question file gets its name is past every check of progress.md in that look.
+  assert.deepEqual(home.pass(`let isNew = false
+for (const name of ['renameSync', 'linkSync']) {
+  const place = fs[name]
+  fs[name] = (from, to) => {
+    if (!isNew && /progress-questions\\.json$/.test(String(to))) { isNew = true; fs.copyFileSync(${JSON.stringify(home.file('new.md'))}, ${JSON.stringify(home.progress)}) }
+    return place(from, to)
+  }
+}`), OK)
+  // The older question is off the board, with its proof, and the newer one waits.
+  assert.deepEqual(home.ledger().records.map(record => [record.words, record.isWaiting]), [['Blue or green?', false], ['Small or large?', true]])
+  assert.equal(home.proofs().length, 1)
+}))
+
+test('a new question below a step that was ticked off, with the report of the older one still in the inbox, has one id in the question file and its copy', () => inHome(home => {
+  const token = `<!-- question=${'e'.repeat(64)}:1 -->`
+  const asked = steps => block(steps).replaceAll(CODEX.slice(0, 8), blockId('cursor', CODEX)).replace('agent=codex', 'agent=cursor').replace(/resume=\S+/, `resume=${CODEX}`)
+  home.write('progress.md', asked(`- [?] Blue or green?\n${token}`))
+  home.ask(CODEX, 'Blue or green?')
+  assert.deepEqual(home.pass(), OK)
+  assert.deepEqual(home.saved(), [['Blue or green?', true]])
+  home.write('progress.md', asked(`- [x] Blue or green?\n${token}\n- [?] Small or large?`))
+  assert.deepEqual(home.pass(), OK)
+  const small = [...home.ledger().records, ...home.copied()].filter(record => record.words === 'Small or large?')
+  assert.equal(small.length, 2)
+  assert.equal(new Set(small.map(record => record.id)).size, 1)
+}))
+
+test('a look that cannot see how old progress.md is does not count: the question that left the board is closed by the next one, with its proof', () => inHome(home => {
+  home.write('progress.md', block('- [?] Blue or green?'))
+  assert.deepEqual(home.pass(), OK)
+  home.write('progress.md', block('- [ ] Blue'))
+  // The run asks how old the file is before and after its wait; the first time inside a look fails.
+  assert.deepEqual(home.pass(`const stat = fs.statSync
+let isRefused = false
+fs.statSync = (file, ...rest) => {
+  if (!isRefused && clock > ${NOW} && /progress\\.md$/.test(String(file)) && new Error().stack.includes('readBoardView')) { isRefused = true; throw Object.assign(new Error('held'), { code: 'EBUSY' }) }
+  return stat(file, ...rest)
+}
+process.on('exit', () => { if (!isRefused) process.exitCode = 9 })`), OK)
+  assert.deepEqual(home.ledger().records.map(record => [record.words, record.isWaiting]), [['Blue or green?', false]])
+  assert.equal(home.proofs().length, 1)
+}))
+
+test('a progress.md that goes away while the run waits: nothing is saved until it is back, and with none at the end the run says fault', () => inHome(home => {
+  home.write('progress.md', block('- [?] Blue or green?'))
+  home.ask(ASKING, COLOUR)
+  const before = home.files()
+  const gone = until => `const text = fs.readFileSync(${JSON.stringify(home.progress)})
+fs.unlinkSync(${JSON.stringify(home.progress)})
+const stat = fs.statSync
+const time = { mtimeMs: ${NOW - MINUTE}, size: text.length }
+let isBack = false
+fs.statSync = (file, ...rest) => {
+  if (!isBack && clock === ${NOW} && file === ${JSON.stringify(home.progress)}) return time
+  if (!isBack && clock >= ${until} && file === ${JSON.stringify(home.progress)}) { isBack = true; fs.writeFileSync(file, text) }
+  return stat(file, ...rest)
+}`
+  assert.deepEqual(home.pass(gone(Infinity)).word, FAULT.word)
+  delete before['progress.md']
+  assert.deepEqual(home.files(), before)
+  home.write('progress.md', block('- [?] Blue or green?'))
+  assert.deepEqual(home.pass(gone(NOW + 2000)), OK)
+  assert.deepEqual(home.saved(), [['Blue or green?', true], [COLOUR, true]])
+}))
+
+test('a progress.md another program holds for a moment is read at a later look, and the run says nothing about it', () => inHome(home => {
+  home.write('progress.md', block('- [?] Blue or green?'))
+  assert.deepEqual(home.pass(`const read = fs.readFileSync
 fs.readFileSync = (file, ...rest) => {
   if (/progress\\.md$/.test(String(file)) && clock < ${NOW + 2000}) throw Object.assign(new Error('held'), { code: 'EBUSY' })
   return read(file, ...rest)
-}`)
-  assert.deepEqual([word, status], [OK.word, OK.status])
-  assert.match(notes, /^Another program has your progress file open/)
+}`), OK)
   assert.deepEqual(home.saved(), [['Blue or green?', true]])
+}))
+
+test('a progress.md another program holds for the whole run: fault, one note that names the reason, and nothing is written', () => inHome(home => {
+  home.ask(ASKING, COLOUR)
+  const before = home.files()
+  const { word, status, notes } = home.pass(`const read = fs.readFileSync
+fs.readFileSync = (file, ...rest) => {
+  if (/progress\\.md$/.test(String(file))) throw Object.assign(new Error('held'), { code: 'EBUSY' })
+  return read(file, ...rest)
+}`)
+  assert.deepEqual([word, status], [FAULT.word, FAULT.status])
+  assert.match(notes, /^Another program has your progress file open[^\n]*\n$/)
+  assert.deepEqual(home.files(), before)
 }))
 
 test('a finished task is in the day journal once after two runs, and a run that cannot write the journal says fault', () => inHome(home => {
@@ -207,7 +293,7 @@ fs.renameSync = (from, to) => { if (/progress-questions\\.json$/.test(String(to)
 fs.openSync = (file, ...rest) => { if (/-questions-source-[a-f0-9]{64}\\.json$/.test(String(file)) && rest[0] === 'wx') process.exit(9); return open(file, ...rest) }`,
 }
 for (const [place, fault] of Object.entries(STOP)) {
-  test(`a run killed ${place} loses nothing: the next one ends with the files an unstopped run makes`, () => {
+  test(`a run killed ${place} loses nothing: the next one ends with the same files, byte for byte, as an unstopped run`, () => {
     const start = home => {
       home.write('progress-questions.json', q.compactQuestionsJson(q.emptyQuestions()))
       home.write('progress.md', block('- [?] Blue or green?'))
@@ -224,22 +310,26 @@ for (const [place, fault] of Object.entries(STOP)) {
           assert.deepEqual(home.copies(), [])
         }
         assert.deepEqual(home.pass(), OK)
-        ends.push([home.ledger(), home.copies()])
+        assert.deepEqual(home.copies(), [['Blue or green?', 'unresolved'], [COLOUR, 'unresolved']])
+        ends.push(home.files())
       })
     }
+    // A kill in the middle of the save leaves the half-done file too. An open board and the pane remove it after a day.
+    const left = Object.keys(ends[1]).filter(name => /^progress-questions\.json\.\d+\.[a-z0-9]+\.board-tmp$/.test(name))
+    assert.equal(left.length, place.startsWith('before') ? 1 : 0)
+    for (const name of left) delete ends[1][name]
     assert.deepEqual(ends[1], ends[0])
-    assert.deepEqual(ends[0][1], [['Blue or green?', 'unresolved'], [COLOUR, 'unresolved']])
   })
 }
 
 test('a progress.md whose last block has no end yet is left for a later run', () => inHome(home => {
   home.write('progress.md', block('- [?] Blue or green?'))
   assert.deepEqual(home.pass(), OK)
-  const before = home.text('progress-questions.json')
   home.ask(ASKING, COLOUR)
   home.write('progress.md', block('- [x] Blue or green?').replace(END, ''), NOW)
+  const before = home.files()
   assert.deepEqual(home.pass(), FAULT)
-  assert.equal(home.text('progress-questions.json'), before)
+  assert.deepEqual(home.files(), before)
   // Ten seconds later nobody is writing it any more: the cut-off block keeps its question, and the new one is saved.
   utimesSync(home.progress, new Date(NOW - 11_000), new Date(NOW - 11_000))
   assert.deepEqual(home.pass(), OK)
