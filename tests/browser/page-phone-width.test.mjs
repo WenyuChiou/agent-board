@@ -226,3 +226,19 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
     }
   })
 })
+
+test('a count at the top of a phone page brings its part into sight below the row of agents (#2722)', { timeout: 120_000 }, async () => {
+  await browserFixture('count-below-agents', async ({ page, progress, startServer }) => {
+    const working = index => block(index, index % 2 ? 'claude' : 'codex').replace('state=waiting', 'state=working').replace('- [?] Choose', '- [~] Read')
+    writeProgress(progress, [...Array.from({ length: 4 }, (_, index) => block(index, 'claude')), ...Array.from({ length: 14 }, (_, index) => working(index + 4))].join('\n'))
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 375, height: 700 })
+    await board.open(await startServer())
+    await page.locator('#jump-run').click()
+    const heading = page.locator('#board [data-sec="working"] .sec-head')
+    await page.waitForFunction(() => document.querySelector('#board [data-sec="working"] .sec-head').getBoundingClientRect().top < 120)
+    const [bar, top] = [await page.locator('nav#agents').boundingBox(), await heading.boundingBox()]
+    assert.equal(bar.y, 0, 'the row of agents stays at the top')
+    assert.ok(top.y >= bar.height, `heading at ${top.y}, under a row that ends at ${bar.height}`)
+  })
+})

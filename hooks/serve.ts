@@ -1541,6 +1541,7 @@ ${agentRowCss}
 .page{flex:1;display:flex;flex-direction:column;gap:var(--s4);padding-top:var(--s4);padding-bottom:var(--s5)}
 #board{display:flex;flex-direction:column;gap:0;min-width:0}
 #board>:not(.gone)~:not(.gone){margin-top:var(--s5)}
+#board>*,#board .shelf{scroll-margin-top:var(--s2)}
 .sec>.fx.gone,.sheet>.fx.gone{display:none}
 .fold-in>.fx.gone,.row-open>.fx.gone{display:none}
 .sr-lbl,.drawer-btn .drawer-label,#settings-toggle>span,.c-meta .surf-pill .surf-lbl,.r-meta .surf-pill .surf-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -1880,7 +1881,6 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .detail-rail :is(.answers button,.acts button,.composer button,.d-close){min-height:44px}
   .detail-rail .answers .answer-send{min-width:44px}
 }
-@media (min-width:560px) and (max-width:639px){#side-views{display:none}}
 
 @media (min-width:560px){
   .shell{display:grid;grid-template-columns:232px minmax(0,1fr);align-items:start;transition:grid-template-columns var(--dur-layout) var(--ease-out)}
@@ -1904,6 +1904,8 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .shell[data-rail="1"] .side .badge{position:absolute;top:-3px;right:-5px;margin-left:0;border:2px solid var(--ground);line-height:18px}
 }
 @media (max-width:559px){
+  /* The row of agents stays at the top here, so a part a count brings into sight stops below it. */
+  #board>*,#board .shelf{scroll-margin-top:calc(var(--agents-h,56px) + var(--s2))}
   /* A narrow window shows the same sidebar as a drawer from the left, over the work, with a backdrop behind it.
      It stays hidden and off screen until opened, so closed offscreen controls never catch focus or visibility checks. */
   .side{display:flex;flex-direction:column;gap:var(--s4);position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);overflow-x:hidden;overflow-y:auto;padding:var(--s4) var(--s3) 0;border-right:1px solid var(--line);background:var(--ground);z-index:8;transform:translateX(-102%);pointer-events:none;visibility:hidden;transition:transform var(--dur-layout) var(--ease-out),visibility var(--dur-layout) step-end}
@@ -3371,7 +3373,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, keptReasons: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, unseen: Object.create(null) };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, orderSessions: {}, lis: [], groups: [], drafts: {}, keptReasons: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -5031,7 +5033,7 @@ const PAGE_SCRIPT = String.raw`
     drawFilterBar(tokens);
     paintPulse(Object.assign({}, count, { cards: needsCount }));
   }
-  // #1023: the first line. A count for each view, the same counts as the sidebar's, each one press from its list,
+  // #1023: the first line. A count for each part of the list, one press from it,
   // and the board's freshness, which refreshes on a press. Built once; each layout only sets its numbers.
   var pulse = null;
   var pulseCount = null;
@@ -5076,7 +5078,7 @@ const PAGE_SCRIPT = String.raw`
     // The count holds idle and stopped rows, so the press opens both shelves.
     pulse.stop = pulseButton('p-pill', 'stop', function () {
       if (pg.openShelf.others) pg.openShelf.others(true);
-      jumpShelf('stopped');
+      jumpShelf(pulseCount && pulseCount.stopped > 0 ? 'stopped' : 'others');
     });
     pulse.stop.id = 'jump-stop';
     pulse.done = pulseButton('p-pill', 'done', function () { jumpShelf('done'); });
@@ -5316,13 +5318,28 @@ const PAGE_SCRIPT = String.raw`
       return (parts[0] === ref.key || parts[0] === one.key) && parts[2] === asked && String(pg.drafts[held]).trim() !== '';
     });
   }
+  function sessionOf(ref) {
+    var one = source(ref);
+    return String(one.sessionId || one.session || '');
+  }
   function settle(name, refs) {
     var before = pg.order[name] || [];
+    var sessions = pg.orderSessions[name] || {};
     var ordered = refs;
     var isTyping = refs.some(hasDraft);
     if (isTyping || refs.some(function (ref) { return opened[ref.key] === true; })) {
       var place = {};
       before.forEach(function (key, index) { place[key] = index; });
+      // A report that renames a task changes its row's key, so the row takes the place its session's old key left (#2722).
+      var gone = before.filter(function (key) { return !refs.some(function (ref) { return ref.key === key; }); });
+      refs.forEach(function (ref) {
+        var session = sessionOf(ref);
+        if (ref.key in place || !session) return;
+        var old = gone.filter(function (key) { return sessions[key] === session; })[0];
+        if (old === undefined) return;
+        place[ref.key] = place[old];
+        gone.splice(gone.indexOf(old), 1);
+      });
       ordered = refs.map(function (ref, index) { return { ref: ref, index: index }; }).sort(function (a, b) {
         var fresh = isTyping ? before.length : -1;
         var left = a.ref.key in place ? place[a.ref.key] : fresh;
@@ -5331,6 +5348,8 @@ const PAGE_SCRIPT = String.raw`
       }).map(function (one) { return one.ref; });
     }
     pg.order[name] = ordered.map(function (ref) { return ref.key; });
+    pg.orderSessions[name] = {};
+    ordered.forEach(function (ref) { pg.orderSessions[name][ref.key] = sessionOf(ref); });
     return ordered;
   }
   function entry(ref, list) {
@@ -6563,6 +6582,8 @@ const PAGE_SCRIPT = String.raw`
   if (typeof ResizeObserver === 'function' && document.documentElement) {
     var head = document.getElementById('head');
     new ResizeObserver(function () { document.documentElement.style.setProperty('--head-h', head.offsetHeight + 'px'); }).observe(head);
+    var agentBar = document.getElementById('agents');
+    new ResizeObserver(function () { document.documentElement.style.setProperty('--agents-h', agentBar.offsetHeight + 'px'); }).observe(agentBar);
   }
   document.getElementById('side-toggle').addEventListener('click', function () {
     sidePick = document.getElementById('shell').getAttribute('data-rail') === '1' ? 'full' : 'rail';

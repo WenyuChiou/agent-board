@@ -15217,6 +15217,28 @@ test('running work is ordered by project, and a report moves no other row, also 
   } finally { await first.board.close(); await second.board.close() }
 })
 
+test('while a running row is open, a report that renames another row leaves every row where it is (#2722)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  const second = await groupedPage(tenRunning({ 1: running(1, 'alpha-demo', 0, 'Zzz renamed sample run') }).join('\n'))
+  try {
+    for (const isTyping of [false, true]) {
+      const dom = await pageDom(first.html, first.model, { width: 800 })
+      const before = runningTitles(dom)
+      const open = () => rowsIn(dom.node('working-now'))[4]
+      open().querySelectorAll('button')[0].click()
+      if (isTyping) {
+        const box = open().querySelectorAll('textarea[data-key]')[0]
+        assert.ok(box, 'an open row has a box to type in')
+        box.value = 'half typed'
+        box.events.input()
+      }
+      await dom.redraw(second.model)
+      assert.deepEqual(runningTitles(dom), before.map(title => title === 'Sample run 1' ? 'Zzz renamed sample run' : title), `typing: ${isTyping}`)
+      assert.ok(open().className.split(' ').includes('open'), 'the row being read is still open')
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
 test('every question that waits shows, without a press (#2722)', async () => {
   const { board, model, html } = await groupedPage(Array.from({ length: 8 }, (_, index) => asking(index, index + 1)).join('\n'))
   try {
@@ -15311,6 +15333,20 @@ test('a count at the top scrolls to its section and hides nothing (#2722)', asyn
     dom.node('jump-stop').click()
     assert.equal(pressWalk(dom.node('board')).find(node => String(node.className).split(' ').includes('shelf') && shownWords(node).includes(EN.pgStopped)).scrolled, true)
     assert.equal(questionsIn(dom).length, 1)
+  } finally { await board.close() }
+})
+
+test('the quiet count at the top goes to the quiet sessions when no task has stopped (#2722)', async () => {
+  const quiet = groupedBlock('49950010', 'codex', 'idle', 'alpha-demo', 'Quiet run', ['- [ ] Next step'], 20)
+  const { board, model, html } = await groupedPage([running(1, 'alpha-demo'), quiet].join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    assert.equal(sectionNamed(dom, 'stopped'), undefined)
+    assert.equal(dom.node('jump-stop').textContent, '1')
+    dom.node('jump-stop').click()
+    const shelf = pressWalk(sectionNamed(dom, 'others')).find(node => String(node.className).split(' ').includes('shelf'))
+    assert.equal(shelf.scrolled, true)
+    assert.deepEqual(rowsIn(shelf).map(titleIn), ['Quiet run'])
   } finally { await board.close() }
 })
 
