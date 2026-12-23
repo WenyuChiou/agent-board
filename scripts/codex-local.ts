@@ -30,8 +30,9 @@ import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
 import { PENDING_LIMIT, queuedNames } from '../hooks/pending-queue'
+import type { SetupRefusal } from '../hooks/agent-facts'
 import { BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV, CODEX_STOP_STATUS, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
-import { codexLaunchTarget, codexTrustFromToml, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
+import { codexLaunchTarget, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
 import { probeDaemon } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
@@ -739,11 +740,13 @@ const filesByFolder = (mode: string, agent: string): boolean => mode === '--code
 
 // `planInput` is a plan the --plan-event step already turned into a report's input: the report then
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
-export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }) => void; inspectTrust?: boolean; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
+// What doctor and Settings read of an agent's own install. blocked: why setup would refuse, so nothing can be set up again from here.
+export type SetupInspection = { installed: boolean | null; blocked?: SetupRefusal; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }
+export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
-  const isInspectOnly = mode === '--codex-doctor' && (local?.inspectSetup !== undefined || local?.inspectTrust === true)
+  const isInspectOnly = mode === '--codex-doctor' && local?.inspectSetup !== undefined
   // Setup can explicitly ask for a Codex probe after the person's yes.
   if (!isInspectOnly && (mode === '--codex-trust' || mode === '--codex-version' || mode === '--codex-doctor' || args.includes('--read-trust') || args.includes('--apply'))) permitStarts()
   const flag = (name: string): string | undefined => {
@@ -1202,7 +1205,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     return true
   }
 
-  if (mode === '--codex-setup' && otherManifests.some(one => typeof one.progress === 'string' && resolve(one.progress) !== progress)) throw new Error('SHARED_BOARD_PATH_CONFLICT')
+  const isOtherBoard = otherManifests.some(one => typeof one.progress === 'string' && resolve(one.progress) !== progress)
+  if (mode === '--codex-setup' && isOtherBoard) throw new Error('SHARED_BOARD_PATH_CONFLICT')
 
   if (mode === '--codex-event' || mode === '--codex-report' || mode === '--agent-status' || mode === '--recover-hooks') {
     const isRecovery = mode === '--recover-hooks'
@@ -2474,8 +2478,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     else if (remove && isReadable && isEmptyCreatedConfig) changes.push({ file: nativeConfig, action: 'remove' })
     else if (!isHeld && !isConfigKept && (agent === 'deepseek' || agent === 'hermes' ? initial(nativeConfig) !== nextConfigText : !isSame(hookConfig, nextConfig))) changes.push({ file: nativeConfig, action: initial(nativeConfig) === null || hasMissingGroup ? 'create' : 'update' })
   }
-  // Doctor reads the shared progress contents once, during the crash check.
-  if (!remove && (local?.inspectSetup === undefined ? readLocal(progress) === null : !existsSync(progress))) {
+  // For doctor and Settings a missing progress.md is no broken setup: the next report makes it again.
+  if (!remove && local?.inspectSetup === undefined && readLocal(progress) === null) {
     before.set(progress, NO_PATH)
     changes.push({ file: progress, action: 'create' })
   }
@@ -2744,7 +2748,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (local?.inspectSetup !== undefined) {
       const connector = local.connector
       if (connector === undefined) {
-        local.inspectSetup({ installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : installed && agent === 'codex' ? { codexTrust: recordedTrust() } : {}) })
+        local.inspectSetup({ installed, blocked: installed ? undefined : isOtherBoard ? 'SHARED_BOARD_PATH_CONFLICT' : conflicts.length ? 'INSTALL_CONFLICT' : undefined, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : installed && agent === 'codex' ? { codexTrust: recordedTrust() } : {}) })
       } else {
         const connectedPath = (agent === 'hermes' ? connector.hermesProgress : undefined) ?? connector.connectedProgress ?? progress
         const ctx = connectorContext(connectedPath, connector.codexCommands?.[configs.codex!])
@@ -2774,7 +2778,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     const configToml = join(dirname(configs.codex!), 'config.toml')
     const explicitBin = flag('--codex-bin')
-    const executable = !isInspectOnly && installed && agent === 'codex' ? codexProgram(explicitBin) : undefined
+    const executable = installed && agent === 'codex' ? codexProgram(explicitBin) : undefined
     let host: { hooks: { trust: string }[]; codexVersion: string | null } | null = null
     // The version Codex named, kept when only its hook check failed afterwards (#2038).
     let codexVersion: string | null | undefined
@@ -2798,8 +2802,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (host) {
       hooksTrusted = host.hooks.every(hook => hook.trust === 'trusted')
     } else if (installed && agent === 'codex') {
-      // Settings starts no Codex: the approval setup recorded says yes, and config.toml alone at most no (#2611).
-      hooksTrusted = !isInspectOnly ? inspectCodexConfigToml(configToml) : recordedTrust() === true || codexTrustFromToml(readLocal(configToml) ?? '')
+      hooksTrusted = inspectCodexConfigToml(configToml)
     }
     // /progress connect may have hooked the host instead, or left only its skill (#285).
     // Exact Hermes attribution needs the connection's actual data path even in this read-only check.

@@ -17,7 +17,7 @@ export const startScript = String.raw`
   var startLine = document.createElement('p'); startLine.tabIndex = -1; startLine.setAttribute('data-start', 'line');
   var startList = document.createElement('ul'); startList.className = 'start-agents'; startList.hidden = true;
   // The AIs that hold a connection now, and the rows of the last answer. The page on the network asks for none.
-  var startIds = [], startRows = null, startDrawn = '', startButtons = {};
+  var startIds = [], startRows = null, startDrawn = '', startButtons = {}, startStates = {};
   var isStartAsked = isLan, isStartLate = isLan;
   function drawStart(ids) {
     if (ids) startIds = ids;
@@ -26,15 +26,15 @@ export const startScript = String.raw`
     names = names.filter(function (name, at) { return names.indexOf(name) === at; });
     setText(startLine, names.length ? w('pgStartIn', names.join(' / ')) : startRows ? w(rows.length ? 'pgConnectHere' : 'pgNoAgents') : isStartLate ? w('pgStartAny') : '');
     // The same rows are not drawn again, so the keyboard keeps its place.
-    var text = JSON.stringify(rows);
-    if (text === startDrawn) return;
+    var text = JSON.stringify(rows.map(agentRowKey));
+    if (text === startDrawn) { rows.forEach(function (row) { setText(startStates[row.agent], row.state); }); return; }
     startDrawn = text;
     var active = document.activeElement;
     var held = active && active.getAttribute && active.getAttribute('data-start');
     startList.textContent = '';
-    startButtons = {};
+    startButtons = {}; startStates = {};
     rows.forEach(function (row) {
-      var item = add(el('li'), agentMark(row.agent), add(el('div'), el('strong', '', row.name), el('span', 'start-state', row.state)));
+      var item = add(el('li'), agentMark(row.agent), add(el('div'), el('strong', '', row.name), startStates[row.agent] = el('span', 'start-state', row.state)));
       if (row.button === 'setup') {
         var go = startButtons[row.agent] = navButton(w('settingsAgentSetup'), function () {
           openSettings(function () { return startPlace(row.agent); });
