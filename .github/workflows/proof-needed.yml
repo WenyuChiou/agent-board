@@ -1,0 +1,30 @@
+# Scratch proof for the hook recovery test of #2623, never merged.
+name: proof needed
+on:
+  push:
+    branches: [proof/2623-recovery-needed]
+permissions:
+  contents: read
+jobs:
+  loops:
+    runs-on: windows-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: The late event test in four loops side by side
+        shell: bash
+        run: |
+          loop() {
+            for n in $(seq 1 45); do
+              node --test --test-name-pattern="never takes its claim again after it released it" tests/codex-local.test.mjs > "out-$1-$n.txt" 2>&1; code=$?
+              if [ "$code" != 0 ] || grep -q "HOOK_RECOVERY_NEEDED" "out-$1-$n.txt"; then echo "PROOF loop $1 run $n exit $code"; grep -E "DIAG|^✖|AssertionError" "out-$1-$n.txt" | cut -c1-6000; fi
+            done
+            echo "PROOF loop $1 ended, passed runs: $(grep -lE '^. pass 1' out-$1-*.txt | wc -l)"
+          }
+          for k in 1 2 3 4; do loop "$k" & done
+          wait

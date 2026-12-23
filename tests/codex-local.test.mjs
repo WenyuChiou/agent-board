@@ -17425,6 +17425,7 @@ if (process.argv.includes('--recover-pending') && !isLate) {
     assert.equal(existsSync(gates.AB_PUBLISHED), false, 'the helper published no claim after its release')
     assert.equal(starts.length, 2, 'the late event\'s hook found no claim and started a job: ' + seen())
     assert.equal(starts[1].by, lateHook.pid, 'the late hook started the second job: ' + JSON.stringify(starts))
+    console.error('DIAG ' + JSON.stringify({ starts, passes: probe.passes(), tries: probe.tries(), log: hookLog(f), left, diag: existsSync(join(f.root, 'diag.txt')) ? readFileSync(join(f.root, 'diag.txt'), 'utf8') : '' }))
     expectHelpersClean(probe)
     assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
     assert.equal(sumProcessed(probe), 2, 'each event replayed once: ' + JSON.stringify(probe.passes()))

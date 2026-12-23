@@ -123,6 +123,7 @@ const requestRecovery = () => {
     hookError('HOOK_RECOVERY_NEEDED')
   }
 }
+const diag = text => { try { fs.appendFileSync(path.join(recoveryRoot, 'diag.txt'), Date.now() + ' ' + process.pid + ' ' + text + '\\n') } catch {} }
 const recoverPending = () => {
   let file, token = recoveryToken, previous = recoveryPrevious, look, isOver = false, isFailed = false
   try {
@@ -198,15 +199,15 @@ const recoverPending = () => {
         pause *= 2
       }
     }
-  } catch { isFailed = true }
+  } catch (error) { isFailed = true; diag('failed ' + error.code + ' ' + error.stack) }
   finally {
     // The one way out: release the claim this helper holds, then look at the queue. A hook that met the claim queued first, so the look sees its event.
     let isLeft = isFailed
     if (!isOver) {
       try {
         if (file && token) releaseRecovery(file, token)
-        if (look && look()) isLeft = true
-      } catch { isLeft = true }
+        if (look && look()) { isLeft = true; diag('look says left') }
+      } catch (error) { isLeft = true; diag('release ' + error.code + ' ' + error.stack) }
     }
     // No successor job: work left over, or a failed job, waits for the next hook or a manual recovery.
     if (isLeft) hookError('HOOK_RECOVERY_NEEDED')
