@@ -15192,6 +15192,128 @@ test('on a wide screen the sidebar lists views, agents and projects', async () =
   } finally { await board.close() }
 })
 
+// ---- #2722 part 1: one list, in an order that does not move.
+const rowsIn = node => node.querySelectorAll('[data-ref-key]')
+const titleIn = row => pressWalk(row).find(node => String(node.className ?? '').split(' ').includes('r-title'))?.textContent
+const runningTitles = dom => rowsIn(dom.node('working-now')).map(titleIn)
+const questionsIn = dom => dom.node('needs').querySelectorAll('[data-ref-key]').map(card => pressWalk(card).find(node => node.className === 'q')?.textContent)
+const sectionNamed = (dom, name) => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === name)
+// Ten running sessions in three projects, written out of the projects' order, and two that wait.
+const running = (index, project, minutes = index + 1, title = `Sample run ${index}`, step = 'Read the sample files') =>
+  groupedBlock(String(49930000 + index), 'codex', 'working', project, title, [`- [~] ${step}`], minutes)
+const asking = (index, minutes) => groupedBlock(String(49940000 + index), 'gemini', 'waiting', 'beta-demo', `Sample question ${index}`, [`- [?] Ship sample ${index}?`], minutes)
+const tenRunning = changed => ['gamma-demo', 'alpha-demo', 'beta-demo', 'gamma-demo', 'alpha-demo', 'beta-demo', 'gamma-demo', 'alpha-demo', 'beta-demo', 'gamma-demo']
+  .map((project, index) => changed?.[index] ?? running(index, project))
+
+test('the page opens as one list: twelve pieces of work, the two that wait first, with no press (#2722)', async () => {
+  const { board, model, html } = await groupedPage([...tenRunning(), asking(1, 3), asking(2, 4)].join('\n'))
+  try {
+    assert.doesNotMatch(html, /id="(?:view|tab)-(?:needs|working|all)"|id="side-views"|data-view=|class="view-tabs"/)
+    const dom = await pageDom(html, model, { width: 1280 })
+    assert.equal(questionsIn(dom).length, 2)
+    assert.equal(runningTitles(dom).length, 10)
+    assert.deepEqual([...new Set(dom.node('board').childNodes.map(node => node.getAttribute('data-sec')).filter(Boolean))], ['needs', 'working'])
+  } finally { await board.close() }
+})
+
+test('running work is ordered by project, and a report moves no other row, also one that renames its task (#2722)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  // The oldest, of the middle of beta-demo, reports again under a new title and a longer step.
+  const second = await groupedPage(tenRunning({ 8: running(8, 'beta-demo', 0, 'Aaa renamed sample run', 'Read the sample files and compare every one of them') }).join('\n'))
+  try {
+    const dom = await pageDom(first.html, first.model, { width: 1280 })
+    const before = runningTitles(dom)
+    assert.deepEqual(before, [1, 4, 7, 2, 5, 8, 0, 3, 6, 9].map(index => `Sample run ${index}`))
+    const keysBefore = rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-ref-key'))
+    await dom.redraw(second.model)
+    assert.deepEqual(runningTitles(dom), before.map(title => title === 'Sample run 8' ? 'Aaa renamed sample run' : title))
+    // A row's key holds its title, so it cannot be what orders the rows.
+    assert.notEqual(rowsIn(dom.node('working-now'))[5].getAttribute('data-ref-key'), keysBefore[5])
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+test('every question that waits shows, without a press (#2722)', async () => {
+  const { board, model, html } = await groupedPage(Array.from({ length: 8 }, (_, index) => asking(index, index + 1)).join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    assert.equal(questionsIn(dom).length, 8)
+  } finally { await board.close() }
+})
+
+test('while an answer is half typed, a new question does not move the card being typed in (#2722)', async () => {
+  const before = await groupedPage([asking(1, 3), asking(2, 4)].join('\n'))
+  const after = await groupedPage([asking(1, 3), asking(2, 4), asking(3, 0)].join('\n'))
+  try {
+    const dom = await pageDom(before.html, before.model, { width: 1280 })
+    const box = dom.node('needs').querySelectorAll('textarea[data-key]')[0]
+    assert.ok(box, 'the first card has a reply box')
+    box.value = 'half typed'
+    box.events.input()
+    const held = questionsIn(dom)
+    await dom.redraw(after.model)
+    assert.deepEqual(questionsIn(dom), [...held, 'Ship sample 3?'])
+    assert.equal(dom.node('needs').querySelectorAll('textarea[data-key]')[0].value, 'half typed')
+  } finally { await before.board.close(); await after.board.close() }
+})
+
+test('running rows show up to thirty before "N more" (#2722)', async () => {
+  const { board, model, html } = await groupedPage(Array.from({ length: 33 }, (_, index) => running(index, 'alpha-demo', 1)).join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    assert.equal(runningTitles(dom).length, 30)
+    const more = dom.node('working-now').querySelectorAll('button').find(node => node.textContent === EN.pgOverflow(3))
+    assert.ok(more, 'a press shows the rest')
+    more.click()
+    assert.equal(runningTitles(dom).length, 33)
+  } finally { await board.close() }
+})
+
+test('Stopped opens with the newest five, the rest behind "N more", and Finished stays one closed line (#2722)', async () => {
+  const stopped = Array.from({ length: 8 }, (_, index) => groupedBlock(String(49950000 + index), 'codex', 'ended', 'alpha-demo', `Stopped run ${index}`, ['- [~] Last step'], 100 + index))
+  const done = groupedBlock('49960001', 'codex', 'done', 'alpha-demo', 'Just finished run', ['- [x] Finished'], 1)
+  const before = await groupedPage(stopped.join('\n'))
+  const after = await groupedPage([...stopped, done].join('\n'))
+  try {
+    const dom = await pageDom(before.html, before.model, { width: 1280 })
+    const section = () => dom.node('board').childNodes.find(node => shownWords(node).includes(EN.pgStopped))
+    assert.deepEqual(rowsIn(section()).map(titleIn), [0, 1, 2, 3, 4].map(index => `Stopped run ${index}`))
+    const more = section().querySelectorAll('button').find(node => node.textContent === EN.groupMore(3))
+    assert.ok(more, 'a press shows the older ones')
+    more.click()
+    assert.equal(rowsIn(section()).length, 8)
+    // A task that finishes now adds to the closed line; it does not open it.
+    await dom.redraw(after.model)
+    assert.equal(rowsIn(sectionNamed(dom, 'done')).length, 0)
+    assert.ok(shownWords(sectionNamed(dom, 'done')).includes(EN.pgDone))
+  } finally { await before.board.close(); await after.board.close() }
+})
+
+test('a saved agent filter is cleared when the page opens, so it hides no question (#2722)', async () => {
+  const { board, model, html } = await groupedPage([asking(1, 3), running(1, 'alpha-demo')].join('\n'))
+  try {
+    const storage = new Map([['agent-board.filter', 'codex']])
+    const dom = await pageDom(html, model, { width: 1280, storage })
+    assert.deepEqual(questionsIn(dom), ['Ship sample 1?'])
+    assert.equal(storage.has('agent-board.filter'), false)
+  } finally { await board.close() }
+})
+
+test('a count at the top scrolls to its section and hides nothing (#2722)', async () => {
+  const stopped = groupedBlock('49950009', 'codex', 'ended', 'alpha-demo', 'Stopped run', ['- [~] Last step'], 100)
+  const { board, model, html } = await groupedPage([asking(1, 3), running(1, 'alpha-demo'), stopped].join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    for (const [id, name] of [['jump-needs', 'needs'], ['jump-run', 'working']]) {
+      assert.equal(dom.node(id).hidden, false, id)
+      dom.node(id).click()
+      assert.equal(sectionNamed(dom, name).scrolled, true, id)
+    }
+    dom.node('jump-stop').click()
+    assert.equal(pressWalk(dom.node('board')).find(node => String(node.className).split(' ').includes('shelf') && shownWords(node).includes(EN.pgStopped)).scrolled, true)
+    assert.equal(questionsIn(dom).length, 1)
+  } finally { await board.close() }
+})
+
 test('picking a view shows only that section', async () => {
   const { board, model, html } = await groupedPage()
   try {
