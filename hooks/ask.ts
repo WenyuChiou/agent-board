@@ -92,8 +92,6 @@ const QUESTION_FRAMES = [
   /^(?:do|does|did|would|will|shall|should|can|could|may|might)\s+(?:you|we|they|he|she|it|i)\s+(?:want|prefer|like|need|choose|pick|take|use)\b\s+(?!to\b)/i,
   // `Which do you prefer 3` — the same direct object after a which-clause.
   /^which\b[^,]*?\b(?:prefer|like|want|choose|pick|need)\b\s+(?!to\b)/i,
-  // `What about 10:30` — asks, and its `about` bounds no number (#2690).
-  /^(?:what|how)\s+about\s+/i,
 ]
 const stripQuestionFrame = (lead: string): string => {
   for (const frame of QUESTION_FRAMES) {
@@ -261,8 +259,11 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
 
 // Splits `0.6.0 還是 1.0.0？` or a list Claude gave into options. The first option is the
 // clause right before 還是 / or, so `先開旗標，還是全部開？` and `A first, or B?` read too.
+// `What about 10:30, 11:00 or 12:00?` only asks: with nothing but times up to the choice word, its `about` bounds none of them
+// and belongs to none. Before anything else it may name the subject (`What about 10:30, keep or move it?`) and stays (#2690).
+const ASKS_TIMES = /\b(?:what|how)\s+about\s+(?=(?:\d+(?:[\uFDD0\uFDD1]\d+)+(?!\d)(?:\s*[ap]\.?m\b\.?)?(?:\s*,)?\s*)+or\b)/i
 const optionsOf = (text: string): string[] => {
-  const read = optionsIn(hideColons(text))
+  const read = optionsIn(hideColons(text).replace(ASKS_TIMES, ''))
   return read === UNCLEAR_AMOUNTS ? read : read.map(showColons)
 }
 const optionsIn = (text: string): string[] => {

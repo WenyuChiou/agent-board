@@ -1347,6 +1347,7 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     // `What about` opens a question here and bounds nothing.
     ['What about 10:30 or 11:00?', ['10:30', '11:00']],
     ['How about 10:30 or 11:00?', ['10:30', '11:00']],
+    ['How about 10:30 AM or 2:30 PM?', ['10:30 AM', '2:30 PM']],
     ['What about 10:30, 11:00 or 12:00?', ['10:30', '11:00', '12:00']],
     ['What about 10：30, 11：00, 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
     // A word that starts like a unit is no unit.
@@ -1361,6 +1362,9 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['Meet from 9:00 to 10:30 or 11:00?', []],
     ['Slots 10:30, 11:00 or 12:00?', []],
     ['Meet about 10:30 or 11:00?', []],
+    // What `What about` names before the list is no choice.
+    ['What about the logs, delete or keep?', ['delete', 'keep']],
+    ['What about 10:30, keep or move it?', ['keep', 'move it']],
   ] as const) expect([question, read(question)]).toEqual([question, [...options]])
   // A colon that closes a label still starts the options, with or without a space after it.
   for (const [question, options] of [
