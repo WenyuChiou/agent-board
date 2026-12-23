@@ -9,6 +9,7 @@ const loader = registerHooks({
   },
 })
 const { agentFacts, factsLine } = await import('../hooks/agent-facts.ts')
+const { scanBlocks } = await import('../hooks/blocks.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { EN } = await import('../hooks/strings-en.ts')
@@ -19,19 +20,21 @@ loader.deregister()
 const now = Date.parse('2026-12-22T12:00:00Z')
 const at = minutes => new Date(now - minutes * 60_000).toISOString()
 const block = (agent, minutes, session = 'a1b2c3d4') => [`<!-- auto session=${session} agent=${agent} state=working updated=${at(minutes)} -->`, '### Work', '- [~] Step', `<!-- /auto session=${session} -->`]
-const facts = (more = {}) => agentFacts({ agent: 'cursor', isSetUp: true, isBroken: false, installed: true, trust: undefined, lines: [], log: '', routes: RECEIVER_ROUTES, now, ...more })
+const facts = ({ lines = [], ...more } = {}) => agentFacts({ agent: 'cursor', isSetUp: true, isBroken: false, installed: true, trust: undefined, blocks: scanBlocks(lines), log: '', routes: RECEIVER_ROUTES, now, ...more })
 const failed = (minutes, rest = 'cursor REPORTER_FAILED LOCK_BUSY') => `${at(minutes)} ${rest}`
 
-test('an AI with only an old block and no hook installed reports not yet, and nothing is said about answers (#2684)', () => {
+test('an AI with only an old block and no hook installed is not set up, and nothing is said about answers (#2684)', () => {
   const found = facts({ isSetUp: false, installed: null, lines: block('cursor', 90_000) })
-  assert.deepEqual(found, { reports: { kind: 'notYet' }, receives: null })
+  assert.deepEqual(found, { reports: { kind: 'notSetUp' }, receives: null })
 })
 
-test('the first rule that holds names the reports: repair, approval, not checked, stopped, yes, not yet (#2684)', () => {
+test('the first rule that holds names the reports: repair, set up again, approval, not checked, stopped, yes, not yet (#2684)', () => {
   const lines = block('cursor', 5)
   const log = failed(1)
   assert.equal(facts({ isBroken: true, trust: false, lines, log }).reports.kind, 'needsRepair')
-  assert.equal(facts({ installed: false, trust: false, lines, log }).reports.kind, 'needsRepair')
+  // A setup would change its files: one is missing, or they are another version's. What Claude Code's plugin keeps cannot be set up from here.
+  assert.equal(facts({ installed: false, trust: false, lines, log }).reports.kind, 'setupAgain')
+  assert.equal(facts({ installed: false, isManaged: true, lines, log }).reports.kind, 'needsRepair')
   assert.equal(facts({ trust: false, lines, log }).reports.kind, 'approval')
   assert.equal(facts({ trust: 'unknown', lines, log }).reports.kind, 'unchecked')
   assert.equal(facts({ installed: null, lines, log }).reports.kind, 'unchecked')
@@ -48,8 +51,8 @@ test('only a failed save of a report, later than the newest block and recent, st
   const lines = block('cursor', 30)
   const kind = log => facts({ lines, log }).reports.kind
   for (const rest of ['cursor REPORTER_FAILED LOCK_BUSY', 'cursor REPORTER_FAILED', 'cursor turn REPORTER_TIMEOUT', 'cursor prompt INPUT_TIMEOUT', 'cursor REPORTER_QUEUE_FULL', 'cursor REPORTER_UPGRADE_REQUIRED']) assert.equal(kind(failed(10, rest)), 'stopped', rest)
-  // Wait, hold, hand-over, plan and recovery lines, and lines that lose nothing.
-  for (const rest of ['cursor StopWait REPORTER_TIMEOUT', 'cursor StopHold REPORTER_FAILED LOCK_BUSY', 'cursor Deliver REPORTER_FAILED', 'cursor Plan REPORTER_FAILED LOCK_BUSY',
+  // Wait, hold, hand-over and recovery lines, and lines that lose nothing.
+  for (const rest of ['cursor StopWait REPORTER_TIMEOUT', 'cursor StopHold REPORTER_FAILED LOCK_BUSY', 'cursor Deliver REPORTER_FAILED',
     'cursor HOOK_RECOVERY_NEEDED', 'cursor REPORTER_QUEUED', 'cursor CLEANUP_FAILED', 'cursor Stop PENDING_DROPPED_OVERDUE', 'cursor HOOK_WRITE_FAILED', 'codex REPORTER_FAILED LOCK_BUSY']) assert.equal(kind(failed(10, rest)), 'yes', rest)
   assert.equal(kind(failed(40)), 'yes', 'earlier than the newest block')
   assert.equal(facts({ lines: [...lines, ...block('cursor', 1, 'b2c3d4e5')], log: failed(10) }).reports.kind, 'yes', 'the next saved report')
@@ -64,7 +67,7 @@ test('a failed run whose event was kept in the queue stops an AI only well after
   assert.equal(facts({ lines: block('cursor', 30), log: queued(10) }).reports.kind, 'stopped')
 })
 
-test('a live connection reads Right away; else a recorded mailbox route At its next turn; else Only by pasting (#2684)', () => {
+test('a live connection reads right away; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
   const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexDaemon, turn: 't', expires: now + 1000, scope: 'session' }
   const link = (connections, stateOfSession = () => 'idle') => ({ connections, mailboxes: [], stateOfSession })
   const of = more => facts({ agent: 'codex', trust: true, ...more }).receives
@@ -76,18 +79,22 @@ test('a live connection reads Right away; else a recorded mailbox route At its n
   assert.equal(of({ routes: [] }), 'paste')
   // Hooks not approved have no next turn that reads a mailbox.
   assert.equal(of({ trust: false }), 'paste')
-  assert.equal(of({ trust: 'unknown' }), 'paste')
-  assert.equal(of({ installed: false }), 'paste')
+  // Hooks nobody could check, or from another version, may still hand answers over: nothing is said rather than guessed.
+  for (const more of [{ trust: 'unknown' }, { installed: null }, { installed: false }, { isBroken: true }]) assert.equal(of(more), null, JSON.stringify(more))
+  assert.equal(of({ installed: false, link: link([live]) }), 'now')
+  // Claude Code takes an answer only on a live connection, which a session of it that is open holds.
+  assert.equal(facts({ agent: 'claude' }).receives, 'open')
+  assert.equal(facts({ agent: 'cursor' }).receives, 'paste')
 })
 
 test('the three languages carry the same facts (#2684)', () => {
-  const cases = [{ reports: { kind: 'notYet' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped' }, receives: 'nextTurn' },
-    { reports: { kind: 'needsRepair' }, receives: 'paste' }, { reports: { kind: 'approval' }, receives: 'paste' }, { reports: { kind: 'unchecked' }, receives: 'paste' }]
+  const cases = [{ reports: { kind: 'notSetUp' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped' }, receives: 'nextTurn' },
+    { reports: { kind: 'notYet' }, receives: 'open' }, { reports: { kind: 'approval' }, receives: 'paste' },
+    { reports: { kind: 'needsRepair' }, receives: null }, { reports: { kind: 'setupAgain' }, receives: null }, { reports: { kind: 'unchecked' }, receives: null }]
   for (const words of [EN, ZH_TW, ZH_CN]) {
     const lines = cases.map(one => factsLine(one, words, 'hermes', now))
     assert.equal(new Set(lines).size, cases.length)
-    assert.ok(!lines[0].includes(' · '), 'not set up: no word about answers')
-    assert.ok(lines.slice(1).every(line => line.split(' · ').length === 2), lines.join('\n'))
+    assert.deepEqual(lines.map(line => line.split(' · ').length), cases.map(one => one.receives === null ? 1 : 2), lines.join('\n'))
     assert.ok(lines[1].includes(words.doctor.plain.ago.minutes(5)))
   }
   assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Reports: yes, last 5 minutes ago · Can receive an answer: right away')

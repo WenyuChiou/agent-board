@@ -1,18 +1,20 @@
-import { scanBlocks } from './blocks'
+import type { BlockSpan } from './blocks'
 import type { Strings } from './i18n'
 import { holdRoutes, sendDecision, sidecarRoutes } from './messaging'
 import type { Connection, ReceiverRoutes, RowState } from './messaging'
 
 // Two facts about each AI, for its Settings row and for doctor (#2684): does it report now, and can an answer pressed on
 // the page reach it. Both are decided here, from what the caller read: no file is opened and no clock is asked.
-export type Reports = { kind: 'notYet' | 'stopped' | 'needsRepair' | 'approval' | 'unchecked' } | { kind: 'yes'; at: number }
-export type Receives = 'now' | 'nextTurn' | 'paste' | null
+export type Reports = { kind: 'notSetUp' | 'needsRepair' | 'setupAgain' | 'approval' | 'unchecked' | 'stopped' | 'notYet' } | { kind: 'yes'; at: number }
+export type Receives = 'now' | 'nextTurn' | 'open' | 'paste' | null
 export type AgentFacts = { reports: Reports; receives: Receives }
 // What the page's own cards read to offer Send: the board server holds it; a command with no server has none.
 export type FactsLink = { connections: readonly Connection[]; mailboxes: readonly Connection[]; stateOfSession: (agent: string, session: string) => RowState | undefined; sidecar?: boolean; holds?: readonly string[] }
+// installed: setup's own check of the files: true, false when a setup would change one (missing, or from another version), null
+// when it could not be made. isManaged: Claude Code's plugin set it up and keeps it, so Settings cannot set it up again.
 export type FactsInput = {
-  agent: string; isSetUp: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined
-  lines: readonly string[]; log: string; routes: readonly ReceiverRoutes[]; link?: FactsLink; now: number
+  agent: string; isSetUp: boolean; isManaged?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined
+  blocks: readonly Pick<BlockSpan, 'agent' | 'updated'>[]; log: string; routes: readonly ReceiverRoutes[]; link?: FactsLink; now: number
 }
 
 // A line of hook-errors.log: the time, the agent, the run's event word if it wrote one, the code and its reason.
@@ -34,7 +36,7 @@ const hasUnsavedReport = (log: string, agent: string, updated: number, now: numb
   })
   return own.some((match, index) => {
     const [, time = '', , event = '', code = ''] = match
-    if (event === 'Plan' || waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time)) return false
+    if (waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time)) return false
     return Date.parse(time) - updated > (own[index + 1]?.[4] === 'REPORTER_QUEUED' ? QUEUED_GRACE_MS : 0)
   })
 }
@@ -47,11 +49,12 @@ export const isDamagedRecord = (text: string): boolean => {
 }
 
 const reportsOf = (o: FactsInput): Reports => {
-  if (!o.isSetUp) return { kind: 'notYet' }
-  if (o.isBroken || o.installed === false) return { kind: 'needsRepair' }
+  if (!o.isSetUp) return { kind: 'notSetUp' }
+  if (o.isBroken || o.installed === false && o.isManaged === true) return { kind: 'needsRepair' }
+  if (o.installed === false) return { kind: 'setupAgain' }
   if (o.trust === false) return { kind: 'approval' }
   if (o.trust === 'unknown' || o.installed === null) return { kind: 'unchecked' }
-  const updated = Math.max(-Infinity, ...scanBlocks(o.lines).filter(one => (one.agent || 'claude') === o.agent).map(one => one.updated).filter(Number.isFinite))
+  const updated = Math.max(-Infinity, ...o.blocks.flatMap(one => (one.agent || 'claude') === o.agent && Number.isFinite(one.updated) ? [one.updated] : []))
   if (hasUnsavedReport(o.log, o.agent, updated, o.now)) return { kind: 'stopped' }
   return Number.isFinite(updated) ? { kind: 'yes', at: updated } : { kind: 'notYet' }
 }
@@ -72,10 +75,11 @@ export const agentFacts = (o: FactsInput): AgentFacts => {
   const reports = reportsOf(o)
   if (!o.isSetUp) return { reports, receives: null }
   if (isReachedNow(o)) return { reports, receives: 'now' }
-  const isReady = !o.isBroken && o.installed === true && o.trust !== false && o.trust !== 'unknown'
-  const hasMailbox = o.routes.some(one => one.agent === o.agent && one.kind === 'mailbox' && !one.sidecar && !one.hold
+  // Hooks that are damaged, from another version or not checked say nothing about answers, so nothing is guessed.
+  if (['needsRepair', 'setupAgain', 'unchecked'].includes(reports.kind)) return { reports, receives: null }
+  const hasRoute = (kind: ReceiverRoutes['kind']): boolean => o.routes.some(one => one.agent === o.agent && one.kind === kind && !one.sidecar && !one.hold
     && Object.values(one.routes).some(route => route.record !== null && route.line !== 'none'))
-  return { reports, receives: isReady && hasMailbox ? 'nextTurn' : 'paste' }
+  return { reports, receives: reports.kind === 'approval' ? 'paste' : hasRoute('mailbox') ? 'nextTurn' : hasRoute('live') ? 'open' : 'paste' }
 }
 
 const agoWords = (s: Strings, ms: number): string => {
@@ -85,12 +89,14 @@ const agoWords = (s: Strings, ms: number): string => {
 }
 
 export const factsLine = ({ reports, receives }: AgentFacts, s: Strings, agent: string, now: number): string => {
-  const first = reports.kind === 'yes' ? s.factYes(agoWords(s, now - reports.at))
-    : reports.kind === 'stopped' ? s.factStopped
-      : reports.kind === 'needsRepair' ? s.factRepair
-        : reports.kind === 'approval' ? agent === 'codex' ? s.settingsAgentApproval : s.factApproval((s.agentNames as Record<string, string>)[agent] ?? agent)
-          : reports.kind === 'unchecked' ? agent === 'codex' ? s.settingsAgentApprovalUnknown : s.factUnchecked
-            : s.factNotYet
-  const second = receives === 'now' ? s.factNow : receives === 'nextTurn' ? s.factNextTurn : receives === 'paste' ? s.factPaste : undefined
-  return second === undefined ? first : `${first} · ${second}`
+  const first = reports.kind === 'yes' ? s.factYes(agoWords(s, now - reports.at)) : {
+    notSetUp: s.settingsAgentNotSetUp,
+    needsRepair: s.factRepair,
+    setupAgain: s.factSetupAgain,
+    approval: agent === 'codex' ? s.settingsAgentApproval : s.factApproval((s.agentNames as Record<string, string>)[agent] ?? agent),
+    unchecked: agent === 'codex' ? s.settingsAgentApprovalUnknown : s.factUnchecked,
+    stopped: s.factStopped,
+    notYet: s.factNotYet,
+  }[reports.kind]
+  return receives === null ? first : `${first} · ${{ now: s.factNow, nextTurn: s.factNextTurn, open: s.factOpen, paste: s.factPaste }[receives]}`
 }

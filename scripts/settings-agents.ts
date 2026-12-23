@@ -2,6 +2,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { boardRun } from '../hooks/board-commands'
+import { scanBlocks } from '../hooks/blocks'
 import { agentFacts, isDamagedRecord } from '../hooks/agent-facts'
 import type { FactsLink } from '../hooks/agent-facts'
 import { hermesHome } from '../hooks/hermes-home'
@@ -149,7 +150,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
   const rows = async (link?: FactsLink, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): Promise<SettingsAgentRow[]> => {
     let snapshot: Snapshot | null
     do { snapshot = await detect() } while (snapshot === null)
-    const lines = o.readProgress().split('\n')
+    const blocks = scanBlocks(o.readProgress().split('\n'))
     const log = hookLog(), now = Date.now()
     const setUp = new Set([...snapshot.installed, ...snapshot.connected])
     const agents: string[] = [...setupAgents, ...retiredAgents.filter(agent => setUp.has(agent)), ...(snapshot.hasClaude ? ['claude'] : [])]
@@ -157,7 +158,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const isSetUp = agent === 'claude' || setUp.has(agent)
       // Claude Code's plugin and a retired agent's old hooks have no setup check.
       const checked = snapshot.inspected.get(agent) ?? { installed: true, trust: undefined }
-      const facts = agentFacts({ agent, isSetUp, isBroken: snapshot.broken.has(agent), ...checked, lines, log, routes, link, now })
+      const facts = agentFacts({ agent, isSetUp, isManaged: snapshot.connected.has(agent) && !snapshot.installed.has(agent), isBroken: snapshot.broken.has(agent), ...checked, blocks, log, routes, link, now })
       const state = settingsAgentState(facts, isSetUp, snapshot.found.has(agent), o.words(), agent, now)
       const name = o.words().agentNames[agent] ?? agent
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message

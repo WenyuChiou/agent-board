@@ -1,5 +1,6 @@
 import { agentFacts, factsLine, hookLine, isDamagedRecord, isRecentHook, waitEvents } from '../hooks/agent-facts'
 import type { AgentFacts } from '../hooks/agent-facts'
+import { scanBlocks } from '../hooks/blocks'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
@@ -164,7 +165,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string; event?: string }>()
   const isRecent = (at: string): boolean => isRecentHook(c.now, at)
   let hookLog = ''
-  const checked = new Map<string, { isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
+  const checked = new Map<string, { isManaged?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
   let isLogRead = false
   await group('hooks', add => {
     const log = fs.read(join(c.home, '.agent-board', 'hook-errors.log')) ?? ''
@@ -231,7 +232,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
         if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
         const trust = agent === 'codex' && installed ? codexTrust === true || await readTrust(c.trust, c.trustMs) : hermesTrust
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
-        checked.set(agent, { isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
+        checked.set(agent, { isManaged: text === null, isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
         const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
         if (installed === false) add(data, d.setup, 'SETUP_INCOMPLETE', detail)
@@ -384,14 +385,14 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   })
   // Each AI's two facts, the ones its Settings row shows (#2684). They are told, not judged: no exit code changes.
   try {
-    const lines = (readProgress() ?? '').split('\n')
+    const blocks = scanBlocks((readProgress() ?? '').split('\n'))
     const hasClaude = c.hasClaude?.() === true
     const page = await c.boardFacts?.().catch(() => null)
     for (const agent of [...setupAgents, ...retiredAgents.filter(one => checked.has(one)), ...(hasClaude ? ['claude'] : [])]) {
       const isSetUp = agent === 'claude' || checked.has(agent)
       // Claude Code's plugin and a retired agent's old hooks have no setup check.
       const found = retiredAgents.includes(agent) || agent === 'claude' ? { isBroken: false, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
-      const facts = agentFacts({ agent, isSetUp, ...found, lines, log: hookLog, routes: RECEIVER_ROUTES, now: c.now })
+      const facts = agentFacts({ agent, isSetUp, ...found, blocks, log: hookLog, routes: RECEIVER_ROUTES, now: c.now })
       // Only the running page knows its live connections.
       if (isSetUp && page?.[agent]?.receives === 'now') facts.receives = 'now'
       checks.push({ check: 'ai', status: 'ok', agent, facts, isShown: isSetUp })

@@ -186,7 +186,9 @@ export const settingsScript = String.raw`
     var active = document.activeElement;
     return active && (active.getAttribute('data-settings-agent') || active.id) || '';
   }
-  var settingsAgentButtons = {}, settingsAgentDrawn = '';
+  var settingsAgentButtons = {}, settingsAgentStates = {}, settingsAgentDrawn = '';
+  // What makes a row the same row: which state it is in, and not its words, whose "last 5 minutes ago" changes with time.
+  function agentRowKey(row) { return JSON.stringify([row.agent, row.name, row.button, row.note, row.facts ? row.facts.reports.kind : row.state]); }
   // A setup or a removal is running: one at a time. Once one has ended, the rows read before it say nothing any more.
   var settingsAgentPending = false, isSettingsAgentsOld = false;
   var settingsAgentRead = 0;
@@ -201,20 +203,20 @@ export const settingsScript = String.raw`
       if (agentsRead) agentsRead(data.rows);
       if (isReadLine) settingsSay('');
       var choice = settingsAgentChoice;
-      if (choice && !data.rows.some(function (row) { return JSON.stringify(row) === choice.row; })) withdrawSettingsQuestion();
-      // The same rows are not made again: a click that is on its way to one of their buttons would be lost.
-      var drawn = JSON.stringify(data.rows);
-      if (drawn === settingsAgentDrawn) return;
+      if (choice && !data.rows.some(function (row) { return agentRowKey(row) === choice.row; })) withdrawSettingsQuestion();
+      // The same rows are not made again: a click that is on its way to one of their buttons would be lost. Only their state is written.
+      var drawn = JSON.stringify(data.rows.map(agentRowKey));
+      if (drawn === settingsAgentDrawn) { data.rows.forEach(function (row) { settingsAgentStates[row.agent].textContent = row.state; }); return; }
       settingsAgentDrawn = drawn;
       var active = document.activeElement;
       var focusedAgent = active && active.getAttribute('data-settings-agent');
       settingsAgentList.textContent = '';
-      settingsAgentButtons = {};
+      settingsAgentButtons = {}; settingsAgentStates = {};
       data.rows.forEach(function (row) {
         var item = document.createElement('li'); item.className = 'settings-agent';
         var summary = document.createElement('div');
         var name = document.createElement('strong'); name.className = 'settings-agent-name'; name.textContent = row.name;
-        var state = document.createElement('span'); state.className = 'settings-agent-state'; state.textContent = row.state;
+        var state = settingsAgentStates[row.agent] = document.createElement('span'); state.className = 'settings-agent-state'; state.textContent = row.state;
         summary.appendChild(name); summary.appendChild(state); item.appendChild(summary);
         if (!isLan && (row.button === 'setup' || row.button === 'remove')) {
           var button = document.createElement('button'); button.type = 'button';
@@ -241,7 +243,7 @@ export const settingsScript = String.raw`
   function previewSettingsAgent(row) {
     if (settingsAgentPending) { settingsSay(w('settingsAgentsBusy'), true); return; }
     dropSettingsQuestion();
-    var choice = settingsAgentChoice = { agent: row.agent, button: row.button, row: JSON.stringify(row), place: settingsPlace() };
+    var choice = settingsAgentChoice = { agent: row.agent, button: row.button, row: agentRowKey(row), place: settingsPlace() };
     var asked = function (data) {
       if (settingsAgentChoice !== choice) return;
       if (!data.ok) { dropSettingsQuestion(); settingsSay(data.note || w('pressFailed'), true); return; }
