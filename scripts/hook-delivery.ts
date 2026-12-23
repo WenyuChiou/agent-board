@@ -4,7 +4,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, MAILBOX_LEASE_MS, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, STOP_WAIT_END_MS, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import type { PushResult } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
@@ -14,7 +14,7 @@ import type { Strings } from '../hooks/i18n.ts'
 import type { CodexMeta } from '../hooks/runs.ts'
 import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
 import type { GrokHoldCode } from '../hooks/hook-safety.ts'
-import { hookMailbox } from './board-messaging.ts'
+import { hookMailbox, STORE_SAVE_MS } from './board-messaging.ts'
 import { antigravityConversationMark, antigravityInputIsIn, antigravityLogHasQueuedInput, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta, readSessionTail } from './codex-history.ts'
 import { CODEX_APP_WAIT_MS } from './codex-app-wait.ts'
@@ -694,11 +694,14 @@ const questionState = (progress: string, session: string, readLocal: (file: stri
 const hasWaitingQuestion = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string, agent = 'antigravity'): boolean =>
   questionState(progress, session, readLocal, hash, agent) === true
 
-// The mailbox of one take by agy's turn-end hold, with `left` of the hook's time. No turn start waits on it, so its store claim
-// may take longer than a turn-start hook's 120 ms, keeping STOP_WAIT_END_MS to print the answer (#2128).
-const stopWaitMailbox = (messages: string, left: number): ReturnType<typeof hookMailbox> => {
+// Kept back to print an answer once it is saved.
+const STOP_WAIT_PRINT_MS = 250
+// The mailbox of one take by agy's turn-end hold, which may wait `left`. No turn start waits on it, so its store claim may take
+// longer than a turn-start hook's 120 ms, but only while the slowest save and the print still fit before the hook ends: an
+// answer saved and never printed would read Unsure (#2128).
+const stopWaitMailbox = (messages: string, left: number, hookDeadline: number): ReturnType<typeof hookMailbox> => {
   const wait = Math.min(1500, left)
-  return hookMailbox(messages, wait, undefined, Math.max(120, wait - STOP_WAIT_END_MS))
+  return hookMailbox(messages, wait, undefined, Math.max(120, Math.min(wait, hookDeadline - Date.now() - STORE_SAVE_MS - STOP_WAIT_PRINT_MS)))
 }
 
 // Route H (#1841): second sequential agy Stop handler (`StopWait`, 30 s budget).
@@ -797,7 +800,7 @@ export const deliverAntigravityStopWait = async (
   let immediateError: string | null = null
   const immediateAt = Date.now()
   try {
-    immediateBox = stopWaitMailbox(messages, hookDeadline - Date.now())
+    immediateBox = stopWaitMailbox(messages, hookDeadline - Date.now(), hookDeadline)
     immediate = await immediateBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
   } catch (error) {
     immediateError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
@@ -898,7 +901,7 @@ export const deliverAntigravityStopWait = async (
     let pollError: string | null = null
     const pollAt = Date.now()
     try {
-      pollBox = stopWaitMailbox(messages, left)
+      pollBox = stopWaitMailbox(messages, left, hookDeadline)
       polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
     } catch (error) {
       pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
