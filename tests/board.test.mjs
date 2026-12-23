@@ -4194,7 +4194,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       // Identify the shipped refresh callback, independently of its delay or motion timers.
       if (run.name === 'refresh') { scheduled = run; pollMs = delay }
       // A press that gets no answer sets its own timer (#1830); a test fires it by name.
-      if (run.name === 'actTimedOut') timedOut.push(run)
+      if (run.name === 'actTimedOut' || run.name === 'archiveTimedOut') timedOut.push(run)
       if (run.name === 'contextTimedOut' || run.name === 'searchTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
       if (run.name === 'expireUndo') undoDelays.push(delay)
@@ -15922,10 +15922,25 @@ test('Archive all is not shown when Stopped holds nothing it would take (#2682)'
   assert.equal(archiveAllOf(dom).hidden, true, 'the filter leaves out the only row it would take')
 })
 
+test('Archive all that got no answer in time can be pressed again, and that press sends its own request (#2682)', async () => {
+  const model = redesignModel(), posts = []
+  model.stopped = [stoppedRow('One', 'codex')]
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, post: request => { posts.push(request.path); return new Promise(() => {}) } })
+  openBoardView(dom, 'all', EN.pgStopped)
+  archiveAllOf(dom).click()
+  archiveAllOf(dom).click()
+  assert.equal(posts.length, 1, 'one request while the first is in flight')
+  dom.timePress()
+  await dom.flush()
+  assert.equal(pageCardResults(dom, 'stoppedAll')[0].textContent, EN.archiveNoAnswer(EN.pgStopped, EN.archiveAll))
+  archiveAllOf(dom).click()
+  assert.deepEqual(posts, ['/api/archive-stopped', '/api/archive-stopped'])
+})
+
 test('no answer to Archive all names the Stopped list and its own button, in every language (#2682)', async () => {
   for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-    assert.ok(s.archiveNoAnswer(s.pgStopped, s.archiveAll).includes(s.pgStopped), lang)
-    assert.ok(s.archiveNoAnswer(s.pgDone, s.archiveNow).includes(s.archiveNow), `${lang}: the button is named as it is written on the page`)
+    const said = s.archiveNoAnswer(s.pgStopped, s.archiveAll)
+    assert.ok(said.includes(s.pgStopped) && said.includes(s.archiveAll) && !said.includes(s.archiveNow), `${lang}: ${said}`)
     const html = await sourcePage(lang)
     assert.ok(html.includes(s.archiveAll), lang)
     assert.ok(!html.includes('tidy-bulk'), `${lang}: the old form is gone`)

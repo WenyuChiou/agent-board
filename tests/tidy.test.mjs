@@ -28,6 +28,8 @@ const [
   { sha256 },
   { withLocalLock },
   { blockId },
+  { linesOf, removeSpans, scanBlocks },
+  { applyUndo, recordBlocks },
 ] = await Promise.all([
   import('../hooks/board.ts'),
   import('../hooks/tidy.ts'),
@@ -38,6 +40,8 @@ const [
   import('../hooks/sha256.ts'),
   import('../scripts/local-lock.ts'),
   import('../hooks/inbox.ts'),
+  import('../hooks/blocks.ts'),
+  import('../hooks/undo.ts'),
 ])
 
 const BOARD_CLI = fileURLToPath(new URL('../scripts/board-cli.ts', import.meta.url))
@@ -1407,6 +1411,9 @@ test('Archive all leaves the session a question belongs to, whichever of its thr
   assert.deepEqual(left(text(full), { waiting: [card('f1')] }), ['Without id', 'Other agent'], 'the id of the block')
   assert.deepEqual(left(text(full), { waiting: [card('f1110001', { nativeSession: full })] }), ['Without id', 'Other agent'], 'the full id, beside the short name a card shows')
   for (const list of ['waiting', 'reminder', 'older', 'provisional']) assert.deepEqual(left(text(full), { [list]: [card(fnv, { isInbox: true })] }), ['Without id', 'Other agent'], `the id made from the full one, on a card under ${list}`)
+  // A block may carry the full id as its session and no resume=: the inbox names it by the id made from that one.
+  const long = text().replaceAll('session=f1 ', `session=${full} `).replaceAll('session=f1 -->', `session=${full} -->`)
+  assert.deepEqual(left(long, { older: [card(fnv, { isInbox: true })] }), ['Without id', 'Other agent'], 'the full id as the id of the block')
   assert.deepEqual(left(text(full), { waiting: [{ ...card('f1'), agent: 'grok' }] }), all, 'another agent with that id is another session')
   // An inbox question whose session no block names may be of any block of its agent that lacks the full id.
   assert.deepEqual(left(text(), { older: [card(fnv, { isInbox: true })] }), ['Other agent'])
@@ -1425,4 +1432,34 @@ test('the fingerprint of a block changes with its project and with every line of
   assert.match(printOf(text), /^[0-9a-f]{32}$/)
   assert.equal(printOf(text), printOf(`${text}\n### Another\n- [ ] x\n`))
   for (const [from, to] of [['## A', '## B'], ['apple', 'pear'], ['state=ended', 'state=waiting'], ['First step', 'First  step']]) assert.notEqual(printOf(text), printOf(text.replace(from, to)), from)
+})
+
+// A block may carry the full id as its session and no resume=, as one written by hand or by an older hook does.
+test('Undo of Archive all after another write is refused when the session is back, however its two blocks write its id (#2682)', () => {
+  const full = 'a1110001-2222-4333-8444-555566667777', other = 'a1110001-9999-4333-8444-555566667777'
+  const one = (title, session, resume, agent = 'claude') => `<!-- auto session=${session}${agent === '' ? '' : ` agent=${agent}`}${resume ? ` resume=${resume}` : ''} state=ended updated=${agoAt(HOUR)} -->\n### ${title}\n${OPEN}\n<!-- /auto session=${session} -->`
+  const undo = (left, back, there = []) => {
+    const before = `# Progress\n\n## A\n${[left, ...there].join('\n\n')}\n\n### Mine\n- [ ] Open\n`
+    const spans = scanBlocks(linesOf(before)).slice(0, 1), after = removeSpans(before, spans)
+    return applyUndo(after.replace('### Mine', `${back}\n\n### Mine`), recordBlocks(before, after, spans, { archiveEntries: [] }), false)
+  }
+  const isBack = {
+    'resume= after the full id as its session': [one('Left', full, '', ''), one('Back', 'a1110001', full)],
+    'the full id as its session after resume=': [one('Left', 'a1110001', full), one('Back', full, '', '')],
+    'the full id as its session after the short id alone': [one('Left', 'a1110001', '', 'codex'), one('Back', full, '', 'codex')],
+    'the short id alone after the full id as its session': [one('Left', full, '', 'codex'), one('Back', 'a1110001', '', 'codex')],
+    'the same full id under another short id': [one('Left', 'a1110001', full, 'codex'), one('Back', 'c3330009', full, 'codex')],
+  }
+  for (const [what, [left, back]] of Object.entries(isBack)) assert.deepEqual(undo(left, back), { ok: false, reason: 'changed' }, what)
+  const isAnother = {
+    'another AI': [one('Left', full, '', 'codex'), one('Back', 'c3330009', full, 'grok')],
+    'another full id with the same first eight characters': [one('Left', full, '', 'codex'), one('Back', other, '', 'codex')],
+  }
+  for (const [what, [left, back]] of Object.entries(isAnother)) {
+    const undone = undo(left, back)
+    assert.ok(undone.ok && undone.text.includes(left) && undone.text.includes(back), what)
+  }
+  // A copy that stood beside it before the press is no return: both are there again after Undo.
+  const copy = one('Copy', full, '', 'codex'), beside = undo(one('Left', 'a1110001', full, 'codex'), one('New', 'd4440001', '', 'codex'), [copy])
+  assert.ok(beside.ok && beside.text.includes('### Left') && beside.text.includes(copy), 'a copy from before the press')
 })

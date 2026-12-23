@@ -279,6 +279,9 @@ for (const width of [1280, 375]) {
       for (const title of [first, second]) await board.task(title).waitFor({ state: 'visible' })
       const back = readFileSync(progress, 'utf8')
       assert.ok(back.includes(first) && back.includes(second), back)
+      await archiveAll.click()
+      for (const title of [first, second]) await board.task(title).waitFor({ state: 'detached' })
+      await board.task(asks).waitFor({ state: 'visible' })
     })
   })
 }
@@ -334,8 +337,6 @@ test('an Archive all with no answer in time says so under the Stopped header and
     const said = board.main.locator('.shelf', { has: page.locator('[data-shelf="stopped"]') }).getByText('did not answer the archive in time', { exact: false })
     await said.waitFor({ state: 'visible', timeout: 10_000 })
     assert.match(await said.textContent(), /Archive all/)
-    // The button can be pressed again: a trial waits until it is enabled and presses nothing.
-    await archiveAll.click({ trial: true, timeout: 10_000 })
     assert.ok(readFileSync(progress, 'utf8').includes(first), 'the unanswered press archived the task')
     release()
     const undo = board.main.getByRole('button', { name: 'Undo', exact: true })

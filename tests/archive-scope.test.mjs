@@ -1671,7 +1671,7 @@ test('#2682: a project that is renamed while the press writes keeps its session 
   } finally { await board.close() }
 })
 
-test('#2682: a session that stopped an hour ago without an end line stays for its own Archive; one quiet for 13 hours goes', { timeout: 40_000 }, async () => {
+test('#2682: a session quiet for an hour that never said it ended stays for its own Archive; one quiet for 13 hours goes', { timeout: 40_000 }, async () => {
   const quiet = (session, title, at) => codexBlock(session, title, { state: 'working', at, resume: `${session}-2222-4333-8444-555566667777` })
   const board = await startBoard(`# Progress\n\n## alpha\n${quiet('a1110001', 'An hour ago', '2026-12-10T11:00:00Z')}\n${quiet('a1110002', 'Last night', '2026-12-09T23:00:00Z')}`)
   try {
@@ -1752,6 +1752,7 @@ test('#2682: a question that reaches the inbox while the press writes is on the 
     const pressed = await pressStopped(board, fps)
     assert.equal(pressed.status, 200, pressed.body)
     assert.ok(existsSync(reply.file), 'the reply came during the press')
+    assert.ok(!readFileSync(board.path, 'utf8').includes('### Goes'), 'the session left')
     assert.ok(JSON.stringify(await wholeModel(board)).includes('Blue or green?'))
   } finally { await board.close() }
 })
