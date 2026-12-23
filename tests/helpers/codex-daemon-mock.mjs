@@ -21,6 +21,7 @@
 //   away       a file: while it is there the daemon cannot be reached, and a proxy that starts ends at once, before its log line
 //   startDelay ms the answer to turn/start is held back on an idle thread, while the turn has begun and its notices (its start, its
 //              first user message, an approval it waits on) have gone out
+//   startHold  a file: while it is there, the answer to turn/start is held back on an idle thread, as with startDelay
 //   joinOnStart when true, the person's own turn starts just before the first turn/start is handled, so the call joins it
 //   joinLate   like joinOnStart, but that turn's notices (its start, its first user message) go out only after the answer
 //   readDelay  ms the answer to thread/read is held back (the thread's status is read when it is sent)
@@ -105,6 +106,8 @@ let stamp = carried?.stamp ?? 1
 let first = carried?.first ?? null
 // The thread/read answers held back while readHold is there.
 const reads = []
+// Answers to turn/start held back by startHold.
+const starts = []
 // The person's turn notices that beginLate holds until its file appears.
 let lateTell = null
 // Written whole and then renamed into place: a proxy killed in the middle of a write leaves the file before it. Only a changed state
@@ -346,6 +349,7 @@ const handle = (value, emit) => {
     first = own.params.item
     const answer = () => emit({ id: value.id, result: { turn: { id: 'turn-delivery' } } })
     if (config.startDelay) setTimeout(answer, config.startDelay)
+    else if (config.startHold && existsSync(config.startHold)) starts.push(answer)
     else answer()
     notice({ method: 'turn/started', params: { threadId, turn: { id: running } } })
     notice({ method: 'thread/status/changed', params: { threadId, status: { type: 'active' } } })
@@ -373,6 +377,7 @@ const watcher = setInterval(() => {
   if (config.closeFlag && existsSync(config.closeFlag)) { unlinkSync(config.closeFlag); emitNow({ method: 'thread/closed', params: { threadId: config.loaded[0] } }) }
   if (config.interruptFlag && existsSync(config.interruptFlag)) for (const stop of interrupts.splice(0)) stop()
   if (reads.length > 0 && !existsSync(config.readHold)) for (const answer of reads.splice(0)) answer()
+  if (starts.length > 0 && !existsSync(config.startHold)) for (const answer of starts.splice(0)) answer()
   if (lateTell && existsSync(config.beginLate)) { unlinkSync(config.beginLate); const tell = lateTell; lateTell = null; tell() }
   if (!running && config.beginFlag && existsSync(config.beginFlag)) { unlinkSync(config.beginFlag); begin(config.loaded[0]) }
   if (!running || !config.endFlag || !existsSync(config.endFlag)) return
