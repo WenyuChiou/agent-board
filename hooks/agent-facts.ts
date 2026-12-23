@@ -23,10 +23,11 @@ export const hookLine = /^(\S+) ([a-z][a-z-]*) (?:([A-Za-z][\w-]*) )??((?:HOOK_|
 export const waitEvents: readonly string[] = ['StopWait', 'StopHold', 'Deliver']
 export const isRecentHook = (now: number, at: string): boolean => Math.max(0, Math.floor(now - Date.parse(at))) <= 24 * 60 * 60 * 1000
 
-// The codes that say a report did not get to the board. Not here: recovery, hand-over and cleanup codes, and a dropped
-// queued event (PENDING_DROPPED_*), which is logged while a later report is being saved.
+// The codes that say a report did not get to the board. Not here: hand-over and cleanup codes, and a dropped queued event
+// (PENDING_DROPPED_*), which is logged while a later report is being saved. HOOK_RECOVERY_NEEDED is the only line of an event
+// that is still in the queue after the job its hook started: the board's lock was held, or its file could not be written.
 const unsaved = new Set(['REPORTER_FAILED', 'REPORTER_TIMEOUT', 'REPORTER_INTERRUPTED', 'REPORTER_QUEUE_FULL', 'REPORTER_UPGRADE_REQUIRED',
-  'HOOK_WORKER_UNAVAILABLE', 'INPUT_TIMEOUT', 'INPUT_TOO_LARGE', 'INCOMPLETE_INPUT', 'HOST_METADATA_FAILED'])
+  'HOOK_WORKER_UNAVAILABLE', 'INPUT_TIMEOUT', 'INPUT_TOO_LARGE', 'INCOMPLETE_INPUT', 'HOST_METADATA_FAILED', 'HOOK_RECOVERY_NEEDED'])
 // An event kept in the queue is saved later under the time its hook started, a little before its failure line.
 const QUEUED_GRACE_MS = 60_000
 
@@ -40,7 +41,7 @@ const unsavedReportAt = (log: string, agent: string, updated: number, now: numbe
     const [, time = '', , event = '', code = ''] = match
     if (waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time)) return []
     const at = Date.parse(time)
-    return at - updated > (own[index + 1]?.[4] === 'REPORTER_QUEUED' ? QUEUED_GRACE_MS : 0) ? [at] : []
+    return at - updated > (code === 'HOOK_RECOVERY_NEEDED' || own[index + 1]?.[4] === 'REPORTER_QUEUED' ? QUEUED_GRACE_MS : 0) ? [at] : []
   }).sort((a, b) => b - a)[0]
 }
 

@@ -53,9 +53,9 @@ test('only a failed save of a report, later than the newest block and recent, st
   const lines = block('cursor', 30)
   const kind = log => facts({ lines, log }).reports.kind
   for (const rest of ['cursor REPORTER_FAILED LOCK_BUSY', 'cursor REPORTER_FAILED', 'cursor turn REPORTER_TIMEOUT', 'cursor prompt INPUT_TIMEOUT', 'cursor REPORTER_QUEUE_FULL', 'cursor REPORTER_UPGRADE_REQUIRED']) assert.equal(kind(failed(10, rest)), 'stopped', rest)
-  // Wait, hold, hand-over and recovery lines, and lines that lose nothing.
+  // Wait, hold and hand-over lines, and lines that lose nothing.
   for (const rest of ['cursor StopWait REPORTER_TIMEOUT', 'cursor StopHold REPORTER_FAILED LOCK_BUSY', 'cursor Deliver REPORTER_FAILED',
-    'cursor HOOK_RECOVERY_NEEDED', 'cursor REPORTER_QUEUED', 'cursor CLEANUP_FAILED', 'cursor Stop PENDING_DROPPED_OVERDUE', 'cursor HOOK_WRITE_FAILED', 'codex REPORTER_FAILED LOCK_BUSY']) assert.equal(kind(failed(10, rest)), 'yes', rest)
+    'cursor REPORTER_QUEUED', 'cursor CLEANUP_FAILED', 'cursor Stop PENDING_DROPPED_OVERDUE', 'cursor HOOK_WRITE_FAILED', 'codex REPORTER_FAILED LOCK_BUSY']) assert.equal(kind(failed(10, rest)), 'yes', rest)
   assert.equal(kind(failed(40)), 'yes', 'earlier than the newest block')
   assert.equal(facts({ lines: [...lines, ...block('cursor', 1, 'b2c3d4e5')], log: failed(10) }).reports.kind, 'yes', 'the next saved report')
   assert.deepEqual(facts({ log: `${failed(20)}\n${failed(10)}\n${failed(15)}` }).reports, { kind: 'stopped', at: Date.parse(at(10)) }, 'no block at all: the newest failure is the one named')
@@ -67,6 +67,15 @@ test('a failed run whose event was kept in the queue stops an AI only well after
   const queued = minutes => `${failed(minutes)}\n${failed(minutes, 'cursor REPORTER_QUEUED')}`
   assert.equal(facts({ lines: block('cursor', 10.1), log: queued(10) }).reports.kind, 'yes')
   assert.equal(facts({ lines: block('cursor', 30), log: queued(10) }).reports.kind, 'stopped')
+})
+
+test('a report still in the queue after the hook tried again stops an AI, well after the last save only (#2684)', () => {
+  // While another program holds the board's lock, a hook queues its event with no failure line of its own; the job it starts
+  // writes this one line when the event is still in the queue at its end, up to about eight seconds later.
+  const left = minutes => failed(minutes, 'cursor HOOK_RECOVERY_NEEDED')
+  assert.equal(facts({ lines: block('cursor', 10.1), log: left(10) }).reports.kind, 'yes')
+  assert.deepEqual(facts({ lines: block('cursor', 30), log: left(10) }).reports, { kind: 'stopped', at: Date.parse(at(10)) })
+  assert.equal(facts({ lines: [...block('cursor', 30), ...block('cursor', 1, 'b2c3d4e5')], log: left(10) }).reports.kind, 'yes', 'the next saved report')
 })
 
 test('an open connection reads right away or soon, as its card does; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
