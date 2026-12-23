@@ -252,7 +252,10 @@ export const settingsScript = String.raw`
       settingsAskedAt = Date.now();
       // The keyboard goes to the question, never to a button of it, and only from where the press left it: a key meant for
       // something else confirms nothing.
-      if (settingsPlace() === choice.place) document.getElementById('settings-agent-ask').focus();
+      // What an earlier press said keeps the panel's lower edge: the question comes into sight above it.
+      var ask = document.getElementById('settings-agent-ask');
+      ask.style.scrollMarginBottom = settingsResult.offsetHeight + 'px';
+      if (settingsPlace() === choice.place) ask.focus();
     };
     call('/api/agents?agent=' + encodeURIComponent(row.agent) + '&action=' + row.button).then(asked, function () { asked({}); });
   }

@@ -652,7 +652,7 @@ const settingsDom =(isLan, answer, words = EN) => {
   const nodes = new Map()
   let active = null
   class Element {
-    constructor(tag, id) { this.tag = tag; this.attributes = {}; this.children = []; this.events = {}; this.hidden = false; this.disabled = false; if (id) { this.id = id; nodes.set(id, this) } }
+    constructor(tag, id) { this.tag = tag; this.attributes = {}; this.children = []; this.events = {}; this.style = {}; this.hidden = false; this.disabled = false; if (id) { this.id = id; nodes.set(id, this) } }
     set textContent(value) { this.text = String(value); this.children = [] }
     get textContent() { return (this.text || '') + this.children.map(child => child.textContent).join('') }
     appendChild(child) { child.parentNode = this; this.children.push(child); return child }

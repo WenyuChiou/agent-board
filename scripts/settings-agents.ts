@@ -169,6 +169,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const name = o.words().agentNames[agent] ?? agent
       const blocked = snapshot.inspected.get(agent)?.blocked
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message
+        : facts.reports.kind === 'stopped' ? o.words().factStoppedStep
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? facts.reports.kind === 'needsRepair' ? o.words().localSummary.connectRepair : o.words().settingsAgentConnector(name)
         : blocked !== undefined ? setupFailure(new Error(blocked), agent, o.words()).message
         : isSetUp && (agent === 'claude' || setUp.size === 1) ? refusal(agent) : undefined

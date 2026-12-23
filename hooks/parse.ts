@@ -160,6 +160,8 @@ export const autoOf = (raw: string): ProgressAuto | null => {
   const host = attrs.host
   // `origin=run` is the one value that means anything (#399); `parent` only matters beside it.
   const isRun = attrs.origin === 'run'
+  // Written by a Done press, whose own time is `updated`: the AI's last report before it (#2685).
+  const reported = Date.parse(attrs.reported ?? '')
   const replied = attrs.replied !== undefined
     ? Number.isFinite(Date.parse(attrs.replied))
       ? Date.parse(attrs.replied)
@@ -183,6 +185,7 @@ export const autoOf = (raw: string): ProgressAuto | null => {
     ...(isRun ? { isRun: true as const } : {}),
     ...(isRun && attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {}),
     ...(replied !== null && Number.isFinite(replied) ? { replied } : {}),
+    ...(reported <= updated ? { reported } : {}),
     ...(attrs.endedby === 'daemon' ? { isDaemonEnd: true as const } : {}),
     ...(attrs.source !== undefined && attrs.source !== '' ? { source: attrs.source } : {}),
   }
