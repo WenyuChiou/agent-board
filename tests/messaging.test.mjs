@@ -6797,6 +6797,21 @@ const codexStepped = (board, daemon, options = {}) => {
   const settle = async (count = 2) => { const first = reads(); await waitFor(async () => reads() >= first + count) }
   return { receiver, advance, settle, reads, now: () => clock, jump: to => { clock = to } }
 }
+// Until the first message is acknowledged, `step` moves the receiver's clock: once each time the stand-in has had another thread/read.
+// Every third time the stand-in first holds its answers to thread/read (`hold`, its readHold file) for 400 ms, a runner's pause of four
+// ticks: on the wall clock each such pause would start the receiver's wait again, and the first message would never come (#1639, #2708).
+const codexSteppedToAck = async (board, daemon, hold, step) => {
+  const reads = () => daemon.calls().filter(one => one.method === 'thread/read').length
+  let seen = reads(), steps = 0
+  await waitFor(async () => {
+    if ((await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged') return true
+    if (reads() > seen) {
+      seen = reads(); step(); steps += 1
+      if (steps % 3 === 0) { writeFileSync(hold, ''); await pause(400); unlinkSync(hold) }
+    }
+    return false
+  })
+}
 
 test('a Codex message is sent only to a thread the running daemon has loaded, with no shell', async () => fixture(async (board, dir) => {
   codexKnown(dir, codexThread, '99999999-2222-4333-8444-555555555555')
@@ -7061,20 +7076,28 @@ test('a refused turn/interrupt is asked again while the turn still waits, three 
 }))
 
 test('a second message to a thread the Codex receiver has just left waits out the unload delay its own leave began, and is not started once the person has quit (#318)', () => codexFixture(async (board, dir) => {
-  const person = join(dir, 'person')
+  const person = join(dir, 'person'), hold = join(dir, 'read-hold')
   writeFileSync(person, '')
   // The stand-in keeps the thread listed 1.5 s after the receiver's leave and the turn's end, longer than a board poll (half a second
   // here): a receiver that read that listing as a person would take the second message and start it.
-  const daemon = codexDaemon(dir, { person, unloadDelay: 1500 })
-  const receiver = codexReceiver(board, daemon, { unloadMs: 2500 })
+  const daemon = codexDaemon(dir, { person, unloadDelay: 1500, readHold: hold })
+  // The receiver reads the time on a clock this test moves by hand, 1 s a step, so that the wait before the first message does not
+  // need a runner that never pauses (#2708). After the leave it moves once, to just short of the whole delay: a receiver that waited
+  // less, or counted from before its leave, would start, and one that waits it out never does, however slowly the thread unloads.
+  let clock = 0
+  const receiver = codexReceiver(board, daemon, { unloadMs: 2500, now: () => clock, watchTickMs: 10_000 })
   try {
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
-    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    await codexSteppedToAck(board, daemon, hold, () => { clock += 1000 })
     await waitFor(async () => codexMethods(daemon).includes('thread/unsubscribe'))
     // The person quits right after the receiver left, and a second message comes.
     unlinkSync(person)
     assert.equal(await codexSend(board, connection, 'AB-CX-002'), 200)
+    const reads = () => daemon.calls().filter(one => one.method === 'thread/read').length
+    const seen = reads()
+    await waitFor(async () => reads() >= seen + 2)
+    clock += 2400
     // The daemon unloads the thread once its delay has passed, and the receiver lets the connection go.
     await waitFor(async () => !(await board.call('/api/board')).body.messaging.connections.some(one => one.id === connection.id))
     assert.deepEqual([codexStarts(daemon), (await codexMessage(board, 'AB-CX-002')).status], [1, 'queued'])
@@ -7198,22 +7221,11 @@ test('a Codex thread the receiver was dropped from while it could not leave it i
   // connection is real time against the stand-in's real 5 s: the gap rule only ever starts a wait again, so its 20 s there can
   // only bring a wrong start sooner, never hide one.
   let clock = 0, since = null
-  const reads = () => daemon.calls().filter(one => one.method === 'thread/read').length
   const receiver = codexReceiver(board, daemon, { unloadMs: 6000, leaveMs: 2000, now: () => since === null ? clock : clock + performance.now() - since, watchTickMs: 10_000 })
   try {
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
-    // Every third step the stand-in holds the answers to thread/read for 400 ms, a runner's pause of four ticks: on the wall
-    // clock each such pause would start the wait again, and the first message would never come.
-    let seen = reads(), steps = 0
-    await waitFor(async () => {
-      if ((await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged') return true
-      if (reads() > seen) {
-        seen = reads(); clock += 1000; steps += 1
-        if (steps % 3 === 0) { writeFileSync(hold, ''); await pause(400); unlinkSync(hold) }
-      }
-      return false
-    })
+    await codexSteppedToAck(board, daemon, hold, () => { clock += 1000 })
     since = performance.now()
     const acknowledged = Date.now()
     // The person quits, and another connection registers for the session: the receiver's board connection ends while it is
