@@ -1,5 +1,5 @@
 import type { Strings } from './i18n'
-import { messageStatus } from './message-status'
+import { isOpenChatChecked, messageStatus } from './message-status'
 import type { MessageStatus, StatusMessage } from './message-status'
 import { address, agentOf, isEndedUncertain } from './messaging'
 import type { Message } from './messaging'
@@ -27,6 +27,7 @@ const isBackgroundTurn = (one: Turned): boolean => one.isAfterAppQuit === true |
 export const isAppTurnRunning = (one: Turned, now: number): boolean =>
   isBackgroundTurn(one) && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
   && one.claimed > 0 && one.awaitsStart !== true && one.holdUntil !== undefined && one.holdUntil > now
+  && isOpenChatChecked(one, now)
 export const viewedStatus = (one: Turned, now: number): Message['status'] =>
   isAppTurnRunning(one, now) ? 'accepted' : one.status
 
