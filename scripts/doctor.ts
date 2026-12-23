@@ -13,7 +13,7 @@ import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
 type ReadTrust = (deadline: number) => Promise<boolean | 'unknown'>
-type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown' }
+type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }
 export type Context = {
   home: string; data: string; progress: string; claude: string; now: number; words: Strings
   // readLinked: like read, but a link to a regular file is followed (a dotfiles-managed Claude Code file).
@@ -217,9 +217,9 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
         }
         if (text === null && !connected.includes(agent)) continue
         // Setup reads every agent's record, so it names a record it refuses before the files list below is looked at.
-        const { installed, hermesTrust } = await c.setup(agent, text === null)
+        const { installed, hermesTrust, codexTrust } = await c.setup(agent, text === null)
         if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
-        const trust = agent === 'codex' && installed ? await readTrust(c.trust, c.trustMs) : hermesTrust
+        const trust = agent === 'codex' && installed ? codexTrust === true || await readTrust(c.trust, c.trustMs) : hermesTrust
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
         const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
@@ -523,7 +523,9 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
     const problems = group.filter(check => check.status === 'finding' || check.status === 'unavailable')
     if (problems.length === 0) {
       const details = plainDetails(key, group, s)
-      return `${group.length > 0 && group.every(check => check.status === 'not-checked') ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
+      // An agent doctor could not tell about is not OK (#2396); Claude's open part beside one that is OK keeps the word.
+      const isUnsure = group.length > 0 && group.every(check => check.status === 'not-checked') || key === 'setup' && group.some(check => setupUnknown(s, check).length > 0)
+      return `${isUnsure ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
     }
     const found = plainProblems(problems, s, now)
     const unknown = key === 'setup' ? group.flatMap(check => setupUnknown(s, check)) : []

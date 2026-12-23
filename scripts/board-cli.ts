@@ -4698,7 +4698,7 @@ const doctor = async (): Promise<void> => {
       return connector.disabled ? [] : (connector.setup?.agents ?? []).filter(agent => agent.hook === 'configured').map(agent => agent.agent)
     },
     setup: async (agent, isConnector) => {
-      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown' } | undefined
+      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' } | undefined
       await runCodexLocal([...setupArgs, '--agent', agent], path, s, undefined, {
         output: () => { throw new Error() },
         inspectSetup: value => { result = value },

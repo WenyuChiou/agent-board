@@ -56,10 +56,13 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     if (result === undefined) throw new Error('UNKNOWN')
     return result as AgentPlan
   }
+  // The command the guide gives, when it finds this install by itself; with folders of its own, the board's script and each folder.
+  const isUsualPlace = data === join(homedir(), '.agent-board') && !['--home', '--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir'].some(name => flag(name) !== undefined)
   const terminalRemoval = (agent: string): string => agent === 'claude'
     ? 'claude plugin uninstall agent-board@agent-board --scope user'
+    : isUsualPlace ? `npx @wenyuchiou/agent-board remove --agent ${agent}`
     : `${boardRun(o.script)} ${['--codex-remove', ...context.filter(arg => arg !== '--json'), '--agent', agent, '--apply'].map(value => /^[\w./:@=-]+$/.test(value) ? value : process.platform === 'win32' ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`).join(' ')}`
-  const refusal = (agent: string): string => o.words().settingsAgentCloseFirst(terminalRemoval(agent))
+  const refusal = (agent: string): string => o.words().settingsAgentCloseFirst(o.words().agentNames[agent] ?? agent, terminalRemoval(agent))
   const identity = (file: string): string => {
     let path = resolve(file)
     try { path = realpathSync(path) } catch {}
@@ -135,7 +138,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     return agents.map(agent => {
       const isSetUp = agent === 'claude' || setUp.has(agent)
       const state = settingsAgentState(isSetUp, onBoard.has(agent), agent === 'codex' && hooksTrusted === false, snapshot.found.has(agent), o.words())
-      if (isSetUp && agent === 'codex' && hooksTrusted === 'unknown') state.state = o.words().localSummary.trustUnknown
+      if (isSetUp && agent === 'codex' && hooksTrusted === 'unknown') state.state = o.words().settingsAgentApprovalUnknown
       const name = o.words().agentNames[agent] ?? agent
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? o.words().settingsAgentConnector(name)

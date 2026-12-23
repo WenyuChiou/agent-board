@@ -739,7 +739,7 @@ const filesByFolder = (mode: string, agent: string): boolean => mode === '--code
 
 // `planInput` is a plan the --plan-event step already turned into a report's input: the report then
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
-export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: { installed: boolean | null; hermesTrust?: boolean | 'unknown' }) => void; inspectTrust?: boolean; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
+export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: { installed: boolean | null; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }) => void; inspectTrust?: boolean; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
@@ -2741,7 +2741,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (local?.inspectSetup !== undefined) {
       const connector = local.connector
       if (connector === undefined) {
-        local.inspectSetup({ installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : {}) })
+        local.inspectSetup({ installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : installed && agent === 'codex' ? { codexTrust: recordedTrust() } : {}) })
       } else {
         const connectedPath = (agent === 'hermes' ? connector.hermesProgress : undefined) ?? connector.connectedProgress ?? progress
         const ctx = connectorContext(connectedPath, connector.codexCommands?.[configs.codex!])
@@ -2795,7 +2795,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (host) {
       hooksTrusted = host.hooks.every(hook => hook.trust === 'trusted')
     } else if (installed && agent === 'codex') {
-      hooksTrusted = isInspectOnly ? codexTrustFromToml(readLocal(configToml) ?? '') : inspectCodexConfigToml(configToml)
+      // Settings starts no Codex: the approval setup recorded says yes, and config.toml alone at most no (#2611).
+      hooksTrusted = !isInspectOnly ? inspectCodexConfigToml(configToml) : recordedTrust() === true || codexTrustFromToml(readLocal(configToml) ?? '')
     }
     // /progress connect may have hooked the host instead, or left only its skill (#285).
     // Exact Hermes attribution needs the connection's actual data path even in this read-only check.
