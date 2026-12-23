@@ -49,12 +49,13 @@ const modelOf = s => serveModel(buildView(parseProgress(source()), [], null, NOW
   now: NOW, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [],
 })
 
-const open = async (browser, lang, options) => {
+const open = async (browser, lang, options, change = () => undefined) => {
   const s = STRINGS[lang]
   const context = await browser.newContext({ reducedMotion: 'reduce', ...options })
   const page = await context.newPage()
   const model = modelOf(s)
   for (const ask of model.asks) ask.send = 'send'
+  change(model, s)
   await page.route('**/*', async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/api/board') await route.fulfill({ json: { model } })
@@ -157,6 +158,40 @@ test('at 375 px a row is 44 px or more, its step is cut first and project and AI
         assert.ok(row.step && row.step.width >= 24, `${lang} ${row.title}: the step is still there, ${row.step?.width}`)
       }
       for (const card of seen.cards) for (const button of card.buttons) assert.ok(button.height >= 44 && button.left >= card.box.left && button.right <= card.box.right + 0.5, `${lang} ${button.words}`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('the words that warn are never cut on a closed row: the project and the step give way, or the words take a line of their own (#2722)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const width of [375, 800, 900, 1440]) {
+      const { page, context, s } = await open(browser, lang, { viewport: { width, height: 900 } }, (model, words) => {
+        const row = title => model.groups.flatMap(group => group.rows).find(one => (one.title || one.task) === title)
+        Object.assign(row('Retry a failed load'), { rowState: 'unsure', when: words.hoursAgo(2) })
+        Object.assign(row('Tidy the billing export'), { status: words.answeredWaiting })
+        Object.assign(row('Draw the rainfall error chart'), { stuck: true })
+      })
+      for (const [title, words] of [['Retry a failed load', s.rowUnsure(s.hoursAgo(2))], ['Tidy the billing export', s.answeredWaiting], ['Draw the rainfall error chart', s.pgStuck]]) {
+        const where = `${lang} ${width} ${title}`
+        const seen = await page.locator('#board li.row').filter({ hasText: title }).evaluate(row => {
+          const status = row.querySelector('.st'), name = row.querySelector('.r-ai'), project = row.querySelector('.r-proj')
+          const box = node => node.getBoundingClientRect()
+          return {
+            words: status.textContent, title: status.title, isWhole: status.scrollWidth <= status.clientWidth + 1 && status.scrollHeight <= status.clientHeight + 1,
+            isInside: box(status).right <= box(row).right && box(status).top >= box(row.querySelector('.r-title')).bottom - 1,
+            isFirst: box(status).top < box(name).top - 1 || box(status).right <= box(project).left + 1,
+            isNameWhole: name.scrollWidth <= name.clientWidth + 1 && box(name).right <= box(row).right, projectWidth: box(project).width,
+          }
+        })
+        assert.equal(seen.words, words, where)
+        assert.equal(seen.title, words, where)
+        assert.ok(seen.isWhole && seen.isInside, `${where}: the words are whole, ${JSON.stringify(seen)}`)
+        assert.ok(seen.isFirst, `${where}: and come first, ${JSON.stringify(seen)}`)
+        assert.ok(seen.isNameWhole && seen.projectWidth >= 24, `${where}: the AI name is whole and the project is there, ${JSON.stringify(seen)}`)
+      }
+      if (process.env.AB_SHOW) await page.screenshot({ path: `${process.env.AB_SHOW}/warn-${lang}-${width}.png` })
       await context.close()
     }
   } finally { await browser.close() }

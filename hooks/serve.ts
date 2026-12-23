@@ -1679,7 +1679,7 @@ div.row-btn{cursor:default}
 .r-meta>span{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .r-meta>span+span::before{content:" · ";white-space:pre}
 .r-meta>.r-ai{flex:none}
-.r-meta>.st{flex-shrink:100;min-width:4em;color:var(--ink)}
+.r-meta>.st{flex:none;max-width:100%;color:var(--ink)}
 .r-meta>.st.t-quiet{color:var(--muted)}
 .r-meta>.r-proj{max-width:24ch}
 .r-meta>.r-step{flex-shrink:10000;min-width:6ch}
@@ -1944,6 +1944,12 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   #board>:not(.gone)~:not(.gone){margin-top:var(--s4)}
   .pfoot{padding-top:var(--s3)}
   #tidy-bulk:not([open]){display:none}
+}
+/* A warning is a sentence: beside a list this narrow it has a line of its own, above the project, the AI and the step. */
+@media (max-width:899px){
+  .r-warned{flex-direction:column}
+  .r-warned>.st{white-space:normal}
+  .r-warned>.r-meta::before{content:none}
 }
 @media (max-width:640px){
   .col{padding-left:max(var(--s3),env(safe-area-inset-left,0px));padding-right:max(var(--s3),env(safe-area-inset-right,0px))}
@@ -4326,10 +4332,13 @@ const PAGE_SCRIPT = String.raw`
     var stepNode = detail ? el('span', 'r-step', detail) : null;
     if (stepNode && rawDetail) stepNode.setAttribute('title', rawDetail);
     var statusNode = status ? el('span', 'st' + (isUnsureRow ? ' t-quiet' : ''), status) : null;
+    if (statusNode) statusNode.setAttribute('title', status);
     var projectNode = project ? el('span', 'r-proj', project) : null;
     var sameNode = sameTitle ? el('span', 'r-ctx', sameTitle) : null;
     var aiWord = aiName(ref);
-    var meta = add(el('span', 'r-meta'), statusNode, projectNode, aiWord ? el('span', 'r-ai', aiWord) : null, stepNode, sameNode);
+    var isWarned = isAnsweredWaiting || isUnsureRow;
+    var facts = add(el('span', 'r-meta'), isWarned ? null : statusNode, projectNode, aiWord ? el('span', 'r-ai', aiWord) : null, stepNode, sameNode);
+    var meta = isWarned ? add(el('span', 'r-meta r-warned'), statusNode, facts.firstChild ? facts : null) : facts;
     var titleNode = el('span', 'r-title', title);
     titleNode.setAttribute('title', titleFull || title);
     var li = el('li', 'row' + (isOpen && isExpandable ? ' open' : ''));
