@@ -340,8 +340,9 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
 })
 
 test('events of two AIs left in one queue show on both rows, and another board\'s event on none (#2684)', { timeout: 25_000 }, async () => {
-  const f = fixture()
-  for (const agent of ['cursor', 'muse', 'opencode', 'grok']) f.setup('--agent', agent, '--apply')
+  const f = fixture(true)
+  // Set up by the board's own file, as the page does: its hooks hold that file, which has the synthetic network address here.
+  for (const agent of ['cursor', 'muse', 'opencode', 'grok']) f.local('--codex-setup', '--agent', agent, '--apply')
   const pending = join(f.data, 'pending'), at = Date.now() - 10 * 60_000
   mkdirSync(pending)
   const queue = (index, entry, ending = '.json') => writeFileSync(join(pending, `${String(at + index).padStart(15, '0')}-synthetic-${index}${ending}`), JSON.stringify(entry))
@@ -358,8 +359,12 @@ test('events of two AIs left in one queue show on both rows, and another board\'
     const { rows } = (await board.call('GET', '/api/agents')).json()
     const kinds = Object.fromEntries(['cursor', 'muse', 'opencode', 'grok'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
     assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet', grok: 'notYet' })
-    // The row says what the person does about it (#2685).
-    assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => rows.find(row => row.agent === agent).note), [EN.factStoppedStep, EN.factStoppedStep, undefined, undefined])
+    // The row says what the person does about it, on the network page too (#2685).
+    const notes = shown => ['cursor', 'muse', 'opencode', 'grok'].map(agent => shown.find(row => row.agent === agent).note)
+    const step = 'Send it a message: its next report brings its card up to date.'
+    assert.deepEqual(notes(rows), [step, step, undefined, undefined])
+    const phone = new URL((await board.call('POST', '/api/lan', { address: '192.168.42.2' })).json().url)
+    assert.deepEqual(notes((await transport(phone, 'GET', '/api/agents')).json().rows), [step, step, undefined, undefined])
   } finally { await board.close() }
   const { checks } = JSON.parse(spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }).stdout)
   assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet', 'notYet'], 'doctor says the same')
@@ -799,12 +804,13 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
     assert.ok(html.includes(words.settingsAgents))
     const dom = settingsDom(true, () => ({ ok: true, rows: [
       { agent: 'cursor', name: 'Cursor', state: words.settingsAgentNotSetUp, button: 'setup' },
-      { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove' },
+      { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove', note: words.factStoppedStep },
     ] }), words)
     dom.node('settings-toggle').click()
     await dom.settle()
     assert.equal(dom.node('settings-agent-list').children.length, 2)
     assert.equal(dom.node('settings-agent-list').querySelectorAll('button').length, 0)
+    assert.deepEqual(dom.node('settings-agent-list').querySelectorAll('p').map(note => note.textContent), [words.factStoppedStep])
   }
   assert.match(settingsCss, /min-width:48px;min-height:48px;max-width:100%/)
   assert.match(settingsCss, /grid-template-columns:minmax\(0,1fr\) auto/)

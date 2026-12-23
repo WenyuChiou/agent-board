@@ -167,15 +167,16 @@ test("Set up on the empty board goes to that AI's question in Settings, and the 
 test('a Set up press in Settings shows its question whole, with both buttons, also below what the press before it said (#2685)', { timeout: 60_000 }, async () => {
   const found = ['codex', 'cursor', 'opencode', 'grok', 'muse', 'hermes', 'openclaw', 'antigravity', 'deepseek']
   for (const viewport of [{ width: 1280, height: 720 }, { width: 1280, height: 520 }, { width: 375, height: 667 }]) {
-    await opened({ found }, async ({ page, s, press, inSettings, question, confirm, settings, said }) => {
+    await opened({ agents: found, found }, async ({ page, s, press, inSettings, question, confirm, settings, said }) => {
       const buttons = [confirm, settings.getByRole('button', { name: s.settingsAgentCancel })]
+      const words = settings.locator('#settings-agent-question')
       const whole = async when => {
-        for (const button of buttons) {
-          const seen = await button.evaluate(node => {
+        for (const part of [words, ...buttons]) {
+          const seen = await part.evaluate(node => {
             const { left, right, top, bottom } = node.getBoundingClientRect()
             return [[left + 4, top + 2], [right - 4, bottom - 2]].map(([x, y]) => node.contains(document.elementFromPoint(x, y)))
           })
-          assert.deepEqual(seen, [true, true], `${await button.innerText()}, ${when}, at ${viewport.width}x${viewport.height}`)
+          assert.deepEqual(seen, [true, true], `${await part.innerText()}, ${when}, at ${viewport.width}x${viewport.height}`)
         }
       }
       await page.setViewportSize(viewport)

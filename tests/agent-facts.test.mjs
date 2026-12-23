@@ -96,14 +96,21 @@ test('a card with no readable time is no report (#2684)', () => {
 test('a person who presses Done on a stopped task is no report of its AI: the line keeps the time of the last one, and a report that was not saved is still named (#2685)', () => {
   const text = ['# Progress', '', '## Synthetic', '', ...block('cursor', 90), ''].join('\n').replace('state=working', 'state=ended')
   const task = parseProgress(text)[0].tasks[0]
-  const pressed = confirmTask(text, { project: 'Synthetic', title: task.title, line: task.line, session: task.auto.session, expected: confirmKey('Synthetic', task, 1) }, now, EN)
-  const lines = pressed.text.split('\n')
+  const press = when => confirmTask(text, { project: 'Synthetic', title: task.title, line: task.line, session: task.auto.session, expected: confirmKey('Synthetic', task, 1) }, when, EN).text.split('\n')
+  const lines = press(now)
   // The card's own time moves on: it says when the card last changed, and Finished and the archive count from it.
   assert.deepEqual(scanBlocks(lines).map(one => [one.state, one.updated]), [['done', now]])
   assert.deepEqual(facts({ lines }).reports, { kind: 'yes', at: Date.parse(at(90)) })
   assert.deepEqual(facts({ lines, log: failed(30) }).reports, { kind: 'stopped', at: Date.parse(at(30)) })
-  // Not a time, or one later than the press: the card's own time stands.
-  for (const wrong of ['soon', new Date(now + 60_000).toISOString()]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
+  // An agent that goes on by hand changes the state and the time and leaves the rest of the marker (AGENTS.md): its report counts.
+  for (const state of ['working', 'done']) {
+    const resumed = press(now - 30 * 60_000).map(line => line.replace('state=done', `state=${state}`).replace(/updated=\S+/, `updated=${at(5)}`))
+    assert.ok(resumed.some(line => line.includes('reported=')))
+    assert.deepEqual(facts({ lines: resumed, log: failed(20) }).reports, { kind: 'yes', at: Date.parse(at(5)) }, state)
+  }
+  // Not two times, one that is no full timestamp, or one later than the press: the card's own time stands.
+  const end = `/${new Date(now).toISOString()}`
+  for (const wrong of ['soon', '1', at(90), `1${end}`, `soon${end}`, `${new Date(now + 60_000).toISOString()}${end}`]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
 })
 
 test('an open connection reads right away, soon or once its app is quit, as its card does; else at the next turn where its mailbox waits for one; else while a session is open; else only by pasting (#2684)', () => {
