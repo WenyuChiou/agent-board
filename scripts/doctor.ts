@@ -4,6 +4,7 @@ import { isSharedLockAging, isSharedLockHalfWritten, isSharedLockStuck, LOCAL_LO
 import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
 import { isQuestionProof, isTornLedger, questionProofOf, questionsPath } from '../hooks/questions'
+import { pause } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
@@ -113,6 +114,16 @@ export const lockState = (c: Pick<Context, 'fs' | 'now' | 'owner'>, file: string
   return { exists: true as const, readable: record.isReadable || pid !== undefined && record.pid !== undefined, owner, ageMs: age(c.now, stamp) }
 }
 
+// A writer creates its lock and fills it in a few system calls later. A young lock with no owner in it is read again for up to
+// 200 ms, so a lock that is only being taken is not reported as one its writer left half-written (#2673).
+export const settledLockState = (...args: Parameters<typeof lockState>): ReturnType<typeof lockState> => {
+  for (let tries = 0; ; tries += 1) {
+    const state = lockState(...args)
+    if (tries === 10 || !state.exists || !isSharedLockHalfWritten(state.owner, state.ageMs)) return state
+    pause(20)
+  }
+}
+
 export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Check[]> => {
   const { fs, progress, now, words: { doctor: d } } = c
   const checks: Check[] = []
@@ -130,7 +141,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const lock = sharedLock(progress)
   const gate = `${lock}.recover`
   await group('lock', add => {
-    const state = lockState(c, lock)
+    const state = settledLockState(c, lock)
     if (!state.exists) { add(state); return }
     const detail = `${d.owners[state.owner]}, ${state.ageMs} ms`
     if (state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE', detail)

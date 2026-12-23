@@ -35,7 +35,7 @@ const isVanishing = (error: unknown): boolean => process.platform === 'win32' &&
 // (each after a pause of at most 10 ms) must show the refusal repeating before it is reported as a refusal.
 const DENIED_RETRIES = 5
 
-const pause = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
+export const pause = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
 // Until its record is in, a new lock is an empty file, which another program may take back once it is old enough: this one
 // may have been stopped that long. A stat only, so no other program that has the file open can make it fail.
