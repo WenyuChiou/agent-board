@@ -50,6 +50,10 @@ const isStillAt = (file: string, own: { dev: bigint; ino: bigint }): boolean => 
   }
 }
 
+const hasRecord = (file: string, text: string): boolean => {
+  try { return readFileSync(file, 'utf8') === text } catch { return false }
+}
+
 const newRecord = (): string => JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex') })
 
 // The record is written to a file of its own, and a hard link then gives that file the lock's name, which fails when the
@@ -68,8 +72,9 @@ const claimWhole = (file: string, busy?: (code: string) => void): Claim | null |
       identity = fstatSync(fd)
     } finally { closeSync(fd) }
     try { linkSync(own, file) } catch (error) {
-      // A network disk can lose the answer to a link it made: the lock is then this very file, and this program has it.
-      if (!isStillAt(file, lstatSync(own, { bigint: true }))) throw error
+      // A network disk can lose the answer to a link it made: this program then has the lock. Its own random record in it is
+      // the only proof, the one a release goes by too: a second name or a file number used again can be another program's.
+      if (!isStillAt(file, lstatSync(own, { bigint: true })) || !hasRecord(file, text)) throw error
     }
     return { fd: null, text, device: identity.dev, inode: identity.ino }
   } catch (error) {
