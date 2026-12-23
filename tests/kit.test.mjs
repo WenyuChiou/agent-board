@@ -23,7 +23,7 @@ import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
 import { companionsOf } from './kit/open-time.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
-import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw } from './kit/page-measure.mjs'
+import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw, withBarePage } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -217,6 +217,31 @@ describe('life-cycle kit', { concurrency: true }, () => {
     const times = { origin: 1000, asked: 12.4, answered: 20.6, dataAsked: 31 }
     assert.equal(pageTimes(times, 900), 'page asked at 112 and answered at 121; data asked at 131 and answered at ?')
     assert.equal(pageTimes(undefined, 900), 'page asked at ? and answered at ?; data asked at ? and answered at ?')
+  })
+
+  // Each page's data comes 1,500 ms late in turn: a slow first page is told and not counted, a slow page of our own is.
+  test("a page opened first in the measuring browser takes its wait out of the next page's draw, and that page's own wait stays in (#2531)", async () => {
+    const slowPage = async fn => {
+      const server = createServer((request, answer) => {
+        const isData = request.url === '/api/board'
+        const end = () => answer.end(isData ? 'late' : '<!doctype html><title>late</title><div id="board"></div><script>fetch("/api/board").then(one => one.text()).then(text => { document.getElementById("board").append(document.createElement("p")) })</script>')
+        answer.setHeader('content-type', isData ? 'text/plain' : 'text/html')
+        if (isData) setTimeout(end, 1500)
+        else end()
+      })
+      try {
+        await new Promise((done, failed) => { server.once('error', failed); server.listen(0, '127.0.0.1', done) })
+        return await fn(`http://127.0.0.1:${server.address().port}/`)
+      } finally { server.closeAllConnections(); await new Promise(done => server.close(done)) }
+    }
+    const options = { limitMs: 60_000, pollMs: 20 }
+    const { late, quick } = await slowPage(slow => withBarePage(async bare => ({
+      late: await readInBrowser(slow, { ...options, first: bare }), quick: await readInBrowser(bare, { ...options, first: slow }),
+    })))
+    assert.ok(late.firstDrawnMs >= 1500, `the slow page drew after ${late.firstDrawnMs} ms`)
+    assert.ok(quick.firstPage.firstDrawnMs >= 1500 && quick.firstDrawnMs < 1500, `after a slow first page (${quick.firstPage.firstDrawnMs} ms) the quick one drew after ${quick.firstDrawnMs} ms`)
+    // Each read is of its own page, not of the one that was there before it.
+    assert.equal(quick.visibleChars > late.visibleChars, true)
   })
 
   test('only a browser that never started or connected is a start failure', async () => {
