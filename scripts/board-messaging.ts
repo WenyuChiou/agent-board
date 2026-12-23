@@ -12,7 +12,7 @@ import { STALE_MS } from '../hooks/parse'
 import { isClaimRef, isTurnNumber, parseMessageStore, queuedMessagingOf, shownMessages, storedMessageState } from '../hooks/queued-store'
 import { isTimeout, privateFolder, takePrivateFolderHandoff } from './private-folder'
 import { workspaceDigest } from './folder-identity'
-import { claimMessageStore, patiently } from './message-store-claim'
+import { CLAIM_RETRY_MS, claimMessageStore, patiently } from './message-store-claim'
 import { readSettings } from './settings-file'
 import type { MessageStoreClaim } from './message-store-claim'
 import { createCodexAppWait } from './codex-app-wait'
@@ -132,6 +132,9 @@ type Live = Connection & { secret: string; keepsQueued?: boolean; marksStart?: b
 // On Windows a virus scanner or indexer can hold a file just written, and a rename onto it then
 // fails for a moment. A short wait clears it, so the store is called busy only if it stays busy.
 const RENAME_WAITS_MS = [10, 25, 50, 100]
+// The longest a hook that holds the store's claim still waits to save and let go, when Windows holds each file: its claim is
+// read twice and removed once, and the store is placed once.
+export const STORE_SAVE_MS = 3 * CLAIM_RETRY_MS + RENAME_WAITS_MS.reduce((sum, wait) => sum + wait, 0)
 // The question ledger's temp file is flushed to disk before it is placed, so a power loss cannot leave an empty or partial file
 // under the ledger's name (#2628). A flush that fails throws, and the caller's placing never runs: the old ledger stays. The open
 // waits out the same short holds the rename does (a scanner on Windows), so the ledger is called busy only if it stays busy.
@@ -1179,7 +1182,8 @@ export const workerTurnMark = (handed: string | undefined, directory: string, ag
   } catch { return undefined }
 }
 // A turn-start hook has little time, so its waits are short (150 ms for the board, 120 ms for the store). An
-// in-process receiver that has seconds to spare may pass longer ones, so a busy board or store is waited for.
+// in-process receiver that has seconds to spare may pass longer ones, so a busy board or store is waited for, and agy's
+// turn-end hold passes a longer store wait (stopWaitMailbox in scripts/hook-delivery.ts).
 export const hookMailbox = (directory: string, budget: number, boardWait = 150, storeWait = 120) => {
   const deadline = Date.now() + budget
   const access = mailboxAccess(directory, Math.min(boardWait, budget), Math.min(storeWait, budget))

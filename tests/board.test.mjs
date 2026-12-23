@@ -13811,58 +13811,66 @@ test('More opens and closes by keyboard and keeps its state across a refresh', a
   assert.equal(offlineMore.getAttribute('aria-expanded'), 'true')
 })
 
-test('official agent marks retain their source viewport on every board surface', async () => {
+// Each drawing's outlines in order, as its source has them, and its colours. Seven are the badges of
+// github.com/WenyuChiou/reply-like-me (assets/agents); hooks/agent-icons.ts names the source of the others.
+const AGENT_DRAWINGS = {
+  'claude-code': { tile: '#D97757', isEvenOdd: true, outlines: '02f35c1348fb49b088ec071ee2055ca525fac9f46469c9c0059c69aa7049b4e7', colours: ['white'] },
+  codex: { tile: '#FFFFFF', viewBox: '2 2 20 20', outlines: '3464d2c5713c54bf8da1e1c87b239497787ddc5474249d7707b2b428db04e43c', colours: ['#B1A7FF', '#7A9DFF', '#3941FF'] },
+  'gemini-cli': { tile: '#FFFFFF', isEvenOdd: true, outlines: '238294a76ea7ae78da1180d53ce0a523e5235e3abc720e870dec0728ec968d8e', colours: ['#EE4D5D', '#B381DD', '#207CFE', '#1E1E2E'] },
+  'hermes-agent': { tile: '#FFFFFF', isEvenOdd: true, outlines: '187bd1fc0882eb310c3a6b2eae2ace49889bb8440afec63b5e4b4becacf5cfaa', colours: ['#0A0A0A'] },
+  'muse-code': { tile: '#FFFFFF', outlines: 'f8bffc5fd6188e1dbbc34e95fcef3e35c20450857252bc35c1a5af07f85b321f', colours: ['#0082FB', '#0064E0', '#0040DC'] },
+  antigravity: { tile: '#FFFFFF', outlines: 'cdaaf098dbf4f6d55770126f5a6f57e42ebc76bdf2b75c8e3a0d944b81208a80', colours: ['#FFE432', '#FC413D', '#00B95C', '#3186FF', '#FBBC04', '#749BFF', '#FFEE48'] },
+  openclaw: { tile: '#FFFFFF', outlines: 'fd7ade1e8da65dd908bb852c7328333fbdd7b74946c5ca5e97d1c3ffee6ac880', colours: ['#FF4D4D', '#991B1B', '#050810', '#00E5CC'] },
+  'deepseek-harness': { tile: '#4D6BFE', viewBox: '0 0 50 50', outlines: '112fe133fd1d80bc5c7a785426e1ba6838458b1d21d3d8db9421273150c41182', colours: ['white'] },
+  cursor: { tile: '#0B0B0F', outlines: '85eaa79be69a55d712a4843bf8d65a217d0e5b648177c8e5f2ad67fe9a46d9ad', colours: ['white'] },
+  opencode: { tile: '#0B0B0F', outlines: 'f4f11e1603a4a49ca387925840ed9ebb4505786d6db512225205e076e54b4676', colours: ['white'] },
+  'grok-build': { tile: '#0B0B0F', isEvenOdd: true, outlines: 'b1c7535771ab4ca56c3678ac60cdbaccbcf7f7e53c6343717332e20bbb0c546b', colours: ['white'] },
+}
+const outlinesOf = svg => [...svg.matchAll(/<path[^>]*? d=["']([^"']+)["']/g)].map(match => match[1])
+const inRgb = colour => (colour.startsWith('#') ? `rgb(${colour.slice(1).match(/../g).map(part => parseInt(part, 16)).join(',')})` : colour)
+
+test("every agent's icon is its product's own drawing, in its colours, on the page and in the README's pictures (#2723)", async () => {
   const { agentMarkCss } = await sourceAgentMarks()
-  const css = agentMarkCss()
-  const page = await sourcePage()
+  const css = agentMarkCss(), page = await sourcePage()
+  // High contrast colours would paint the tile and not the drawing: black on black for Hermes Agent.
+  assert.match(css, /^\.ag\{forced-color-adjust:none;/)
+  assert.deepEqual(AGENT_ICONS.map(icon => icon.file).sort(), Object.keys(AGENT_DRAWINGS).sort())
   assert.doesNotMatch(page, /\b[\da-f]{8}\b|\b[\da-f]{40}\b|\b[\da-f]{64}\b|(?<![A-Za-z])[A-Za-z]:[\\/]|\/home\/|\/Users\//i, 'brand SVG encoding keeps the default-page privacy contract')
-  const official = {
-    antigravity: ['0 0 180 180', 'cbc9e89e57b6ec9d4a155a53e84b722edc8f4ffcf9e33f6765bbd04cbca77422'],
-    'deepseek-harness': ['0 0 50 50', '112fe133fd1d80bc5c7a785426e1ba6838458b1d21d3d8db9421273150c41182'],
-  }
   for (const icon of AGENT_ICONS) {
-    assert.match(icon.tile, /^#[0-9A-Fa-f]{6}$/, `${icon.file} keeps the README tile color contract`)
-    assert.ok(icon.paths?.length, `${icon.file} has a verified brand shape`)
     const rule = css.match(new RegExp(`\\.ag-${icon.file}\\{([^}]+)\\}`))?.[1]
     const encoded = rule?.match(/url\("data:image\/svg\+xml,([^"]+)"\)/)?.[1]
     assert.ok(encoded, icon.file)
-    const svg = decodeURIComponent(encoded)
-    assert.ok(svg.includes(`viewBox="${icon.viewBox ?? '0 0 24 24'}"`), icon.file)
-    assert.ok(svg.includes(`fill="${icon.file === 'muse-code' ? 'rgb(0,130,251)' : 'white'}"`), icon.file)
-    assert.equal(svg.includes('fill-rule="evenodd"'), !!icon.isEvenOdd, icon.file)
-    const paths = [...svg.matchAll(/<path d="([^"]+)"\/>/g)].map(match => match[1].replace(/\s/g, ''))
-    assert.deepEqual(paths, icon.paths.map(path => path.replace(/\s/g, '')), icon.file)
     assert.ok(page.includes(encoded), `served page: ${icon.file}`)
-    assert.ok(BOARD_SCRIPT.includes(icon.paths[0]), `installed bundle: ${icon.file}`)
-    if (icon.file === 'muse-code') {
-      assert.equal(createHash('sha256').update(icon.paths[0]).digest('hex'), 'f8bffc5fd6188e1dbbc34e95fcef3e35c20450857252bc35c1a5af07f85b321f', 'Muse geometry matches its pinned library source')
-      assert.equal(icon.ink, '#0082FB')
-      assert.equal(icon.tile, '#FFFFFF')
-      assert.ok(!css.includes('.ag-muse-code::before'))
-      for (const prefix of ['', 'chip-']) {
-        const image = readFileSync(new URL(`../docs/images/agents/${prefix}${icon.file}.svg`, import.meta.url), 'utf8')
-        assert.ok(image.includes('fill="#0082FB"'))
-        assert.ok(image.includes(`<path d="${icon.paths[0]}"/>`))
-      }
-      // The new dark covers show only agents with a live record, and Muse Code has none yet; the old
-      // light covers keep its mark until they retire.
-      for (const lang of ['en', 'zh-TW', 'zh-CN']) {
-        const light = readFileSync(new URL(`../docs/images/cover-${lang}-light.svg`, import.meta.url), 'utf8')
-        assert.ok(light.includes(`<path d="${icon.paths[0]}"/>`), `Muse cover parity: ${lang}/light`)
-        assert.ok(light.includes('fill="#0082FB"'), `Muse cover ink: ${lang}/light`)
-        const dark = readFileSync(new URL(`../docs/images/cover-${lang}-dark.svg`, import.meta.url), 'utf8')
-        assert.ok(!dark.includes(`<path d="${icon.paths[0]}"/>`), `Muse is off the dark cover until it has a live record: ${lang}`)
-      }
-    } else assert.equal(icon.ink, undefined, 'existing marks retain their white foreground')
-    if (official[icon.file]) {
-      const [viewBox, hash] = official[icon.file]
-      assert.equal(icon.viewBox, viewBox)
-      assert.equal(createHash('sha256').update(icon.paths[0]).digest('hex'), hash, 'official path geometry is unchanged')
-      for (const prefix of ['', 'chip-']) {
-        const image = readFileSync(new URL(`../docs/images/agents/${prefix}${icon.file}.svg`, import.meta.url), 'utf8')
-        assert.ok(image.includes(`viewBox="${viewBox}"`), `preview viewport: ${prefix}${icon.file}`)
-        assert.ok(image.includes(`<path d="${icon.paths[0]}"/>`), `preview geometry: ${prefix}${icon.file}`)
-      }
+    // A white tile would vanish on a light page.
+    assert.equal(rule.includes('outline:1px solid var(--line-strong)'), icon.tile === '#FFFFFF', `${icon.file}: a rim on a white tile only`)
+    const svg = decodeURIComponent(encoded)
+    assert.doesNotMatch(svg, /https?:(?!\/\/www\.w3\.org\/2000\/svg)|<image|<script|href/, `${icon.file} loads nothing`)
+    const drawn = outlinesOf(svg).map(path => path.replace(/\s/g, ''))
+    assert.ok(drawn.length > 0, icon.file)
+    // The part of the plane the drawing shows, and how its cut-outs are filled.
+    const own = AGENT_DRAWINGS[icon.file]
+    const frame = `viewBox="${own.viewBox ?? '0 0 24 24'}"`
+    assert.ok(svg.includes(frame), `${icon.file}: ${frame} on the page`)
+    assert.equal(svg.includes('fill-rule="evenodd"'), !!own.isEvenOdd, `${icon.file}: its cut-outs on the page`)
+    for (const name of [...svg.matchAll(/url\(#([^)]+)\)/g)].map(match => match[1])) assert.ok(svg.includes(` id='${name}'`) || svg.includes(` id="${name}"`), `${icon.file}: ${name} is defined`)
+    // The file the README's tables show and the chip draw the same outlines.
+    const files = ['', 'chip-'].map(prefix => readFileSync(new URL(`../docs/images/agents/${prefix}${icon.file}.svg`, import.meta.url), 'utf8'))
+    for (const file of files) {
+      if (own.viewBox) assert.ok(file.includes(frame), `${icon.file}: ${frame} in the picture`)
+      assert.equal(file.includes('fill-rule="evenodd"'), !!own.isEvenOdd, `${icon.file}: its cut-outs in the picture`)
+    }
+    for (const file of files) assert.deepEqual(outlinesOf(file).map(path => path.replace(/\s/g, '')).filter(path => drawn.includes(path)), drawn, `picture: ${icon.file}`)
+    assert.equal(icon.tile, own.tile, icon.file)
+    const kept = outlinesOf(files[0]).filter(path => drawn.includes(path.replace(/\s/g, '')))
+    assert.equal(createHash('sha256').update(kept.join('\n')).digest('hex'), own.outlines, `${icon.file}: the outlines are the source's, unchanged`)
+    for (const colour of own.colours) {
+      assert.ok(svg.includes(inRgb(colour)), `${icon.file}: ${colour} on the page`)
+      for (const file of files) assert.ok(file.toUpperCase().includes(colour === 'white' ? '#FFF' : colour), `${icon.file}: ${colour} in the picture`)
+    }
+    // The covers show only agents with a live record, and Muse Code has none yet.
+    if (icon.file === 'muse-code') for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const cover = outlinesOf(readFileSync(new URL(`../docs/images/cover-${lang}-dark.svg`, import.meta.url), 'utf8'))
+      assert.ok(!cover.some(path => kept.includes(path)), `Muse Code is off the cover until it has a live record: ${lang}`)
     }
   }
 })
