@@ -1,4 +1,4 @@
-import { AGENT_ICONS } from './agent-icons'
+import { AGENT_ICONS, iconShapes } from './agent-icons'
 import type { Strings } from './i18n'
 import { FONT_LICENSE, FONT_REGULAR, FONT_SEMIBOLD } from './page-fonts'
 import { DARK, LIGHT, PAGE_DARK, PAGE_LIGHT } from './palette'
@@ -164,14 +164,18 @@ const OWN_MARK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fi
 // the privacy checks would read it as an id; the path draws the same.
 const spaced = (path: string): string => path.replace(/([AaCc])(?=\d)/g, '$1 ')
 
+// A pale tile would sink into a light page, so it gets an edge.
+const TILE_RIM = 'outline:1px solid var(--line-strong);outline-offset:-1px'
+// The signs a quoted CSS url may hold as they are stay readable, which keeps the style sheet small.
+const inUrl = (svg: string): string => encodeURIComponent(svg).replace(/%20/g, ' ').replace(/%3D/g, '=').replace(/%2F/g, '/').replace(/%3A/g, ':').replace(/%2C/g, ',')
+
 export const agentMarkCss = (): string =>
   '.ag{width:24px;height:24px;border-radius:var(--radius-s);display:inline-grid;place-items:center;flex:none;background:var(--muted);color:var(--on-accent);font:600 var(--text-xs)/1 var(--font-sans);vertical-align:middle}.ag-other{background:var(--inset);color:var(--muted)}' +
-    `.ag-own{background:var(--inset) url("data:image/svg+xml,${encodeURIComponent(OWN_MARK)}") center/76% 76% no-repeat;outline:1px solid var(--line-strong);outline-offset:-1px}` + AGENT_ICONS.map(icon => {
+    `.ag-own{background:var(--inset) url("data:image/svg+xml,${encodeURIComponent(OWN_MARK)}") center/76% 76% no-repeat;${TILE_RIM}}` + AGENT_ICONS.map(icon => {
     // A hex color gains "23" in a data URL, which can resemble an eight-hex id.
-    const channels = icon.ink?.match(/^#([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i)
-    const ink = channels ? `rgb(${channels.slice(1).map(channel => parseInt(channel, 16)).join(',')})` : icon.ink ?? 'white'
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${icon.viewBox ?? '0 0 24 24'}" fill="${ink}"${icon.isEvenOdd ? ' fill-rule="evenodd"' : ''}>${(icon.paths ?? []).map(path => `<path d="${spaced(path)}"/>`).join('')}</svg>`
-    return `.ag-${icon.file}{background:var(--ag-${icon.file})${icon.paths ? ` url("data:image/svg+xml,${encodeURIComponent(svg)}") center/76% 76% no-repeat` : ''}}` + (icon.letter && !icon.paths ? `.ag-${icon.file}::before{content:"${icon.letter}"}` : '')
+    const shapes = spaced(iconShapes(icon).replace(/#[a-f\d]{6}\b/gi, rgb))
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${icon.viewBox ?? '0 0 24 24'}" fill="${icon.ink ? rgb(icon.ink) : 'white'}"${icon.isEvenOdd ? ' fill-rule="evenodd"' : ''}>${shapes}</svg>`
+    return `.ag-${icon.file}{background:var(--ag-${icon.file})${shapes ? ` url("data:image/svg+xml,${inUrl(svg)}") center/76% 76% no-repeat` : ''}${icon.tile === '#FFFFFF' ? `;${TILE_RIM}` : ''}}` + (icon.letter && !shapes ? `.ag-${icon.file}::before{content:"${icon.letter}"}` : '')
   }).join('')
 
 // Native short names and complete product slugs identify the same agent.
@@ -189,7 +193,7 @@ export const agentMark = (agent: string, isOwn = false): string => {
 // a triangle with !, in progress an open ¾ ring that turns (still under reduced motion), new or unread a solid
 // dot, failed or stuck a circle with ×. Each is a mask in its colour, so its shape reads without the colour. A
 // view's mark at 0 is a muted outline; an idle or quiet row has no mark (`data-mark=""`).
-const markMask = (body: string): string => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>${body}</svg>`).replace(/%20/g, ' ').replace(/%3D/g, '=').replace(/%2F/g, '/').replace(/%3A/g, ':').replace(/%2C/g, ',')}")`
+const markMask = (body: string): string => `url("data:image/svg+xml,${inUrl(`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>${body}</svg>`)}")`
 const MARK_SHAPES = {
   needs: `<path fill-rule='evenodd' d='M8 1.2 15.4 14.4H.6ZM7.1 5.4h1.8v4.8H7.1Zm0 6h1.8v1.8H7.1Z'/>`,
   needsZero: `<path fill='none' stroke='black' stroke-width='1.5' stroke-linejoin='round' d='M8 2.2 14.2 13.6H1.8Z'/>`,
