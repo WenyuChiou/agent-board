@@ -4759,6 +4759,7 @@ test('a store rename refused for another reason is not retried, and the receiver
 const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => true) => {
   const upstream = new URL(board.address)
   let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null
+  const lost = []
   const server = createServer(async (req, res) => {
     // Every answer closes its connection: a client keeps no idle socket here, so no keep-alive timer of its own can fire
     // after the test has ended (Node 22's undici 6 under a later test's mocked clearTimeout, #1507).
@@ -4792,7 +4793,10 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
         return
       }
       if (isStarting && onStarting) await onStarting()
-      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
+      // starting-dropped: the first starting receipt never reaches the board. starting-lost-unsent-dropped: no unsent receipt does (#2751).
+      const isUnsent = req.url === '/api/messages/receipt' && JSON.parse(body).status === 'unsent'
+      if (isStarting && mode === 'starting-dropped' && startings === 1 || isUnsent && mode === 'starting-lost-unsent-dropped') { faults += 1; req.socket.destroy(); return }
+      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && !String(mode).startsWith('claim-') && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
         if (mode === 'network' || mode === 'timeout') {
           faults += 1
           if (mode === 'network') req.socket.destroy()
@@ -4815,13 +4819,22 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
       })
       const text = await answer.text()
       if (isStarting) startedBy ??= JSON.parse(body).connection
-      if (isStarting && mode === 'starting-lost') { faults += 1; req.socket.destroy(); return }
+      // starting-lost-once, starting-unsent-lost and starting-lost-unsent-dropped lose the answer to the first one only.
+      if (isStarting && (mode === 'starting-lost' || startings === 1 && ['starting-lost-once', 'starting-unsent-lost', 'starting-lost-unsent-dropped'].includes(mode))) { faults += 1; req.socket.destroy(); return }
       // unsent-lost: an unsent receipt reaches the board, and its answer is lost on the way back.
-      if (mode === 'unsent-lost' && req.url === '/api/messages/receipt' && JSON.parse(body).status === 'unsent') { faults += 1; req.socket.destroy(); return }
+      if ((mode === 'unsent-lost' || mode === 'starting-unsent-lost') && isUnsent) { faults += 1; req.socket.destroy(); return }
       if (isOffer && Array.isArray(JSON.parse(text).messages)) { offers += 1; handed += JSON.parse(text).messages.length }
       if (isPoll && mode === 'forbidden-after-claim' && JSON.parse(text).messages?.length) hasClaimed = true
       if (isPoll && faults === 0 && mode === 'after-claim' && JSON.parse(text).messages?.length) return fail(503)
       if (isPoll && onClaim && JSON.parse(text).messages?.length) await onClaim()
+      // claim-lost: the first poll that hands a message out loses its answer. claim-late: that answer is held until the client
+      // has given the request up (#2751).
+      if (isPoll && String(mode).startsWith('claim-') && faults === 0 && JSON.parse(text).messages?.length) {
+        faults += 1
+        lost.push(...JSON.parse(text).messages)
+        if (mode === 'claim-lost') { req.socket.destroy(); return }
+        await new Promise(done => res.once('close', done))
+      }
       res.writeHead(answer.status, { 'content-type': 'application/json' })
       res.end(text)
     } catch { res.writeHead(502); res.end('{}') }
@@ -4829,7 +4842,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
   await new Promise(done => server.listen(0, '127.0.0.1', done))
   return {
     address: `http://127.0.0.1:${server.address().port}/?t=${upstream.searchParams.get('t')}`,
-    faults: () => faults, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed,
+    faults: () => faults, lost: () => lost, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed,
     close: () => new Promise(done => { server.close(done); server.closeAllConnections() }),
   }
 }
@@ -11182,16 +11195,13 @@ test('a Codex delivery whose starting receipt meets a busy board store asks agai
   } finally { await held.close() }
 }))
 
-test('a Codex delivery whose starting receipt gets no answer starts nothing and asks nothing again (#1507)', () => codexFixture(async (board, dir) => {
+test('a Codex delivery whose starting answer was lost gives the claim back and the message starts once (#2751)', () => codexFixture(async (board, dir) => {
   const daemon = codexDaemon(dir, {})
-  const held = await m5aReceiver(board, daemon, 'starting-lost')
+  const held = await m5aReceiver(board, daemon, 'starting-lost-once')
   try {
     assert.equal(await codexSend(board, await codexConnection(board)), 200)
-    await waitFor(() => held.proxy.startings() === 1)
-    await pause(1500)
-    const one = await codexMessage(board, 'AB-CX-001')
-    // The board took the receipt, so the claim is in doubt for the board's own limit; nothing was asked of Codex.
-    assert.deepEqual([one.status, one.error, codexStarts(daemon), held.proxy.startings()], ['uncertain', '', 0, 1])
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.deepEqual([codexStarts(daemon), held.proxy.faults(), held.proxy.startings()], [1, 1, 2])
   } finally { await held.close() }
 }))
 
@@ -11274,6 +11284,252 @@ test('a Codex receiver closed while it holds an unstarted claim sends it back to
   } finally { await held.close() }
   const one = await waitFor(async () => { const found = await codexMessage(board, 'AB-CX-001'); return found?.status === 'queued' && found })
   assert.deepEqual([one.error, one.text, codexStarts(daemon)], ['', 'Check the build and tell me what failed.', 0])
+}))
+
+// #2751: a claim whose poll answer the receiver never read. A receiver that marks its start names on every poll the claims it
+// holds (`holds`), and the board puts back every other claim nobody said starting for, with a new ACK code.
+const m5aPollHolding = (hub, one, now, holds, more = {}) => hub.act('poll', { connection: one.id, secret: one.secret, turn: 'session', ...(holds === undefined ? {} : { holds }), ...more }, now).messages
+const m5aReceipt = (hub, one, claim, status, now, more = {}) => hub.act('receipt', { connection: one.id, secret: one.secret, id: claim.id, nonce: claim.nonce, status, ...more }, now)
+const m5aSend = (hub, one, now, id = 'AB-M5A-1') => hub.act('send', { id, target: one.id, turn: 'session', text: 'Check the build.' }, now)
+const statusOf = async (board, id) => (await board.call('/api/board')).body.messaging.messages.find(one => one.id === id)?.status
+// A receiver that marks its start, attached by the board client, whose delivery is the test's own.
+const holdingReceiver = async (board, dir, address, deliver) => {
+  transportRow(dir, 'fixture', 'holding')
+  return boardClient(address).attach({ agent: 'fixture', session: 'holding', turn: 'turn1', surface: SURFACE_IDS.cli, marksStart: true, pollMs: 100, verify: async () => true, deliver })
+}
+
+test('a Codex claim whose poll answer was lost is handed out again by the next poll and started once (#2751)', () => codexFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, {})
+  const held = await m5aReceiver(board, daemon, 'claim-lost')
+  try {
+    assert.equal(await codexSend(board, await codexConnection(board)), 200)
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    const starts = daemon.calls().filter(one => one.method === 'turn/start')
+    assert.deepEqual([held.proxy.lost().length, starts.length], [1, 1])
+    assert.notEqual(starts[0].params.clientUserMessageId, held.proxy.lost()[0].nonce)
+  } finally { await held.close() }
+}))
+
+// The one test here that waits out the client's own 5 s limit on a request.
+test('a poll answer that comes after the client gave up starts nothing, and the next poll hands the message out once (#2751)', () => fixture(async (board, dir) => {
+  const proxy = await pollingProxy(board, 'claim-late')
+  const started = []
+  const receiver = await holdingReceiver(board, dir, proxy.address, async (message, _accept, begin, _unsent, starting) => {
+    await starting()
+    started.push(message.nonce)
+    begin()
+    return 'ACK ' + message.nonce
+  })
+  try {
+    await board.call('/api/messages/send', { ...input, target: receiver.id })
+    await waitFor(async () => await statusOf(board, input.id) === 'acknowledged')
+    assert.deepEqual([proxy.lost().length, started.length], [1, 1])
+    assert.notEqual(started[0], proxy.lost()[0].nonce)
+  } finally { await receiver.close(); await proxy.close() }
+}))
+
+test('a poll that does not name an unstarted claim of its connection puts it back in the queue with no ACK code (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  m5aPoll(hub(), one, now + 1)
+  // receive false: the poll puts the claim back and takes nothing, so what it saved can be read.
+  assert.deepEqual(m5aPollHolding(hub(), one, now + 2, [], { receive: false }), [])
+  const back = saved('AB-M5A-1')
+  assert.deepEqual([back.status, back.claimed, back.nonce, back.text, back.updated, back.awaitsStart], ['queued', 0, '', 'Check the build.', now + 2, undefined])
+}))
+
+test('a poll that names the claim its receiver holds leaves it claimed (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  const [claim] = m5aPoll(hub(), one, now + 1)
+  const before = saved('AB-M5A-1')
+  assert.deepEqual(m5aPollHolding(hub(), one, now + 2, [claim.nonce]), [])
+  assert.deepEqual(saved('AB-M5A-1'), before)
+  for (const holds of ['abcdef', [1], ['not-a-code'], Array(9).fill('abcdef')]) assert.throws(() => m5aPollHolding(hub(), one, now + 3, holds), /INVALID_RECEIVE/)
+}))
+
+test('a late poll that puts back a claim its receiver holds refuses that delivery\'s starting, and the message starts once (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  const [first] = m5aPoll(hub(), one, now + 1)
+  // A poll the client gave up, read by the board only now: it names nothing, and its answer is read by nobody.
+  const [unread] = m5aPollHolding(hub(), one, now + 2, [])
+  assert.notEqual(unread.nonce, first.nonce)
+  for (const status of ['starting', 'unsent']) assert.throws(() => m5aReceipt(hub(), one, first, status, now + 3), /TARGET_MISMATCH/)
+  // That delivery has ended, and the next poll names nothing.
+  const [next] = m5aPollHolding(hub(), one, now + 4, [])
+  m5aReceipt(hub(), one, next, 'starting', now + 5)
+  assert.deepEqual(m5aPollHolding(hub(), one, now + 6, []), [])
+  assert.deepEqual([saved('AB-M5A-1').status, saved('AB-M5A-1').nonce], ['uncertain', next.nonce])
+}))
+
+test('a poll puts back only the claim nobody said starting for, never one that was started or accepted (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const started = m5aRegister(hub(), now, 'm5a-started'), accepted = m5aRegister(hub(), now, 'm5a-accepted'), both = m5aRegister(hub(), now, 'm5a-both')
+  for (const [one, id, status] of [[started, 'AB-M5A-1', 'starting'], [accepted, 'AB-M5A-2', 'accepted']]) {
+    m5aSend(hub(), one, now, id)
+    m5aReceipt(hub(), one, m5aPoll(hub(), one, now + 1)[0], status, now + 2)
+    const before = saved(id)
+    assert.deepEqual(m5aPollHolding(hub(), one, now + 3, []), [])
+    assert.deepEqual(saved(id), before)
+  }
+  // A dismissed claim is still unstarted and no longer holds the session, so a second claim joins it on the connection.
+  m5aSend(hub(), both, now, 'AB-M5A-3')
+  m5aPoll(hub(), both, now + 1)
+  hub().act('dismiss', { id: 'AB-M5A-3' }, now + 2)
+  m5aSend(hub(), both, now + 2, 'AB-M5A-4')
+  m5aPoll(hub(), both, now + 3)
+  const dismissed = saved('AB-M5A-3')
+  assert.deepEqual(m5aPollHolding(hub(), both, now + 4, [], { receive: false }), [])
+  assert.deepEqual(saved('AB-M5A-3'), dismissed)
+  assert.equal(saved('AB-M5A-4').status, 'queued')
+}))
+
+test('a Codex delivery whose starting never reached the board has its claim put back and started once (#2751)', () => codexFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, {})
+  const held = await m5aReceiver(board, daemon, 'starting-dropped')
+  try {
+    assert.equal(await codexSend(board, await codexConnection(board)), 200)
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.deepEqual([codexStarts(daemon), held.proxy.startings()], [1, 2])
+  } finally { await held.close() }
+}))
+
+test('a Codex claim whose starting and give-back both got no answer is never started twice (#2751)', async () => {
+  // Both reached the board: the message is back in the queue there, and goes out once more.
+  await codexFixture(async (board, dir) => {
+    const daemon = codexDaemon(dir, {})
+    const held = await m5aReceiver(board, daemon, 'starting-unsent-lost')
+    try {
+      assert.equal(await codexSend(board, await codexConnection(board)), 200)
+      await waitFor(() => held.proxy.startings() >= 1)
+      await pause(1500)
+      const isGivenBack = held.proxy.faults() > 1
+      if (isGivenBack) await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+      await pause(1500)
+      assert.equal(codexStarts(daemon), isGivenBack ? 1 : 0)
+    } finally { await held.close() }
+  })
+  // The give-back never reached the board, which had taken the starting: the claim stays in doubt.
+  await codexFixture(async (board, dir) => {
+    const daemon = codexDaemon(dir, {})
+    const held = await m5aReceiver(board, daemon, 'starting-lost-unsent-dropped')
+    try {
+      assert.equal(await codexSend(board, await codexConnection(board)), 200)
+      await waitFor(() => held.proxy.startings() === 1)
+      await pause(2500)
+      const one = await codexMessage(board, 'AB-CX-001')
+      assert.deepEqual([one.status, one.error, codexStarts(daemon), held.proxy.startings()], ['uncertain', '', 0, 1])
+    } finally { await held.close() }
+  })
+})
+
+test('a message handed out again while its first delivery is still ending is not delivered twice (#2751)', () => fixture(async (board, dir) => {
+  const proxy = await pollingProxy(board, 'pass')
+  const handed = [], started = []
+  let isGivenBack = false, release
+  const ending = new Promise(done => { release = done })
+  const receiver = await holdingReceiver(board, dir, proxy.address, async (message, _accept, begin, unsent, starting) => {
+    handed.push(message.nonce)
+    if (handed.length === 1) { await unsent(); isGivenBack = true; await ending; return }
+    await starting()
+    started.push(message.nonce)
+    begin()
+    return 'ACK ' + message.nonce
+  })
+  try {
+    await board.call('/api/messages/send', { ...input, target: receiver.id })
+    await waitFor(() => isGivenBack)
+    await waitFor(async () => await statusOf(board, input.id) === 'uncertain')
+    const polls = proxy.polls()
+    await waitFor(() => proxy.polls() >= polls + 3)
+    assert.equal(handed.length, 1)
+    release()
+    await waitFor(async () => await statusOf(board, input.id) === 'acknowledged')
+    assert.deepEqual([handed.length, started.length], [2, 1])
+    assert.notEqual(started[0], handed[0])
+  } finally { release(); await receiver.close(); await proxy.close() }
+}))
+
+test('a poll does not put back an unstarted claim past the open limit (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  const [claim] = m5aPoll(hub(), one, now + 1)
+  // Polls that name the claim keep the connection's 15 s lease alive up to the limit.
+  let at = now + 1
+  while (at < now + OPEN_LIMIT_MS) m5aPollHolding(hub(), one, at += 10_000, [claim.nonce])
+  assert.deepEqual(m5aPollHolding(hub(), one, at + 5000, []), [])
+  const late = m5aOf(hub(), at + 5001)
+  assert.deepEqual([late.status, late.error, saved('AB-M5A-1').claimed], ['uncertain', 'EXPIRED', now + 1])
+}))
+
+test('a contested connection\'s poll puts back nothing (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  m5aPoll(hub(), one, now + 1)
+  assert.equal(hub().act('register', { agent: 'codex', session: 'm5a-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session' }, now + 2).contested, true)
+  const before = saved('AB-M5A-1')
+  assert.deepEqual(m5aPollHolding(hub(), one, now + 3, []), [])
+  assert.deepEqual(saved('AB-M5A-1'), before)
+}))
+
+test('a poll with no holds list puts nothing back (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now()
+  const one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  m5aPoll(hub(), one, now + 1)
+  const before = saved('AB-M5A-1')
+  assert.deepEqual(m5aPoll(hub(), one, now + 2), [])
+  assert.deepEqual(saved('AB-M5A-1'), before)
+}))
+
+test('a receiver sends no holds list to a board that did not offer it (#2751)', async () => {
+  // A stand-in for a board from before #2751: its register answer has no `holds`.
+  const asked = []
+  let release
+  const ending = new Promise(done => { release = done })
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const action = req.url.split('?')[0].split('/').pop()
+    if (action === 'poll') asked.push(JSON.parse(body))
+    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+    res.end(JSON.stringify(action === 'register' ? { id: 'a'.repeat(32), secret: 'synthetic', expires: Date.now() + 15_000, leaseMs: 15_000, contested: false }
+      : action === 'poll' ? { messages: asked.length === 1 ? [{ id: 'AB-OLD-1', nonce: 'abcdef', prompt: 'Check the build.' }] : [], leaseMs: 15_000, contested: false } : { ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const receiver = await boardClient(`http://127.0.0.1:${server.address().port}/?t=synthetic`).attach({
+    agent: 'codex', session: 'old-board', turn: 'session', surface: SURFACE_IDS.cli, marksStart: true, pollMs: 100, verify: async () => true,
+    deliver: async (_message, _accept, _begin, _unsent, _starting) => { await ending },
+  })
+  try {
+    await waitFor(() => asked.length >= 3)
+    assert.deepEqual(asked.filter(one => 'holds' in one), [])
+  } finally { release(); await receiver.close(); await new Promise(done => { server.close(done); server.closeAllConnections() }) }
+})
+
+test('a poll that only puts a message back wakes the open board page (#2751)', () => fixture(async (board, dir) => {
+  transportRow(dir, 'codex', 'wake-back')
+  const one = (await board.call('/api/messages/register', { agent: 'codex', session: 'wake-back', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })).body
+  const poll = more => board.call('/api/messages/poll', { connection: one.id, secret: one.secret, turn: 'session', ...more })
+  await board.call('/api/messages/send', { ...input, target: one.id, turn: 'session' })
+  assert.equal((await poll({})).body.messages.length, 1)
+  const url = new URL(board.address)
+  const read = headers => fetch(new URL('/api/board', url), { headers: { 'x-board-token': url.searchParams.get('t'), ...headers }, signal: AbortSignal.timeout(10_000) })
+  const first = await read({})
+  await first.text()
+  const waiting = read({ 'x-board-wait': '1', 'if-none-match': first.headers.get('etag') })
+  void waiting.catch(() => undefined)
+  await pause(500)
+  assert.deepEqual((await poll({ holds: [], receive: false })).body.messages, [])
+  const woken = await waiting
+  assert.equal(woken.status, 200)
+  assert.equal((await woken.json()).messaging.messages[0].status, 'queued')
 }))
 
 // With no sign from the daemon of who is on a thread, a person who quits is read as still there until the daemon unloads the
