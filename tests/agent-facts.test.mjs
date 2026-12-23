@@ -108,9 +108,9 @@ test('a person who presses Done on a stopped task is no report of its AI: the li
     assert.ok(resumed.some(line => line.includes('reported=')))
     assert.deepEqual(facts({ lines: resumed, log: failed(20) }).reports, { kind: 'yes', at: Date.parse(at(5)) }, state)
   }
-  // Not two times, one that is no full timestamp, or one later than the press: the card's own time stands.
+  // Not exactly two times, one that is no full timestamp, or one later than the press: the card's own time stands.
   const end = `/${new Date(now).toISOString()}`
-  for (const wrong of ['soon', '1', at(90), `1${end}`, `soon${end}`, `${new Date(now + 60_000).toISOString()}${end}`]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
+  for (const wrong of ['soon', '1', at(90), `1${end}`, `soon${end}`, `${new Date(now + 60_000).toISOString()}${end}`, `${at(90)}${end}/extra`, `${at(90)}${end}${end}`]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
 })
 
 test('an open connection reads right away, soon or once its app is quit, as its card does; else at the next turn where its mailbox waits for one; else while a session is open; else only by pasting (#2684)', () => {

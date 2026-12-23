@@ -161,8 +161,7 @@ export const autoOf = (raw: string): ProgressAuto | null => {
   // `origin=run` is the one value that means anything (#399); `parent` only matters beside it.
   const isRun = attrs.origin === 'run'
   // Written by a Done press: the AI's last report and the press. It says nothing more once `updated` moves on (#2685).
-  const [lastReport = '', pressed] = (attrs.reported ?? '').split('/')
-  const reported = Date.parse(lastReport)
+  const reported = Date.parse(attrs.reported?.split('/')[0] ?? '')
   const replied = attrs.replied !== undefined
     ? Number.isFinite(Date.parse(attrs.replied))
       ? Date.parse(attrs.replied)
@@ -186,7 +185,7 @@ export const autoOf = (raw: string): ProgressAuto | null => {
     ...(isRun ? { isRun: true as const } : {}),
     ...(isRun && attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {}),
     ...(replied !== null && Number.isFinite(replied) ? { replied } : {}),
-    ...(pressed === attrs.updated && reported <= updated && new Date(reported).toISOString() === lastReport ? { reported } : {}),
+    ...(reported <= updated && attrs.reported === `${new Date(reported).toISOString()}/${attrs.updated}` ? { reported } : {}),
     ...(attrs.endedby === 'daemon' ? { isDaemonEnd: true as const } : {}),
     ...(attrs.source !== undefined && attrs.source !== '' ? { source: attrs.source } : {}),
   }
