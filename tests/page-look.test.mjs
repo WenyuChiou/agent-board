@@ -278,7 +278,7 @@ test('every text colour passes 4.5:1 and every mark colour 3:1 on its surface in
     assert.equal(declared(rules, '.chip.working::after', 'background'), 'var(--alive)', `${name}: a working agent's mark is a green dot`)
     assert.ok(!rules.some(rule => rule.selector.includes('.chip') && rule.declarations.some(item => item.property === 'opacity')), `${name}: no icon is dimmed with opacity`)
     assert.equal(declared(rules, '.pulse-bar .p-need::before', 'background'), 'var(--waiting)', `${name}: the strip marks what waits with an amber dot`)
-    assert.equal(declared(rules, '.s-n.hot,.side .badge', 'color'), 'var(--ink)', `${name}: the sidebar waiting count is neutral`)
+    assert.equal(declared(rules, '.side .badge', 'color'), 'var(--ink)', `${name}: the sidebar waiting count is neutral`)
     assert.equal(declared(rules, '.side .badge.bad', 'color'), 'var(--on-accent)', `${name}: sidebar alert badge uses on-accent`)
   }
 })
@@ -953,7 +953,6 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   const cardMeta = walk(dom.node('needs')).find(n => hasClass(n, 'c-meta'))
   assert.ok(walk(cardMeta).some(n => hasClass(n, 'surf-cli') && n.textContent.includes('CLI')))
   assert.ok(!cardMeta.textContent.includes('Codex'))
-  dom.node('view-all').click()
   const rowMeta = walk(dom.node('working-now')).find(n => hasClass(n, 'r-meta'))
   assert.ok(walk(rowMeta).some(n => hasClass(n, 'surf-app') && n.textContent.includes('App')))
   assert.ok(!rowMeta.textContent.includes('Antigravity'))
@@ -969,7 +968,7 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   assert.ok(aiLabels.includes('Codex') && aiLabels.includes('Antigravity'))
 })
 
-test('narrow cockpit HUD promotes live working steps, toggles idle filters, and surfaces freshly finished AI work', async () => {
+test('narrow cockpit HUD promotes live working steps, toggles idle filters, and keeps finished work folded', async () => {
   const s = STRINGS.en
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const freshIso = new Date(now - 2 * 60_000).toISOString()
@@ -1005,7 +1004,6 @@ test('narrow cockpit HUD promotes live working steps, toggles idle filters, and 
 
   // Test live step order, stale heartbeat class, HUD filter toggle, and live Done shelf auto-open.
   const dom = await pageDom(html, model)
-  dom.node('view-all').click()
   const workingChildren = dom.node('working-now').querySelectorAll('li.row')
   const evalRow = workingChildren.find(li => li.textContent.includes('Evaluate 4 retrieval methods'))
   assert.ok(evalRow, 'working row renders')
@@ -1037,52 +1035,16 @@ test('narrow cockpit HUD promotes live working steps, toggles idle filters, and 
   aiChip.click()
   assert.equal(bar.getAttribute('data-hud-idle'), '0')
 
-  // Done shelf starts closed on desktop initial draw, auto-opens when a working AI finishes live, and respects manual close.
+  // Done shelf starts closed and stays closed when a working AI finishes live (#2722).
   const doneShelf = () => walk(dom.node('board')).find(n => hasClass(n, 'shelf') && walk(n).some(c => c.textContent === s.pgDone))
   assert.ok(!hasClass(doneShelf(), 'open'), 'desktop viewport leaves Done shelf closed initially')
   const afterMd = md.replace('state=working updated=' + freshIso, 'state=done updated=' + new Date(now + 60_000).toISOString()).replace('- [~] Run hybrid rerank benchmark', '- [x] Run hybrid rerank benchmark').replace('- [ ] Export table', '- [x] Export table')
   const afterView = buildView(parseProgress(afterMd), ['retrieval-eval', 'stale-repo', 'finished-repo'], null, now + 60_000, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const afterModel = serveModel(afterView, [], s, new Set(), false, undefined, false, { ...group, now: now + 60_000 })
   await dom.redraw(afterModel)
-  assert.ok(hasClass(doneShelf(), 'open'), 'live AI transition from working to done auto-opens Done shelf')
-  const doneHead = walk(doneShelf()).find(n => n.tag === 'button' && hasClass(n, 'shelf-head'))
-  doneHead.click()
-  assert.ok(!hasClass(doneShelf(), 'open'), 'clicking Done shelf closes it')
-  await dom.redraw(afterModel)
-  assert.ok(!hasClass(doneShelf(), 'open'), 'redraw respects manual close of Done shelf')
+  assert.ok(!hasClass(doneShelf(), 'open'), 'a task that finishes does not open Done')
 
-  // Waiting -> done transition (not in previous Working now) also auto-opens Done shelf on desktop.
-  const waitMd = [
-    md,
-    '## wait-to-done',
-    `<!-- auto session=cc300004 agent=gemini state=waiting updated=${freshIso} -->`,
-    '### Confirm production deploy',
-    '- [?] Ship release?',
-    '<!-- /auto session=cc300004 -->',
-    '',
-  ].join('\n')
-  const waitView = buildView(parseProgress(waitMd), ['retrieval-eval', 'stale-repo', 'finished-repo', 'wait-to-done'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
-  const waitDom = await pageDom(html, serveModel(waitView, [], s, new Set(), false, undefined, false, group))
-  const waitDoneShelf = () => walk(waitDom.node('board')).find(n => hasClass(n, 'shelf') && walk(n).some(c => c.textContent === s.pgDone))
-  assert.ok(!hasClass(waitDoneShelf(), 'open'), 'desktop waiting state leaves Done shelf closed initially')
-  // Importing a two-day-old completed record does not pop open Done on desktop.
-  const twoDaysIso = new Date(now - 2 * 24 * 60 * 60_000).toISOString()
-  const oldMd = [
-    waitMd,
-    '## historic-done',
-    `<!-- auto session=cc300005 agent=codex state=done updated=${twoDaysIso} -->`,
-    '### Two-day-old completed task',
-    '- [x] Old step',
-    '<!-- /auto session=cc300005 -->',
-    '',
-  ].join('\n')
-  const oldView = buildView(parseProgress(oldMd), ['retrieval-eval', 'stale-repo', 'finished-repo', 'wait-to-done', 'historic-done'], null, now + 30_000, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
-  await waitDom.redraw(serveModel(oldView, [], s, new Set(), false, undefined, false, { ...group, now: now + 30_000 }))
-  assert.ok(!hasClass(waitDoneShelf(), 'open'), 'importing a two-day-old done record keeps Done shelf closed')
-  const waitAfterMd = waitMd.replace('state=waiting updated=' + freshIso, 'state=done updated=' + new Date(now + 60_000).toISOString()).replace('- [?] Ship release?', '- [x] Ship release')
-  const waitAfterView = buildView(parseProgress(waitAfterMd), ['retrieval-eval', 'stale-repo', 'finished-repo', 'wait-to-done'], null, now + 60_000, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
-  await waitDom.redraw(serveModel(waitAfterView, [], s, new Set(), false, undefined, false, { ...group, now: now + 60_000 }))
-  assert.ok(hasClass(waitDoneShelf(), 'open'), 'waiting-to-done AI transition auto-opens Done shelf')
+
 })
 
 test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls render icons with full tooltips', async () => {
@@ -1098,7 +1060,7 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
   assert.equal(ruleFor('.r-meta .r-step')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
   assert.equal(ruleFor('.r-meta .r-proj')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
   assert.equal(ruleFor('#board')?.declarations.find(d => d.property === 'gap')?.value, '0')
-  assert.ok(ruleFor('.shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
+  assert.ok(ruleFor('#board>:not(.gone)~:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
   assert.equal(ruleFor('.sec>.fx.gone,.sheet>.fx.gone')?.declarations.find(d => d.property === 'display')?.value, 'none')
   assert.equal(ruleFor('.side .pfoot .set-row')?.declarations.find(d => d.property === 'margin-left')?.value, 'auto')
   assert.ok(!ruleFor('.side .pfoot .set-row')?.declarations.some(d => d.property === 'flex-basis'), 'sidebar footer keeps single-row layout')
@@ -1151,7 +1113,6 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
 
   const view = buildView(parseProgress(md), ['synthetic-long-repo'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const dom = await pageDom(html, serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' }))
-  dom.node('view-all').click()
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const hasClass = (node, name) => String(node?.className ?? '').split(/\s+/).includes(name)
 
@@ -1309,7 +1270,6 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.equal(morePill?.textContent, '+2')
   assert.equal(pasteTag?.textContent, s.pgPasteNeeded)
 
-  dom.node('view-all').click()
   const staleRight = walk(dom.node('working-now')).find(n => hasClass(n, 'r-right') && hasClass(n, 't-stale'))
   assert.equal(staleRight?.getAttribute('title'), s.pgRowStaleHint)
 
@@ -1376,33 +1336,17 @@ const declared = (rules, selector, property) => rules.filter(rule => rule.ancest
 const floorPx = value => Number(/^max\((\d+)px/.exec(String(value ?? ''))?.[1] ?? NaN)
 const sizeOf = value => floorPx(light[/var\(--(text-[\w-]+)\)/.exec(String(value ?? ''))?.[1]])
 
-test('the page opens on 需要你', async () => {
-  const { dom, html } = await quietBoard('zh-TW')
-  assert.match(html, /id="shell" data-view="needs"/)
-  assert.deepEqual([...html.matchAll(/id="view-(needs|working|all|others|done)"[^>]*aria-pressed="(true|false)"/g)].map(match => match.slice(1)), [
-    ['needs', 'true'], ['working', 'false'], ['all', 'false'],
-  ])
-})
-
 const byClass = (node, name) => nodesUnder(node).filter(child => classList(child).includes(name))
 const control = (node, text) => nodesUnder(node).find(child => child.tag === 'button' && child.textContent === text)
 
-test('需要你 draws 7 then +N', async () => {
+test('every question and every running row draws with no press', async () => {
   const { dom } = await quietBoard('zh-TW', { questions: 9, working: 6 })
-  const board = dom.node('board')
-  assert.equal(byClass(dom.node('needs'), 'card').length, 5)
-  control(dom.node('needs'), STRINGS['zh-TW'].groupMore(4)).click()
   assert.equal(byClass(dom.node('needs'), 'card').length, 9)
-  assert.equal(control(dom.node('needs'), STRINGS['zh-TW'].groupMore(4)), undefined)
-  dom.node('view-working').click()
-  assert.equal(byClass(board, 'row').length, 5)
-  control(board, '+1').click()
-  assert.equal(byClass(board, 'row').length, 6)
+  assert.equal(byClass(dom.node('working-now'), 'row').length, 6)
 })
 
 test('no row shows a Copy-only pill', async () => {
   const { dom } = await quietBoard('zh-TW', { questions: 3, routes: ['none', 'send', 'mailbox'] })
-  dom.node('view-all').click()
   const board = dom.node('board')
   const rows = [...byClass(board, 'row'), ...byClass(dom.node('needs'), 'card')]
   assert.equal(rows.filter(node => node.tag === 'article').length, 3)
@@ -1415,53 +1359,43 @@ test('no row shows a Copy-only pill', async () => {
   assert.doesNotMatch(board.textContent, /Copy[ -]only|僅複製|仅复制/i)
 })
 
-test('every view explains an empty search or filter and lets the person clear it', async () => {
+test('the list explains an empty search or filter and lets the person clear it', async () => {
   const { dom, s } = await quietBoard()
   const board = dom.node('board')
   const search = dom.node('side-search')
   const query = 'synthetic no match'
-  const expectEmpty = (message, view) => {
+  const expectEmpty = message => {
     const empty = byClass(board, 'empty').find(node => !node.parentNode.parentNode.inert && node.visibleText.includes(message))
-    assert.ok(empty, `${view}: ${message}`)
+    assert.ok(empty, message)
     const clear = control(empty, s.clearFilters)
-    assert.ok(clear, `${view}: clear is beside the message`)
+    assert.ok(clear, 'clear is beside the message')
     clear.click()
-    assert.ok(!board.visibleText.includes(message), `${view}: clearing removes the empty message`)
+    assert.ok(!board.visibleText.includes(message), 'clearing removes the empty message')
   }
-  for (const view of ['needs', 'working', 'all']) {
-    dom.node(`view-${view}`).click()
-    search.value = query
-    search.events.input()
-    expectEmpty(s.pgSearchEmpty(query), view)
-    assert.equal(search.value, '')
+  search.value = query
+  search.events.input()
+  expectEmpty(s.pgSearchEmpty(query))
+  assert.equal(search.value, '')
 
-    const app = byClass(dom.node('filter-bar'), 'f-opt').find(node => byClass(node, 'f-opt-lbl')[0]?.textContent === s.pgInterfaceApp)
-    app.click()
-    expectEmpty(s.pgNoOthersFor(s.pgInterfaceApp), view)
-    assert.equal(app.getAttribute('aria-checked'), 'false')
-  }
+  const app = byClass(dom.node('filter-bar'), 'f-opt').find(node => byClass(node, 'f-opt-lbl')[0]?.textContent === s.pgInterfaceApp)
+  app.click()
+  expectEmpty(s.pgNoOthersFor(s.pgInterfaceApp))
+  assert.equal(app.getAttribute('aria-checked'), 'false')
 })
 
 test('a closed fold draws no rows', async () => {
   const { dom, s } = await quietBoard()
-  dom.node('view-all').click()
   const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
-  assert.ok(stopped, 'All shows the stopped heading')
+  assert.ok(stopped, 'the list shows the stopped heading')
   const toggle = byClass(stopped, 'shelf-head')[0]
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false')
-  assert.equal(byClass(stopped, 'row').length, 0)
-  toggle.click()
+  // Stopped starts open (#2722); closed by hand it draws nothing.
   assert.equal(toggle.getAttribute('aria-expanded'), 'true')
   assert.equal(byClass(stopped, 'row').length, 2)
   toggle.click()
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(byClass(stopped, 'row').length, 0)
-})
-
-test('the sidebar shows no flag icon', async () => {
-  const { html } = await quietBoard()
-  const needs = html.match(/<button[^>]*id="view-needs"[^>]*>[\s\S]*?<\/button>/)?.[0]
-  assert.ok(needs)
-  assert.doesNotMatch(needs, /M4 14V2\.5|\bflag\b/i)
+  toggle.click()
+  assert.equal(byClass(stopped, 'row').length, 2)
 })
 
 const contrastOf = (one, two) => {
@@ -1472,48 +1406,6 @@ const contrastOf = (one, two) => {
   const [hi, lo] = [lum(one), lum(two)].sort((a, b) => b - a)
   return (hi + 0.05) / (lo + 0.05)
 }
-
-test('status marks: with one waiting ask and one working session, the Needs you tab shows the triangle and 1 and In progress the ring and 1, each with an accessible name', async () => {
-  const { dom, html, s } = await quietBoard('en')
-  for (const where of ['tab', 'side']) {
-    const needs = dom.node(`${where}-mark-needs`)
-    const working = dom.node(`${where}-mark-working`)
-    assert.equal(needs.getAttribute('data-on'), '1', `${where}: the Needs you mark is coloured`)
-    assert.equal(needs.getAttribute('aria-hidden'), 'false', `${where}: screen readers hear the Needs you mark`)
-    assert.equal(working.getAttribute('data-on'), '1', `${where}: the In progress mark is coloured`)
-    assert.equal(working.getAttribute('aria-hidden'), 'false')
-  }
-  for (const [id, name] of [['side-mark-needs', s.markNeeds], ['side-mark-working', s.markWorking], ['tab-mark-working', s.markWorking]]) {
-    assert.ok(html.includes(`id="${id}" data-mark="${id.endsWith('needs') ? 'needs' : 'working'}" data-on="0" role="img" aria-hidden="true" aria-label="${name}"`), id)
-  }
-  assert.equal(dom.node('tab-count-needs').textContent, '1')
-  assert.equal(dom.node('tab-count-working').textContent, '1')
-  // The visible label stays beside the mark, and the mark carries its role in the markup.
-  assert.match(html, /id="tab-needs"[^>]*><span class="stmk" id="tab-mark-needs" data-mark="needs" data-on="0" role="img" aria-hidden="true" aria-label="Needs your input"><\/span><span>Needs you<\/span><span class="s-n" id="tab-count-needs"><\/span><\/button>/)
-  // Each mark is its own shape, so it reads without the colour.
-  const rules = styleRules(html)
-  const masks = ['needs', 'working', 'fresh', 'failed'].map(kind => new RegExp(`\\.stmk\\[data-mark="${kind}"\\]\\[data-on="1"\\]\\{-webkit-mask:url\\("([^"]+)"\\)`).exec(html)?.[1])
-  assert.ok(masks.every(Boolean), 'every mark has a shape')
-  assert.equal(new Set(masks).size, 4, 'no two marks share a shape')
-  assert.equal(declared(rules, '.stmk[data-mark="needs"][data-on="1"]', 'background'), 'var(--mark-needs)')
-  assert.equal(declared(rules, '.stmk[data-mark="working"][data-on="1"]', 'background'), 'var(--mark-work)')
-  assert.equal(declared(rules, '.stmk[data-mark="fresh"][data-on="1"]', 'background'), 'var(--mark-new)')
-  assert.equal(declared(rules, '.stmk[data-mark="failed"][data-on="1"]', 'background'), 'var(--mark-fail)')
-})
-
-test('status marks: at 0 neither tab shows a coloured mark', async () => {
-  const { dom, html } = await quietBoard('zh-TW', { questions: 0, working: 0 })
-  for (const id of ['tab-mark-needs', 'tab-mark-working', 'side-mark-needs', 'side-mark-working']) {
-    assert.equal(dom.node(id).getAttribute('data-on'), '0', `${id} is a muted outline`)
-    assert.equal(dom.node(id).getAttribute('aria-hidden'), 'true', `${id} says nothing to a screen reader`)
-  }
-  assert.equal(dom.node('tab-count-needs').textContent, '')
-  assert.equal(dom.node('tab-count-working').textContent, '')
-  const rules = styleRules(html)
-  assert.equal(declared(rules, '.stmk', 'background'), 'var(--muted)', 'a mark at 0 is muted')
-  assert.ok(declared(rules, '.stmk[data-mark="needs"]', 'mask'), 'Needs you keeps an outline at 0')
-  assert.ok(declared(rules, '.stmk[data-mark="working"]', 'mask'), 'In progress keeps an outline at 0')
-})
 
 test('status marks: each colour pair passes 3:1 against its theme\'s background', () => {
   for (const [theme, values] of [['light', light], ['dark', dark]]) {
@@ -1528,9 +1420,6 @@ test('status marks: each colour pair passes 3:1 against its theme\'s background'
 
 test('status marks: a working row turns its ring, a stopped row has no mark', async () => {
   const { dom, s } = await quietBoard('en')
-  dom.node('view-all').click()
-  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
-  byClass(stopped, 'shelf-head')[0].click()
   const markOfRow = title => {
     const row = byClass(dom.node('board'), 'row').find(node => byClass(node, 'r-title')[0]?.textContent === title)
     assert.ok(row, title)
@@ -1568,9 +1457,6 @@ test('status marks: the working ring turns a full circle, and with reduced motio
 test('status marks: a stuck row carries the red crossed circle, named for screen readers', async () => {
   // The page reads a row's \`stuck\` field as the producer sends it; set it on a row the page draws as a row.
   const { dom, s } = await quietBoard('en', { edit: model => { model.stopped.find(row => row.title === 'Stopped plan').stuck = { reason: 'The registry refuses the token' } } })
-  dom.node('view-all').click()
-  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
-  byClass(stopped, 'shelf-head')[0].click()
   const rowOf = title => byClass(dom.node('board'), 'row').find(node => byClass(node, 'r-title')[0]?.textContent === title)
   const row = rowOf('Stopped plan')
   assert.ok(row, 'the stuck row is on the board')
@@ -1583,17 +1469,6 @@ test('status marks: a stuck row carries the red crossed circle, named for screen
   assert.equal(marks[0].getAttribute('aria-hidden'), 'false')
   // The row beside it, with no stuck field, has no mark.
   assert.equal(byClass(rowOf('Second stopped plan'), 'stmk')[0].getAttribute('data-mark'), '')
-})
-
-test('each view shows its title at 18 px', async () => {
-  const { dom, html } = await quietBoard('zh-TW')
-  const rules = styleRules(html)
-  assert.equal(sizeOf(declared(rules, '.view-title', 'font-size')), 18)
-  assert.deepEqual(rules.filter(rule => !isTokenRule(rule) && !rule.selector.startsWith('.settings-') && rule.declarations.some(item => item.property === 'font-size' && sizeOf(item.value) === 18)).map(rule => rule.selector), ['.view-title'])
-  for (const [id, label] of [['needs', '需要你'], ['working', '進行中'], ['all', '全部']]) {
-    dom.node(`view-${id}`).click()
-    assert.equal(dom.node('view-title').textContent, label)
-  }
 })
 
 test('the 需要你 heading has the same style as the other section headings', async () => {
@@ -1688,22 +1563,24 @@ test('every removed string is gone from all three tables', () => {
   }
 })
 
-test('the strip and sidebar agree on working rows and the strip counts idle and stopped rows', async () => {
+test('the strip counts the working rows, and idle and stopped rows', async () => {
   const { s, dom } = await quietBoard()
   const shown = id => dom.node(id).textContent.replace(/\D/g, '') || '0'
-  assert.equal(shown('jump-run'), shown('count-working'), 'working')
+  assert.equal(shown('jump-run'), String(byClass(dom.node('working-now'), 'row').length), 'working')
   assert.equal(shown('jump-stop'), '3', 'the idle plan and both stopped plans')
   assert.equal(dom.node('jump-stop').getAttribute('aria-label'), `${s.pgOthers} 3`)
   dom.node('jump-stop').click()
-  assert.equal(dom.node('shell').getAttribute('data-view'), 'all', 'the count opens the corresponding shelves in All')
+  assert.equal(byClass(dom.node('board'), 'shelf-head').filter(head => head.getAttribute('aria-expanded') === 'true').length, 2, 'the count opens both shelves it counts')
 })
 
 test('pressing the strip grey count shows the stopped rows it counts', async () => {
   const { dom } = await quietBoard()
-  const stopped = () => byClass(dom.node('board'), 'shelf').find(node => node.textContent.includes('Second stopped plan'))
-  assert.equal(stopped(), undefined, 'the stopped fold starts without its rows')
+  const stopped = () => byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(STRINGS.en.pgStopped))
+  byClass(stopped(), 'shelf-head')[0].click()
+  assert.doesNotMatch(stopped().textContent, /Second stopped plan/, 'closed by hand, the fold draws no rows')
   dom.node('jump-stop').click()
   assert.equal(classList(stopped()).includes('open'), true)
+  assert.match(stopped().textContent, /Second stopped plan/)
 })
 
 // The folded row's layout (#2144), read from the boxes a headless browser draws for one synthetic board
