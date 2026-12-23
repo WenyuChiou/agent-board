@@ -6367,6 +6367,54 @@ test('the same words typed again while their send is on its way stay in the box 
   } finally { await board.close() }
 })
 
+test('words sent from a card that a search then hides are not back in its box when the card shows again (#2734)', async () => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] }
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, connected, {
+      post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    const search = dom.node('side-search')
+    const type = text => { search.value = text; search.events.input() }
+    const box = dom.boxes()[0]
+    box.value = 'blue'
+    box.events.input?.()
+    dom.send().click()
+    await dom.flush()
+    type('no card holds these words')
+    await dom.redraw(connected)
+    assert.equal(dom.boxes().length, 0, 'the search hides the card while the send is on its way')
+    answer()
+    await dom.settle()
+    type('')
+    await dom.settle()
+    assert.equal(dom.boxes()[0].value, '')
+  } finally { await board.close() }
+})
+
+test('a reason typed for Deny stays in its box while the person searches the board (#2734)', async () => {
+  const { servePage } = await sourceBoard()
+  const model = redesignModel()
+  const card = { id: 'synthetic-2734', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
+  const dom = await pageDom(servePage(EN, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }) })
+  const on = tag => pressWalk(dom.node('board')).filter(node => node.tag === tag)
+  const reason = () => on('textarea').find(node => String(node.getAttribute('data-key')).startsWith('approval:'))
+  on('button').find(node => node.textContent === EN.approvalDenyWhy).click()
+  // A redraw while the box is empty, then the words, then a search with no redraw between.
+  await dom.redraw({ ...model, background: 'synthetic change' })
+  reason().value = 'Synthetic reason'
+  reason().events.input?.()
+  const search = dom.node('side-search')
+  search.value = 'Synthetic'
+  search.events.input()
+  await dom.settle()
+  assert.equal(reason().value, 'Synthetic reason')
+})
+
 test('the same words typed again in one box of a card while their send is on its way stay, and the card\'s empty box takes them (#2484)', async () => {
   const board = await page(LIVE_QUESTION)
   try {
