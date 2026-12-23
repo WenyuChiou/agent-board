@@ -71,8 +71,8 @@ export const PAGE_OPEN_MS = 5000
 // The owner's computer keeps G3's 4,000 ms (#2190).
 export const COLD_DRAW_CI_MS = 8000
 // The page is read in this many new browsers, one after the other, and the browser's own time is the quickest of them (#2531):
-// nine CI jobs from 2026-12-15 to 12-23 failed the limit at 8,105 to 20,942 ms. Where the times were recorded, the browser
-// held 2.5 to 11.2 s of it before it asked the board for anything (usually 1.5 to 2 s), and the board answered within 70 ms.
+// nine CI jobs from 2026-12-15 to 12-23 failed the limit at 8,105 to 20,942 ms. In all nine the board answered for the page
+// and its data within 70 ms together. The rest was the browser: up to 18.8 s before it asked for the page, or seconds after.
 export const COLD_DRAW_READS = 3
 export const STARTUP_RUNS = 5
 // #2140: what the owner's computer showed on 2026-12-02 with a 1.46 MB progress file. tests/kit.test.mjs holds the

@@ -216,7 +216,7 @@ export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000
 // The cold-open total of a `readInBrowser` read made with `since`: from that moment (before the launch) to the browser's
 // start, and from its start through the first drawn frame. With more reads of the same page after it, the launch and the
 // board's own answers are still the first read's, the cold ones, and the browser's time around them is the quickest of
-// all: a runner can hold any one browser for seconds before it asks the board for anything (#2531).
+// all: a runner can hold any one browser for seconds around the board's answers (#2531).
 export const coldOpenMs = (first, ...again) => {
   const browserMs = ({ startMs, firstDrawnMs, boardMs = 0 }) => startMs + firstDrawnMs - boardMs
   return (first.beforeLaunchMs ?? 0) + (first.boardMs ?? 0) + Math.min(...[first, ...again].map(browserMs))
