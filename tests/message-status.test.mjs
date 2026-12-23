@@ -597,6 +597,8 @@ test('an answer to a Codex chat that is still open does not read Delivered while
     // The receiver went away during those seconds: nothing says the message was handed over.
     assert.equal(read(at(one, { holdUntil: undefined }), 4 * SECOND)?.state, 'queued')
   }
+  // An answer that a hook of the chat's own turn takes (#1840) goes in now, and says so.
+  assert.deepEqual(read(at(claim, { isAfterAppQuit: true, holdUntil: undefined, target: `mailbox_${'a'.repeat(24)}` }), SECOND), { state: 'queued', line: 'Queued · now', tone: 'wait' })
   // An OpenClaw session has no other program that holds it: its turn reads Delivered as soon as it runs.
   assert.equal(serve.rowReceipt('openclaw', 's1', [at(claim, { to: 'openclaw:s1' })], NOW + SECOND, en, undefined, undefined, []).receipt?.shown?.state, 'delivered')
 })

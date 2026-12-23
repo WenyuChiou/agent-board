@@ -21,8 +21,10 @@ export const NOW_ROUTE_MS = 20_000
 // A run in a Codex chat that its own app, or a window, still has open is refused a few seconds in, with nothing sent, and asked again later
 // (scripts/codex-app-receiver.ts). So it is not said to be delivered before this long after its claim (#2501).
 const OPEN_CHAT_CHECK_MS = 10_000
-export const isOpenChatChecked = (one: Pick<StatusMessage, 'claimed' | 'isAfterAppQuit' | 'isCliResume'>, now: number): boolean =>
-  one.isAfterAppQuit !== true && one.isCliResume !== true || now - one.claimed >= OPEN_CHAT_CHECK_MS
+type Claimed = Pick<StatusMessage, 'claimed' | 'target' | 'isAfterAppQuit' | 'isCliResume'>
+// One that a hook of that chat's own turn takes (#1840) has a mailbox as its target, and goes in now.
+const isRunInCodexChat = (one: Claimed): boolean => (one.isAfterAppQuit === true || one.isCliResume === true) && !isMailboxTarget(one.target)
+export const isOpenChatChecked = (one: Claimed, now: number): boolean => !isRunInCodexChat(one) || now - one.claimed >= OPEN_CHAT_CHECK_MS
 
 const isNowRoute = (one: StatusMessage): boolean => one.line === 'now' || one.line === undefined && !isMailboxTarget(one.target)
 const whenOf = (one: StatusMessage, s: Strings): string =>
@@ -79,7 +81,7 @@ export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_T
   if (one.status === 'queued' && one.wake !== undefined && (one.wake === 'failed' || one.wake === 'off' || one.wake === 'held' || now - one.updated < NOW_ROUTE_MS)) return shown('queued', one.wake === 'sent' ? s.agyWoken : one.wake === 'failed' ? s.agyWakeFailed : one.wake === 'started' ? s.agyWaking : one.wake === 'held' ? s.agyWakeHeld : s.agySidecarOff, 'wait')
   const hasClock = one.status === 'uncertain' || isNowRoute(one) || one.wake === 'sent' || one.wake === 'started'
   if (hasClock && now - one.updated >= NOW_ROUTE_MS) return unsure(s.statusWhyNoAnswer)
-  return shown('queued', s.statusQueued(hasClock && one.line !== 'reopen' ? s.statusWhenNow : `${whenOf(one, s)} · ${relativeTime(one.updated, now, s)}`), 'wait')
+  return shown('queued', s.statusQueued(hasClock && !isRunInCodexChat(one) ? s.statusWhenNow : `${whenOf(one, s)} · ${relativeTime(one.updated, now, s)}`), 'wait')
 }
 
 // When the next message turns Unsure on the 20 s clock with no event of its own: the board wakes the pages waiting on it
