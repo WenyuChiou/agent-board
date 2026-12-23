@@ -157,15 +157,15 @@ const claudePlugin = (f, { installed, enabled }) => {
   writeFileSync(join(f.env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify({ enabledPlugins: { 'agent-board@agent-board': enabled } }))
 }
 
-test('Settings agent states follow their order in all three languages', () => {
+test('Settings agent states and buttons come from the two facts in all three languages', () => {
+  const of = (kind, receives = 'paste') => ({ reports: { kind }, receives })
   for (const words of [EN, ZH_TW, ZH_CN]) {
-    // Hooks Codex has not approved wait for approval even when an old Codex card is in progress.md (#2433).
-    assert.deepEqual(settingsAgentState(true, true, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
-    assert.deepEqual(settingsAgentState(true, true, false, true, words), { state: words.settingsAgentOnBoard, button: 'remove' })
-    assert.deepEqual(settingsAgentState(true, false, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
-    assert.deepEqual(settingsAgentState(true, false, false, false, words), { state: words.settingsAgentStart, button: 'remove' })
-    assert.deepEqual(settingsAgentState(false, true, false, true, words), { state: words.settingsAgentNotSetUp, button: 'setup' })
-    assert.deepEqual(settingsAgentState(false, false, false, false, words), { state: words.settingsAgentNotInstalled, button: null })
+    const state = (facts, isSetUp, isFound) => settingsAgentState(facts, isSetUp, isFound, words, 'codex', 0)
+    assert.deepEqual(state(of('approval'), true, true), { state: `${words.settingsAgentApproval} · ${words.factPaste}`, button: 'setup' })
+    assert.deepEqual(state(of('notYet'), true, false), { state: `${words.factNotYet} · ${words.factPaste}`, button: 'remove' })
+    assert.deepEqual(state(of('stopped', 'nextTurn'), true, true), { state: `${words.factStopped} · ${words.factNextTurn}`, button: 'remove' })
+    assert.deepEqual(state(of('notYet', null), false, true), { state: words.factNotYet, button: 'setup' })
+    assert.deepEqual(state(of('notYet', null), false, false), { state: words.settingsAgentNotInstalled, button: null })
   }
 })
 
@@ -254,7 +254,7 @@ test('Settings keeps every agent row when an install record or the connect recor
     for (const agent of ['cursor', 'opencode', 'grok']) {
       const row = rows.find(one => one.agent === agent)
       assert.equal(row.note, EN.setupErrorRecord(`install-${agent}.json`, join('~', '.agent-board')), agent)
-      assert.deepEqual({ state: row.state, button: row.button }, { state: EN.settingsAgentStart, button: 'remove' }, agent)
+      assert.deepEqual({ state: row.state.split(' · ')[0], button: row.button }, { state: EN.factNotYet, button: 'remove' }, agent)
     }
     assert.equal(rows.find(row => row.agent === 'muse').note, undefined)
     // A press on a damaged row gets setup's own refusal for that record and changes nothing in the home.
@@ -323,7 +323,7 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
       const rows = await board.call('GET', '/api/agents')
       assert.equal(rows.status, 200, rows.text)
       const cursor = rows.json().rows.find(row => row.agent === 'cursor')
-      assert.equal(cursor.state, EN.settingsAgentStart)
+      assert.match(cursor.state, /^Reports: /)
       assert.equal(cursor.note, EN.settingsAgentConnector('Cursor'))
       if (hasOtherInstall) assert.equal(rows.json().rows.find(row => row.agent === 'muse').note, undefined)
       const before = files(f.home)
@@ -337,6 +337,8 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
   }
 })
 
+const notYet = `${EN.factNotYet} · ${EN.factNextTurn}`
+
 test('Settings takes the approval setup recorded only for the Codex this board was started with (#2611)', { timeout: 30_000 }, async () => {
   const f = fixture()
   const programs = setupPrograms(f.root, f.env, ['codex'])
@@ -347,7 +349,7 @@ test('Settings takes the approval setup recorded only for the Codex this board w
   mkdirSync(dirname(other))
   cpSync(executable, other)
   programs.clear()
-  for (const [args, state] of [[[], EN.settingsAgentStart], [['--codex-bin', executable], EN.settingsAgentStart], [['--codex-bin', other], EN.settingsAgentApprovalUnknown]]) {
+  for (const [args, state] of [[[], notYet], [['--codex-bin', executable], notYet], [['--codex-bin', other], `${EN.settingsAgentApprovalUnknown} · ${EN.factPaste}`]]) {
     const board = await f.start(...args)
     try {
       const result = await board.call('GET', '/api/agents')
@@ -358,7 +360,7 @@ test('Settings takes the approval setup recorded only for the Codex this board w
   writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex'))
   const board = await f.start()
   try {
-    assert.equal((await board.call('GET', '/api/agents')).json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentOnBoard, 'approved, with a card of its own (#2451)')
+    assert.equal((await board.call('GET', '/api/agents')).json().rows.find(row => row.agent === 'codex').state, `${EN.factYes(EN.doctor.plain.ago.days(Math.floor((Date.now() - Date.parse('2020-01-01T00:00:00Z')) / 86_400_000)))} · ${EN.factNextTurn}`, 'approved, with a card of its own (#2451)')
   } finally { await board.close() }
   assert.deepEqual(programs.calls(), [], 'Settings reads never start Codex')
 })
@@ -389,11 +391,11 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.deepEqual(first.map(row => row.agent), [...setupAgents, 'claude'])
     const row = (rows, agent) => rows.find(one => one.agent === agent)
     assert.equal(row(first, 'antigravity').state, EN.settingsAgentNotInstalled)
-    assert.equal(row(first, 'cursor').state, EN.settingsAgentNotSetUp)
-    assert.equal(row(first, 'opencode').state, EN.settingsAgentOnBoard)
-    assert.equal(row(first, 'muse').state, EN.settingsAgentStart)
-    assert.equal(row(first, 'codex').state, EN.settingsAgentApproval)
-    assert.equal(row(first, 'claude').state, EN.settingsAgentStart)
+    assert.equal(row(first, 'cursor').state, EN.factNotYet)
+    assert.match(row(first, 'opencode').state, /^Reports: yes, last /)
+    assert.match(row(first, 'muse').state, /^Reports: not yet · /)
+    assert.ok(row(first, 'codex').state.startsWith(EN.settingsAgentApproval + ' · '))
+    assert.match(row(first, 'claude').state, /^Reports: not yet · /)
     const codexPreview = await board.call('GET', '/api/agents?agent=codex&action=setup')
     assert.equal(codexPreview.status, 200, codexPreview.text)
     assert.equal(codexPreview.json().note, EN.settingsAgentSetupConfirm('Codex', codexPreview.json().count, true))
@@ -402,7 +404,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(before, 0)
     await getRows()
     writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex', 'b2c3d4e5'))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentApproval, 'untrusted hooks wait for approval even with an old Codex block, without waiting for detection (#2433)')
+    assert.ok(row(await getRows(), 'codex').state.startsWith(EN.settingsAgentApproval), 'untrusted hooks wait for approval even with an old Codex block, without waiting for detection (#2433)')
     assert.equal(checks(), before, 'polling does not query Codex')
     writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode'))
     const setup = board.call('POST', '/api/agents/setup', { agent: 'codex' })
@@ -415,7 +417,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentStart, 'the approval setup just recorded reads as given (#2611)')
+    assert.match(row(await getRows(), 'codex').state, /^Reports: not yet · /, 'the approval setup just recorded reads as given (#2611)')
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)
@@ -426,7 +428,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const failed = await board.call('POST', '/api/agents/setup', { agent: 'cursor' })
     assert.equal(failed.status, 409)
     assert.equal(failed.json().note, EN.setupErrorConflict('Cursor'))
-    assert.equal(row(await getRows(), 'cursor').state, EN.settingsAgentNotSetUp)
+    assert.equal(row(await getRows(), 'cursor').state, EN.factNotYet)
     for (const agent of [null, 7, {}, '../../cursor', '__proto__', 'cursor,codex']) {
       for (const action of ['setup', 'remove']) assert.equal((await board.call('POST', '/api/agents/' + action, { agent })).status, 400)
     }
@@ -517,7 +519,7 @@ test('Settings shows an earlier Gemini CLI install with Remove only, and counts 
   try {
     let rows = (await board.call('GET', '/api/agents')).json().rows
     const gemini = rows.find(row => row.agent === 'gemini')
-    assert.deepEqual({ state: gemini?.state, button: gemini?.button }, { state: EN.settingsAgentStart, button: 'remove' })
+    assert.deepEqual({ state: gemini?.state.split(' · ')[0], button: gemini?.button }, { state: EN.factNotYet, button: 'remove' })
     assert.equal(rows.find(row => row.agent === 'cursor').note, undefined, 'Cursor is not the last install')
     const before = files(f.home)
     for (const request of [() => board.call('GET', '/api/agents?agent=gemini&action=setup'), () => board.call('POST', '/api/agents/setup', { agent: 'gemini' })]) {
@@ -642,7 +644,7 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   let isSetUp = false
   let isFailing = false
   const dom = settingsDom(false, (path, body) => {
-    if (path === '/api/agents') return { ok: true, rows: [{ agent: 'cursor', name: 'Cursor', state: isSetUp ? EN.settingsAgentStart : EN.settingsAgentNotSetUp, button: isSetUp ? 'remove' : 'setup' }] }
+    if (path === '/api/agents') return { ok: true, rows: [{ agent: 'cursor', name: 'Cursor', state: EN.factNotYet, button: isSetUp ? 'remove' : 'setup' }] }
     if (path.startsWith('/api/agents?')) return { ok: true, count: 7, note: isSetUp ? EN.settingsAgentRemoveConfirm('Cursor') : EN.settingsAgentSetupConfirm('Cursor', 7, false) }
     assert.deepEqual(JSON.parse(JSON.stringify(body)), { agent: 'cursor' })
     if (isFailing) return { ok: false, note: 'Synthetic setup refusal' }
@@ -709,7 +711,7 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
     assert.ok(html.includes(words.settingsAgents))
     const dom = settingsDom(true, () => ({ ok: true, rows: [
       { agent: 'cursor', name: 'Cursor', state: words.settingsAgentNotSetUp, button: 'setup' },
-      { agent: 'codex', name: 'Codex', state: words.settingsAgentOnBoard, button: 'remove' },
+      { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove' },
     ] }), words)
     dom.node('settings-toggle').click()
     await dom.settle()
@@ -751,4 +753,28 @@ test('a held settings lock names its full path on the local page and only its fi
     assert.ok(!phone.text.includes(network.data), 'the network page never shows the data folder')
     for (const f of [home, network]) assert.equal(readFileSync(lockOf(f), 'utf8'), 'synthetic held lock\n')
   } finally { await Promise.all([board.close(), lanBoard.close()]) }
+})
+
+test('Settings and doctor give the same two facts for every AI from one home (#2684)', { timeout: 30_000 }, async () => {
+  const f = fixture()
+  setupPrograms(f.root, f.env, ['codex'])
+  for (const agent of ['codex', 'opencode', 'muse']) f.local('--codex-setup', '--agent', agent, '--apply')
+  claudePlugin(f, { installed: true, enabled: true })
+  writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode') + block('cursor', 'b2c3d4e5'))
+  writeFileSync(join(f.data, 'hook-errors.log'), `${new Date().toISOString()} muse REPORTER_FAILED LOCK_BUSY\n`)
+  // Doctor exits 1 here for the failed save.
+  const doctorFacts = () => {
+    const result = spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data, '--progress-file', f.progress, '--lang', 'en'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+    return new Map(JSON.parse(result.stdout).checks.filter(check => check.check === 'ai').map(check => [check.agent, check.facts]))
+  }
+  const board = await f.start()
+  try {
+    const rows = (await board.call('GET', '/api/agents')).json().rows
+    const alone = new Map(rows.map(row => [row.agent, row.facts]))
+    assert.equal(alone.get('muse').reports.kind, 'stopped')
+    assert.equal(alone.get('codex').reports.kind, 'approval')
+    assert.equal(alone.get('opencode').reports.kind, 'yes')
+    assert.deepEqual(alone.get('cursor'), { reports: { kind: 'notYet' }, receives: null })
+    assert.deepEqual(doctorFacts(), alone)
+  } finally { await board.close() }
 })

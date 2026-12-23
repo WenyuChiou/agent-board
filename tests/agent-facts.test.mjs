@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { test } from 'node:test'
+
+const loader = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (context.parentURL?.startsWith(new URL('../', import.meta.url).href) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) return nextResolve(`${specifier}.ts`, context)
+    return nextResolve(specifier, context)
+  },
+})
+const { agentFacts, factsLine } = await import('../hooks/agent-facts.ts')
+const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+const { SURFACE_IDS } = await import('../hooks/messaging.ts')
+const { EN } = await import('../hooks/strings-en.ts')
+const { ZH_TW } = await import('../hooks/i18n.ts')
+const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
+loader.deregister()
+
+const now = Date.parse('2026-12-22T12:00:00Z')
+const at = minutes => new Date(now - minutes * 60_000).toISOString()
+const block = (agent, minutes, session = 'a1b2c3d4') => [`<!-- auto session=${session} agent=${agent} state=working updated=${at(minutes)} -->`, '### Work', '- [~] Step', `<!-- /auto session=${session} -->`]
+const facts = (more = {}) => agentFacts({ agent: 'cursor', isSetUp: true, isBroken: false, installed: true, trust: undefined, lines: [], log: '', routes: RECEIVER_ROUTES, now, ...more })
+const failed = (minutes, rest = 'cursor REPORTER_FAILED LOCK_BUSY') => `${at(minutes)} ${rest}`
+
+test('an AI with only an old block and no hook installed reports not yet, and nothing is said about answers (#2684)', () => {
+  const found = facts({ isSetUp: false, installed: null, lines: block('cursor', 90_000) })
+  assert.deepEqual(found, { reports: { kind: 'notYet' }, receives: null })
+})
+
+test('the first rule that holds names the reports: repair, approval, not checked, stopped, yes, not yet (#2684)', () => {
+  const lines = block('cursor', 5)
+  const log = failed(1)
+  assert.equal(facts({ isBroken: true, trust: false, lines, log }).reports.kind, 'needsRepair')
+  assert.equal(facts({ installed: false, trust: false, lines, log }).reports.kind, 'needsRepair')
+  assert.equal(facts({ trust: false, lines, log }).reports.kind, 'approval')
+  assert.equal(facts({ trust: 'unknown', lines, log }).reports.kind, 'unchecked')
+  assert.equal(facts({ installed: null, lines, log }).reports.kind, 'unchecked')
+  assert.equal(facts({ lines, log }).reports.kind, 'stopped')
+  assert.deepEqual(facts({ lines }).reports, { kind: 'yes', at: Date.parse(at(5)) })
+  assert.deepEqual(facts().reports, { kind: 'notYet' })
+  // A week without use is not stopped: the line shows the time.
+  assert.deepEqual(facts({ lines: block('cursor', 10_000) }).reports, { kind: 'yes', at: Date.parse(at(10_000)) })
+  // The newest block counts, and another AI's block does not.
+  assert.deepEqual(facts({ lines: [...block('cursor', 50), ...block('cursor', 7, 'b2c3d4e5'), ...block('codex', 1, 'c3d4e5f6')] }).reports, { kind: 'yes', at: Date.parse(at(7)) })
+})
+
+test('only a failed save of a report, later than the newest block and recent, stops an AI (#2684)', () => {
+  const lines = block('cursor', 30)
+  const kind = log => facts({ lines, log }).reports.kind
+  for (const rest of ['cursor REPORTER_FAILED LOCK_BUSY', 'cursor REPORTER_FAILED', 'cursor turn REPORTER_TIMEOUT', 'cursor prompt INPUT_TIMEOUT', 'cursor REPORTER_QUEUE_FULL', 'cursor REPORTER_UPGRADE_REQUIRED']) assert.equal(kind(failed(10, rest)), 'stopped', rest)
+  // Wait, hold, hand-over, plan and recovery lines, and lines that lose nothing.
+  for (const rest of ['cursor StopWait REPORTER_TIMEOUT', 'cursor StopHold REPORTER_FAILED LOCK_BUSY', 'cursor Deliver REPORTER_FAILED', 'cursor Plan REPORTER_FAILED LOCK_BUSY',
+    'cursor HOOK_RECOVERY_NEEDED', 'cursor REPORTER_QUEUED', 'cursor CLEANUP_FAILED', 'cursor Stop PENDING_DROPPED_OVERDUE', 'cursor HOOK_WRITE_FAILED', 'codex REPORTER_FAILED LOCK_BUSY']) assert.equal(kind(failed(10, rest)), 'yes', rest)
+  assert.equal(kind(failed(40)), 'yes', 'earlier than the newest block')
+  assert.equal(facts({ lines: [...lines, ...block('cursor', 1, 'b2c3d4e5')], log: failed(10) }).reports.kind, 'yes', 'the next saved report')
+  assert.equal(facts({ log: failed(10) }).reports.kind, 'stopped', 'no block at all')
+  assert.equal(facts({ log: failed(25 * 60) }).reports.kind, 'notYet', 'older than doctor calls recent')
+})
+
+test('a failed run whose event was kept in the queue stops an AI only well after the last save (#2684)', () => {
+  // The queued event is saved later under the time its hook started, a few seconds before the failure line.
+  const queued = minutes => `${failed(minutes)}\n${failed(minutes, 'cursor REPORTER_QUEUED')}`
+  assert.equal(facts({ lines: block('cursor', 10.1), log: queued(10) }).reports.kind, 'yes')
+  assert.equal(facts({ lines: block('cursor', 30), log: queued(10) }).reports.kind, 'stopped')
+})
+
+test('a live connection reads Right away; else a recorded mailbox route At its next turn; else Only by pasting (#2684)', () => {
+  const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexDaemon, turn: 't', expires: now + 1000, scope: 'session' }
+  const link = (connections, state = 'idle') => ({ connections, mailboxes: [], stateOfSession: () => state })
+  const of = more => facts({ agent: 'codex', trust: true, ...more }).receives
+  assert.equal(of({ link: link([live]) }), 'now')
+  // The connection ends: the next look reads the mailbox route.
+  assert.equal(of({ link: link([{ ...live, expires: now }]) }), 'nextTurn')
+  assert.equal(of({ link: link([live], undefined) }), 'nextTurn')
+  assert.equal(of({}), 'nextTurn')
+  assert.equal(of({ routes: [] }), 'paste')
+  // Hooks not approved have no next turn that reads a mailbox.
+  assert.equal(of({ trust: false }), 'paste')
+  assert.equal(of({ trust: 'unknown' }), 'paste')
+  assert.equal(of({ installed: false }), 'paste')
+})
+
+test('the three languages carry the same facts (#2684)', () => {
+  const cases = [{ reports: { kind: 'notYet' }, receives: null }, { reports: { kind: 'yes', at: now - 5 * 60_000 }, receives: 'now' }, { reports: { kind: 'stopped' }, receives: 'nextTurn' },
+    { reports: { kind: 'needsRepair' }, receives: 'paste' }, { reports: { kind: 'approval' }, receives: 'paste' }, { reports: { kind: 'unchecked' }, receives: 'paste' }]
+  for (const words of [EN, ZH_TW, ZH_CN]) {
+    const lines = cases.map(one => factsLine(one, words, 'hermes', now))
+    assert.equal(new Set(lines).size, cases.length)
+    assert.ok(!lines[0].includes(' · '), 'not set up: no word about answers')
+    assert.ok(lines.slice(1).every(line => line.split(' · ').length === 2), lines.join('\n'))
+    assert.ok(lines[1].includes(words.doctor.plain.ago.minutes(5)))
+  }
+  assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Reports: yes, last 5 min ago · Can receive an answer: right away')
+  assert.equal(factsLine(cases[2], EN, 'cursor', now), 'Reports: stopped, its last report could not be saved · Can receive an answer: at its next turn')
+  assert.equal(factsLine(cases[4], EN, 'codex', now), `${EN.settingsAgentApproval} · Can receive an answer: only by pasting`)
+})
