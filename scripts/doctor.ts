@@ -1,5 +1,5 @@
 import { agentFacts, factsLine, hookLine, isDamagedRecord, isRecentHook, waitEvents } from '../hooks/agent-facts'
-import type { AgentFacts } from '../hooks/agent-facts'
+import type { AgentFacts, SetupRefusal } from '../hooks/agent-facts'
 import { scanBlocks } from '../hooks/blocks'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -12,7 +12,7 @@ import { pause } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
-import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
+import { PENDING_LIMIT, PENDING_WARN, queuedNames, queuedReports } from '../hooks/pending-queue'
 import type { SetupInspection } from './codex-local'
 
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
@@ -165,7 +165,8 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string; event?: string }>()
   const isRecent = (at: string): boolean => isRecentHook(c.now, at)
   let hookLog = ''
-  const checked = new Map<string, { isManaged?: boolean; isBlocked?: boolean; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
+  const queueFs = { readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }
+  const checked = new Map<string, { isManaged?: boolean; blocked?: SetupRefusal; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined }>()
   let isLogRead = false
   await group('hooks', add => {
     const log = fs.read(join(c.home, '.agent-board', 'hook-errors.log')) ?? ''
@@ -189,7 +190,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       add({ agent, count, lastAt, ...(event ? { event } : {}) }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent}${event ? ` ${event}` : ''} ×${count} (${lastAt})`)
     }
     // This board's events waiting to be applied (hooks/pending-queue.ts, #2622): from the filling mark up, the queue is named.
-    const waiting = queuedNames({ readdirSync: (dir: string) => fs.list(dir), readFileSync: (file: string) => fs.read(file) ?? (() => { throw new Error('UNREADABLE') })() }, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN).length
+    const waiting = queuedNames(queueFs, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32', PENDING_WARN).length
     if (waiting >= PENDING_WARN) add({ count: waiting }, d.hooks, 'QUEUE_FILLING', `${waiting} / ${PENDING_LIMIT}`)
   })
   await group('saves', add => {
@@ -228,11 +229,11 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
         if (text === null && !connected.includes(agent)) continue
         checked.set(agent, { isBroken: text !== null && isDamagedRecord(text), installed: null, trust: agent === 'codex' ? 'unknown' : undefined })
         // Setup reads every agent's record, so it names a record it refuses before the files list below is looked at.
-        const { installed, isBlocked, hermesTrust, codexTrust } = await c.setup(agent, text === null)
+        const { installed, blocked, hermesTrust, codexTrust } = await c.setup(agent, text === null)
         if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
         const trust = agent === 'codex' && installed ? codexTrust === true || await readTrust(c.trust, c.trustMs) : hermesTrust
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
-        checked.set(agent, { isManaged: text === null, isBlocked, isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
+        checked.set(agent, { isManaged: text === null, blocked, isBroken: false, installed, trust: trust === 'unavailable' ? 'unknown' : trust })
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
         const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
         if (installed === false) add(data, d.setup, 'SETUP_INCOMPLETE', detail)
@@ -388,14 +389,15 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     const blocks = scanBlocks((readProgress() ?? '').split('\n'))
     const hasClaude = c.hasClaude?.() === true
     const page = await c.boardFacts?.().catch(() => null)
+    const queued = queuedReports(queueFs, { join, resolve }, join(c.data, 'pending'), c.progress, process.platform === 'win32')
     for (const agent of [...setupAgents, ...retiredAgents.filter(one => checked.has(one)), ...(hasClaude ? ['claude'] : [])]) {
       const isSetUp = agent === 'claude' || checked.has(agent)
       // Claude Code's plugin and a retired agent's old hooks have no setup check.
       const found = retiredAgents.some(one => one === agent) || agent === 'claude' ? { isBroken: checked.get(agent)?.isBroken === true, installed: true, trust: undefined } : checked.get(agent) ?? { isBroken: false, installed: null, trust: undefined }
-      const facts = agentFacts({ agent, isSetUp, ...found, blocks, log: hookLog, routes: RECEIVER_ROUTES, now: c.now })
+      const facts = agentFacts({ agent, isSetUp, ...found, blocks, log: hookLog, queued, routes: RECEIVER_ROUTES, now: c.now })
       // Only the running page knows the open conversations.
       const open = page?.[agent]?.receives
-      if (isSetUp && (open === 'now' || open === 'soon' || open === 'paste' && facts.receives !== null)) facts.receives = open
+      if (isSetUp && (open === 'now' || open === 'soon' || open === 'quit' || open === 'paste' && facts.receives !== null)) facts.receives = open
       checks.push({ check: 'ai', status: 'ok', agent, facts, isShown: isSetUp })
     }
   } catch { checks.push({ check: 'ai', status: 'unavailable', code: 'CHECK_UNAVAILABLE', breaks: d.unavailable[0], fix: d.unavailable[1] }) }

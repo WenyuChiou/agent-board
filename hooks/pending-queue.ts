@@ -35,3 +35,15 @@ export const queuedNames = (fs: any, path: any, directory: string, progress: str
   }
   return kept
 }
+
+// The events this board still has queued: whose each is and when its hook started. For Settings and doctor (#2684); no hook runs this.
+export type QueuedReport = { agent: string; at: number }
+export const queuedReports = (fs: any, path: any, directory: string, progress: string, isWindows: boolean): QueuedReport[] =>
+  queuedNames(fs, path, directory, progress, isWindows, 0).flatMap(name => {
+    try {
+      const entry = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
+      const agent = entry.kind === 'raw' ? entry.argv[entry.argv.indexOf('--agent') + 1] : entry.agent
+      const at = Number(name.slice(0, 15))
+      return typeof agent === 'string' && at > 0 ? [{ agent, at }] : []
+    } catch { return [] }
+  })

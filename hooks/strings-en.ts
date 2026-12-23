@@ -1044,6 +1044,7 @@ export const EN: Strings = {
   factUnchecked: 'Not checked',
   factNow: 'Answers: right away',
   factSoon: 'Answers: soon',
+  factQuit: 'Answers: once its app is fully quit',
   factNextTurn: 'Answers: at its next turn',
   factOpen: 'Answers: while a session is open',
   factPaste: 'Answers: only by pasting',

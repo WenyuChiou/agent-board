@@ -1396,7 +1396,7 @@ export const startServer = (o: ServeOptions): void => {
             const { connections, mailboxes, sidecar, holds } = messaging.snapshot(Date.now())
             link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
           } catch {}
-          const rows = await o.agents.rows(link, o.routes)
+          const rows = await o.agents.rows(link, isLan ? null : o.routes)
           return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })

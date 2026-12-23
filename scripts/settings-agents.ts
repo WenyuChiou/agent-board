@@ -1,11 +1,12 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { boardRun } from '../hooks/board-commands'
 import { scanBlocks } from '../hooks/blocks'
 import { agentFacts, isDamagedRecord } from '../hooks/agent-facts'
-import type { FactsLink } from '../hooks/agent-facts'
+import type { FactsLink, SetupRefusal } from '../hooks/agent-facts'
 import { hermesHome } from '../hooks/hermes-home'
+import { queuedReports } from '../hooks/pending-queue'
 import type { Strings } from '../hooks/i18n'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import type { ReceiverRoutes } from '../hooks/messaging'
@@ -21,7 +22,7 @@ import { discoverSetupAgents, hasBoardPlugin, isBoardPluginDisabled, retiredAgen
 type AgentPlan = LocalPlan & { data: string; installed?: boolean; hooksTrusted?: boolean | 'unknown'; managedBy?: string }
 type AgentResult = { status: number; note: string; count?: number }
 export type SettingsAgentControl = {
-  rows: (link?: FactsLink, routes?: readonly ReceiverRoutes[]) => Promise<SettingsAgentRow[]>
+  rows: (link?: FactsLink, routes?: readonly ReceiverRoutes[] | null) => Promise<SettingsAgentRow[]>
   preview: (agent: unknown, action: unknown) => Promise<AgentResult>
   change: (agent: unknown, action: 'setup' | 'remove') => Promise<AgentResult>
 }
@@ -60,7 +61,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     if (result === undefined) throw new Error('UNKNOWN')
     return result as AgentPlan
   }
-  type Inspected = { installed: boolean | null; isBlocked?: boolean; trust: boolean | 'unknown' | undefined }
+  type Inspected = { installed: boolean | null; blocked?: SetupRefusal; trust: boolean | 'unknown' | undefined }
   // Doctor's own reading of a set-up agent (scripts/doctor.ts): its files, and the approval they show. It starts no program.
   const inspect = async (agent: string, connector: ConnectTransaction['state'] | undefined): Promise<Inspected> => {
     try {
@@ -72,7 +73,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
         connector,
       })
       if (result === undefined) throw new Error('UNKNOWN')
-      if (agent !== 'codex' || !result.installed) return { installed: result.installed, isBlocked: result.isBlocked, trust: result.hermesTrust }
+      if (agent !== 'codex' || !result.installed) return { installed: result.installed, blocked: result.blocked, trust: result.hermesTrust }
       if (result.codexTrust === true) return { installed: true, trust: true }
       const config = join(resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex'))), 'config.toml')
       return { installed: true, trust: existsSync(config) ? codexTrustFromToml(readFileSync(config, 'utf8')) : false }
@@ -151,23 +152,25 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
   const hookLog = (): string => {
     try { return readFileSync(join(home, '.agent-board', 'hook-errors.log'), 'utf8') } catch { return '' }
   }
-  const rows = async (link?: FactsLink, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): Promise<SettingsAgentRow[]> => {
+  const rows = async (link?: FactsLink, routes: readonly ReceiverRoutes[] | null = RECEIVER_ROUTES): Promise<SettingsAgentRow[]> => {
     let snapshot: Snapshot | null
     do { snapshot = await detect() } while (snapshot === null)
     const blocks = scanBlocks(o.readProgress().split('\n'))
     const log = hookLog(), now = Date.now()
+    const queued = queuedReports({ readdirSync, readFileSync }, { join, resolve }, join(data, 'pending'), o.progress, process.platform === 'win32')
     const setUp = new Set([...snapshot.installed, ...snapshot.connected])
     const agents: string[] = [...setupAgents, ...retiredAgents.filter(agent => setUp.has(agent)), ...(snapshot.hasClaude ? ['claude'] : [])]
     return agents.map(agent => {
       const isSetUp = agent === 'claude' || setUp.has(agent)
       // Claude Code's plugin and a retired agent's old hooks have no setup check.
       const checked = snapshot.inspected.get(agent) ?? { installed: true, trust: undefined }
-      const facts = agentFacts({ agent, isSetUp, isManaged: snapshot.connected.has(agent) && !snapshot.installed.has(agent), isBroken: snapshot.broken.has(agent), ...checked, blocks, log, routes, link, now })
+      const facts = agentFacts({ agent, isSetUp, isManaged: snapshot.connected.has(agent) && !snapshot.installed.has(agent), isBroken: snapshot.broken.has(agent), ...checked, blocks, log, queued, routes, link, now })
       const state = settingsAgentState(facts, isSetUp, snapshot.found.has(agent), o.words(), agent, now)
       const name = o.words().agentNames[agent] ?? agent
+      const blocked = snapshot.inspected.get(agent)?.blocked
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? facts.reports.kind === 'needsRepair' ? o.words().localSummary.connectRepair : o.words().settingsAgentConnector(name)
-        : snapshot.inspected.get(agent)?.isBlocked === true ? setupFailure(new Error('INSTALL_CONFLICT'), agent, o.words()).message
+        : blocked !== undefined ? setupFailure(new Error(blocked), agent, o.words()).message
         : isSetUp && (agent === 'claude' || setUp.size === 1) ? refusal(agent) : undefined
       return { agent, name, ...state, facts, ...(note === undefined ? {} : { note }) }
     })

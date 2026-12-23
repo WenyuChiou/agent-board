@@ -1036,6 +1036,7 @@ export const ZH_CN: Strings = {
   factUnchecked: '没查到',
   factNow: '回答：马上收到',
   factSoon: '回答：等一下就收到',
+  factQuit: '回答：完全退出它的 app 后收到',
   factNextTurn: '回答：下一回合收到',
   factOpen: '回答：会话开着时收到',
   factPaste: '回答：只能粘贴',

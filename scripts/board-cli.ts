@@ -4729,7 +4729,7 @@ const doctor = async (): Promise<void> => {
     // The rows of the page that answered doctor's ping, on loopback and with that page's own token. Nothing is sent to an AI.
     boardFacts: async () => {
       if (answering === null) return null
-      const res = await fetch(`http://127.0.0.1:${answering.port}/api/agents`, { headers: { 'x-board-token': tokenOf(answering.url) }, signal: AbortSignal.timeout(DOCTOR_PING_MS) })
+      const res = await fetch(`http://127.0.0.1:${answering.port}/api/agents`, { headers: { 'x-board-token': tokenOf(answering.url) }, redirect: 'error', signal: AbortSignal.timeout(DOCTOR_PING_MS) })
       if (!res.ok) return null
       const { rows } = await res.json() as { rows: { agent: string; facts?: AgentFacts }[] }
       return Object.fromEntries(rows.flatMap(row => row.facts === undefined ? [] : [[row.agent, row.facts]]))
