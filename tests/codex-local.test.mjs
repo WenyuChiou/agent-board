@@ -8000,6 +8000,21 @@ const linkHermesSkills = f => {
   symlinkSync(join(f.home, '.agents', 'skills'), join(f.home, '.hermes', 'skills'), process.platform === 'win32' ? 'junction' : 'dir')
   return join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
 }
+// The shared skill has a second name through the link, and only Codex's run moved its own record to the new words. Hermes's
+// removal leaves it: Codex still uses that file.
+test('removing Hermes leaves the shared skill Codex uses when Hermes\'s skills folder is a link to it and Codex\'s setup wrote it in another language', () => fixture(f => {
+  const alias = linkHermesSkills(f)
+  for (const [agent, lang] of [['hermes', 'en'], ['codex', 'zh-TW']]) {
+    const installed = f.install('--agent', agent, '--lang', lang, '--apply')
+    assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  }
+  const wanted = readFileSync(f.skill, 'utf8')
+  assert.equal(readFileSync(alias, 'utf8'), wanted, 'one file under two names')
+  assert.notEqual(recordOf(f, 'hermes').files[alias], recordOf(f, 'codex').files[f.skill], "Hermes's record still names the first words")
+  const removed = f.install('--remove', '--agent', 'hermes', '--lang', 'zh-TW', '--apply')
+  assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+  assert.equal(readFileSync(f.skill, 'utf8'), wanted, "Codex's skill stays")
+}))
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.

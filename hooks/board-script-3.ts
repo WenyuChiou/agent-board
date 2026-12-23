@@ -2447,7 +2447,7 @@ export const LINES = [
 "      keptCode.push(file);",
 "    } else if (isEdited)",
 "      conflicts.push(file);",
-"    else if (remove ? owned : existing !== desired)",
+"    else if (remove ? owned || file === worker && existing === desired && !isUnreadable(file) && Object.hasOwn(manifest.files, file) : existing !== desired)",
 "      changes.push({ file, action: remove ? \"remove\" : existing === null ? \"create\" : \"update\" });",
 "  }",
 "  const ownPending = pendingOf(agent);",
