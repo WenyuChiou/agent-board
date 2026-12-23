@@ -7,7 +7,7 @@ import { isSharedLockStuck, LOCAL_LOCK_STALE_MS } from '../hooks/lock-state'
 import { gateGuardOf, withLocalLock } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
 import { isQuestionProof, questionProofJson, questionProofOf } from '../hooks/questions'
-import { diagnose, doctorOutput, lockState } from './doctor'
+import { diagnose, doctorOutput, lockState, settledLockState } from './doctor'
 import type { Context, RepairTarget } from './doctor'
 
 type Stage = 'planned' | 'before-move' | 'move' | 'probe' | 'probe-write' | 'owner'
@@ -43,7 +43,7 @@ const repairState = (c: LockRepairContext, { code, file }: RepairTarget): Result
       if (text === null || proof === null || isQuestionProof(text, proof.kind, proof.hash)) return 'gone'
       return null
     }
-    const state = lockState({ ...c, now: Date.now() }, file, code === 'SETTINGS_LOCK_STALE')
+    const state = settledLockState({ ...c, now: Date.now() }, file, code === 'SETTINGS_LOCK_STALE')
     if (!state.exists) return 'gone'
     if (state.owner === 'alive') return 'inUse'
     if (state.owner === 'unknown') return 'unavailable'
