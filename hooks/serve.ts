@@ -5050,9 +5050,19 @@ const PAGE_SCRIPT = String.raw`
     node.appendChild(node.numberNode);
     return node;
   }
-  // Every section is on the page, so a count at the top only brings its own into sight.
+  // Every section is on the page, so a count at the top only brings its own into sight. The focus goes with it, so the
+  // next Tab goes on from there and does not scroll back up.
   function scrollToPart(node) {
-    if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start', behavior: moving() ? 'smooth' : 'auto' });
+    if (!node) return;
+    if (typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'start', behavior: moving() ? 'smooth' : 'auto' });
+    var head = node.querySelector('[data-part]') || node.querySelector('button[data-shelf]');
+    if (head) head.focus({ preventScroll: true });
+  }
+  // A section's heading, which a count at the top gives the focus: no Tab stops at it.
+  function partHeading(heading, name) {
+    heading.setAttribute('data-part', name);
+    heading.setAttribute('tabindex', '-1');
+    return heading;
   }
   function sectionNode(name) {
     return Array.from(board.childNodes).filter(function (node) { return node.getAttribute && node.getAttribute('data-sec') === name; })[0];
@@ -5307,7 +5317,8 @@ const PAGE_SCRIPT = String.raw`
     else home.insertBefore(foot, document.getElementById('note'));
   }
   // While a row is open the list it is in keeps its order, so what is being read does not move; anything new comes first,
-  // except a session's next row, which takes the place its last one left.
+  // except a session's next row, which takes the place its last one left, and a new running row, which comes after the row
+  // it follows in the running list's own order, so it does not move to its project later (#2722).
   // While an answer is half typed, anything new comes last, so the box being typed in stays where it is (#2722).
   // A reply box's words are held under its card's key, session and question (replyBox): words left for an earlier
   // question of the same key hold nothing.
@@ -5341,11 +5352,14 @@ const PAGE_SCRIPT = String.raw`
         place[ref.key] = place[old];
         gone.splice(gone.indexOf(old), 1);
       });
-      ordered = refs.map(function (ref, index) { return { ref: ref, index: index }; }).sort(function (a, b) {
-        var fresh = isTyping ? before.length : -1;
-        var left = a.ref.key in place ? place[a.ref.key] : fresh;
-        var right = b.ref.key in place ? place[b.ref.key] : fresh;
-        return left === right ? a.index - b.index : left - right;
+      var last = -1;
+      ordered = refs.map(function (ref, index) {
+        if (ref.key in place) last = place[ref.key];
+        else if (isTyping) last = before.length;
+        else if (name !== 'working') last = -1;
+        return { ref: ref, index: index, place: last };
+      }).sort(function (a, b) {
+        return a.place === b.place ? a.index - b.index : a.place - b.place;
       }).map(function (one) { return one.ref; });
     }
     pg.order[name] = ordered.map(function (ref) { return ref.key; });
@@ -5462,7 +5476,7 @@ const PAGE_SCRIPT = String.raw`
     pg.nodes.counts[name] = count;
     var heading = el('h2', '', title);
     if (name === 'working') heading.setAttribute('title', w('pgWorkingHint'));
-    return add(el('div', 'sec-head'), heading, count);
+    return add(el('div', 'sec-head'), partHeading(heading, name), count);
   }
   function needsSection(view) {
     var wrap = el('section', 'needs-wrap');
@@ -5526,7 +5540,7 @@ const PAGE_SCRIPT = String.raw`
     });
     add(foot, cardShelf(view.needs.older, 'older', true));
     add(sheet, foot);
-    add(wrap, add(el('div', 'sec-head'), needsTitle, total, onWay), sheet);
+    add(wrap, add(el('div', 'sec-head'), partHeading(needsTitle, 'needs'), total, onWay), sheet);
     return wrap;
   }
   function workingSection(view, workingKeys) {
@@ -5978,6 +5992,7 @@ const PAGE_SCRIPT = String.raw`
     keepDrafts();
     var active = document.activeElement;
     var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
+    var partFocus = active && active.getAttribute && active.getAttribute('data-part');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
     var railFocus = null;
     var boardTriggerFocus = null;
@@ -6211,6 +6226,10 @@ const PAGE_SCRIPT = String.raw`
     if (shelfFocus) {
       var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
       if (shelfHead) shelfHead.focus({ preventScroll: true });
+    }
+    if (partFocus) {
+      var partHead = board.querySelector('[data-part="' + partFocus + '"]');
+      if (partHead) partHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
       var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
