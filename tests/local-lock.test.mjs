@@ -457,19 +457,45 @@ test('the lock of reclaimGone is taken on a disk without hard links too, and lea
 test('a link that was made but reported as failed still counts as the lock (#2250)', async () => fixture(async ({ root, lock }) => {
   const link = fs.linkSync
   for (const code of ['EEXIST', 'EIO']) {
+    let links = 0
     fs.linkSync = (...args) => {
       link(...args)
+      links += 1
       throw Object.assign(new Error(`${code}: synthetic link`), { code })
     }
     syncBuiltinESMExports()
     try {
       withLocalLock(lock, () => { assert.deepEqual(readdirSync(root), [basename(lock)]) }, { waitMs: 0, staleMs: 30000, reclaimGone: true })
       assert.deepEqual(readdirSync(root), [], code)
+      assert.equal(links, 1)
     } finally {
       fs.linkSync = link
       syncBuiltinESMExports()
     }
   }
+}))
+
+// A backup that keeps its copies as hard links gives a file a second name too, and that says nothing about the lock.
+test('a second name that another program gives the file to be linked does not count as the lock (#2250)', async () => fixture(async ({ root, lock }) => {
+  const bounds = { waitMs: 0, staleMs: 30000, reclaimGone: true }
+  const link = fs.linkSync
+  let links = 0
+  withLocalLock(lock, () => {
+    fs.linkSync = (from, to) => {
+      links += 1
+      link(from, join(root, `backup-${links}`))
+      return link(from, to)
+    }
+    syncBuiltinESMExports()
+    try {
+      assert.throws(() => withLocalLock(lock, () => assert.fail('two programs hold the lock'), bounds), /LOCK_BUSY/)
+    } finally {
+      fs.linkSync = link
+      syncBuiltinESMExports()
+    }
+  }, bounds)
+  assert.ok(links >= 1)
+  assert.equal(existsSync(lock), false)
 }))
 
 test('two programs that take the lock of reclaimGone over and over never hold it together, and leave no file (#2250)', async () => fixture(async ({ root, lock }) => {
@@ -1089,12 +1115,14 @@ test('a lock create refused with EPERM while the lock file is absent takes the l
 
 test('a lock create that stays refused with EPERM while the lock file is absent still reports LOCK_DENIED after a bounded number of tries', windowsOnly, () => fixture(async ({ root, lock, start }) => {
   const result = join(root, 'result'), attempts = join(root, 'attempts')
-  const denied = await start({ lock, result, waitMs: 0, epermCreates: 1000, attempts }).done
-  assert.equal(denied.code, 1)
-  assert.match(denied.stderr, /^LOCK_DENIED$/)
-  assert.equal(existsSync(result), false)
-  // The first round makes 2 creates, each of the 5 further rounds 2 more.
-  assert.equal(Number(readFileSync(attempts, 'utf8')), 12)
+  for (const reclaimGone of [false, true]) {
+    const denied = await start({ lock, result, waitMs: 0, epermCreates: 1000, attempts, reclaimGone }).done
+    assert.equal(denied.code, 1)
+    assert.match(denied.stderr, /^LOCK_DENIED$/)
+    assert.equal(existsSync(result), false)
+    // The first round makes 2 creates, each of the 5 further rounds 2 more.
+    assert.equal(Number(readFileSync(attempts, 'utf8')), 12, `reclaimGone ${reclaimGone}`)
+  }
 }))
 
 test('a lock whose stat is refused with EPERM while it is released counts as busy, and a stat that stays refused is reported', windowsOnly, () => fixture(async ({ root, lock, start }) => {
