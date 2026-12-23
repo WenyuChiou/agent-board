@@ -3624,6 +3624,42 @@ test('a connector remove that takes the board script also stops the page that bo
   }
 }))
 
+// When a write fails after a remove has taken the board script, the person is told to run it again, and that run finds no script
+// to stop a page for: so the failed one stops it.
+test('a connector remove that fails after it took the board script still stops the page that board served (#2418)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  // No file can be put in place any more once the script is gone, as on a disk that has just filled up.
+  const preload = join(f.home, 'no-write-after-board.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+const { renameSync } = fs
+fs.renameSync = (from, to) => {
+  if (!fs.existsSync(${JSON.stringify(board)})) throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC' })
+  return renameSync(from, to)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const { record, isAlive, end } = await servePage(f, board, env)
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    const failed = f.command(f.request('remove'), { env: { ...env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+    assert.notEqual(failed.status, 0, 'the remove failed')
+    assert.match(failed.stderr, /ENOSPC/, 'and says why')
+    assert.ok(!existsSync(board), 'after it took the board script')
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    assert.ok(!isAlive(), 'the page it served has stopped')
+    assert.ok(!existsSync(record), 'and its address record is gone')
+  } finally {
+    await end()
+  }
+}))
+
 // The remove's stop child runs in the temp folder, so a preload that the person's NODE_OPTIONS names by a relative path or a
 // bare package name must not be looked for there: it would fail the child before any board code runs (#2414), or load a file
 // that anyone who can write the temp folder put there (#2417). The worker runs in `work` and the temp folder is `tmp`, both

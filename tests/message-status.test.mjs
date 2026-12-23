@@ -583,6 +583,24 @@ test('a fresh claim on the page reads from its stored receipt only, live connect
   assert.equal(serve.rowReceipt('codex', 's1', [at(app, { holdUntil: NOW + MINUTE })], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'unsure')
 })
 
+// Codex refuses a run of a chat its own app or a window still has open, two to four seconds in, and the board asks again every 30 s: each
+// time the card read Delivered until the refusal came.
+test('an answer to a Codex chat that is still open does not read Delivered while Codex is asked, only once its run goes on (#2501)', () => {
+  const claim = at(shown('claimed'), { line: 'reopen', holdUntil: NOW + 10 * MINUTE })
+  const read = (one, later) => serve.rowReceipt('codex', 's1', [one], NOW + later, en, undefined, undefined, []).receipt?.shown
+  for (const [kind, line] of [[{ isAfterAppQuit: true }, 'Queued · once the app quits · just now'], [{ isCliResume: true }, 'Queued · runs in the background · just now']]) {
+    const one = at(claim, kind)
+    for (const later of [0, 4 * SECOND, 10 * SECOND - 1]) assert.deepEqual(read(one, later), { state: 'queued', line, tone: 'wait' }, `${JSON.stringify(kind)} +${later} ms`)
+    assert.equal(read(one, 10 * SECOND)?.state, 'delivered', JSON.stringify(kind))
+    // The page is told when the words change, with nothing written then.
+    assert.equal(nextStatusDeadline([one], NOW + 2 * SECOND), NOW + 10 * SECOND)
+    // The receiver went away during those seconds: nothing says the message was handed over.
+    assert.equal(read(at(one, { holdUntil: undefined }), 4 * SECOND)?.state, 'queued')
+  }
+  // An OpenClaw session has no other program that holds it: its turn reads Delivered as soon as it runs.
+  assert.equal(serve.rowReceipt('openclaw', 's1', [at(claim, { to: 'openclaw:s1' })], NOW + SECOND, en, undefined, undefined, []).receipt?.shown?.state, 'delivered')
+})
+
 test('the page, the terminal board, --print and --json say the same words for every delivery state', () => {
   const wrong = []
   for (const name of DELIVERY_STATES) {
