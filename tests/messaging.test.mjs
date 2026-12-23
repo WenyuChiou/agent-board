@@ -6323,6 +6323,9 @@ const openWhileFolderGoes = (dir, moment) => {
   const takeAway = () => { removed++; fs.rmdirSync(dir) }
   try {
     fs.mkdirSync = (target, ...rest) => {
+      // Node looks twice at a folder that is there, and Windows may refuse one that is being removed.
+      if (String(target) === dir && removed === 0 && moment === 'looked for') { takeAway(); throw Object.assign(new Error('ENOENT: no such file or directory, mkdir'), { code: 'ENOENT' }) }
+      if (String(target) === dir && removed === 0 && moment === 'refused') { takeAway(); throw Object.assign(new Error('EPERM: operation not permitted, mkdir'), { code: 'EPERM' }) }
       const made = mkdir(target, ...rest)
       if (String(target) === dir && removed === 0 && moment === 'found') { takeAway(); return undefined }
       return made
@@ -6339,7 +6342,7 @@ const openWhileFolderGoes = (dir, moment) => {
     syncBuiltinESMExports()
   }
 }
-for (const [moment, words] of [['found', 'just after it was found'], ['claimed', 'just before it is claimed']]) {
+for (const [moment, words] of [['looked for', 'while it is looked for'], ['found', 'just after it was found'], ['claimed', 'just before it is claimed']]) {
   test(`a start whose message folder is taken away ${words} reports the folder in use, so it is tried again (#2618)`, () => {
     const parent = mkdtempSync(join(tmpdir(), 'board-message-folder-gone-'))
     const dir = join(parent, 'messages')
@@ -6354,6 +6357,23 @@ for (const [moment, words] of [['found', 'just after it was found'], ['claimed',
     } finally { rmSync(parent, { recursive: true, force: true }) }
   })
 }
+
+test('a start that Windows refuses the message folder while another start removes it waits and opens it (#2618)', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'board-message-folder-refused-'))
+  const dir = join(parent, 'messages')
+  try {
+    mkdirSync(dir)
+    assert.deepEqual(openWhileFolderGoes(dir, 'refused'), { removed: 1 })
+  } finally { rmSync(parent, { recursive: true, force: true }) }
+})
+
+test('a message folder that is a link to nowhere is not reported as in use (#2618)', { skip: process.platform === 'win32' && 'a link needs a permission on Windows' }, () => {
+  const parent = mkdtempSync(join(tmpdir(), 'board-message-folder-link-'))
+  try {
+    fs.symlinkSync(join(parent, 'nowhere'), join(parent, 'messages'))
+    assert.throws(() => createMessaging(join(parent, 'messages'), true), error => error.message !== 'MESSAGE_STORE_IN_USE')
+  } finally { rmSync(parent, { recursive: true, force: true }) }
+})
 
 test('a message folder that cannot be opened for another reason keeps that reason (#2618)', () => {
   const parent = mkdtempSync(join(tmpdir(), 'board-message-folder-denied-'))

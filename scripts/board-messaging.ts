@@ -12,7 +12,7 @@ import { STALE_MS } from '../hooks/parse'
 import { isClaimRef, isTurnNumber, parseMessageStore, queuedMessagingOf, shownMessages, storedMessageState } from '../hooks/queued-store'
 import { isTimeout, privateFolder, takePrivateFolderHandoff } from './private-folder'
 import { workspaceDigest } from './folder-identity'
-import { claimMessageStore } from './message-store-claim'
+import { claimMessageStore, patiently } from './message-store-claim'
 import { readSettings } from './settings-file'
 import type { MessageStoreClaim } from './message-store-claim'
 import { createCodexAppWait } from './codex-app-wait'
@@ -193,14 +193,15 @@ export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
-  const isMade = mkdirSync(root, { recursive: true, mode: 0o700 }) !== undefined
-  // The default folder the command that started this server has just checked is not checked
-  // again (#799); a folder made here is new and is checked in full.
-  const handed = takePrivateFolderHandoff(root)
-  const trusted = process.platform === 'win32' && isDefault && !isMade ? handed : undefined
-  const isCreated = isMade || trusted?.isCreated === true
-  const isFreshDefault = isDefault && isCreated
+  let isFreshDefault = false
   try {
+    const isMade = patiently(() => mkdirSync(root, { recursive: true, mode: 0o700 })) !== undefined
+    // The default folder the command that started this server has just checked is not checked
+    // again (#799); a folder made here is new and is checked in full.
+    const handed = takePrivateFolderHandoff(root)
+    const trusted = process.platform === 'win32' && isDefault && !isMade ? handed : undefined
+    const isCreated = isMade || trusted?.isCreated === true
+    isFreshDefault = isDefault && isCreated
     if (lstatSync(root).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_DIRECTORY')
     // A start that created the folder secures it before any claim file is written inside it.
     // A parallel start that found the default folder already there without a handoff waits if
@@ -217,9 +218,10 @@ const openMessaging = (directory: string, isDefault = false, gate?: MessageGate)
     }
   } catch (error) {
     if (isFreshDefault) try { rmdirSync(root) } catch {}
-    // The line above takes the empty folder away again. A start that had just found it there meets its loss as a missing folder:
-    // it met another start, and nothing is damaged, so it says so and is tried again (#2618).
-    if (isDefault && (error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('MESSAGE_STORE_IN_USE', { cause: error })
+    // The line above takes the empty folder away again. A start that had just found it there then misses it (Windows may first
+    // refuse it, which patiently waits out): it met another start and nothing is damaged, so it says so and is tried again
+    // (#2618). A link to a folder that is not there is no such meeting.
+    if (isDefault && (error as NodeJS.ErrnoException).code === 'ENOENT' && lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() !== true) throw new Error('MESSAGE_STORE_IN_USE', { cause: error })
     throw error
   }
 }
