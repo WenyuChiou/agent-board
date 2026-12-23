@@ -1947,8 +1947,9 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
     const first = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'first update from 0.26.0')
     assert.equal(questions(first), 1, first)
     assertShort(questionText(first))
-    assert.match(questionText(first), /Once a day, the board asks npm for the newest version number\./, first)
-    assert.match(readFileSync(detailsFile(g), 'utf8'), /"Check for new versions" in the board's Settings/)
+    // The person decides at the question, so the question itself says how to turn the new use off (#2608), as the details file does.
+    const use = 'New: Once a day, the board asks npm for the newest version number. Off switch: "Check for new versions" in the board\'s Settings.'
+    for (const text of [questionText(first), readFileSync(detailsFile(g), 'utf8')]) assert.ok(text.includes(use), text)
     assert.equal(readRecord(g, 'codex').version, '0.27.0')
     assert.equal(readFileSync(script, 'utf8').includes('version-check'), true, 'after the yes the board has the daily check')
 
