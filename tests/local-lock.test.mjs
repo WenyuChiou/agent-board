@@ -454,6 +454,24 @@ test('the lock of reclaimGone is taken on a disk without hard links too, and lea
   }
 }))
 
+test('a link that was made but reported as failed still counts as the lock (#2250)', async () => fixture(async ({ root, lock }) => {
+  const link = fs.linkSync
+  for (const code of ['EEXIST', 'EIO']) {
+    fs.linkSync = (...args) => {
+      link(...args)
+      throw Object.assign(new Error(`${code}: synthetic link`), { code })
+    }
+    syncBuiltinESMExports()
+    try {
+      withLocalLock(lock, () => { assert.deepEqual(readdirSync(root), [basename(lock)]) }, { waitMs: 0, staleMs: 30000, reclaimGone: true })
+      assert.deepEqual(readdirSync(root), [], code)
+    } finally {
+      fs.linkSync = link
+      syncBuiltinESMExports()
+    }
+  }
+}))
+
 test('two programs that take the lock of reclaimGone over and over never hold it together, and leave no file (#2250)', async () => fixture(async ({ root, lock }) => {
   const count = join(root, 'count')
   writeFileSync(count, '0')
