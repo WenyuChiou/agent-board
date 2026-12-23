@@ -358,9 +358,29 @@ test('events of two AIs left in one queue show on both rows, and another board\'
     const { rows } = (await board.call('GET', '/api/agents')).json()
     const kinds = Object.fromEntries(['cursor', 'muse', 'opencode', 'grok'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
     assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet', grok: 'notYet' })
+    // The row says what the person does about it (#2685).
+    assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => rows.find(row => row.agent === agent).note), [EN.factStoppedStep, EN.factStoppedStep, undefined, undefined])
   } finally { await board.close() }
   const { checks } = JSON.parse(spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }).stdout)
   assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet', 'notYet'], 'doctor says the same')
+})
+
+test('a hook file that is gone is put back by the one button of its row, which then says so (#2685)', { timeout: 25_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['cursor', 'muse']) f.setup('--agent', agent, '--apply')
+  const hooks = join(f.home, '.cursor', 'hooks.json'), kept = readFileSync(hooks, 'utf8')
+  renameSync(hooks, `${hooks}.moved`)
+  const board = await f.start()
+  try {
+    const row = async () => (await board.call('GET', '/api/agents')).json().rows.find(one => one.agent === 'cursor')
+    const gone = await row()
+    assert.deepEqual([gone.state, gone.button], [EN.factSetupAgain, 'setup'])
+    const pressed = await board.call('POST', '/api/agents/setup', { agent: 'cursor' })
+    assert.equal(pressed.status, 200, pressed.text)
+    assert.equal(readFileSync(hooks, 'utf8'), kept)
+    const back = await row()
+    assert.deepEqual([back.facts.reports.kind, back.button], ['notYet', 'remove'])
+  } finally { await board.close() }
 })
 
 test('an AI set up for another board, with others beside it, is not offered a setup that would refuse (#2684)', { timeout: 25_000 }, async () => {
@@ -436,9 +456,9 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(row(first, 'antigravity').state, EN.settingsAgentNotInstalled)
     assert.equal(row(first, 'cursor').state, EN.settingsAgentNotSetUp)
     assert.match(row(first, 'opencode').state, /^Last report /)
-    assert.match(row(first, 'muse').state, /^No report yet, open a new session to start · /)
+    assert.match(row(first, 'muse').state, /^No report on the board, open a new session to start · /)
     assert.ok(row(first, 'codex').state.startsWith(EN.settingsAgentApproval + ' · '))
-    assert.match(row(first, 'claude').state, /^No report yet, open a new session to start · /)
+    assert.match(row(first, 'claude').state, /^No report on the board, open a new session to start · /)
     const codexPreview = await board.call('GET', '/api/agents?agent=codex&action=setup')
     assert.equal(codexPreview.status, 200, codexPreview.text)
     assert.equal(codexPreview.json().note, EN.settingsAgentSetupConfirm('Codex', codexPreview.json().count, true))
@@ -460,7 +480,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.match(row(await getRows(), 'codex').state, /^No report yet, open a new session to start · /, 'the approval setup just recorded reads as given (#2611)')
+    assert.match(row(await getRows(), 'codex').state, /^No report on the board, open a new session to start · /, 'the approval setup just recorded reads as given (#2611)')
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)
@@ -720,7 +740,7 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   await dom.settle()
   assert.equal(dom.node('settings-result').textContent, EN.settingsAgentSetupDone('Cursor'))
   assert.equal(dom.node('settings-result').className, '')
-  assert.match(dom.node('settings-agent-list').textContent, /No report yet/)
+  assert.match(dom.node('settings-agent-list').textContent, /No report on the board/)
   button = dom.node('settings-agent-list').querySelectorAll('button')[0]
   assert.equal(button.getAttribute('aria-label'), 'Remove Cursor')
   assert.equal(dom.active(), button)

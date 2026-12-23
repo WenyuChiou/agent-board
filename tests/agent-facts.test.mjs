@@ -9,7 +9,8 @@ const loader = registerHooks({
   },
 })
 const { agentFacts, factsLine } = await import('../hooks/agent-facts.ts')
-const { scanBlocks } = await import('../hooks/blocks.ts')
+const { confirmKey, confirmTask, scanBlocks } = await import('../hooks/blocks.ts')
+const { parseProgress } = await import('../hooks/parse.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { EN } = await import('../hooks/strings-en.ts')
@@ -90,6 +91,19 @@ test('a card with no readable time is no report (#2684)', () => {
   assert.equal(facts({ lines }).reports.kind, 'notYet')
   assert.equal(facts({ lines: block('cursor', 5).map(line => line.replace(/updated=\S+/, 'updated=soon')) }).reports.kind, 'notYet')
   assert.deepEqual(facts({ lines: [...lines, ...block('cursor', 7, 'b2c3d4e5')] }).reports, { kind: 'yes', at: Date.parse(at(7)) })
+})
+
+test('a person who presses Done on a stopped task is no report of its AI: the line keeps the time of the last one, and a report that was not saved is still named (#2685)', () => {
+  const text = ['# Progress', '', '## Synthetic', '', ...block('cursor', 90), ''].join('\n').replace('state=working', 'state=ended')
+  const task = parseProgress(text)[0].tasks[0]
+  const pressed = confirmTask(text, { project: 'Synthetic', title: task.title, line: task.line, session: task.auto.session, expected: confirmKey('Synthetic', task, 1) }, now, EN)
+  const lines = pressed.text.split('\n')
+  // The card's own time moves on: it says when the card last changed, and Finished and the archive count from it.
+  assert.deepEqual(scanBlocks(lines).map(one => [one.state, one.updated]), [['done', now]])
+  assert.deepEqual(facts({ lines }).reports, { kind: 'yes', at: Date.parse(at(90)) })
+  assert.deepEqual(facts({ lines, log: failed(30) }).reports, { kind: 'stopped', at: Date.parse(at(30)) })
+  // Not a time, or one later than the press: the card's own time stands.
+  for (const wrong of ['soon', new Date(now + 60_000).toISOString()]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
 })
 
 test('an open connection reads right away, soon or once its app is quit, as its card does; else at the next turn where its mailbox waits for one; else while a session is open; else only by pasting (#2684)', () => {
