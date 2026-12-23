@@ -5306,7 +5306,8 @@ const PAGE_SCRIPT = String.raw`
     if (inSide) home.appendChild(foot);
     else home.insertBefore(foot, document.getElementById('note'));
   }
-  // While a row is open the list it is in keeps its order, so what is being read does not move; anything new comes first.
+  // While a row is open the list it is in keeps its order, so what is being read does not move; anything new comes first,
+  // except a session's next row, which takes the place its last one left.
   // While an answer is half typed, anything new comes last, so the box being typed in stays where it is (#2722).
   // A reply box's words are held under its card's key, session and question (replyBox): words left for an earlier
   // question of the same key hold nothing.
