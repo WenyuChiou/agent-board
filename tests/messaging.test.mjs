@@ -7010,6 +7010,22 @@ test('a busy Codex thread gets the message only after its running turn ends', as
   } finally { await receiver.close() }
 }))
 
+// In the CI job that failed on the test above, the board's own store test that ended just before it took 805 ms instead of 10 for five
+// files put in place of another: about 160 ms each. The receiver looks at a thread every 100 ms and starts its wait again when two looks
+// are more than 200 ms apart, so a stand-in that waits on the disk for every request never gets the message.
+test('a message to a Codex thread that was busy goes once the turn ends, also when the stand-in daemon runs on a slow disk (#2750)', async () => codexFixture(async (board, dir) => {
+  const endFlag = join(dir, 'end-turn')
+  const daemon = codexDaemon(dir, { status: 'active', endFlag, diskMs: 160 })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    writeFileSync(endFlag, '')
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
 test('a turn that ends without an explicit completed status is uncertain, never acknowledged', () => codexFixture(async (board, dir) => {
   const { daemon, id } = codexCase(dir, 0, { endStatus: 'none' })
   const receiver = codexReceiver(board, daemon)

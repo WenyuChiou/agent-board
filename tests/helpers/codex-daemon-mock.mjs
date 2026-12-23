@@ -76,6 +76,8 @@
 //              'mute' (no answer, still subscribed), 'odd' (an answer with no status, left), or a number of ms the answer is held
 //              back (left when it is sent); the requests after them are answered at once
 //   pidFile    file that gets this process's id
+//   diskMs     ms the disk takes to put a new state file in place of the old one, as on a busy runner (default 0). The stand-in
+//              does nothing else meanwhile, as with the real call
 // thread/turns/list answers with the running turn alone, newest first as the real one lists them, with its first user message
 // (the summary view of the source's `TurnItemsView`; not run live), and with no turn when none runs.
 // thread/read tells the thread's true status to any connection (with `waitingOnApproval` among its `activeFlags` while a held
@@ -109,6 +111,7 @@ let lateTell = null
 const save = () => {
   try {
     writeFileSync(stateFile + '.' + process.pid, JSON.stringify({ running, hadPerson, unloadAt, isUnloaded, isSubscribed, isWaiting, stamp, first, seen: Date.now() }))
+    if (config.diskMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, config.diskMs)
     renameSync(stateFile + '.' + process.pid, stateFile)
   } catch { /* The next write, 50 ms on, carries the same state. */ }
 }
