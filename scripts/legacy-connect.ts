@@ -241,8 +241,12 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       if (text === null || setupBoardUpdate(text, folder, bundle, isWin) !== text || !existsSync(worker)) return
       before = readLocal(worker)
       const named = setupWorkerPaths(before)
-      const homeKey = (folder: string): string => connectPath(transaction.real(folder), isWin)
-      if (named === null || homeKey(named.home) !== homeKey(home) || codexKey(named.script) !== codexKey(script)) return keep()
+      // One spelling per file: as codexKey writes it on Windows; elsewhere exact, where a backslash is a letter of a name.
+      const place = (file: string): string => {
+        const cut = file.lastIndexOf(sep)
+        return isWin ? codexKey(file) : transaction.real(file.slice(0, cut)) + file.slice(cut)
+      }
+      if (named === null || place(named.home + sep) !== place(home + sep) || place(named.script) !== place(script)) return keep()
       after = hookWorker(named.home, named.script, promptHelper)
       records = localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
         current = record

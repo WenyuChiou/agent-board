@@ -2409,9 +2409,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     // An edited file with no record may not be setup's at all, and a removal never takes a file it did not write.
     else if (isEdited) conflicts.push(file)
-    // A removal also takes a file its record lists that holds exactly what setup writes while the record names other bytes:
-    // a connect that brought the hook worker to this build could not save its hash there (#2488).
-    else if (remove ? owned || existing === desired && !isUnreadable(file) && Object.hasOwn(manifest.files, file) : existing !== desired) changes.push({ file, action: remove ? 'remove' : existing === null ? 'create' : 'update' })
+    // A removal also takes the hook worker its record lists when it holds exactly what setup writes while the record names
+    // other bytes: a connect that brought it to this build could not save its hash there (#2488). Only the worker: another
+    // file with other bytes can be the shared skill under a second name (a linked skills folder), which another agent uses.
+    else if (remove ? owned || file === worker && existing === desired && !isUnreadable(file) && Object.hasOwn(manifest.files, file) : existing !== desired) changes.push({ file, action: remove ? 'remove' : existing === null ? 'create' : 'update' })
   }
   // A new version left beside a file that no longer needs one: the person's edit is gone, or setup is removing this
   // agent. It goes only as setup wrote it, and only when no other agent that stays still names it.
