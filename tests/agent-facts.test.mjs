@@ -92,7 +92,7 @@ test('a card with no readable time is no report (#2684)', () => {
   assert.deepEqual(facts({ lines: [...lines, ...block('cursor', 7, 'b2c3d4e5')] }).reports, { kind: 'yes', at: Date.parse(at(7)) })
 })
 
-test('an open connection reads right away, soon or once its app is quit, as its card does; else a mailbox at its next turn; else a live route while a session is open; else only by pasting (#2684)', () => {
+test('an open connection reads right away, soon or once its app is quit, as its card does; else at the next turn where its mailbox waits for one; else while a session is open; else only by pasting (#2684)', () => {
   const live = { id: 'codex:session-1', agent: 'codex', session: 'session-1', surface: SURFACE_IDS.codexCli, turn: 't', expires: now + 1000, scope: 'session' }
   const link = (connections, stateOfSession = () => 'idle') => ({ connections, mailboxes: [], stateOfSession })
   const of = more => facts({ agent: 'codex', trust: true, ...more }).receives
