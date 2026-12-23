@@ -97,7 +97,7 @@ test('the three languages carry the same facts (#2684)', () => {
     assert.deepEqual(lines.map(line => line.split(' · ').length), cases.map(one => one.receives === null ? 1 : 2), lines.join('\n'))
     assert.ok(lines[1].includes(words.doctor.plain.ago.minutes(5)))
   }
-  assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Reports: yes, last 5 minutes ago · Can receive an answer: right away')
-  assert.equal(factsLine(cases[2], EN, 'cursor', now), 'Reports: stopped, its last report could not be saved · Can receive an answer: at its next turn')
-  assert.equal(factsLine(cases[4], EN, 'codex', now), `${EN.settingsAgentApproval} · Can receive an answer: only by pasting`)
+  assert.equal(factsLine(cases[1], EN, 'cursor', now), 'Last report 5 minutes ago · Answers: right away')
+  assert.equal(factsLine(cases[2], EN, 'cursor', now), 'Its last report was not saved · Answers: at its next turn')
+  assert.equal(factsLine(cases[4], EN, 'codex', now), `${EN.settingsAgentApproval} · Answers: only by pasting`)
 })
