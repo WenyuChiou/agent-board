@@ -2688,9 +2688,9 @@ test('a task row\'s route line follows the reason of each poll, its queued recei
     assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: false, ...(reason === undefined ? {} : { reason }) })).status, 200)
     const now = await card()
     // Only this poll's reason: never the one before it, and none after a poll that gives none. The row shows its route line
-    // above the receipt, so the receipt keeps its Queued line rather than say the reason twice.
+    // above the receipt, so the receipt says Queued alone: not the reason twice, and not that the message goes in now.
     assert.equal(now.lineText, reason === undefined ? ordinary : lines[reason], String(reason))
-    assert.equal(now.receipt.shown.line, queued, String(reason))
+    assert.equal(now.receipt.shown.line, reason === undefined ? queued : 'Queued', String(reason))
   }
   const taken = await board.call('/api/messages/poll', { ...credentials, receive: true })
   assert.equal(taken.body.messages.length, 1)
