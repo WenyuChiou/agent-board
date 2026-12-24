@@ -6292,7 +6292,11 @@ test('a typed answer stays when the same session and question get a new connecti
     const other = withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session')
     const otherKey = other.asks[0].key.replace(/~[0-9a-f]{8}/, '~00000000')
     assert.notEqual(otherKey, model.asks[0].key)
-    await dom.redraw({ ...other, asks: [{ ...other.asks[0], key: otherKey }] })
+    // Every list of the page names the row by its key, so the new key goes in all of them.
+    const replaced = JSON.parse(JSON.stringify(other).replaceAll(JSON.stringify(model.asks[0].key).slice(1, -1), JSON.stringify(otherKey).slice(1, -1)))
+    assert.deepEqual(replaced.view.needs.cards.map(card => card.key), [otherKey], 'the card on the page is the other session\'s')
+    await dom.redraw(replaced)
+    assert.equal(dom.boxes().length, 1, 'the other session\'s question has its own box')
     assert.equal(dom.boxes()[0].value, '', 'another session never gets the draft')
   } finally { await board.close() }
 })
