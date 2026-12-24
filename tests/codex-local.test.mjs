@@ -21747,6 +21747,36 @@ test('a turn after the record of its conversation became unreadable leaves the b
   for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
 }))
 
+test('a conversation that was only guessed to be a run keeps its row up to date after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const own = rollout(f, execSession, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    rmSync(join(f.root, 'sessions'), { recursive: true, force: true })
+    const after = (event, turn, extra) => {
+      const result = f.event(event, turn, extra)
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+      if (extra.session_id !== execSession) return
+      writeFileSync(record, broken(readFileSync(record)))
+      return markerOf(f, execSession).replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME')
+    }
+    after('UserPromptSubmit', 'turn-person', { session_id: session, cwd, transcript_path: person })
+    return [
+      after('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: null }),
+      after('Stop', 'turn-1', { session_id: execSession, cwd, transcript_path: null }),
+      after('UserPromptSubmit', 'turn-2', { session_id: execSession, cwd, transcript_path: own }),
+    ]
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected[0], new RegExp(` state=working .* origin=run parent=${session} `))
+  assert.match(expected[1], / state=waiting /)
+  assert.doesNotMatch(expected[2], /origin=/)
+  for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
+}))
+
 test('another AI keeps its task and its question when the record of its conversation cannot be read', () => fixture(f => {
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
   const id = 'test-grok-session-123'
