@@ -67,7 +67,7 @@ import { boardStatus } from '../hooks/board-status'
 import { PENDING_LIMIT, PENDING_WARN, queuedNames } from '../hooks/pending-queue'
 import * as nodeFs from 'node:fs'
 import * as nodePath from 'node:path'
-import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
+import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, displayColumns, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
 import { RELEASED } from '../hooks/released'
@@ -4202,13 +4202,16 @@ const runWatchTerminal = async (): Promise<void> => {
   if (isSshHere()) {
     const failure: ServeFailure = {}
     const server = await ensureServer(failure)
-    sshHint = `\n${mutedLine(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env)) : serveFailureNote(failure), options())}\n`
+    sshHint = plain(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env)) : serveFailureNote(failure))
   }
   let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: hasFlag('--all') }
   // What is on the screen now: a redraw that would show the same writes nothing.
   let drawn: string | null = null
   const paintScreen = (text: string, focus: readonly [number, number] | null = null): void => {
-    const out = frame(drawn, text, process.stdout.rows || 0, focus)
+    const under = sshHint === '' ? [] : ['', mutedLine(sshHint, options())]
+    // One column less than the window has: a two-column character that does not fit at the end of a row goes to the next one.
+    const underRows = sshHint === '' ? 0 : 1 + Math.ceil(displayColumns(sshHint, true) / ((process.stdout.columns || 80) - 1))
+    const out = frame(drawn, text, process.stdout.rows || 0, focus, under, underRows)
     drawn = text
     if (out !== null) process.stdout.write(out)
   }
@@ -4219,7 +4222,7 @@ const runWatchTerminal = async (): Promise<void> => {
       state = pinned(state, boardWatchItems(shown, turns, state, s, queuedMessaging(), routes))
       // The window follows the selected line, so a key never acts on a line off the screen.
       const { screen, focus } = boardLayout(shown, turns, state, s, { ...options(), agents: agentsHere(shown, turns) })
-      paintScreen(`${screen}${sshHint}`, focus)
+      paintScreen(screen, focus)
       // An answer this read settled shows at once (#2431); the next read finds nothing to settle.
       void settleOnRead(shown).then(changed => { if (changed) draw() })
     } catch (error) {

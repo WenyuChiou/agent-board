@@ -1808,14 +1808,32 @@ test('a Codex Stop whose progress write is queued with under 300 ms left persist
   const lock = `${f.progress}.agent-board-lock`
   const serverLock = join(f.directory, 'server.lock')
   const serverOwner = join(f.directory, 'server.owner')
+  // The hook's clock stands at 1,200 ms before its deadline until its event is queued, then at 200 ms before it, so a slow
+  // start or a slow save cannot use that time up.
+  const clock = join(f.home, 'late-stop-clock.cjs')
+  f.save(clock, `const fs = require('node:fs')
+const rename = fs.renameSync
+const deadline = Number(process.env.AB_DEADLINE)
+let now = deadline - 1200
+Date.now = () => now
+fs.renameSync = (from, to) => {
+  const result = rename(from, to)
+  if (/[\\\\/]pending[\\\\/][^\\\\/]+[.]json$/.test(String(to))) now = deadline - 200
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const deadline = String(Date.now() + 1200)
   try {
     writeFileSync(serverLock, String(process.pid))
     writeFileSync(serverOwner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
     f.save(lock, 'held by another process')
-    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 1200)])
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', deadline], { NODE_OPTIONS: `--require ${JSON.stringify(clock)}`, AB_DEADLINE: deadline })
     assert.equal(busy.status, 0, busy.stderr)
     assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
-    assert.equal(calls.length, 0)
+    // This process stood still while the hook ran, so a call the hook made is read only now, before this one.
+    await (await fetch(`http://127.0.0.1:${server.address().port}/after`)).text()
+    assert.deepEqual(calls, ['/after'])
     assert.equal(stopMessage(f).status, 'accepted')
     assert.equal(stopClaimFiles(f).length, 1)
     assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
@@ -21858,4 +21876,26 @@ test('a queued event of a conversation whose record cannot be read is applied, a
   assert.deepEqual(readdirSync(join(f.root, 'pending')), [])
   for (const id of [session, other]) assert.equal(JSON.parse(readFileSync(recordOf(id), 'utf8')).state, 'waiting', id)
   assert.ok(readFileSync(f.progress, 'utf8').includes('- [~] Mine'))
+}))
+
+test('three questions of one report keep their order after the turn ends on the last one', async () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('SessionStart').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { prompt: 'Plan the launch' }).status, 0)
+  const asked = ['Which page goes first?', 'Which colour has the button?', 'Which day do we launch?']
+  assert.equal(f.report('waiting', asked.map(text => `- [?] ${text}`)).status, 0)
+  const needs = () => {
+    // A pass of the terminal board writes down when each question was first seen, as the open page does.
+    const pass = f.command(['--keys', 'down']), board = f.command(['--json'])
+    assert.equal(pass.status, 0, pass.stderr)
+    assert.equal(board.status, 0, board.stderr)
+    return JSON.parse(board.stdout).needs
+  }
+  assert.deepEqual(needs().map(one => one.text), asked)
+  // The block says when it was asked in whole seconds, so the end of the turn is a second later.
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  assert.equal(f.event('Stop', 'turn-1', { stop_hook_active: false, last_assistant_message: asked.join('\n') }).status, 0)
+  const after = needs()
+  assert.deepEqual(after.map(one => one.text), asked)
+  assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
 }))

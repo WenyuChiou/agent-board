@@ -362,6 +362,8 @@ export const ZH_TW = {
   statusAnswered: '已回覆 · 在看板上',
   statusUnsure: (why: string): string => `不確定 · ${why} · 看它的視窗`,
   statusNotDelivered: (why: string): string => `未送達 · ${why}`,
+  // On the card of the AI that sent the message, before its status line: the receiver's card shows the same status (#2616).
+  statusOfSent: (agent: string, line: string): string => `給 ${agent} 的訊息 · ${line}`,
   statusUnreachable: '連不上看板 · 文字已保留',
   // A second answer to a question whose first answer is still open, with the first one's status line.
   statusAnswerOpen: (line: string): string => `已有另一個回答先送出 · ${line}`,
@@ -873,6 +875,7 @@ export const ZH_TW = {
   chatFailed: (reason: string): string => `看板顯示不出來（${reason}）。請確認看板檔案讀得到，再問一次。`,
   boardEverywhere: (path: string): string => `在其他 agent 裡看這個看板：Gemini CLI、OpenCode 打 /board，Codex 打 $agent-board，其他打 /agent-board；任何終端機：node "${path}" --watch`,
   boardKeysMove: '↑↓/jk 選 · Enter 展開 · o 網頁 · q 離開',
+  boardKeysMoveShort: '↑↓ · Enter · o · q 離開',
   boardKeyBulkArchive: 'A 批次封存',
   boardKeyTick: 'x 完成這步',
   boardKeyArchive: 'a 封存',
@@ -1429,7 +1432,7 @@ export const ZH_TW = {
   pgSearchLabel: '找專案、AI 或內容',
   pgInterfaceCli: 'CLI',
   pgInterfaceApp: 'App',
-  pgRouteQueue: '排隊',
+  pgRouteQueue: '稍後送達',
   pgPasteNeeded: '需貼上',
   pgRowStaleHint: '超過 10 分鐘未更新進度',
   pgSearchEmpty: (q: string): string => `找不到「${q}」`,

@@ -12,7 +12,7 @@ import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
-import { latestRowMessage, rowSessionAddresses } from './cli-send'
+import { isSentBy, latestRowMessage, sentLine } from './cli-send'
 import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
@@ -48,7 +48,7 @@ type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { i
 // ends: the button that ends this message, while it keeps its session from the next one (`endOf`).
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone }; ends?: HeldEnd }
 type HeldEnd = 'takeBack' | 'dismiss'
-type Held = { id: string; ends: HeldEnd; isMany?: true } | { isMany: true }
+type Held = { id: string; ends: HeldEnd; isMany?: true } | { isMany: true } | { isGoing: true }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -94,9 +94,9 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
 // message is that session's, not the person's (#1903).
 const sentLineOf = (row: Pick<TaskRow, 'agent' | 'nativeSession' | 'target'>, messages: readonly ShownMessage[], now: number, s: Strings, reportedAt?: number): Pick<ServeRow, 'sent'> => {
   const one = latestRowMessage(messages, row)
-  if (one === undefined || !rowSessionAddresses(row).includes(one.from)) return {}
+  if (one === undefined || !isSentBy(one, row)) return {}
   const said = messageStatus({ ...one, status: viewedStatus(one, now) }, now, s, reportedAt)
-  return said === null ? {} : { sent: { line: said.line, tone: said.tone } }
+  return said === null ? {} : { sent: { line: sentLine(one, said.line, s), tone: said.tone } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -672,8 +672,9 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const isMessageSurfaceLost = (one: ShownMessage): boolean => isMailboxSurfaceLost(one, messaging?.mailboxes)
   // held: a message the card does not show that keeps its session from the next one, such as the answer to the session's other
   // question or another AI's message: the oldest that has a button to end it. isMany: ending one alone does not free the session,
-  // which holds as well for one on its way, though it has no button yet.
-  const heldOf = (connection: Connection | undefined, shown: Receipt | undefined): { held?: Held } => {
+  // which holds as well for one on its way, though it has no button yet. isGoing: such a one alone, or the
+  // board's own background run for another question of the session (isRunning); either ends by itself.
+  const heldOf = (connection: Connection | undefined, shown: Receipt | undefined, isRunning = false): { held?: Held } => {
     if (isLan || connection === undefined) return {}
     const to = address(connection.agent, connection.session)
     const holders = (messaging?.messages ?? []).filter(one => one.to === to && holdsSession(one))
@@ -683,7 +684,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       return ends === undefined ? [] : [{ id: one.id, ends }]
     })
     if (first !== undefined) return { held: { ...first, ...(isMany ? { isMany: true as const } : {}) } }
-    return isMany && shown?.ends !== undefined ? { held: { isMany } } : {}
+    if (isMany && shown?.ends !== undefined) return { held: { isMany } }
+    return isRunning || holders.some(one => one.id !== shown?.id) ? { held: { isGoing: true } } : {}
   }
   const onLan = (mode: SendMode): SendMode => (isLan && mode === 'send' ? 'open' : mode)
   const lanInfo = (mode: SendMode, agent: string): string | null => (isLan && mode === 'send' ? s.serveLanSend(agentLabel(agent || 'claude', s)) : null)
@@ -786,7 +788,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(appWait === undefined ? {} : { hostTurn: appWait.hostTurn }) } }),
         ...(appWait?.question === undefined ? {} : { codexWaitUntil: appWait.until }),
         ...receiptOf,
-        ...heldOf(connection, receiptOf.receipt),
+        ...heldOf(connection, receiptOf.receipt, isSending(ask.target) && !sending.has(cardSendKey(item.key))),
         key: item.key,
         ...(ask.questionId === undefined ? {} : { questionId: ask.questionId }),
         project: ask.project,
@@ -1143,8 +1145,8 @@ const textFp = (text: string): string => {
   return (first >>> 0).toString(16).padStart(8, '0') + (second >>> 0).toString(16).padStart(8, '0')
 }
 
-// Running rows on the page go by project, A to Z, then by session: a row's key holds its title, and a report may
-// change the title. The pane and the printed board keep the newest first (grouping.ts).
+// Running rows on the page go by project, A to Z, then by session, so a row keeps its place when a report
+// changes its title. The pane and the printed board keep the newest first (grouping.ts).
 const steadyWorking = (model: ServeModel, refs: PageRef[]): PageRef[] => {
   const sessions = new Map(model.groups.flatMap(group => group.rows).map(row => [row.key, String(row.sessionId ?? row.session ?? '')]))
   const placeOf = (ref: PageRef): string => [ref.repo || ref.project, ref.project, sessions.get(ref.key) ?? '', ref.key].join('\n')
@@ -1345,8 +1347,8 @@ export const serveAction = (items: readonly BoardItem[], request: ServeRequest, 
   const action = actionOf(items, request, s, isLan, connections, isMessaging, allowResume, hiddenKeys)
   if (action.type === 'refuse' && action.note === '') return { type: 'refuse', note: s.pressNothing }
   if (action.type !== 'tick' && action.type !== 'archive' && action.type !== 'done' && action.type !== 'send' && action.type !== 'message') return action
-  // The key is a project and a title, which another session's block can take over, and a step
-  // can be reworded under it: the press goes through only on the block and words the page drew.
+  // The key names an AI's session or a hand-kept task's title: that session can begin another task, another task can
+  // take the title, and a step can be reworded: the press goes through only on the block and words the page drew.
   const item = findItem(items, request.key, isLan)
 
   if (item === undefined || request.fp !== fingerprint(item, items, request.type === 'tick' && (item.type === 'ask' || request.line !== undefined))) return { type: 'refuse', note: s.boardLineChanged }
@@ -1432,8 +1434,7 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   // A closed progress record is not a live receiver. Resuming a saved session is a
   // separate, explicitly enabled action, never a fallback for a disconnected adapter.
   if (!allowResume) return { type: 'refuse', note: s.messagesFailed }
-  // Keys are a project and a title, which another session's block can take over between the
-  // page's redraw and the press.
+  // The page sends the session it drew, and a press goes to no other one.
   if (request.session !== target.session) return { type: 'refuse', note: s.boardLineChanged }
   // An answer goes with the question it answers, the way the pane words one for Claude, and
   // only while that question is still the one asked: a task keeps its key while its question
@@ -1656,6 +1657,8 @@ ${sheetCss}
 .c-line2 .answers:has(.answer-picks){flex-wrap:wrap}
 .c-line2 .answer-picks{display:contents}
 .btn,.answers button,.acts button,.state button,.composer button,.shelf-head,.pfoot .btn{font:inherit;font-size:var(--text-sm);display:inline-flex;align-items:center;max-width:100%;min-height:var(--hit);padding:0 var(--s3);border:1px solid var(--btn-line);border-radius:var(--radius-m);background:var(--surface);color:var(--ink);cursor:pointer;text-align:left;overflow-wrap:anywhere;text-decoration:none;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
+.answers button:disabled,.acts button:disabled,.state button:disabled,.composer button:disabled{border-color:var(--line);color:var(--muted);cursor:not-allowed}
+button.quiet:disabled{border-color:transparent}
 button.primary{background:var(--act);border-color:var(--act);color:var(--on-act)}
 button.quiet{border-color:transparent;background:transparent;color:var(--ink);text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
 .btn:hover:not(.primary):not(:disabled),.answers button:hover:not(.primary):not(:disabled),.acts button:hover:not(.primary):not(:disabled),.state button:hover:not(.primary):not(:disabled),.composer button:hover:not(.primary):not(:disabled){background-color:color-mix(in srgb,var(--ink) 6%,var(--surface))}
@@ -1665,7 +1668,7 @@ button.primary:disabled{background:var(--act);border-color:var(--act);color:var(
 button.chk{position:relative;width:20px;height:20px;margin:0;padding:0;border:1.5px solid var(--line-strong);border-radius:var(--radius-round);background:var(--surface);color:transparent;display:grid;place-items:center;cursor:pointer;font-size:var(--text-xs);line-height:1;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 button.chk:hover,button.chk:focus-visible{border-color:var(--done);color:var(--done);background-color:color-mix(in srgb,var(--done) 10%,var(--surface))}
 .ag.ag-sm{width:16px;height:16px;border-radius:var(--radius-s);font-size:var(--text-xs)}
-.answers button.choice[aria-pressed="true"]{border-color:var(--act);background:color-mix(in srgb,var(--act) 12%,var(--hover))}
+.answers button.choice[aria-pressed="true"]{border-color:var(--act);color:var(--ink);background:color-mix(in srgb,var(--act) 12%,var(--hover))}
 .answers button.answer-send{flex:0 0 var(--hit);width:var(--hit);min-width:var(--hit);justify-content:center;margin-left:auto;padding:0;background:var(--act);border-color:var(--act);color:var(--on-act);font-size:var(--text-sm)}
 .c-line2 .answers button.answer-send{flex:0 0 36px;width:36px;min-width:36px;margin-left:0;padding:0}
 .answers button.answer-send[data-copy="1"]{flex:0 0 auto;width:auto;min-width:var(--hit);gap:var(--s1);padding:0 var(--s3);background:var(--surface);border-color:var(--btn-line);color:var(--ink)}
@@ -2499,6 +2502,36 @@ const PAGE_SCRIPT = String.raw`
     });
     return found;
   }
+  // Words typed and not sent outlive a reload of this tab: F5, a new language in Settings, a tab the browser let go of in
+  // the background (#2782). The tab's storage holds them, with what the person had open, only while the page is away, so
+  // words sent later cannot come back. The reason for an approval is left out: a page that was loaded again has no buttons
+  // for it.
+  var LEFT = 'agent-board.left';
+  // The rows those words belong to, until the first draw: a row can have got another key while the page was away.
+  var leftRows = [];
+  function holdForReload() {
+    var drafts = {};
+    Object.keys(pg.drafts).forEach(function (key) {
+      if (key.indexOf('approval:') !== 0 && String(pg.drafts[key]).trim()) drafts[key] = pg.drafts[key];
+    });
+    if (!Object.keys(drafts).length) { dropHeld(); return; }
+    var writing = Object.keys(cardState).filter(function (key) { return cardState[key].mode === 'write'; });
+    try { sessionStorage.setItem(LEFT, JSON.stringify({ drafts: drafts, opened: opened, writing: writing, selected: selectedKey, moved: railTransferredKey, rows: heldRefs() })); } catch (error) {}
+  }
+  function dropHeld() { try { sessionStorage.removeItem(LEFT); } catch (error) {} }
+  function takeHeld() {
+    var held = null;
+    try { held = JSON.parse(sessionStorage.getItem(LEFT)); } catch (error) {}
+    // A page that loads out of sight can be let go of again without a word, so the storage keeps its copy until it is seen.
+    if (!document.hidden) dropHeld();
+    if (!held || !held.drafts || !held.opened || !held.writing || !Array.isArray(held.rows)) return;
+    pg.drafts = held.drafts;
+    opened = held.opened;
+    held.writing.forEach(function (key) { cardState[key] = { mode: 'write', text: '' }; });
+    selectedKey = held.selected;
+    railTransferredKey = held.moved;
+    leftRows = held.rows;
+  }
   // A page that has stopped shows one sentence, and under it the words that may be only in this page, each with a button
   // that copies it.
   function lastWords(sentence, unsent) {
@@ -2562,11 +2595,13 @@ const PAGE_SCRIPT = String.raw`
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
+    holdForReload();
     try { fetch('/api/page-gone', { method: 'POST', keepalive: true, headers: { 'x-board-token': token, 'x-board-page': pageId, 'content-type': 'application/json' }, body: '{}' }).catch(function () {}); } catch (error) {}
   });
   // A page the browser kept in its back/forward cache and shows again is the same document, but the board forgot its id
   // and retired its secret when it left: it names itself anew, drops any approval secret and asks at once (#1028, #1378).
   if (typeof window.addEventListener === 'function') window.addEventListener('pageshow', function (event) {
+    if (event && event.persisted) dropHeld();
     if (!event || !event.persisted || isClosed) return;
     // The tab may have followed a used link since, which ended its session in storage: a page that
     // came back with that session in memory must not poll with it. A page opened by ?t= has its token
@@ -2853,6 +2888,7 @@ const PAGE_SCRIPT = String.raw`
     boxes.forEach(function (box) { if (box.value.trim() === sentText) box.value = kept === null ? '' : kept; });
     if (kept !== null) pg.drafts[draftKey] = kept;
     else if (String(pg.drafts[draftKey] || '').trim() === sentText || pg.drafts[draftKey] === undefined) pg.drafts[draftKey] = '';
+    if (document.hidden) holdForReload();
   }
   function brand(agent) {
     if (!agent) return '';
@@ -2911,7 +2947,7 @@ const PAGE_SCRIPT = String.raw`
   // A message this card does not show keeps the session from the next one: why Send is off, and the button that ends it.
   function heldLine(held, key) {
     var word = w(endWord(held.ends));
-    var box = add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)));
+    var box = add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isGoing ? w('serveSendBusy') : held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)));
     return held.ends ? add(box, add(el('div', 'acts'), dismissButton(word, held, key, true))) : box;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
@@ -2984,11 +3020,11 @@ const PAGE_SCRIPT = String.raw`
     input.rows = 2;
     input.placeholder = placeholder;
     input.setAttribute('aria-label', placeholder);
-    // A draft belongs to its session and its question: a redraw that puts another session's
-    // line under the same key starts an empty box, so the text is never sent to that session.
-    // The connection id and turn are not part of it: a receiver that goes away and registers again
-    // changes them, and the person's text stays; a send reads the connection that is drawn at that moment (#782).
-    var draftKey = [key, session || '', asked || ''].join('\u0001');
+    // A draft belongs to its session and its question: a row's key names its session (hooks/view.ts, #1418), so the text
+    // is never sent to another one. The session a connection gives, its id and its turn are not part of it: an AI that
+    // connects, or goes away and registers again, changes them, and the person's text stays; a send reads the connection
+    // that is drawn at that moment (#782).
+    var draftKey = [key, asked || ''].join('\u0001');
     // A box that is drawn holds its own words, also when an earlier row of this name took its words to another (#2759).
     delete movedDrafts[draftKey];
     holdDraft(input, draftKey, function () { draftTyped[draftKey] = { at: ++typedCount, text: input.value }; });
@@ -3322,6 +3358,7 @@ const PAGE_SCRIPT = String.raw`
   var selectedKey = '';
   var railTriggerKind = '';
   var railTransferredKey = '';
+  takeHeld();
   var railItems = Object.create(null);
   function isWideDetail() { return typeof window.innerWidth === 'number' && window.innerWidth >= 1440; }
   function isPhoneDetail() { return typeof window.innerWidth === 'number' && window.innerWidth < 640; }
@@ -3869,7 +3906,8 @@ const PAGE_SCRIPT = String.raw`
       canWrite = true;
       // When a message from the board reaches this agent, from its receiver's record. A question the board has
       // no receiver for (not connected, or on the local network) has no such line: its own words say why it is only copied.
-      var routeNote = ask.lineText && !ask.codexWaitUntil ? fx(el('p', 'note', ask.lineText), true) : null;
+      // While another message holds the session, the line that says so stands in its place.
+      var routeNote = ask.lineText && !ask.codexWaitUntil && !ask.held ? fx(el('p', 'note', ask.lineText), true) : null;
       if (routeNote) add(detailHost, routeNote);
       else if (ask.info) add(detailHost, el('p', 'note', ask.info));
       if (options.length) {
@@ -4058,6 +4096,8 @@ const PAGE_SCRIPT = String.raw`
       add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
     if (ask.held) add(isCardSheetSelected ? detailHost : body, heldLine(ask.held, key));
+    // The wide panel has the choices a second time, so it says a second time why they are off.
+    if (ask.held && isCardRailSelected && !isCardSheetSelected) add(detailHost, heldLine(ask.held, key));
     if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     if (ask.codexWaitUntil) {
@@ -4823,22 +4863,24 @@ const PAGE_SCRIPT = String.raw`
     var asked = String(one.text || one.question || '');
     return Object.keys(pg.drafts).some(function (held) {
       var parts = held.split('\u0001');
-      return (parts[0] === ref.key || parts[0] === one.key) && parts[2] === asked && String(pg.drafts[held]).trim() !== '';
+      return (parts[0] === ref.key || parts[0] === one.key) && parts[1] === asked && String(pg.drafts[held]).trim() !== '';
     });
   }
   function sessionOf(ref) {
     var one = source(ref);
     return String(one.sessionId || one.session || '');
   }
-  // A report that gives a task a new title gives its row a new key, and what the person has on a row is kept by its key: the
-  // open row, the open panel and the words half typed. They go along to the one new row or card of the same session, so the
-  // box being typed in stays (#2759). A box writes to the session, not to a task: when one report finishes the session's
-  // task and begins the next, the words stay in the next one's box, in the place its row takes (settle), not in Finished.
+  // What the person has on a row is kept by its key: the open row, the open panel, the picked choice and the words half typed.
+  // An AI's row keeps its key when its task gets a new title (hooks/view.ts); a session that moves to another project, or a
+  // question whose place among the steps changes, or that the end of its turn asks again, gets a new one. They go along to the
+  // one new row or card of the same session, so the box being typed in stays (#2759). A box writes to the session, not to a
+  // task: when one report finishes the session's task and begins the next, the words stay in the next one's box, in the place
+  // its row takes (settle), not in Finished.
   function heldRefs() {
     var view = pg.model && pg.model.view;
-    if (!view) return [];
+    if (!view) return leftRows;
     return everyRef(view).filter(function (ref) {
-      return sessionOf(ref) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
+      return (sessionOf(ref) || nameOf(ref)) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || cardChoices[ref.sourceKey || ref.key] || hasDraft(ref));
     }).map(refFacts);
   }
   function everyRef(view) {
@@ -4849,19 +4891,27 @@ const PAGE_SCRIPT = String.raw`
       return true;
     });
   }
+  // An AI's key without its project: what still names the session of a row whose shelf has not loaded (hooks/view.ts).
+  function nameOf(ref) {
+    var at = ref.key.lastIndexOf('::~');
+    return at < 0 ? '' : JSON.stringify([ref.kind, ref.key.slice(at)]);
+  }
   function refFacts(ref) {
     var one = source(ref);
     return {
       key: ref.key,
-      sourceKey: one.key || ref.key,
-      draftSession: String(one.session || ''),
-      // The same work under another title: its session, and for a question its words.
-      same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
+      sourceKey: one.key || ref.sourceKey || ref.key,
+      // The same work under another key: its session, and for a question its words.
+      same: sessionOf(ref) ? JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']) : '',
+      name: nameOf(ref),
     };
+  }
+  function isSameWork(old, one) {
+    return old.same && one.same ? old.same === one.same : !!old.name && old.name === one.name;
   }
   var OPEN_PARTS = ['', 'card:', 'context:', 'done:', 'more:steps:', 'note:', 'ctask:'];
   var movedDrafts = Object.create(null);
-  // Where a draft is kept now: a send that was on its way when its row got a new title still finds the words it took.
+  // Where a draft is kept now: a send that was on its way when its row got a new key still finds the words it took.
   function draftNow(draftKey) {
     while (movedDrafts[draftKey]) draftKey = movedDrafts[draftKey];
     return draftKey;
@@ -4872,14 +4922,14 @@ const PAGE_SCRIPT = String.raw`
     var facts = everyRef(view).map(refFacts);
     var moves = [];
     held.forEach(function (old) {
-      if (facts.some(function (one) { return one.key === old.key && one.same === old.same; })) return;
-      var next = facts.filter(function (one) { return one.same === old.same && !known[one.key + '\u0001' + one.same]; });
+      if (facts.some(function (one) { return one.key === old.key && isSameWork(old, one); })) return;
+      var next = facts.filter(function (one) { return isSameWork(old, one) && !known[one.key + '\u0001' + one.same]; });
       if (next.length === 1) moves.push([old, next[0]]);
     });
     // Two rows that would both go to one keep what they have: the words of one would take the place of the other's.
     moves = moves.filter(function (move) { return moves.filter(function (other) { return other[1] === move[1]; }).length === 1; });
     moves.forEach(function (move) { renamed[move[0].key] = move[1].key; });
-    // All are taken out before any is put back: a title two rows share can hand one row the key the other had.
+    // All are taken out before any is put back: one row can get the key another one had.
     var put = [];
     var boxes = [];
     var take = function (from, key, to) {
@@ -4895,8 +4945,8 @@ const PAGE_SCRIPT = String.raw`
         OPEN_PARTS.forEach(function (part) { take(opened, part + pair[0], part + pair[1]); });
         Object.keys(pg.drafts).forEach(function (held) {
           var parts = held.split('\u0001');
-          if (parts[0] !== pair[0] || parts[1] !== old.draftSession) return;
-          var to = [pair[1], parts[1], parts[2]].join('\u0001');
+          if (parts[0] !== pair[0]) return;
+          var to = [pair[1], parts[1]].join('\u0001');
           [pg.drafts, draftTyped, draftPressed].forEach(function (from) { take(from, held, to); });
           boxes.push(to);
           put.push(function () { delete movedDrafts[to]; movedDrafts[held] = to; });
@@ -4904,6 +4954,7 @@ const PAGE_SCRIPT = String.raw`
         if (railTransferredKey === pair[0] || railTransferredKey === 'card:' + pair[0]) railTransferredKey = railTransferredKey.slice(0, -pair[0].length) + pair[1];
       });
       take(cardState, old.sourceKey, next.sourceKey);
+      take(cardChoices, old.sourceKey, next.sourceKey);
     });
     var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
     put.forEach(function (one) { one(); });
@@ -5263,7 +5314,7 @@ const PAGE_SCRIPT = String.raw`
     var rows = [];
     pg.lis.forEach(function (one) {
       var row = one.list === 'done' && one.show ? source(one.ref) : null;
-      if (row && row.canArchive && row.fp) rows.push({ key: row.key || one.ref.key, fp: row.fp });
+      if (row && row.canArchive && row.fp) rows.push({ key: row.key || one.ref.key, fp: row.fp, title: row.title });
     });
     if (!rows.length) { say(w('archiveGone'), 'alert', 'recent'); return; }
     say(w('pressPending'), '', 'recent');
@@ -5630,7 +5681,7 @@ const PAGE_SCRIPT = String.raw`
     }
     var held = heldRefs();
     var known = Object.create(null);
-    if (held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
+    if (pg.model && held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;
     latest = model;
     if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
@@ -6141,11 +6192,13 @@ const PAGE_SCRIPT = String.raw`
     // The open request told the board whether this tab was in sight; a new one tells it now, and a tab coming back
     // gets its away line at once instead of when the board next changes (#359).
     if (!document.hidden) {
+      dropHeld();
       if (awaySnap && !awaySnap.back) awaySnap.back = Date.now();
       // Answered at once, not held, so the away line comes with it as before.
       refresh(true);
       return;
     }
+    holdForReload();
     clearAwayLine();
     var snap = awaySnapshot();
     if (snap) awaySnap = snap;

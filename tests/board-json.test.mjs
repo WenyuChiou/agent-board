@@ -503,6 +503,27 @@ ${block('d0123456', 'codex', 'waiting', 'Await review', '- [?] Waiting for revie
   assert.equal(document.waiting[0]?.title, 'Await review')
 })
 
+test('a row of an AI has one key while its task runs, stops and is done and when its title changes, on this computer and on the network page (#1418)', () => {
+  const s = STRINGS.en
+  const options = groupOptions(NOW)
+  // Codex ids made in one minute start alike.
+  const ids = ['d0123456', 'd0123457'].map((session, index) => ({ session, resume: `019b0000-0000-7000-8000-00000000000${index}` }))
+  const keysOf = (agent, state, steps, isLan, title = 'Shared title') => {
+    const source = `## synthetic-api\n${ids.map(({ session, resume }) => block(session, agent, state, title, steps, NOW - MINUTE).replace(' -->', ` resume=${resume} -->`)).join('')}`
+    const model = serveModel(viewOf(source, s), [], s, new Set(), isLan, undefined, false, options)
+    const rows = [...model.groups.flatMap(group => group.rows), ...model.stopped, ...model.idle, ...model.finished]
+    const drawn = JSON.stringify(model)
+    if (isLan && agent === 'claude') for (const { session, resume } of ids) assert.ok(!drawn.includes(session) && !drawn.includes(resume), 'the network page is not given the session')
+    return rows.map(row => row.key).toSorted()
+  }
+  for (const agent of ['claude', 'codex', 'hermes']) {
+    const seen = [['working', '- [x] Read\n- [~] Write'], ['ended', '- [x] Read\n- [ ] Write'], ['done', '- [x] Read\n- [x] Write']]
+      .flatMap(([state, steps]) => [false, true].flatMap(isLan => [keysOf(agent, state, steps, isLan), keysOf(agent, state, steps, isLan, 'Next title')]))
+    assert.equal(new Set(seen[0]).size, 2, `${agent}: two rows, two keys: ${seen[0]}`)
+    for (const keys of seen) assert.deepEqual(keys, seen[0], agent)
+  }
+})
+
 test('a Codex approval step names its command on the computer, and the page on the local network gets the plain line (#1798)', () => {
   const cases = [
     { command: 'deploy --target synthetic-staging', description: 'Deploy the synthetic build', tails: [] },

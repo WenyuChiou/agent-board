@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { boardClient } from '../../scripts/message-client.mjs'
 import { EN } from '../../hooks/strings-en.ts'
 import { BoardPage } from './board-page.mjs'
-import { browserFixture, writeProgress } from './fixture.mjs'
+import { browserFixture, replaceProgress, writeProgress } from './fixture.mjs'
 
 const question = 'Use the blue plan?'
 const withQuestion = async (name, run) => browserFixture(name, async fixture => {
@@ -51,7 +51,7 @@ const withQuestion = async (name, run) => browserFixture(name, async fixture => 
       // The durable paragraph distinguishes the receipt from the duplicate local status under test.
       await card.locator('p[role="status"]').filter({ hasText: /^Queued · / }).waitFor()
     }
-    await run({ ...fixture, card, detailSurface, countQueued, send, deliveries, receive: () => { canReceive = true }, hold: reason => { canReceive = reason }, update: () => writeProgress(progress, block('Updated synthetic receipt context.')) })
+    await run({ ...fixture, card, detailSurface, countQueued, send, deliveries, receive: () => { canReceive = true }, hold: reason => { canReceive = reason }, update: () => replaceProgress(progress, block('Updated synthetic receipt context.')) })
     assert.deepEqual(errors, [])
   } finally {
     await receiver.close()

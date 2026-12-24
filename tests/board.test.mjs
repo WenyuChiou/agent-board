@@ -3867,20 +3867,38 @@ test('a press on the page for a task whose block another session took under the 
     // Another Grok session replaces the block between the page's draw and the press.
     const swapped = readFileSync(path, 'utf8').replaceAll('b2c3d4e5', 'd4e5f6a7').replaceAll(GROK_ID, '22222222-2222-2222-2222-222222222222')
     writeFileSync(path, swapped)
-    const press = fp => call('POST', '/api/act', { body: { key: row.key, type: 'archive', text: '', session: row.session, fp } })
-    const refused = await press(row.fp)
+    const press = (drawn, fp) => call('POST', '/api/act', { body: { key: drawn.key, type: 'archive', text: '', session: drawn.session, fp } })
+    const refused = await press(row, row.fp)
     assert.equal(refused.status, 409, refused.body)
     assert.equal(refused.json().note, LINE_CHANGED)
     assert.equal(readFileSync(path, 'utf8'), swapped)
-    // A page from before the fingerprint existed sends none: refused the same way.
-    assert.equal((await press(undefined)).status, 409)
+    // A page from before the fingerprint existed sends none: refused the same way, also on the row that is there now.
+    const now = await rowOf('Pick the cache')
+    for (const drawn of [row, now]) assert.equal((await press(drawn, undefined)).status, 409)
     assert.equal(readFileSync(path, 'utf8'), swapped)
     // Drawn again, the line has a fingerprint of its own, and the press archives that block.
-    const now = await rowOf('Pick the cache')
     assert.notEqual(now.fp, row.fp)
-    const archived = await press(now.fp)
+    const archived = await press(now, now.fp)
     assert.equal(archived.status, 200, archived.body)
     assert.ok(!readFileSync(path, 'utf8').includes('d4e5f6a7'))
+  } finally {
+    await board.close()
+  }
+})
+
+test('a press on the page for a task is refused when the same session has begun another one since, and nothing is archived (#1418)', { timeout: 30_000 }, async () => {
+  const board = await page()
+  try {
+    const { call, path, rowOf } = board
+    const row = await rowOf('Pick the cache')
+    const next = readFileSync(path, 'utf8').replace('Pick the cache', 'Write the release note')
+    writeFileSync(path, next)
+    const now = await rowOf('Write the release note')
+    assert.equal(now.key, row.key, 'the row of a session keeps its key')
+    const refused = await call('POST', '/api/act', { body: { key: row.key, type: 'archive', text: '', session: row.session, fp: row.fp } })
+    assert.equal(refused.status, 409, refused.body)
+    assert.equal(refused.json().note, LINE_CHANGED)
+    assert.equal(readFileSync(path, 'utf8'), next)
   } finally {
     await board.close()
   }
@@ -3983,7 +4001,7 @@ const viewed = model => {
 // The stub now reads every static button with its attributes (#1163). The bulk tidy's confirm and
 // cancel start disabled and wait for a preview, online or not, so the offline checks leave them out.
 const WAITS_FOR_PREVIEW = ['tidy-confirm', 'tidy-cancel']
-const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, onReload, onFocus, hash = '' } = {}) => {
+const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, onReload, onFocus, hash = '' } = {}) => {
   const nodes = new Map()
   class Element {
     constructor(tag) {
@@ -4132,7 +4150,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     querySelectorAll: selector => [...nodes.values()].flatMap(node => [...(matches(node, selector) ? [node] : []), ...node.querySelectorAll(selector)]),
     activeElement: null,
     title: '',
-    hidden: false,
+    hidden: isHidden,
     events: {},
     addEventListener(name, run) {
       const previous = this.events[name]
@@ -6270,8 +6288,15 @@ test('a typed answer stays when the same session and question get a new connecti
     // The receiver went away and registered again: same session, same question, new connection id and turn.
     await dom.redraw(withDelivery('synthetic-connection-2', 'synthetic-turn-2'))
     assert.equal(dom.boxes()[0].value, 'blue', 'the same session and question keep the draft')
-    // The same title under another session starts an empty box, so the text cannot go to that session.
-    await dom.redraw(withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session'))
+    // The same title and question under another session is another row (#1418), with an empty box, so the text cannot go to that session.
+    const other = withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session')
+    const otherKey = other.asks[0].key.replace(/~[0-9a-f]{8}/, '~00000000')
+    assert.notEqual(otherKey, model.asks[0].key)
+    // Every list of the page names the row by its key, so the new key goes in all of them.
+    const replaced = JSON.parse(JSON.stringify(other).replaceAll(JSON.stringify(model.asks[0].key).slice(1, -1), JSON.stringify(otherKey).slice(1, -1)))
+    assert.deepEqual(replaced.view.needs.cards.map(card => card.key), [otherKey], 'the card on the page is the other session\'s')
+    await dom.redraw(replaced)
+    assert.equal(dom.boxes().length, 1, 'the other session\'s question has its own box')
     assert.equal(dom.boxes()[0].value, '', 'another session never gets the draft')
   } finally { await board.close() }
 })
@@ -6416,6 +6441,148 @@ test('a reason typed for Deny stays in its box while the person searches the boa
   search.events.input()
   await dom.settle()
   assert.equal(reason().value, 'Synthetic reason')
+})
+
+// What a tab holds for its next page, and a question that takes a direct answer.
+const LEFT = 'agent-board.left'
+const reloadedQuestion = async run => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    await run(html, { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] })
+  } finally { await board.close() }
+}
+
+test('words typed and not sent are in their box after the page loads again, and the tab holds them only while it is away (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map()
+    const dom = await pageDom(html, model, { sessionStore, width: 800 })
+    dom.boxes()[0].value = 'half typed'
+    dom.boxes()[0].events.input()
+    assert.equal(sessionStore.has(LEFT), false, 'nothing is held while the page is in sight')
+    dom.hideTab()
+    assert.match(sessionStore.get(LEFT), /half typed/, 'a browser can let go of a tab in the background without a word')
+    dom.showTab()
+    assert.equal(sessionStore.has(LEFT), false, 'nothing is held once the page is in sight again')
+    dom.leave({ persisted: true })
+    assert.match(sessionStore.get(LEFT), /half typed/)
+    dom.restore(true)
+    assert.equal(sessionStore.has(LEFT), false, 'a page the browser shows again has its words itself')
+    dom.leave({ persisted: false })
+    const again = await pageDom(html, model, { sessionStore })
+    assert.equal(again.boxes()[0].value, 'half typed')
+    assert.equal(sessionStore.has(LEFT), false, 'the words are taken once')
+  })
+})
+
+test('half-typed words follow their row when it stands under another project name after the page loads again (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const { key, project } = model.asks[0], sessionStore = new Map()
+    const dom = await pageDom(html, model, { sessionStore, width: 800 })
+    dom.boxes()[0].value = 'half typed'
+    dom.boxes()[0].events.input()
+    dom.leave({ persisted: false })
+    // The session moved, or it has no project and the page speaks another language now: the name is part of every key.
+    const moved = JSON.parse(JSON.stringify(model).replaceAll(`${project}::`, '（未分類）::'))
+    assert.notEqual(moved.asks[0].key, key)
+    const again = await pageDom(html, moved, { sessionStore, width: 800 })
+    assert.equal(again.boxes()[0].value, 'half typed')
+  })
+})
+
+test('half-typed words follow a stopped row before its shelf has loaded, also through a second load of the page (#2782)', async () => {
+  // The page as the server first gives it: the stopped row is only named, and its words come with its shelf.
+  const opened = async (project, sessionStore, isShelfHeld) => {
+    const source = ['49960001', '49960002'].map((session, index) => groupedBlock(session, 'codex', index ? 'working' : 'ended', project,
+      `Synthetic task ${index}`, ['- [x] Read the notes', '- [ ] Write the summary'], 5, undefined, `synthetic-thread-${index}`)).join('\n')
+    const { board, html } = await groupedPage(source)
+    try {
+      const { model } = (await board.call('GET', '/api/board?group=agent&shelves=first')).json()
+      const shelf = (await board.call('GET', '/api/item?shelf=stopped')).json()
+      assert.equal(shelf.revision, model.shelves.stopped)
+      const items = shelf.items.map(item => ({ ...item, hasCopyBox: true }))
+      const [key] = items.map(item => item.key)
+      const dom = await pageDom(html, model, { sessionStore, width: 800, post: ({ path }) => path === '/api/item?shelf=stopped' && isShelfHeld
+        ? new Promise(() => {}) : Promise.resolve({ ok: true, json: async () => ({ ...shelf, items }) }) })
+      // Not settle for a held shelf: it waits for that request.
+      if (!isShelfHeld) await dom.settle()
+      const row = () => rowsIn(dom.node('board')).find(node => node.getAttribute('data-k') === key)
+      return { dom, key, row }
+    } finally { await board.close() }
+  }
+  for (const between of [[], ['beta-demo'], ['beta-demo', 'gamma-demo']]) {
+    const sessionStore = new Map()
+    const { dom, key, row } = await opened('alpha-demo', sessionStore, false)
+    row().querySelectorAll('button')[0].click()
+    const box = dom.boxes().find(one => one.getAttribute('data-key').startsWith(key))
+    box.value = 'half typed'
+    box.events.input()
+    dom.leave({ persisted: false })
+    for (const project of between) (await opened(project, sessionStore, true)).dom.leave({ persisted: false })
+    const last = await opened('delta-demo', sessionStore, false)
+    assert.notEqual(last.key, key)
+    assert.deepEqual(typingBoxes(last.dom, 'board').map(one => [one.getAttribute('data-key').startsWith(last.key), one.value]), [[true, 'half typed']], `loads between: ${between.length}`)
+  }
+})
+
+test('words sent from a tab that went out of sight meanwhile do not come back when the page loads again (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map()
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, model, {
+      sessionStore, post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    dom.boxes()[0].value = 'blue'
+    dom.boxes()[0].events.input()
+    dom.send().click()
+    await dom.flush()
+    dom.hideTab()
+    assert.match(sessionStore.get(LEFT), /blue/, 'the board has not said yet that it took them')
+    answer()
+    await dom.settle()
+    assert.equal(sessionStore.has(LEFT), false)
+    assert.equal((await pageDom(html, model, { sessionStore })).boxes()[0].value, '')
+  })
+})
+
+test('a page that loads again out of sight still holds its words for the next time (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map([[LEFT, JSON.stringify({ drafts: { 'synthetic-key': 'half typed' }, opened: {}, writing: [], selected: '', moved: '', rows: [] })]])
+    const dom = await pageDom(html, model, { sessionStore, isHidden: true })
+    assert.match(sessionStore.get(LEFT), /half typed/)
+    dom.showTab()
+    assert.equal(sessionStore.has(LEFT), false)
+  })
+})
+
+test('a tab whose storage refuses every call, or holds something else, shows the board and keeps typed words as before (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const refuse = () => { throw new Error('synthetic refusal') }
+    for (const sessionStore of [{ get: refuse, set: refuse, delete: refuse }, new Map([[LEFT, '{"drafts":']]), new Map([[LEFT, '[]']])]) {
+      const dom = await pageDom(html, model, { sessionStore })
+      dom.boxes()[0].value = 'half typed'
+      dom.boxes()[0].events.input()
+      dom.hideTab()
+      dom.showTab()
+      await dom.redraw({ ...model, background: 'synthetic change' })
+      assert.equal(dom.boxes()[0].value, 'half typed')
+    }
+  })
+})
+
+test('the reason typed for Deny is not held for the next page, which has no approval buttons (#2782)', async () => {
+  const { servePage } = await sourceBoard()
+  const card = { id: 'synthetic-2782', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
+  const sessionStore = new Map()
+  const dom = await pageDom(servePage(EN, 'synthetic'), redesignModel(), { sessionStore, width: 800, currentBoard: () => ({ approvals: { cards: [card] } }) })
+  pressWalk(dom.node('board')).find(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy).click()
+  const reason = pressWalk(dom.node('board')).find(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
+  reason.value = 'Synthetic reason'
+  reason.events.input()
+  dom.leave({ persisted: false })
+  assert.equal(sessionStore.has(LEFT), false)
 })
 
 test('the same words typed again in one box of a card while their send is on its way stay, and the card\'s empty box takes them (#2484)', async () => {
@@ -6629,6 +6796,9 @@ test('a reply typed for one session is dropped when the box is redrawn for anoth
     writeFileSync(path, readFileSync(path, 'utf8').replaceAll('b2c3d4e5', 'd4e5f6a7').replaceAll(GROK_ID, '22222222-2222-2222-2222-222222222222'))
     const second = await model()
     await dom.redraw(second)
+    // The second session's task is a row of its own, closed until the person opens it (#1418).
+    assert.equal(dom.boxes().length, 0)
+    openBoardView(dom, 'all', EN.pgStopped)
     const [boxB] = dom.boxes()
     assert.equal(boxB.value, '')
     // Send with nothing in the box sends nothing.
@@ -15162,8 +15332,8 @@ test('running work is ordered by project, and a report moves no other row, also 
     const keysBefore = rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-k'))
     await dom.redraw(second.model)
     assert.deepEqual(runningTitles(dom), before.map(title => title === 'Sample run 8' ? 'Aaa renamed sample run' : title))
-    // A row's key holds its title, so it cannot be what orders the rows.
-    assert.notEqual(rowsIn(dom.node('working-now'))[5].getAttribute('data-k'), keysBefore[5])
+    // A row goes by its session, so it stays the same row under its new title (#1418).
+    assert.deepEqual(rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-k')), keysBefore)
   } finally { await first.board.close(); await second.board.close() }
 })
 
@@ -15235,6 +15405,26 @@ test('a question on a task that gets a new title keeps the answer half typed und
   } finally { await board.close() }
 })
 
+test('a choice picked before the end of the turn asks its question again stays picked', async () => {
+  const model = cardsModel()
+  const asked = (key, text) => {
+    const next = JSON.parse(JSON.stringify(model).replaceAll(JSON.stringify(model.asks[0].key), JSON.stringify(key)))
+    next.asks[0] = { ...next.asks[0], text, answers: ['Blue', 'Green'], send: 'send', session: 'synthetic-session' }
+    return next
+  }
+  const dom = await pageDom(await sourcePage(), asked('ask:first', 'Blue or green?'))
+  const picked = key => pressWalk(cardWithKey(dom, key)).filter(node => node.className === 'choice' && node.getAttribute('aria-pressed') === 'true').map(node => node.textContent)
+  selectAnswer(cardWithKey(dom, 'ask:first'), 'Green')
+  assert.deepEqual(picked('ask:first'), ['Green'])
+  // The turn ends: the same question has a new key.
+  await dom.redraw(asked('ask:again', 'Blue or green?'))
+  assert.deepEqual(picked('ask:again'), ['Green'])
+  assert.equal(pressWalk(cardWithKey(dom, 'ask:again')).find(node => node.className === 'answer-send').disabled, false)
+  // Another question in its place starts with nothing picked.
+  await dom.redraw(asked('ask:other', 'Green or blue?'))
+  assert.deepEqual(picked('ask:other'), [])
+})
+
 test('a new title that hands another row the first one\'s key opens only the renamed row, with its words (#2759)', async () => {
   const twin = (index, title, minutes) => running(index, 'alpha-demo', minutes, title)
   const first = await groupedPage([twin(0, 'Shared title', 1), twin(1, 'Shared title', 2)].join('\n'))
@@ -15253,6 +15443,210 @@ test('a new title that hands another row the first one\'s key opens only the ren
     assert.deepEqual(open, ['Zzz renamed sample run'])
     assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'])
   } finally { await first.board.close(); await second.board.close() }
+})
+
+// Two tasks with one title in one project. A Claude session's row names no session while nothing connects it, so the agent
+// of the two counts.
+const twinRow = (index, minutes, agent) => groupedBlock(String(49930000 + index), agent, 'working', 'alpha-demo', 'Shared title', [
+  `- [x] Read the notes of AI ${index}`, '- [~] Compare the samples', '- [ ] Write the summary', '- [ ] Send it'], minutes)
+const twinRows = async (...indexes) => twinRowsOf('gemini', ...indexes)
+const twinRowsOf = async (agent, ...indexes) => {
+  const { board, model, html } = await groupedPage(indexes.map(index => twinRow(index, index + 1, agent)).join('\n'))
+  await board.close()
+  const rows = model.groups.flatMap(group => group.rows)
+  return { model, html, keyOf: index => rows.find(row => row.steps[0].text.endsWith(`AI ${index}`))?.key }
+}
+const rowWithKey = (dom, key) => rowsIn(dom.node('working-now')).find(one => one.getAttribute('data-k') === key)
+
+test('a row that takes the title of a removed one opens nothing the person did not open on it (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const only = [await twinRows(0), await twinRows(1)]
+  for (const width of [800, 1600]) {
+    const isShown = (dom, key) => width === 800 ? hasOpenClass(rowWithKey(dom, key)) : dom.node('detail-rail').querySelectorAll('textarea[data-key]').length === 1
+    for (const opened of [0, 1]) for (const left of [0, 1]) {
+      const dom = await pageDom(both.html, both.model, { width })
+      rowWithKey(dom, both.keyOf(opened)).querySelectorAll('button')[0].click()
+      assert.equal(isShown(dom, both.keyOf(opened)), true, `${width}: the row opened`)
+      await dom.redraw(only[left].model)
+      assert.equal(isShown(dom, only[left].keyOf(left)), left === opened, `${width}: opened ${opened}, left ${left}`)
+    }
+  }
+})
+
+test('the folds of a removed row are not open on the row that takes its title, also when that one comes later (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const only = [await twinRows(0), await twinRows(1)]
+  const none = await groupedPage(running(5, 'alpha-demo'))
+  await none.board.close()
+  const folds = (dom, key) => rowWithKey(dom, key).querySelectorAll('details')
+  for (const between of [[], [none.model]]) for (const left of [0, 1]) {
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const key = both.keyOf(1 - left)
+    rowWithKey(dom, key).querySelectorAll('button')[0].click()
+    for (const fold of folds(dom, key)) { fold.open = true; fold.events.toggle() }
+    await dom.redraw(both.model)
+    assert.ok(folds(dom, key).length > 2, 'the row has folds for its steps and their words')
+    assert.deepEqual(folds(dom, key).filter(fold => fold.open !== true), [], 'they stay open while their row is there')
+    for (const model of between) await dom.redraw(model)
+    await dom.redraw(only[left].model)
+    assert.deepEqual(folds(dom, only[left].keyOf(left)).filter(fold => fold.open === true), [], `redraws between: ${between.length}, left ${left}`)
+  }
+})
+
+test('a row that is left when its twin goes keeps what the person opened on it (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  for (const left of [0, 1]) {
+    const only = await twinRows(left)
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const folds = key => rowWithKey(dom, key).querySelectorAll('details')
+    rowWithKey(dom, both.keyOf(left)).querySelectorAll('button')[0].click()
+    for (const fold of folds(both.keyOf(left))) { fold.open = true; fold.events.toggle() }
+    await dom.redraw(only.model)
+    assert.equal(hasOpenClass(rowWithKey(dom, only.keyOf(left))), true)
+    assert.deepEqual(folds(only.keyOf(left)).filter(fold => fold.open !== true), [])
+  }
+})
+
+test('a stuck card that takes the title of a removed one is not open when the person opened the other (#1418)', async () => {
+  const stuck = async (...indexes) => {
+    const { board, model, html } = await groupedPage(indexes.map(index => groupedBlock(String(49930000 + index), 'gemini', 'working', 'beta-demo', 'Shared title', [`- [!] Sample ${index} waits`], index + 1)).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const both = await stuck(0, 1)
+  const only = [await stuck(0), await stuck(1)]
+  const cardsOf = dom => dom.node('needs').querySelectorAll('[data-ref-key]')
+  const isShown = card => ['open', 'selected'].some(name => card.className.split(' ').includes(name))
+  for (const width of [800, 1600]) for (const left of [0, 1]) for (const opened of [0, 1]) {
+    const dom = await pageDom(both.html, both.model, { width })
+    const at = cardsOf(dom).findIndex(card => pressWalk(card).some(node => String(node.textContent).includes(`Sample ${opened} waits`)))
+    cardsOf(dom)[at].querySelectorAll('button')[0].click()
+    assert.deepEqual(cardsOf(dom).map(isShown), [at === 0, at === 1], `${width}: the card opened`)
+    await dom.redraw(only[left].model)
+    assert.deepEqual(cardsOf(dom).map(isShown), [left === opened], `${width}: opened ${opened}, left ${left}`)
+  }
+})
+
+test('an open row stays open when its AI connects and the board knows its session by the whole id (#1418)', async () => {
+  const { board, model, html } = await groupedPage(tenRunning().join('\n'))
+  await board.close()
+  const rowOf = one => one.groups.flatMap(group => group.rows).find(row => row.title === 'Sample run 1')
+  // A row names a session in parts (ses_…, date_time_code) by the start of its last part.
+  const whole = [`${rowOf(model).session}-0000-4000-8000-000000000001`, `ses_${rowOf(model).session}f00000000001`].map(session => {
+    const connected = structuredClone(model)
+    Object.assign(rowOf(connected), { session, sessionId: undefined })
+    return connected
+  })
+  const dom = await pageDom(html, model, { width: 800 })
+  const row = () => rowWithKey(dom, rowOf(model).key)
+  row().querySelectorAll('button')[0].click()
+  const box = row().querySelectorAll('textarea[data-key]')[0]
+  box.value = 'half typed'
+  box.events.input()
+  for (const next of [whole[0], model, whole[1], model]) {
+    await dom.redraw(next)
+    assert.equal(hasOpenClass(row()), true)
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'])
+  }
+})
+
+test('words half typed to one of two tasks with one title are not in the box of the other, and are back when that task is (#1418)', async () => {
+  for (const agent of ['claude', 'codex']) for (const left of [0, 1]) {
+    const both = await twinRowsOf(agent, 0, 1)
+    const only = await twinRowsOf(agent, left)
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const open = key => { if (!hasOpenClass(rowWithKey(dom, key))) rowWithKey(dom, key).querySelectorAll('button')[0].click() }
+    const boxOf = key => rowWithKey(dom, key).querySelectorAll('textarea[data-key]')
+    open(both.keyOf(1 - left))
+    boxOf(both.keyOf(1 - left))[0].value = 'For the one that goes'
+    boxOf(both.keyOf(1 - left))[0].events.input()
+    await dom.redraw(only.model)
+    open(only.keyOf(left))
+    assert.deepEqual(boxOf(only.keyOf(left)).map(one => one.value), [''], `${agent}, left ${left}: the other task's box is empty`)
+    await dom.redraw(both.model)
+    open(both.keyOf(1 - left))
+    assert.deepEqual(boxOf(both.keyOf(1 - left)).map(one => one.value), ['For the one that goes'], `${agent}, left ${left}: the words are back with their task`)
+  }
+})
+
+test('an open row and its half-typed words stay when the board shows the other of two blocks of one session (#1418)', async () => {
+  // A hook's block and a report's block can name one session by two words; the board shows the newer one.
+  const shown = async (...minutes) => {
+    const { board, model, html } = await groupedPage(['49930011', '49930012'].map((session, index) =>
+      groupedBlock(session, 'codex', 'working', 'alpha-demo', 'Shared title', [`- [~] Step of block ${index}`], minutes[index], undefined, 'synthetic-thread-11')).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const [before, after] = [await shown(1, 3), await shown(3, 1)]
+  const [one, other] = [before, after].map(({ model }) => model.groups.flatMap(group => group.rows))
+  assert.deepEqual([one, other].map(rows => rows.map(row => row.steps[0].text)), [['Step of block 0'], ['Step of block 1']])
+  const dom = await pageDom(before.html, before.model, { width: 800 })
+  rowWithKey(dom, one[0].key).querySelectorAll('button')[0].click()
+  const box = rowWithKey(dom, one[0].key).querySelectorAll('textarea[data-key]')[0]
+  box.value = 'half typed'
+  box.events.input()
+  await dom.redraw(after.model)
+  assert.equal(hasOpenClass(rowWithKey(dom, other[0].key)), true)
+  assert.deepEqual(typingBoxes(dom).map(node => node.value), ['half typed'])
+})
+
+test('a message that failed for one of two tasks with one title never offers the words sent to the other (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const receipt = { id: 'synthetic-message', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } }
+  const connected = (model, more) => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(row => ({ ...row, send: 'connected', delivery: { id: `connection-${row.session}`, turn: 'synthetic-turn', agent: 'gemini' }, ...more })) })) })
+  for (const left of [0, 1]) {
+    const only = await twinRows(left)
+    const dom = await pageDom(both.html, connected(both.model), { width: 800, post: async () => ({ ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) }) })
+    const offers = key => pressWalk(rowWithKey(dom, key)).filter(node => node.tag === 'button').map(node => node.textContent).filter(label => [EN.serveRetry, EN.serveCopyMessage].includes(label))
+    const sent = both.keyOf(1 - left)
+    rowWithKey(dom, sent).querySelectorAll('button')[0].click()
+    const box = rowWithKey(dom, sent).querySelectorAll('textarea[data-key]')[0]
+    box.value = 'For the one that goes'
+    box.events.input()
+    pressWalk(rowWithKey(dom, sent)).find(node => node.tag === 'button' && node.className === 'primary').click()
+    await dom.settle()
+    await dom.redraw(connected(both.model, { receipt }))
+    assert.deepEqual(offers(sent), [EN.serveRetry, EN.serveCopyMessage], 'the one it was sent to offers its own words')
+    await dom.redraw(connected(only.model, { receipt }))
+    const key = only.keyOf(left)
+    if (!hasOpenClass(rowWithKey(dom, key))) rowWithKey(dom, key).querySelectorAll('button')[0].click()
+    assert.ok(pressWalk(rowWithKey(dom, key)).some(node => node.textContent === receipt.shown.line), 'the other shows that its message failed')
+    assert.deepEqual(offers(key), [], `left ${left}`)
+  }
+})
+
+test('the line and the Undo of an archived task stand apart from the open task that took its title (#1418)', async () => {
+  const ended = async (...indexes) => {
+    const { board, model, html } = await groupedPage(indexes.map(index => groupedBlock(String(49940000 + index), 'claude', 'ended', 'alpha-demo', 'Shared title', [`- [x] Read the notes of AI ${index}`, `- [ ] Write the summary of AI ${index}`], 60 + index)).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const both = await ended(0, 1)
+  const withClass = (node, name) => pressWalk(node).filter(one => String(one.className ?? '').split(' ').includes(name))
+  const lines = node => withClass(node, 'press-result').map(one => one.textContent).filter(Boolean)
+  const notes = { archive: 'Archived one of the two.', undo: 'Put it back.' }
+  for (const left of [0, 1]) {
+    const alone = await ended(left)
+    const dom = await pageDom(both.html, both.model, { width: 800, post: async ({ path }) => ({ ok: true, json: async () => path === '/api/undo' ? { ok: true, note: notes.undo } : { ok: true, note: notes.archive, canUndo: true, undoToken: 'synthetic-undo' } }) })
+    const lost = () => withClass(dom.node('board'), 'lost').flatMap(lines)
+    const rows = () => withClass(dom.node('board'), 'row')
+    const shelf = dom.query('[data-shelf="stopped"]')[0]
+    if (shelf.getAttribute('aria-expanded') !== 'true') shelf.click()
+    await dom.settle()
+    const goes = () => rows().find(row => pressWalk(row).some(node => String(node.textContent).includes(`AI ${1 - left}`)))
+    goes().querySelectorAll('button')[0].click()
+    goes().querySelectorAll('button').find(one => one.textContent === EN.serveArchive).click()
+    await dom.settle()
+    await dom.redraw(alone.model)
+    await dom.redraw({ ...alone.model, view: { ...alone.model.view, now: alone.model.view.now + 60_000 } })
+    assert.equal(hasOpenClass(rows()[0]), false, `left ${left}: the other task is not open`)
+    rows()[0].querySelectorAll('button')[0].click()
+    assert.deepEqual([lines(rows()[0]), lost()], [[], [notes.archive + EN.serveUndo]], `left ${left}`)
+    dom.allButtons().find(one => one.textContent === EN.serveUndo).click()
+    assert.deepEqual([lines(rows()[0]), lost()], [[], [EN.pressPending]], `left ${left}`)
+    await dom.settle()
+    assert.deepEqual([lines(rows()[0]), lost()], [[], [notes.undo]], `left ${left}`)
+  }
 })
 
 test('words whose send ends after their row got a new title are not back in its box (#2759)', async () => {
@@ -15294,9 +15688,9 @@ test('words whose send ends after their row got a new title are not back in its 
   } finally { await first.board.close(); await second.board.close() }
 })
 
-test('a row that gets a title whose box still holds words keeps both, the ones being typed first (#2759)', async () => {
-  const at = async title => groupedPage([running(1, 'alpha-demo', 1, title), running(4, 'alpha-demo')].join('\n'))
-  const first = await at('Task one'), second = await at('Task two')
+test('a row that comes back to a project where its box still holds words keeps both, the ones being typed first (#2759)', async () => {
+  const at = async (project, title) => groupedPage([running(1, project, 1, title), running(4, 'alpha-demo')].join('\n'))
+  const first = await at('alpha-demo', 'Task one'), second = await at('beta-demo', 'Task two')
   const typeIn = (dom, title, words) => {
     const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === title)
     if (!hasOpenClass(row)) row.querySelectorAll('button')[0].click()
@@ -15305,12 +15699,13 @@ test('a row that gets a title whose box still holds words keeps both, the ones b
     box.events.input()
   }
   const wordsOf = (dom, title) => rowsIn(dom.node('working-now')).find(node => titleIn(node) === title).querySelectorAll('textarea[data-key]').map(box => box.value)
-  const without = model => { const isKept = ref => ref.key.includes('Sample run 4'); return { ...model, view: { ...model.view, working: model.view.working.filter(isKept), all: { ...model.view.all, open: model.view.all.open.filter(isKept) } } } }
+  const stays = first.model.groups.flatMap(group => group.rows).find(row => row.title === 'Sample run 4').key
+  const without = model => { const isKept = ref => ref.key === stays; return { ...model, view: { ...model.view, working: model.view.working.filter(isKept), all: { ...model.view.all, open: model.view.all.open.filter(isKept) } } } }
   try {
     for (const [typed, shown] of [['second words', 'second words\nfirst words'], ['', 'first words'], ['first words', 'first words']]) {
       const dom = await pageDom(first.html, first.model, { width: 800 })
       typeIn(dom, 'Task one', 'first words')
-      // The row is away for one refresh, so its words stay held under "Task one"; the session comes back as "Task two".
+      // The row is away for one refresh, so its words stay held there; the session comes back in another project.
       await dom.redraw(without(first.model))
       await dom.redraw(second.model)
       typeIn(dom, 'Task two', typed)
@@ -15343,10 +15738,12 @@ test('a session that begins its next task keeps the words half typed to it, and 
 
     // Both rows of one made-up session go and one new row comes: neither row's words take the place of the other's.
     const shared = model => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(item => ({ ...item, session: 'synthetic-session', sessionId: 'synthetic-session' })) })) })
+    const third = await groupedPage([running(5, 'alpha-demo', 0, 'Task two'), running(4, 'alpha-demo')].join('\n'))
+    await third.board.close()
     const two = await pageDom(first.html, shared(first.model), { width: 800 })
     typeIn(two, 'Task one', 'words for one')
     typeIn(two, 'Sample run 4', 'words for four')
-    const after = shared(next.model)
+    const after = shared(third.model)
     const isNew = ref => ref.key === after.groups.flatMap(group => group.rows).find(item => item.title === 'Task two').key
     await two.redraw({ ...after, view: { ...after.view, working: after.view.working.filter(isNew), all: { ...after.view.all, open: after.view.all.open.filter(isNew) } } })
     assert.deepEqual(typingBoxes(two).map(box => box.value), [], 'no box shows the words of one of them')
@@ -17498,7 +17895,7 @@ test('notes that changed under one item while another with the same notes waits 
     assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
     const boxes = boxesOf(rows[0].contextLine)
     assert.equal(boxes.length, 2)
-    const first = boxes.find(box => String(box.getAttribute?.('data-k') ?? '').includes('First twin')) ?? boxes[0]
+    const [first] = boxes
     const second = boxes.find(box => box !== first)
     // The first twin's notes change before the page hears of it; its request is held while the second box opens.
     writeFileSync(board.path, blocks(changed))
@@ -17522,31 +17919,44 @@ test('notes that changed under one item while another with the same notes waits 
   } finally { await board.close() }
 })
 
+// Hand-kept tasks go by their title, so the key of a removed one names its twin; an AI's task goes by its session (#1418).
 test('a card opened after its task left, whose key now names a twin, does not show the twin\'s notes (#2143)', async () => {
   const first = `${'Background for the first synthetic twin '.repeat(8).trim()} walrus-index`
   const second = `${'Background for the second synthetic twin '.repeat(8).trim()} heron-index`
-  const one = groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan'])
-  const two = groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan'])
-  const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
-  try {
-    const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
-    assert.equal(rows.length, 2)
-    const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
-    assert.notEqual(gone.key, rows.find(row => row !== gone).key)
-    // The first task leaves the file; its key now names the twin before the page redraws.
-    writeFileSync(board.path, two)
-    // The server now answers the old key with the twin's notes.
-    const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
-    assert.equal(answer.status, 200, answer.body.slice(0, 200))
-    assert.equal(answer.json().item.context, second)
-    const boardsBefore = asked('/api/board').length
-    const [box] = boxesOf(gone.contextLine)
-    openBox(box)
-    await dom.settle()
-    assert.notEqual(wholeOf(box), second)
-    assert.equal(asked('/api/item').length, 1)
-    assert.ok(asked('/api/board').length > boardsBefore)
-  } finally { await board.close() }
+  const byHand = (notes, step) => `## clip-repo\n### Same title\n> Context: ${notes}\n- [~] ${step}`
+  for (const [one, two, isSameKey] of [
+    [byHand(first, 'Read the synthetic plan'), byHand(second, 'Read the other plan'), true],
+    [groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan']),
+      groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan']), false],
+  ]) {
+    const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
+    try {
+      const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
+      assert.equal(rows.length, 2)
+      const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
+      assert.notEqual(gone.key, rows.find(row => row !== gone).key)
+      if (isSameKey) {
+        // Hand-kept work is folded under Other work.
+        pressWalk(dom.node('board')).find(node => node.getAttribute?.('data-shelf') === 'others').click()
+        await dom.settle()
+      }
+      // The first task leaves the file before the page redraws. A hand-kept one's key now names the twin, and the server
+      // answers it with the twin's notes; an AI's names no task.
+      writeFileSync(board.path, two)
+      const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
+      assert.equal(answer.status, isSameKey ? 200 : 404, answer.body.slice(0, 200))
+      if (isSameKey) assert.equal(answer.json().item.context, second)
+      const boardsBefore = asked('/api/board').length
+      const [box] = boxesOf(gone.contextLine)
+      openBox(box)
+      await dom.settle()
+      assert.notEqual(wholeOf(box), second)
+      assert.equal(asked('/api/item').length, 1)
+      // The box keeps its own line with a press that asks again; the twin's notes also have the board read again at once.
+      assert.equal(box.childNodes.find(child => child.tag === 'button')?.hidden, false)
+      if (isSameKey) assert.ok(asked('/api/board').length > boardsBefore)
+    } finally { await board.close() }
+  }
 })
 
 test('a notes request that does not answer says the notes are loading, then offers a press that asks again (#2143)', async () => {

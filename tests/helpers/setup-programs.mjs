@@ -1,7 +1,23 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, join } from 'node:path'
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, delimiter, dirname, join } from 'node:path'
 
-export const setupPrograms = (root, env, programs = ['codex', 'hermes', 'claude']) => {
+const isAgentProgram = name => /^(?:claude|codex|hermes)(?:\.(?:exe|cmd|bat|ps1))?$/i.test(name)
+// A folder of the PATH without the person's own agents (#2475). Node's folder can hold `claude` and `codex` too (nvm, npm's
+// global folder), and a setup run would find and start them. Such a folder is replaced by one of links to all the rest; on Windows,
+// where a link needs a right most accounts do not have, by one with Node alone.
+const withoutAgents = (folder, root) => {
+  const names = existsSync(folder) ? readdirSync(folder) : []
+  if (!names.some(isAgentProgram)) return folder
+  const own = mkdtempSync(join(root, 'no agents '))
+  if (process.platform !== 'win32') for (const name of names) { if (!isAgentProgram(name)) symlinkSync(join(folder, name), join(own, name)) }
+  else {
+    const node = basename(process.execPath)
+    try { linkSync(join(folder, node), join(own, node)) } catch { copyFileSync(join(folder, node), join(own, node)) }
+  }
+  return own
+}
+
+export const setupPrograms = (root, env, programs = ['codex', 'hermes', 'claude'], nodeFolder = dirname(process.execPath)) => {
   const bin = join(root, 'synthetic bin')
   const calls = join(root, 'program-calls.jsonl')
   mkdirSync(bin, { recursive: true })
@@ -74,7 +90,8 @@ if (argv[1] === 'install' && failure !== 'silent') {
     } else writeFileSync(join(bin, program), `#!${process.execPath}\n${text}`, { mode: 0o755 })
   }
   for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
-  env.PATH = [bin, dirname(process.execPath), ...(process.platform === 'win32' ? [join(process.env.SystemRoot || 'C:\\Windows', 'System32'), process.env.SystemRoot || 'C:\\Windows'] : ['/usr/bin', '/bin'])].join(delimiter)
+  const system = process.platform === 'win32' ? [join(process.env.SystemRoot || 'C:\\Windows', 'System32'), process.env.SystemRoot || 'C:\\Windows'] : ['/usr/bin', '/bin']
+  env.PATH = [bin, ...[nodeFolder, ...system].map(folder => withoutAgents(folder, root))].join(delimiter)
   return {
     calls: () => existsSync(calls) ? readFileSync(calls, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) : [],
     clear: () => writeFileSync(calls, ''),

@@ -187,6 +187,33 @@ test('a pane tick does not move to the twin task once the drawn task was removed
   await ui.unmount()
 })
 
+test('a pane row that takes the title of a removed one is not open, and opens with one press (#1418)', async ($, on) => {
+  const block = (session: string, minute: number): string =>
+    `<!-- auto session=${session} agent=codex state=working updated=2026-10-16T11:${minute}:00Z -->\n### Shared title\n- [~] Now ${session}\n- [ ] Later ${session}\n<!-- /auto session=${session} -->\n`
+  const world = worldOf(`## Demo\n${block('a1000000', 58)}${block('a2000000', 57)}`)
+  const clock = engineBeneath(on, world)
+  await probeStart($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const isShown = async (session: string): Promise<boolean> => JSON.stringify(await ui.findAll({ type: 'Text' })).includes(`Later ${session}`)
+  const rows = async (): Promise<string[]> => (await ui.findAll({ type: 'Button' })).map(one => String(one.key)).filter(key => /^Demo::[^:]*$/.test(key))
+  const [first] = await rows()
+  expect((await rows()).length).toBe(2)
+  await ui.press({ key: first! })
+  const opened = await isShown('a1000000') ? 'a1000000' : 'a2000000'
+  const other = opened === 'a1000000' ? 'a2000000' : 'a1000000'
+  expect([await isShown(opened), await isShown(other)]).toEqual([true, false])
+  world.files.set(FILE, `## Demo\n${block(other, 57)}`)
+  world.mtime += 1
+  await clock.advance(2100)
+  const [key, ...more] = await rows()
+  expect([more.length, await isShown(other)]).toEqual([0, false])
+  await ui.press({ key: key! })
+  expect(await isShown(other)).toBe(true)
+  await ui.press({ key: key! })
+  expect(await isShown(other)).toBe(false)
+  await ui.unmount()
+})
+
 test('a pane tick is refused when an identical twin task appeared above after the draw', async ($, on) => {
   const before = '## Demo\n### Checklist\n- [ ] Same step\n'
   const twinned = (text: string): string => text.replace('## Demo\n', '## Demo\n### Checklist\n- [ ] Same step\n\n')
