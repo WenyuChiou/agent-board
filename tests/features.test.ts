@@ -5193,7 +5193,7 @@ test('a reply on the line of a task whose question was marked answered goes as i
   const stale = { key: grok, type: 'send', text: 'Use Redis', session: 'b2c3d4e5', asked: 'Redis or Memcached?' }
   expect(resumeAction(items, stale, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.boardLineChanged })
   // A row's message box is drawn with the question the row names, which the reply carries back.
-  expect(servePage(STRINGS.en, 'n')).toContain("replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line }))")
+  expect(servePage(STRINGS.en, 'n')).toContain("replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends, held: row.held }))")
   // Still asked, it opens by itself and a reply goes as its answer.
   expect([row(resumeModel(serveView(), [], STRINGS.en))?.isAsking, row(resumeModel(serveView(), [], STRINGS.en))?.question]).toEqual([true, 'Redis or Memcached?'])
   const asking = boardItems(serveView(), [])
