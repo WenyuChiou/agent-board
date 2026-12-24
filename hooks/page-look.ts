@@ -219,6 +219,7 @@ export const statusMark = (kind: 'needs' | 'working', id: string, name: string):
 // that opens on its parent's `.open`. With reduced motion every transition and animation is off, so
 // each change lands at once and every state sentence is still on the page.
 // An open block cuts 4px outside its edge, so the ring of a focused button at that edge (2px, 2px away) is whole.
+// `clip` makes no scroll container, so without `min-width:0` a long line inside would widen the block and the page.
 export const motionCss = `
 .fx{display:grid;grid-template-rows:1fr;opacity:1;transition:grid-template-rows var(--dur-layout) var(--ease-out),opacity var(--dur-base) var(--ease-out)}
 .fx>.fx-in{min-height:0;overflow:hidden}
@@ -226,7 +227,7 @@ export const motionCss = `
 .fold{display:grid;grid-template-rows:0fr;transition:grid-template-rows var(--dur-layout) var(--ease-out)}
 .fold>.fold-in{min-height:0;overflow:hidden}
 .open>.fold,.open>.fx>.fx-in>.fold,.card.open>.c-body>.fold{grid-template-rows:1fr}
-.fx:not(.gone)>.fx-in,.open>.fold>.fold-in,.open>.fx>.fx-in>.fold>.fold-in,.card.open>.c-body>.fold>.fold-in{overflow:clip;overflow-clip-margin:4px}
+.fx:not(.gone)>.fx-in,.open>.fold>.fold-in,.open>.fx>.fx-in>.fold>.fold-in,.card.open>.c-body>.fold>.fold-in{min-width:0;overflow:clip;overflow-clip-margin:4px}
 @keyframes glow{from{background:var(--current)}to{background:transparent}}
 @keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.dots i{opacity:.7}}

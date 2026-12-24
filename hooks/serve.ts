@@ -3945,7 +3945,7 @@ const PAGE_SCRIPT = String.raw`
       parts.reply = fx(replyBox(key, w('serveReplyPlaceholder'), sends(mode) ? mode : 'copy', agent, sends(mode) ? ask.where : '', ask.isSending, ask.session, ask.text, ask.fp, ask.delivery, {
         line: ask.line,
         onCancel: function () { setMode(key, 'ask'); },
-        onDone: function (value) { setMode(key, postMode, value); },
+        onDone: function (value) { setMode(key, postMode, value); cardState[key].isOwn = true; },
       }), false);
     } else parts.reply = fx(el('div'), false);
     var after = el('div', 'state');
@@ -3958,10 +3958,10 @@ const PAGE_SCRIPT = String.raw`
     }, 'quiet', true);
     // A copied answer went nowhere yet, so it can still be another one: back to the choices, or to the person's own words.
     parts.change = navButton(w('pgChangeAnswer'), function () {
-      var text = cardState[key] ? cardState[key].text : '';
-      var isChoice = (ask.answers || []).some(function (one) { return String(one) === text; });
-      setMode(key, isChoice ? 'ask' : 'write');
-      var chosen = isChoice ? cardParts[key].ask.querySelector('.choice[aria-pressed="true"]') : null;
+      var isOwn = !!cardState[key] && cardState[key].isOwn === true;
+      setMode(key, isOwn ? 'write' : 'ask');
+      var choices = cardParts[key].ask;
+      var chosen = isOwn ? null : choices.querySelector('.choice[aria-pressed="true"]') || choices.querySelector('.choice');
       if (chosen) chosen.focus({ preventScroll: true });
     });
     parts.change.className = 'quiet';

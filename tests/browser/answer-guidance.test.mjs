@@ -151,5 +151,12 @@ test('a copied answer can be changed: the choices come back with the copied one 
     await own.getByRole('button', { name: 'Change', exact: true }).click()
     await page.waitForFunction(() => document.activeElement.tagName === 'TEXTAREA')
     assert.equal(await box.inputValue(), 'Medium, please', 'the words are in their box again')
+    // Own words that read the same as one of the choices are still the person's own: their box comes back, not the choices.
+    await box.fill('large')
+    await own.getByRole('button', { name: 'Copy answer', exact: true }).click()
+    await own.getByText('Copied "large"').waitFor()
+    await own.getByRole('button', { name: 'Change', exact: true }).click()
+    await page.waitForFunction(() => document.activeElement.tagName === 'TEXTAREA')
+    assert.equal(await box.inputValue(), 'large')
   })
 })

@@ -13743,6 +13743,34 @@ test('the choices and Write your own hide in write and copied modes while detail
   assert.ok(visibleButton(EN.answeredHide))
 })
 
+test('Change stands beside a copied answer, also after the board is drawn again, and never beside one that was sent (#2678)', async () => {
+  const html = await sourcePage()
+  const labels = dom => pressWalk(cardWithKey(dom, 'ask')).filter(node => node.tag === 'button' && isPageVisible(node) && node.hidden !== true).map(node => node.textContent)
+  const answered = async (fields, options) => {
+    const model = cardsModel()
+    model.asks[0] = { ...model.asks[0], kind: 'choose', answers: ['A', 'B'], ...fields }
+    const dom = await pageDom(html, model, options)
+    pressWalk(cardWithKey(dom, 'ask')).find(node => node.className === 'choice' && node.textContent === 'A').click()
+    pressWalk(cardWithKey(dom, 'ask')).find(node => node.className === 'answer-send').click()
+    await dom.settle()
+    return { dom, model }
+  }
+  const { dom, model } = await answered({}, { copyAllowed: true })
+  assert.ok(labels(dom).includes(EN.pgChangeAnswer), labels(dom).join())
+  await dom.redraw(model)
+  assert.ok(labels(dom).includes(EN.pgChangeAnswer), `after a redraw: ${labels(dom).join()}`)
+  pressWalk(cardWithKey(dom, 'ask')).find(node => node.textContent === EN.pgChangeAnswer).click()
+  await dom.redraw(model)
+  const choices = pressWalk(cardWithKey(dom, 'ask')).filter(node => node.className === 'choice')
+  assert.deepEqual(choices.map(node => [node.textContent, isPageVisible(node), node.getAttribute('aria-pressed')]), [['A', true, 'true'], ['B', true, 'false']])
+  assert.ok(!labels(dom).includes(EN.pgChangeAnswer), `back at the choices: ${labels(dom).join()}`)
+  for (const send of ['send', 'connected']) {
+    const sent = await answered({ agent: 'codex', send, session: 'synthetic-session', fp: 'f1', delivery: { id: 'c1', turn: 'session', agent: 'codex' } }, { post: async () => ({ ok: true, json: async () => ({ ok: true }) }) })
+    assert.equal(sent.dom.requests.length, 1, send)
+    assert.ok(!labels(sent.dom).includes(EN.pgChangeAnswer), `${send}: ${labels(sent.dom).join()}`)
+  }
+})
+
 test('retained question does not borrow steps from another agent or session with the same project and task', async () => {
   const runtime = await sourceBoard()
   const now = Date.now()
