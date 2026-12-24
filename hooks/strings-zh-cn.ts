@@ -323,6 +323,7 @@ export const ZH_CN: Strings = {
   statusAnswered: '已回复 · 在看板上',
   statusUnsure: (why: string): string => `不确定 · ${why} · 看它的窗口`,
   statusNotDelivered: (why: string): string => `未送达 · ${why}`,
+  statusOfSent: (agent: string, line: string): string => `给 ${agent} 的消息 · ${line}`,
   statusUnreachable: '连不上看板 · 文字已保留',
   statusAnswerOpen: (line: string): string => `已有另一个回答先发出 · ${line}`,
   statusWhenNow: '马上',

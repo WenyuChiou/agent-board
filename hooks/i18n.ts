@@ -362,6 +362,8 @@ export const ZH_TW = {
   statusAnswered: '已回覆 · 在看板上',
   statusUnsure: (why: string): string => `不確定 · ${why} · 看它的視窗`,
   statusNotDelivered: (why: string): string => `未送達 · ${why}`,
+  // On the card of the AI that sent the message, before its status line: the receiver's card shows the same status (#2616).
+  statusOfSent: (agent: string, line: string): string => `給 ${agent} 的訊息 · ${line}`,
   statusUnreachable: '連不上看板 · 文字已保留',
   // A second answer to a question whose first answer is still open, with the first one's status line.
   statusAnswerOpen: (line: string): string => `已有另一個回答先送出 · ${line}`,

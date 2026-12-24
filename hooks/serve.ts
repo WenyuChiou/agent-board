@@ -12,7 +12,7 @@ import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
-import { latestRowMessage, rowSessionAddresses } from './cli-send'
+import { isSentBy, latestRowMessage, sentLine } from './cli-send'
 import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
@@ -94,9 +94,9 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
 // message is that session's, not the person's (#1903).
 const sentLineOf = (row: Pick<TaskRow, 'agent' | 'nativeSession' | 'target'>, messages: readonly ShownMessage[], now: number, s: Strings, reportedAt?: number): Pick<ServeRow, 'sent'> => {
   const one = latestRowMessage(messages, row)
-  if (one === undefined || !rowSessionAddresses(row).includes(one.from)) return {}
+  if (one === undefined || !isSentBy(one, row)) return {}
   const said = messageStatus({ ...one, status: viewedStatus(one, now) }, now, s, reportedAt)
-  return said === null ? {} : { sent: { line: said.line, tone: said.tone } }
+  return said === null ? {} : { sent: { line: sentLine(one, said.line, s), tone: said.tone } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
