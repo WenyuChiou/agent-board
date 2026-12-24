@@ -1517,8 +1517,8 @@ const PAGE_WORDS = [
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
-  'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'serveSendHeld', 'serveSendHeldOther', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
+  'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore', 'serveSendHeld', 'serveSendHeldOther',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
