@@ -1079,15 +1079,18 @@ export const SCREEN_LEAVE = '\u001b[?25h\u001b[?1049l'
 // than the screen keeps its last line and drops what does not fit, so the terminal never scrolls.
 // `focus` is the selected line's first and last screen line: the window moves to show it, since
 // the keys act on that line and the second screen has no scrollback to find it in.
-export const frame = (previous: string | null, screen: string, rows = 0, focus: readonly [number, number] | null = null): string | null => {
+// `under` stays below the board and takes `underRows` of the rows: a long line in it is left for the terminal to wrap, so a
+// command there is still copied as one line, and the board keeps its keys line above it.
+export const frame = (previous: string | null, screen: string, height = 0, focus: readonly [number, number] | null = null, under: readonly string[] = [], underRows = under.length): string | null => {
   if (screen === previous) return null
   const all = screen.replace(/\n+$/, '').split('\n')
+  const rows = height > 0 ? Math.max(2, height - underRows) : 0
   const room = rows - 1
   const body = all.slice(0, -1)
   const from = focus === null ? 0 : Math.max(0, Math.min(focus[0], focus[1] - room + 1, body.length - room))
   const shown = rows > 1 && all.length > rows ? [...body.slice(from, from + room), all.at(-1) ?? ''] : all
 
-  return `\u001b[H${shown.map(line => `${line}\u001b[K`).join('\n')}\u001b[J`
+  return `\u001b[H${[...shown, ...under].map(line => `${line}\u001b[K`).join('\n')}\u001b[J`
 }
 
 export const boardScreen = (view: View, pending: readonly PendingTurn[], state: BoardState, s: Strings = ZH_TW, o: BoardOptions = { width: 80, isColor: false }): string =>

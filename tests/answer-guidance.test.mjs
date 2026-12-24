@@ -67,13 +67,17 @@ test('no line of the terminal board is wider than a narrow window, and its keys 
 - [~] Go on
 <!-- /auto session=a11ce103 -->
 `
+  const warning = 'A synthetic warning that is longer than any of the windows this test looks at, so it takes more than one line.'
+  const details = 'Run this synthetic command to repair the board, then open it again: node agent-board.mjs doctor --fix'
   for (const [lang, words] of Object.entries(STRINGS)) for (const text of [progress, working, stopped, '## Empty\n']) for (let width = 40; width <= 90; width += 1) {
-    const view = { ...buildView(parseProgress(text), [], null, now, 0, {}, words), ...(text === stopped ? { isSharedLockBlocked: true, stoppedAsking: 12, warning: words.sharedLockTerminal } : {}) }
+    const view = { ...buildView(parseProgress(text), [], null, now, 0, {}, words), ...(text === stopped ? { isSharedLockBlocked: true, stoppedAsking: 12, warning, details } : {}) }
     const state = board.pinned(board.emptyBoardState, board.boardWatchItems(view, [], board.emptyBoardState, words, queued))
     const lines = board.boardScreen(view, [], state, words, { width, isColor: false }).trimEnd().split('\n')
     for (const line of lines) assert.ok(board.displayColumns(line, lang !== 'en') <= width, `${lang} at ${width}: ${line}`)
     assert.ok(lines[0].startsWith(words.paneTitle) && ['⚠', '◐', '⚑', '✓'].every(mark => new RegExp(`${mark} \\d`).test(lines[0])), lines[0])
-    if (text === stopped) assert.ok(lines.slice(0, 8).join(lang === 'en' ? ' ' : '').replaceAll(' ', '').includes(words.sharedLockTerminal.replaceAll(' ', '')), lines.slice(0, 8).join('\n'))
+    // What stopped the board, and what to run, is read whole.
+    const whole = lines.join('').replaceAll(' ', '')
+    if (text === stopped) for (const notice of [words.sharedLockTerminal, warning, details]) assert.ok(whole.includes(notice.replaceAll(' ', '')), `${lang} at ${width}: ${notice}`)
     const footer = lines.find(line => line.includes('Enter'))
     assert.ok(footer.includes('Enter') && footer.includes('q') && !footer.startsWith(' '), footer)
     // The question's own keys come first, before the ones that move and quit.
