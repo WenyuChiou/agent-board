@@ -1407,7 +1407,8 @@ export const startServer = (o: ServeOptions): void => {
             link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
           } catch {}
           const rows = await o.agents.rows(link, isLan ? null : o.routes)
-          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null })) : rows })
+          // A note may name a folder or a command of this computer; only the one that says to send a message leaves it.
+          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null, ...(row.facts?.reports.kind === 'stopped' ? { note: row.note } : {}) })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })
         }
@@ -1762,11 +1763,14 @@ export const startServer = (o: ServeOptions): void => {
         if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
         if (typeof body.enabled !== 'boolean') return json(res, 400, {})
         let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
-        // A settings file that cannot be read or written throws: the press says it could not save.
-        try { saved = o.setVersionCheck?.(body.enabled) } catch {}
+        // A settings file that cannot be read or written throws: the press says it could not save, and names a held lock (#2632).
+        let heldLock: string | null = null
+        try { saved = o.setVersionCheck?.(body.enabled) } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === 'SETTINGS_LOCKED') heldLock = o.failure(error, isLan)
+        }
         // Read again whatever the save said: a failure after the new file was in place still changed it.
         forgetPending()
-        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        if (saved?.result !== 'ok') return json(res, 409, { note: heldLock ?? o.s.versionSwitchFailed })
         // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
         if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
         const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`

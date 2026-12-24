@@ -626,6 +626,27 @@ test('a press whose save fails after the file was written shows the switch as th
   assert.equal(stub.hits, 0)
 })
 
+test('the version-check switch names a stale settings lock as the language switch does (#2632)', async () => {
+  const place = homeFor()
+  writeOff(place)
+  const lock = `${place.settings}.agent-board.lock`
+  // The board script words a file error; this one says whatever it was handed, so an error the switch passes on is seen.
+  const failure = error => error?.code === 'SETTINGS_LOCKED' ? EN.settingsLocked(lock) : 'some other file error'
+  const board = await startBoard(place, { check: false, options: { failure } })
+  const headers = await openPage(board)
+  writeFileSync(lock, 'synthetic held lock\n')
+  const [language, version] = [await board.call('/api/language', { lang: 'en' }, headers), await board.call('/api/version-check/switch', { enabled: true }, headers)]
+  assert.deepEqual([language.status, language.body.note], [409, EN.settingsLocked(lock)])
+  assert.deepEqual([version.status, version.body.note], [409, EN.settingsLocked(lock)])
+  assert.deepEqual(settingsOf(place), { versionCheck: false }, 'nothing was saved')
+  assert.equal(readFileSync(lock, 'utf8'), 'synthetic held lock\n', 'the lock is left as it was')
+  // Any other failure keeps its own words, which name the version check.
+  const refused = Object.assign(new Error('synthetic refusal'), { code: 'EACCES' })
+  const other = await startBoard(homeFor(), { check: false, options: { failure, setVersionCheck: () => { throw refused } } })
+  const pressed = await other.call('/api/version-check/switch', { enabled: false }, await openPage(other))
+  assert.deepEqual([pressed.status, pressed.body.note], [409, EN.versionSwitchFailed])
+})
+
 test('the terminal board reads a whole record while a server writes it (#1819)', async () => {
   // The terminal boards ask a stub of their own and the writer asks another (registry() points the environment at the newest, which
   // the in-process writer reads), so a request to the terminals' stub can only be a terminal board asking npm.
