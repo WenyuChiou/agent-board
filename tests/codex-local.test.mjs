@@ -17527,32 +17527,19 @@ test('a recovery helper\'s pass after its release that finds an event still queu
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
-// Guard: a helper that drains with under 400 ms of its job left releases its claim, and an event arrives just after. The first hook's
-// worker reads its clock 6 s behind once its event is queued, so its job was created 6 s ago and ends 2 s after the hook; the helper's first
-// pass replays that event and is held until 200 ms before the job's end. Then the helper releases its claim, and at that moment (inside its
-// own unlink of the claim) a second hook queues an event: with no claim in the way, a new job starts and replays it. That hook reads the
-// right time, so its job has its whole 8 s, also on a slow computer.
+// Guard: a helper that drains with under 400 ms of its job left releases its claim, and an event arrives just after. The first pass has
+// the job's whole 8 s to replay the first event; from then on the helper's clock stands at 200 ms before the job's end, so it is there
+// however long that pass took. Then the helper releases its claim, and at that moment (inside its own unlink of the claim) a second hook
+// queues an event: with no claim in the way, a new job starts and replays it. That hook and its job read the right time.
 test('an event that arrives just after a recovery helper released its claim with under 400 ms left starts a new job that replays it (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
-  const aged = join(f.home, 'job-created-6s-ago.cjs')
-  f.save(aged, `const fs = require('node:fs')
-if (process.argv.includes('--hook-version') && !fs.existsSync(process.env.AB_LATE_FLAG)) {
-  const rename = fs.renameSync
-  fs.renameSync = (from, to) => {
-    const result = rename(from, to)
-    if (String(to).endsWith('.raw.json')) { const now = Date.now; Date.now = () => now() - 6000 }
-    return result
-  }
-  require('node:module').syncBuiltinESMExports()
-}
-`)
   const afterRelease = join(f.home, 'queue-after-release.cjs')
   f.save(afterRelease, `const fs = require('node:fs')
 const path = require('node:path')
 const child = require('node:child_process')
 if (process.argv.includes('--recover-pending')) {
-  const unlink = fs.unlinkSync
+  const unlink = fs.unlinkSync, now = Date.now
   fs.unlinkSync = (target, ...rest) => {
     const isClaim = path.resolve(String(target)).toLowerCase() === path.resolve(process.env.AB_CLAIM).toLowerCase() && !fs.existsSync(process.env.AB_LATE_FLAG)
     // What the job had left when the helper released its claim.
@@ -17561,7 +17548,7 @@ if (process.argv.includes('--recover-pending')) {
     if (isClaim) {
       fs.writeFileSync(process.env.AB_LATE_FLAG, '')
       const hook = JSON.parse(process.env.AB_LATE_HOOK)
-      hook.args[hook.args.length - 1] = String(Date.now() - 3000)
+      hook.args[hook.args.length - 1] = String(now() - 3000)
       const fired = child.spawnSync(process.execPath, hook.args, { input: hook.input, encoding: 'utf8', windowsHide: true, timeout: 8000 })
       fs.writeFileSync(process.env.AB_LATE_FLAG, JSON.stringify({ pid: fired.pid, status: fired.status }))
     }
@@ -17573,16 +17560,14 @@ if (process.argv.includes('--recover-pending')) {
   const probe = recoveryProbe(f, `(n, real) => {
     const result = real()
     if (n === 1) {
-      try {
-        const left = JSON.parse(fs.readFileSync(process.env.AB_CLAIM, 'utf8')).created + 8000 - 200 - Date.now()
-        if (left > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left)
-      } catch {}
+      const late = JSON.parse(fs.readFileSync(process.env.AB_CLAIM, 'utf8')).created + 8000 - 200
+      Date.now = () => late
     }
     return result
   }`)
   try {
     const flag = join(f.home, 'late-event-after-release'), leftFile = join(f.home, 'left-at-release')
-    const env = { ...probe.env, NODE_OPTIONS: `${probe.env.NODE_OPTIONS} --require ${JSON.stringify(aged)} --require ${JSON.stringify(afterRelease)}`, AB_LATE_HOOK: lateHookOf(f, 'after-release-late'), AB_CLAIM: recovery.lease, AB_LATE_FLAG: flag, AB_LEFT: leftFile }
+    const env = { ...probe.env, NODE_OPTIONS: `${probe.env.NODE_OPTIONS} --require ${JSON.stringify(afterRelease)}`, AB_LATE_HOOK: lateHookOf(f, 'after-release-late'), AB_CLAIM: recovery.lease, AB_LATE_FLAG: flag, AB_LEFT: leftFile }
     const hook = await fireStopWorker(f, env, 'after-release-first')
     assert.equal(hook.status, 0, hook.stderr)
     const seen = recoveryWitness(f, recovery, probe)
