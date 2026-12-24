@@ -1,3 +1,12 @@
+// Whether the button a locator names has the focus. The page is drawn again when the folded lists' rows come, some 10 ms after
+// it was drawn for a change (#2718), and a button found just before that is no longer on the page: it is looked up again.
+export const hasFocus = async locator => {
+  for (;;) {
+    const answer = await locator.evaluate(node => node.isConnected ? document.activeElement === node : null)
+    if (answer !== null) return answer
+  }
+}
+
 export class BoardPage {
   constructor(page) {
     this.page = page
