@@ -12,7 +12,7 @@ import { installCommand, installContext } from './setup-command.mjs'
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, reportFromBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -1243,7 +1243,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const hookDeadline = isRecovery ? Math.min(Date.now() + 1800, suppliedDeadline) : suppliedDeadline
     const checkDeadline = (): void => { if (Date.now() >= hookDeadline) throw new Error('HOOK_TIMEOUT') }
     checkDeadline()
-    const raw: Json = isRecovery ? {} : planInput ?? await input()
+    // A report that is not JSON says so (#1274). Only the input read here is renamed: a later failure keeps the words of a failed save.
+    const raw: Json = isRecovery ? {} : planInput ?? await input().catch((error: unknown) => { throw mode === '--codex-report' && error instanceof SyntaxError ? new Error('INVALID_JSON') : error })
     checkDeadline()
     type Pending = {
       version: number; progress: string; mode: string; agent: LocalAgent; session: string; now: string; at?: number
@@ -1472,6 +1473,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     let reportDropped = 0
     // Set once this call's own report or event is on the board: a refusal after that is no reason to keep it (#1384).
     let isBoardWritten = false
+    // null for a record that cannot be read, as a computer that stopped hard leaves one: full of zeros, cut off or empty.
+    const recordOf = (saved: string): CodexReport & { appliedAt?: number } | null => {
+      try {
+        const record = JSON.parse(saved) as CodexReport | null
+        return typeof record?.session === 'string' ? record : null
+      } catch { return null }
+    }
     const apply = (entry: Pending, isRawReplay = false): CodexReport => {
       const { mode, agent, session, now, at, status, event, folder = '', folderDigest, folderCanonicalDigest, isBoardPrompt, isDelivery = false, payload, run } = entry
       const displayAt = Date.parse(now)
@@ -1480,7 +1488,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const owner = hash(`${agent}:${session}`)
       const recordFile = join(root, 'sessions', `${owner}.json`)
       const saved = readLocal(recordFile)
-      const original = saved === null ? null : JSON.parse(saved) as CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }
+      const original: (CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }) | null = saved === null
+        ? null : recordOf(saved) ?? reportFromBlock(readLocal(progress) ?? '', owner, agent, session)
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1738,8 +1747,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // the same second; older records and pending entries retain their timestamp fallback.
     const isOverdue = (entry: Pending): boolean => {
       const saved = readLocal(join(root, 'sessions', `${hash(`${entry.agent}:${entry.session}`)}.json`))
-      if (saved === null) return false
-      const record = object(JSON.parse(saved))
+      const record = saved === null ? null : recordOf(saved)
+      if (record === null) return false
       return (entry.at ?? Date.parse(entry.now)) < (typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)))
     }
     // Only hooks have the 2.4 s cap to stay within their 3 s timeout. A Codex Stop that may hold the app wait has 610 s, and
