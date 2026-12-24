@@ -357,6 +357,7 @@ export const ZH_TW = {
   statusRetrying: '傳送中 · 尚未確認，重試中',
   statusQueued: (when: string): string => `已排入 · ${when}`,
   statusDelivered: (when: string): string => `已送達 · ${when}`,
+  statusResumeRunning: '回覆進來前，重開它的視窗只能看，不能打字',
   statusRead: (reply: string): string => reply === '' ? '已讀' : `已讀 · ${reply}`,
   statusAnswered: '已回覆 · 在看板上',
   statusUnsure: (why: string): string => `不確定 · ${why} · 看它的視窗`,

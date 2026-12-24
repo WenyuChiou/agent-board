@@ -318,6 +318,7 @@ export const EN: Strings = {
   statusRetrying: 'Sending · not confirmed, trying again',
   statusQueued: (when: string): string => `Queued · ${when}`,
   statusDelivered: (when: string): string => `Delivered · ${when}`,
+  statusResumeRunning: 'until the reply is in, its window opens read-only',
   statusRead: (reply: string): string => reply === '' ? 'Read' : `Read · ${reply}`,
   statusAnswered: 'Answered · on the board',
   statusUnsure: (why: string): string => `Unsure · ${why} · check its window`,

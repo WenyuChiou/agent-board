@@ -1162,6 +1162,36 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
   assert.equal(rowOf(modelOf(world, { connections: [connectionOf()] })).lineText, EN.serveLineReopenCodexCli)
 }))
 
+test('codex-cli-ended: while the resume runs, the status says that a window reopened before the reply is read-only (#2411)', () => withWorld(async world => {
+  const now = Date.now()
+  const stored = { id: 'AB-END-S', target: connectionOf().id, turn: 'session', from: 'board', to: `codex:${THREAD}`, text: 'Teal', hash: '0'.repeat(64), origin: 'local', status: 'uncertain', updated: now - 60_000, claimed: now - 60_000, nonce: NONCE, reply: '', error: '', line: 'reopen', surface: SURFACE_IDS.codexCli }
+  const held = { holdUntil: now + 60_000 }
+  for (const [lang, s] of LANGUAGES) {
+    candidate(world)
+    // The run's own hooks have the row working meanwhile.
+    world.row(THREAD, 'working')
+    const surfaces = one => {
+      const messaging = { connections: [], mailboxes: [], messages: shownMessages({ messages: [one] }) }
+      const model = modelOf(world, { s, connections: [], messages: messaging.messages })
+      const doc = boardDocument(world.view(s), [], [], s, join(world.dir, 'nobody'), false, now, undefined, undefined, messaging)
+      const json = [...doc.working, ...doc.waiting, ...doc.stopped, ...doc.needs, ...doc.queued].find(item => item.message !== undefined)?.message?.line ?? ''
+      return { model, lines: [rowOf(model).receipt?.shown?.line ?? '', boardText(world.view(s), [], s, { width: 400, isColor: false, messaging }), json] }
+    }
+    const running = surfaces({ ...stored, ...held })
+    for (const [at, line] of running.lines.entries()) assert.ok(line.includes(s.statusResumeRunning), `${lang} ${['page', 'terminal', '--json'][at]}: ${line}`)
+    const dom = await pageDom(servePage(s, 'synthetic-resume'), running.model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    assert.ok(dom.text().includes(s.statusResumeRunning), `${lang}: drawn on the page`)
+    // Before a run, once its hold is over, and after its reply the words are gone. So they are for the Codex desktop app, which has no such window.
+    for (const [name, one] of [['queued', { ...stored, status: 'queued', claimed: 0, updated: now }], ['hold over', stored], ['hold passed', { ...stored, holdUntil: now - 1 }], ['read', { ...stored, status: 'acknowledged', reply: 'Done' }], ['app', { ...stored, ...held, surface: SURFACE_IDS.codexApp }]]) {
+      for (const line of surfaces(one).lines) assert.ok(!line.includes(s.statusResumeRunning), `${lang} ${name}: ${line}`)
+    }
+  }
+  // The terminal board cuts a line to its width: at 80 columns the words are still whole.
+  candidate(world)
+  world.row(THREAD, 'working')
+  for (const [lang, s] of LANGUAGES) assert.ok(boardText(world.view(s), [], s, { width: 80, isColor: false, messaging: { connections: [], mailboxes: [], messages: shownMessages({ messages: [{ ...stored, ...held }] }) } }).includes(s.statusResumeRunning), `${lang}: whole at 80 columns`)
+}))
+
 test('codex-cli-ended: a row the receiver would skip shows no promise and refuses the send', async () => {
   for (const [what, make] of [
     ['archived', world => { candidate(world); world.archive(THREAD) }],
