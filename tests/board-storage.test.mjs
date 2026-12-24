@@ -719,6 +719,38 @@ test('a press on the terminal board puts a zero-filled board back (#2771)', () =
   assert.equal(existsSync(note), true)
 }))
 
+const noticesOf = act => JSON.parse(act(['--json'])).notices
+const minuteOf = ms => { const at = new Date(ms), two = value => String(value).padStart(2, '0'); return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}` }
+test('a board that came back from its copy says so, and from when it is, while it is damaged and for a day after (#2771)', () => lostFixture(({ copy, note, act, report, zero, age }) => {
+  report('synthetic-one', 'First task')
+  assert.deepEqual(noticesOf(act), [])
+  age(3)
+  const line = `The board file was damaged, probably when the computer stopped. The board is back as it was at ${minuteOf(statSync(copy).mtimeMs)}. An AI's newer changes return with its next report; check the tasks you keep by hand.`
+  zero()
+  assert.deepEqual(noticesOf(act), [line])
+  assert.ok(act(['--print']).replace(/\s+/g, ' ').includes(line))
+  report('synthetic-one', 'First task', 'Second step')
+  assert.deepEqual(noticesOf(act), [line])
+  const said = JSON.parse(readFileSync(note, 'utf8'))
+  const saidAt = hours => writeFileSync(note, JSON.stringify({ ...said, at: new Date(Date.now() - hours * 3_600_000).toISOString() }))
+  saidAt(23)
+  assert.deepEqual(noticesOf(act), [line])
+  saidAt(25)
+  assert.deepEqual(noticesOf(act), [])
+  for (const text of ['', '{"version":1,', '[]', JSON.stringify({ ...said, copyAt: 'yesterday' }), JSON.stringify({ ...said, version: 2 })]) {
+    writeFileSync(note, text)
+    assert.deepEqual(noticesOf(act), [], text)
+  }
+}))
+
+test('a damaged board without a copy says that some tasks could not be read back (#2771)', () => lostFixture(({ act, report, zero }) => {
+  const line = "The board file was damaged, probably when the computer stopped, and some tasks could not be read back. An AI's task returns with its next report; write the tasks you keep by hand again."
+  zero()
+  assert.deepEqual(noticesOf(act), [line])
+  report('synthetic-one', 'Only task')
+  assert.deepEqual(noticesOf(act), [line])
+}))
+
 test('a press on the board makes the copy again at once, so a restore does not undo it (#2771)', () => lostFixture(({ copy, act, report, board, zero }) => {
   report('synthetic-one', 'First task')
   act(['--keys', 'down x'])
