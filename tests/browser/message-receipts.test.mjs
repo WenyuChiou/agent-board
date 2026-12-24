@@ -374,14 +374,15 @@ test('an open Codex task row with a queued message names why the receiver holds 
       const detail = await board.openTask('Draft the synthetic plan')
       await detail.getByRole('textbox', { name: 'What to tell Codex…', exact: true }).fill('Use the synthetic outline.')
       await detail.getByRole('button', { name: 'Send to Codex', exact: true }).click()
-      await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued · / }).waitFor()
+      await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued( · .*)?$/ }).waitFor()
       for (const reason of ['busy', 'cannot-tell']) {
         canReceive = reason
         await detail.getByText(HOLD_WORDS[reason], { exact: false }).first().waitFor()
         // The route line and the receipt are both in the open row: the reason is in one of them, once.
         assert.equal(await detail.getByText(HOLD_WORDS[reason], { exact: false }).count(), 1)
         assert.equal((await detail.textContent()).split(HOLD_WORDS[reason]).length - 1, 1)
-        assert.match(await detail.locator('p.receipt[role="status"]').textContent(), /^Queued · /)
+        // Under that line the receipt says Queued alone, not that the message goes in now.
+        await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued$/ }).waitFor()
       }
       canReceive = true
       await detail.getByText('Read · Synthetic reply.', { exact: true }).waitFor()
