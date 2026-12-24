@@ -21688,3 +21688,75 @@ test('a native progress write stops at its deadline under continuous interferenc
   assert.doesNotMatch(diskText, /Uncommitted racing title/)
   assert.equal(readFileSync(recordPath, 'utf8'), beforeRecord)
 }))
+
+// A computer that stops hard (no power, a freeze) can leave a file it had just replaced at its full length with nothing but
+// zeros in it, or cut off, or empty. The record is the board's own copy of a conversation: what it held is on the board too.
+const brokenRecords = [
+  ['zeros', bytes => Buffer.alloc(bytes.length)],
+  ['cut off', bytes => bytes.subarray(0, Math.floor(bytes.length / 2))],
+  ['empty', () => Buffer.alloc(0)],
+  ['JSON of another form', () => Buffer.from('{}\n')],
+]
+
+test('a report is saved when the record of its conversation cannot be read', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  for (const [name, broken] of brokenRecords) {
+    assert.equal(f.report('working', ['- [x] First', '- [~] Second']).status, 0)
+    writeFileSync(record, broken(readFileSync(record)))
+    const later = f.report('working', ['- [x] First', '- [x] Second', `- [~] Third after ${name}`])
+    assert.equal(later.status, 0, `${name}: ${later.stderr}`)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.equal(text.match(/<!-- auto session=/g).length, 1, name)
+    assert.ok(text.includes(`- [~] Third after ${name}`), name)
+    assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).steps, ['- [x] First', '- [x] Second', `- [~] Third after ${name}`], name)
+  }
+}))
+
+test('a turn after the record of its conversation became unreadable keeps the steps and the question on the board', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  for (const [index, [name, broken]] of brokenRecords.entries()) {
+    assert.equal(f.event('UserPromptSubmit', `turn-${index}`).status, 0)
+    assert.equal(f.command(['--codex-report'], { title: `Task ${name}`, project: 'Project of the test', context: 'Why it is done', state: 'working', steps: ['- [x] First', '- [~] Second', '- [>] Third'] }).status, 0)
+    assert.equal(f.event('Stop', `turn-${index}`, { last_assistant_message: 'Red or blue?' }).status, 0)
+    const before = readFileSync(f.progress, 'utf8')
+    assert.match(before, /- \[\?\] Red or blue\?/, name)
+    const held = JSON.parse(readFileSync(record, 'utf8'))
+    writeFileSync(record, broken(readFileSync(record)))
+    // The reply starts a turn: the question is answered, and every step of the task stays.
+    const next = f.event('UserPromptSubmit', `turn-${index}-reply`)
+    assert.equal(next.status, 0, `${name}: ${next.stderr}`)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.equal(text.match(/<!-- auto session=/g).length, 1, name)
+    for (const line of [`### Task ${name}`, '- [x] First', '- [~] Second', '- [>] Third', '- [x] Red or blue?']) assert.ok(text.includes(line), `${name}: ${line}\n${text}`)
+    assert.match(text, /state=working/, name)
+    const saved = JSON.parse(readFileSync(record, 'utf8'))
+    for (const key of ['session', 'title', 'project', 'context', 'asked', 'askedRevision']) assert.deepEqual(saved[key], held[key], `${name}: ${key}`)
+  }
+}))
+
+test('a queued event of a conversation whose record cannot be read is applied, and so is one of another conversation', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const owner = id => createHash('sha256').update(`codex:${id}`).digest('hex')
+  const other = 'test-codex-session-456'
+  assert.equal(f.report('working', ['- [~] Mine']).status, 0)
+  const record = join(f.root, 'sessions', `${owner(session)}.json`)
+  writeFileSync(record, Buffer.alloc(readFileSync(record).length))
+  mkdirSync(join(f.root, 'pending'), { recursive: true })
+  const queued = (id, number) => {
+    const at = Date.now()
+    writeFileSync(join(f.root, 'pending', `${String(number).padStart(15, '0')}-queued.json`), `${JSON.stringify({
+      version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session: id, now: new Date(at).toISOString().replace(/\.\d+Z$/, 'Z'), at,
+      isPrompt: false, isBoardPrompt: false, payload: { session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1' },
+    })}\n`)
+  }
+  queued(session, 1)
+  queued(other, 2)
+  const third = f.command(['--codex-event'], { session_id: 'test-codex-session-789', hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' })
+  assert.equal(third.status, 0, third.stderr)
+  assert.deepEqual(readdirSync(join(f.root, 'pending')), [])
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).state, 'waiting')
+  assert.ok(readFileSync(f.progress, 'utf8').includes('- [~] Mine'))
+  assert.equal(JSON.parse(readFileSync(join(f.root, 'sessions', `${owner(other)}.json`), 'utf8')).state, 'waiting')
+}))
