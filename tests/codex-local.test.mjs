@@ -21714,7 +21714,9 @@ test('three questions of one report stay in the order Codex wrote them after its
   const asked = ['Which page goes first?', 'Which colour has the button?', 'Which day do we launch?']
   assert.equal(f.report('waiting', asked.map(text => `- [?] ${text}`)).status, 0)
   const needs = () => {
-    const board = f.command(['--json'])
+    // A pass of the terminal board writes down when each question was first seen, as the open page does.
+    const pass = f.command(['--keys', 'down']), board = f.command(['--json'])
+    assert.equal(pass.status, 0, pass.stderr)
     assert.equal(board.status, 0, board.stderr)
     return JSON.parse(board.stdout).needs.map(one => one.text)
   }
