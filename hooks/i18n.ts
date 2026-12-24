@@ -873,6 +873,7 @@ export const ZH_TW = {
   chatFailed: (reason: string): string => `看板顯示不出來（${reason}）。請確認看板檔案讀得到，再問一次。`,
   boardEverywhere: (path: string): string => `在其他 agent 裡看這個看板：Gemini CLI、OpenCode 打 /board，Codex 打 $agent-board，其他打 /agent-board；任何終端機：node "${path}" --watch`,
   boardKeysMove: '↑↓/jk 選 · Enter 展開 · o 網頁 · q 離開',
+  boardKeysMoveShort: '↑↓ · Enter · o · q 離開',
   boardKeyBulkArchive: 'A 批次封存',
   boardKeyTick: 'x 完成這步',
   boardKeyArchive: 'a 封存',

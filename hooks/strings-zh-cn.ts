@@ -827,6 +827,7 @@ export const ZH_CN: Strings = {
   chatFailed: (reason: string): string => `看板显示不出来（${reason}）。请确认看板文件读得到，再问一次。`,
   boardEverywhere: (path: string): string => `在其他 agent 里看这个看板：Gemini CLI、OpenCode 输入 /board，Codex 输入 $agent-board，其他输入 /agent-board；任何终端：node "${path}" --watch`,
   boardKeysMove: '↑↓/jk 选 · Enter 展开 · o 网页 · q 退出',
+  boardKeysMoveShort: '↑↓ · Enter · o · q 退出',
   boardKeyBulkArchive: 'A 批量归档',
   boardKeyTick: 'x 完成这步',
   boardKeyArchive: 'a 归档',

@@ -30,6 +30,8 @@ export const BOARD_WAITING_SHOWN = NEEDS_SHOWN
 export const BOARD_ACTIVE_SHOWN = 5
 export const PRINT_MAX_LINES = 40
 export const WATCH_MAX_LINES = 24
+// The columns the footer keeps for the selected line's own keys beside the keys that move and quit.
+const OWN_KEYS_ROOM = 28
 
 const cappedLists = <TAsk, TRow>(
   asks: readonly TAsk[],
@@ -345,16 +347,20 @@ const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelv
 
 // The line of counts at the top of the board.
 // It is bold throughout, as the page's is.
-const countLine = (view: View, pending: readonly PendingTurn[], s: Strings, c: ReturnType<typeof paint>, messaging?: QueuedMessaging): string => {
+// room: the columns the live screen has. A line that does not fit there would wrap and push the screen up, so its marks and
+// numbers then stand without their words.
+const countLine = (view: View, pending: readonly PendingTurn[], s: Strings, c: ReturnType<typeof paint>, messaging?: QueuedMessaging, room = Infinity): string => {
   const { due, today } = view.overview
   // A row that needs the person is counted as waiting, as the page does, and not as moving too.
   const counts = boardCounts(view, pending, s, view.now, messaging)
-  const active = counts.working
-  const waiting = counts.needs
-  // An answer queued for the session's next turn is handled for the person: it leaves the waiting count and shows here.
-  const queued = counts.queued > 0 ? `  ${c('quiet', `◌ ${s.boardQueuedCount(counts.queued)}`, true)}` : ''
+  const drawn = (ink: typeof c, hasWords: boolean): string => {
+    const part = (tone: Ink, mark: string, count: number, word: string): string => ink(tone, `${mark} ${count}${hasWords ? ` ${word}` : ''}`, true)
+    // An answer queued for the session's next turn is handled for the person: it leaves the waiting count and shows here.
+    const queued = counts.queued > 0 ? [ink('quiet', `◌ ${hasWords ? s.boardQueuedCount(counts.queued) : counts.queued}`, true)] : []
+    return [ink('bold', s.paneTitle), part('needs', MARK_GLYPH.needs, counts.needs, s.countWaiting), ...queued, part('working', MARK_GLYPH.working, counts.working, s.countActive), part('alert', '⚑', due, s.countDue), part('done', '✓', today, s.countToday)].join('  ')
+  }
 
-  return `${c('bold', s.paneTitle)}  ${c('needs', `${MARK_GLYPH.needs} ${waiting} ${s.countWaiting}`, true)}${queued}  ${c('working', `${MARK_GLYPH.working} ${active} ${s.countActive}`, true)}  ${c('alert', `⚑ ${due} ${s.countDue}`, true)}  ${c('done', `✓ ${today} ${s.countToday}`, true)}`
+  return drawn(c, displayColumns(drawn(paint({ isColor: false }), true), isWideLang(s)) <= room)
 }
 
 // The rows still live, each once: a row can be both due and in its group, and one on the idle or
@@ -1094,10 +1100,12 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
   const cols = (text: string): number => displayColumns(text, isWide)
   const wrap = (text: string, width: number): string[] => wrapNote(text, width, isWide)
+  // What stopped the board from saving, or what to run, is read whole: over more lines, not cut and not left to the terminal to wrap.
+  const notice = (ink: Ink, text: string): string[] => wrap(text, o.width).map(line => c(ink, line))
   const routes = o.routes ?? {}
   const shelves = boardShelves(view, pending, s, o.messaging, state.isIdleOpen, routes)
   const items = watchItems(shelves, state)
-  const counts = countLine(view, pending, s, c, o.messaging)
+  const counts = countLine(view, pending, s, c, o.messaging, o.width)
   const earlier = shelves.earlier.length + view.hidden.length
   const shelfLabels = [earlier > 0 ? s.groupOlderCount(earlier) : '', shelves.waitingOthers.length > 0 ? s.groupWaitOthersCount(shelves.waitingOthers.length) : ''].filter(Boolean)
   const shelved = new Set([...view.idle, ...view.stopped].map(row => row.key))
@@ -1145,9 +1153,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     const lines: string[] = compactHeader
       ? [
           counts,
-          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
-          ...(view.warning ? [c('alert', view.warning)] : []),
-          ...(view.details ? [c('quiet', view.details)] : []),
+          ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
+          ...(view.warning ? notice('alert', view.warning) : []),
+          ...(view.details ? notice('quiet', view.details) : []),
           ...(() => {
             const stoppedAsking = view.stoppedAsking ?? 0
             // The counts stay visible longest, and the older questions share one key.
@@ -1175,17 +1183,17 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
         ]
       : [
           counts,
-          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
-          ...(view.warning ? [c('alert', view.warning)] : []),
-          ...(view.details ? [c('quiet', view.details)] : []),
-          ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`)] : []),
-          ...(view.hidden.length === 0 ? [] : [c('quiet', `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`)]),
+          ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
+          ...(view.warning ? notice('alert', view.warning) : []),
+          ...(view.details ? notice('quiet', view.details) : []),
+          ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', cut(`${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`, o.width))] : []),
+          ...(view.hidden.length === 0 ? [] : [c('quiet', cut(`${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`, o.width))]),
           ...shelfLabels.map(label => c('quiet', cut(`${label} · ${s.boardKeyOlder}`, o.width))),
-          ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', [
+          ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', cut([
             view.idle.length === 0 ? '' : s.idleCount(view.idle.length),
             view.stopped.length === 0 ? '' : s.stoppedCount(view.stopped.length),
             s.boardKeyIdle,
-          ].filter(part => part !== '').join(' · '))]),
+          ].filter(part => part !== '').join(' · '), o.width))]),
           ...(view.background ? [c('quiet', cut(view.background, o.width))] : []),
           '',
         ]
@@ -1379,7 +1387,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     // board has stopped rows to clean.
     const own = keysFor(items[at], s, routes).join(' · ')
     if (compactMode === 'none') lines.push('')
-    lines.push(c('quiet', own === '' ? cut(s.boardKeysMove, o.width) : `${fitWords(own, o.width - cols(s.boardKeysMove) - cols(' · ') - 1, isWide)} · ${s.boardKeysMove}`))
+    // In a narrow window the moving keys give up their words first: whole, they would leave the line's own keys no room.
+    const moves = o.width - cols(s.boardKeysMove) < (own === '' ? 0 : OWN_KEYS_ROOM) ? s.boardKeysMoveShort : s.boardKeysMove
+    lines.push(c('quiet', own === '' ? cut(moves, o.width) : `${fitWords(own, o.width - cols(moves) - cols(' · ') - 1, isWide)} · ${moves}`))
     if (view.stopped.length > 0 && compactMode === 'none') lines.push(c('quiet', s.boardKeyBulkArchive))
     if (result === undefined) resultLines('')
     for (const line of (compactHeader ? (view.health ?? []).slice(0, 1) : view.health ?? [])) lines.push(...wrap(line, o.width - 2).map(part => c('quiet', part)))
