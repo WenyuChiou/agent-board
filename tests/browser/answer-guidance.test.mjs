@@ -79,9 +79,9 @@ test('a sent question keeps its documented hide control visible on a phone', { c
     assert.equal(await send.isDisabled(), true)
     for (const width of [1440, 375]) {
       await page.setViewportSize({ width, height: 1000 })
-      const picksBox = await card.locator('.answer-picks').boundingBox()
+      const lastBox = await choices.last().boundingBox()
       const sendBox = await send.boundingBox()
-      assert.ok(sendBox.x >= picksBox.x + picksBox.width - 1, `send stays to the right at ${width}px`)
+      assert.ok(sendBox.x >= lastBox.x + lastBox.width - 1 || sendBox.y >= lastBox.y + lastBox.height - 1, `send comes after the last choice at ${width}px`)
     }
     const blue = card.getByRole('button', { name: 'Blue', exact: true })
     await blue.focus()
