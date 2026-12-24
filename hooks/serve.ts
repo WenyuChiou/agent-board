@@ -48,7 +48,7 @@ type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { i
 // ends: the button that ends this message, while it keeps its session from the next one (`endOf`).
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone }; ends?: HeldEnd }
 type HeldEnd = 'takeBack' | 'dismiss'
-type Held = { id: string; ends: HeldEnd; isMany?: true }
+type Held = { id: string; ends: HeldEnd; isMany?: true } | { isMany: true }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -671,16 +671,19 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const decisionFor = (target: Connection): SendDecision => sendDecision(target.id, messaging?.connections ?? [], messaging?.mailboxes ?? [], stateOfSession, holdRoutes(offered, messaging?.holds?.includes(target.id) === true), group?.now ?? 0)
   const isMessageSurfaceLost = (one: ShownMessage): boolean => isMailboxSurfaceLost(one, messaging?.mailboxes)
   // held: a message the card does not show that keeps its session from the next one, such as the answer to the session's other
-  // question or another AI's message: the oldest, with the button that ends it. isMany: ending it alone does not free the session.
+  // question or another AI's message: the oldest that has a button to end it. isMany: ending one alone does not free the session,
+  // which holds as well for one on its way, though it has no button yet.
   const heldOf = (connection: Connection | undefined, shown: Receipt | undefined): { held?: Held } => {
     if (isLan || connection === undefined) return {}
     const to = address(connection.agent, connection.session)
-    const others = (messaging?.messages ?? []).flatMap(one => {
-      const ends = one.to !== to || one.id === shown?.id ? undefined : endOf(one, group?.now ?? 0, s, isMessageSurfaceLost)
+    const holders = (messaging?.messages ?? []).filter(one => one.to === to && holdsSession(one))
+    const isMany = holders.length > 1
+    const [first] = holders.flatMap(one => {
+      const ends = one.id === shown?.id ? undefined : endOf(one, group?.now ?? 0, s, isMessageSurfaceLost)
       return ends === undefined ? [] : [{ id: one.id, ends }]
     })
-    const [first] = others
-    return first === undefined ? {} : { held: { ...first, ...(others.length > 1 || shown?.ends !== undefined ? { isMany: true as const } : {}) } }
+    if (first !== undefined) return { held: { ...first, ...(isMany ? { isMany: true as const } : {}) } }
+    return isMany && shown?.ends !== undefined ? { held: { isMany } } : {}
   }
   const onLan = (mode: SendMode): SendMode => (isLan && mode === 'send' ? 'open' : mode)
   const lanInfo = (mode: SendMode, agent: string): string | null => (isLan && mode === 'send' ? s.serveLanSend(agentLabel(agent || 'claude', s)) : null)
@@ -2907,7 +2910,8 @@ const PAGE_SCRIPT = String.raw`
   // A message this card does not show keeps the session from the next one: why Send is off, and the button that ends it.
   function heldLine(held, key) {
     var word = w(endWord(held.ends));
-    return add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)), add(el('div', 'acts'), dismissButton(word, held, key, true)));
+    var box = add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)));
+    return held.ends ? add(box, add(el('div', 'acts'), dismissButton(word, held, key, true))) : box;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {

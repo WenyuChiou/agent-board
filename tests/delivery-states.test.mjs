@@ -267,6 +267,24 @@ test('a message the card does not show, which keeps its session from the next on
     // On its way, or in the board's own run of the turn, it ends by itself: no line, no button.
     const going = claimMessages(queueMessage({ messages: [], mailboxes: [] }, { id: 'one', target: connection.id, turn: connection.turn, text: 'yes', answers: ids[0] }, 'board', connection, now).state, connection, now, 'abcdef').state
     assert.deepEqual((await pageOf(steps, going)).modelOf().asks.map(ask => [ask.isSending, ask.receipt?.ends, ask.held]), [[true, undefined, undefined], [true, undefined, undefined]])
+    // A message on its way holds the session too, though it has no button yet: the one that waits behind it is not said to be enough.
+    const behind = queueMessage(going, { id: 'peer', target: connection.id, turn: connection.turn, text: 'peer' }, 'claude:other-session', connection, now).state
+    const both = { id: 'peer', ends: 'takeBack', isMany: true }
+    const crowded = await pageOf(steps, behind)
+    assert.deepEqual(crowded.modelOf().asks.map(ask => [ask.receipt?.id, ask.receipt?.ends, ask.held]), [['one', undefined, both], [undefined, undefined, both]])
+    assert.ok(crowded.dom.text().includes(s.serveSendHeldMany) && !crowded.dom.text().includes(s.serveSendHeldOther(s.messageTakeBack)), crowded.dom.text())
+    // Nor is the card's own message, when it is another one that is on its way.
+    const peerGoing = claimMessages(queueMessage({ messages: [], mailboxes: [] }, { id: 'peer', target: connection.id, turn: connection.turn, text: 'peer' }, 'claude:other-session', connection, now).state, connection, now, 'abcdef').state
+    const own = await pageOf('- [ ] Step', queueMessage(peerGoing, { id: 'mine', target: connection.id, turn: connection.turn, text: 'mine' }, 'board', connection, now).state)
+    openBoardView(own.dom, 'all', s.pgOthers)
+    assert.deepEqual(own.modelOf().groups.flatMap(group => group.rows).map(one => [one.receipt?.id, one.receipt?.ends, one.held]), [['mine', 'takeBack', { isMany: true }]])
+    const ownCard = own.dom.cards().find(one => own.dom.inputs(one).length)
+    assert.ok(ownCard.readText.includes(s.serveSendHeldMany) && !ownCard.readText.includes(s.serveSendHeld(s.messageTakeBack)), ownCard.readText)
+    assert.equal(own.dom.buttons(ownCard).filter(one => [s.messageTakeBack, s.messageDismiss].includes(one.textContent)).length, 1)
+    // Two that a card does not show.
+    let two = messageReceipt(going, connection, { id: 'one', nonce: 'abcdef', status: 'uncertain', error: 'ACK_MISSING' }, now)
+    two = queueMessage({ ...two, messages: two.messages.map(one => ({ ...one, error: 'DISCONNECTED' })) }, { id: 'peer', target: connection.id, turn: connection.turn, text: 'peer' }, 'claude:other-session', connection, now).state
+    assert.deepEqual((await pageOf(steps, two)).modelOf().asks[1].held, { id: 'one', ends: 'dismiss', isMany: true })
   }
 })
 
