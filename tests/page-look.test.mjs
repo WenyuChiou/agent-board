@@ -557,8 +557,6 @@ test("a waiting question's folded item holds the question, the project, the AI a
     'Compare rainfall model error rates across stations',
     'Need the Q4 report pick before Friday review.',
     'Load station series',
-    'Hybrid',
-    'Skip',
     '$ bun run compare-models',
     s.pgWriteOwn,
     s.answeredHide,

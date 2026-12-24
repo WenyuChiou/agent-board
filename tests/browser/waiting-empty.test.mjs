@@ -305,7 +305,8 @@ test('opened Needs you cards show every choice and send the same answer as the r
       await page.setViewportSize({ width, height: 800 })
       await open()
       const detail = await board.openQuestion(historyQuestion)
-      const contents = width === 1280 ? detail.locator('.card-fold') : detail
+      // On the page the choices stay under the question (#2686); in the rail beside it they are in the detail.
+      const contents = width === 1280 ? detail.locator('.c-line2') : detail
       const labels = await contents.locator('button.choice:visible').allTextContents()
       if (labels.join('|') === historyChoices.join('|')) assert.deepEqual(await sendChoice(contents), rowRequest)
       else missing.push({ width, labels })
