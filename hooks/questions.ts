@@ -964,7 +964,10 @@ export const observeQuestions = (
           // (a summed-up turn asks under a new step id each time): it closes, so its card cannot answer this one (#2106).
           // Only a waiting row of a later revision replaces it: an answered step kept from before is no new asking.
           const isReplaced = row.isWaiting && old.producer !== undefined && old.producer !== '' && old.producer !== row.producer && old.words === words && !askedNow.has(partsKey2(row.scope, old.producer)) && revisionOf(row.producer) > revisionOf(old.producer)
-          if (old.scope === row.scope && (isReplaced || old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words))) {
+          // A closing question takes over the line the agent's own report asked in the same words, and marks it: that is one
+          // question, so the record of the unmarked line closes while the marked one waits (#2680).
+          const isTaken = row.isWaiting && row.source.kind === 'block' && !old.producer && old.words === words && !copies.some(copy => copy.producer === '' && copy.isWaiting)
+          if (old.scope === row.scope && (isReplaced || isTaken || old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words))) {
             old.isPresent = false
             old.isWaiting = false
             old.isUnresolved = false

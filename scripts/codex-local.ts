@@ -12,7 +12,7 @@ import { installCommand, installContext } from './setup-command.mjs'
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, settleAnswered, typedAnswer, withoutAnswered, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -1243,7 +1243,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     checkDeadline()
     type Pending = {
       version: number; progress: string; mode: string; agent: LocalAgent; session: string; now: string; at?: number
-      status: unknown; event?: string; folder?: string; folderDigest?: string; folderCanonicalDigest?: string; isBoardPrompt: boolean; isDelivery?: boolean; isPrompt: boolean; payload: Json
+      status: unknown; event?: string; folder?: string; folderDigest?: string; folderCanonicalDigest?: string; isBoardPrompt: boolean; isDelivery?: boolean; isPrompt: boolean; isTurnEnd?: boolean; payload: Json
       // Who started the session, as far as the host's own words say (#399); absent when they say nothing.
       run?: RunSignal
       antigravityIdentity?: AntigravityIdentity
@@ -1303,6 +1303,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const isBoardPrompt = isBoardCommand || isDelivery
       // No longer changes any step (#243); kept so events queued by an older version still validate.
       const isPrompt = !isBoardPrompt && mode === '--agent-status' && status === 'working' && (payload.prompt_submitted === true || /^(?:UserPromptSubmit|user_prompt_submit|BeforeAgent)$/.test(String(payload.hook_event_name ?? payload.hookEventName)))
+      // A session that opens waits too, and ends no turn.
+      const isTurnEnd = mode === '--agent-status' && status === 'waiting' && !/^(?:SessionStart|on_session_start)$/.test(String(payload.hook_event_name ?? payload.hookEventName))
       // Only Codex says it, and only as a session opens or takes a prompt; the other local agents
       // give no signal, so their sessions stay rows as they were.
       const opens = agent === 'codex' && mode === '--codex-event' && /^(?:SessionStart|UserPromptSubmit)$/.test(String(payload.hook_event_name))
@@ -1332,7 +1334,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         ? resolveAntigravityTitle(session, raw.transcriptPath, raw.artifactDirectoryPath, home)
         : null
       return {
-        version: 1, progress, mode, agent, session, now, at, status: mode === '--agent-status' ? status : undefined, event, isBoardPrompt, ...(isDelivery ? { isDelivery } : {}), isPrompt,
+        version: 1, progress, mode, agent, session, now, at, status: mode === '--agent-status' ? status : undefined, event, isBoardPrompt, ...(isDelivery ? { isDelivery } : {}), isPrompt, ...(isTurnEnd ? { isTurnEnd } : {}),
         ...(filesByFolder(mode, agent) ? { folder } : {}),
         ...(identity !== undefined && (agent !== 'codex' || folderProject(rawCwd) !== '') ? identity : {}),
         ...(run === undefined ? {} : { run }),
@@ -1546,17 +1548,22 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
                 : step
             )
         const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
+        const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated))
+        const settled = mode !== '--agent-status' || previous === null ? { answered: [], isWaiting: false }
+          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(previous) : previous.answered ?? [], question.asked, entry.isTurnEnd === true && !isBoardPrompt)
         // Keep the recovery format. Causality uses the host event's milliseconds,
         // which the display clock can round or carry forward.
         const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
           : mode === '--agent-status' ? validateCodexReport({
             // These are already validated stored steps, including up to two owned lines beyond
             // the explicit report's forty user steps. A status is not a fresh task report.
-            ...(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
+            ...withoutAnswered(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
             state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
             ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
             askedOptions: question.askedOptions,
-          }, session) : codexReport(previous, session, given, clock, s)
+            ...(settled.answered.length === 0 ? {} : { answered: settled.answered }),
+            ...(settled.isWaiting ? { replied: clock } : {}),
+          }, session) : codexReport(previous, session, given, clock, s, typeof payload.planTitle !== 'string' && isAfterRecord)
         // Antigravity hooks carry no folder or title (#814, #1401): name each row by the client's
         // conversation summary title, else the clipped first line of its first prompt, else the
         // fallback name, and keep its millisecond start time as secondary context text.
@@ -1663,7 +1670,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
             : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
         const namedHostOnly = named === null ? namedHost : null
-        if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
+        if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.answered ?? null) === JSON.stringify(report.answered ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
           if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
           return report
         }
