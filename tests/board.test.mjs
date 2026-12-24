@@ -12882,7 +12882,12 @@ test('Clean up archives the finished hand-kept tasks it counted and nothing open
       // Nothing finished is left, so the offer goes; a second clean from an older page still moves nothing.
       assert.equal(model.details, undefined)
       assert.equal(cleanButtons().length, 0)
-      const snapshot = () => Object.fromEntries(readdirSync(board.dir).filter(name => statSync(join(board.dir, name)).isFile()).map(name => [name, readFileSync(join(board.dir, name))]))
+      // The page makes its last good copy after it has answered (#2771), so the folder is still only once that copy is there.
+      const isCopied = () => existsSync(`${board.path}.last-good`) && readFileSync(`${board.path}.last-good`, 'utf8') === readFileSync(board.path, 'utf8') && !readdirSync(board.dir).some(name => name.endsWith('.tmp'))
+      for (let tries = 0; tries < 200 && !isCopied(); tries += 1) await delay(25)
+      assert.ok(isCopied(), 'the page made its last good copy of the cleaned board')
+      // Digests, since a difference between two boards of this size would be printed whole: that took all the memory of a runner.
+      const snapshot = () => Object.fromEntries(readdirSync(board.dir).filter(name => statSync(join(board.dir, name)).isFile()).map(name => [name, createHash('sha256').update(readFileSync(join(board.dir, name))).digest('hex')]))
       const before = snapshot()
       const again = await board.call('POST', '/api/clean', { body: {} })
       assert.equal(again.json().note, s.tidyScheduledNothing)
