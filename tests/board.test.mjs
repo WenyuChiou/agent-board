@@ -6629,6 +6629,9 @@ test('a reply typed for one session is dropped when the box is redrawn for anoth
     writeFileSync(path, readFileSync(path, 'utf8').replaceAll('b2c3d4e5', 'd4e5f6a7').replaceAll(GROK_ID, '22222222-2222-2222-2222-222222222222'))
     const second = await model()
     await dom.redraw(second)
+    // The second session's task is a row of its own, closed until the person opens it (#1418).
+    assert.equal(dom.boxes().length, 0)
+    openBoardView(dom, 'all', EN.pgStopped)
     const [boxB] = dom.boxes()
     assert.equal(boxB.value, '')
     // Send with nothing in the box sends nothing.
@@ -15162,8 +15165,8 @@ test('running work is ordered by project, and a report moves no other row, also 
     const keysBefore = rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-k'))
     await dom.redraw(second.model)
     assert.deepEqual(runningTitles(dom), before.map(title => title === 'Sample run 8' ? 'Aaa renamed sample run' : title))
-    // A row's key holds its title, so it cannot be what orders the rows.
-    assert.notEqual(rowsIn(dom.node('working-now'))[5].getAttribute('data-k'), keysBefore[5])
+    // A row goes by its session, so it stays the same row under its new title (#1418).
+    assert.deepEqual(rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-k')), keysBefore)
   } finally { await first.board.close(); await second.board.close() }
 })
 
@@ -17728,31 +17731,44 @@ test('notes that changed under one item while another with the same notes waits 
   } finally { await board.close() }
 })
 
+// Hand-kept tasks go by their title, so the key of a removed one names its twin; an AI's task goes by its session (#1418).
 test('a card opened after its task left, whose key now names a twin, does not show the twin\'s notes (#2143)', async () => {
   const first = `${'Background for the first synthetic twin '.repeat(8).trim()} walrus-index`
   const second = `${'Background for the second synthetic twin '.repeat(8).trim()} heron-index`
-  const one = groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan'])
-  const two = groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan'])
-  const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
-  try {
-    const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
-    assert.equal(rows.length, 2)
-    const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
-    assert.notEqual(gone.key, rows.find(row => row !== gone).key)
-    // The first task leaves the file; its key now names the twin before the page redraws.
-    writeFileSync(board.path, two)
-    // The server now answers the old key with the twin's notes.
-    const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
-    assert.equal(answer.status, 200, answer.body.slice(0, 200))
-    assert.equal(answer.json().item.context, second)
-    const boardsBefore = asked('/api/board').length
-    const [box] = boxesOf(gone.contextLine)
-    openBox(box)
-    await dom.settle()
-    assert.notEqual(wholeOf(box), second)
-    assert.equal(asked('/api/item').length, 1)
-    assert.ok(asked('/api/board').length > boardsBefore)
-  } finally { await board.close() }
+  const byHand = (notes, step) => `## clip-repo\n### Same title\n> Context: ${notes}\n- [~] ${step}`
+  for (const [one, two, isSameKey] of [
+    [byHand(first, 'Read the synthetic plan'), byHand(second, 'Read the other plan'), true],
+    [groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan']),
+      groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan']), false],
+  ]) {
+    const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
+    try {
+      const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
+      assert.equal(rows.length, 2)
+      const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
+      assert.notEqual(gone.key, rows.find(row => row !== gone).key)
+      if (isSameKey) {
+        // Hand-kept work is folded under Other work.
+        pressWalk(dom.node('board')).find(node => node.getAttribute?.('data-shelf') === 'others').click()
+        await dom.settle()
+      }
+      // The first task leaves the file before the page redraws. A hand-kept one's key now names the twin, and the server
+      // answers it with the twin's notes; an AI's names no task.
+      writeFileSync(board.path, two)
+      const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
+      assert.equal(answer.status, isSameKey ? 200 : 404, answer.body.slice(0, 200))
+      if (isSameKey) assert.equal(answer.json().item.context, second)
+      const boardsBefore = asked('/api/board').length
+      const [box] = boxesOf(gone.contextLine)
+      openBox(box)
+      await dom.settle()
+      assert.notEqual(wholeOf(box), second)
+      assert.equal(asked('/api/item').length, 1)
+      // The box keeps its own line with a press that asks again; the twin's notes also have the board read again at once.
+      assert.equal(box.childNodes.find(child => child.tag === 'button')?.hidden, false)
+      if (isSameKey) assert.ok(asked('/api/board').length > boardsBefore)
+    } finally { await board.close() }
+  }
 })
 
 test('a notes request that does not answer says the notes are loading, then offers a press that asks again (#2143)', async () => {
