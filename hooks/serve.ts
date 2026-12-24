@@ -20,7 +20,7 @@ import { sha256 } from './sha256'
 import type { Tone } from './palette'
 import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
-import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
+import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, sessionName, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
 import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
@@ -412,7 +412,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; held?: Held; delivery?: Delivery }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; held?: Held; delivery?: Delivery; owner?: string }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -1021,6 +1021,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     } : {}
     return {
       ...item,
+      // Whose row it is, as short as on any other row: two finished tasks can share one title (#1418).
+      ...(item.isOwn || !sessionId ? {} : { owner: sessionName(sessionId) }),
       ...doneSend,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
@@ -2210,7 +2212,7 @@ const PAGE_SCRIPT = String.raw`
   resultSlot(document.getElementById('tidy-bulk'), 'tidy', '', w('tidyBulk'));
   function resultSlot(card, key, revision, label) {
     card.setAttribute('data-card-key', key);
-    var previous = results[key];
+    var previous = isOthersResult(key) ? null : results[key];
     // A result whose card was gone for a whole update belongs to the showing that went
     // away: when the card comes back, its line is drawn fresh, without the old notice (#815).
     if (previous && previous.orphaned && !previous.pending && !previous.canUndo) delete results[key];
@@ -2222,10 +2224,16 @@ const PAGE_SCRIPT = String.raw`
     card.appendChild(slot);
     if (results[key]) paintResult(key);
   }
+  // The row a press was made on is gone and another one with its title has the key now: the press's line, with its Undo,
+  // is not about this row. It stands in a card of its own at the top, as for any row that went (#1418).
+  function isOthersResult(key) {
+    var result = results[key];
+    return !!(result && result.owner && keyOwners[key] && !isOneOwner(result.owner, keyOwners[key]));
+  }
   function paintResult(key) {
     var slot = resultSlots[key];
     var result = results[key];
-    if (!slot || !result) return;
+    if (!slot || !result || isOthersResult(key)) return;
     slot.node.textContent = result.text;
     slot.node.className = 'press-result ' + result.tone;
     slot.node.setAttribute('role', result.tone === 'alert' ? 'alert' : 'status');
@@ -2321,9 +2329,9 @@ const PAGE_SCRIPT = String.raw`
       var canUndo = typeof undoTargetKey === 'string' && undoTargetKey !== '' && typeof undoToken === 'string' && undoToken !== '';
       if (canUndo) { undoKey = key; clearTimeout(undoTimer); undoTimer = setTimeout(expireUndo, undoTime(text)); }
       else if (undoKey === key) clearUndoOffer();
-      results[key] = { text: text || w('pressFailed'), tone: tone || '', copyText: copyText, canRetry: canRetry === true, pending: tone !== 'done' && tone !== 'alert', awaitingRefresh: tone === 'done', revision: previous ? previous.revision : slot ? slot.revision : '', label: previous ? previous.label : slot ? slot.label : '', unhideKey: unhideKey, canUndo: canUndo, undoTargetKey: undoTargetKey || '', undoToken: undoToken || '' };
+      results[key] = { text: text || w('pressFailed'), tone: tone || '', copyText: copyText, canRetry: canRetry === true, pending: tone !== 'done' && tone !== 'alert', awaitingRefresh: tone === 'done', revision: previous ? previous.revision : slot ? slot.revision : '', label: previous ? previous.label : slot ? slot.label : '', owner: previous ? previous.owner : keyOwners[key], unhideKey: unhideKey, canUndo: canUndo, undoTargetKey: undoTargetKey || '', undoToken: undoToken || '' };
       paintResult(key);
-      if (!slot || (canUndo && isSlotHidden(slot.node))) keepCopyFocus(drawLostResults);
+      if (!slot || isOthersResult(key) || (canUndo && isSlotHidden(slot.node))) keepCopyFocus(drawLostResults);
       return;
     }
     note.textContent = text || '';
@@ -4855,7 +4863,7 @@ const PAGE_SCRIPT = String.raw`
       key: ref.key,
       sourceKey: one.key || ref.key,
       draftSession: String(one.session || ''),
-      owner: one.isOwn ? ['own'] : [one.session, one.sessionId].filter(Boolean).map(String),
+      owner: one.isOwn ? ['(own)'] : [one.owner, one.session, one.sessionId].filter(Boolean).map(String),
       // The same work under another title: its session, and for a question its words.
       same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
     };
@@ -4870,10 +4878,10 @@ const PAGE_SCRIPT = String.raw`
   // Whose row each key was when it was last drawn. Two tasks with one title take turns at a key: when the first is gone,
   // the second one gets it, and what the person opened on the first may not stand open on the second (#1418).
   var keyOwners = Object.create(null);
-  // A session is known by a short id, a whole one or both, and which of them a row has changes with its connection.
+  // A session is known by a part of its id, the whole id or both, and which of them a row has changes with its connection.
   function isOneOwner(before, now) {
     return before.some(function (one) {
-      return now.some(function (other) { return one.indexOf(other) === 0 || other.indexOf(one) === 0; });
+      return now.some(function (other) { return one.indexOf(other) >= 0 || other.indexOf(one) >= 0; });
     });
   }
   function forgetOther(key, owner) {
@@ -4936,7 +4944,7 @@ const PAGE_SCRIPT = String.raw`
     });
     var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
     var selected = selectedKey;
-    facts.forEach(function (one) { forgetOther(one.key, one.owner); if (one.sourceKey !== one.key) forgetOther(one.sourceKey, one.owner); });
+    facts.concat(view.all.done.map(refFacts)).forEach(function (one) { forgetOther(one.key, one.owner); if (one.sourceKey !== one.key) forgetOther(one.sourceKey, one.owner); });
     put.forEach(function (one) { one(); });
     // Words a box of that title held from before are not lost: they stand under the ones being typed.
     boxes.forEach(function (key, index) {
@@ -5876,7 +5884,7 @@ const PAGE_SCRIPT = String.raw`
     lostResults = [];
     Object.keys(results).reverse().forEach(function (key) {
       var result = results[key];
-      if (resultSlots[key] && !(result && result.canUndo && isSlotHidden(resultSlots[key].node))) return;
+      if (resultSlots[key] && !isOthersResult(key) && !(result && result.canUndo && isSlotHidden(resultSlots[key].node))) return;
       if (!result.pending && result.tone !== 'alert' && result.tone !== 'done') { delete results[key]; return; }
       var card = add(el('article', 'lost'), el('div', 'where', result.label));
       var slot = el('div', 'press-result');

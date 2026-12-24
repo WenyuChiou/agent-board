@@ -15340,13 +15340,17 @@ test('a stuck card that takes the title of a removed one is not open when the pe
 test('an open row stays open when its AI connects and the board knows its session by the whole id (#1418)', async () => {
   const { board, model, html } = await groupedPage(tenRunning().join('\n'))
   await board.close()
-  const connected = structuredClone(model)
   const rowOf = one => one.groups.flatMap(group => group.rows).find(row => row.title === 'Sample run 1')
-  Object.assign(rowOf(connected), { session: `${rowOf(model).session}-0000-4000-8000-000000000001`, sessionId: undefined })
+  // A row names a session in parts (ses_…, date_time_code) by the start of its last part.
+  const whole = [`${rowOf(model).session}-0000-4000-8000-000000000001`, `ses_${rowOf(model).session}f00000000001`].map(session => {
+    const connected = structuredClone(model)
+    Object.assign(rowOf(connected), { session, sessionId: undefined })
+    return connected
+  })
   const dom = await pageDom(html, model, { width: 800 })
   const row = () => rowWithKey(dom, rowOf(model).key)
   row().querySelectorAll('button')[0].click()
-  for (const next of [connected, model]) {
+  for (const next of [whole[0], model, whole[1], model]) {
     await dom.redraw(next)
     assert.equal(hasOpenClass(row()), true)
   }

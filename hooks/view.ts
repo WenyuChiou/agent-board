@@ -558,7 +558,7 @@ export const resumeVia = (agent: string): string | null => RESUME_VIA.get(agent 
 // How another agent's session is named at a glance: the start of its own id, or for an id in
 // parts (Hermes Agent's date_time_code, OpenCode's ses_…) the start of its last part, since the
 // first part is the same for many sessions.
-const sessionName = (id: string): string => {
+export const sessionName = (id: string): string => {
   const last = id.slice(id.lastIndexOf('_') + 1)
   return shortId(last === '' ? id : last)
 }
