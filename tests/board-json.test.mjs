@@ -226,7 +226,7 @@ process.on('exit', () => { if (attempts.length) { process.stderr.write(attempts.
 }
 
 test('agent-board --json prints one JSON document and writes no file', () => {
-  const flags = [[], ['--serve', '--lan'], ['--watch'], ['--html'], ['--keys', 'down x'], ['--tidy'], ['--serve-child'], ['--stop'], ['--status'], ['--help', 'all'], ['--codex-report'], ['--codex-event'], ['--agent-status'], ['--chat', '--serve', '--watch', '--keys', 'down h']]
+  const flags = [[], ['--serve', '--lan'], ['--watch'], ['--html'], ['--keys', 'down x'], ['--tidy'], ['--serve-child'], ['--stop'], ['--status'], ['--help', 'all'], ['--codex-event'], ['--agent-status'], ['--chat', '--serve', '--watch', '--keys', 'down h']]
   for (const extra of flags) {
     const ran = jsonRun(['--json', ...extra])
     assert.equal(ran.status, 0, ran.stderr || ran.stdout)
@@ -238,6 +238,35 @@ test('agent-board --json prints one JSON document and writes no file', () => {
     assert.ok(document.counts.needs > 0)
     assert.ok(!ran.stdout.includes(ran.home) && !ran.stdout.includes('Jane Doe') && !ran.stdout.includes('sk-test'))
     assert.deepEqual(ran.after, ran.before, extra.join(' '))
+  }
+})
+
+test('a report with --json is saved and answers with its own JSON, not with the board', () => {
+  for (const command of ['--report', '--codex-report']) {
+    const root = mkdtempSync(join(tmpdir(), 'board-json-'))
+    try {
+      const home = join(root, 'home')
+      const path = join(home, '.claude', 'progress.md')
+      mkdirSync(join(home, '.claude'), { recursive: true })
+      writeFileSync(path, '## synthetic-api\n')
+      const script = join(home, 'agent-board.mjs')
+      writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\n${BOARD_SCRIPT}`)
+      const report = (args, input) => spawnSync(process.execPath, [script, ...args, '--agent', 'codex', '--session', '7c1a0b1e-1111-4222-8333-444455556666', '--home', home, '--progress-file', path], {
+        cwd: home, encoding: 'utf8', input, timeout: 20_000, env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: '' },
+      })
+      const saved = report([command, '--json'], JSON.stringify({ title: 'Synthetic report', project: 'synthetic-api', state: 'working', steps: ['- [~] Read the routes'] }))
+      assert.equal(saved.status, 0, saved.stderr || saved.stdout)
+      const answer = JSON.parse(saved.stdout)
+      assert.equal(answer.state, 'working')
+      assert.equal('counts' in answer, false, 'the answer is the report\'s own, not the board')
+      assert.match(readFileSync(path, 'utf8'), /### Synthetic report\n- \[~\] Read the routes\n/)
+      const before = readFileSync(path, 'utf8')
+      const refused = report(['--json', command], 'not json')
+      assert.equal(refused.status, 1, 'a report that is not saved says so')
+      assert.equal(refused.stdout, '')
+      assert.ok(refused.stderr.includes(STRINGS.en.reporterBadInput('INVALID_JSON')), refused.stderr)
+      assert.equal(readFileSync(path, 'utf8'), before)
+    } finally { rmSync(root, { recursive: true, force: true }) }
   }
 })
 

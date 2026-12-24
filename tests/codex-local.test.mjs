@@ -8757,7 +8757,7 @@ test('an unreadable report step names its first sixty characters and the accepte
   const step = `Synthetic invalid step ${'z'.repeat(70)}`
   const result = f.command(['--report', '--lang', 'en'], { title: 'Invalid step', state: 'working', steps: [step] })
   assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /INVALID_STEP/)
+  assert.doesNotMatch(result.stderr, /INVALID_STEP|AGENT_BOARD_DETAIL/)
   assert.ok(result.stderr.includes(step.slice(0, 60)))
   assert.ok(!result.stderr.includes(step.slice(0, 61)))
   assert.ok(result.stderr.includes('- [ ] step'))
@@ -8765,16 +8765,50 @@ test('an unreadable report step names its first sixty characters and the accepte
   for (const bad of ['- [z] Unknown mark', '- [ ]', 'x'.repeat(501)]) {
     const rejected = f.command(['--report', '--lang', 'en'], { title: 'Invalid step', state: 'working', steps: [bad] })
     assert.notEqual(rejected.status, 0)
-    assert.match(rejected.stderr, /INVALID_STEP/)
+    assert.match(rejected.stderr, /^Cannot read the step .* up to 500 characters\.\r?\n$/)
     assert.ok(rejected.stderr.includes('- [ ] step'))
   }
-  for (const [bad, expected] of [['- [z]  Keep   spacing', '- [z]  Keep   spacing'], [{ toString: null }, '{\\"toString\\":null}']]) {
+  for (const [bad, expected] of [['- [z]  Keep   spacing', '- [z]  Keep   spacing'], [{ toString: null }, '{"toString":null}']]) {
     const rejected = f.command(['--report', '--lang', 'en'], { title: 'Invalid step', state: 'working', steps: [bad] })
     assert.notEqual(rejected.status, 0)
-    assert.match(rejected.stderr, /INVALID_STEP/)
+    assert.match(rejected.stderr, /^Cannot read the step /)
     assert.ok(rejected.stderr.includes(expected), rejected.stderr)
     assert.ok(rejected.stderr.includes('- [ ] step'))
   }
+}))
+
+test('a report refused for its own input says what is wrong in plain words, and a failed save keeps its code (#1274)', () => fixture(async f => {
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  assert.equal(f.install('--apply').status, 0)
+  const typed = (text, ...args) => spawnSync(process.execPath, [f.script, '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--report', ...args], { env: { ...f.env }, input: text, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  const good = { title: 'Synthetic report', state: 'working', steps: ['- [ ] First'] }
+  for (const lang of Object.keys(STRINGS)) {
+    const s = STRINGS[lang]
+    for (const [text, reason] of [
+      ['plain words', 'INVALID_JSON'], ['{"title":', 'INVALID_JSON'], ['', 'INVALID_JSON'], ['[]', 'INVALID_JSON_OBJECT'],
+      [JSON.stringify({ ...good, state: undefined }), 'INVALID_STATE'], [JSON.stringify({ ...good, steps: 'First' }), 'INVALID_STEPS'],
+      [JSON.stringify({ ...good, state: 'done' }), 'UNFINISHED_STEPS'], [JSON.stringify({ ...good, title: 'x'.repeat(501) }), 'INVALID_TEXT'],
+      [JSON.stringify(good), 'UNSUPPORTED_AGENT'],
+    ]) {
+      const refused = typed(text, '--lang', lang, ...(reason === 'UNSUPPORTED_AGENT' ? ['--agent', 'nobody'] : []))
+      assert.equal(refused.status, 1, `${lang} ${reason}`)
+      assert.notEqual(s.reporterBadInput(reason), '', `${lang} ${reason}`)
+      assert.equal(refused.stderr, `${s.reporterBadInput(reason)}\n`)
+      assert.doesNotMatch(refused.stderr, /[A-Z]{4,}_|UNKNOWN/)
+      assert.equal(readFileSync(f.progress, 'utf8'), '', `${lang} ${reason} wrote nothing`)
+    }
+  }
+  // The hook guard reads the code from the brackets, so a call with its deadline keeps it.
+  const guarded = typed('plain words', '--lang', 'en', '--hook-deadline', String(Date.now() + 10_000))
+  assert.equal(guarded.stderr, `${STRINGS.en.reporterFailed('INVALID_JSON')}\n`)
+  // A damaged session record is not the report's fault: a failed save keeps its words and its code.
+  assert.equal(typed(JSON.stringify(good)).status, 0)
+  const saved = readFileSync(f.progress, 'utf8')
+  writeFileSync(join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json'), '{"title":')
+  const failed = typed(JSON.stringify(good), '--lang', 'en')
+  assert.equal(failed.status, 1)
+  assert.match(failed.stderr, /^The report could not be saved \(UNKNOWN\)/)
+  assert.equal(readFileSync(f.progress, 'utf8'), saved)
 }))
 
 test('done reports refuse unfinished steps even beyond the forty kept on the board', () => fixture(f => {
@@ -8782,7 +8816,7 @@ test('done reports refuse unfinished steps even beyond the forty kept on the boa
   const steps = Array.from({ length: 40 }, (_, index) => `- [X] Finished ${index + 1}`)
   const rejected = f.command(['--report'], { title: 'Not done', state: 'done', steps: [...steps, '* Pending'] })
   assert.notEqual(rejected.status, 0)
-  assert.match(rejected.stderr, /UNFINISHED_STEPS/)
+  assert.match(rejected.stderr, /can only have steps marked \[x\] or \[-\]/)
   assert.equal(readFileSync(f.progress, 'utf8'), '')
   const accepted = f.command(['--report'], { title: 'Done', state: 'done', steps: [...steps, '* [x] Finished 41'] })
   assert.equal(accepted.status, 0, accepted.stderr)
