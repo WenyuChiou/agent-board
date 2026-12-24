@@ -235,8 +235,9 @@ test('a message the card does not show, which keeps its session from the next on
     const card = () => row.dom.cards().find(one => row.dom.inputs(one).length)
     const press = word => row.dom.buttons(card()).find(one => one.textContent === word)
     assert.equal(press(s.serveSend('Codex')).disabled, true)
-    assert.ok(row.dom.text().includes(s.serveSendHeldOther(s.messageDismiss)), row.dom.text())
-    assert.ok(!row.dom.text().includes(s.serveSendHeld(s.messageTakeBack)), 'the shown message is not the only one')
+    // Two hold the session, so no button alone is said to be enough.
+    assert.ok(row.dom.text().includes(s.serveSendHeldMany), row.dom.text())
+    assert.ok(![s.serveSendHeld(s.messageTakeBack), s.serveSendHeldOther(s.messageDismiss)].some(line => row.dom.text().includes(line)), row.dom.text())
     // Each button ends its own message, and Send is on once none is left.
     press(s.messageDismiss).click()
     await row.dom.flush()
@@ -245,7 +246,7 @@ test('a message the card does not show, which keeps its session from the next on
     assert.equal(row.message('peer').status, 'queued')
     assert.equal(press(s.serveSend('Codex')).disabled, true)
     assert.ok(row.dom.text().includes(s.serveSendHeld(s.messageTakeBack)), row.dom.text())
-    assert.ok(!row.dom.text().includes(s.serveSendHeldOther(s.messageDismiss)), row.dom.text())
+    assert.ok(!row.dom.text().includes(s.serveSendHeldMany), row.dom.text())
     press(s.messageTakeBack).click()
     await row.dom.flush()
     assert.deepEqual(row.dom.requests.at(-1).body, { id: 'peer' })

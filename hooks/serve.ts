@@ -48,7 +48,7 @@ type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { i
 // ends: the button that ends this message, while it keeps its session from the next one (`endOf`).
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone }; ends?: HeldEnd }
 type HeldEnd = 'takeBack' | 'dismiss'
-type Held = { id: string; ends: HeldEnd }
+type Held = { id: string; ends: HeldEnd; isMany?: true }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -671,15 +671,16 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const decisionFor = (target: Connection): SendDecision => sendDecision(target.id, messaging?.connections ?? [], messaging?.mailboxes ?? [], stateOfSession, holdRoutes(offered, messaging?.holds?.includes(target.id) === true), group?.now ?? 0)
   const isMessageSurfaceLost = (one: ShownMessage): boolean => isMailboxSurfaceLost(one, messaging?.mailboxes)
   // held: a message the card does not show that keeps its session from the next one, such as the answer to the session's other
-  // question or another AI's message: the oldest, with the button that ends it.
+  // question or another AI's message: the oldest, with the button that ends it. isMany: ending it alone does not free the session.
   const heldOf = (connection: Connection | undefined, shown: Receipt | undefined): { held?: Held } => {
     if (isLan || connection === undefined) return {}
     const to = address(connection.agent, connection.session)
-    for (const one of messaging?.messages ?? []) {
+    const others = (messaging?.messages ?? []).flatMap(one => {
       const ends = one.to !== to || one.id === shown?.id ? undefined : endOf(one, group?.now ?? 0, s, isMessageSurfaceLost)
-      if (ends !== undefined) return { held: { id: one.id, ends } }
-    }
-    return {}
+      return ends === undefined ? [] : [{ id: one.id, ends }]
+    })
+    const [first] = others
+    return first === undefined ? {} : { held: { ...first, ...(others.length > 1 || shown?.ends !== undefined ? { isMany: true as const } : {}) } }
   }
   const onLan = (mode: SendMode): SendMode => (isLan && mode === 'send' ? 'open' : mode)
   const lanInfo = (mode: SendMode, agent: string): string | null => (isLan && mode === 'send' ? s.serveLanSend(agentLabel(agent || 'claude', s)) : null)
@@ -1524,7 +1525,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore', 'serveSendHeld', 'serveSendHeldOther',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore', 'serveSendHeld', 'serveSendHeldOther', 'serveSendHeldMany',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -2906,7 +2907,7 @@ const PAGE_SCRIPT = String.raw`
   // A message this card does not show keeps the session from the next one: why Send is off, and the button that ends it.
   function heldLine(held, key) {
     var word = w(endWord(held.ends));
-    return add(el('div', 'receipt-box'), el('p', 'receipt t-wait', w('serveSendHeldOther', word)), add(el('div', 'acts'), dismissButton(word, held, key, true)));
+    return add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)), add(el('div', 'acts'), dismissButton(word, held, key, true)));
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {

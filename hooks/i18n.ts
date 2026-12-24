@@ -1285,6 +1285,7 @@ export const ZH_TW = {
   serveSendBusy: '另一則訊息正在送往這個對話，等它回完再傳。',
   serveSendHeld: (button: string): string => `等它回完，或按「${button}」，就能再傳。`,
   serveSendHeldOther: (button: string): string => `另一則訊息還佔著這個對話：等它回完，或按「${button}」，才能再傳。`,
+  serveSendHeldMany: '不只一則訊息佔著這個對話：每一則都等它回完，或按它的按鈕，才能再傳。',
   serveSendOpen: (agent: string): string => `${agent} 沒有連上這個看板。請複製後貼到那邊。`,
   serveSendNone: (agent: string): string => `${agent} 收不到這裡傳的話：複製後貼到它的對話。`,
   serveLanSend: (agent: string): string => `回覆 ${agent} 會在電腦上執行程式，所以要從電腦上的看板傳；這裡可以先複製答案。`,
