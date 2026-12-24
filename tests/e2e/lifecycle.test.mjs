@@ -445,7 +445,7 @@ const steps = [
       if (isBoardOf(readFileSync(world.script, 'utf8'))) writeFileSync(world.script, board.owned)
     }
   }),
-  // A removal closes no window: the page shows that its board is gone, and closes itself only when a newer page took it over.
+  // A removal closes no window: an open page says that it cannot reach the board, and closes itself only when a newer page took it over.
   check(9, 'remove keeps progress.md, ends the page server and takes the board script away', async ({ world, server, shape }) => {
     assert.ok(server.isOwned(), 'The test owns a live page before removal')
     const ownedPid = server.pid
