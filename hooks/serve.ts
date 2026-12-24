@@ -1485,7 +1485,7 @@ const PAGE_WORDS = [
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
-  'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
+  'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgChangeAnswer', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
@@ -1639,6 +1639,7 @@ button.chk:hover,button.chk:focus-visible{border-color:var(--done);color:var(--d
 .open>.shelf-head .chev{transform:rotate(90deg)}
 code{display:block;max-width:100%;overflow-x:auto;white-space:pre;font:var(--text-xs)/1.5 var(--font-mono);padding:var(--s1) var(--s2);border:1px solid var(--line);border-radius:var(--radius-s);background:var(--inset);color:var(--ink)}
 .state{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s3)}
+.state .quiet{padding-inline:var(--s1)}
 .state .msg{display:inline-flex;align-items:center;gap:var(--s2);min-width:0;line-break:strict}
 .ok{color:var(--done)}.go{color:var(--ink)}
 .dots{display:inline-flex;gap:var(--s1);margin-left:var(--s2)}.dots i{width:4px;height:4px;border-radius:var(--radius-round);background:currentColor;animation:dot var(--dur-dots) infinite ease-in-out}
@@ -3608,6 +3609,7 @@ const PAGE_SCRIPT = String.raw`
       : state.mode === 'sent' ? w('pgSentTo', agentName(parts.agent), state.text)
       : parts.canHide ? w(parts.late ? 'pgPasteLater' : 'pgPasteIn', state.text, agentName(parts.agent)) : w('copied');
     parts.again.hidden = state.mode !== 'copied';
+    parts.change.hidden = state.mode !== 'copied';
   }
   function setMode(key, mode, text) {
     var previous = cardState[key];
@@ -3954,9 +3956,18 @@ const PAGE_SCRIPT = String.raw`
       var state = cardState[key];
       if (state) copy(state.text, key);
     }, 'quiet', true);
+    // A copied answer went nowhere yet, so it can still be another one: back to the choices, or to the person's own words.
+    parts.change = navButton(w('pgChangeAnswer'), function () {
+      var text = cardState[key] ? cardState[key].text : '';
+      var isChoice = (ask.answers || []).some(function (one) { return String(one) === text; });
+      setMode(key, isChoice ? 'ask' : 'write');
+      var chosen = isChoice ? cardParts[key].ask.querySelector('.choice[aria-pressed="true"]') : null;
+      if (chosen) chosen.focus({ preventScroll: true });
+    });
+    parts.change.className = 'quiet';
     parts.afterMk = afterMk;
     parts.afterRow = after;
-    add(after, afterMk, parts.msg, parts.again);
+    add(after, afterMk, parts.msg, parts.again, parts.change);
     parts.after = fx(after, false);
     add(detailHost, parts.reply);
     if (!isOlder) {
