@@ -21749,8 +21749,8 @@ const openCode2795 = (f, id) => (state, name, env, extra = []) => {
 
 test('a Codex question asked after the clock was set back reaches Needs you, and later events keep their order', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
-  // Five hours, as after a wrong time zone, and a few seconds, as after the time service corrects a clock.
-  for (const [ms, id, question] of [[HOURS_2795, 'synthetic-clock-hours', 'Red or blue?'], [6000, 'synthetic-clock-seconds', 'Tea or coffee?']]) {
+  // Five hours, as after a wrong time zone, and twenty seconds, as after the time service corrects a clock.
+  for (const [ms, id, question] of [[HOURS_2795, 'synthetic-clock-hours', 'Red or blue?'], [20000, 'synthetic-clock-seconds', 'Tea or coffee?']]) {
     const event = (name, turn, extra = {}, env = {}) => f.event(name, turn, { session_id: id, ...extra }, env)
     assert.equal(event('UserPromptSubmit', 'turn-1', { prompt: 'Synthetic plan' }, clockAhead2795(ms)).status, 0)
     assert.ok(sessionRecord(f, id).appliedAt > Date.now(), 'the clock was ahead')

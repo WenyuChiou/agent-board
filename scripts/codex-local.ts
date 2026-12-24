@@ -12,7 +12,7 @@ import { installCommand, installContext } from './setup-command.mjs'
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isEarlier, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -1476,7 +1476,18 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const owner = hash(`${agent}:${session}`)
       const recordFile = join(root, 'sessions', `${owner}.json`)
       const saved = readLocal(recordFile)
-      const original = saved === null ? null : JSON.parse(saved) as CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }
+      type Kept = CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }
+      const original = saved === null ? null : JSON.parse(saved) as Kept
+      // An event of the present is newer than a record whose times are still ahead of the clock, which was set back since
+      // (#2795): those times become the second before the event, so it is applied and stamped as any other.
+      const settled = <T extends Kept | null>(record: T): T => {
+        const isAhead = (time: unknown): boolean => Number(typeof time === 'string' ? Date.parse(time) : time) > observedAt
+        if (record === null || sourceAt > observedAt || ![record.updated, record.appliedAt, record.replied, record.reportedAt].some(isAhead)) return record
+        const before = Math.floor(Math.min(sourceAt, displayAt) / 1000 - 1) * 1000, stamp = new Date(before).toISOString()
+        return { ...record, updated: isAhead(record.updated) ? stamp : record.updated,
+          ...(isAhead(record.appliedAt) ? { appliedAt: before } : {}), ...(isAhead(record.replied) ? { replied: stamp } : {}), ...(isAhead(record.reportedAt) ? { reportedAt: before } : {}) }
+      }
+      const last = settled(original)
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1488,12 +1499,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // report, read again (#1384). The time is the conversation's, kept in this record, which every report of the
       // conversation writes whatever name of its board's file it was given, so no name of the file gets a newer report past
       // it. An earlier build kept a time for each board; that form reads as none.
-      const reportedAt = typeof original?.reportedAt === 'number' && Number.isFinite(original.reportedAt) ? original.reportedAt : undefined
+      const reportedAt = typeof last?.reportedAt === 'number' && Number.isFinite(last.reportedAt) ? last.reportedAt : undefined
       if (isMarkedReport && entry === current && reportedAt !== undefined && sourceAt <= reportedAt) return original
       // A marked report over a day old by a clock read after the record is refused too, as the hook refuses an older line.
       if (isMarkedReport && entry === current && Date.now() - sourceAt > MARK_MAX_AGE) throw new Error('MARK_TOO_OLD')
       // Direct events can arrive out of order too, before they ever enter the pending queue.
-      if (mode !== '--codex-report' && original !== null && sourceAt < (original.appliedAt ?? Date.parse(original.updated))) {
+      if (mode !== '--codex-report' && original !== null && isEarlier(sourceAt, original.appliedAt ?? Date.parse(original.updated), observedAt)) {
         const signal = cleanSignal(run)
         // A newer explicit person statement is never undone by older run proof.
         // A strong record with no parent still takes a late proof that names one (#2272).
@@ -1530,7 +1541,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         checkDeadline()
         const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
         const text = bytes.toString('utf8')
-        const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
+        const previous = original === null || mode === '--codex-report' || isRun ? last : settled(boardConfirmedReport(text, original, owner, observedAt))
         const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
         const given = reportPlan(payload, previous, agent)
         // A reply that ends on a question waits for the person, even after the agent reported its own steps done.
@@ -1548,7 +1559,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
         // Keep the recovery format. Causality uses the host event's milliseconds,
         // which the display clock can round or carry forward.
-        const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
+        const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: last?.appliedAt, observedAt })
           : mode === '--agent-status' ? validateCodexReport({
             // These are already validated stored steps, including up to two owned lines beyond
             // the explicit report's forty user steps. A status is not a fresh task report.
@@ -1596,7 +1607,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
-        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, last?.appliedAt ?? (last === null ? displayAt : Date.parse(last.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
         const { report, entries, cut } = limitReport(full)
         if (entry === current) {
           reportCut = cut
@@ -1728,7 +1739,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const saved = readLocal(join(root, 'sessions', `${hash(`${entry.agent}:${entry.session}`)}.json`))
       if (saved === null) return false
       const record = object(JSON.parse(saved))
-      return (entry.at ?? Date.parse(entry.now)) < (typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)))
+      return isEarlier(entry.at ?? Date.parse(entry.now), typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)), Date.now())
     }
     // Only hooks have the 2.4 s cap to stay within their 3 s timeout. A Codex Stop that may hold the app wait has 610 s, and
     // finding the app can take 8 s of it (#1840): capped, it would queue its question and the page would have no card to answer.
