@@ -93,8 +93,8 @@ export const noteRestored = (progress: string, mended: MendedBoard, now: number)
 }
 
 // What the person is told about it: a board that is damaged now from the read itself (`lost`), before any write, and one that
-// was put back from the note.
-export const lostTold = (progress: string, lost: MendedBoard | null): Told | null => {
+// was put back from the note, which `note` reads: the page server's poll keeps its text until the folder changes (#254).
+export const lostTold = (note: () => string, lost: MendedBoard | null): Told | null => {
   if (lost !== null) return { at: null, copyAt: lost.copyAt }
-  try { return toldOf(readFileSync(restoredPath(progress), 'utf8')) } catch { return null }
+  try { return toldOf(note()) } catch { return null }
 }
