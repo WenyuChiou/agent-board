@@ -1,0 +1,66 @@
+name: proof 1786
+on:
+  push:
+    branches: [proof/1786-temp-disk]
+permissions:
+  contents: read
+env:
+  CLAUDE_CODE_VERSION: 2.1.301
+jobs:
+  plugin:
+    name: plugin tests, system disk and work disk in turn
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Disks
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          Get-Partition | Where-Object DriveLetter | Select-Object DriveLetter, DiskNumber, Size | Format-Table | Out-String
+          "TEMP=$env:TEMP"
+          "RUNNER_TEMP=$env:RUNNER_TEMP"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm install -g "@anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}"
+      - name: In turn
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP"
+          for i in 1 2 3; do
+            for where in system work; do
+              if [ $where = system ]; then unset RUNNER_TEMP; else export RUNNER_TEMP="$work"; fi
+              echo "TIMES $i $where $(node scripts/plugin-tests.mjs tests/journeys.test.tsx tests/pane-tick-identity.test.tsx tests/pane-sessions.test.tsx tests/storage.test.tsx 2>&1 | grep -a '^plugin-tests')"
+            done
+          done
+  board:
+    name: board tests, system disk and work disk in turn
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Defender off
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: In turn
+        shell: bash
+        run: |
+          system="$TEMP"
+          node --test tests/kit.test.mjs > /dev/null 2>&1 || true
+          for i in 1 2 3; do
+            for where in system work; do
+              if [ $where = system ]; then export TEMP="$system" TMP="$system"; else export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"; fi
+              for f in archive-scope board-storage prompt-hooks doctor; do
+                s=$(date +%s%N); node --test tests/$f.test.mjs > out.txt 2>&1; c=$?; e=$(date +%s%N)
+                echo "TIMES $i $where $f exit $c $(( (e - s) / 1000000 )) ms $(grep -aE 'ℹ (pass|fail)' out.txt | tr '\n' ' ')"
+              done
+            done
+          done
