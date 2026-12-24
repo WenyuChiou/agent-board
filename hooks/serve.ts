@@ -20,7 +20,8 @@ import { sha256 } from './sha256'
 import type { Tone } from './palette'
 import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
-import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, sessionName, wayBackText } from './view'
+import { blockId } from './inbox'
+import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
 import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
@@ -339,6 +340,8 @@ export type ServeAsk = {
 export type ServeRow = {
   // How the last message this row's session sent went, when nothing reached the session after it (#1903).
   sent?: { line: string; tone: StatusTone }
+  // Whose row this is, as a digest: the same in every state, and on the network page (#1418).
+  owner?: string
   at?: number
   dir?: string | null
   sessionId?: string
@@ -653,6 +656,10 @@ const codexWaitTime = (until: number, now: number): string => {
 }
 export const codexWaitLine = (until: number, now: number, s: Strings) => ({ line: s.codexWaitCountdown(codexWaitTime(until, now)), control: s.codexWaitRelease })
 
+// Whose a row is, the same word while the task runs, waits, stops and is done: two tasks can share one title, and so take
+// turns at a row's key (#1418). It is a digest, since the network page is given no Claude session's id.
+const ownerOf = (agent: string, block: string | undefined): { owner?: string } => block === undefined ? {} : { owner: blockId(agent || 'claude', block) }
+
 export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, sending: ReadonlySet<string> = new Set(), isLan = false, messaging?: Messaging, allowResume = false, group?: GroupOptions, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeModel => {
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
   const stateOfSession = sessionStates(view)
@@ -889,6 +896,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         when: row.when,
         agent: row.agent,
         ...(row.auto === null ? { isOwn: true as const } : { auto: row.auto }),
+        ...ownerOf(row.agent, row.block),
         done: row.done,
         total: row.total,
         cells: cellCode(row.cells ?? []),
@@ -998,7 +1006,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const extra = (item: WaitingItem): ServeRetained => ({ ...retained(item), ...(item.at === undefined ? {} : { at: item.at }), dir: item.dir ?? null })
   model.reminder = (view.reminder ?? []).map(extra)
   model.older = (view.older ?? []).map(extra)
-  model.finished = (view.finished ?? []).map(({ sessionId, ...item }) => {
+  model.finished = (view.finished ?? []).map(({ sessionId, block, ...item }) => {
     const doneSurface = item.isOwn ? undefined : surfaceOf(item.agent, sessionId, null)
     // A Done row stays Done. A live route of the messaging layer to its session, and only that (never the session id
     // alone), lets the page send it the next instruction, and only while the session's one state is idle (#2504, Claude
@@ -1021,8 +1029,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     } : {}
     return {
       ...item,
-      // Whose row it is, as short as on any other row: two finished tasks can share one title (#1418).
-      ...(item.isOwn || !sessionId ? {} : { owner: sessionName(sessionId) }),
+      ...ownerOf(item.agent, block),
       ...doneSend,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
@@ -2228,7 +2235,7 @@ const PAGE_SCRIPT = String.raw`
   // is not about this row. It stands in a card of its own at the top, as for any row that went (#1418).
   function isOthersResult(key) {
     var result = results[key];
-    return !!(result && result.owner && keyOwners[key] && !isOneOwner(result.owner, keyOwners[key]));
+    return !!(result && result.owner && keyOwners[key] && result.owner !== keyOwners[key]);
   }
   function paintResult(key) {
     var slot = resultSlots[key];
@@ -2276,10 +2283,10 @@ const PAGE_SCRIPT = String.raw`
       keepCopyFocus(drawLostResults);
     }
   }
-  function undoAction(targetKey, label, token, go) {
+  function undoAction(targetKey, label, token, go, owner) {
     if (isUnreachable) return;
     busyOn(go);
-    if (targetKey && label && !results[targetKey]) results[targetKey] = { label: label };
+    if (targetKey && label && !results[targetKey]) results[targetKey] = { label: label, owner: owner };
     say(w('pressPending'), 'wait', targetKey);
     call('/api/undo', { token: token }).then(function (data) {
       var ok = !!(data && data.ok);
@@ -2293,7 +2300,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function restoreNotice(node, result) {
     var acts = el('div', 'acts');
-    if (result.canUndo) { var undoBtn = button(w('serveUndo'), function () { undoAction(result.undoTargetKey || '', result.label || '', result.undoToken || '', undoBtn); }); acts.appendChild(undoBtn); }
+    if (result.canUndo) { var undoBtn = button(w('serveUndo'), function () { undoAction(result.undoTargetKey || '', result.label || '', result.undoToken || '', undoBtn, result.owner); }); acts.appendChild(undoBtn); }
     if (typeof result.unhideKey === 'string' && result.unhideKey.indexOf('hidden:') === 0) acts.appendChild(button(w('showAgain'), function () { act(result.unhideKey, 'unhide'); }));
     if (acts.firstChild) add(node, acts);
   }
@@ -2992,11 +2999,11 @@ const PAGE_SCRIPT = String.raw`
     input.rows = 2;
     input.placeholder = placeholder;
     input.setAttribute('aria-label', placeholder);
-    // A draft belongs to its session and its question: a redraw that puts another session's
+    // A draft belongs to its task's owner and its question: a redraw that puts another session's
     // line under the same key starts an empty box, so the text is never sent to that session.
     // The connection id and turn are not part of it: a receiver that goes away and registers again
     // changes them, and the person's text stays; a send reads the connection that is drawn at that moment (#782).
-    var draftKey = [key, session || '', asked || ''].join('\u0001');
+    var draftKey = [key, draftOwner(pg.sources[key] || { session: session }), asked || ''].join('\u0001');
     // A box that is drawn holds its own words, also when an earlier row of this name took its words to another (#2759).
     delete movedDrafts[draftKey];
     holdDraft(input, draftKey, function () { draftTyped[draftKey] = { at: ++typedCount, text: input.value }; });
@@ -4826,12 +4833,14 @@ const PAGE_SCRIPT = String.raw`
   // While an answer is half typed, anything new comes last, so the box being typed in stays where it is (#2722).
   // A reply box's words are held under its card's key, session and question (replyBox): words left for an earlier
   // question of the same key hold nothing.
+  // Whose words a box holds: the row's own word for its AI, also while no connection is there to name the session.
+  function draftOwner(one) { return String(one.owner || one.session || ''); }
   function hasDraft(ref) {
     var one = source(ref);
     var asked = String(one.text || one.question || '');
     return Object.keys(pg.drafts).some(function (held) {
       var parts = held.split('\u0001');
-      return (parts[0] === ref.key || parts[0] === one.key) && parts[2] === asked && String(pg.drafts[held]).trim() !== '';
+      return (parts[0] === ref.key || parts[0] === one.key) && parts[1] === draftOwner(one) && parts[2] === asked && String(pg.drafts[held]).trim() !== '';
     });
   }
   function sessionOf(ref) {
@@ -4862,8 +4871,8 @@ const PAGE_SCRIPT = String.raw`
     return {
       key: ref.key,
       sourceKey: one.key || ref.key,
-      draftSession: String(one.session || ''),
-      owner: one.isOwn ? ['(own)'] : [one.owner, one.session, one.sessionId].filter(Boolean).map(String),
+      draftOwner: draftOwner(one),
+      owner: one.isOwn ? '(own)' : String(one.owner || ''),
       // The same work under another title: its session, and for a question its words.
       same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
     };
@@ -4878,17 +4887,12 @@ const PAGE_SCRIPT = String.raw`
   // Whose row each key was when it was last drawn. Two tasks with one title take turns at a key: when the first is gone,
   // the second one gets it, and what the person opened on the first may not stand open on the second (#1418).
   var keyOwners = Object.create(null);
-  // A session is known by a part of its id, the whole id or both, and which of them a row has changes with its connection.
-  function isOneOwner(before, now) {
-    return before.some(function (one) {
-      return now.some(function (other) { return one.indexOf(other) >= 0 || other.indexOf(one) >= 0; });
-    });
-  }
   function forgetOther(key, owner) {
-    if (!owner.length) return;
+    if (!owner) return;
     var before = keyOwners[key];
     keyOwners[key] = owner;
-    if (!before || isOneOwner(before, owner)) return;
+    if (!before || before === owner) return;
+    delete sentLast[key];
     OPEN_PARTS.forEach(function (part) { delete opened[part + key]; });
     Object.keys(opened).forEach(function (ref) { if (stepOf(ref, key)) delete opened[ref]; });
     if (railTransferredKey === key || railTransferredKey === 'card:' + key) railTransferredKey = '';
@@ -4929,7 +4933,7 @@ const PAGE_SCRIPT = String.raw`
         Object.keys(opened).forEach(function (ref) { var step = stepOf(ref, pair[0]); if (step) take(opened, ref, 'step:' + pair[1] + ':' + step); });
         Object.keys(pg.drafts).forEach(function (held) {
           var parts = held.split('\u0001');
-          if (parts[0] !== pair[0] || parts[1] !== old.draftSession) return;
+          if (parts[0] !== pair[0] || parts[1] !== old.draftOwner) return;
           var to = [pair[1], parts[1], parts[2]].join('\u0001');
           [pg.drafts, draftTyped, draftPressed].forEach(function (from) { take(from, held, to); });
           boxes.push(to);

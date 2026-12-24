@@ -15256,13 +15256,15 @@ test('a new title that hands another row the first one\'s key opens only the ren
 })
 
 // Two tasks with one title in one project: the second's key ends in #2 until the first is gone, then it has the first's.
-const twinRow = (index, minutes) => groupedBlock(String(49930000 + index), 'gemini', 'working', 'alpha-demo', 'Shared title', [
+// A Claude session's row names no session while nothing connects it, so the agent of the two counts.
+const twinRow = (index, minutes, agent) => groupedBlock(String(49930000 + index), agent, 'working', 'alpha-demo', 'Shared title', [
   `- [x] Read the notes of AI ${index}`, '- [~] Compare the samples', '- [ ] Write the summary', '- [ ] Send it'], minutes)
-const twinRows = async (...indexes) => {
-  const { board, model, html } = await groupedPage(indexes.map(index => twinRow(index, index + 1)).join('\n'))
+const twinRows = async (...indexes) => twinRowsOf('gemini', ...indexes)
+const twinRowsOf = async (agent, ...indexes) => {
+  const { board, model, html } = await groupedPage(indexes.map(index => twinRow(index, index + 1, agent)).join('\n'))
   await board.close()
   const rows = model.groups.flatMap(group => group.rows)
-  return { model, html, keyOf: index => rows.find(row => row.session === String(49930000 + index))?.key }
+  return { model, html, keyOf: index => rows.find(row => row.steps[0].text.endsWith(`AI ${index}`))?.key }
 }
 const rowWithKey = (dom, key) => rowsIn(dom.node('working-now')).find(one => one.getAttribute('data-k') === key)
 
@@ -15350,10 +15352,95 @@ test('an open row stays open when its AI connects and the board knows its sessio
   const dom = await pageDom(html, model, { width: 800 })
   const row = () => rowWithKey(dom, rowOf(model).key)
   row().querySelectorAll('button')[0].click()
+  const box = row().querySelectorAll('textarea[data-key]')[0]
+  box.value = 'half typed'
+  box.events.input()
   for (const next of [whole[0], model, whole[1], model]) {
     await dom.redraw(next)
     assert.equal(hasOpenClass(row()), true)
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'])
   }
+})
+
+test('words half typed to one of two tasks with one title are not in the box of the other, and are back when that task is (#1418)', async () => {
+  for (const agent of ['claude', 'codex']) {
+    const both = await twinRowsOf(agent, 0, 1)
+    const [first, second] = [0, 1].toSorted((a, b) => both.keyOf(a).length - both.keyOf(b).length)
+    const only = await twinRowsOf(agent, second)
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const press = key => rowWithKey(dom, key).querySelectorAll('button')[0].click()
+    const key = both.keyOf(first)
+    press(key)
+    const box = rowWithKey(dom, key).querySelectorAll('textarea[data-key]')[0]
+    box.value = 'For the first AI'
+    box.events.input()
+    await dom.redraw(only.model)
+    press(only.keyOf(second))
+    assert.equal(rowWithKey(dom, key).querySelectorAll('textarea[data-key]').length, 1, `${agent}: the other task has a box`)
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), [], `${agent}: the other task's box is empty`)
+    await dom.redraw(both.model)
+    press(key)
+    assert.ok(typingBoxes(dom).some(one => one.value === 'For the first AI'), `${agent}: the words are back with their task`)
+  }
+})
+
+test('a message that failed for one of two tasks with one title never offers the words sent to the other (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const [first, second] = [0, 1].toSorted((a, b) => both.keyOf(a).length - both.keyOf(b).length)
+  const only = await twinRows(second)
+  const key = both.keyOf(first)
+  const receipt = { id: 'synthetic-message', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } }
+  const connected = (model, more) => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(row => ({ ...row, send: 'connected', delivery: { id: `connection-${row.owner}`, turn: 'synthetic-turn', agent: 'gemini' }, ...more })) })) })
+  const buttonsOf = dom => pressWalk(rowWithKey(dom, key)).filter(node => node.tag === 'button').map(node => node.textContent)
+  const dom = await pageDom(both.html, connected(both.model), { width: 800, post: async () => ({ ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) }) })
+  rowWithKey(dom, key).querySelectorAll('button')[0].click()
+  const box = rowWithKey(dom, key).querySelectorAll('textarea[data-key]')[0]
+  box.value = 'For the first AI'
+  box.events.input()
+  pressWalk(rowWithKey(dom, key)).find(node => node.tag === 'button' && node.className === 'primary').click()
+  await dom.settle()
+  await dom.redraw(connected(both.model, { receipt }))
+  assert.ok([EN.serveRetry, EN.serveCopyMessage].every(label => buttonsOf(dom).includes(label)), `the first offers its own words: ${buttonsOf(dom)}`)
+  await dom.redraw(connected(only.model, { receipt }))
+  if (!hasOpenClass(rowWithKey(dom, key))) rowWithKey(dom, key).querySelectorAll('button')[0].click()
+  assert.ok(pressWalk(rowWithKey(dom, key)).some(node => node.textContent === receipt.shown.line), 'the other shows that its message failed')
+  assert.deepEqual(buttonsOf(dom).filter(label => [EN.serveRetry, EN.serveCopyMessage].includes(label)), [])
+})
+
+test('the line and the Undo of an archived task stand apart from the open task that took its title (#1418)', async () => {
+  const ended = async (...indexes) => {
+    const { board, model, html } = await groupedPage(indexes.map(index => groupedBlock(String(49940000 + index), 'claude', 'ended', 'alpha-demo', 'Shared title', [`- [x] Read the notes of AI ${index}`, `- [ ] Write the summary of AI ${index}`], 60 + index)).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const both = await ended(0, 1)
+  const withClass = (node, name) => pressWalk(node).filter(one => String(one.className ?? '').split(' ').includes(name))
+  const lines = node => withClass(node, 'press-result').map(one => one.textContent).filter(Boolean)
+  const lost = dom => withClass(dom.node('board'), 'lost').flatMap(lines)
+  const rows = dom => withClass(dom.node('board'), 'row')
+  const notes = { archive: 'Archived the first one.', undo: 'Put back the first one.' }
+  const dom = await pageDom(both.html, both.model, { width: 800, post: async ({ path }) => ({ ok: true, json: async () => path === '/api/undo' ? { ok: true, note: notes.undo } : { ok: true, note: notes.archive, canUndo: true, undoToken: 'synthetic-undo' } }) })
+  const shelf = dom.query('[data-shelf="stopped"]')[0]
+  if (shelf.getAttribute('aria-expanded') !== 'true') shelf.click()
+  await dom.settle()
+  const first = rows(dom).toSorted((a, b) => a.getAttribute('data-k').length - b.getAttribute('data-k').length)[0]
+  const key = first.getAttribute('data-k')
+  first.querySelectorAll('button')[0].click()
+  const other = pressWalk(first).some(node => String(node.textContent).includes('AI 0')) ? 1 : 0
+  const only = await ended(other)
+  rows(dom).find(one => one.getAttribute('data-k') === key).querySelectorAll('button').find(one => one.textContent === EN.serveArchive).click()
+  await dom.settle()
+  await dom.redraw(only.model)
+  await dom.redraw({ ...only.model, view: { ...only.model.view, now: only.model.view.now + 60_000 } })
+  const [left] = rows(dom)
+  assert.equal(left.getAttribute('data-k'), key, 'the other task has the key now')
+  left.querySelectorAll('button')[0].click()
+  assert.equal(hasOpenClass(rows(dom)[0]), true)
+  assert.deepEqual([lines(rows(dom)[0]), lost(dom)], [[], [notes.archive + EN.serveUndo]])
+  dom.allButtons().find(one => one.textContent === EN.serveUndo).click()
+  assert.deepEqual([lines(rows(dom)[0]), lost(dom)], [[], [EN.pressPending]])
+  await dom.settle()
+  assert.deepEqual([lines(rows(dom)[0]), lost(dom)], [[], [notes.undo]])
 })
 
 test('words whose send ends after their row got a new title are not back in its box (#2759)', async () => {

@@ -474,6 +474,28 @@ ${block('d0123456', 'codex', 'waiting', 'Await review', '- [?] Waiting for revie
   assert.equal(document.waiting[0]?.title, 'Await review')
 })
 
+test('a row says whose it is with one word, the same while it runs, stops and is done, on this computer and on the network page (#1418)', () => {
+  const s = STRINGS.en
+  const options = groupOptions(NOW)
+  // Codex ids made in one minute start alike.
+  const ids = ['d0123456', 'd0123457'].map((session, index) => ({ session, resume: `019b0000-0000-7000-8000-00000000000${index}` }))
+  const ownersOf = (agent, state, steps, isLan) => {
+    const source = `## synthetic-api\n${ids.map(({ session, resume }) => block(session, agent, state, 'Shared title', steps, NOW - MINUTE).replace(' -->', ` resume=${resume} -->`)).join('')}`
+    const model = serveModel(viewOf(source, s), [], s, new Set(), isLan, undefined, false, options)
+    const rows = [...model.groups.flatMap(group => group.rows), ...model.stopped, ...model.idle, ...model.finished]
+    const drawn = JSON.stringify(model)
+    if (isLan && agent === 'claude') for (const { session, resume } of ids) assert.ok(!drawn.includes(session) && !drawn.includes(resume), 'the network page is not given the session')
+    return rows.map(row => row.owner).toSorted()
+  }
+  for (const agent of ['claude', 'codex', 'hermes']) {
+    const seen = [['working', '- [x] Read\n- [~] Write'], ['ended', '- [x] Read\n- [ ] Write'], ['done', '- [x] Read\n- [x] Write']]
+      .flatMap(([state, steps]) => [false, true].map(isLan => ownersOf(agent, state, steps, isLan)))
+    assert.equal(new Set(seen[0]).size, 2, `${agent}: two rows, two words: ${seen[0]}`)
+    assert.ok(seen[0].every(Boolean))
+    for (const owners of seen) assert.deepEqual(owners, seen[0], agent)
+  }
+})
+
 test('a Codex approval step names its command on the computer, and the page on the local network gets the plain line (#1798)', () => {
   const cases = [
     { command: 'deploy --target synthetic-staging', description: 'Deploy the synthetic build', tails: [] },

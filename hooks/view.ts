@@ -321,7 +321,7 @@ export type View = {
   recent: DoneItem[]
   recentAsking?: TaskRow[]
   doneRows?: TaskRow[]
-  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
+  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string; block?: string }>
   // Each agent session whose block last said its turn was over (not at work, or its process found gone), Done or not, with that
   // time by the writer's own clock; none for a stamp ahead of the board's. The board refuses an answer queued before it, that
   // no turn took, as moved on (#2431, settleDone in hooks/messaging.ts).
@@ -560,7 +560,7 @@ export const resumeVia = (agent: string): string | null => RESUME_VIA.get(agent 
 // How another agent's session is named at a glance: the start of its own id, or for an id in
 // parts (Hermes Agent's date_time_code, OpenCode's ses_…) the start of its last part, since the
 // first part is the same for many sessions.
-export const sessionName = (id: string): string => {
+const sessionName = (id: string): string => {
   const last = id.slice(id.lastIndexOf('_') + 1)
   return shortId(last === '' ? id : last)
 }
@@ -1443,7 +1443,7 @@ export const buildView = (
             at: seen,
             agent: agentOf(task),
             ...(isManual ? { isOwn: true as const } : {}),
-            ...(task.auto === null ? {} : { sessionId: task.auto.resume ?? task.auto.session }),
+            ...(task.auto === null ? {} : { sessionId: task.auto.resume ?? task.auto.session, block: task.auto.session }),
             dir: effectiveDir,
             questions: isInactive ? unresolved : [],
           })
