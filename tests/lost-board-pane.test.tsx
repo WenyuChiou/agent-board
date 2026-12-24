@@ -96,6 +96,9 @@ test('a restore by the pane records when it happened and how old the copy was (#
   const said = JSON.parse(world.files.get(NOTE) ?? '{}') as { version?: number; at?: string; copyAt?: string }
   expect(said.version).toBe(1)
   expect(said.copyAt).toBe(new Date(copied).toISOString())
+  // Written first: whoever sees the board come back finds it.
+  const order = (world.written ?? []).filter(file => file === NOTE || file === FILE)
+  expect(order[0]).toBe(NOTE)
   expect(Number.isNaN(Date.parse(said.at ?? ''))).toBe(false)
 })
 
@@ -287,6 +290,38 @@ test('a copy that another program made meanwhile is not replaced by an older one
   expect(isMade).toBe(true)
   expect(world.files.get(COPY)).toContain('### Newer')
   expect(tempsOf(world)).toEqual([])
+})
+
+test('a copy that waits for an earlier one is as old as its text, so a newer one of another program stays (#2771)', async ($, on) => {
+  const world = worldOf(GOOD)
+  const clock = await open($, on, world)
+  let release!: () => void, reached!: () => void
+  const held = new Promise<void>(resolve => { release = resolve }), isHeld = new Promise<void>(resolve => { reached = resolve })
+  let isFirst = true
+  world.holdFlush = path => {
+    if (!isFirst || !isTemp(path)) return undefined
+    isFirst = false
+    reached()
+    return held
+  }
+  await pressTick($)
+  await isHeld
+  // The task is still open in the pane from the first tick.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  await ui.press({ key: 'Demo::Water the plants::tick' })
+  await ui.unmount()
+  expect(boardOf(world)).toContain('- [x] Ivy')
+  // The board's own script saves the board and makes a copy of it, while the flush of the first press is still on its way.
+  world.mtime += 1000
+  world.files.set(COPY, `${GOOD}\n### Newer\n- [ ] Task\n`)
+  world.mtimes = { ...world.mtimes, [COPY]: world.mtime }
+  world.mtime += 1000
+  release()
+  const flushes = (): number => (world.flushed ?? []).filter(one => isTemp(one.path)).length
+  for (let look = 0; look < 50 && (flushes() < 2 || tempsOf(world).length > 0); look += 1) await clock.advance(10)
+  expect(flushes()).toBe(2)
+  expect(tempsOf(world)).toEqual([])
+  expect(world.files.get(COPY)).toContain('### Newer')
 })
 
 test('a damaged board is not written over while its last good copy cannot be read (#2771)', async ($, on) => {

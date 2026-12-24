@@ -151,6 +151,8 @@ type World = {
   nodeExit?: number
   // Runs while the flush child runs: another session's write landing meanwhile (#2628).
   duringFlush?: (path: string) => void
+  // The flush child of this file ends only when this does (#2771).
+  holdFlush?: (path: string) => Promise<void> | undefined
   // Every flush the ledger writer asked for: the file and what it held when it was asked for (#2628).
   flushed?: Array<{ path: string; text: string | undefined }>
   // Paths that are a link or a folder, as the settings scripts see them (#1276).
@@ -386,6 +388,7 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       world.flushed?.push({ path: target, text: world.files.get(target) })
       const failed = (ledgerMove as Record<string, unknown>).FLUSH_FAILED
       world.duringFlush?.(target)
+      await world.holdFlush?.(target)
       // A child that started and did not finish is a rejected run with a timeout, as the --serve stand-in's; one that could not
       // be started at all is a rejected run too.
       if (world.isFlushHung?.(target) === true) return { deny: 'spawn node ETIMEDOUT' }
