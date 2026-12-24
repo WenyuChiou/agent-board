@@ -26,3 +26,27 @@ export const itemFault = item => 'the item route ' + (item ? 'answered HTTP ' + 
 // release script, which loses its own `globalThis.AGENT_BOARD` line the way tests/kit/home-0251.mjs reads it.
 export const isReleaseScript = (installed, release) =>
   installed.slice(installed.indexOf('\n') + 1) === (release.startsWith('globalThis.AGENT_BOARD') ? release.slice(release.indexOf('\n') + 1) : release)
+
+// A step the walk could not take. A person's sandbox may skip it; on CI a window always opens, so there a skipped step is a fault:
+// the walk knows a sandbox only by the board's own words, which a real fault in opening the page prints too (#2475).
+export const skipOrFail = (step, reason, env) => {
+  if (env.CI) throw new Error('skipped on CI, where every step runs: ' + reason)
+  return step.skip(reason)
+}
+
+// What an update printed before the board it opens: up to its question or, with none asked, up to the board's first line, which
+// starts with the board's name and two spaces. Without that line all of it counts, so a changed board cannot read as an update that printed nothing.
+export const updateText = (output, asked, boardName) => {
+  if (asked !== undefined) return output.slice(0, output.indexOf(asked) + asked.length)
+  const all = output.split('\n')
+  const at = all.findIndex(line => line.startsWith(boardName + '  '))
+  return at < 0 ? output : all.slice(0, at).map(line => line + '\n').join('')
+}
+
+// The account's own settings in an installed script's first line: the language and the progress file.
+export const scriptSettings = script => {
+  const [, json] = /^globalThis\.AGENT_BOARD = (\{.*\})\r?$/.exec(script.split('\n', 1)[0]) ?? []
+  assert.ok(json, 'The installed script starts with its settings')
+  const { lang, path } = JSON.parse(json)
+  return { lang, path }
+}
