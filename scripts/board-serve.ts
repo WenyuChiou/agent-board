@@ -1431,7 +1431,7 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan), hasLostMessages: messaging.hasLostMessages(now) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
@@ -1492,7 +1492,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan), hasLostMessages: messaging.hasLostMessages(now) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, cardMessages(state, isLan), o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
