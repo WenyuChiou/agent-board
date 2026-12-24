@@ -21746,6 +21746,11 @@ const openCode2795 = (f, id) => (state, name, env, extra = []) => {
   const ran = f.command(['--agent-status', '--agent', 'opencode', '--state', state, ...extra], { session_id: id, hook_event_name: name, prompt: 'Synthetic prompt' }, env)
   assert.equal(ran.status, 0, ran.stderr)
 }
+// The end of an OpenCode session, as a hook leaves it when the board was busy.
+const queueEnded2795 = (f, id, at) => f.save(join(f.root, 'pending', `${String(at).padStart(15, '0')}-synthetic.json`), JSON.stringify({
+  version: 1, mode: '--agent-status', progress: f.progress, agent: 'opencode', session: id, at, now: new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+  status: 'ended', isPrompt: false, isBoardPrompt: false, payload: { session_id: id },
+}))
 
 test('a Codex question asked after the clock was set back reaches Needs you, and later events keep their order', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -21819,12 +21824,9 @@ test('a status saved ahead of the clock does not keep the session from its next 
   assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
   const ahead = clockAhead2795(HOURS_2795)
   for (const [id, env] of [['synthetic-clock-record-ahead', ahead], ['synthetic-clock-record-now', {}]]) {
-    const status = openCode2795(f, id), at = Date.now() + HOURS_2795 + 60000
+    const status = openCode2795(f, id)
     status('working', 'UserPromptSubmit', env)
-    f.save(join(f.root, 'pending', `${String(at).padStart(15, '0')}-synthetic.json`), JSON.stringify({
-      version: 1, mode: '--agent-status', progress: f.progress, agent: 'opencode', session: id, at, now: new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z'),
-      status: 'ended', isPrompt: false, isBoardPrompt: false, payload: { session_id: id },
-    }))
+    queueEnded2795(f, id, Date.now() + HOURS_2795 + 60000)
     // The newest word of the session is the saved one, whatever the clock says: it is applied.
     assert.equal(f.command(['--recover-hooks']).status, 0)
     assert.equal(recordOf2795(f, 'opencode', id).state, 'ended')
@@ -21835,6 +21837,28 @@ test('a status saved ahead of the clock does not keep the session from its next 
   }
   assert.deepEqual(readdirSync(join(f.root, 'pending')), [])
   assert.doesNotMatch(hookLog(f), /PENDING_DROPPED/)
+}))
+
+test('a status saved after the clock was set back is applied over a record ahead of it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'synthetic-clock-queued'
+  openCode2795(f, id)('working', 'UserPromptSubmit', clockAhead2795(HOURS_2795))
+  queueEnded2795(f, id, Date.now())
+  assert.equal(f.command(['--recover-hooks']).status, 0)
+  const record = recordOf2795(f, 'opencode', id)
+  assert.equal(record.state, 'ended')
+  isPresent2795(record, id)
+  assert.doesNotMatch(hookLog(f), /PENDING_DROPPED/)
+}))
+
+test('of two statuses ahead of the clock the later one stays', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'synthetic-clock-both'
+  openCode2795(f, id)('working', 'UserPromptSubmit', clockAhead2795(HOURS_2795))
+  queueEnded2795(f, id, Date.now() + HOURS_2795 - 60000)
+  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(recordOf2795(f, 'opencode', id).state, 'working')
+  assert.match(hookLog(f), /PENDING_DROPPED_OVERDUE/)
 }))
 
 test('a task confirmed done stays done at the next event, whether the clock was ahead before or at the press', () => fixture(f => {
