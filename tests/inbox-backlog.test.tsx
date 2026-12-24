@@ -118,6 +118,20 @@ test('a held prompt two days old does not make its row look new', { timeoutMs: 3
   expect(world.asked).toEqual([])
 })
 
+test('a prompt of another AI that changes the board makes the last good copy too (#2771)', { timeoutMs: 30_000 }, async ($, on) => {
+  const source = AT - 60_000
+  const session = 'prompt-work'
+  const id = blockId('codex', session)
+  const mirror = { ...applyDigest(emptyMirror(id, session, source - 1000, `/work/${session}`, 'codex'), { title: 'Backlog work', context: '', done: '', next: 'Check the errors', ask: 'Database', why: 'Use staging?' }, source - 1000), resume: session, turnOrder: (source - 1000) * 2 }
+  const world = makeWorld([[FILE, upsertAutoBlock('# Progress\n', mirror, ZH_TW)], [`${INBOX}/codex-prompt-${source}-1.json`, JSON.stringify({ session_id: session })]])
+  world.store![`agent:${id}`] = mirror
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5000)
+  expect(world.files.get(FILE)).toContain('state=working')
+  expect(world.files.get(`${FILE}.last-good`)).toBe(world.files.get(FILE))
+})
+
 test('a file waiting in this session\'s queue is not taken again, and no try is used up before the model sees it', { timeoutMs: 30_000 }, async ($, on) => {
   const world = backlog(2)
   let reached!: () => void, release!: () => void

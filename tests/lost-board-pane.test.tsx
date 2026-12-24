@@ -1,6 +1,8 @@
 import { sha256 } from '../hooks/sha256'
 import { localStamp } from '../hooks/journal'
+import { parseProgress } from '../hooks/parse'
 import { EN } from '../hooks/strings-en'
+import { seenJson, seenPath, withSeen } from '../hooks/view'
 import { ARCHIVE, FILE, PANE, PROPS, QUESTIONS, engineBeneath, expect, start, test, type Engine, type On, type World } from './pane-helpers'
 
 // A hard stop of the computer can leave progress.md full of zero bytes (#2771). The board's own script keeps one last good
@@ -101,7 +103,8 @@ const healthLine = async ($: Engine, line: string): Promise<boolean> => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
     if (await ui.find({ type: 'Button', key: 'section::health' }) === undefined) return false
-    await ui.press({ key: 'section::health' })
+    // The fold keeps the state of the last look, so it is pressed only while it is closed.
+    if (await ui.find({ type: 'Text', text: line }) === undefined) await ui.press({ key: 'section::health' })
     return await ui.find({ type: 'Text', text: line }) !== undefined
   } finally { await ui.unmount() }
 }
@@ -126,6 +129,21 @@ test('the pane says nothing more about a board that was put back a day ago (#277
   world.mtime += 1
   await clock.advance(2100)
   expect(await healthLine($, line)).toBe(false)
+})
+
+test('the pane keeps saying so for as long as the board on disk is still damaged (#2771)', async ($, on) => {
+  const world = worldOf(GOOD)
+  world.clockOffset = 0
+  const clock = await open($, on, world)
+  world.files.set(FILE, ZEROS)
+  world.mtime += 1
+  await clock.advance(2100)
+  expect(await healthLine($, EN.boardRestored(localStamp(NOW)))).toBe(true)
+  // Nothing wrote the board for more than a day, so it was not put back yet.
+  world.clockOffset = 25 * 3_600_000
+  await clock.advance(30_000)
+  expect(await healthLine($, EN.boardRestored(localStamp(NOW)))).toBe(true)
+  expect(boardOf(world)).toBe(ZEROS)
 })
 
 test('the pane says that tasks may be missing when a damaged board had no copy (#2771)', async ($, on) => {
@@ -179,6 +197,20 @@ test('a press in the pane makes the copy again at once (#2771)', async ($, on) =
   world.mtimes = { ...world.mtimes, [COPY]: NOW - 60_000 }
   await pressTick($)
   expect(boardOf(world)).toContain('- [x] Fern')
+  expect(world.files.get(COPY)).toBe(boardOf(world))
+})
+
+test('Clean up in the pane makes the copy again at once, so its tasks do not come back (#2771)', async ($, on) => {
+  const board = GOOD.replace('- [ ] Fern\n- [ ] Ivy\n', '- [x] Fern\n- [x] Ivy\n')
+  const world = worldOf(board)
+  // Done for four days, so the pane offers to put it away.
+  world.files.set(seenPath(FILE), seenJson(withSeen({}, parseProgress(board), NOW - 4 * 86_400_000, {}, false, true)))
+  await open($, on, world)
+  world.mtimes = { ...world.mtimes, [COPY]: NOW - 60_000 }
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  await ui.press({ key: 'clean' })
+  await ui.unmount()
+  expect(boardOf(world)).not.toContain('Water the plants')
   expect(world.files.get(COPY)).toBe(boardOf(world))
 })
 
