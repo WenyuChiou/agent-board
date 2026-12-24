@@ -6,7 +6,7 @@ export class BoardPage {
 
   async open(url) {
     await this.page.goto(url)
-    // The heading is in the header on a phone and in the sidebar's place from the rail up, where the header is hidden.
+    // The heading is the board's icon in the top bar.
     await this.page.getByRole('heading', { name: 'Agent Board', level: 1, includeHidden: true }).waitFor({ state: 'attached' })
     await this.page.locator('#board > *').first().waitFor()
   }

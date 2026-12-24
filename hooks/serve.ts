@@ -2478,6 +2478,7 @@ const PAGE_SCRIPT = String.raw`
         add(movedMain, area, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(text); }, '', true, true)));
       });
     }
+    stopTopBar();
     clearClosedDetail();
     // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
     // A browser that refuses (a tab with history, Firefox) leaves the line above.
@@ -2498,7 +2499,12 @@ const PAGE_SCRIPT = String.raw`
     var lostMain = document.querySelector('main');
     lostMain.textContent = '';
     add(lostMain, el('p', '', w('serveSessionLost')));
+    stopTopBar();
     clearClosedDetail();
+  }
+  // A page that has stopped has nothing to search and no setting it can change, so the two leave the top bar.
+  function stopTopBar() {
+    ['search-wrap', 'search-retry', 'settings-toggle'].forEach(function (id) { document.getElementById(id).hidden = true; });
   }
   function clearClosedDetail() {
     // The wide-window detail panel sits outside main, with the reply controls of the row it shows: it
@@ -6009,6 +6015,7 @@ const PAGE_SCRIPT = String.raw`
       var main = document.querySelector('main');
       main.textContent = '';
       add(main, el('p', '', w('serveClosed')));
+      stopTopBar();
       // The panel beside main stays: it may hold an answer that was typed and not sent (#2705).
       if (!settings.hidden) closeSettings();
     };

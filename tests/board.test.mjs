@@ -4307,7 +4307,7 @@ const pageLostResults = (dom, label) => {
 
 // The light in the logo is the board's status (#1262): the page sets one of four classes on the name and on each icon.
 const LIGHT_CLASSES = ['is-idle', 'is-working', 'is-waiting', 'is-offline']
-const lightsOf = dom => dom.query('.ab-logo,.ab-icon').map(node => String(node.getAttribute('class')).split(' ').filter(name => LIGHT_CLASSES.includes(name)).join(' '))
+const lightsOf = dom => dom.query('.ab-icon').map(node => String(node.getAttribute('class')).split(' ').filter(name => LIGHT_CLASSES.includes(name)).join(' '))
 const lightHtml = () => run('en', ['--chat'], {}, FILE, `${BOARD_SCRIPT}\nprocess.stdout.write(servePage(STRINGS.en, 'synthetic'))\n`)
 const quietBoard = { asks: [], groups: [], hidden: [], idle: [], stopped: [], turns: [], recent: [] }
 const askedBoard = { ...quietBoard, asks: [{ key: 'ask-demo', task: 'Question card', project: 'Demo', text: 'Ship it, OK?', kind: 'confirm', chip: 'Confirm', answers: ['Yes', 'No'], canTick: true, canHide: true, command: 'echo demo', reopen: 'claude --resume synthetic-session', send: 'copy', fp: 'first' }] }
@@ -4326,27 +4326,27 @@ test('the logo and the icons carry the board’s state as a class: idle, working
   let isDown = false
   const dom = await pageDom(html, quietBoard, { getBoard: polling(() => current, () => isDown) })
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-idle', 'is-idle', 'is-idle'], 'the name in the sidebar, the icon in the rail and the name in the narrow header: a quiet, connected board is idle')
+  assert.deepEqual(lightsOf(dom), ['is-idle'], 'the icon in the top bar: a quiet, connected board is idle')
   for (const [name, model, expected] of [['an agent is busy', busyBoard, 'is-working'], ['something needs the person', askedBoard, 'is-waiting'], ['the board is quiet again', quietBoard, 'is-idle']]) {
     current = model
     await dom.redraw(model)
     await dom.settle()
-    assert.deepEqual(lightsOf(dom), [expected, expected, expected], name)
+    assert.deepEqual(lightsOf(dom), [expected], name)
   }
   // Something that needs the person outranks work in progress.
   current = { ...busyBoard, view: { ...busyBoard.view, needs: { ...busyBoard.view.needs, n: 1 } } }
   await dom.redraw(current)
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-waiting', 'is-waiting', 'is-waiting'], 'a question outranks the work')
+  assert.deepEqual(lightsOf(dom), ['is-waiting'], 'a question outranks the work')
   isDown = true
   await dom.redraw(current)
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-offline', 'is-offline', 'is-offline'], 'the page lost the board')
+  assert.deepEqual(lightsOf(dom), ['is-offline'], 'the page lost the board')
   isDown = false
   current = quietBoard
   await dom.redraw(quietBoard)
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-idle', 'is-idle', 'is-idle'], 'the board is back')
+  assert.deepEqual(lightsOf(dom), ['is-idle'], 'the board is back')
   assert.ok(dom.query('.ab-icon').every(node => String(node.getAttribute('class')).split(' ').includes('ab-icon')), 'the picture keeps its own class while the state changes')
 })
 
@@ -4374,12 +4374,12 @@ test('a page that stops, because a newer page took over or the board closed, gre
   const calm = /<link rel="icon"[^>]*\bhref="([^"]+)"/.exec(html)?.[1]
   assert.ok(calm, 'the page names a calm tab icon')
   const tab = dom => dom.query('link[rel="icon"]')[0].getAttribute('href')
-  const offline = ['is-offline', 'is-offline', 'is-offline']
+  const offline = ['is-offline']
   // A newer page takes over while a question waits: this one stops asking.
   let isMoved = false
   const moved = await pageDom(html, askedBoard, { getBoard: async () => ({ ok: true, json: async () => (isMoved ? { moved: true } : { model: askedBoard, now: 1 }) }) })
   await moved.settle()
-  assert.deepEqual(lightsOf(moved), ['is-waiting', 'is-waiting', 'is-waiting'], 'the question waits')
+  assert.deepEqual(lightsOf(moved), ['is-waiting'], 'the question waits')
   assert.notEqual(tab(moved), calm, 'the tab is amber while the question waits')
   isMoved = true
   await moved.redraw(askedBoard)
@@ -4393,6 +4393,7 @@ test('a page that stops, because a newer page took over or the board closed, gre
   closed.node('close').click()
   await closed.flush(); await closed.flush()
   assert.deepEqual(lightsOf(closed), offline, 'the closed board shows no live status')
+  assert.deepEqual([closed.node('search-wrap').hidden, closed.node('settings-toggle').hidden], [true, true], 'and offers no search or Settings')
   assert.equal(tab(closed), calm, 'the closed board’s tab is calm')
 })
 
@@ -5794,7 +5795,7 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   await dom.flush()
   releaseStale({ ok: true, json: async () => ({ moved: true }) })
   await dom.settle()
-  assert.equal(dom.node('side').hidden, false)
+  assert.equal(dom.node('search-wrap').hidden, false)
   assert.equal(dom.sent.some(s => s.path === '/api/approvals/restore'), false)
   assert.ok(polls.length > before)
   for (const poll of polls.slice(before)) {
@@ -5805,7 +5806,7 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   // A moved reply for the restored page id itself closes it.
   moveRestored = true
   await dom.redraw({ asks: [], groups: [], hidden: [], idle: [], stopped: [], turns: [], recent: [] })
-  assert.equal(dom.node('side').hidden, true)
+  assert.deepEqual([dom.node('search-wrap').hidden, dom.node('settings-toggle').hidden], [true, true], 'a stopped page offers no search and no Settings')
 })
 
 test('a late failure of a poll sent under an earlier page id does not mark a persisted pageshow page offline (#1475)', async () => {
@@ -5856,7 +5857,7 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   failRestored = true
   await dom.redraw(emptyModel)
   assert.equal(dom.node('offline').textContent, JSON.parse(dom.node('words').textContent).serveOffline)
-  assert.deepEqual(lightsOf(dom), ['is-offline', 'is-offline', 'is-offline'])
+  assert.deepEqual(lightsOf(dom), ['is-offline'])
 })
 
 test('a page the board says was replaced stops asking and shows one line (#265)', async () => {
