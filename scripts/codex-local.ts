@@ -1482,7 +1482,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // (#2795): those times become the second before the event, so it is applied and stamped as any other.
       const settled = <T extends Kept | null>(record: T): T => {
         const isAhead = (time: unknown): boolean => Number(typeof time === 'string' ? Date.parse(time) : time) > observedAt
-        if (record === null || sourceAt > observedAt || ![record.updated, record.appliedAt, record.replied, record.reportedAt].some(isAhead)) return record
+        if (record === null || ![record.updated, record.appliedAt, record.replied, record.reportedAt].some(isAhead)) return record
         const before = Math.floor(Math.min(sourceAt, displayAt) / 1000 - 1) * 1000, stamp = new Date(before).toISOString()
         return { ...record, updated: isAhead(record.updated) ? stamp : record.updated,
           ...(isAhead(record.appliedAt) ? { appliedAt: before } : {}), ...(isAhead(record.replied) ? { replied: stamp } : {}), ...(isAhead(record.reportedAt) ? { reportedAt: before } : {}) }
@@ -1739,7 +1739,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const saved = readLocal(join(root, 'sessions', `${hash(`${entry.agent}:${entry.session}`)}.json`))
       if (saved === null) return false
       const record = object(JSON.parse(saved))
-      return isEarlier(entry.at ?? Date.parse(entry.now), typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)), Date.now())
+      const at = entry.at ?? Date.parse(entry.now), now = Date.now()
+      // A Codex event ahead of the clock goes on to its own check in apply, which refuses it by name.
+      return !(entry.mode === '--codex-event' && at > now) && isEarlier(at, typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)), now)
     }
     // Only hooks have the 2.4 s cap to stay within their 3 s timeout. A Codex Stop that may hold the app wait has 610 s, and
     // finding the app can take 8 s of it (#1840): capped, it would queue its question and the page would have no card to answer.
