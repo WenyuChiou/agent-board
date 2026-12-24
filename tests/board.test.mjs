@@ -6457,7 +6457,7 @@ const reloadedQuestion = async run => {
 test('words typed and not sent are in their box after the page loads again, and the tab holds them only while it is away (#2782)', async () => {
   await reloadedQuestion(async (html, model) => {
     const sessionStore = new Map()
-    const dom = await pageDom(html, model, { sessionStore })
+    const dom = await pageDom(html, model, { sessionStore, width: 800 })
     dom.boxes()[0].value = 'half typed'
     dom.boxes()[0].events.input()
     assert.equal(sessionStore.has(LEFT), false, 'nothing is held while the page is in sight')
@@ -6526,7 +6526,7 @@ test('the reason typed for Deny is not held for the next page, which has no appr
   const { servePage } = await sourceBoard()
   const card = { id: 'synthetic-2782', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
   const sessionStore = new Map()
-  const dom = await pageDom(servePage(EN, 'synthetic'), redesignModel(), { sessionStore, currentBoard: () => ({ approvals: { cards: [card] } }) })
+  const dom = await pageDom(servePage(EN, 'synthetic'), redesignModel(), { sessionStore, width: 800, currentBoard: () => ({ approvals: { cards: [card] } }) })
   pressWalk(dom.node('board')).find(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy).click()
   const reason = pressWalk(dom.node('board')).find(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
   reason.value = 'Synthetic reason'
