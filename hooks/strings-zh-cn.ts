@@ -887,7 +887,7 @@ export const ZH_CN: Strings = {
       case 'INVALID_STATE': return '汇报的 state 必须是 working、waiting、done 或 ended；这次没有改动任何内容。'
       case 'INVALID_STEPS': return '汇报需要一份 steps 清单，每一步写成“- [ ] 步骤”；这次没有改动任何内容。'
       case 'UNFINISHED_STEPS': return 'state 是 done 的汇报，步骤只能标成 [x] 或 [-]；这次没有改动任何内容。'
-      case 'INVALID_TEXT': return '汇报的 title 和 project 必须是 1 到 500 个字符的文字；这次没有改动任何内容。'
+      case 'INVALID_TEXT': return '汇报里的 title、project 和其他文字都必须是 1 到 500 个字符的文字；这次没有改动任何内容。'
       case 'UNSUPPORTED_AGENT': return '--agent 后面的名称不是看板认识的 AI；这次没有改动任何内容。'
       default: return ''
     }

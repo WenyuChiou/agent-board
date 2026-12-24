@@ -933,7 +933,7 @@ export const ZH_TW = {
       case 'INVALID_STATE': return '回報的 state 必須是 working、waiting、done 或 ended；這次沒有改動任何內容。'
       case 'INVALID_STEPS': return '回報需要一份 steps 清單，每一步寫成「- [ ] 步驟」；這次沒有改動任何內容。'
       case 'UNFINISHED_STEPS': return 'state 是 done 的回報，步驟只能標成 [x] 或 [-]；這次沒有改動任何內容。'
-      case 'INVALID_TEXT': return '回報的 title 和 project 必須是 1 到 500 個字元的文字；這次沒有改動任何內容。'
+      case 'INVALID_TEXT': return '回報裡的 title、project 和其他文字都必須是 1 到 500 個字元的文字；這次沒有改動任何內容。'
       case 'UNSUPPORTED_AGENT': return '--agent 後面的名稱不是看板認得的 AI；這次沒有改動任何內容。'
       default: return ''
     }

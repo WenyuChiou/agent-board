@@ -8788,7 +8788,7 @@ test('a report refused for its own input says what is wrong in plain words, and 
       ['plain words', 'INVALID_JSON'], ['{"title":', 'INVALID_JSON'], ['', 'INVALID_JSON'], ['[]', 'INVALID_JSON_OBJECT'],
       [JSON.stringify({ ...good, state: undefined }), 'INVALID_STATE'], [JSON.stringify({ ...good, steps: 'First' }), 'INVALID_STEPS'],
       [JSON.stringify({ ...good, state: 'done' }), 'UNFINISHED_STEPS'], [JSON.stringify({ ...good, title: 'x'.repeat(501) }), 'INVALID_TEXT'],
-      [JSON.stringify(good), 'UNSUPPORTED_AGENT'],
+      [JSON.stringify({ ...good, context: 'x'.repeat(501) }), 'INVALID_TEXT'], [JSON.stringify(good), 'UNSUPPORTED_AGENT'],
     ]) {
       const refused = typed(text, '--lang', lang, ...(reason === 'UNSUPPORTED_AGENT' ? ['--agent', 'nobody'] : []))
       assert.equal(refused.status, 1, `${lang} ${reason}`)

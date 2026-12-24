@@ -894,7 +894,7 @@ export const EN: Strings = {
       case 'INVALID_STATE': return 'The report\'s state must be "working", "waiting", "done" or "ended"; nothing was changed.'
       case 'INVALID_STEPS': return 'The report needs a list of steps, each written as "- [ ] step"; nothing was changed.'
       case 'UNFINISHED_STEPS': return 'A report with the state "done" can only have steps marked [x] or [-]; nothing was changed.'
-      case 'INVALID_TEXT': return 'The report\'s title and project must be text of 1 to 500 characters; nothing was changed.'
+      case 'INVALID_TEXT': return 'The title, the project and any other text in the report must be 1 to 500 characters; nothing was changed.'
       case 'UNSUPPORTED_AGENT': return 'The name after --agent is not an AI the board knows; nothing was changed.'
       default: return ''
     }
