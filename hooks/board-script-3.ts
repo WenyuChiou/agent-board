@@ -4330,6 +4330,7 @@ export const LINES = [
 ".fold{display:grid;grid-template-rows:0fr;transition:grid-template-rows var(--dur-layout) var(--ease-out)}",
 ".fold>.fold-in{min-height:0;overflow:hidden}",
 ".open>.fold,.open>.fx>.fx-in>.fold,.card.open>.c-body>.fold{grid-template-rows:1fr}",
+".fx:not(.gone)>.fx-in,.open>.fold>.fold-in,.open>.fx>.fx-in>.fold>.fold-in,.card.open>.c-body>.fold>.fold-in{overflow:clip;overflow-clip-margin:4px}",
 "@keyframes glow{from{background:var(--current)}to{background:transparent}}",
 "@keyframes dot{0%,100%{opacity:.25}50%{opacity:1}}",
 "@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}.dots i{opacity:.7}}",
