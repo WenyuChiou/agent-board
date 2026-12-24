@@ -2458,27 +2458,31 @@ const PAGE_SCRIPT = String.raw`
     });
     return found;
   }
+  // A page that has stopped shows one sentence, and under it the words that may be only in this page, each with a button
+  // that copies it.
+  function lastWords(sentence, unsent) {
+    var main = document.querySelector('main');
+    main.textContent = '';
+    add(main, el('p', '', sentence));
+    if (!unsent.length) return;
+    // The note line says whether a copy worked.
+    note.textContent = '';
+    note.className = '';
+    add(main, el('p', '', w('serveMovedUnsent')), note);
+    unsent.forEach(function (text) {
+      var area = el('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      add(main, area, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(text); }, '', true, true)));
+    });
+  }
   function showMoved(isSuperseded) {
     var unsent = unsentWords();
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
     paintLight();
-    var movedMain = document.querySelector('main');
-    movedMain.textContent = '';
-    add(movedMain, el('p', '', w('serveMoved')));
-    if (unsent.length) {
-      // The note line says whether a copy worked.
-      note.textContent = '';
-      note.className = '';
-      add(movedMain, el('p', '', w('serveMovedUnsent')), note);
-      unsent.forEach(function (text) {
-        var area = el('textarea');
-        area.value = text;
-        area.setAttribute('readonly', '');
-        add(movedMain, area, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(text); }, '', true, true)));
-      });
-    }
+    lastWords(w('serveMoved'), unsent);
     stopTopBar();
     clearClosedDetail();
     // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
@@ -2492,14 +2496,14 @@ const PAGE_SCRIPT = String.raw`
     showSessionLost();
   }
   function showSessionLost() {
+    var unsent = unsentWords();
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
     paintLight();
     offline.textContent = '';
-    var lostMain = document.querySelector('main');
-    lostMain.textContent = '';
-    add(lostMain, el('p', '', w('serveSessionLost')));
+    // A board that started again on the same port, or a session pushed out, ends the page while the person writes (#2759).
+    lastWords(w('serveSessionLost'), unsent);
     stopTopBar();
     clearClosedDetail();
   }
@@ -2952,9 +2956,10 @@ const PAGE_SCRIPT = String.raw`
           var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go);
           return sent.then(function (ok) {
             if (ok) {
+              var heldAt = draftNow(draftKey);
               // Only a send that went counts as sending the words again (#2484).
-              if (!draftPressed[draftKey] || draftPressed[draftKey].at < pressedAt) draftPressed[draftKey] = { at: pressedAt, text: text };
-              clearDraft(draftKey, text, pressedAt);
+              if (!draftPressed[heldAt] || draftPressed[heldAt].at < pressedAt) draftPressed[heldAt] = { at: pressedAt, text: text };
+              clearDraft(heldAt, text, pressedAt);
               if (done) done(text);
             }
             return ok;
@@ -4770,6 +4775,81 @@ const PAGE_SCRIPT = String.raw`
     var one = source(ref);
     return String(one.sessionId || one.session || '');
   }
+  // A report that gives a task a new title gives its row a new key, and what the person has on a row is kept by its key: the
+  // open row, the open panel and the words half typed. They go along to the one new row or card of the same session, so the
+  // box being typed in stays (#2759). A task that finished is not followed: its Done row is a row of its own.
+  function heldRefs() {
+    var view = pg.model && pg.model.view;
+    if (!view) return [];
+    return everyRef(view).filter(function (ref) {
+      return sessionOf(ref) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
+    }).map(function (ref) { return Object.assign(refFacts(ref), { ref: ref }); });
+  }
+  function everyRef(view) {
+    var seen = Object.create(null);
+    return view.needs.cards.concat(view.needs.waitingOthers || [], view.working, view.all.open, view.all.stopped, view.needs.older || []).filter(function (ref) {
+      if (seen[ref.key]) return false;
+      seen[ref.key] = true;
+      return true;
+    });
+  }
+  function refFacts(ref) {
+    var one = source(ref);
+    return {
+      key: ref.key,
+      sourceKey: one.key || ref.key,
+      draftSession: String(one.session || ''),
+      // The same work under another title: its session, and for a question its words.
+      same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
+    };
+  }
+  var OPEN_PARTS = ['', 'card:', 'context:', 'done:', 'more:steps:', 'note:', 'ctask:'];
+  var movedDrafts = Object.create(null);
+  // Where a draft is kept now: a send that was on its way when its row got a new title still finds the words it took.
+  function draftNow(draftKey) {
+    while (movedDrafts[draftKey]) draftKey = movedDrafts[draftKey];
+    return draftKey;
+  }
+  function followNewTitles(held, known, view) {
+    var renamed = Object.create(null);
+    if (!held.length) return renamed;
+    var facts = everyRef(view).map(refFacts);
+    var moves = [];
+    held.forEach(function (old) {
+      if (facts.some(function (one) { return one.key === old.key && one.same === old.same; })) return;
+      var next = facts.filter(function (one) { return one.same === old.same && !known[one.key + '\u0001' + one.same]; });
+      if (next.length !== 1) return;
+      renamed[old.key] = next[0].key;
+      moves.push([old, next[0]]);
+    });
+    // All are taken out before any is put back: a title two rows share can hand one row the key the other had.
+    var put = [];
+    var take = function (from, key, to) {
+      if (!Object.prototype.hasOwnProperty.call(from, key)) return;
+      var value = from[key];
+      delete from[key];
+      put.push(function () { from[to] = value; });
+    };
+    moves.forEach(function (move) {
+      var old = move[0];
+      var next = move[1];
+      [[old.key, next.key]].concat(old.sourceKey === old.key ? [] : [[old.sourceKey, next.sourceKey]]).forEach(function (pair) {
+        OPEN_PARTS.forEach(function (part) { take(opened, part + pair[0], part + pair[1]); });
+        Object.keys(pg.drafts).forEach(function (held) {
+          var parts = held.split('\u0001');
+          if (parts[0] !== pair[0] || parts[1] !== old.draftSession) return;
+          var to = [pair[1], parts[1], parts[2]].join('\u0001');
+          [pg.drafts, draftTyped, draftPressed].forEach(function (from) { take(from, held, to); });
+          put.push(function () { delete movedDrafts[to]; movedDrafts[held] = to; });
+        });
+        if (railTransferredKey === pair[0] || railTransferredKey === 'card:' + pair[0]) railTransferredKey = railTransferredKey.slice(0, -pair[0].length) + pair[1];
+      });
+      take(cardState, old.sourceKey, next.sourceKey);
+    });
+    put.forEach(function (one) { one(); });
+    if (renamed[selectedKey]) selectedKey = renamed[selectedKey];
+    return renamed;
+  }
   function settle(name, refs) {
     var before = pg.order[name] || [];
     var sessions = pg.orderSessions[name] || {};
@@ -5483,6 +5563,9 @@ const PAGE_SCRIPT = String.raw`
       caret = [railDraftFocus.start, railDraftFocus.end];
       railDraftFocus = null;
     }
+    var held = heldRefs();
+    var known = Object.create(null);
+    if (held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;
     latest = model;
     if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
@@ -5501,6 +5584,10 @@ const PAGE_SCRIPT = String.raw`
         if (opened['shelf:' + name]) loadShelf(name, false);
       }
     });
+    var renamed = followNewTitles(held, known, view);
+    if (focused) focused = draftNow(focused);
+    if (railDraftFocus) railDraftFocus.key = draftNow(railDraftFocus.key);
+    if (boardTriggerFocus && renamed[boardTriggerFocus.key]) boardTriggerFocus.key = renamed[boardTriggerFocus.key];
     searchShelves(false);
     showSearchFailed(searchFailed);
     contextsDrawn = contextsLoaded;
@@ -5523,6 +5610,8 @@ const PAGE_SCRIPT = String.raw`
     var priorCards = pg.cardNodes;
     var priorOrder = pg.order.cards || [];
     var priorRows = pg.rowKeys;
+    // The same row under its new title did not arrive and did not leave, so neither is played.
+    Object.keys(renamed).forEach(function (key) { if (priorRows[key]) priorRows[renamed[key]] = true; });
     pg.lis = [];
     pg.groups = [];
     pg.sections = [];
@@ -5610,7 +5699,7 @@ const PAGE_SCRIPT = String.raw`
       // A card that left the sheet folds away where it was; its task arrives lit in Working now.
       priorOrder.forEach(function (key, index) {
         var node = priorCards[key];
-        if (!node || pg.cardNodes[key] || !pg.cardList || view.needs.cards.some(function (ref) { return ref.key === key; }) || hasClass(node.firstChild, 'gone')) return;
+        if (!node || renamed[key] || pg.cardNodes[key] || !pg.cardList || view.needs.cards.some(function (ref) { return ref.key === key; }) || hasClass(node.firstChild, 'gone')) return;
         pg.cardList.insertBefore(node, pg.cardList.childNodes[index] || null);
         node.firstChild.offsetHeight;
         reveal(node.firstChild, false, function () { node.remove(); });

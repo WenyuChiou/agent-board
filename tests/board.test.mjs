@@ -15135,6 +15135,95 @@ test('while a running row is open, a report that renames another row leaves ever
   } finally { await first.board.close(); await second.board.close() }
 })
 
+// The box a person types in, wherever the open row shows: in the row (800 px) or in the panel beside the list (1600 px).
+const typingBoxes = (dom, part = 'working-now') => [dom.node(part), dom.node('detail-rail')].filter(Boolean)
+  .flatMap(node => node.querySelectorAll('textarea[data-key]')).filter(box => String(box.value).trim() !== '')
+
+const hasOpenClass = row => String(row.className ?? '').split(' ').includes('open')
+
+test('a report that gives the open row a new title keeps it open, with the words half typed in it (#2759)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  const second = await groupedPage(tenRunning({ 1: running(1, 'alpha-demo', 0, 'Zzz renamed sample run') }).join('\n'))
+  try {
+    for (const width of [800, 1600]) {
+      const dom = await pageDom(first.html, first.model, { width })
+      const row = title => rowsIn(dom.node('working-now')).find(one => titleIn(one) === title)
+      row('Sample run 1').querySelectorAll('button')[0].click()
+      const box = [dom.node('working-now'), dom.node('detail-rail')].flatMap(node => node.querySelectorAll('textarea[data-key]'))[0]
+      assert.ok(box, `${width}: an open row has a box to type in`)
+      box.value = 'half typed'
+      box.events.input()
+      await dom.redraw(second.model)
+      assert.ok(row('Zzz renamed sample run'), `${width}: the row shows its new title`)
+      assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'], `${width}: the words are still in their box`)
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+test('a question on a task that gets a new title keeps the answer half typed under it, and the box keeps the keyboard (#2759)', async () => {
+  const renamed = groupedBlock('49940001', 'gemini', 'waiting', 'beta-demo', 'Zzz renamed question', ['- [?] Ship sample 1?'], 0)
+  const { board, model, html } = await groupedPage([asking(1, 3), asking(2, 4)].join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    const card = dom.node('needs').querySelectorAll('[data-ref-key]').find(node => pressWalk(node).some(one => one.className === 'q' && one.textContent === 'Ship sample 1?'))
+    const box = card.querySelectorAll('textarea[data-key]')[0]
+    box.value = 'half typed'
+    box.events.input()
+    box.focus()
+    writeFileSync(board.path, [renamed, asking(2, 4)].join('\n'))
+    await dom.redraw((await board.call('GET', '/api/board?group=agent')).json().model)
+    const now = typingBoxes(dom, 'needs')
+    assert.deepEqual(now.map(one => one.value), ['half typed'])
+    assert.notEqual(now[0], box, 'the card was drawn again')
+    assert.equal(dom.active(), now[0], 'the next letter goes into the same words')
+  } finally { await board.close() }
+})
+
+test('a new title that hands another row the first one\'s key opens only the renamed row, with its words (#2759)', async () => {
+  const twin = (index, title, minutes) => running(index, 'alpha-demo', minutes, title)
+  const first = await groupedPage([twin(0, 'Shared title', 1), twin(1, 'Shared title', 2)].join('\n'))
+  const second = await groupedPage([twin(0, 'Zzz renamed sample run', 0), twin(1, 'Shared title', 2)].join('\n'))
+  const sessionOfRow = (model, title) => model.groups.flatMap(group => group.rows).find(row => row.title === title).session
+  try {
+    const opened = first.model.groups.flatMap(group => group.rows).find(row => row.session === sessionOfRow(second.model, 'Zzz renamed sample run'))
+    const dom = await pageDom(first.html, first.model, { width: 800 })
+    const row = rowsIn(dom.node('working-now')).find(one => one.getAttribute('data-k') === opened.key)
+    row.querySelectorAll('button')[0].click()
+    const box = row.querySelectorAll('textarea[data-key]')[0]
+    box.value = 'half typed'
+    box.events.input()
+    await dom.redraw(second.model)
+    const open = rowsIn(dom.node('working-now')).filter(one => hasOpenClass(one)).map(titleIn)
+    assert.deepEqual(open, ['Zzz renamed sample run'])
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'])
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+test('words whose send ends after their row got a new title are not back in its box (#2759)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  const second = await groupedPage(tenRunning({ 1: running(1, 'alpha-demo', 0, 'Zzz renamed sample run') }).join('\n'))
+  // The made-up sessions have no connection, so one is given to the row that is renamed.
+  const connected = model => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(row => /^(?:Sample run 1|Zzz renamed sample run)$/.test(row.title)
+    ? { ...row, send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'codex' } } : row) })) })
+  try {
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(first.html, connected(first.model), { width: 800, post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } } })
+    const rowNamed = title => rowsIn(dom.node('working-now')).find(one => titleIn(one) === title)
+    rowNamed('Sample run 1').querySelectorAll('button')[0].click()
+    const box = rowNamed('Sample run 1').querySelectorAll('textarea[data-key]')[0]
+    box.value = 'sent words'
+    box.events.input()
+    pressWalk(rowNamed('Sample run 1')).find(node => node.tag === 'button' && node.className === 'primary').click()
+    await dom.flush()
+    await dom.redraw(connected(second.model))
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['sent words'], 'still there while the send is on its way')
+    answer()
+    await dom.settle()
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), [])
+  } finally { await first.board.close(); await second.board.close() }
+})
+
 test('while a running row is open, a new session takes its project\'s place at once, not the top (#2722)', async () => {
   const first = await groupedPage(tenRunning().join('\n'))
   const second = await groupedPage([...tenRunning(), running(10, 'beta-demo', 0)].join('\n'))
