@@ -1194,7 +1194,7 @@ test('a file written in English reads back: Context, due, and an English quick a
   const file = '## Job search\n### Google internship\n> Context: the recruiter asked for a portfolio link\n> due 10-18\n- [x] Update résumé\n- [?] Reference — waiting for Prof. Wang\n'
   const [task] = parseProgress(file)[0]?.tasks ?? []
   expect(task?.due).toBe('10-18')
-  const [row] = buildView(parseProgress(file), [], null, NOW, 0, {}, STRINGS.en).due
+  const [row] = buildView(parseProgress(file), [], null, new Date(2026, 9, 16, 12).getTime(), 0, {}, STRINGS.en).due
   expect(row).toMatchObject({ context: 'the recruiter asked for a portfolio link', due: { left: '2 days left' } })
   // `overdue 3-4` is not a due date; a year may use /.
   expect(parseProgress('### a\n> overdue 3-4\n- [ ] x\n')[0]?.tasks[0]?.due).toBe(null)
@@ -1759,7 +1759,7 @@ test('reminders: another session’s question once, and work due today or late o
 
 ## 求職
 ### Google 暑期實習
-> 截止 10-16
+> 截止 ${localDay(NOW).slice(5)}
 - [ ] 投遞
 
 ### 自己的事
