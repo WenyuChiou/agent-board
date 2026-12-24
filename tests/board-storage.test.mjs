@@ -735,7 +735,7 @@ test('a copy that waited for the disk does not take the place of a newer one fro
   const settled = async () => { for (let tries = 0; tries < 400 && readdirSync(dir).some(name => name.endsWith('.tmp')); tries += 1) await delay(10); assert.deepEqual(readdirSync(dir), ['progress.md.last-good']) }
   try {
     keepCopyLater(progress, Buffer.from('an older board\n'))
-    const until = Date.now() + 5
+    const until = Date.now() + 50
     while (Date.now() <= until);
     keepCopy(progress, Buffer.from('a newer board\n'))
     await delay(50)
