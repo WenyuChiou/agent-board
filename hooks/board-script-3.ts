@@ -6486,7 +6486,7 @@ export const LINES = [
 "  const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt);",
 "  const holder = one.status === \"queued\" && said?.state === \"queued\" && one.wake === undefined ? connections.find((c) => c.id === one.target && !c.contested && c.expires > now) : undefined;",
 "  const held = holder?.reason === undefined ? \"\" : holdText(holder.reason, s);",
-"  const shown = said !== null && held !== \"\" && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said;",
+"  const shown = said !== null && held !== \"\" && !routeLine.includes(held) ? { ...said, line: said.line === s.statusQueued(s.statusWhenNow) ? s.statusQueued(held) : `${said.line} · ${held}` } : said;",
 "  const ends = endOf(one, now, s, isSurfaceLost);",
 "  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...one.line === undefined ? {} : { line: one.line }, ...one.wake === undefined ? {} : { wake: one.wake }, ...one.hasAccepted === true ? { hasAccepted: true } : {}, ...one.awaitsAck === true ? { awaitsAck: true } : {}, ...isSurfaceLost(one) ? { isSurfaceLost: true } : {}, ...isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true } : {}, ...one.isAfterAppQuit === true ? { isAfterAppQuit: true } : {}, isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...ends === undefined ? {} : { ends }, ...shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } } } };",
 "};",

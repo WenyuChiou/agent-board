@@ -508,7 +508,7 @@ one question open.
 | Sending | The page's own line while a send has no answer yet, on every route; never read from a store |
 | Sending · not confirmed, trying again | The page's line once a send had no answer in 2 seconds and goes again under the same id |
 | Cannot reach the board · your words are kept | The page after 30 seconds with no answer, and the terminal board after its one try; the typed words stay, and the message's own line replaces this one if the board stored it |
-| Queued · when | Stored and not handed out, with when it goes in: now, when its step ends, at its next turn (a mailbox with no route says this too), when its wait ends, when its chat next opens, or once the app quits. A route other than now adds the message's age. A claim handed out less than 20 seconds ago also reads Queued · now |
+| Queued · when | Stored and not handed out, with when it goes in: now, when its step ends, at its next turn (a mailbox with no route says this too), when its wait ends, when its chat next opens, or once the app quits. A route other than now adds the message's age. While its receiver holds it, the page adds the reason, in place of now: `Queued · It is busy delivering a message or starting a turn, …`. A claim handed out less than 20 seconds ago also reads Queued · now |
 | Delivered · age | `accepted`, with no error since |
 | Read · reply | `acknowledged`, with the reply the session gave (a version 1 store's `ACK <id>` is left out) |
 | Answered · on the board | An answer to a question, handed over (`accepted`, `acknowledged`, or accepted before), whose session reported after its last receipt |
