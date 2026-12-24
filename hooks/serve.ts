@@ -79,8 +79,13 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   // routeLine: the line a task row shows above its receipt; a reason that line already names is not said twice.
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
-  // "now" is not true while the receiver holds it, so the reason takes that word's place.
-  const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: said.line === s.statusQueued(s.statusWhenNow) ? s.statusQueued(held) : `${said.line} · ${held}` } : said
+  // "now" is not true while the receiver holds it, so the reason takes that word's place; where the route line has the
+  // reason, the word goes alone.
+  const isSaidNow = said?.line === s.statusQueued(s.statusWhenNow)
+  const isNamed = routeLine.includes(held)
+  const shown = said === null || held === '' ? said
+    : isSaidNow ? { ...said, line: isNamed ? s.statusQueued('').replace(' · ', '') : s.statusQueued(held) }
+    : isNamed ? said : { ...said, line: `${said.line} · ${held}` }
   const ends = endOf(one, now, s, isSurfaceLost)
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(ends === undefined ? {} : { ends }), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }

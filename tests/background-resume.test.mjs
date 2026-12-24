@@ -572,6 +572,8 @@ test('rowReceipt does not repeat a hold reason the task row\'s route line alread
   for (const reason of HOLDS) {
     // A task row shows its route line above the receipt: a line that names the reason leaves the receipt as it is.
     assert.deepEqual(heldReceipt(EN, { reason }, {}, 1_000_000, `${holdOf(EN, reason)} ${EN.serveHoldMayJoin}`), plain)
+    // It does not say "now" under that line, in any language.
+    for (const s of [EN, ZH_TW, ZH_CN]) assert.equal(heldReceipt(s, { reason }, { line: 'now' }, 1_000_000, holdOf(s, reason)).shown.line, s.statusQueued('').replace(' · ', ''))
     // A line that names another reason, or none, still leaves the receipt to say this one.
     const other = HOLDS.find(one => one !== reason)
     assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, holdOf(EN, other)).shown.line, `${plain.shown.line} · ${holdOf(EN, reason)}`)
