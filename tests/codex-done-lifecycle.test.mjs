@@ -1793,3 +1793,33 @@ test('a Codex or Cursor twin question resolved on the board stays gone after bot
     }
   }
 })
+
+test('a question whose line was gone and that is asked again in the same words is one open question (#2680)', async () => {
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { buildView } = await import('../hooks/view.ts')
+  const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
+  const now = Date.parse('2026-11-24T16:10:00.000Z')
+  const words = 'Ship it today or on Monday?'
+  const block = (session, state, steps, minutes) => [`<!-- auto session=${session} agent=codex state=${state} updated=${new Date(now - minutes * 60_000).toISOString()} resume=${session}-1111-4222-8333-555555555555 -->`,
+    `### Task ${session}`, ...steps, `<!-- /auto session=${session} -->`, '']
+  // Two sessions ask the same words, and the second asks them on two lines.
+  const other = block('019a2222', 'waiting', [`- [?] ${words}`, `- [?] ${words}`], 9)
+  const boardOf = (state, steps, minutes) => parseProgress(['# Progress', '', '## Demo', ...block('019a1111', state, steps, minutes), ...other].join('\n'))
+  const open = (ledger, session) => ledger.records.filter(one => one.isUnresolved && one.source.session === session).length
+  let ledger = emptyQuestions()
+  const pass = (state, steps, minutes) => {
+    const progress = boardOf(state, steps, minutes)
+    ledger = observeQuestions(ledger, progress, null, [], now - minutes * 60_000, true, 'writer:1').ledger
+    assert.equal(open(ledger, '019a2222'), 2)
+    return buildView(progress, [], null, now, 0, {}, STRINGS.en, [], {}, ledger).waiting.filter(one => one.sessionId?.startsWith('019a1111')).length
+  }
+  assert.equal(pass('waiting', [`- [?] ${words}`], 8), 1)
+  for (const minutes of [7, 5]) {
+    pass('working', ['- [~] Update the guide'], minutes)
+    assert.equal(open(ledger, '019a1111'), 1)
+    assert.equal(pass('waiting', [`- [?] ${words}`], minutes - 1), 1)
+    assert.equal(open(ledger, '019a1111'), 1)
+  }
+  assert.equal(pass('working', [`- [x] ${words}`], 3), 0)
+  assert.equal(open(ledger, '019a1111'), 0)
+})
