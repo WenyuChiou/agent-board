@@ -171,19 +171,20 @@ test('two, three and five choices and one of 40 letters are all under the questi
   } finally { await browser.close() }
 })
 
-test('what opens under a question names its task and then says when the answer arrives, both after the choices (#2686)', { timeout: 60_000 }, async () => {
+test('what opens under a question names its task and then says when the answer arrives, both after the choices, on the card, in the panel and in the phone sheet (#2686)', { timeout: 90_000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
-    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
-      const { page, context } = await open(browser, lang, { viewport: { width: 1280, height: 900 } }, model => {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail'], [375, '#detail-rail']]) {
+      const { page, context } = await open(browser, lang, { viewport: { width, height: 900 } }, model => {
         Object.assign(model.asks[0], { task: 'Synthetic batch task', lineText: 'Synthetic arrival line', answers: FIVE[lang] })
       })
-      const card = page.locator('#needs article.card').first()
-      await card.locator('button.q-toggle').click()
-      await card.getByText('Synthetic arrival line').waitFor()
-      const read = await card.evaluate((node, last) => [...node.querySelectorAll('.q, .c-ai, .choice, .answer-send, .c-task, .note')]
-        .filter(one => one.checkVisibility() && !one.closest('[inert]')).map(one => one.matches('.choice') ? 'choice' : one.matches('.answer-send') ? 'send' : one.textContent.trim() === last ? 'arrival' : one.classList[0]), 'Synthetic arrival line')
-      assert.deepEqual(read, ['q', 'c-ai', ...FIVE[lang].map(() => 'choice'), 'send', 'c-task', 'arrival'], lang)
+      await page.locator('#needs article.card').first().locator('button.q-toggle').click()
+      const opened = page.locator(place).first()
+      await opened.getByText('Synthetic arrival line').waitFor()
+      const read = await opened.evaluate(node => [...node.querySelectorAll('.q, .c-ai, .choice, .answer-send, .c-task, .note')]
+        .filter(one => one.checkVisibility() && !one.closest('[inert]')).map(one => one.matches('.answer-send') ? 'send' : one.matches('.c-task, .note, .choice') ? one.textContent.trim() : one.classList[0]))
+      assert.deepEqual(read.slice(read.indexOf(FIVE[lang][0])), [...FIVE[lang], 'send', 'Synthetic batch task', 'Synthetic arrival line'], `${lang} ${width}`)
+      if (width === 1280) assert.deepEqual(read.slice(0, 2), ['q', 'c-ai'], lang)
       await context.close()
     }
   } finally { await browser.close() }

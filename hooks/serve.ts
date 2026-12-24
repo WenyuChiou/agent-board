@@ -3913,10 +3913,14 @@ const PAGE_SCRIPT = String.raw`
     parts.ask = fx(answers);
     var line2 = add(el('div', 'c-line2'), meta);
     add(body, line2);
-    add(isCardSheetSelected ? detailHost : line2, parts.ask);
+    // In the panel and the phone sheet too, the choices stand right under the question, before the task and its steps (#2686).
+    var firstDetail = openTop && openTop.parentNode === detailHost ? openTop.nextSibling : detailHost.firstChild;
+    if (!isCardSheetSelected) add(line2, parts.ask);
+    else if (extraWrite) detailHost.insertBefore(parts.ask, firstDetail);
+    else add(detailHost, parts.ask);
     if (detailAnswers) {
       parts.askDetail = fx(detailAnswers);
-      add(detailHost, parts.askDetail);
+      detailHost.insertBefore(parts.askDetail, firstDetail);
     }
     if (extraWrite) {
       parts.askMore = fx(add(el('div', 'acts'), extraWrite), true);
