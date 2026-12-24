@@ -195,3 +195,38 @@ test('cancelled-only work is closed without counting a finished step and an empt
   expect(view.active.map(row => row.title)).not.toContain('Transferred')
   expect(view.active.map(row => row.title)).toContain('Empty')
 })
+
+test('the notes the board writes after a step are read in the language of whoever looks (#1580)', () => {
+  for (const wrote of Object.values(STRINGS)) {
+    let mirror = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Send test', metadata: { waiting: 'you', why: 'Which route?' } }, '1', NOW)
+    mirror = applyTaskCreate(mirror, { subject: 'Deploy — staging first', metadata: { waiting: 'you', why: 'Now?' } }, '2', NOW)
+    mirror = markAnswered(applyTaskUpdate(applyTaskCreate(mirror, { subject: 'Finish export' }, '3', NOW), { taskId: '3', metadata: { handoffTo: 'Export session' } }, NOW))
+    const source = { ...mirror, title: 'Source work', state: 'waiting' as const }
+    const file = '# Progress\n## demo\n' + renderAutoBlock(source, wrote).join('\n')
+    expect(file).toContain(`Deploy — staging first — ${wrote.answeredNote}`)
+    for (const s of Object.values(STRINGS)) {
+      const view = buildView(parseProgress(file), [], null, NOW, 0, {}, s)
+      const row = view.active.find(one => one.title === 'Source work')
+      expect(row?.steps.map(step => [step.text, step.note])).toEqual([
+        ['Send test', s.answeredNote],
+        ['Deploy', `staging first — ${s.answeredNote}`],
+        ['Finish export', s.transferredTo('Export session')],
+      ])
+      expect(row?.status).toBe(s.nextStep(`Send test — ${s.answeredNote}`))
+      for (const output of [boardText(view, [], s), JSON.stringify(serveModel(view, [], s))]) {
+        expect(output).toContain(s.answeredNote)
+        for (const other of Object.values(STRINGS)) if (other !== s) expect(output).not.toContain(other.answeredNote)
+      }
+    }
+  }
+})
+
+test('a step of the person or an open step keeps its own words, also when they read like a note of the board (#1580)', () => {
+  const zh = STRINGS['zh-TW']
+  const mirror = { ...applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Ask', metadata: { waiting: 'run', why: zh.transferredTo('CI') } }, '1', NOW), title: 'Source work', state: 'waiting' as const }
+  const file = `# Progress\n## demo\n### By hand\n- [ ] Send test — ${zh.answeredNote}\n\n` + renderAutoBlock(mirror, zh).join('\n')
+  const view = buildView(parseProgress(file), [], null, NOW, 0, {}, STRINGS.en)
+  expect(view.active.find(one => one.title === 'By hand')?.steps[0]?.note).toBe(zh.answeredNote)
+  expect(view.active.find(one => one.title === 'By hand')?.next?.step).toBe(`Send test — ${zh.answeredNote}`)
+  expect(view.active.find(one => one.title === 'Source work')?.steps[0]?.note).toBe(zh.transferredTo('CI'))
+})
