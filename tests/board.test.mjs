@@ -1089,6 +1089,19 @@ const boardFlushFault = (onFlush = '') => ledgerFlushFault(onFlush)
   .replace("const ledger = path.join(__dirname, 'progress-questions.json')", "const ledger = path.join(__dirname, 'progress.md')")
   .replace("String(name).endsWith('.board-tmp')", "/\\.(?:board-)?tmp$/.test(String(name))")
 const boardDir = dir => ({ board: readFileSync(join(dir, 'progress.md'), 'utf8'), temps: readdirSync(dir).filter(name => /^progress\.md\..*tmp$/.test(name)) })
+// Names every file the run flushes, whatever it is.
+const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
+const names = new Map()
+fs.openSync = (name, ...rest) => {
+  const fd = originalOpen(name, ...rest)
+  names.set(fd, path.basename(String(name)))
+  return fd
+}
+fs.fsyncSync = fd => {
+  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
+  return originalFsync(fd)
+}`)
+const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
 const boardWrites = [
   ['a press on the board', ['--keys', 'x'], undefined, '- [x] Ship it, OK?'],
   ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], { project: 'Flushed', title: 'Reported task', state: 'working', steps: ['- [ ] Next'] }, '### Reported task'],
@@ -1117,23 +1130,27 @@ test('a flush of progress.md that fails keeps the old board and says the write f
   }
 })
 
+// The journal keeps finished work, and the whole text of a step too long for the board. No later report brings a lost line back.
+test('the journal is flushed to the disk before a press or a report replaces it (#2771)', () => {
+  const long = `Read every page of the plan ${'and check its numbers '.repeat(8)}to the end`
+  const report = { project: 'Flushed', title: 'Reported task', state: 'working', steps: [`- [ ] ${long}`] }
+  for (const [name, args, payload, landed] of [
+    ['a press on the board', ['--keys', 'x'], undefined, 'Ship it, OK?'],
+    ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], report, long],
+  ]) {
+    const inspect = dir => ({ journal: readdirSync(dir).filter(file => /^progress-journal-\d{4}-\d{2}\.md$/.test(file)).map(file => readFileSync(join(dir, file), 'utf8')).join('') })
+    const ran = chatRun(args, { file: () => HAND_FILE, input: payload && JSON.stringify(payload), inspect, preload: everyFlush })
+    assert.equal(ran.status, 0, `${name}: ${ran.stderr}`)
+    assert.ok(ran.journal.includes(landed), `${name}: ${ran.journal}`)
+    assert.ok(flushedNames(ran).some(file => /^progress-journal-\d{4}-\d{2}\.md\..*tmp$/.test(file)), `${name}: ${flushedNames(ran).join(', ')}`)
+  }
+})
+
 // Guard (#2628, #2771): the question ledger, progress.md and its journal are flushed. The answered and hidden files keep
 // their rewrite as it was: they hold nothing the board cannot do without.
 test('a rewrite of the answered file calls no flush (#2628)', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
-  const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
-const names = new Map()
-fs.openSync = (name, ...rest) => {
-  const fd = originalOpen(name, ...rest)
-  names.set(fd, path.basename(String(name)))
-  return fd
-}
-fs.fsyncSync = fd => {
-  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
-  return originalFsync(fd)
-}`)
-  const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
   const inspect = dir => ({ progress: readFileSync(join(dir, 'progress.md'), 'utf8') })
   const ticked = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect, preload: everyFlush })
   assert.equal(ticked.status, 0, ticked.stderr)
@@ -1142,7 +1159,7 @@ fs.fsyncSync = fd => {
   assert.equal(hidden.status, 0, hidden.stderr)
   assert.ok(hidden.answered, 'the answered file was rewritten')
   for (const ran of [ticked, hidden]) {
-    for (const name of flushedNames(ran)) assert.ok(/^progress(?:-questions\.json|\.md)\./.test(name), `${name} was flushed, and only the ledger's and the board's temp files are`)
+    for (const name of flushedNames(ran)) assert.ok(/^progress(?:-questions\.json|-journal-\d{4}-\d{2}\.md|\.md)\./.test(name), `${name} was flushed, and only the temp files of the ledger, the board and its journal are`)
   }
 })
 
