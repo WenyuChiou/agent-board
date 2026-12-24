@@ -25,19 +25,15 @@ test('one word finds a card by project name', { concurrency: false, timeout: 120
     await board.question('Use ECMWF or GFS grid?').waitFor({ state: 'visible' })
     await board.question('Round totals per line or invoice?').waitFor({ state: 'visible' })
 
-    const search = page.locator('#side-search')
+    const search = page.locator('#search')
     await search.waitFor({ state: 'visible' })
     await page.keyboard.press('/')
-    assert.equal(await search.evaluate(node => document.activeElement === node), true, '/ focuses the sidebar search box')
+    assert.equal(await search.evaluate(node => document.activeElement === node), true, '/ focuses the search box')
 
     await search.fill('weather')
     await cardShown(board, 'Use ECMWF or GFS grid?')
     await cardHidden(board, 'Round totals per line or invoice?')
-    await page.locator('#filter-clear').waitFor({ state: 'visible' })
 
-    await page.locator('#view-all').click()
-    assert.equal(await search.inputValue(), 'weather', 'All keeps the existing search')
-    await cardShown(board, 'Use ECMWF or GFS grid?')
     await search.fill('UTF-8 phrases')
     await cardHidden(board, 'Use ECMWF or GFS grid?')
     await cardHidden(board, 'Round totals per line or invoice?')
@@ -54,104 +50,33 @@ test('one word finds a card by project name', { concurrency: false, timeout: 120
   })
 })
 
-test("the AI chip set to Codex hides the other AIs' cards", { concurrency: false, timeout: 120_000 }, async () => {
-  await browserFixture('ai-chip-filter', async ({ page, progress, startServer }) => {
+test("a search for an AI's name hides the other AIs' cards", { concurrency: false, timeout: 120_000 }, async () => {
+  await browserFixture('ai-name-search', async ({ page, progress, startServer }) => {
     writeProgress(progress, [
-      block('s1848011', 'codex', 'waiting', 'alpha-cli', 'Ship Codex build', ['- [?] Deploy Codex artifacts?']),
-      block('s1848012', 'claude', 'waiting', 'beta-repo', 'Check Claude PR', ['- [?] Approve Claude diff?']),
-      block('s1848013', 'antigravity', 'waiting', 'gamma-app', 'Review Antigravity run', ['- [?] Merge Antigravity fix?']),
+      block('s1848011', 'codex', 'waiting', 'alpha-repo', 'Ship the first build', ['- [?] Deploy the first artifacts?']),
+      block('s1848012', 'claude', 'waiting', 'beta-repo', 'Check the second change', ['- [?] Approve the second diff?']),
+      block('s1848013', 'antigravity', 'waiting', 'gamma-repo', 'Review the third run', ['- [?] Merge the third fix?']),
     ].join('\n\n'))
     await page.setViewportSize({ width: 1280, height: 800 })
     const board = new BoardPage(page)
     await board.open(await startServer())
-    for (const q of ['Deploy Codex artifacts?', 'Approve Claude diff?', 'Merge Antigravity fix?']) {
+    for (const q of ['Deploy the first artifacts?', 'Approve the second diff?', 'Merge the third fix?']) {
       await board.question(q).waitFor({ state: 'visible' })
     }
 
-    const aiChip = page.locator('#filter-bar [data-filter-kind="agent"] button.f-chip')
-    await aiChip.click()
-    const aiMenu = page.locator('#filter-bar [data-filter-kind="agent"] .f-menu')
-    await aiMenu.waitFor({ state: 'visible' })
-    const codexOpt = aiMenu.getByRole('menuitemcheckbox', { name: /Codex/ })
-    await codexOpt.click()
+    const search = page.locator('#search')
+    await search.fill('codex')
+    await cardShown(board, 'Deploy the first artifacts?')
+    await cardHidden(board, 'Approve the second diff?')
+    await cardHidden(board, 'Merge the third fix?')
 
-    await cardShown(board, 'Deploy Codex artifacts?')
-    await cardHidden(board, 'Approve Claude diff?')
-    await cardHidden(board, 'Merge Antigravity fix?')
-    assert.equal(await page.locator('#side-agents [data-agent="codex"]').getAttribute('aria-pressed'), 'true')
-    await page.locator('#filter-clear').waitFor({ state: 'visible' })
-
-    await aiMenu.getByRole('menuitemcheckbox', { name: /Claude/ }).click()
-    await cardShown(board, 'Deploy Codex artifacts?')
-    await cardShown(board, 'Approve Claude diff?')
-    await cardHidden(board, 'Merge Antigravity fix?')
-
-    const interfaceChip = page.locator('#filter-bar [data-filter-kind="interface"] button.f-chip')
-    await interfaceChip.click()
-    const ifaceMenu = page.locator('#filter-bar [data-filter-kind="interface"] .f-menu')
-    await ifaceMenu.waitFor({ state: 'visible' })
-    await ifaceMenu.getByRole('menuitemcheckbox', { name: /CLI/ }).waitFor()
-    await ifaceMenu.getByRole('menuitemcheckbox', { name: /App/ }).waitFor()
-
-    await page.locator('#filter-clear').click()
-    await cardShown(board, 'Deploy Codex artifacts?')
-    await cardShown(board, 'Approve Claude diff?')
-    await cardShown(board, 'Merge Antigravity fix?')
-    await page.locator('#filter-clear').waitFor({ state: 'hidden' })
-
-    // Narrow drawer: Tab moves forward and backward across Close, search and Needs you without trapping.
-    await page.setViewportSize({ width: 400, height: 800 })
-    await page.locator('#drawer-btn').click()
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'drawer-close')
-    await page.keyboard.press('Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'side-search')
-    await page.keyboard.press('Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'view-needs')
-    await page.keyboard.press('Shift+Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'side-search')
-    await page.keyboard.press('Shift+Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'drawer-close')
+    await search.fill('')
+    await cardShown(board, 'Approve the second diff?')
+    await cardShown(board, 'Merge the third fix?')
   })
 })
 
-test('done-only project selection persists and stays uncheckable when zero-count with another AI', { concurrency: false, timeout: 120_000 }, async () => {
-  await browserFixture('done-project-filter', async ({ page, progress, startServer }) => {
-    writeProgress(progress, [
-      block('s1848021', 'codex', 'done', 'done-only-repo', 'Completed migration', ['- [x] Finish schema update']),
-      block('s1848022', 'claude', 'waiting', 'active-repo', 'Pending review', ['- [?] Merge PR now?']),
-    ].join('\n\n'))
-    await page.setViewportSize({ width: 1280, height: 800 })
-    const board = new BoardPage(page)
-    await board.open(await startServer())
-    await page.locator('#view-all').click()
-    await cardShown(board, 'Merge PR now?')
-
-    const projectChip = page.locator('#filter-bar [data-filter-kind="project"] button.f-chip')
-    const projectMenu = page.locator('#filter-bar [data-filter-kind="project"] .f-menu')
-    await projectChip.click()
-    const doneOpt = projectMenu.getByRole('menuitemcheckbox', { name: /done-only-repo/ })
-    await doneOpt.click()
-    assert.equal(await doneOpt.getAttribute('aria-checked'), 'true')
-    assert.equal(await projectChip.getAttribute('data-active'), '1')
-    await cardHidden(board, 'Merge PR now?')
-    await page.locator('[data-sec="done"] .shelf-head').click()
-    await board.task('Completed migration').waitFor({ state: 'visible' })
-
-    await page.locator('#filter-bar [data-filter-kind="agent"] button.f-chip').click()
-    await page.locator('#filter-bar [data-filter-kind="agent"] .f-menu').getByRole('menuitemcheckbox', { name: /Claude/ }).click()
-    await projectChip.click()
-    await doneOpt.waitFor({ state: 'visible' })
-    assert.equal(await doneOpt.getAttribute('aria-checked'), 'true')
-    assert.equal(await doneOpt.locator('.f-opt-n').textContent(), '0')
-    await board.task('Completed migration').waitFor({ state: 'hidden' })
-    await cardHidden(board, 'Merge PR now?')
-    await doneOpt.click()
-    assert.equal(await projectChip.getAttribute('data-active'), '0')
-    await cardShown(board, 'Merge PR now?')
-  })
-})
-
-// #2734: an answer typed and not sent stays with its card while a search or a filter keeps the card off the page.
+// #2734: an answer typed and not sent stays with its card while a search keeps the card off the page.
 const TYPED = 'Use GFS, not sent yet'
 const waitingBoard = more => [
   block('s2734001', 'codex', 'waiting', 'weather-model', 'Forecast calibration', ['- [?] Use ECMWF or GFS grid?', '  - ECMWF', '  - GFS']),
@@ -181,7 +106,7 @@ const typedAnswer = async board => (await board.openQuestion('Use ECMWF or GFS g
 for (const width of [1000, 1440]) {
   test(`an answer typed and not sent is still in its box after a search hid the card and a report came in, at ${width} px (#2734)`, { concurrency: false, timeout: 120_000 }, async () => {
     await browserFixture(`search-keeps-typed-${width}`, async fixture => {
-      const search = fixture.page.locator('#side-search')
+      const search = fixture.page.locator('#search')
       const board = await typeAndHide(fixture, width, () => search.fill('billing-api'))
       await search.press('Escape')
       await cardShown(board, 'Use ECMWF or GFS grid?')
@@ -195,16 +120,3 @@ for (const width of [1000, 1440]) {
     })
   })
 }
-
-test('an answer typed and not sent is still in its box after the AI filter hid the card and a report came in (#2734)', { concurrency: false, timeout: 120_000 }, async () => {
-  await browserFixture('ai-filter-keeps-typed', async fixture => {
-    const { page } = fixture
-    const board = await typeAndHide(fixture, 1280, async () => {
-      await page.locator('#filter-bar [data-filter-kind="agent"] button.f-chip').click()
-      await page.locator('#filter-bar [data-filter-kind="agent"] .f-menu').getByRole('menuitemcheckbox', { name: /Claude/ }).click()
-    })
-    await page.locator('#filter-clear').click()
-    await cardShown(board, 'Use ECMWF or GFS grid?')
-    assert.equal(await typedAnswer(board), TYPED)
-  })
-})

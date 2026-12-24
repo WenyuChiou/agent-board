@@ -89,7 +89,6 @@ test('the page draws a codex exec run with no parent on its Background runs line
         await drawn.waitFor({ state: 'visible', timeout: 10_000 })
         assert.equal(await drawn.innerText(), model.background)
         // The run is counted, never drawn as a row or a card of its own; the person's session is a row.
-        await page.getByRole('tablist').getByRole('tab', { name: s.pgViewAll ?? 'All', exact: true }).click()
         await page.getByText('Synthetic person work').first().waitFor({ state: 'visible' })
         assert.equal(await drawn.innerText(), model.background)
         assert.equal(await page.getByText('Synthetic scripted run').count(), 0)

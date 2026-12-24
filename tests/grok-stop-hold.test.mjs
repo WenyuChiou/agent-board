@@ -186,7 +186,9 @@ test('grok prompt hook never claims a message and lets the hold go within two po
 test('grok hold exits about 1.3 s before its deadline and takes nothing after', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 3500, readLog(f))
+  // A process that starts late has that much less time to hold: CI's started about 1.5 s late, and at 250 ms a poll it then had no
+  // time for three (#2407). The end does not move with the start, so this hold polls every 50 ms and three polls fit in what is left.
+  const hold = f.run('StopHold', {}, 3500, { ...readLog(f), AGENT_BOARD_GROK_HOLD_POLL_MS: '50' })
   const { res, at } = await hold.then(res => ({ res, at: Date.now() }))
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')

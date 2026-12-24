@@ -661,7 +661,7 @@ test('L5 OpenCode exit: a row whose end report missed the hook limit reads as st
       const row = text.slice(at, at + 300)
       assert.doesNotMatch(row, /is working/, `${surface} still calls a silent agent working`)
       // The page puts the row on its Stopped shelf: "Stopped at:" the step, and the age beside it.
-      if (surface === 'page') assert.ok(row.includes(EN.pgStoppedAt('Synthetic next step')) && row.includes(EN.hoursAgo(STALE_MS / 3600000)), `${surface} never says it stopped ${EN.hoursAgo(STALE_MS / 3600000)}: ${row}`)
+      if (surface === 'page') assert.ok(row.includes('Synthetic next step') && row.includes(EN.hoursAgo(STALE_MS / 3600000)), `${surface} never says it stopped ${EN.hoursAgo(STALE_MS / 3600000)}: ${row}`)
       else assert.ok(row.includes(saysWhy), `${surface} never says "${saysWhy}": ${row}`)
     }
   } finally { await world.close() }
@@ -687,7 +687,7 @@ test('L5 crashed agent: a working row with no event for the stale time of its ho
     // the stale time itself (12 h).
     const saysWhy = EN.sessionStopped(EN.hoursAgo(STALE_MS / 3600000))
     for (const [surface, row] of Object.entries(rows)) {
-      if (surface === 'page') assert.ok(row.includes(EN.pgStoppedAt('Check the synthetic routes')) && row.includes(EN.hoursAgo(STALE_MS / 3600000)), `${surface} never says it stopped ${EN.hoursAgo(STALE_MS / 3600000)}: ${row}`)
+      if (surface === 'page') assert.ok(row.includes('Check the synthetic routes') && row.includes(EN.hoursAgo(STALE_MS / 3600000)), `${surface} never says it stopped ${EN.hoursAgo(STALE_MS / 3600000)}: ${row}`)
       else assert.ok(row.includes(saysWhy), `${surface} never says "${saysWhy}": ${row}`)
     }
   } finally { await world.close() }

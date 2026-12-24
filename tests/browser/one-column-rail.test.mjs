@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { BoardPage } from './board-page.mjs'
-import { browserFixture, writeProgress } from './fixture.mjs'
+import { BoardPage, hasFocus } from './board-page.mjs'
+import { browserFixture, replaceProgress, writeProgress } from './fixture.mjs'
 
 const FIXTURE_MD = () => {
   const updated = new Date().toISOString()
@@ -136,13 +136,13 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.match(railBox.railText, /Stream rows to temporary file/)
     assert.equal(railBox.rowInlineOpen, false, 'selected item should open in the rail, not inline')
     assert.equal(await row.locator('.row-open').isVisible(), false)
-    assert.equal(await page.locator('#detail-rail .d-head .surf-pill.surf-cli').count(), 1, 'detail rail head renders CLI .surf-pill')
+    assert.equal(await page.locator('#detail-rail .d-body .open-top .surf-pill.surf-cli').count(), 1, 'the rail body opens with the CLI .surf-pill')
     assert.equal((await page.locator('#detail-rail .d-head .d-meta').innerText()).includes('Codex'), false, 'detail rail meta omits visible AI vendor name')
 
     // Esc closes the rail without manually focusing #detail-close and restores focus to the row trigger.
     await page.keyboard.press('Escape')
     await page.locator('#detail-rail').waitFor({ state: 'hidden' })
-    assert.equal(await rowBtn.evaluate(node => document.activeElement === node), true, 'closing row rail should restore focus to the row trigger')
+    assert.equal(await hasFocus(rowBtn), true, 'closing row rail should restore focus to the row trigger')
 
     // Expanding Older shows older cards without a details button and clicking one does not open the rail.
     await page.locator('.older-line button.link').click()
@@ -164,16 +164,16 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     })
     assert.ok(cardRail.width > 0 && cardRail.width <= 340, `expected rail width <= 340px, got ${cardRail.width}px`)
     assert.match(cardRail.text, /Retry upload with backoff/)
-    assert.equal(await page.locator('#detail-rail .d-head .surf-pill.surf-cli').count(), 1, 'card detail rail head renders CLI .surf-pill')
+    assert.equal(await page.locator('#detail-rail .d-body .open-top .surf-pill.surf-cli').count(), 1, 'the card rail body opens with the CLI .surf-pill')
     assert.equal((await page.locator('#detail-rail .d-head .d-meta').innerText()).includes('Claude'), false, 'card detail rail meta omits visible AI vendor name')
     assert.ok(await page.locator('#detail-rail .steps').count() >= 1, 'card detail rail renders card steps')
     const writeOwnInRail = page.locator('#detail-rail').getByRole('button', { name: 'Write your own' })
     await writeOwnInRail.focus()
-    const beforeRedrawFocus = await writeOwnInRail.evaluate(node => document.activeElement === node)
+    const beforeRedrawFocus = await hasFocus(writeOwnInRail)
     assert.equal(beforeRedrawFocus, true)
     // Advancing progress triggers a live redraw without dropping focus from the focused rail action button, and board triggers keep focus on poll redraw even while the rail is open.
     const movedMd = FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping')
-    writeProgress(progress, movedMd)
+    replaceProgress(progress, movedMd)
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Write your own', 'live redraw preserves focus on the active rail button')
     for (const [label, triggerLoc, updatedLine] of [
@@ -182,14 +182,14 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
       ['q-toggle', board.question('Retry upload with backoff').locator('.q-toggle'), '- [~] Stream rows & ping q'],
     ]) {
       await triggerLoc.focus()
-      writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', updatedLine))
+      replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', updatedLine))
       await page.locator('.r-step').filter({ hasText: updatedLine.replace('- [~] ', '') }).first().waitFor({ state: 'visible', timeout: 15_000 })
-      assert.equal(await triggerLoc.evaluate(node => document.activeElement === node), true, `board ${label} keeps focus across poll while rail is open`)
+      assert.equal(await hasFocus(triggerLoc), true, `board ${label} keeps focus across poll while rail is open`)
     }
     await page.locator('#detail-close').focus()
     await page.keyboard.press('Escape')
     await page.locator('#detail-rail').waitFor({ state: 'hidden' })
-    assert.equal(await cardBtn.evaluate(node => document.activeElement === node), true, 'closing rail should restore focus to the card detail button')
+    assert.equal(await hasFocus(cardBtn), true, 'closing rail should restore focus to the card detail button')
 
     // Manual waiting card ticks real serveAction via its owning row key/tickFp, preserves duplicate-name step focus via data-step-line, falls back to #detail-close when blank line shifts duplicate steps or an action disappears.
     const manualCard = board.question('Confirm manual checklist?')
@@ -199,11 +199,11 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.equal(await manualBtns.count(), 4, 'manual card rail renders per-step Done controls')
     const secondRepeatLine = await manualBtns.nth(3).getAttribute('data-step-line')
     await manualBtns.nth(3).focus()
-    writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 2'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 2'))
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping 2' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-step-line')), secondRepeatLine, 'live redraw preserves focus on matching duplicate step by data-step-line')
     // Inserting a blank line above both duplicate "Repeat check" steps shifts line numbers ambiguously: focus falls back to #detail-close rather than shifting onto the first occurrence.
-    writeProgress(progress, FIXTURE_MD().replace('- [ ] Repeat check\n- [ ] Repeat check', '\n- [ ] Repeat check\n- [ ] Repeat check'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [ ] Repeat check\n- [ ] Repeat check', '\n- [ ] Repeat check\n- [ ] Repeat check'))
     await page.waitForFunction((oldLine) => {
       const btns = document.querySelectorAll('#detail-rail .steps li button')
       return btns.length === 4 && btns[2].getAttribute('data-step-line') === oldLine && document.activeElement?.id === 'detail-close'
@@ -211,15 +211,15 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     // Even with >6 folded duplicate steps where inserting/removing a duplicate keeps the visible button count and file line identical, changed step-fp falls back to #detail-close.
     const foldedSeven = Array.from({ length: 7 }, () => '- [ ] Repeat check').join('\n')
     const foldedEight = Array.from({ length: 8 }, () => '- [ ] Repeat check').join('\n')
-    writeProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedSeven))
+    replaceProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedSeven))
     await page.waitForFunction(() => document.querySelectorAll('#detail-rail .steps li button').length === 5, undefined, { timeout: 15_000 })
     await manualBtns.nth(2).focus()
-    writeProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedEight))
+    replaceProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedEight))
     await page.waitForFunction(() => {
       const btns = document.querySelectorAll('#detail-rail .steps li button')
       return btns.length === 5 && document.activeElement?.id === 'detail-close'
     }, undefined, { timeout: 15_000 })
-    writeProgress(progress, FIXTURE_MD())
+    replaceProgress(progress, FIXTURE_MD())
     await page.waitForFunction(() => document.querySelectorAll('#detail-rail .steps li button').length === 4, undefined, { timeout: 15_000 })
     await manualBtns.nth(1).focus()
     await manualBtns.nth(1).click()
@@ -279,7 +279,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.equal(await askCard.locator('.card-fold > .fold-in').isVisible(), false, 'closing card rail after resize collapses inline fold height to zero')
     // Narrowing back to 1300px + live redraw after closing rail keeps card collapsed inline (write mode was reset to ask while keeping draft).
     await page.setViewportSize({ width: 1300, height: 900 })
-    writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 3'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 3'))
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping 3' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await askCard.evaluate(node => node.classList.contains('open')), false, 'narrow live redraw after rail close keeps card collapsed')
     assert.equal(await askCard.locator('.card-fold > .fold-in').isVisible(), false, 'narrow live redraw after rail close keeps composer hidden')
@@ -297,7 +297,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     await page.keyboard.press('Escape')
     await page.locator('#detail-rail').waitFor({ state: 'hidden' })
     await page.setViewportSize({ width: 1300, height: 900 })
-    writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 4'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 4'))
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping 4' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await askCard.evaluate(node => node.classList.contains('open')), false, 'switching rail away from write card then closing keeps card collapsed after narrow redraw')
     assert.equal(await askCard.locator('.card-fold > .fold-in').isVisible(), false, 'switching rail away from write card hides inline composer after narrow redraw')
@@ -377,7 +377,7 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
       const body = await res.json().catch(() => null)
       return JSON.stringify(body?.model ?? {}).includes('Parse updated CSV schema')
     })
-    writeProgress(progress, md.replace('Parse CSV schema', 'Parse updated CSV schema'))
+    replaceProgress(progress, md.replace('Parse CSV schema', 'Parse updated CSV schema'))
     await redraw
     await page.waitForFunction(() => document.body.textContent.includes('Build export worker'))
     assert.equal(await box.inputValue(), '')
@@ -407,4 +407,120 @@ test('at >640px with coarse pointer the top card checkbox keeps a 44px unclipped
     assert.equal(hitEdges.topHit, true, 'coarse-pointer checkbox outer top edge (-20px from center) is unclipped and hittable')
     assert.equal(hitEdges.bottomHit, true, 'coarse-pointer checkbox outer bottom edge (+20px from center) is hittable')
   }, { hasTouch: true })
+})
+
+test('the buttons of an opened row stand at their place from the first frame, below its head (#1469)', { timeout: 180_000 }, async () => {
+  await browserFixture('opened-row-stands-still', async ({ page, progress, startServer }) => {
+    writeProgress(progress, FIXTURE_MD())
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    // In the panel from 1440 px, and in place below it, at a desktop and a phone width.
+    for (const [width, height] of [[1440, 1000], [1000, 1000], [390, 844]]) {
+      await page.setViewportSize({ width, height })
+      await page.reload()
+      await board.openView('all')
+      for (const title of ['Build export worker', 'Verify stopped draft persistence']) {
+        const task = board.task(title)
+        await task.waitFor({ state: 'visible' })
+        const { places: seen, isOpen } = await task.evaluate(async (row, title) => {
+          const head = row.querySelector('.row-btn'), places = []
+          let isOpen = false
+          head.click()
+          // Longer than the opening itself (260 ms), one look at each drawn frame.
+          for (const end = performance.now() + 700; performance.now() < end;) {
+            await new Promise(requestAnimationFrame)
+            const rail = document.getElementById('detail-rail')
+            const isInPlace = rail === null || getComputedStyle(rail).display === 'none'
+            isOpen = isInPlace ? row.classList.contains('open') : rail.textContent.includes(title)
+            const button = [...(isInPlace ? row : rail).querySelectorAll('button')].filter(one => one !== head && one.offsetHeight > 0).at(-1)
+            if (button === undefined) continue
+            const top = button.getBoundingClientRect().top, edge = head.getBoundingClientRect()
+            places.push({ top: Math.round(isInPlace ? top - edge.top : top), isOverHead: isInPlace && top < edge.bottom })
+          }
+          return { places, isOpen }
+        }, title)
+        const at = `${title} at ${width} px`
+        assert.equal(isOpen, true, `${at}: the row did not open`)
+        assert.ok(seen.length > 5, `${at}: only ${seen.length} frames showed a button`)
+        assert.deepEqual([...new Set(seen.map(one => one.top))], [seen.at(-1).top], `${at}: the button moved after the row opened`)
+        assert.equal(seen.some(one => one.isOverHead), false, `${at}: the button stood over the row's head`)
+        await page.keyboard.press('Escape')
+      }
+    }
+  })
+})
+
+test('when the first of two tasks with one title is removed, what the person opened on it is not open on the other (#1418)', { timeout: 180_000 }, async () => {
+  const twin = (index, updated) => `<!-- auto session=4849010${index} agent=codex state=working updated=${updated} -->
+### Shared title
+- [x] Read the notes of AI ${index}
+- [~] Compare the samples
+- [ ] Write the summary of AI ${index}
+- [ ] Send it
+<!-- /auto session=4849010${index} -->
+`
+  for (const width of [1440, 1000, 390]) {
+    await browserFixture(`twin-title-${width}`, async ({ page, progress, startServer }) => {
+      const updated = new Date().toISOString()
+      writeProgress(progress, `## Twin Project\n${twin(1, updated)}${twin(2, updated)}`)
+      await page.setViewportSize({ width, height: 900 })
+      const board = new BoardPage(page)
+      await board.open(await startServer({ language: null }))
+      const rows = page.locator('li[data-k^="row:"]')
+      await rows.nth(1).waitFor()
+      const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
+      const first = page.locator(`li[data-k="${keys[0]}"]`)
+      const opened = width >= 1440 ? page.locator('#detail-rail') : first
+      await first.locator('button').first().click()
+      const folds = opened.locator('details:not([open]) > summary')
+      await folds.first().waitFor({ state: 'visible' })
+      const openedAi = (await opened.textContent()).includes('notes of AI 1') ? 1 : 2
+      while (await folds.count()) await folds.first().click()
+      assert.ok(await opened.locator('details[open]').count() > 2, `${width}: the folds of the row are open`)
+      replaceProgress(progress, `## Twin Project\n${twin(3 - openedAi, updated)}`)
+      await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
+      assert.equal(await rows.getAttribute('data-k'), keys[1], `${width}: the row that is left keeps its own key`)
+      const open = await page.evaluate(() => ({
+        row: /(^| )(open|selected)( |$)/.test(document.querySelector('li[data-k^="row:"]').className),
+        panel: (document.querySelector('#detail-rail')?.textContent ?? '').includes('notes of AI'),
+        folds: document.querySelectorAll('details[open]').length,
+      }))
+      assert.deepEqual(open, { row: false, panel: false, folds: 0 }, `${width}: nothing is open on the other task`)
+    })
+  }
+})
+
+test('archiving the first of two tasks with one title says so and offers Undo, and the other one stays closed (#1418)', { timeout: 180_000 }, async () => {
+  const updated = new Date(Date.now() - 3 * 3600_000).toISOString()
+  const twin = (index, state) => `<!-- auto session=4849010${index} agent=codex state=${state} updated=${updated} -->
+### Shared title
+- [x] Read the notes of AI ${index}
+- [${state === 'done' ? 'x' : ' '}] Write the summary of AI ${index}
+<!-- /auto session=4849010${index} -->
+`
+  for (const [state, shelf] of [['ended', 'stopped'], ['done', 'done']]) {
+    await browserFixture(`twin-archive-${state}`, async ({ page, progress, startServer }) => {
+      writeProgress(progress, `## Twin Project\n${twin(1, state)}${twin(2, state)}`)
+      await page.setViewportSize({ width: 1000, height: 900 })
+      const board = new BoardPage(page)
+      await board.open(await startServer({ language: null }))
+      await board.openView('all', shelf)
+      const rows = page.locator('li[data-k^="row:"]')
+      await rows.nth(1).waitFor()
+      const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
+      const first = page.locator(`li[data-k="${keys[0]}"]`)
+      await first.locator('button').first().click()
+      await first.getByRole('button', { name: 'Archive', exact: true }).first().click()
+      await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
+      const undo = page.getByRole('button', { name: 'Undo', exact: true })
+      await undo.waitFor({ state: 'visible' })
+      assert.equal(await undo.count(), 1, `${state}: one Undo`)
+      assert.equal(await rows.locator('.press-result', { hasText: 'Archived' }).count(), 0, `${state}: the line is not on the other task`)
+      assert.equal(await rows.evaluate(row => /(^| )open( |$)/.test(row.className)), false, `${state}: the other task is closed`)
+      await undo.click()
+      await rows.nth(1).waitFor()
+      assert.deepEqual((await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))).toSorted(), keys.toSorted(), `${state}: both tasks are back`)
+    })
+  }
 })

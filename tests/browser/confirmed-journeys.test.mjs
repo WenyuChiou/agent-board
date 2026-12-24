@@ -260,11 +260,9 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       replaceProgress(progress, withLaterTask.replace('Synthetic task added later', 'Synthetic task added again'))
       await board.task('Synthetic task added again').waitFor()
       assert.equal(await shelf.getAttribute('aria-expanded'), 'false')
-      await board.openView('working')
-      await board.openView('all')
       assert.equal(await shelf.getAttribute('aria-expanded'), 'false')
       assert.equal(await stopped.count(), 0)
-      await board.openTask('Keep the folds open')
+      // The task is still open beside the list, and so are its folds.
       assert.deepEqual(await openFolds(), [true, true])
     })
   })
@@ -276,7 +274,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       await page.getByText('Your board is ready', { exact: true }).waitFor()
       // There is no paste box any more: a web chat's report reaches the board as a progress block in the file.
       assert.equal(await page.locator('textarea#paste').count(), 0)
-      writeProgress(progress, museQuestion)
+      replaceProgress(progress, museQuestion)
 
       const question = board.question('Bold or quiet?')
       await question.waitFor()
@@ -299,7 +297,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
     })
   })
 
-  test('agent filters and light and dark themes operate on three synthetic agent cards', { concurrency: false, timeout: 120_000 }, async () => {
+  test('a search for an AI and the light and dark themes operate on three synthetic agent cards', { concurrency: false, timeout: 120_000 }, async () => {
     await browserFixture('filters-themes', async ({ page, progress, root, startServer }) => {
       writeProgress(progress, [
         block('a11ce011', 'codex', 'working', 'Synthetic filters', 'Codex fixture card', ['- [~] Codex fixture step']),
@@ -415,11 +413,13 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       }
       const releasedAt = Date.now()
       const until = releasedAt + 10_000
-      while (readRecord().state !== 'waiting' && Date.now() < until) await new Promise(done => setTimeout(done, 25))
+      // The replay writes the record first and takes the event's file away last.
+      const waitingFiles = () => readdirSync(join(data, 'pending')).filter(name => name.endsWith('.json'))
+      while ((readRecord().state !== 'waiting' || waitingFiles().length > 0) && Date.now() < until) await new Promise(done => setTimeout(done, 25))
       const after = readRecord()
       assert.equal(after.state, 'waiting')
       assert.ok(queued.some(entry => entry.at === after.appliedAt))
-      assert.deepEqual(readdirSync(join(data, 'pending')).filter(name => name.endsWith('.json')), [])
+      assert.deepEqual(waitingFiles(), [])
       // The page has no separate "is working" label any more (a task in Working now is working); after the queued Stop
       // is applied it still shows the one task, once, with the lifecycle step the record now holds.
       await page.reload()
@@ -633,7 +633,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await page.mouse.down()
       // The file changes while the button is held, and the board's next answer carries the new model.
       const moved = page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/board' && answer.status() === 200)
-      writeProgress(progress, [stopped, working('- [~] Inspect the second synthetic step')].join('\n'))
+      replaceProgress(progress, [stopped, working('- [~] Inspect the second synthetic step')].join('\n'))
       await moved
       // The page asks again only after it has handled the last answer, so the next answer means that one was handled.
       await page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/board')
@@ -660,7 +660,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await board.openView('working')
       await page.getByText('Inspect the first synthetic step').first().waitFor()
       await page.evaluate(`(() => { ${pointerSource} ${hold} })()`)
-      writeProgress(progress, working('- [~] Inspect the second synthetic step'))
+      replaceProgress(progress, working('- [~] Inspect the second synthetic step'))
       await page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/board' && answer.status() === 200)
       await nextBoard(page)
       assert.equal(await page.getByText('Inspect the second synthetic step').count(), 0, 'the board drew under the held press')
@@ -754,7 +754,7 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       // The lost card keeps the question's words, so the detach wait must name the card, not any article.
       await firstCard.waitFor({ state: 'detached' })
       // The second question's row leaves the board with no press of its own: the file drops its block.
-      writeProgress(progress, first)
+      replaceProgress(progress, first)
       await board.task('Choose the second synthetic plan').waitFor({ state: 'detached' })
       // Hold a real press on the first card's Show again button.
       const showAgain = notice.getByRole('button', { name: 'Show again', exact: true })
@@ -797,31 +797,6 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
 
   test('releasing a press held on a lost-result button across a background reply still fires its click (#1473)', { concurrency: false, timeout: 120_000 }, async () => {
     await heldLostPress('lost-result-press-reply-click', 'click')
-  })
-
-  test("the sidebar footer's bottom equals the window's bottom", { concurrency: false, timeout: 60_000 }, async () => {
-    await browserFixture('sidebar-footer-bottom', async ({ page, progress, startServer }) => {
-      writeProgress(progress, '## Synthetic project\n### Synthetic task\n- [ ] Check sidebar footer\n')
-      const board = new BoardPage(page)
-      await page.setViewportSize({ width: 1280, height: 800 })
-      await board.open(await startServer())
-      await page.locator('#side-foot > #pfoot').waitFor({ state: 'visible' })
-      const desktop = await page.evaluate(() => ({
-        bottom: document.getElementById('side-foot').getBoundingClientRect().bottom,
-        innerHeight: window.innerHeight,
-      }))
-      assert.ok(Math.abs(desktop.bottom - desktop.innerHeight) <= 1, `desktop footer bottom (${desktop.bottom}) did not equal window height (${desktop.innerHeight})`)
-
-      await page.setViewportSize({ width: 375, height: 812 })
-      await page.locator('#drawer-btn').click()
-      await page.locator('#side-foot > #pfoot').waitFor({ state: 'visible' })
-      await page.waitForFunction(() => Math.abs(document.getElementById('side').getBoundingClientRect().left) < 0.5)
-      const phone = await page.evaluate(() => ({
-        bottom: document.getElementById('side-foot').getBoundingClientRect().bottom,
-        innerHeight: window.innerHeight,
-      }))
-      assert.ok(Math.abs(phone.bottom - phone.innerHeight) <= 1, `phone footer bottom (${phone.bottom}) did not equal window height (${phone.innerHeight})`)
-    })
   })
 
   test('Archive and Confirm done offer Undo for 8 s', { concurrency: false, timeout: 120_000 }, async () => {

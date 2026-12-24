@@ -214,7 +214,10 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // tests, over the 42 s line of the 60 s default. By the rule of #1715: 53.2 x 1.3 / 0.7, rounded up to five seconds.
   // Grew again with #1955 (PR-b of #1650: 18 new tests; one waits the link request's real 5 s timeout at every entry point): 79.7 s
   // on Windows Node 24 (run 46093905631), over the 70 s line of 100 s. By the rule of #1715: 79.7 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/page-one-use-open.test.mjs': 150_000, // slowest 79.7 s
+  // Cut in two for #2409: the whole file had grown to 105.8 s on Windows Node 24 (run 51470404217). By that run's times of each
+  // test 61.5 s stay here and 45.2 s went to page-hand-over. By the rule of #1715, rounded up to five seconds, for both.
+  'tests/page-one-use-open.test.mjs': 115_000, // slowest 61.5 s
+  'tests/page-hand-over.test.mjs': 85_000, // slowest 45.2 s
   // Grew with #1881's test of the 20 s clock (#1843), which waits the real 20 s: 56.6 s on Windows Node 24 (run
   // 45763999753), over the 42 s line of the 60 s default. By the rule of #1715: 56.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2532's keep timer tests (#2529), which wait out real stand-downs and settling reads: 79.0 s on Windows Node 24
@@ -247,7 +250,13 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   'tests/serve-model.test.mjs': 85_000, // slowest 45.3 s
   // Grew with #2684's tests of the two facts (six tests, 15.8 s): 44.6 s on Windows Node 24 part 11/15 (run 51421659174,
   // #2745), over the 42 s line of the 60 s default. By the rule of #1715: 44.6 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/settings-agents.test.mjs': 85_000, // slowest 44.6 s
+  // Then 60.0 s on a slow Windows Node 24 part 15/17 (run 51644612167, #2787, which does not touch it), over the 59.5 s line:
+  // 60.0 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/settings-agents.test.mjs': 115_000, // slowest 60.0 s
+  // Grew with #2693's companion-file tests: 27.6 s at most when timed before them, 42.4 s on Windows Node 24 part 4/17 (run
+  // 51607324247, #2777, which does not touch it), over the 42 s line of the 60 s default. By the rule of #1715:
+  // 42.4 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/kit.test.mjs': 80_000, // slowest 42.4 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 
@@ -628,7 +637,7 @@ export const partLoads = (files, total) => {
 // Today's number of parts of each split job on each system, on every Node line (#1917): the counts test.yml falls back to
 // when the planner names no matrices, and the most a pull request's selection ever gets.
 export const PART_COUNTS = Object.freeze({
-  board: Object.freeze({ 'ubuntu-latest': 4, 'windows-latest': 15 }),
+  board: Object.freeze({ 'ubuntu-latest': 4, 'windows-latest': 17 }),
   messaging: Object.freeze({ 'ubuntu-latest': 2, 'windows-latest': 3 }),
   journeys: Object.freeze({ 'ubuntu-latest': 1, 'windows-latest': 3 }),
 })

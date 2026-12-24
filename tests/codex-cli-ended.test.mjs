@@ -11,7 +11,7 @@ import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CLI, DAEMON, ENDED_OFF, OTHER, ROUTES, THREAD, candidate, mockDaemon, pause, waitFor, withWorld } from './helpers/codex-ended.mjs'
+import { CLI, DAEMON, ENDED_OFF, OTHER, ROUTES, THREAD, candidate, mockDaemon, pause, readCalls, waitFor, withWorld } from './helpers/codex-ended.mjs'
 
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -236,12 +236,19 @@ test('codex-cli-ended: an ended row\'s answer runs Codex\'s resume command once,
 
 test('codex-cli-ended: the daemon connection stays open while an ended row can still be resumed', { timeout: 30_000 }, () => withHub(async f => {
   candidate(f.world)
-  const daemon = f.startDaemon(f.daemon('kept'))
+  // isListed also reads a listing a late tick left old as undefined (#2485), so open and closed are told from the stand-in's side:
+  // a connection is one proxy process, which writes its number to pidFile and one `argv` line to its log.
+  const pidFile = join(f.dir, 'kept.pid'), log = join(f.dir, 'kept', 'rpc.log')
+  const daemon = f.startDaemon(f.daemon('kept', { pidFile }))
+  const listings = () => readCalls(log).filter(one => one.method === 'thread/loaded/list').length
+  const isOpen = () => { try { process.kill(Number(readFileSync(pidFile, 'utf8')), 0); return true } catch { return false } }
   await waitFor(() => daemon.isListed(THREAD) === false, 10_000, 'a listing with only an ended row')
-  await pause(700)
-  assert.equal(daemon.isListed(THREAD), false, 'still connected ticks later')
+  const before = listings()
+  await waitFor(() => listings() >= before + 5, 10_000, 'listed again, ticks later')
+  assert.equal(readCalls(log).filter(one => one.argv).length, 1, 'on the one connection')
+  assert.equal(isOpen(), true, 'still connected')
   f.world.archive(THREAD)
-  await waitFor(() => daemon.isListed(THREAD) === undefined, 10_000, 'closed once no row can be resumed')
+  await waitFor(() => !isOpen(), 10_000, 'closed once no row can be resumed')
 }))
 
 test('codex-cli-ended: no connection, no listing or a stale listing never resumes an ended row', { timeout: 30_000 }, async () => {
@@ -1124,7 +1131,7 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
     assert.notEqual(row.lineText, s.serveCodexResumePrompt, lang)
     assert.doesNotMatch(row.lineText, /window is closed|視窗已關閉|窗口已关闭/, lang)
     const dom = await pageDom(servePage(s, 'synthetic-ended'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-    // The page opens on Needs you (#2254); an ended row sits in All's Stopped fold, so open it as a person would.
+    // An ended row sits in the Stopped shelf: open its row as a person would (#2722).
     openBoardView(dom, 'all', s.pgStopped)
     assert.ok(dom.text().includes(s.serveLineReopenCodexEnded), `${lang}: drawn on the page`)
     // Queued: it runs in the background. Running, with its receiver still there: delivered, not Unsure.
@@ -1153,6 +1160,36 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
   // The #2054 card of a row that did not end keeps its words.
   world.row(THREAD, 'waiting')
   assert.equal(rowOf(modelOf(world, { connections: [connectionOf()] })).lineText, EN.serveLineReopenCodexCli)
+}))
+
+test('codex-cli-ended: while the resume runs, the status says that a window reopened before the reply is read-only (#2411)', () => withWorld(async world => {
+  const now = Date.now()
+  const stored = { id: 'AB-END-S', target: connectionOf().id, turn: 'session', from: 'board', to: `codex:${THREAD}`, text: 'Teal', hash: '0'.repeat(64), origin: 'local', status: 'uncertain', updated: now - 60_000, claimed: now - 60_000, nonce: NONCE, reply: '', error: '', line: 'reopen', surface: SURFACE_IDS.codexCli }
+  const held = { holdUntil: now + 60_000 }
+  for (const [lang, s] of LANGUAGES) {
+    candidate(world)
+    // The run's own hooks have the row working meanwhile.
+    world.row(THREAD, 'working')
+    const surfaces = one => {
+      const messaging = { connections: [], mailboxes: [], messages: shownMessages({ messages: [one] }) }
+      const model = modelOf(world, { s, connections: [], messages: messaging.messages })
+      const doc = boardDocument(world.view(s), [], [], s, join(world.dir, 'nobody'), false, now, undefined, undefined, messaging)
+      const json = [...doc.working, ...doc.waiting, ...doc.stopped, ...doc.needs, ...doc.queued].find(item => item.message !== undefined)?.message?.line ?? ''
+      return { model, lines: [rowOf(model).receipt?.shown?.line ?? '', boardText(world.view(s), [], s, { width: 400, isColor: false, messaging }), json] }
+    }
+    const running = surfaces({ ...stored, ...held })
+    for (const [at, line] of running.lines.entries()) assert.ok(line.includes(s.statusResumeRunning), `${lang} ${['page', 'terminal', '--json'][at]}: ${line}`)
+    const dom = await pageDom(servePage(s, 'synthetic-resume'), running.model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    assert.ok(dom.text().includes(s.statusResumeRunning), `${lang}: drawn on the page`)
+    // Before a run, once its hold is over, and after its reply the words are gone. So they are for the Codex desktop app, which has no such window.
+    for (const [name, one] of [['queued', { ...stored, status: 'queued', claimed: 0, updated: now }], ['hold over', stored], ['hold passed', { ...stored, holdUntil: now - 1 }], ['read', { ...stored, status: 'acknowledged', reply: 'Done' }], ['app', { ...stored, ...held, surface: SURFACE_IDS.codexApp }]]) {
+      for (const line of surfaces(one).lines) assert.ok(!line.includes(s.statusResumeRunning), `${lang} ${name}: ${line}`)
+    }
+  }
+  // The terminal board cuts a line to its width: at 80 columns the words are still whole.
+  candidate(world)
+  world.row(THREAD, 'working')
+  for (const [lang, s] of LANGUAGES) assert.ok(boardText(world.view(s), [], s, { width: 80, isColor: false, messaging: { connections: [], mailboxes: [], messages: shownMessages({ messages: [{ ...stored, ...held }] }) } }).includes(s.statusResumeRunning), `${lang}: whole at 80 columns`)
 }))
 
 test('codex-cli-ended: a row the receiver would skip shows no promise and refuses the send', async () => {

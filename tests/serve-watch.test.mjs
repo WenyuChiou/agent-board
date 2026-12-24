@@ -35,7 +35,8 @@ after(async () => {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
 
-const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=codex state=working updated=2026-11-16T12:00:00Z -->\n### ${title}\n- [~] Check the synthetic routes\n<!-- /auto session=abcd1234 -->\n`
+// The project carries the title too: a folded row's title is not in the board's first answer, its project is.
+const blockOf = title => `## ${title}\n<!-- auto session=abcd1234 agent=codex state=working updated=2026-11-16T12:00:00Z -->\n### ${title}\n- [~] Check the synthetic routes\n<!-- /auto session=abcd1234 -->\n`
 
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.

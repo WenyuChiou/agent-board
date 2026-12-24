@@ -94,6 +94,8 @@ const writeAt = (file, content, mtimeMs) => {
 }
 
 const listCaptures = (dir, progress) => readdirSync(dir).filter(name => captureHashOf(progress, name) !== null)
+// The page makes a capture file and then writes its text, so a wait that only counts names can meet an empty one.
+const writtenCaptures = expected => expected.filter(item => existsSync(item.file) && readFileSync(item.file, 'utf8') === item.text)
 const listProofs = (dir, progress, kind) => readdirSync(dir).filter(name => questionProofOf(progress, name)?.kind === kind)
 
 const startCliServe = async (world, extraEnv = {}) => {
@@ -512,7 +514,7 @@ test('a busy question lock does not stall the page during a capture flush and ca
     // Release the lock without sending another request: the retry timer must drain all captures automatically.
     try { rmSync(lock, { force: true }) } catch {}
     const deadline = Date.now() + 5_000
-    while (Date.now() < deadline && listCaptures(w.dir, w.path).length < 6) await new Promise(done => setTimeout(done, 25))
+    while (Date.now() < deadline && writtenCaptures(expected).length < 6) await new Promise(done => setTimeout(done, 25))
     assert.equal(listCaptures(w.dir, w.path).length, 6, 'all 6 queued captures must land once lock clears')
     for (const item of expected) {
       assert.equal(existsSync(item.file) ? readFileSync(item.file, 'utf8') : null, item.text)
@@ -973,7 +975,7 @@ test('queued captures land without a restart once --fix moves the abandoned ques
 
     // No request and no restart: the page's own retry takes the lock back.
     const deadline = Date.now() + 5_000
-    while (Date.now() < deadline && listCaptures(w.dir, w.path).length < 6) await new Promise(done => setTimeout(done, 25))
+    while (Date.now() < deadline && writtenCaptures(expected).length < 6) await new Promise(done => setTimeout(done, 25))
     assert.equal(listCaptures(w.dir, w.path).length, 6, 'all 6 queued captures land once the gate is moved: ' + fixed.stdout.slice(0, 400) + fixed.stderr.slice(0, 400))
     for (const item of expected) assert.equal(existsSync(item.file) ? readFileSync(item.file, 'utf8') : null, item.text)
     assert.equal(existsSync(gate), false, 'the gate is moved aside')

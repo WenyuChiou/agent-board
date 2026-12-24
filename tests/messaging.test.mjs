@@ -4,13 +4,14 @@ import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFil
 import { hostname, tmpdir } from 'node:os'
 import { basename, join, sep } from 'node:path'
 import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
 import { createHash } from 'node:crypto'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { partTest } from '../scripts/ci-impact.mjs'
-import { turnOrDeferred } from './helpers/deferred-turn.mjs'
+import { patientMailbox, takeGate, turnOrDeferred } from './helpers/deferred-turn.mjs'
 import { runCodexStop } from './helpers/codex-stop-worker.mjs'
 import { ACK_MAX, FINISHED_KEEP_COUNT, FINISHED_KEEP_MS, MAILBOX_LEASE_MS, MAILBOX_REDELIVERIES, OPEN_CAP, OPEN_LIMIT_MS, address, agentOf, claimMessages, deliveryText, disconnectMessages, dismissMessage, messageReceipt, pruneMessages, queueMessage, rebindMessages } from '../hooks/messaging.ts'
 import { boardClient, connectionPrompt, deliveryPrompt } from '../scripts/message-client.mjs'
@@ -1593,7 +1594,8 @@ test('a queued mailbox message shows busy on the card when a live poller connect
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
     page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
     assert.equal(page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.serveSend('Codex')).disabled, true)
-    assert.ok(page.text().includes(EN.serveSendBusy), page.text())
+    // It waits, so the note names the button that takes it back (#2678).
+    assert.ok(page.text().includes(EN.serveSendHeld(EN.messageTakeBack)), page.text())
 
     // A peer queues a live message behind the mailbox message; the poller takes them in order.
     hub.act('send', { id: 'live-second', target: live.id, turn: 'turn1', text: 'second from peer', source: peer.id, secret: peer.secret }, now + 2)
@@ -1671,6 +1673,9 @@ test('a hook that stops waiting after a running board claimed its message hands 
 
 // A board from before #990 refuses the claim's name, as its field check does. A take without a name is recorded, then
 // answered by the store (`answer`), cut (`cut`) or never answered (`hang`); a take must never send one (#1638).
+// These stand-in boards answer a take 200 ms late, past the 150 ms a hook gives a board, as one does on a busy runner: the
+// tests are about the answer, so their mailbox waits for it (#2115).
+const LATE_ANSWER_MS = 200
 const olderBoard = async (dir, unnamed) => {
   const hub = createMessaging(dir)
   const now = Date.now()
@@ -1683,11 +1688,13 @@ const olderBoard = async (dir, unnamed) => {
       for await (const chunk of req) text += chunk
       const body = JSON.parse(text)
       const action = req.url.split('/').at(-1)
+      if (action === 'mailbox-turn') await new Promise(done => setTimeout(done, LATE_ANSWER_MS))
       if (body.ref !== undefined) throw new Error('UNKNOWN_FIELD')
       if (action === 'mailbox-turn') {
         nameless.push(body)
         if (unnamed === 'cut') { req.socket.destroy(); return }
-        if (unnamed === 'hang') return
+        // Never answered: the hook's own wait has to end it, which for a patient mailbox is the gate file.
+        if (unnamed === 'hang') { writeFileSync(takeGate(dir), ''); return }
       }
       res.end(JSON.stringify(hub.act(action, body, Date.now())))
     } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
@@ -1704,7 +1711,7 @@ test('a hook take on a board started before claims had names takes nothing and l
   let board
   try {
     board = await olderBoard(dir, 'answer')
-    const mailbox = hookMailbox(dir, 2000)
+    const mailbox = patientMailbox(hookMailbox, dir)
     assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
     assert.deepEqual(board.nameless, [])
     assert.equal(mailbox.error, 'BOARD_OLDER')
@@ -1720,7 +1727,7 @@ for (const [unnamed, name] of [['cut', 'a cut take'], ['hang', 'a take that time
     let board
     try {
       board = await olderBoard(dir, unnamed)
-      const mailbox = hookMailbox(dir, 1000)
+      const mailbox = patientMailbox(hookMailbox, dir)
       assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
       assert.deepEqual(board.nameless, [])
       assert.equal(mailbox.hasHeldClaim, false)
@@ -1746,7 +1753,10 @@ test('a hook take on a board that knows a claim\'s name but not a turn\'s number
         for await (const chunk of req) text += chunk
         const body = JSON.parse(text)
         const action = req.url.split('/').at(-1)
-        if (action === 'mailbox-turn') takes.push(Object.keys(body).sort().join(' '))
+        if (action === 'mailbox-turn') {
+          takes.push(Object.keys(body).sort().join(' '))
+          await new Promise(done => setTimeout(done, LATE_ANSWER_MS))
+        }
         // A board started after #990 but before Antigravity's turn numbers (#1396) and turn ids (#319) refuses those fields.
         if (body.seq !== undefined || body.hostTurn !== undefined) throw new Error('UNKNOWN_FIELD')
         res.end(JSON.stringify(hub.act(action, body, Date.now())))
@@ -1754,7 +1764,7 @@ test('a hook take on a board that knows a claim\'s name but not a turn\'s number
     })
     await new Promise(done => server.listen(0, '127.0.0.1', done))
     hub.recordOwner(server.address().port, `http://127.0.0.1:${server.address().port}/?t=synthetic`)
-    const message = await turnOrDeferred(hookMailbox(dir, 2000), ['codex', 'mailbox-session', 'CLI', Date.now(), undefined, { seq: 3, hostTurn: 'synthetic-turn' }], () => hub.snapshot(Date.now()).messages[0].status)
+    const message = await turnOrDeferred(patientMailbox(hookMailbox, dir), ['codex', 'mailbox-session', 'CLI', Date.now(), undefined, { seq: 3, hostTurn: 'synthetic-turn' }], () => hub.snapshot(Date.now()).messages[0].status)
     assert.equal(message.id, 'mailbox-mid-board')
     assert.match(message.ref, /^[0-9a-f]{12}$/)
     assert.ok(takes.every(keys => keys.includes('ref')), takes.join(' | '))
@@ -2687,9 +2697,9 @@ test('a task row\'s route line follows the reason of each poll, its queued recei
     assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: false, ...(reason === undefined ? {} : { reason }) })).status, 200)
     const now = await card()
     // Only this poll's reason: never the one before it, and none after a poll that gives none. The row shows its route line
-    // above the receipt, so the receipt keeps its Queued line rather than say the reason twice.
+    // above the receipt, so the receipt says Queued alone: not the reason twice, and not that the message goes in now.
     assert.equal(now.lineText, reason === undefined ? ordinary : lines[reason], String(reason))
-    assert.equal(now.receipt.shown.line, queued, String(reason))
+    assert.equal(now.receipt.shown.line, reason === undefined ? queued : 'Queued', String(reason))
   }
   const taken = await board.call('/api/messages/poll', { ...credentials, receive: true })
   assert.equal(taken.body.messages.length, 1)
@@ -3064,12 +3074,15 @@ const fixture = async (fn, fault = '', args, routes) => {
   const board = await start(dir, fault, args, routes)
   try { await fn(board, dir) } finally { await board.close().catch(() => undefined); rmSync(dir, { recursive: true, force: true }) }
 }
-const waitFor = async fn => {
+// What a wait adds to its error when it gives up: the Codex fixture says there what its message and its stand-in daemon did.
+let whatHappened = null
+const waitFor = async (fn, ms = 20000) => {
   // Poll + preflight + steer each have their own bounded request. The aggregate
   // must allow those deadlines on a busy Windows host without retrying delivery.
-  const until = Date.now() + 20000
+  const until = Date.now() + ms
   while (Date.now() < until) { const found = await fn(); if (found) return found; await pause(100) }
-  throw new Error('condition timed out')
+  const seen = await whatHappened?.().catch(error => 'and the board did not say more: ' + error.message)
+  throw new Error('condition timed out' + (seen ? '; ' + seen : ''))
 }
 
 // Exercise the LAN handler over loopback without contacting a network interface.
@@ -4634,6 +4647,71 @@ test('a board held 2 s that nobody polls still stops as idle (#1958)', async () 
   assert.equal(ended, 'exited 0')
 }, stallFault(), ['--idle-minutes', '0.03']))
 
+// #2492: a kept connection's idle limit, cut to about 2 s, that passes while the board is held. A request with `x-hold`
+// holds the whole board that many ms before it is answered, without using the CPU, as a slow synchronous call does.
+const keptFault = `const http = require('node:http')
+const { listen, emit } = http.Server.prototype
+http.Server.prototype.listen = function (...rest) {
+  this.keepAliveTimeout = 1000
+  return listen.apply(this, rest)
+}
+http.Server.prototype.emit = function (event, req, ...rest) {
+  if (event === 'request' && req.headers['x-hold']) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(req.headers['x-hold']))
+  return emit.call(this, event, req, ...rest)
+}
+`
+// One connection to the board, kept open between its requests. An answer is its status, or how the connection ended.
+const keptConnection = async address => {
+  const url = new URL(address)
+  const socket = connect({ host: url.hostname, port: Number(url.port) })
+  let text = ''
+  let answer = () => {}
+  let how = 'closed'
+  const ended = new Promise(done => socket.on('close', () => { answer(how); done(how) }))
+  socket.on('error', error => { how = error.code })
+  socket.on('data', data => {
+    text += data
+    const status = /^HTTP\/1\.1 (\d+) /.exec(text)
+    if (status !== null && /\r\n\r\n./.test(text)) answer(Number(status[1]))
+  })
+  await new Promise((done, fail) => { socket.once('connect', done); socket.once('error', fail) })
+  const ask = (hold = 0) => new Promise(done => {
+    text = ''
+    answer = done
+    if (socket.destroyed) return done(how)
+    socket.write(`GET /api/ping HTTP/1.1\r\nhost: ${url.host}\r\nx-board-token: ${url.searchParams.get('t')}\r\n${hold === 0 ? '' : `x-hold: ${hold}\r\n`}\r\n`)
+  })
+  return { ask, ended, close: () => socket.destroy() }
+}
+
+test('a request that waits on a kept connection while the board is held is answered, on the computer and on the phone (#2492)', { timeout: 60_000 }, async t => fixture(async board => {
+  // The phone's page has no ping: its answer is 404. A request that is cut off has no status at all.
+  const pages = [[board.address, 200]]
+  const phone = await board.call('/api/lan', {})
+  if (phone.status === 200) pages.push([phone.body.url, 404])
+  else t.diagnostic('No private network address: the phone page is not tried; the computer\'s page is.')
+  for (const [at, answer] of pages) {
+    const [holding, waiting] = [await keptConnection(at), await keptConnection(at)]
+    try {
+      assert.deepEqual(await Promise.all([holding.ask(), waiting.ask()]), [answer, answer])
+      // Held for longer than both connections may be idle; the second request arrives while the board is held.
+      const held = holding.ask(3500)
+      await pause(300)
+      assert.deepEqual([await waiting.ask(), await held], [answer, answer])
+      assert.equal(await waiting.ask(), answer)
+    } finally { holding.close(); waiting.close() }
+  }
+}, keptFault))
+
+test('a kept connection that brings nothing for its limit is still closed by the board (#2492)', { timeout: 60_000 }, async () => fixture(async board => {
+  const idle = await keptConnection(board.address)
+  try {
+    assert.equal(await idle.ask(), 200)
+    assert.equal(await Promise.race([idle.ended, pause(10_000).then(() => 'still open')]), 'closed')
+    assert.equal((await board.call('/api/ping')).status, 200)
+  } finally { idle.close() }
+}, keptFault))
+
 // The flag file holds an error code and how many renames of the claimed store fail with it.
 const failingRename = `const original = fs.renameSync
 fs.renameSync = (from, to) => {
@@ -4755,7 +4833,9 @@ test('a store rename refused for another reason is not retried, and the receiver
 // decides whether a message was durably claimed before the response was lost.
 const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => true) => {
   const upstream = new URL(board.address)
-  let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null
+  let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null, letPolls
+  // held-after-starting: once the board has taken a starting receipt, later polls wait here until letPolls(), then reach the board (#2753).
+  const held = mode === 'held-after-starting' ? new Promise(done => { letPolls = done }) : null
   const server = createServer(async (req, res) => {
     // Every answer closes its connection: a client keeps no idle socket here, so no keep-alive timer of its own can fire
     // after the test has ended (Node 22's undici 6 under a later test's mocked clearTimeout, #1507).
@@ -4773,6 +4853,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
       }
       // forbidden-after-claim: the poll that hands a message out is answered, every later poll is refused for good (403).
       if (isPoll && mode === 'forbidden-after-claim' && hasClaimed) return fail(403)
+      if (isPoll && held && startedBy !== null) await held
       // A starting receipt (#1507). starting-busy: the first is answered as a busy store that saved nothing (503); starting-lost:
       // each reaches the board and its answer is lost; forbidden-after-starting: once the fake daemon has turn/start (isStarted),
       // every later poll of the connection that said it is refused for good, and the polls of any other connection reach the
@@ -4789,7 +4870,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
         return
       }
       if (isStarting && onStarting) await onStarting()
-      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
+      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && mode !== 'held-after-starting' && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
         if (mode === 'network' || mode === 'timeout') {
           faults += 1
           if (mode === 'network') req.socket.destroy()
@@ -4826,7 +4907,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
   await new Promise(done => server.listen(0, '127.0.0.1', done))
   return {
     address: `http://127.0.0.1:${server.address().port}/?t=${upstream.searchParams.get('t')}`,
-    faults: () => faults, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed,
+    faults: () => faults, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed, letPolls: () => letPolls?.(),
     close: () => new Promise(done => { server.close(done); server.closeAllConnections() }),
   }
 }
@@ -6771,6 +6852,16 @@ after(async () => { if (sharedCodex) { await sharedCodex.board.close().catch(() 
 // as the receiver takes only those (THREAD in scripts/codex-receiver.mjs), and a prefix of its own, so never codexThread nor
 // another fixed id. The hundredth used to get 37 characters and the fifty-fifth codexThread (#2670).
 const codexFixtureThread = n => 'c0dec0de-2222-4333-8444-' + String(n).padStart(12, '0')
+// A runner that pauses, a stand-in that answers late and a receiver that stays stuck all end in the same timeout. The status, the
+// reason the receiver holds the message back and the last requests the stand-in got tell them apart (#2750).
+const codexSoFar = async (board, dir) => {
+  const { messages, connections } = (await board.call('/api/board')).body.messaging
+  const sent = messages.filter(one => one.id.endsWith(codexSuffix)).map(one => `${one.id} is ${one.status}`)
+  const held = connections.filter(one => one.session === codexCurrent).map(one => one.reason ? `its connection holds back: ${one.reason}` : 'its connection takes messages')
+  const asked = readdirSync(dir, { recursive: true }).filter(name => name.endsWith('rpc.log'))
+    .map(name => `${name} ends with ${parseCodexLogCalls(readFileSyncSafe(join(dir, name))).map(one => one.method).filter(Boolean).slice(-8).join(', ')}`)
+  return [...sent, ...(held.length ? held : ['it has no connection']), ...asked].join('; ')
+}
 const codexFixture = async fn => {
   if (!sharedCodex) {
     const dir = mkdtempSync(join(tmpdir(), 'board-codex-shared-'))
@@ -6781,7 +6872,8 @@ const codexFixture = async fn => {
   mkdirSync(sub, { recursive: true })
   codexCurrent = codexFixtureThread(n); codexSuffix = '-' + n
   sharedCodex.threads.push(codexCurrent); codexKnown(sharedCodex.dir, ...sharedCodex.threads)
-  try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = '' }
+  whatHappened = () => codexSoFar(sharedCodex.board, sub)
+  try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = ''; whatHappened = null }
 }
 test('every Codex fixture of one run, the thousandth too, gets a thread id of its own that the Codex receiver takes (#2670)', () => {
   const ids = Array.from({ length: 1000 }, (_, i) => codexFixtureThread(i + 1))
@@ -7007,6 +7099,33 @@ test('a busy Codex thread gets the message only after its running turn ends', as
     writeFileSync(endFlag, '')
     await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
     assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
+// Likely what happened in the CI job that failed on the test above: a test a little before it, which saves the message store a few times,
+// took 805 ms there and about 10 ms in the jobs that passed. The receiver looks at a thread every 100 ms and starts its wait again when
+// two looks are more than 200 ms apart, so with a stand-in that waits on such a disk for every request the message never goes.
+test('a message to a Codex thread that was busy goes once the turn ends, also when the stand-in daemon runs on a slow disk (#2750)', async () => codexFixture(async (board, dir) => {
+  const endFlag = join(dir, 'end-turn')
+  const daemon = codexDaemon(dir, { status: 'active', endFlag, diskMs: 160 })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    writeFileSync(endFlag, '')
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
+test('a Codex test that gives up waiting says the status, why the message is held back and what the daemon was asked last (#2750)', () => codexFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, { status: 'active' })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(async () => (await codexConnection(board)).reason)
+    await assert.rejects(waitFor(async () => false, 200), /^Error: condition timed out; AB-CX-001-\d+ is queued; its connection holds back: [\w-]+; rpc\.log ends with .*thread\/\w+/)
   } finally { await receiver.close() }
 }))
 
@@ -8726,18 +8845,24 @@ test('a delivered Codex turn that waits on an approval when another connection c
 const codexInterrupts = daemon => daemon.calls().filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId)
 
 test('a Codex turn whose acceptance the board refuses, because another connection contested the session while turn/start was out, is still interrupted at the limit, and its message settles uncertain once the receiver is back (#318)', () => codexFixture(async (board, dir) => {
-  // The turn begins and waits on an approval at once, and says so; the answer to turn/start comes 1.2 s later. This receiver asks
-  // the board every 2 seconds, as the page's does, so it learns of the contest only from the refused receipt.
-  const daemon = codexDaemon(dir, { approval: 'hold', startDelay: 1200 })
+  // The turn begins and waits on an approval at once, and says so. The test decides what comes first, not a clock (#2753): turn/start is
+  // answered only once the other connection is registered, and the polls the receiver sends after it said `starting` wait until the board
+  // has refused its receipt, for a poll would tell it of the contest too and it would send no receipt.
+  const startHold = join(dir, 'start-hold')
+  writeFileSync(startHold, '')
+  const daemon = codexDaemon(dir, { approval: 'hold', startHold })
+  const proxy = await pollingProxy(board, 'held-after-starting')
   const errors = []
-  const receiver = codexReceiver(board, daemon, { approvalMs: 3000, pollMs: 2000, onError: error => errors.push(error.message) })
+  const receiver = codexReceiver(board, daemon, { boardUrl: proxy.address, approvalMs: 3000, onError: error => errors.push(error.message) })
   let holder
   try {
     assert.equal(await codexSend(board, await codexConnection(board)), 200)
     await waitFor(async () => codexStarts(daemon) === 1)
     holder = (await board.call('/api/messages/register', { agent: 'codex', session: codexCurrent, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session' })).body
+    rmSync(startHold)
     // The board refuses the `accepted` receipt of a contested connection. The turn runs all the same.
     await waitFor(async () => errors.includes('CONTESTED'))
+    proxy.letPolls()
     // The receiver lets its contested connection go, and the board settles the claim that connection held.
     await codexUncertain(board, 'AB-CX-001', 'DISCONNECTED')
     assert.deepEqual(codexInterrupts(daemon), [])
@@ -8750,7 +8875,9 @@ test('a Codex turn whose acceptance the board refuses, because another connectio
     assert.equal(codexStarts(daemon), 1)
   } finally {
     if (holder) await board.call('/api/messages/disconnect', { connection: holder.id, secret: holder.secret, turn: 'session' })
+    proxy.letPolls()
     await receiver.close()
+    await proxy.close()
   }
 }))
 
@@ -8940,7 +9067,9 @@ test('a Codex receiver whose daemon connection is lost while its interrupt is on
     await waitFor(async () => daemon.calls().filter(one => one.argv).length === 2)
     // The turn still waits on its approval in the daemon. The next interrupt is answered.
     writeFileSync(interruptFlag, '')
-    await pause(1500)
+    await waitFor(async () => codexLastProxy(daemon).some(one => one.method === 'turn/interrupt'))
+    // Long enough for a second one, which must not come.
+    await pause(500)
     const methods = codexLastProxy(daemon).filter(one => one.method).map(one => one.method)
     assert.deepEqual([codexLastProxy(daemon).filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId), methods.includes('thread/read') && methods.indexOf('thread/read') < methods.indexOf('turn/interrupt'), codexStarts(daemon)], [['turn-delivery'], true, 1])
   } finally { await receiver.close() }
@@ -8951,14 +9080,20 @@ test('a Codex turn that waits on an approval when the daemon connection is lost 
   const daemon = codexDaemon(dir, { approval: 'hold', pidFile })
   const receiver = codexReceiver(board, daemon, { approvalMs: 3000 })
   try {
-    assert.equal(await codexSend(board, await codexConnection(board)), 200)
+    const connection = await codexConnection(board)
+    // Before the message is sent, so before its turn can have begun to wait.
+    const sent = Date.now()
+    assert.equal(await codexSend(board, connection), 200)
     await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'accepted')
     const began = Date.now()
     process.kill(Number(readFileSync(pidFile, 'utf8')))
     await waitFor(async () => daemon.calls().filter(one => one.argv).length === 2)
     assert.ok(Date.now() - began < 2500, 'the connection was lost before the approval limit')
     assert.equal(codexMethods(daemon).includes('turn/interrupt'), false)
-    await pause(Math.max(0, 3000 - (Date.now() - began)) + 1500)
+    await waitFor(async () => codexLastProxy(daemon).some(one => one.method === 'turn/interrupt'))
+    assert.ok(Date.now() - sent >= 3000, 'the turn was stopped at the limit, not before')
+    // Long enough for a second one, which must not come.
+    await pause(500)
     assert.deepEqual([codexLastProxy(daemon).filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId), codexStarts(daemon)], [['turn-delivery'], 1])
   } finally { await receiver.close() }
 }))
@@ -10504,6 +10639,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
     await rowPage.redraw(rowModel)
     assert.ok(rowPage.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), rowPage.text())
     assert.ok(!rowPage.text().includes(EN.serveSendBusy), `${error} row card must not show serveSendBusy`)
+    assert.ok(!rowPage.text().includes(EN.serveSendHeld(EN.messageDismiss)), `${error} row card must not say the session is held`)
     const rowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
     const rowSend = rowPage.buttons(rowCard).find(one => one.textContent === EN.serveSend('Codex'))
     assert.equal(rowSend.disabled, false, `${error} row send button must be enabled`)
@@ -10543,6 +10679,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
     await askPage.redraw(askModel)
     assert.ok(askPage.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), askPage.text())
     assert.ok(!askPage.text().includes(EN.serveSendBusy), `${error} ask card must not show serveSendBusy`)
+    assert.ok(!askPage.text().includes(EN.serveSendHeld(EN.messageDismiss)), `${error} ask card must not say the session is held`)
     askPage.cards().flatMap(card => askPage.buttons(card)).find(one => one.textContent === EN.pgWriteOwn)?.click()
     const askCard = askPage.cards().find(one => askPage.inputs(one).length)
     askPage.inputs(askCard)[0].value = 'Continue'

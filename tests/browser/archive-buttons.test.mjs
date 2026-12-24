@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { BoardPage } from './board-page.mjs'
-import { browserFixture, monthlyArchive, writeProgress } from './fixture.mjs'
+import { BoardPage, hasFocus } from './board-page.mjs'
+import { browserFixture, monthlyArchive, replaceProgress, writeProgress } from './fixture.mjs'
 
 const finishedTitle = 'Finished synthetic inspection'
 const activeTitle = 'Active synthetic follow-up'
@@ -53,7 +53,7 @@ for (const { name, label, openRow } of [
           await archive.click()
         } else {
           await archive.focus()
-          assert.ok(await archive.evaluate(node => document.activeElement === node), `${label} must take keyboard focus`)
+          assert.ok(await hasFocus(archive), `${label} must take keyboard focus`)
           await page.keyboard.press('Enter')
         }
 
@@ -185,7 +185,7 @@ test('a late Done shelf Archive now answer does not bring back its Undo after a 
     await finished.waitFor({ state: 'detached' })
     // A second task finishes and the person archives it from its row: the board's Undo is now for that task.
     const secondTitle = 'Second synthetic inspection'
-    writeProgress(progress, `${readFileSync(progress, 'utf8').replace(/\s*$/, '\n')}\n<!-- auto session=a2315003 agent=codex state=done updated=${new Date(Date.now() - 30_000).toISOString()} -->\n### ${secondTitle}\n- [x] Check the second result\n<!-- /auto session=a2315003 -->\n`)
+    replaceProgress(progress, `${readFileSync(progress, 'utf8').replace(/\s*$/, '\n')}\n<!-- auto session=a2315003 agent=codex state=done updated=${new Date(Date.now() - 30_000).toISOString()} -->\n### ${secondTitle}\n- [x] Check the second result\n<!-- /auto session=a2315003 -->\n`)
     const second = board.task(secondTitle)
     await second.waitFor({ state: 'visible', timeout: 15_000 })
     const row = await board.openTask(secondTitle)
@@ -227,7 +227,7 @@ test('a Done shelf Archive now answer that comes in time, after the person archi
     }
     // A second task finishes and the person archives it from its row: the board's Undo is now for that task.
     const secondTitle = 'Second synthetic inspection'
-    writeProgress(progress, `${readFileSync(progress, 'utf8').replace(/\s*$/, '\n')}\n<!-- auto session=a2315003 agent=codex state=done updated=${new Date(Date.now() - 30_000).toISOString()} -->\n### ${secondTitle}\n- [x] Check the second result\n<!-- /auto session=a2315003 -->\n`)
+    replaceProgress(progress, `${readFileSync(progress, 'utf8').replace(/\s*$/, '\n')}\n<!-- auto session=a2315003 agent=codex state=done updated=${new Date(Date.now() - 30_000).toISOString()} -->\n### ${secondTitle}\n- [x] Check the second result\n<!-- /auto session=a2315003 -->\n`)
     const second = board.task(secondTitle)
     await second.waitFor({ state: 'visible', timeout: 15_000 })
     const row = await board.openTask(secondTitle)

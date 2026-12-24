@@ -1,6 +1,6 @@
 // Row key disambiguation (#940).
 //
-// A row's key is `project::title`, with `#2`, `#3`, … disambiguation added for repeated titles.
+// The row key of a hand-kept task is `project::title` (an AI's task goes by its session, #1418), with `#2`, `#3`, … disambiguation added for repeated titles.
 // When a task title literally contains `#2` (or any suffix that collides with an assigned repeated key),
 // each task must receive a globally unique row key so that:
 // 1. All rows appear on both the terminal board and the web page.

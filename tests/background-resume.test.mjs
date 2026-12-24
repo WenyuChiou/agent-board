@@ -546,8 +546,12 @@ test('rowReceipt adds the target connection\'s hold reason after Queued, for eac
     assert.ok(plain.shown.line.startsWith(s.statusQueued('')), plain.shown.line)
     for (const reason of HOLDS) {
       const held = heldReceipt(s, { reason })
-      assert.equal(held.shown.line, `${plain.shown.line} ${holdOf(s, reason)}`)
+      assert.equal(held.shown.line, `${plain.shown.line} · ${holdOf(s, reason)}`)
       assert.deepEqual([held.shown.state, held.shown.tone, held.status, held.when, held.text], [plain.shown.state, plain.shown.tone, plain.status, plain.when, plain.text])
+      // A message that would go in at once does not say "now" while it is held.
+      const now = { line: 'now' }
+      assert.equal(heldReceipt(s, {}, now).shown.line, s.statusQueued(s.statusWhenNow))
+      assert.equal(heldReceipt(s, { reason }, now).shown.line, s.statusQueued(holdOf(s, reason)))
     }
   }
 })
@@ -568,10 +572,12 @@ test('rowReceipt does not repeat a hold reason the task row\'s route line alread
   for (const reason of HOLDS) {
     // A task row shows its route line above the receipt: a line that names the reason leaves the receipt as it is.
     assert.deepEqual(heldReceipt(EN, { reason }, {}, 1_000_000, `${holdOf(EN, reason)} ${EN.serveHoldMayJoin}`), plain)
+    // It does not say "now" under that line, in any language.
+    for (const s of [EN, ZH_TW, ZH_CN]) assert.equal(heldReceipt(s, { reason }, { line: 'now' }, 1_000_000, holdOf(s, reason)).shown.line, s.statusQueued('').replace(' · ', ''))
     // A line that names another reason, or none, still leaves the receipt to say this one.
     const other = HOLDS.find(one => one !== reason)
-    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, holdOf(EN, other)).shown.line, `${plain.shown.line} ${holdOf(EN, reason)}`)
-    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, EN.serveLineStepEnd).shown.line, `${plain.shown.line} ${holdOf(EN, reason)}`)
+    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, holdOf(EN, other)).shown.line, `${plain.shown.line} · ${holdOf(EN, reason)}`)
+    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, EN.serveLineStepEnd).shown.line, `${plain.shown.line} · ${holdOf(EN, reason)}`)
   }
 })
 

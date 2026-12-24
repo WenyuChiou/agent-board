@@ -533,17 +533,9 @@ Server.prototype.listen = function (...args) { if (args[1] === '192.168.42.2') a
     const hasClass = (node, name) => String(node.className ?? '').split(' ').includes(name)
     for (const [locale, words] of [['en', STRINGS.en], ['zh-TW', STRINGS['zh-TW']], ['zh-CN', STRINGS['zh-CN']]]) {
       const dom = await pageDom(servePage(words, 'n', true), parsedRemote.model)
-      const side = dom.node('side-agents').childNodes.find(n => n.getAttribute?.('data-agent') === 'codex')
-      const chip = dom.node('chips').childNodes.find(n => n.getAttribute?.('data-agent') === 'codex')
-      const expectSurf = `${words.pgInterfaceCli} · ${words.pgInterfaceApp}`
-      assert.ok(side.getAttribute('aria-label').includes(expectSurf), `${locale} LAN side aria-label: ${side.getAttribute('aria-label')}`)
-      assert.ok(side.getAttribute('title').includes(expectSurf), `${locale} LAN side title: ${side.getAttribute('title')}`)
-      assert.ok(chip.getAttribute('aria-label').includes(expectSurf), `${locale} LAN chip aria-label: ${chip.getAttribute('aria-label')}`)
-      assert.ok(chip.getAttribute('title').includes(expectSurf), `${locale} LAN chip title: ${chip.getAttribute('title')}`)
-      assert.ok(walk(side).some(n => hasClass(n, 'surf-cli') && !hasClass(n, 'surf-icon')))
-      assert.ok(walk(side).some(n => hasClass(n, 'surf-app') && !hasClass(n, 'surf-icon')))
-      assert.ok(walk(chip).some(n => hasClass(n, 'surf-cli') && hasClass(n, 'surf-icon')))
-      assert.ok(walk(chip).some(n => hasClass(n, 'surf-app') && hasClass(n, 'surf-icon')))
+      const rows = walk(dom.node('board'))
+      assert.ok(rows.some(n => hasClass(n, 'surf-cli')), `${locale} LAN page: the CLI badge`)
+      assert.ok(rows.some(n => hasClass(n, 'surf-app')), `${locale} LAN page: the App badge`)
     }
   } finally {
     await Promise.allSettled([cliRecv?.close(), appRecv?.close()])

@@ -1808,14 +1808,32 @@ test('a Codex Stop whose progress write is queued with under 300 ms left persist
   const lock = `${f.progress}.agent-board-lock`
   const serverLock = join(f.directory, 'server.lock')
   const serverOwner = join(f.directory, 'server.owner')
+  // The hook's clock stands at 1,200 ms before its deadline until its event is queued, then at 200 ms before it, so a slow
+  // start or a slow save cannot use that time up.
+  const clock = join(f.home, 'late-stop-clock.cjs')
+  f.save(clock, `const fs = require('node:fs')
+const rename = fs.renameSync
+const deadline = Number(process.env.AB_DEADLINE)
+let now = deadline - 1200
+Date.now = () => now
+fs.renameSync = (from, to) => {
+  const result = rename(from, to)
+  if (/[\\\\/]pending[\\\\/][^\\\\/]+[.]json$/.test(String(to))) now = deadline - 200
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const deadline = String(Date.now() + 1200)
   try {
     writeFileSync(serverLock, String(process.pid))
     writeFileSync(serverOwner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
     f.save(lock, 'held by another process')
-    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 1200)])
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', deadline], { NODE_OPTIONS: `--require ${JSON.stringify(clock)}`, AB_DEADLINE: deadline })
     assert.equal(busy.status, 0, busy.stderr)
     assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
-    assert.equal(calls.length, 0)
+    // This process stood still while the hook ran, so a call the hook made is read only now, before this one.
+    await (await fetch(`http://127.0.0.1:${server.address().port}/after`)).text()
+    assert.deepEqual(calls, ['/after'])
     assert.equal(stopMessage(f).status, 'accepted')
     assert.equal(stopClaimFiles(f).length, 1)
     assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
@@ -16951,13 +16969,16 @@ test('two candidates for one torn recovery claim: exactly one takes it over, at 
   assert.equal(f.install('--apply').status, 0)
   const selected = process.platform === 'win32' ? resolve(f.progress).toLowerCase() : resolve(f.progress)
   const claim = join(f.root, `hook-recovery-${createHash('sha256').update(selected).digest('hex')}.json`)
+  // Written once, before either candidate starts: writing the script again empties it for a moment, and a candidate that
+  // starts from the empty file ends with 0 and no answer (#2717).
+  const script = passAskScript(f)
   for (const age of [0, 10 * 60000]) {
     f.save(claim, '{"version":1,"pid":')
     if (age > 0) ageFile(claim, age)
     const created = Date.now()
     // A torn claim names no token: a candidate names the bytes it read, by their fingerprint (the first 32 hex digits of their SHA-256).
     const fingerprint = tornFingerprint(readFileSync(claim))
-    const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [passAskScript(f), f.root, f.progress, JSON.stringify({ previous: fingerprint, token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
+    const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [script, f.root, f.progress, JSON.stringify({ previous: fingerprint, token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
     const outcomes = results.map(result => {
       assert.equal(result.error, undefined, hookFailure(result))
       assert.equal(result.status, 0, `a pass must answer, not fail, on a torn claim (age ${age} ms): ${hookFailure(result)}`)
@@ -17527,32 +17548,19 @@ test('a recovery helper\'s pass after its release that finds an event still queu
   } finally { await stopRecoveryHelpers(probe) }
 }))
 
-// Guard: a helper that drains with under 400 ms of its job left releases its claim, and an event arrives just after. The first hook's
-// worker reads its clock 6 s behind once its event is queued, so its job was created 6 s ago and ends 2 s after the hook; the helper's first
-// pass replays that event and is held until 200 ms before the job's end. Then the helper releases its claim, and at that moment (inside its
-// own unlink of the claim) a second hook queues an event: with no claim in the way, a new job starts and replays it. That hook reads the
-// right time, so its job has its whole 8 s, also on a slow computer.
+// Guard: a helper that drains with under 400 ms of its job left releases its claim, and an event arrives just after. The first pass has
+// the job's whole 8 s to replay the first event; from then on the helper's clock stands at 200 ms before the job's end, so it is there
+// however long that pass took. Then the helper releases its claim, and at that moment (inside its own unlink of the claim) a second hook
+// queues an event: with no claim in the way, a new job starts and replays it. That hook and its job read the right time.
 test('an event that arrives just after a recovery helper released its claim with under 400 ms left starts a new job that replays it (#2623)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
-  const aged = join(f.home, 'job-created-6s-ago.cjs')
-  f.save(aged, `const fs = require('node:fs')
-if (process.argv.includes('--hook-version') && !fs.existsSync(process.env.AB_LATE_FLAG)) {
-  const rename = fs.renameSync
-  fs.renameSync = (from, to) => {
-    const result = rename(from, to)
-    if (String(to).endsWith('.raw.json')) { const now = Date.now; Date.now = () => now() - 6000 }
-    return result
-  }
-  require('node:module').syncBuiltinESMExports()
-}
-`)
   const afterRelease = join(f.home, 'queue-after-release.cjs')
   f.save(afterRelease, `const fs = require('node:fs')
 const path = require('node:path')
 const child = require('node:child_process')
 if (process.argv.includes('--recover-pending')) {
-  const unlink = fs.unlinkSync
+  const unlink = fs.unlinkSync, now = Date.now
   fs.unlinkSync = (target, ...rest) => {
     const isClaim = path.resolve(String(target)).toLowerCase() === path.resolve(process.env.AB_CLAIM).toLowerCase() && !fs.existsSync(process.env.AB_LATE_FLAG)
     // What the job had left when the helper released its claim.
@@ -17561,7 +17569,7 @@ if (process.argv.includes('--recover-pending')) {
     if (isClaim) {
       fs.writeFileSync(process.env.AB_LATE_FLAG, '')
       const hook = JSON.parse(process.env.AB_LATE_HOOK)
-      hook.args[hook.args.length - 1] = String(Date.now() - 3000)
+      hook.args[hook.args.length - 1] = String(now() - 3000)
       const fired = child.spawnSync(process.execPath, hook.args, { input: hook.input, encoding: 'utf8', windowsHide: true, timeout: 8000 })
       fs.writeFileSync(process.env.AB_LATE_FLAG, JSON.stringify({ pid: fired.pid, status: fired.status }))
     }
@@ -17573,16 +17581,14 @@ if (process.argv.includes('--recover-pending')) {
   const probe = recoveryProbe(f, `(n, real) => {
     const result = real()
     if (n === 1) {
-      try {
-        const left = JSON.parse(fs.readFileSync(process.env.AB_CLAIM, 'utf8')).created + 8000 - 200 - Date.now()
-        if (left > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left)
-      } catch {}
+      const late = JSON.parse(fs.readFileSync(process.env.AB_CLAIM, 'utf8')).created + 8000 - 200
+      Date.now = () => late
     }
     return result
   }`)
   try {
     const flag = join(f.home, 'late-event-after-release'), leftFile = join(f.home, 'left-at-release')
-    const env = { ...probe.env, NODE_OPTIONS: `${probe.env.NODE_OPTIONS} --require ${JSON.stringify(aged)} --require ${JSON.stringify(afterRelease)}`, AB_LATE_HOOK: lateHookOf(f, 'after-release-late'), AB_CLAIM: recovery.lease, AB_LATE_FLAG: flag, AB_LEFT: leftFile }
+    const env = { ...probe.env, NODE_OPTIONS: `${probe.env.NODE_OPTIONS} --require ${JSON.stringify(afterRelease)}`, AB_LATE_HOOK: lateHookOf(f, 'after-release-late'), AB_CLAIM: recovery.lease, AB_LATE_FLAG: flag, AB_LEFT: leftFile }
     const hook = await fireStopWorker(f, env, 'after-release-first')
     assert.equal(hook.status, 0, hook.stderr)
     const seen = recoveryWitness(f, recovery, probe)
@@ -21699,4 +21705,26 @@ test('a native progress write stops at its deadline under continuous interferenc
   assert.match(diskText, /Foreign attempt /)
   assert.doesNotMatch(diskText, /Uncommitted racing title/)
   assert.equal(readFileSync(recordPath, 'utf8'), beforeRecord)
+}))
+
+test('three questions of one report keep their order after the turn ends on the last one', async () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('SessionStart').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { prompt: 'Plan the launch' }).status, 0)
+  const asked = ['Which page goes first?', 'Which colour has the button?', 'Which day do we launch?']
+  assert.equal(f.report('waiting', asked.map(text => `- [?] ${text}`)).status, 0)
+  const needs = () => {
+    // A pass of the terminal board writes down when each question was first seen, as the open page does.
+    const pass = f.command(['--keys', 'down']), board = f.command(['--json'])
+    assert.equal(pass.status, 0, pass.stderr)
+    assert.equal(board.status, 0, board.stderr)
+    return JSON.parse(board.stdout).needs
+  }
+  assert.deepEqual(needs().map(one => one.text), asked)
+  // The block says when it was asked in whole seconds, so the end of the turn is a second later.
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  assert.equal(f.event('Stop', 'turn-1', { stop_hook_active: false, last_assistant_message: asked.join('\n') }).status, 0)
+  const after = needs()
+  assert.deepEqual(after.map(one => one.text), asked)
+  assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
 }))

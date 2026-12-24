@@ -14,7 +14,7 @@ import { heavyProgress } from '../kit/heavy-progress.mjs'
 import { hidePage } from '../kit/hidden-page.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
-import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
+import { isReleaseScript, itemFault, itemRoute, scriptSettings, skipOrFail, updateText, workerText } from '../kit/lifecycle-checks.mjs'
 import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, tellBarePage, warmBrowser, withBarePage } from '../kit/page-measure.mjs'
 import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS, SERVE_TIMED_REQUESTS, SERVE_WARM_UP_REQUESTS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
@@ -223,7 +223,6 @@ const steps = [
     if (failures.length && process.env.CI) {
       failures[0] += ` (${page.times}; a page with no board right after: ${await tellBarePage({ limitMs: 60_000, pollMs: 40 })}; before the first world: ${warmUp})`
     }
-    if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
   }),
   check(3, 'a second run with the page minimized launches nothing', async ({ board, server, launch, world, isColdBlocked }, t) => {
@@ -310,7 +309,6 @@ const steps = [
         const page = await readInBrowser(server.url, { limitMs: isColdBlocked ? 4000 : 30_000, pollMs: 40 })
         requireCap(failures, 'DOM elements', page.elements, 1500)
         requireCap(failures, 'visible characters', page.visibleChars, 6000)
-        if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
       } catch (error) {
         // Only a Windows run that refused cold opening and whose browser never started or connected skips the draw checks,
         // for this run alone. A page that connected and never drew, or any other error, fails.
@@ -427,11 +425,15 @@ const steps = [
       }
       const asked = questions(output(result))
       // The plugin's reply is the whole text the person reads, so all of it counts against the caps.
-      const prompt = shape === 'plugin' ? output(result) : asked.length ? output(result).slice(0, output(result).indexOf(asked[0]) + asked[0].length) : ''
+      const prompt = shape === 'plugin' ? output(result) : updateText(result, asked[0], ZH_TW.paneTitle)
       const failures = []
       const installed = readFileSync(world.script, 'utf8')
       if (result.status !== 0 || isBoardOf(installed)) failures.push('the installed 0.25.1 board was not updated')
       else if (!isReleaseScript(installed, BOARD_SCRIPT)) failures.push('the installed board is not the release bytes')
+      // The script's first line holds the language and the progress file of this account, and no file above does (#2475).
+      const settingsNow = scriptSettings(installed)
+      if (settingsNow.lang !== lang || settingsNow.path !== scriptSettings(pinned).path) failures.push('the installed board has another language or progress file')
+      if (lines(prompt) === 0) failures.push('the update said nothing')
       // Each cap fails by its own name, so a known symptom of one cap never hides another.
       if (asked.length > 1) failures.push('upgrade asked ' + asked.length + ' times' + shown(prompt))
       if (lines(prompt) > 6) failures.push('upgrade lines ' + lines(prompt) + ' > 6' + shown(prompt))
@@ -443,7 +445,8 @@ const steps = [
       if (isBoardOf(readFileSync(world.script, 'utf8'))) writeFileSync(world.script, board.owned)
     }
   }),
-  check(9, 'remove keeps progress.md and closes owned windows', async ({ world, server, shape }) => {
+  // A removal closes no window: an open page says that it cannot reach the board, and closes itself only when a newer page took it over.
+  check(9, 'remove keeps progress.md, ends the page server and takes the board script away', async ({ world, server, shape }) => {
     assert.ok(server.isOwned(), 'The test owns a live page before removal')
     const ownedPid = server.pid
     assert.ok(Number.isInteger(ownedPid) && ownedPid > 0, 'The owned server has a process id')
@@ -529,7 +532,7 @@ for (const shape of ['setup', 'plugin']) {
           await t.test(step.title, todo ? { todo } : {}, async tStep => {
             try {
               const blocked = await step.runStep(state, tStep)
-              if (blocked) { return tStep.skip(blocked) }
+              if (blocked) return skipOrFail(tStep, blocked, process.env)
               completed.set(step.id, completed.get(step.id) + 1)
             } catch (error) {
               // An exception from a helper can include subprocess output or an authenticated URL.

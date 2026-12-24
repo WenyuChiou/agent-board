@@ -89,7 +89,9 @@ import {
   sha256,
   start,
   stoppedPaneBoard,
+  stoppedPaneKey,
   takenName,
+  taskKey,
   test,
   upsertAutoBlock,
   withSeen,
@@ -110,7 +112,7 @@ test('the pane warns once about a torn tail without losing complete tasks', asyn
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const warning = EN.progressIncomplete(1)
   expect(await ui.find({ type: 'Text', text: warning })).toBeDefined()
-  for (let i = 0; i < 7; i++) expect(await ui.find({ type: 'Button', key: `Synthetic day::Day task ${i}` })).toBeDefined()
+  for (let i = 0; i < 7; i++) expect(await ui.find({ type: 'Button', key: taskKey('Synthetic day', 'codex', String(10000000 + i)) })).toBeDefined()
   expect(world.files.get(FILE)).toBe(source)
   expect(JSON.stringify(await ui.drawn()).split(warning).length - 1).toBe(1)
   expect(world.files.has(FILE.replace('.md', '.html'))).toBe(false)
@@ -131,13 +133,13 @@ test('a project with more than 5 blocks shows the 5 most recent and folds the re
   try {
     // The precondition: the project's group is open in Other work.
     expect(await ui.find({ type: 'Text', text: 'Busy' })).toBeDefined()
-    for (const n of [1, 2, 3, 4, 5]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeDefined()
-    for (const n of [6, 7]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeUndefined()
+    for (const n of [1, 2, 3, 4, 5]) expect(await ui.find({ type: 'Button', key: taskKey('Busy', 'codex', String(20000000 + n)) })).toBeDefined()
+    for (const n of [6, 7]) expect(await ui.find({ type: 'Button', key: taskKey('Busy', 'codex', String(20000000 + n)) })).toBeUndefined()
     const more = await ui.find({ type: 'Button', key: 'section::more:project:Busy' })
     expect(JSON.stringify(more)).toContain(EN.groupMore(2))
     // The press opens the rest in place, and the line goes.
     await ui.press({ key: 'section::more:project:Busy' })
-    for (const n of [1, 2, 3, 4, 5, 6, 7]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeDefined()
+    for (const n of [1, 2, 3, 4, 5, 6, 7]) expect(await ui.find({ type: 'Button', key: taskKey('Busy', 'codex', String(20000000 + n)) })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::more:project:Busy' })).toBeUndefined()
   } finally { await ui.unmount() }
 })
@@ -155,7 +157,7 @@ test('the pane names agents by brand name', async ($, on) => {
   await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   for (const [index, name] of ['Codex', 'Claude Code'].entries()) {
-    await ui.press({ key: `ask::Demo::Plan ${index}::0` })
+    await ui.press({ key: `ask::${taskKey('Demo', ['codex', 'claude'][index]!, String(index + 1).repeat(8))}::0` })
     expect(await ui.find({ type: 'Text', text: `Demo › Plan ${index} · ${name}` })).toBeDefined()
     const hint = index === 0 ? 'Reply in the "Plan 0" session (Codex)' : 'Reply in the "Plan 1" session'
     expect(await ui.find({ type: 'Text', text: `${hint}. Can't reply from here.` })).toBeDefined()
@@ -215,11 +217,11 @@ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) test(`pane archive control
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   for (const one of cases) {
-    await ui.press({ key: `Demo::${one.title}` })
+    await ui.press({ key: taskKey('Demo', one.agent, one.id) })
     const live = one.kind === 'working' || one.kind === 'waiting'
     // One drawn tree covers both checks without another host query for each live row.
     const nodes = pressNodes(await ui.drawn() as PressNode)
-    const button = nodes.find(node => node.type === 'Button' && (node.key ?? node.props?.key) === `Demo::${one.title}::archive`)
+    const button = nodes.find(node => node.type === 'Button' && (node.key ?? node.props?.key) === `${taskKey('Demo', one.agent, one.id)}::archive`)
     if (live) {
       expect(button).toBeUndefined()
       expect(nodes.find(node => node.type === 'Text' && pressTexts(node).join('') === STRINGS[lang].archiveLive)).toBeDefined()
@@ -284,10 +286,10 @@ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) test(`Confirm done on the 
   const clock = engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  for (const title of ['Manual', 'Ended Claude', 'Stopped Codex']) {
-    await ui.press({ key: `Demo::${title}` })
-    expect(await ui.find({ type: 'Button', key: `Demo::${title}::done`, text: STRINGS[lang].confirmDone })).toBeDefined()
-    await ui.press({ key: `Demo::${title}::done` })
+  for (const [title, key] of [['Manual', 'Demo::Manual'], ['Ended Claude', taskKey('Demo', 'claude', '11223344')], ['Stopped Codex', taskKey('Demo', 'codex', id)]] as const) {
+    await ui.press({ key })
+    expect(await ui.find({ type: 'Button', key: `${key}::done`, text: STRINGS[lang].confirmDone })).toBeDefined()
+    await ui.press({ key: `${key}::done` })
     expect(await ui.find({ type: 'Text', text: STRINGS[lang].confirmedDone(title) })).toBeDefined()
   }
   expect((world.files.get(JOURNAL) ?? '').split('\n').filter(line => line.startsWith('- '))).toHaveLength(15)
@@ -297,8 +299,8 @@ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) test(`Confirm done on the 
   expect(world.store![`agent:${id}`]).toEqual(stored)
   const overlay = Object.values(world.store!).find(value => value !== null && typeof value === 'object' && 'owner' in value && value.owner === `agent:${id}`)
   expect(overlay).toMatchObject({ completed: { state: 'done', confirmedAt: at } })
-  await ui.press({ key: 'Demo::Live task' })
-  expect(await ui.find({ type: 'Button', key: 'Demo::Live task::done' })).toBeUndefined()
+  await ui.press({ key: taskKey('Demo', 'codex', '55667788') })
+  expect(await ui.find({ type: 'Button', key: `${taskKey('Demo', 'codex', '55667788')}::done` })).toBeUndefined()
   const before = world.files.get(FILE)
   world.files.set(`${INBOX}/codex-turn-${Math.floor((at - 1000) / 1000)}-9.json`, JSON.stringify({ session_id: 'synthetic-confirm-session', cwd: '/work/Demo', prompt: 'old work', last_assistant_message: 'An old turn must not reopen this.' }))
   world.mtime += 1
@@ -316,8 +318,8 @@ test('Confirm done fences the first delayed legacy delivery even when the owner 
   const clock = engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::External task' })
-  await ui.press({ key: 'Demo::External task::done' })
+  await ui.press({ key: taskKey('Demo', 'codex', '91b7a636') })
+  await ui.press({ key: `${taskKey('Demo', 'codex', '91b7a636')}::done` })
   const confirmed = world.files.get(FILE)
   expect(confirmed).toContain('- [x] Old step')
   world.files.set(`${INBOX}/codex-turn-${Math.floor((at - 1000) / 1000)}-1.json`, JSON.stringify({ session_id: 'first-cache-session', cwd: '/work/Demo', prompt: 'Old request', last_assistant_message: 'Old work must stay complete.' }))
@@ -346,8 +348,8 @@ for (const [when, delta] of [['older', -1000], ['equal', 0], ['newer', 1000]] as
   const clock = engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::External task' })
-  await ui.press({ key: 'Demo::External task::done' })
+  await ui.press({ key: taskKey('Demo', 'codex', 'uncached-canceled-session') })
+  await ui.press({ key: `${taskKey('Demo', 'codex', 'uncached-canceled-session')}::done` })
   const confirmed = world.files.get(FILE)
   expect(confirmed).toContain('- [x] Old step')
   expect(confirmed).toContain(canceled)
@@ -379,9 +381,9 @@ test('an absent owner becoming fresh during completion storage is preserved with
   engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::External task' })
+  await ui.press({ key: taskKey('Demo', 'codex', '54af305a') })
   world.beforeStoreSet = key => { if (key.startsWith('completion:')) { world.store![`agent:${id}`] = newer; world.beforeStoreSet = undefined } }
-  await ui.press({ key: 'Demo::External task::done' })
+  await ui.press({ key: `${taskKey('Demo', 'codex', '54af305a')}::done` })
   expect(world.store![`agent:${id}`]).toEqual(newer)
   expect(world.files.get(JOURNAL)).toContain(' · Old step\n')
   expect(await ui.find({ type: 'Text', text: ZH_TW.boardWriteFailed })).toBeDefined()
@@ -451,8 +453,8 @@ test('Confirm done still journals its saved ticks and reports a completion overl
   engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::Target' })
-  await ui.press({ key: 'Demo::Target::done' })
+  await ui.press({ key: taskKey('Demo', 'codex', '16a535f5') })
+  await ui.press({ key: `${taskKey('Demo', 'codex', '16a535f5')}::done` })
   expect(world.files.get(FILE)).toContain('- [x] First')
   expect(world.files.get(JOURNAL)).toContain(' · First\n')
   expect(await ui.find({ type: 'Text', text: ZH_TW.boardWriteFailed })).toBeDefined()
@@ -470,11 +472,11 @@ for (const phase of ['before press', 'during write', 'between final get and set'
   engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::Target' })
+  await ui.press({ key: taskKey('Demo', 'codex', 'b7598460') })
   if (phase === 'before press') world.store![`agent:${id}`] = newer
   else if (phase === 'during write') world.afterWrite = () => { world.store![`agent:${id}`] = newer; return world.files.get(FILE)! }
   else world.beforeStoreSet = key => { if (key === `agent:${id}` || key.startsWith('completion:')) { world.store![`agent:${id}`] = newer; world.beforeStoreSet = undefined } }
-  await ui.press({ key: 'Demo::Target::done' })
+  await ui.press({ key: `${taskKey('Demo', 'codex', 'b7598460')}::done` })
   expect(world.store![`agent:${id}`]).toEqual(newer)
   if (phase === 'before press') {
     expect(world.files.get(FILE)).toBe(file)
@@ -493,8 +495,8 @@ for (const state of ['ended', 'done'] as const) for (const change of ['newer clo
   engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::Target' })
-  await ui.press({ key: 'Demo::Target::done' })
+  await ui.press({ key: taskKey('Demo', 'codex', '493badc9') })
+  await ui.press({ key: `${taskKey('Demo', 'codex', '493badc9')}::done` })
   expect(world.files.get(FILE)).toBe(file)
   expect(world.files.has(JOURNAL)).toBe(false)
   expect(world.store![`agent:${id}`]).toEqual(stored)
@@ -509,10 +511,10 @@ test('a pane Confirm done rechecks changed words and resumed sessions before wri
   engineBeneath(on, world)
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'Demo::Target' })
+  await ui.press({ key: taskKey('Demo', 'codex', '11223344') })
   const changed = file.replace('Later', 'Changed later step').replace('state=ended', 'state=working').replace('11:00:00Z', '12:00:00Z')
   world.files.set(FILE, changed)
-  await ui.press({ key: 'Demo::Target::done' })
+  await ui.press({ key: `${taskKey('Demo', 'codex', '11223344')}::done` })
   expect(world.files.get(FILE)).toBe(changed)
   expect(world.files.has(JOURNAL)).toBe(false)
   expect(await ui.find({ type: 'Text', text: ZH_TW.boardLineChanged })).toBeDefined()
@@ -761,8 +763,8 @@ test('a held older model summary cannot stand over a pane confirmation on its ra
   await clock.advance(5000)
   await entered
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'demo::Migration' })
-  await ui.press({ key: 'demo::Migration::done' })
+  await ui.press({ key: taskKey('demo', 'codex', 'prompt-owner') })
+  await ui.press({ key: `${taskKey('demo', 'codex', 'prompt-owner')}::done` })
   expect(await ui.find({ type: 'Text', text: ZH_TW.confirmedDone('Migration') })).toBeDefined()
   const completed = world.files.get(FILE)
   expect(completed).toContain('state=done')
@@ -1591,8 +1593,8 @@ test('the pane acts: tick a step, hand a task to Claude, take over, ask aside', 
 
   // An ended session in this project can be taken over here.
   await ui.press({ key: 'section::stopped' })
-  await ui.press({ key: 'persona_framework::修 CI' })
-  await ui.press({ key: 'persona_framework::修 CI::take' })
+  await ui.press({ key: taskKey('persona_framework', 'claude', 'a81d0c42') })
+  await ui.press({ key: `${taskKey('persona_framework', 'claude', 'a81d0c42')}::take` })
   expect(submitted.at(-1)).toContain('接手「修 CI」')
   expect(submitted.at(-1)).toContain('剩下：修測試')
 
@@ -2593,8 +2595,8 @@ test('a display control whose setting cannot be saved says so next to it and sta
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    await ui.press({ key: 'ask::persona_framework::Hidden question::0' })
-    await ui.press({ key: 'persona_framework::Hidden question::0::hide' })
+    await ui.press({ key: `ask::${taskKey('persona_framework', 'codex', '55556666')}::0` })
+    await ui.press({ key: `${taskKey('persona_framework', 'codex', '55556666')}::0::hide` })
     await ui.press({ key: 'section::waiting' })
     const controls = async () => JSON.stringify(await ui.findAll({ type: 'Button' }))
     for (const button of ['focus::more', 'section::idle', 'section::steps', 'section::hidden', 'section::stopped', 'section::others', 'count::waiting', 'count::others', 'count::due', 'count::recent', 'notify']) {
@@ -3487,9 +3489,9 @@ test('an ended session elsewhere offers its resume command, copied for the termi
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   await ui.press({ key: 'section::stopped' })
-  await ui.press({ key: 'FLOODABM::跑實驗' })
-  expect(await ui.find({ type: 'Button', key: 'FLOODABM::跑實驗::take' })).toBeUndefined()
-  await ui.press({ key: 'FLOODABM::跑實驗::resume' })
+  await ui.press({ key: taskKey('FLOODABM', 'claude', 'dddddddd-2222-3333') })
+  expect(await ui.find({ type: 'Button', key: `${taskKey('FLOODABM', 'claude', 'dddddddd-2222-3333')}::take` })).toBeUndefined()
+  await ui.press({ key: `${taskKey('FLOODABM', 'claude', 'dddddddd-2222-3333')}::resume` })
   expect(seen.copied).toEqual(["cd '/work/FLOODABM' && claude --resume dddddddd-2222-3333"])
   expect(await ui.find({ type: 'Text', text: '已複製到剪貼簿' })).toBeDefined()
   await ui.unmount()
@@ -3516,8 +3518,8 @@ test('pressing Archive on a stopped task that asks says its question stays', asy
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
     await ui.press({ key: 'section::stopped' })
-    await ui.press({ key: 'demo::Stopped plan' })
-    await ui.press({ key: 'demo::Stopped plan::archive' })
+    await ui.press({ key: taskKey('demo', 'codex', 'a1b2c3d4') })
+    await ui.press({ key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::archive` })
     expect(await ui.find({ type: 'Text', text: ZH_TW.archivedKeptQuestions('Stopped plan', 1) })).toBeDefined()
   } finally {
     await ui.unmount()
@@ -3526,7 +3528,7 @@ test('pressing Archive on a stopped task that asks says its question stays', asy
 
 // #155: an ended session's question under Older archives its task from the pane, only while the block still asks it.
 const ENDED_ASKING = '## demo\n<!-- auto session=a1b2c3d4 agent=codex state=ended updated=2026-10-16T11:00:00Z -->\n### Stopped plan\n- [x] Prepare\n- [?] Notify the team, OK?\n<!-- /auto session=a1b2c3d4 -->'
-const OLDER_ASK = 'older::demo::Stopped plan::1'
+const OLDER_ASK = `older::${taskKey('demo', 'codex', 'a1b2c3d4')}::1`
 const openedOlder = async ($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters<Parameters<typeof test>[1]>[1], board = ENDED_ASKING) => {
   const world: World = { files: new Map([[FILE, board]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true } }
   const clock = engineBeneath(on, world)
@@ -3562,8 +3564,8 @@ test("pressing Archive on an ended session's question after the session resumed 
     expect(await ui.find({ type: 'Text', text: EN.archiveGone })).toBeDefined()
     await clock.advance(2_000)
     // The question is a live card again: its session's own to take off the board.
-    expect(await ui.find({ type: 'Button', key: 'demo::Stopped plan::1::hide' })).toBeDefined()
-    expect(await ui.find({ type: 'Button', key: 'demo::Stopped plan::1::archive' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::1::hide` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::1::archive` })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: EN.archiveLive })).toBeDefined()
   } finally {
     await ui.unmount()
@@ -3650,7 +3652,7 @@ test('Resolve on a retained question whose session came back is refused as chang
     expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(true)
     expect(resolvedCaptures(world, id)).toBe(0)
     expect(world.files.get(FILE)).toBe(back)
-    expect(await ui.find({ type: 'Button', key: 'demo::Stopped plan::1::hide' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::1::hide` })).toBeDefined()
   } finally {
     await ui.unmount()
   }
@@ -3752,7 +3754,7 @@ test('a live question with the id of a retained one offers no Resolve on its car
     world.mtime += 1
     await clock.advance(2_000)
     expect(JSON.stringify(await ui.drawn())).not.toContain(`"${key}::resolve"`)
-    expect(JSON.stringify(await ui.drawn())).not.toMatch(/"demo::Stopped plan::1::resolve"/)
+    expect(JSON.stringify(await ui.drawn())).not.toContain(`"${taskKey('demo', 'codex', 'a1b2c3d4')}::1::resolve"`)
   } finally {
     await ui.unmount()
   }
@@ -3765,18 +3767,18 @@ test('the pane keeps stopped tasks behind one toggle and shows their actions whe
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Stopped plan' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: taskKey('persona_framework', 'claude', 'stopped-session-123') })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'section::stopped', text: '▸ 1 項已停止' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: ZH_TW.empty })).toBeUndefined()
   await ui.press({ key: 'section::stopped' })
   expect(await ui.find({ type: 'Button', key: 'section::stopped', text: '▾ 1 項已停止' })).toBeDefined()
-  await ui.press({ key: 'persona_framework::Stopped plan' })
+  await ui.press({ key: taskKey('persona_framework', 'claude', 'stopped-session-123') })
   for (const action of ['resume', 'take', 'done', 'archive']) {
-    expect(await ui.find({ type: 'Button', key: `persona_framework::Stopped plan::${action}` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${taskKey('persona_framework', 'claude', 'stopped-session-123')}::${action}` })).toBeDefined()
   }
   await ui.press({ key: 'section::stopped' })
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Stopped plan' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: taskKey('persona_framework', 'claude', 'stopped-session-123') })).toBeUndefined()
   expect(world.files.get(FILE)).toBe(board)
   await ui.unmount()
 })
@@ -3790,7 +3792,7 @@ test('a question from a stopped session shows on the Stopped shelf with Resolve'
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   expect(await ui.find({ type: 'Button', key: 'section::waiting' })).toBeUndefined()
   await ui.press({ key: 'section::stopped' })
-  for (const index of [0, 1]) expect(await ui.find({ type: 'Button', key: `persona_framework::Stopped plan::${index}::resolve`, text: EN.resolveQuestion })).toBeDefined()
+  for (const index of [0, 1]) expect(await ui.find({ type: 'Button', key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::${index}::resolve`, text: EN.resolveQuestion })).toBeDefined()
   expect(world.files.get(FILE)).toBe(board)
   await ui.unmount()
 })
@@ -3804,7 +3806,7 @@ test("resolving a stopped session's question closes its ledger record and keeps 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const before = JSON.parse(world.files.get(QUESTIONS)!)
   const record = before.records.find((row: { words: string }) => row.words === 'Publish?')
-  await ui.press({ key: 'persona_framework::Stopped plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })
   await clock.advance(2_000)
   const after = JSON.parse(world.files.get(QUESTIONS)!)
   expect(after.records.find((row: { id: string }) => row.id === record.id)?.isUnresolved).toBe(false)
@@ -3812,7 +3814,7 @@ test("resolving a stopped session's question closes its ledger record and keeps 
   expect(after.records.find((row: { words: string }) => row.words === 'Keep the docs?')?.isUnresolved).toBe(true)
   expect([...world.files].some(([path, text]) => path.includes('-questions-source-') && JSON.parse(text).disposition === 'resolved' && JSON.parse(text).record.id === record.id)).toBe(true)
   expect(world.files.get(FILE)).toBe(board)
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Stopped plan::0::resolve' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: EN.resolveSucceeded })).toBeDefined()
   await ui.unmount()
 })
@@ -3825,7 +3827,7 @@ test('a failed Resolve shows its reason under the pressed question', async ($, o
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   world.failQuestionCapture = 'write'
-  const key = 'persona_framework::Stopped plan::0'
+  const key = `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0`
   await ui.press({ key: `${key}::resolve` })
   await clock.advance(2000)
   expect(await ui.find({ type: 'Text', text: EN.resolveFailed })).toBeDefined()
@@ -3842,7 +3844,7 @@ test('a question asked again after its resolved step was ticked counts under Wai
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const id = JSON.parse(world.files.get(QUESTIONS)!).records[0].id
-  await ui.press({ key: 'persona_framework::Stopped plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })
   await clock.advance(2000)
   world.files.set(FILE, board.replace('[?]', '[x]'))
   world.mtime += 1
@@ -3866,14 +3868,14 @@ test('a resolved done question keeps its result beside the task after the task l
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'persona_framework::Finished plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })
   await clock.advance(2000)
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Finished plan', text: '▸ Finished plan' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: taskKey('persona_framework', 'codex', 'a1b2c3d4'), text: '▸ Finished plan' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: EN.resolveSucceeded })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'section::stopped', text: `▾ ${EN.stoppedCount(1)}` })).toBeDefined()
-  await ui.press({ key: 'persona_framework::Finished plan' })
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Finished plan::archive' })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Finished plan::0::resolve' })).toBeUndefined()
+  await ui.press({ key: taskKey('persona_framework', 'codex', 'a1b2c3d4') })
+  expect(await ui.find({ type: 'Button', key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::archive` })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })).toBeUndefined()
   expect(world.files.get(FILE)).toBe(board)
   await ui.unmount()
 })
@@ -3886,22 +3888,22 @@ test('a changed question explains a refused Resolve beside its button', async ($
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   world.files.set(FILE, board.replace('Publish?', 'Choose a date?'))
-  await ui.press({ key: 'persona_framework::Stopped plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })
   await settledSetup($, world)
   expect(await ui.find({ type: 'Text', text: EN.resolveChanged })).toBeDefined()
-  expect(beneathButton(await ui.drawn(), 'persona_framework::Stopped plan::0', EN.resolveChanged)).toBe(true)
+  expect(beneathButton(await ui.drawn(), `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0`, EN.resolveChanged)).toBe(true)
   const ledger = JSON.parse(world.files.get(QUESTIONS)!)
   expect(ledger.records.some((record: { words: string; isUnresolved: boolean }) => record.words === 'Choose a date?' && record.isUnresolved)).toBe(true)
   await clock.advance(2000)
   expect(await ui.find({ type: 'Text', text: EN.resolveChanged })).toBeDefined()
-  expect(beneathButton(await ui.drawn(), 'persona_framework::Stopped plan::0', EN.resolveChanged)).toBe(true)
+  expect(beneathButton(await ui.drawn(), `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0`, EN.resolveChanged)).toBe(true)
   world.files.set(FILE, `${world.files.get(FILE)}\n## another-project\n### Unrelated task\n- [~] Continue\n`)
   await clock.advance(2000)
-  expect(beneathButton(await ui.drawn(), 'persona_framework::Stopped plan::0', EN.resolveChanged)).toBe(true)
+  expect(beneathButton(await ui.drawn(), `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0`, EN.resolveChanged)).toBe(true)
   await ui.unmount()
 })
 
-test('a resolve result line never shows under a different question', async ($, on) => {
+for (const [who, session] of [['the same task', 'a1b2c3d4'], ['another task with its title', '11223344']] as const) test(`a resolve result line never shows under a different question of ${who}`, async ($, on) => {
   const board = '## persona_framework\n<!-- auto session=a1b2c3d4 agent=codex state=ended updated=2026-10-16T11:00:00Z -->\n### Stopped plan\n- [?] Publish?\n<!-- /auto session=a1b2c3d4 -->'
   const world: World = { files: new Map([[FILE, board]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['stopped'] } }
   const clock = engineBeneath(on, world)
@@ -3909,16 +3911,17 @@ test('a resolve result line never shows under a different question', async ($, o
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   world.failQuestionCapture = 'write'
-  const key = 'persona_framework::Stopped plan::0'
+  const key = `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0`
   await ui.press({ key: `${key}::resolve` })
   await clock.advance(2000)
   expect(beneathButton(await ui.drawn(), key, EN.resolveFailed)).toBe(true)
   world.failQuestionCapture = undefined
-  world.files.set(FILE, board.replace('Publish?', 'Choose a date?').replaceAll('a1b2c3d4', '11223344'))
+  world.files.set(FILE, board.replace('Publish?', 'Choose a date?').replaceAll('a1b2c3d4', session))
   await clock.advance(2000)
-  expect(await ui.find({ type: 'Button', key: `${key}::resolve` })).toBeDefined()
+  const shown = `${taskKey('persona_framework', 'codex', session)}::0`
+  expect(await ui.find({ type: 'Button', key: `${shown}::resolve` })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: EN.resolveFailed })).toBeUndefined()
-  expect(beneathButton(await ui.drawn(), key, EN.resolveFailed)).toBe(false)
+  expect(beneathButton(await ui.drawn(), shown, EN.resolveFailed)).toBe(false)
   await ui.unmount()
 })
 
@@ -3931,12 +3934,12 @@ test('a saved resolution succeeds even when the question index cannot be replace
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const id = JSON.parse(world.files.get(QUESTIONS)!).records[0].id
   world.unwritable = new Set([QUESTIONS])
-  await ui.press({ key: 'persona_framework::Stopped plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })
   await clock.advance(2000)
   expect([...world.files].some(([path, text]) => path.includes('-questions-source-') && JSON.parse(text).disposition === 'resolved' && JSON.parse(text).record.id === id)).toBe(true)
   expect(await ui.find({ type: 'Text', text: EN.resolveSucceeded })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: EN.resolveFailed })).toBeUndefined()
-  expect(await ui.find({ type: 'Button', key: 'persona_framework::Stopped plan::0::resolve' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })).toBeUndefined()
   expect(world.files.get(FILE)).toBe(board)
   await ui.unmount()
 })
@@ -3949,7 +3952,7 @@ test('a failed Resolve stays beside its question through unrelated report change
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   world.failQuestionCapture = 'write'
-  const key = 'persona_framework::Stopped plan::0'
+  const key = `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0`
   await ui.press({ key: `${key}::resolve` })
   await clock.advance(2000)
   expect(beneathButton(await ui.drawn(), key, EN.resolveFailed)).toBe(true)
@@ -3973,7 +3976,7 @@ test('Resolve feedback stays with the matching Done recently row when titles rep
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   world.failQuestionCapture = 'write'
-  const key = 'persona_framework::Finished plan#2::0'
+  const key = `${taskKey('persona_framework', 'codex', '11223344')}::0`
   await ui.press({ key: `${key}::resolve` })
   await clock.advance(2000)
   expect(beneathButton(await ui.drawn(), key, EN.resolveFailed)).toBe(true)
@@ -3990,7 +3993,7 @@ test('a detached Resolve result names its project and task without the repeated-
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'persona_framework::Finished plan#2::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', '11223344')}::0::resolve` })
   await clock.advance(2000)
   expect(await ui.find({ type: 'Text', text: EN.resolveSucceeded })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'persona_framework · Finished plan' })).toBeDefined()
@@ -4010,7 +4013,7 @@ test('Resolve refuses a stopped question that a newer pending inbox turn makes l
   world.files.set(`${INBOX}/codex-turn-1792152000-1.json`, JSON.stringify({ session_id: session, cwd: '/work/persona_framework', last_assistant_message: 'Publish?' }))
   world.mtimes![`${INBOX}/codex-turn-1792152000-1.json`] = Date.parse('2026-10-16T12:00:00Z')
   await clock.advance(1)
-  await ui.press({ key: 'persona_framework::Stopped plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', '865644c9')}::0::resolve` })
   await settledSetup($, world)
   expect(await ui.find({ type: 'Text', text: EN.resolveChanged })).toBeDefined()
   expect(JSON.parse(world.files.get(QUESTIONS)!).records.some((record: { words: string; isUnresolved: boolean }) => record.words === 'Publish?' && record.isUnresolved)).toBe(true)
@@ -4028,10 +4031,10 @@ test('resolving the last question does not add a phantom stopped task when it mo
   await settledSetup($, world)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   expect(await ui.find({ type: 'Button', key: 'section::stopped', text: `▾ ${EN.stoppedCount(2)}` })).toBeDefined()
-  await ui.press({ key: 'persona_framework::Due plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', 'a1b2c3d4')}::0::resolve` })
   await clock.advance(2000)
   expect(await ui.find({ type: 'Button', key: 'section::stopped', text: `▾ ${EN.stoppedCount(1)}` })).toBeDefined()
-  await ui.press({ key: 'persona_framework::Idle plan::0::resolve' })
+  await ui.press({ key: `${taskKey('persona_framework', 'codex', '11223344')}::0::resolve` })
   await clock.advance(2000)
   expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'section::due' })).toBeDefined()
@@ -4053,11 +4056,11 @@ test('the pane shows one line for questions in stopped sessions under Waiting, a
   try {
     expect(await ui.find({ type: 'Button', key: 'section::stoppedAsking', text: `▸ ${EN.stoppedAsking(2)}` })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::waiting' })).toBeUndefined()
-    for (let index = 0; index < 2; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::Synthetic::Plan ${index}::0` })).toBeUndefined()
+    for (let index = 0; index < 2; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::${stoppedPaneKey(index)}::0` })).toBeUndefined()
     await ui.press({ key: 'section::stoppedAsking' })
     expect(await ui.find({ type: 'Button', key: 'section::older', text: `▾ ${EN.sectionOlderQuestions}` })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::stoppedAsking', text: `▾ ${EN.stoppedAsking(2)}` })).toBeDefined()
-    for (let index = 0; index < 2; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::Synthetic::Plan ${index}::0` })).toBeDefined()
+    for (let index = 0; index < 2; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::${stoppedPaneKey(index)}::0` })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: relativeTime(firstAt, at, EN) })).toBeDefined()
     const view = buildView(parseProgress(board), [], null, at, 0, {}, EN, [], {}, ledger)
     expect(pressTarget(view, 'section::stoppedAsking', EN).label).toBe(EN.stoppedAsking(2))
@@ -4079,7 +4082,7 @@ test('Older shows ten questions and a Show all button for the rest', async ($, o
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
     await ui.press({ key: 'section::stoppedAsking' })
-    for (let index = 0; index < OLDER_SHOWN; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::Synthetic::Plan ${index}::0` })).toBeDefined()
+    for (let index = 0; index < OLDER_SHOWN; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::${stoppedPaneKey(index)}::0` })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::olderAll' })).toBeUndefined()
     const expanded = stoppedPaneBoard(12, at)
     const nextLedger = observeQuestions(ledger, parseProgress(expanded), null, [], firstAt, true, 'fixture:more').ledger
@@ -4088,13 +4091,13 @@ test('Older shows ten questions and a Show all button for the rest', async ($, o
     world.mtime += 1
     await clock.advance(2000)
     for (let index = 0; index < 12; index += 1) {
-      const question = await ui.find({ type: 'Button', key: `ask::older::Synthetic::Plan ${index}::0` })
+      const question = await ui.find({ type: 'Button', key: `ask::older::${stoppedPaneKey(index)}::0` })
       if (index < OLDER_SHOWN) expect(question).toBeDefined()
       else expect(question).toBeUndefined()
     }
     expect(await ui.find({ type: 'Button', key: 'section::olderAll', text: EN.showAllQuestions(12) })).toBeDefined()
     await ui.press({ key: 'section::olderAll' })
-    for (let index = 0; index < 12; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::Synthetic::Plan ${index}::0` })).toBeDefined()
+    for (let index = 0; index < 12; index += 1) expect(await ui.find({ type: 'Button', key: `ask::older::${stoppedPaneKey(index)}::0` })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::olderAll' })).toBeUndefined()
   } finally {
     await ui.unmount()
@@ -4564,8 +4567,8 @@ test('finished waiting and ended blocks with open lifecycle steps offer Archive,
   try {
     expect(await ui.find({ type: 'Button', key: 'section::recent' })).toBeDefined()
     await ui.press({ key: 'section::recent' })
-    const waitingKey = 'persona_framework::Waiting finished pane row'
-    const endedKey = 'persona_framework::Old ended pane row'
+    const waitingKey = taskKey('persona_framework', 'antigravity', 'a4000041')
+    const endedKey = taskKey('persona_framework', 'codex', 'codex-ended-1839')
     expect(await ui.find({ type: 'Button', key: waitingKey })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: endedKey })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'archive' })).toBeUndefined()

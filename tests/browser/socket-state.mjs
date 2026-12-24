@@ -33,9 +33,9 @@ export const parseDynamicPorts = text => {
   return numbers.length === 2 ? { start: numbers[0], count: numbers[1] } : null
 }
 
-// Writes socket-state.json into a failed test's evidence when the failure is a socket limit on Windows. It only
-// records; it never retries or hides the failure.
-export const recordSocketState = (failure, evidence) => {
+// Writes socket-state.json into a failed test's evidence when the failure is a socket limit on Windows, and one line with
+// the same record into the job's log, where the failure is read. It only records; it never retries or hides the failure.
+export const recordSocketState = (failure, evidence, print = line => console.error(line)) => {
   if (process.platform !== 'win32' || !SOCKET_LIMIT.test(String(failure?.message ?? ''))) return null
   const system32 = join(process.env.SystemRoot || 'C:\\Windows', 'System32')
   const run = (file, args) => spawnSync(join(system32, file), args, { encoding: 'utf8', timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
@@ -48,5 +48,6 @@ export const recordSocketState = (failure, evidence) => {
     errors: [netstat, ports].filter(one => one.error || one.status !== 0).map(one => one.error?.message ?? `status ${one.status}`),
   }
   writeFileSync(join(evidence, 'socket-state.json'), `${JSON.stringify(record, null, 2)}\n`)
+  print(`socket state (#1810): ${JSON.stringify(record)}`)
   return record
 }

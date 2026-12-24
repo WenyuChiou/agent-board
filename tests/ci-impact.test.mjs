@@ -663,9 +663,10 @@ test('the setup files #1356 added keep their measured weights, so a Windows boar
   const { partFiles, partLoads, BOARD_PART_BUDGET_MS } = await import('../scripts/ci-impact.mjs')
   const table = await readTimes()
   // setup-repair-guidance took 28.2 and 29.9 s in Windows board part 6/7 of main's run 44881995497, which took that part to
-  // 491.5 and 498.7 s of its 480 s (#1757); setup-repair-trust 20.8 s locally (19.5 s in the table's run).
+  // 491.5 and 498.7 s of its 480 s (#1757); setup-repair-trust took 19.5 s in that table's run, and 10.0 s in main's
+  // run 51246997360, after #2405 made it faster. A file the table does not know weighs 5 s, so both stay well over that.
   const slow = ['tests/setup-repair-guidance.test.mjs', 'tests/setup-repair-trust.test.mjs']
-  for (const path of slow) assert.ok(table.files[path] >= 15_000 && table.files[path] <= 40_000, path + ': ' + table.files[path])
+  for (const path of slow) assert.ok(table.files[path] >= 8_000 && table.files[path] <= 40_000, path + ': ' + table.files[path])
   const files = (await boardTestFiles())
   // What #1757 guards is that part's time, not the pairing: since the table deals every part an even share of the
   // self-parted files (#1762, #1912), the two may share a part, which must still fit on a runner 1.6 times slower.
@@ -1269,17 +1270,18 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // On a pull request the planner picks the plugin systems; an empty planner output falls through to both.
   assert.ok(text.includes(`plugin_os: \${{ ${onPr} && steps.plan.outputs.plugin_os || '["ubuntu-latest","windows-latest"]' }}`))
   assert.match(text, /plugin_os:'\["ubuntu-latest","windows-latest"\]'/)
+  const pluginUbuntu = '{"os":"ubuntu-latest","part":"1/2"},{"os":"ubuntu-latest","part":"2/2"}'
   const pluginWin = '{"os":"windows-latest","part":"1/3"},{"os":"windows-latest","part":"2/3"},{"os":"windows-latest","part":"3/3"}'
-  assert.ok(text.includes(`[{"os":"ubuntu-latest","part":"1/1"},${pluginWin}]`))
-  assert.ok(text.includes(`plugin_matrix: \${{ (${onPr} && steps.plan.outputs.plugin_os == '["ubuntu-latest"]')`))
+  assert.ok(text.includes(`[${pluginUbuntu},${pluginWin}]`))
+  assert.ok(text.includes(`plugin_matrix: \${{ (${onPr} && steps.plan.outputs.plugin_os == '["ubuntu-latest"]') && '[${pluginUbuntu}]' ||`))
   // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
   // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
-  // keeps ten minutes: the board in fifteen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in four
+  // keeps ten minutes: the board in seventeen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in four
   // parts, since a part lasts about as long as its share of codex-local (#1130, #1764, #1912).
   const parts = (node, n, os = 'windows-latest') => Array.from({ length: n }, (_, i) => `{"os":"${os}","node":${node},"part":"${i + 1}/${n}"}`).join(',')
   const ubuntu = '{"os":"ubuntu-latest","node":22,"part":"1/1"}', ubuntu24 = '{"os":"ubuntu-latest","node":24,"part":"1/1"}'
-  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 15)}]' || '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 4, 'ubuntu-latest')},${parts(22, 15)},${parts(24, 15)}]') }}`))
+  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 17)}]' || '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 4, 'ubuntu-latest')},${parts(22, 17)},${parts(24, 17)}]') }}`))
   assert.ok(text.includes(`journeys_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
   // The local exchange job runs in two parts on Ubuntu and three on Windows: with the Codex delivery tests the whole
   // Ubuntu run took 92-94% of ten minutes and each Windows part of two up to 67% on main (#1445).

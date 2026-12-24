@@ -265,6 +265,9 @@ test('a terminal board taller than the screen moves its window to show the selec
   expect(frame(null, 'a\nb\nc\nd\nkeys\n', 3, [3, 3])).toBe(`${ESC}[Hc${ESC}[K\nd${ESC}[K\nkeys${ESC}[K${ESC}[J`)
   expect(frame(null, 'a\nb\nc\nd\nkeys\n', 3, [1, 3])).toBe(`${ESC}[Hb${ESC}[K\nc${ESC}[K\nkeys${ESC}[K${ESC}[J`)
   expect(frame(null, 'a\nb\nc\nd\nkeys\n', 3, [0, 0])).toBe(`${ESC}[Ha${ESC}[K\nb${ESC}[K\nkeys${ESC}[K${ESC}[J`)
+  // What stands under the board takes its own rows, and the keys line stays right above it.
+  expect(frame(null, 'a\nb\nc\nd\nkeys\n', 6, [3, 3], ['', 'hint'], 3)).toBe(`${ESC}[Hc${ESC}[K\nd${ESC}[K\nkeys${ESC}[K\n${ESC}[K\nhint${ESC}[K${ESC}[J`)
+  expect(frame(null, 'a\nkeys\n', 0, null, ['', 'hint'])).toBe(`${ESC}[Ha${ESC}[K\nkeys${ESC}[K\n${ESC}[K\nhint${ESC}[K${ESC}[J`)
   const s = STRINGS.en
   const tasks = Array.from({ length: 12 }, (_, n) => `### Synthetic task ${n + 1}\n- [ ] Step of task ${n + 1}\n`).join('')
   const view = viewOf(`# Progress\n\n## notes\n${tasks}`)
@@ -901,7 +904,8 @@ test('the capped watch screen keeps a selected recent task visible before a key 
   for (let i = 0; i < 6; i++) {
     state = pinned(state, items)
     const layout = boardLayout(view, [], state, s, { width: 80, isColor: false })
-    if (items[state.selected]?.key === 'row:demo::Finished 1') {
+    const chosen = items[state.selected]
+    if (chosen?.type === 'row' && chosen.row.title === 'Finished 1') {
       const screenLines = lineList(layout.screen)
       expect(screenLines.length).toBeLessThanOrEqual(24)
       expect(layout.focus).not.toBeNull()

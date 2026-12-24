@@ -18,6 +18,7 @@ import { parseProgress } from '../../hooks/parse'
 import { emptyQuestions } from '../../hooks/questions'
 import { STRINGS } from '../../hooks/strings'
 import type { Strings } from '../../hooks/i18n'
+import { blockId } from '../../hooks/inbox'
 import { buildView } from '../../hooks/view'
 import { CLI_FILES, NOW, PAGE, SAMPLES, SESSION, MIN } from './samples'
 import type { PageAgent, PageSample, PageTask } from './samples'
@@ -419,7 +420,8 @@ const tour = (lang: Lang): string => {
   const frame1 = paneGrid(lang, mode, { opened: [], isAnswered: false })
   const frame2 = paneGrid(lang, mode, { opened: ['waiting'], isAnswered: false })
   const frame3 = paneGrid(lang, mode, { opened: [], isAnswered: true })
-  const endedKey = `acme-web::${ENDED_TITLE[lang]}`
+  // The ended Claude session of samples.ts.
+  const endedKey = `acme-web::~${blockId('claude', 'b72e4d19')}`
   const frameH = paneGrid(lang, mode, { opened: ['others'], isAnswered: false, expanded: endedKey })
   const frameDark = paneGrid(lang, other, { opened: [], isAnswered: false })
   // Each frame has its own ground, so the one coming in covers the one going out.

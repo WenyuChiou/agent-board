@@ -33,31 +33,7 @@ test('at phone widths nothing on the page runs past its edge', { timeout: 180_00
     const board = new BoardPage(page)
     await page.setViewportSize({ width: 375, height: 700 })
     await board.open(await startServer())
-    await page.locator('nav#agents [data-agent]').first().waitFor({ state: 'visible' })
-
-    // On a phone, .ag, .surf-wrap, and .badge inside .chip never overlap.
-    const chipOverlaps = await page.locator('nav#agents .chip').evaluateAll(chips => chips.flatMap(chip => {
-      const ag = chip.querySelector('.ag')?.getBoundingClientRect()
-      const surf = chip.querySelector('.surf-wrap')?.getBoundingClientRect()
-      const badge = chip.querySelector('.badge')?.getBoundingClientRect()
-      const problems = []
-      if (ag && surf && surf.width > 0 && ag.right > surf.left + 0.5) problems.push(`${chip.dataset.agent}: ag overlaps surf`)
-      if (surf && surf.width > 0 && badge && surf.right > badge.left + 0.5) problems.push(`${chip.dataset.agent}: surf overlaps badge`)
-      if (ag && badge && ag.right > badge.left + 0.5) problems.push(`${chip.dataset.agent}: ag overlaps badge`)
-      return problems
-    }))
-    assert.deepEqual(chipOverlaps, [])
-
-    // Ten agents do not fit one phone row: the row scrolls sideways and the page does not.
-    const row = await page.locator('nav#agents .agents-in').evaluate(element => ({
-      clientWidth: element.clientWidth,
-      scrollWidth: element.scrollWidth,
-      overflowX: getComputedStyle(element).overflowX,
-      scrolled: (element.scrollLeft = element.scrollWidth, element.scrollLeft),
-    }))
-    assert.ok(row.scrollWidth > row.clientWidth, JSON.stringify(row))
-    assert.ok(['auto', 'scroll'].includes(row.overflowX), JSON.stringify(row))
-    assert.ok(row.scrolled > 0, JSON.stringify(row))
+    await page.locator('#search').waitFor({ state: 'visible' })
 
     for (const scheme of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme: scheme })
@@ -72,24 +48,34 @@ test('at phone widths nothing on the page runs past its edge', { timeout: 180_00
         }
       }
     }
+  })
+})
 
-    // On a phone the header scrolls away and the icon row stays at the top of the screen.
-    await page.setViewportSize({ width: 375, height: 700 })
-    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight))
-    await page.waitForFunction(() => scrollY > 0)
-    const top = await page.locator('nav#agents').evaluate(element => element.getBoundingClientRect().top)
-    assert.ok(Math.abs(top) <= 2, `the icon row is at ${top}px`)
-
-    // Picking a view from the phone drawer closes the drawer and hides the other sections.
-    await page.evaluate(() => scrollTo(0, 0))
-    await page.locator('#drawer-btn').click()
-    await page.locator('#view-working').waitFor({ state: 'visible' })
-    await page.locator('#view-working').click()
-    await page.locator('#drawer-btn[aria-expanded="false"]').waitFor({ state: 'attached' })
-    await page.locator('[data-sec="needs"]').waitFor({ state: 'hidden' })
-    await page.locator('#drawer-btn').click()
-    await page.locator('#view-needs').click()
-    await page.locator('[data-sec="needs"]').waitFor({ state: 'visible' })
+// An open block cuts 4px outside its edge for the focus ring; a long line inside it must not push it wider than its card.
+test('an open question and an open row with a long line keep to the width of the page', { timeout: 120_000 }, async () => {
+  await browserFixture('open-long-line', async ({ page, progress, startServer }) => {
+    const path = `C:/synthetic/${'a-very-long-folder-name/'.repeat(8)}report.txt`
+    const note = `kept in ${path} and read again by the next run, which writes its own report beside it`
+    const long = (id, project, title, state, steps) => `## ${project}\n<!-- auto session=${id} agent=codex state=${state} updated=${new Date().toISOString()} -->\n### ${title}\n- [x] Read the log — ${note}\n${steps}\n- [ ] Write it down — ${note}\n<!-- /auto session=${id} -->\n`
+    writeProgress(progress, [
+      long('47710301', 'Synthetic asking work', 'Pick the folder', 'waiting', `- [?] Which folder is the right one for ${path}?\n<!-- options=["The first one","${path}"] -->`),
+      long('47710302', 'Synthetic running work', 'Copy the report', 'working', `- [~] Copy ${path} — ${note}`),
+    ].join('\n'))
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 375, height: 800 })
+    await board.open(await startServer())
+    for (const width of [375, 1000]) {
+      for (const what of ['question', 'row']) {
+        await page.setViewportSize({ width, height: 800 })
+        await page.reload()
+        const opened = what === 'question' ? await board.openQuestion('Which folder is the right one') : await board.openTask('Copy the report')
+        await opened.waitFor()
+        const found = await page.evaluate(pastTheEdge)
+        assert.equal(found.page <= 0, true, `${width}px, open ${what}: the page scrolls sideways by ${found.page}px`)
+        assert.deepEqual(found.out, [], `${width}px, open ${what}: boxes end past the screen edge`)
+      }
+    }
   })
 })
 
@@ -123,41 +109,7 @@ test('pressing a waiting question opens its sheet with its answers', { timeout: 
   })
 })
 
-test('below 640 px the three views are tabs', { timeout: 120_000 }, async () => {
-  await browserFixture('phone-view-tabs', async ({ page, progress, startServer }) => {
-    writeProgress(progress, block(0, 'codex'))
-    await page.setViewportSize({ width: 639, height: 812 })
-    const board = new BoardPage(page)
-    await board.open(await startServer())
-
-    const tablist = page.getByRole('tablist')
-    const tabs = tablist.getByRole('tab')
-    await tablist.waitFor({ state: 'visible' })
-    assert.equal(await tabs.count(), 3)
-    // Each tab keeps its label; Needs you shows its count and a named mark, In progress at 0 neither (#2270).
-    assert.deepEqual(await tabs.allTextContents(), ['Needs you1', 'In progress', 'All'])
-    assert.equal(await tablist.getByRole('img', { name: 'Needs your input' }).count(), 1)
-    assert.equal(await tablist.getByRole('img', { name: 'Working' }).count(), 0)
-    const panel = page.getByRole('tabpanel')
-    const needs = tablist.getByRole('tab', { name: 'Needs you' })
-    assert.equal(await needs.getAttribute('aria-selected'), 'true')
-    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
-    const working = tablist.getByRole('tab', { name: 'In progress' })
-    await working.click()
-    assert.equal(await working.getAttribute('aria-selected'), 'true')
-    assert.equal(await needs.getAttribute('aria-selected'), 'false')
-    assert.equal(await panel.getAttribute('aria-labelledby'), 'tab-working')
-    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'hidden' })
-    await tablist.getByRole('tab', { name: 'All', exact: true }).click()
-    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
-
-    await page.setViewportSize({ width: 640, height: 812 })
-    await tablist.waitFor({ state: 'hidden' })
-    await page.locator('#side-views').waitFor({ state: 'visible' })
-  })
-})
-
-test('an agent active on both CLI and App exposes CLI · App in aria-label and paints non-overlapping badges on desktop and phone', { timeout: 180_000 }, async () => {
+test('with an agent active on both CLI and App, each search word finds its own work, and narrow windows keep finished work folded', { timeout: 180_000 }, async () => {
   await browserFixture('page-multi-surface', async ({ page, progress, root, startServer }) => {
     const cliSession = '88888888-8888-4888-8888-888888888881'
     const appSession = '88888888-8888-4888-8888-888888888882'
@@ -195,76 +147,34 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
     const appRecv = await attach(appSession, 'Codex desktop app', 'app-turn')
     try {
       const board = new BoardPage(page)
-      const checkRow = async selector => page.locator(selector).evaluate(node => {
-        const label = node.getAttribute('aria-label') || ''
-        const pills = [...node.querySelectorAll('.surf-pill')].map(p => ({
-          cls: p.className,
-          txt: (p.textContent || '').trim(),
-          box: p.getBoundingClientRect(),
-        }))
-        const ag = node.querySelector('.ag')?.getBoundingClientRect()
-        const badge = node.querySelector('.badge')?.getBoundingClientRect()
-        const boxes = [ag, ...pills.map(p => p.box), badge].filter(Boolean)
-        const overlaps = []
-        for (let i = 0; i + 1 < boxes.length; i += 1) {
-          if (boxes[i].right > boxes[i + 1].left + 0.5) overlaps.push(`${i}:${boxes[i].right}>${boxes[i + 1].left}`)
-        }
-        return { label, pills: pills.map(p => ({ cls: p.cls, txt: p.txt })), overlaps }
-      })
-
       await page.setViewportSize({ width: 1440, height: 900 })
       await board.open(url)
-      await page.waitForFunction(() => {
-        const side = document.querySelector('#side-agents [data-agent="codex"]')
-        return side && side.querySelector('.surf-cli') && side.querySelector('.surf-app')
-      })
-      const side = await checkRow('#side-agents [data-agent="codex"]')
-      assert.ok(side.label.includes('Codex · CLI · App'), side.label)
-      assert.deepEqual(side.overlaps, [])
-      assert.ok(side.pills.some(p => p.cls.includes('surf-cli') && p.txt === 'CLI'))
-      assert.ok(side.pills.some(p => p.cls.includes('surf-app') && p.txt === 'App'))
+      const search = page.locator('#search')
+      await search.fill('app')
+      await board.question('Ship CLI patch?').waitFor({ state: 'hidden' })
+      await board.task('Synthetic App build').waitFor({ state: 'visible' })
+      await search.fill('cli')
+      await board.question('Ship CLI patch?').waitFor({ state: 'visible' })
+      await board.task('Synthetic App build').waitFor({ state: 'hidden' })
+      await search.fill('')
 
       await page.setViewportSize({ width: 375, height: 700 })
-      await page.locator('nav#agents [data-agent="codex"]').waitFor({ state: 'visible' })
-      const chip = await checkRow('nav#agents [data-agent="codex"]')
-      assert.ok(chip.label.includes('Codex · CLI · App'), chip.label)
-      assert.deepEqual(chip.overlaps, [])
-      assert.ok(chip.pills.some(p => p.cls.includes('surf-cli') && p.cls.includes('surf-icon')))
-      assert.ok(chip.pills.some(p => p.cls.includes('surf-app') && p.cls.includes('surf-icon')))
       const overflow = await page.evaluate(pastTheEdge)
       assert.equal(overflow.page <= 0, true, JSON.stringify(overflow))
       assert.deepEqual(overflow.out, [])
 
-      // Right-1/4 cockpit widths (480px and 560px): idle filter bar and bulk archive collapse on narrow HUD and toggle open cleanly.
+      // Right-1/4 cockpit widths (480px and 560px): bulk archive hides on the narrow window and finished work stays folded.
       await page.setViewportSize({ width: 480, height: 900 })
-      await page.locator('#hud-filter-btn').waitFor({ state: 'visible' })
-      assert.equal(await page.locator('#filter-bar').isVisible(), false, '480px HUD hides idle #filter-bar')
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in Needs you')
-      await page.locator('#drawer-btn').click()
-      await page.locator('#view-all').click()
-      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk in All')
+      assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '480px HUD hides #tidy-bulk')
       await page.locator('[data-sec="done"] .shelf').waitFor({ state: 'visible' })
       assert.equal(await page.locator('[data-sec="done"] .shelf.open').count(), 0, '480px HUD keeps Done collapsed on initial load to preserve Working rows')
       await page.locator('[data-sec="done"] .shelf-head').click()
       await page.locator('[data-sec="done"] .shelf.open').waitFor({ state: 'visible' })
-      await page.locator('#hud-filter-btn').click()
-      await page.locator('#filter-bar').waitFor({ state: 'visible' })
       const hud480 = await page.evaluate(pastTheEdge)
       assert.equal(hud480.page <= 0, true, JSON.stringify(hud480))
       assert.deepEqual(hud480.out, [])
-      await page.locator('#hud-filter-btn').click()
-      await page.locator('#filter-bar').waitFor({ state: 'hidden' })
-      // Unchecking the last filter while an AI dropdown is open, then pressing Escape, returns focus to #hud-filter-btn.
-      await page.locator('nav#agents [data-agent="codex"]').click()
-      await page.locator('#filter-bar').waitFor({ state: 'visible' })
-      await page.locator('#filter-bar [data-filter-kind="agent"] button.f-chip').click()
-      await page.locator('#filter-bar [data-filter-kind="agent"] .f-menu').getByRole('menuitemcheckbox', { name: /Codex/ }).click()
-      await page.keyboard.press('Escape')
-      await page.locator('#filter-bar').waitFor({ state: 'hidden' })
-      assert.equal(await page.evaluate(() => document.activeElement?.id), 'hud-filter-btn', 'Escape returns focus to #hud-filter-btn when idle filter bar collapses')
 
       await page.setViewportSize({ width: 560, height: 900 })
-      await page.locator('#side').waitFor({ state: 'visible' })
       assert.equal(await page.locator('#tidy-bulk').isVisible(), false, '560px HUD hides #tidy-bulk in All')
       const hud560 = await page.evaluate(pastTheEdge)
       assert.equal(hud560.page <= 0, true, JSON.stringify(hud560))
@@ -272,5 +182,25 @@ test('an agent active on both CLI and App exposes CLI · App in aria-label and p
     } finally {
       await Promise.all([cliRecv.close(), appRecv.close()])
     }
+  })
+})
+
+test('a count at the top of a phone page brings its part into sight below the top bar (#2722)', { timeout: 120_000 }, async () => {
+  await browserFixture('count-below-bar', async ({ page, progress, startServer }) => {
+    const working = index => block(index, index % 2 ? 'claude' : 'codex').replace('state=waiting', 'state=working').replace('- [?] Choose', '- [~] Read')
+    writeProgress(progress, [...Array.from({ length: 4 }, (_, index) => block(index, 'claude')), ...Array.from({ length: 14 }, (_, index) => working(index + 4))].join('\n'))
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 375, height: 700 })
+    await board.open(await startServer())
+    await page.locator('#jump-run').press('Enter')
+    const heading = page.locator('#board [data-sec="working"] .sec-head')
+    await page.waitForFunction(() => document.querySelector('#board [data-sec="working"] .sec-head').getBoundingClientRect().top < 120)
+    const [bar, top] = [await page.locator('#head').boundingBox(), await heading.boundingBox()]
+    assert.equal(bar.y, 0, 'the top bar stays at the top')
+    assert.ok(top.y >= bar.height, `heading at ${top.y}, under a bar that ends at ${bar.height}`)
+    // The keyboard goes on from the part the count brought in, so nothing scrolls back up.
+    await page.keyboard.press('Tab')
+    assert.equal(await page.evaluate(() => Boolean(document.activeElement.closest('[data-sec="working"]'))), true, 'the next Tab is in the running part')
+    assert.ok((await heading.boundingBox()).y < 120, 'the part stays in sight')
   })
 })

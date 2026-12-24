@@ -9,7 +9,7 @@ import { emptyQuestions, observeQuestions, parseQuestions, questionsJson } from 
 import { serveModel } from '../hooks/serve'
 import { EN } from '../hooks/strings-en'
 import { answeredJson, answeredPath, buildView } from '../hooks/view'
-import { engineBeneath, FILE, INBOX, knownFailure, makeWorld, noMachineIds, noSilentPress, PANE, PANE_MS, PROPS, start, visiblePaneText } from './fixtures/pane-world'
+import { engineBeneath, FILE, INBOX, knownFailure, makeWorld, noMachineIds, noSilentPress, PANE, PANE_MS, PROPS, start, taskKey, visiblePaneText } from './fixtures/pane-world'
 import type { World } from './fixtures/pane-world'
 import { bigBoard, bigWorld, timeStretches, untilQuiet } from './fixtures/big-board'
 
@@ -91,7 +91,7 @@ describe('L1 first run', () => {
     await ui.press({ key: 'section::others' })
     const afterPress = visiblePaneText(await ui.drawn())
     noSilentPress({ surface: 'pane', card: 'Other work', button: 'open', before: beforePress, after: afterPress })
-    expect(await ui.find({ type: 'Button', key: 'api-gateway::Ship request tracing' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: taskKey('api-gateway', 'codex', 'a1b2c3d4') })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'No work in progress right now.' })).toBeUndefined()
     await noPaneMachineIds(afterPress, world)
     await ui.unmount()
@@ -237,7 +237,7 @@ describe('L3 across agents and sessions', () => {
     expect(beforeHide).toContain("Can't reply from here.")
     const project = parseProgress(initial)[0]!
     const task = project.tasks[0]!
-    const key = `${project.name}::${task.title}::${task.steps.findIndex(step => step.status === 'waiting')}`
+    const key = `${taskKey(project.name, task.auto!.agent, task.auto!.resume ?? task.auto!.session)}::${task.steps.findIndex(step => step.status === 'waiting')}`
     expect(await ui.find({ type: 'Button', key: `${key}::hide` })).toBeDefined()
     const records = () => parseQuestions(world.files.get(FILE.replace('.md', '-questions.json')) ?? '')?.records
     const id = records()?.find(record => record.isUnresolved)?.id
@@ -356,7 +356,7 @@ describe('L3b messages between sessions and agents', () => {
       expect(before).toContain('node check-gateway.mjs')
       const project = parseProgress(source)[0]!
       const task = project.tasks[0]!
-      const key = `${project.name}::${task.title}::${task.steps.findIndex(step => step.status === 'waiting')}`
+      const key = `${taskKey(project.name, task.auto!.agent, task.auto!.resume ?? task.auto!.session)}::${task.steps.findIndex(step => step.status === 'waiting')}`
       expect(await ui.find({ type: 'Button', key: `${key}::resume` })).toBeDefined()
       await ui.press({ key: `${key}::resume` })
       await clock.advance(10)
