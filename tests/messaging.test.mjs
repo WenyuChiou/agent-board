@@ -10,7 +10,7 @@ import { after, test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { partTest } from '../scripts/ci-impact.mjs'
-import { turnOrDeferred } from './helpers/deferred-turn.mjs'
+import { patientMailbox, takeGate, turnOrDeferred } from './helpers/deferred-turn.mjs'
 import { runCodexStop } from './helpers/codex-stop-worker.mjs'
 import { ACK_MAX, FINISHED_KEEP_COUNT, FINISHED_KEEP_MS, MAILBOX_LEASE_MS, MAILBOX_REDELIVERIES, OPEN_CAP, OPEN_LIMIT_MS, address, agentOf, claimMessages, deliveryText, disconnectMessages, dismissMessage, messageReceipt, pruneMessages, queueMessage, rebindMessages } from '../hooks/messaging.ts'
 import { boardClient, connectionPrompt, deliveryPrompt } from '../scripts/message-client.mjs'
@@ -1671,6 +1671,9 @@ test('a hook that stops waiting after a running board claimed its message hands 
 
 // A board from before #990 refuses the claim's name, as its field check does. A take without a name is recorded, then
 // answered by the store (`answer`), cut (`cut`) or never answered (`hang`); a take must never send one (#1638).
+// These stand-in boards answer a take 200 ms late, past the 150 ms a hook gives a board, as one does on a busy runner: the
+// tests are about the answer, so their mailbox waits for it (#2115).
+const LATE_ANSWER_MS = 200
 const olderBoard = async (dir, unnamed) => {
   const hub = createMessaging(dir)
   const now = Date.now()
@@ -1683,11 +1686,13 @@ const olderBoard = async (dir, unnamed) => {
       for await (const chunk of req) text += chunk
       const body = JSON.parse(text)
       const action = req.url.split('/').at(-1)
+      if (action === 'mailbox-turn') await new Promise(done => setTimeout(done, LATE_ANSWER_MS))
       if (body.ref !== undefined) throw new Error('UNKNOWN_FIELD')
       if (action === 'mailbox-turn') {
         nameless.push(body)
         if (unnamed === 'cut') { req.socket.destroy(); return }
-        if (unnamed === 'hang') return
+        // Never answered: the hook's own wait has to end it, which for a patient mailbox is the gate file.
+        if (unnamed === 'hang') { writeFileSync(takeGate(dir), ''); return }
       }
       res.end(JSON.stringify(hub.act(action, body, Date.now())))
     } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
@@ -1704,7 +1709,7 @@ test('a hook take on a board started before claims had names takes nothing and l
   let board
   try {
     board = await olderBoard(dir, 'answer')
-    const mailbox = hookMailbox(dir, 2000)
+    const mailbox = patientMailbox(hookMailbox, dir)
     assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
     assert.deepEqual(board.nameless, [])
     assert.equal(mailbox.error, 'BOARD_OLDER')
@@ -1720,7 +1725,7 @@ for (const [unnamed, name] of [['cut', 'a cut take'], ['hang', 'a take that time
     let board
     try {
       board = await olderBoard(dir, unnamed)
-      const mailbox = hookMailbox(dir, 1000)
+      const mailbox = patientMailbox(hookMailbox, dir)
       assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
       assert.deepEqual(board.nameless, [])
       assert.equal(mailbox.hasHeldClaim, false)
@@ -1746,7 +1751,10 @@ test('a hook take on a board that knows a claim\'s name but not a turn\'s number
         for await (const chunk of req) text += chunk
         const body = JSON.parse(text)
         const action = req.url.split('/').at(-1)
-        if (action === 'mailbox-turn') takes.push(Object.keys(body).sort().join(' '))
+        if (action === 'mailbox-turn') {
+          takes.push(Object.keys(body).sort().join(' '))
+          await new Promise(done => setTimeout(done, LATE_ANSWER_MS))
+        }
         // A board started after #990 but before Antigravity's turn numbers (#1396) and turn ids (#319) refuses those fields.
         if (body.seq !== undefined || body.hostTurn !== undefined) throw new Error('UNKNOWN_FIELD')
         res.end(JSON.stringify(hub.act(action, body, Date.now())))
@@ -1754,7 +1762,7 @@ test('a hook take on a board that knows a claim\'s name but not a turn\'s number
     })
     await new Promise(done => server.listen(0, '127.0.0.1', done))
     hub.recordOwner(server.address().port, `http://127.0.0.1:${server.address().port}/?t=synthetic`)
-    const message = await turnOrDeferred(hookMailbox(dir, 2000), ['codex', 'mailbox-session', 'CLI', Date.now(), undefined, { seq: 3, hostTurn: 'synthetic-turn' }], () => hub.snapshot(Date.now()).messages[0].status)
+    const message = await turnOrDeferred(patientMailbox(hookMailbox, dir), ['codex', 'mailbox-session', 'CLI', Date.now(), undefined, { seq: 3, hostTurn: 'synthetic-turn' }], () => hub.snapshot(Date.now()).messages[0].status)
     assert.equal(message.id, 'mailbox-mid-board')
     assert.match(message.ref, /^[0-9a-f]{12}$/)
     assert.ok(takes.every(keys => keys.includes('ref')), takes.join(' | '))
