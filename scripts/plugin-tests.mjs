@@ -105,14 +105,21 @@ export const childCommand = (file, command = 'claude', platform = process.platfo
     : { command, args, shell: false }
 }
 
+// `claude plugin test` makes a folder with three files in the system's temp folder for every test. On GitHub's Windows
+// machines that is the system disk, which now and then answers nothing for about four seconds: both files' tests then
+// stand still and go over their limit (#1786). RUNNER_TEMP is on the other disk, where the checkout is.
+export const childEnv = (env = process.env, platform = process.platform) =>
+  platform === 'win32' && env.RUNNER_TEMP ? { ...env, TEMP: env.RUNNER_TEMP, TMP: env.RUNNER_TEMP } : env
+
 // The names reach a shell on Windows, so anything outside the safe set is refused first, and counts as a failure.
-export const runChild = (file, command = 'claude', platform = process.platform) =>
+export const runChild = (file, command = 'claude', platform = process.platform, from = process.env) =>
   new Promise(done => {
     if (!SAFE_NAME.test(file)) return done({ code: 1, output: `plugin-tests: refusing test file name ${JSON.stringify(file)}: only letters, digits, space and _ . / - ( ) are allowed\n` })
     const one = childCommand(file, command, platform)
+    const env = childEnv(from, platform)
     const child = one.shell
-      ? spawn(one.command, { stdio: ['ignore', 'pipe', 'pipe'], shell: true })
-      : spawn(one.command, one.args, { stdio: ['ignore', 'pipe', 'pipe'] })
+      ? spawn(one.command, { stdio: ['ignore', 'pipe', 'pipe'], shell: true, env })
+      : spawn(one.command, one.args, { stdio: ['ignore', 'pipe', 'pipe'], env })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
     child.stderr.on('data', chunk => { output += chunk })
