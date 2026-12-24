@@ -834,6 +834,7 @@ export const EN: Strings = {
   chatFailed: (reason: string): string => `The board could not be shown (${reason}). Check that the board file can be read, then ask again.`,
   boardEverywhere: (path: string): string => `To see this board from another agent: /board in Gemini CLI and OpenCode, $agent-board in Codex, /agent-board in the others; in any terminal: node "${path}" --watch`,
   boardKeysMove: '↑↓/jk select · Enter open · o browser · q quit',
+  boardKeysMoveShort: '↑↓ · Enter · o · q quit',
   boardKeyBulkArchive: 'A bulk archive',
   boardKeyTick: 'x done',
   boardKeyArchive: 'a archive',

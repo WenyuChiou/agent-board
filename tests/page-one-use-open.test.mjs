@@ -405,6 +405,20 @@ const assertRefused = (label, out, status, note) => {
   assert.equal(out.includes('synthetic-quiet'), false)
 }
 
+test('over SSH a board longer than the screen keeps its keys line above the forward hint, and never scrolls', { timeout: 60_000 }, async () => {
+  await withCliFixture({ openResult: false }, async ({ env, progress, script, shim }) => {
+    const rows = 14, columns = 60
+    writeFileSync(progress, `# Progress\n## Demo\n${Array.from({ length: 12 }, (_, n) => `### Synthetic task ${n + 1}\n- [ ] Step ${n + 1}\n`).join('')}`)
+    writeFileSync(shim, `${TTY_SHIM}process.stdout.rows = ${rows}; process.stdout.columns = ${columns};\n`)
+    const out = await driveWatch(script, { ...env, ...SSH }, shim, [{ what: 'the forward hint', until: text => /for a one-use link\.[^\u001b]*\u001b\[/.test(text) }])
+    const screen = out.slice(out.lastIndexOf('\u001b[H') + 3).split('\u001b[J')[0]
+    const lines = screen.split('\n').map(line => line.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ''))
+    assert.match(lines.at(-1), /^Forward port to open the page: ssh -L \d+:127\.0\.0\.1:\d+ [^,]+, then press o/, 'the command is one line, left for the terminal to wrap')
+    assert.ok(lines.at(-3).endsWith(EN.boardKeysMove) || lines.at(-3).endsWith(EN.boardKeysMoveShort), lines.at(-3))
+    assert.ok(lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / columns)), 0) <= rows, lines.join('\n'))
+  })
+})
+
 test('a kept older server that cannot make a link refuses with the next step', { timeout: 90_000 }, async () => {
   await withLegacyBoard({ openResult: false, recordOpen: true }, async ({ env, script, shim, port }) => {
     const sshEnv = { ...env, ...SSH }
