@@ -25,6 +25,7 @@ const { turnsFor, redact } = await import('../hooks/board.ts')
 const { countManualDone, cutBlockLines } = await import('../hooks/blocks.ts')
 const { handKeptSeenAt } = await import('../hooks/view.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
+const lostBoard = await import('../hooks/lost-board.ts')
 const { psQuote } = await import('../hooks/connect.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const NOW = PAGE_NOW
@@ -46,12 +47,14 @@ const publisher = () => {
     return source.slice(start, stop)
   }
   const selected = [
-    'const REWRITE_TRIES = 3; const AGAIN = Symbol("again"); let measuredStore = 0; let measuredPruned = { agent: 0, mirror: 0, turns: 0 }; let pendingCache = null; let pageStateFailure = null; let pageBacklogDueAt = null; let publishedPageDone = null; let publishedPageState = null; const verifiedPageDone = new Set(); let questionWrite = 0; const LEDGER_RENAMES = d.LEDGER_RENAMES;',
+    'const REWRITE_TRIES = 3; const AGAIN = Symbol("again"); let measuredStore = 0; let measuredPruned = { agent: 0, mirror: 0, turns: 0 }; let pendingCache = null; let pageStateFailure = null; let pageBacklogDueAt = null; let publishedPageDone = null; let publishedPageState = null; let boardTold = null; const verifiedPageDone = new Set(); let questionWrite = 0; const LEDGER_RENAMES = d.LEDGER_RENAMES;',
     extract('const POLL_MS =', '\n'),
     extract('const PRUNED_PER_SWEEP =', '\n'),
     extract('const readText =', '\n\n// Every write this session'),
     extract('const removeFiles =', '\n\n// A rename either'),
     extract('const replaceFile =', '\n\ntype Completion'),
+    extract('const mendedText =', '\nconst asBoard ='),
+    extract('const putBack =', '\n\n// The last good copy'),
     extract('const rewrite = async', "\n\n// This session's block"),
     extract('const readInboxRecord =', '\n\nconst writeInboxRecord ='),
     extract('const syncPageState =', '\n\n// The moment a view'),
@@ -60,8 +63,8 @@ const publisher = () => {
     extract('const inboxFailure =', '\n\n// A claim can expire'),
     extract('const stalePageDone =', '\n\n// When each inbox file'),
   ].join('\n')
-  return new Function('d', `const { pageStatePath, pageDonePath, pageDoneHash, readPageDone, readPageState, keepInboxDone, addPruned, progressPath, inboxPath, turnsFor, wordsOf, isInboxFile, sepOf, redact, isWindows, sha256, psQuote, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt, messageOf } = d;\n${stripTypeScriptTypes(selected)}\nreturn { syncPageState, pendingTurns, stalePageDone, isVerified: file => verifiedPageDone.has(file), warning: () => warningOf({ size: 0, projects: [] }, d.s, {}, d.at).warning }`)({
-    ...livePage, LEDGER_RENAMES, keepInboxDone, addPruned, turnsFor, redact, isInboxFile, sha256, psQuote,
+  return new Function('d', `const { pageStatePath, pageDonePath, pageDoneHash, readPageDone, readPageState, keepInboxDone, addPruned, progressPath, inboxPath, turnsFor, wordsOf, isInboxFile, sepOf, redact, isWindows, sha256, psQuote, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt, messageOf, lostText, copyPath, isWhole, restoredBoard, remainsOf, restoredPath, restoredNote, lostLines } = d;\n${stripTypeScriptTypes(selected)}\nreturn { syncPageState, pendingTurns, stalePageDone, isVerified: file => verifiedPageDone.has(file), warning: () => warningOf({ size: 0, projects: [] }, d.s, {}, d.at).warning }`)({
+    ...livePage, ...lostBoard, LEDGER_RENAMES, keepInboxDone, addPruned, turnsFor, redact, isInboxFile, sha256, psQuote,
     storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt,
     progressPath: async engine => engine.taskPath,
     inboxPath: path => join(dirname(path), 'progress-inbox'),
