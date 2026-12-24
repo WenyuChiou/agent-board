@@ -98,7 +98,7 @@ test('the terminal board names doctor --fix for a busy lock', () => fixture(({ p
   const result = play('q', stuckLockPreload(deadPid))
   assert.equal(result.error, undefined)
   assert.equal(result.status, 0, result.stderr)
-  assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
+  assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run\s+agent-board doctor --fix\./)
   assert.doesNotMatch(result.stdout, /their history was not saved/)
   assert.equal(readFileSync(paths.journal, 'utf8'), HISTORY)
 }))
@@ -111,7 +111,7 @@ test('a stuck lock costs the terminal board one lock wait per run, not one per v
   // The lock's wait budget is 2,000 ms; every view after the first finds the same stuck lock and does not wait again.
   const waited = waitedMs(result)
   assert.ok(waited >= 1_000 && waited <= 2_500, `waited ${waited} ms`)
-  assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
+  assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run\s+agent-board doctor --fix\./)
 }))
 
 test('the terminal board saves its journal once the stuck lock is gone, in the same run (#2293)', () => fixture(({ dir, paths, play }) => {

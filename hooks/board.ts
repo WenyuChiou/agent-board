@@ -255,6 +255,8 @@ const fitWords = (raw: string, width: number, isWide: boolean): string => {
 
 const MARK: Record<string, string> = { done: '✓', doing: '▸', todo: '○', waiting: '●', running: '◐', blocked: '!', cancelled: '–' }
 
+// A command to run stays on one line, so it can be copied.
+const NOTE_COMMAND = /agent-board doctor(?: --\w+)?/g
 // Recovery advice must stay readable even when it is longer than one terminal row.
 const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const columns = columnsOf(isWide)
@@ -262,7 +264,7 @@ const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const limit = Math.max(2, width)
   let line = ''
   let used = 0
-  for (const char of plain(raw)) {
+  for (const char of plain(raw).replace(NOTE_COMMAND, command => command.replaceAll(' ', '\u00a0'))) {
     if (used + columns(char) > limit) {
       const space = line.lastIndexOf(' ')
       lines.push(space > 0 ? line.slice(0, space) : line)
@@ -274,7 +276,7 @@ const wrapNote = (raw: string, width: number, isWide = false): string[] => {
     used += columns(char)
   }
   if (line !== '') lines.push(line)
-  return lines
+  return lines.map(one => one.replaceAll('\u00a0', ' '))
 }
 
 const stepLine = (step: ViewStep): string => `${MARK[step.status] ?? '○'} ${step.number === null ? '' : `${step.number} `}${step.text}${step.note ? ` — ${step.note}` : ''}`
