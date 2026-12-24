@@ -1,7 +1,7 @@
 import { type Strings } from './i18n'
 import { EN } from './strings-en'
 import { agentLabel } from './strings'
-import { address, type Connection, type Message } from './messaging'
+import { address, agentOf, type Connection, type Message } from './messaging'
 import { messageStatus, type StatusMessage } from './message-status'
 import { relativeTime, type TaskRow } from './view'
 
@@ -109,5 +109,14 @@ export const latestRowMessage = (
   return latest
 }
 
-export const formatMessageStatus = (message: RowMessage, now: number, s: Strings, reportedAt?: number): string | null =>
-  messageStatus(message, now, s, reportedAt)?.line ?? null
+export const isSentBy = (message: Pick<Message, 'from'>, row: Pick<TaskRow, 'agent' | 'nativeSession' | 'target'>): boolean =>
+  rowSessionAddresses(row).includes(message.from)
+
+// One that the row's own session sent names the AI it went to: the receiver's row shows the same status (#2616).
+export const sentLine = (message: Pick<Message, 'to'>, line: string, s: Strings): string => s.statusOfSent(agentLabel(agentOf(message.to), s), line)
+
+// The status line of a row's latest message.
+export const rowMessageLine = (message: RowMessage, row: Pick<TaskRow, 'agent' | 'nativeSession' | 'target' | 'at'>, now: number, s: Strings): string | null => {
+  const line = messageStatus(message, now, s, row.at)?.line ?? null
+  return line === null || !isSentBy(message, row) ? line : sentLine(message, line, s)
+}

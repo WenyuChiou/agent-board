@@ -2,7 +2,7 @@ import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { boardCounts, currentBoardModel } from './board-status'
 import type { QueuedMessaging } from './board-status'
-import { formatMessageStatus, latestRowMessage } from './cli-send'
+import { latestRowMessage, rowMessageLine } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
 import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusTone } from './message-status'
@@ -316,7 +316,7 @@ const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptio
   const shown = receiptMessage(o.messaging.messages, row.agent, row.nativeSession)
   const rowMessage = latestRowMessage(o.messaging.messages, row)
   if (rowMessage === undefined || rowMessage.id === shown?.id) return null
-  const status = formatMessageStatus(rowMessage, view.now, s, row.at)
+  const status = rowMessageLine(rowMessage, row, view.now, s)
   return status === null ? null : `    ${paint(o)('quiet', fit(status, o.width - 6, isWideLang(s)))}`
 }
 
@@ -694,7 +694,7 @@ export const chatText = (
     const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
     const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
-    const formattedMessage = rowMessage === undefined ? null : formatMessageStatus(rowMessage, now ?? view.now, s, row.at)
+    const formattedMessage = rowMessage === undefined ? null : rowMessageLine(rowMessage, row, now ?? view.now, s)
     const messageLine = formattedMessage === null ? '' : `\n${line(formattedMessage, 4)}`
     items.push(`${index === 0 ? '\n' : ''}${line(words)}${messageLine}`)
   })

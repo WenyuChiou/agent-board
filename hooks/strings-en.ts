@@ -323,6 +323,7 @@ export const EN: Strings = {
   statusAnswered: 'Answered · on the board',
   statusUnsure: (why: string): string => `Unsure · ${why} · check its window`,
   statusNotDelivered: (why: string): string => `Not delivered · ${why}`,
+  statusOfSent: (agent: string, line: string): string => `To ${agent} · ${line}`,
   statusUnreachable: 'Cannot reach the board · your words are kept',
   statusAnswerOpen: (line: string): string => `Another answer went first · ${line}`,
   statusWhenNow: 'now',
