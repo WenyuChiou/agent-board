@@ -658,7 +658,7 @@ export const codexWaitLine = (until: number, now: number, s: Strings) => ({ line
 
 // Whose a row is, the same word while the task runs, waits, stops and is done: two tasks can share one title, and so take
 // turns at a row's key (#1418). It is a digest, since the network page is given no Claude session's id.
-const ownerOf = (agent: string, block: string | undefined): { owner?: string } => block === undefined ? {} : { owner: blockId(agent || 'claude', block) }
+const ownerOf = (agent: string, session: string | undefined): { owner?: string } => session === undefined ? {} : { owner: blockId(agent || 'claude', session) }
 
 export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, sending: ReadonlySet<string> = new Set(), isLan = false, messaging?: Messaging, allowResume = false, group?: GroupOptions, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeModel => {
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
@@ -896,7 +896,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         when: row.when,
         agent: row.agent,
         ...(row.auto === null ? { isOwn: true as const } : { auto: row.auto }),
-        ...ownerOf(row.agent, row.block),
+        ...ownerOf(row.agent, row.owner),
         done: row.done,
         total: row.total,
         cells: cellCode(row.cells ?? []),
@@ -1006,7 +1006,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const extra = (item: WaitingItem): ServeRetained => ({ ...retained(item), ...(item.at === undefined ? {} : { at: item.at }), dir: item.dir ?? null })
   model.reminder = (view.reminder ?? []).map(extra)
   model.older = (view.older ?? []).map(extra)
-  model.finished = (view.finished ?? []).map(({ sessionId, block, ...item }) => {
+  model.finished = (view.finished ?? []).map(({ sessionId, ...item }) => {
     const doneSurface = item.isOwn ? undefined : surfaceOf(item.agent, sessionId, null)
     // A Done row stays Done. A live route of the messaging layer to its session, and only that (never the session id
     // alone), lets the page send it the next instruction, and only while the session's one state is idle (#2504, Claude
@@ -1029,7 +1029,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     } : {}
     return {
       ...item,
-      ...ownerOf(item.agent, block),
+      ...ownerOf(item.agent, sessionId),
       ...doneSend,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),

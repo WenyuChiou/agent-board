@@ -15384,6 +15384,27 @@ test('words half typed to one of two tasks with one title are not in the box of 
   }
 })
 
+test('an open row and its half-typed words stay when the board shows the other of two blocks of one session (#1418)', async () => {
+  // A hook's block and a report's block can name one session by two words; the board shows the newer one.
+  const shown = async (...minutes) => {
+    const { board, model, html } = await groupedPage(['49930011', '49930012'].map((session, index) =>
+      groupedBlock(session, 'codex', 'working', 'alpha-demo', 'Shared title', [`- [~] Step of block ${index}`], minutes[index], undefined, 'synthetic-thread-11')).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const [before, after] = [await shown(1, 3), await shown(3, 1)]
+  const [one, other] = [before, after].map(({ model }) => model.groups.flatMap(group => group.rows))
+  assert.deepEqual([one, other].map(rows => rows.map(row => row.steps[0].text)), [['Step of block 0'], ['Step of block 1']])
+  const dom = await pageDom(before.html, before.model, { width: 800 })
+  rowWithKey(dom, one[0].key).querySelectorAll('button')[0].click()
+  const box = rowWithKey(dom, one[0].key).querySelectorAll('textarea[data-key]')[0]
+  box.value = 'half typed'
+  box.events.input()
+  await dom.redraw(after.model)
+  assert.equal(hasOpenClass(rowWithKey(dom, other[0].key)), true)
+  assert.deepEqual(typingBoxes(dom).map(node => node.value), ['half typed'])
+})
+
 test('a message that failed for one of two tasks with one title never offers the words sent to the other (#1418)', async () => {
   const both = await twinRows(0, 1)
   const [first, second] = [0, 1].toSorted((a, b) => both.keyOf(a).length - both.keyOf(b).length)

@@ -190,7 +190,7 @@ const now = atom({ plugin: 'agent-board', key: 'now' } as const, 0)
 const hasTaskTools = atom({ plugin: 'agent-board', key: 'hasTaskTools' } as const, true)
 
 const expanded = atom({ plugin: 'agent-board', key: 'expanded' } as const, '')
-const expandedBlock = atom({ plugin: 'agent-board', key: 'expandedBlock' } as const, '')
+const expandedOwner = atom({ plugin: 'agent-board', key: 'expandedOwner' } as const, '')
 const pressResults = atom({ plugin: 'agent-board', key: 'pressResults' } as const, {} as Record<string, PressResult>)
 const answer = atom({ plugin: 'agent-board', key: 'answer' } as const, null as ProgressAnswer | null)
 const resolveResult = atom({ plugin: 'agent-board', key: 'resolveResult' } as const, null as ResolveResult | null)
@@ -5321,12 +5321,12 @@ export const register: Register = (on, options) => {
     }
     const view = await paneView()
     // Whose the row under a key is now: a row that took the title of the opened one is not open (#1418).
-    const blockAt = (key: string): string =>
-      [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows), ...(view.doneRows ?? [])].filter(row => row.key === key).map(row => row.block ?? '')[0] ?? ''
+    const ownerAt = (key: string): string =>
+      [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows), ...(view.doneRows ?? [])].filter(row => row.key === key).map(row => row.owner ?? '')[0] ?? ''
     const expandedKey = async (): Promise<string> => {
       const key = await read($, expanded)
 
-      return blockAt(key) === await read($, expandedBlock) ? key : ''
+      return ownerAt(key) === await read($, expandedOwner) ? key : ''
     }
     const ui: PaneUi = {
       Box: table.Box,
@@ -5423,7 +5423,7 @@ export const register: Register = (on, options) => {
       }),
       toggle: async key => {
         const isClosing = await expandedKey() === key
-        await update($, expandedBlock, () => blockAt(key))
+        await update($, expandedOwner, () => ownerAt(key))
         await update($, expanded, () => isClosing ? '' : key)
         return isClosing ? s.pressClosed : s.pressOpened
       },

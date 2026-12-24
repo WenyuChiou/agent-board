@@ -733,8 +733,8 @@ export type BoardItem = (
 
 // `key` is the chosen line's, so the choice stays on it when lines above it come or go. `seen`
 // holds each line's fingerprint as the last draw showed it (null before the first draw).
-// `seenTicks` also binds question ticks to the source steps that draw showed. `openBlock`: whose the opened row was.
-export type BoardState = { selected: number; key: string | null; open: string | null; openBlock?: string; note: string; tone?: 'done' | 'alert' | 'quiet'; copyText?: string; result?: { key: string; revision: string | null; label: string }; seen: Record<string, string> | null; seenTicks?: Record<string, string> | null; isIdleOpen?: boolean; isOlderOpen?: boolean; bulkTidy?: { token: string; preview: TidyPreview } }
+// `seenTicks` also binds question ticks to the source steps that draw showed. `openOwner`: whose the opened row was.
+export type BoardState = { selected: number; key: string | null; open: string | null; openOwner?: string; note: string; tone?: 'done' | 'alert' | 'quiet'; copyText?: string; result?: { key: string; revision: string | null; label: string }; seen: Record<string, string> | null; seenTicks?: Record<string, string> | null; isIdleOpen?: boolean; isOlderOpen?: boolean; bulkTidy?: { token: string; preview: TidyPreview } }
 
 export type BoardAction =
   | { type: 'tick'; ref: StepRef }
@@ -921,7 +921,7 @@ export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
 export const pinned = (state: BoardState, items: readonly BoardItem[]): BoardState => {
   const at = chosen(state, items)
   const opened = state.open === null ? undefined : items.find(item => item.key === state.open)
-  if (state.openBlock !== undefined && opened?.type === 'row' && (opened.row.block ?? '') !== state.openBlock) state = { ...state, open: null }
+  if (state.openOwner !== undefined && opened?.type === 'row' && (opened.row.owner ?? '') !== state.openOwner) state = { ...state, open: null }
   if (state.result !== undefined) {
     const item = items.find(item => item.key === state.result?.key)
     const revision = item === undefined ? '' : fingerprint(item, items)
@@ -967,7 +967,7 @@ export const boardKey = (state: BoardState, key: string, items: readonly BoardIt
   // same key can now be another session's block, or the same step reworded.
   const isSeen = state.seen === null || state.seen[item.key] === fingerprint(item, items)
   if ((key === 'x' || key === 'a' || key === 'd' || key === 'c' || key === 'h') && !isSeen) return changed
-  if (key === 'enter' || key === ' ') return { state: { ...state, selected: at, key: item.key, open: state.open === item.key ? null : item.key, openBlock: item.type === 'row' ? item.row.block ?? '' : '', note: state.open === item.key ? s.pressClosed : s.pressOpened, tone: 'done' }, action: null }
+  if (key === 'enter' || key === ' ') return { state: { ...state, selected: at, key: item.key, open: state.open === item.key ? null : item.key, openOwner: item.type === 'row' ? item.row.owner ?? '' : '', note: state.open === item.key ? s.pressClosed : s.pressOpened, tone: 'done' }, action: null }
   if (item.type === 'ask') {
     const { ask } = item
     if (key === 'x' && item.isReviewOnly !== true && ask.step !== null) {

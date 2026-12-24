@@ -175,8 +175,9 @@ export type Focus =
 
 export type TaskRow = {
   nativeSession?: string
-  // The session its block names. Two tasks with one title take turns at a key; this tells them apart (#1418).
-  block?: string
+  // Its session, in every state (nativeSession is a live row's only). Two tasks with one title take turns at a key; this
+  // tells them apart (#1418).
+  owner?: string
   // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
   doneOf?: string
   // idle when the Done row's block waits (state=waiting), is alive (neither stale nor its process gone) and is the only block of
@@ -321,7 +322,7 @@ export type View = {
   recent: DoneItem[]
   recentAsking?: TaskRow[]
   doneRows?: TaskRow[]
-  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string; block?: string }>
+  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
   // Each agent session whose block last said its turn was over (not at work, or its process found gone), Done or not, with that
   // time by the writer's own clock; none for a stamp ahead of the board's. The board refuses an answer queued before it, that
   // no turn took, as moved on (#2431, settleDone in hooks/messaging.ts).
@@ -1443,7 +1444,7 @@ export const buildView = (
             at: seen,
             agent: agentOf(task),
             ...(isManual ? { isOwn: true as const } : {}),
-            ...(task.auto === null ? {} : { sessionId: task.auto.resume ?? task.auto.session, block: task.auto.session }),
+            ...(task.auto === null ? {} : { sessionId: task.auto.resume ?? task.auto.session }),
             dir: effectiveDir,
             questions: isInactive ? unresolved : [],
           })
@@ -1565,7 +1566,7 @@ export const buildView = (
                 ? { project: name, title: task.title, line: task.line, session: task.auto.session }
                 : null,
         target: effectiveTarget,
-        ...(task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session, block: task.auto.session }),
+        ...(task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session, owner: task.auto.resume ?? task.auto.session }),
         ...(group === undefined ? {} : { runs: runsText(group, now, s) }),
       }
 
