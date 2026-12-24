@@ -21715,8 +21715,8 @@ const askInReport = (f, steps = ['- [x] Read the log', `- [?] ${REPORTED}`]) => 
   assert.equal(f.report('waiting', steps).status, 0)
   assert.equal(f.event('Stop', 'turn-1', { last_assistant_message: 'I need your answer.' }).status, 0)
 }
-const typeAnswer = (f, extra = {}, extraEnv = {}) => {
-  const sent = f.event('UserPromptSubmit', 'turn-2', { prompt: 'SYNTHETIC-ANSWER', ...extra }, extraEnv)
+const typeAnswer = (f, extra = {}) => {
+  const sent = f.event('UserPromptSubmit', 'turn-2', { prompt: 'SYNTHETIC-ANSWER', ...extra })
   assert.equal(sent.status, 0, sent.stderr)
 }
 const reportOn = (f, steps = ['- [~] Update the guide'], state = 'working') => {
