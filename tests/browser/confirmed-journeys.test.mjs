@@ -260,11 +260,9 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       replaceProgress(progress, withLaterTask.replace('Synthetic task added later', 'Synthetic task added again'))
       await board.task('Synthetic task added again').waitFor()
       assert.equal(await shelf.getAttribute('aria-expanded'), 'false')
-      await board.openView('working')
-      await board.openView('all')
       assert.equal(await shelf.getAttribute('aria-expanded'), 'false')
       assert.equal(await stopped.count(), 0)
-      await board.openTask('Keep the folds open')
+      // The task is still open beside the list, and so are its folds.
       assert.deepEqual(await openFolds(), [true, true])
     })
   })

@@ -223,7 +223,6 @@ const steps = [
     if (failures.length && process.env.CI) {
       failures[0] += ` (${page.times}; a page with no board right after: ${await tellBarePage({ limitMs: 60_000, pollMs: 40 })}; before the first world: ${warmUp})`
     }
-    if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
   }),
   check(3, 'a second run with the page minimized launches nothing', async ({ board, server, launch, world, isColdBlocked }, t) => {
@@ -310,7 +309,6 @@ const steps = [
         const page = await readInBrowser(server.url, { limitMs: isColdBlocked ? 4000 : 30_000, pollMs: 40 })
         requireCap(failures, 'DOM elements', page.elements, 1500)
         requireCap(failures, 'visible characters', page.visibleChars, 6000)
-        if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
       } catch (error) {
         // Only a Windows run that refused cold opening and whose browser never started or connected skips the draw checks,
         // for this run alone. A page that connected and never drew, or any other error, fails.

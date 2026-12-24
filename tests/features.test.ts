@@ -157,7 +157,7 @@ test('Older keeps all questions for the page fold', () => {
   }
   const page = servePage(STRINGS.en, 'n')
   expect(page).toContain("cardShelf(view.needs.older, 'older', true)")
-  expect(page).toContain("{ sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } }")
+  expect(page).toContain("{ isOpen: function () { return isOpen() && shelfReady(name); } }")
 })
 
 test('the chat text tells the question of a stopped session once, under its row, and counts it in the stopped-sessions line', () => {
@@ -5268,7 +5268,7 @@ test('the board page shows stopped tasks in a closed shelf', () => {
   // page-titles.test.mjs checks this fixture's rendered title through the production page reader.
   expect(page).toContain("shelf('stopped', w('pgStopped')")
   expect(page).toContain('fold.inert = !isOpen();')
-  expect(page).toContain('var isShown = (!group.isOpen || group.isOpen())')
+  expect(page).toContain('var isShown = !group.isOpen || group.isOpen();')
   expect(page).toContain('var nodes = isShown ? chosen.map')
   const grouped = serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] }).view
   expect(grouped?.all.stopped.map(one => one.key)).toEqual([row?.key])
@@ -5456,7 +5456,7 @@ test('quoted connection paths after equals and opening parentheses decode their 
 
 test("the redesigned pages speak the page's language in every new word", () => {
   // The words the page script fills in; the words the server writes into the page itself are checked below.
-  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'pgAgents', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'pgSideFold', 'pgSideOpen', 'showAllQuestions'] as const
+  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'pgAgents', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgSideFold', 'pgSideOpen', 'showAllQuestions'] as const
   for (const s of Object.values(STRINGS)) {
     const live = servePage(s, 'synthetic')
     // Settings holds the look (#1163), in the page's language.
@@ -5464,7 +5464,7 @@ test("the redesigned pages speak the page's language in every new word", () => {
     expect(live).toContain('data-settings-toggle')
     expect(live).not.toContain('data-theme-toggle')
     expect(live).not.toContain('data-theme-pick')
-    for (const label of [s.pgViews, s.pgViewAll, s.pgNeeds, s.pgViewWorking, s.pgWorking, s.pgOthers, s.pgDone, s.pgProjects, s.pgAgents, s.pgSideFold]) expect(live).toContain(label)
+    for (const label of [s.pgNeeds, s.pgWorking, s.pgOthers, s.pgDone, s.pgProjects, s.pgAgents, s.pgSideFold]) expect(live).toContain(label)
     expect(live).toContain(s.serveLiveHint)
     expect(live).toContain(s.sideClose)
     const words = pageWords(s)

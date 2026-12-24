@@ -3064,12 +3064,15 @@ const fixture = async (fn, fault = '', args, routes) => {
   const board = await start(dir, fault, args, routes)
   try { await fn(board, dir) } finally { await board.close().catch(() => undefined); rmSync(dir, { recursive: true, force: true }) }
 }
-const waitFor = async fn => {
+// What a wait adds to its error when it gives up: the Codex fixture says there what its message and its stand-in daemon did.
+let whatHappened = null
+const waitFor = async (fn, ms = 20000) => {
   // Poll + preflight + steer each have their own bounded request. The aggregate
   // must allow those deadlines on a busy Windows host without retrying delivery.
-  const until = Date.now() + 20000
+  const until = Date.now() + ms
   while (Date.now() < until) { const found = await fn(); if (found) return found; await pause(100) }
-  throw new Error('condition timed out')
+  const seen = await whatHappened?.().catch(error => 'and the board did not say more: ' + error.message)
+  throw new Error('condition timed out' + (seen ? '; ' + seen : ''))
 }
 
 // Exercise the LAN handler over loopback without contacting a network interface.
@@ -4755,7 +4758,9 @@ test('a store rename refused for another reason is not retried, and the receiver
 // decides whether a message was durably claimed before the response was lost.
 const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => true) => {
   const upstream = new URL(board.address)
-  let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null
+  let faults = 0, polls = 0, registrations = 0, startings = 0, offers = 0, handed = 0, hasClaimed = false, startedBy = null, letPolls
+  // held-after-starting: once the board has taken a starting receipt, later polls wait here until letPolls(), then reach the board (#2753).
+  const held = mode === 'held-after-starting' ? new Promise(done => { letPolls = done }) : null
   const server = createServer(async (req, res) => {
     // Every answer closes its connection: a client keeps no idle socket here, so no keep-alive timer of its own can fire
     // after the test has ended (Node 22's undici 6 under a later test's mocked clearTimeout, #1507).
@@ -4773,6 +4778,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
       }
       // forbidden-after-claim: the poll that hands a message out is answered, every later poll is refused for good (403).
       if (isPoll && mode === 'forbidden-after-claim' && hasClaimed) return fail(403)
+      if (isPoll && held && startedBy !== null) await held
       // A starting receipt (#1507). starting-busy: the first is answered as a busy store that saved nothing (503); starting-lost:
       // each reaches the board and its answer is lost; forbidden-after-starting: once the fake daemon has turn/start (isStarted),
       // every later poll of the connection that said it is refused for good, and the polls of any other connection reach the
@@ -4789,7 +4795,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
         return
       }
       if (isStarting && onStarting) await onStarting()
-      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
+      if (isPoll && (faults === 0 || mode === 'always' || mode === 'forbidden-always') && mode !== 'after-claim' && mode !== 'pass' && mode !== 'forbidden-after-claim' && mode !== 'held-after-starting' && !String(mode).startsWith('unsent-') && !String(mode).includes('starting')) {
         if (mode === 'network' || mode === 'timeout') {
           faults += 1
           if (mode === 'network') req.socket.destroy()
@@ -4826,7 +4832,7 @@ const pollingProxy = async (board, mode, onClaim, onStarting, isStarted = () => 
   await new Promise(done => server.listen(0, '127.0.0.1', done))
   return {
     address: `http://127.0.0.1:${server.address().port}/?t=${upstream.searchParams.get('t')}`,
-    faults: () => faults, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed,
+    faults: () => faults, polls: () => polls, registrations: () => registrations, startings: () => startings, offers: () => offers, handed: () => handed, letPolls: () => letPolls?.(),
     close: () => new Promise(done => { server.close(done); server.closeAllConnections() }),
   }
 }
@@ -6771,6 +6777,16 @@ after(async () => { if (sharedCodex) { await sharedCodex.board.close().catch(() 
 // as the receiver takes only those (THREAD in scripts/codex-receiver.mjs), and a prefix of its own, so never codexThread nor
 // another fixed id. The hundredth used to get 37 characters and the fifty-fifth codexThread (#2670).
 const codexFixtureThread = n => 'c0dec0de-2222-4333-8444-' + String(n).padStart(12, '0')
+// A runner that pauses, a stand-in that answers late and a receiver that stays stuck all end in the same timeout. The status, the
+// reason the receiver holds the message back and the last requests the stand-in got tell them apart (#2750).
+const codexSoFar = async (board, dir) => {
+  const { messages, connections } = (await board.call('/api/board')).body.messaging
+  const sent = messages.filter(one => one.id.endsWith(codexSuffix)).map(one => `${one.id} is ${one.status}`)
+  const held = connections.filter(one => one.session === codexCurrent).map(one => one.reason ? `its connection holds back: ${one.reason}` : 'its connection takes messages')
+  const asked = readdirSync(dir, { recursive: true }).filter(name => name.endsWith('rpc.log'))
+    .map(name => `${name} ends with ${parseCodexLogCalls(readFileSyncSafe(join(dir, name))).map(one => one.method).filter(Boolean).slice(-8).join(', ')}`)
+  return [...sent, ...(held.length ? held : ['it has no connection']), ...asked].join('; ')
+}
 const codexFixture = async fn => {
   if (!sharedCodex) {
     const dir = mkdtempSync(join(tmpdir(), 'board-codex-shared-'))
@@ -6781,7 +6797,8 @@ const codexFixture = async fn => {
   mkdirSync(sub, { recursive: true })
   codexCurrent = codexFixtureThread(n); codexSuffix = '-' + n
   sharedCodex.threads.push(codexCurrent); codexKnown(sharedCodex.dir, ...sharedCodex.threads)
-  try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = '' }
+  whatHappened = () => codexSoFar(sharedCodex.board, sub)
+  try { await fn(sharedCodex.board, sub) } finally { codexCurrent = codexThread; codexSuffix = ''; whatHappened = null }
 }
 test('every Codex fixture of one run, the thousandth too, gets a thread id of its own that the Codex receiver takes (#2670)', () => {
   const ids = Array.from({ length: 1000 }, (_, i) => codexFixtureThread(i + 1))
@@ -7007,6 +7024,33 @@ test('a busy Codex thread gets the message only after its running turn ends', as
     writeFileSync(endFlag, '')
     await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
     assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
+// Likely what happened in the CI job that failed on the test above: a test a little before it, which saves the message store a few times,
+// took 805 ms there and about 10 ms in the jobs that passed. The receiver looks at a thread every 100 ms and starts its wait again when
+// two looks are more than 200 ms apart, so with a stand-in that waits on such a disk for every request the message never goes.
+test('a message to a Codex thread that was busy goes once the turn ends, also when the stand-in daemon runs on a slow disk (#2750)', async () => codexFixture(async (board, dir) => {
+  const endFlag = join(dir, 'end-turn')
+  const daemon = codexDaemon(dir, { status: 'active', endFlag, diskMs: 160 })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    writeFileSync(endFlag, '')
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    assert.equal(daemon.calls().filter(one => one.method === 'turn/start').length, 1)
+  } finally { await receiver.close() }
+}))
+
+test('a Codex test that gives up waiting says the status, why the message is held back and what the daemon was asked last (#2750)', () => codexFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, { status: 'active' })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(async () => (await codexConnection(board)).reason)
+    await assert.rejects(waitFor(async () => false, 200), /^Error: condition timed out; AB-CX-001-\d+ is queued; its connection holds back: [\w-]+; rpc\.log ends with .*thread\/\w+/)
   } finally { await receiver.close() }
 }))
 
@@ -8726,18 +8770,24 @@ test('a delivered Codex turn that waits on an approval when another connection c
 const codexInterrupts = daemon => daemon.calls().filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId)
 
 test('a Codex turn whose acceptance the board refuses, because another connection contested the session while turn/start was out, is still interrupted at the limit, and its message settles uncertain once the receiver is back (#318)', () => codexFixture(async (board, dir) => {
-  // The turn begins and waits on an approval at once, and says so; the answer to turn/start comes 1.2 s later. This receiver asks
-  // the board every 2 seconds, as the page's does, so it learns of the contest only from the refused receipt.
-  const daemon = codexDaemon(dir, { approval: 'hold', startDelay: 1200 })
+  // The turn begins and waits on an approval at once, and says so. The test decides what comes first, not a clock (#2753): turn/start is
+  // answered only once the other connection is registered, and the polls the receiver sends after it said `starting` wait until the board
+  // has refused its receipt, for a poll would tell it of the contest too and it would send no receipt.
+  const startHold = join(dir, 'start-hold')
+  writeFileSync(startHold, '')
+  const daemon = codexDaemon(dir, { approval: 'hold', startHold })
+  const proxy = await pollingProxy(board, 'held-after-starting')
   const errors = []
-  const receiver = codexReceiver(board, daemon, { approvalMs: 3000, pollMs: 2000, onError: error => errors.push(error.message) })
+  const receiver = codexReceiver(board, daemon, { boardUrl: proxy.address, approvalMs: 3000, onError: error => errors.push(error.message) })
   let holder
   try {
     assert.equal(await codexSend(board, await codexConnection(board)), 200)
     await waitFor(async () => codexStarts(daemon) === 1)
     holder = (await board.call('/api/messages/register', { agent: 'codex', session: codexCurrent, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session' })).body
+    rmSync(startHold)
     // The board refuses the `accepted` receipt of a contested connection. The turn runs all the same.
     await waitFor(async () => errors.includes('CONTESTED'))
+    proxy.letPolls()
     // The receiver lets its contested connection go, and the board settles the claim that connection held.
     await codexUncertain(board, 'AB-CX-001', 'DISCONNECTED')
     assert.deepEqual(codexInterrupts(daemon), [])
@@ -8750,7 +8800,9 @@ test('a Codex turn whose acceptance the board refuses, because another connectio
     assert.equal(codexStarts(daemon), 1)
   } finally {
     if (holder) await board.call('/api/messages/disconnect', { connection: holder.id, secret: holder.secret, turn: 'session' })
+    proxy.letPolls()
     await receiver.close()
+    await proxy.close()
   }
 }))
 

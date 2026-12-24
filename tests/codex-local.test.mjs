@@ -8000,6 +8000,21 @@ const linkHermesSkills = f => {
   symlinkSync(join(f.home, '.agents', 'skills'), join(f.home, '.hermes', 'skills'), process.platform === 'win32' ? 'junction' : 'dir')
   return join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
 }
+// The shared skill has a second name through the link, and only Codex's run moved its own record to the new words. Hermes's
+// removal leaves it: Codex still uses that file.
+test('removing Hermes leaves the shared skill Codex uses when Hermes\'s skills folder is a link to it and Codex\'s setup wrote it in another language', () => fixture(f => {
+  const alias = linkHermesSkills(f)
+  for (const [agent, lang] of [['hermes', 'en'], ['codex', 'zh-TW']]) {
+    const installed = f.install('--agent', agent, '--lang', lang, '--apply')
+    assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  }
+  const wanted = readFileSync(f.skill, 'utf8')
+  assert.equal(readFileSync(alias, 'utf8'), wanted, 'one file under two names')
+  assert.notEqual(recordOf(f, 'hermes').files[alias], recordOf(f, 'codex').files[f.skill], "Hermes's record still names the first words")
+  const removed = f.install('--remove', '--agent', 'hermes', '--lang', 'zh-TW', '--apply')
+  assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+  assert.equal(readFileSync(f.skill, 'utf8'), wanted, "Codex's skill stays")
+}))
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.
@@ -17631,6 +17646,139 @@ test('automatic hook recovery takes over an old claim that still has its writer\
     await waitHelpersEnded(probe)
     assert.equal(existsSync(own), false, 'the writer\'s own second name is removed')
   } finally { await stopRecoveryHelpers(probe) }
+}))
+
+// On Windows another program (a virus scanner, a backup) can hold a file just made, and its removal is refused for as long. In every process
+// started with this environment the removal of a claim's own second name is refused (`held`), or another reader has just removed that name
+// each time one looks at it (`gone`). `seen` says which processes met it.
+const secondNameEnvironment = (f, probe, what) => {
+  const preload = join(f.home, `second-name-${what}.cjs`), log = join(f.home, `second-name-${what}.log`)
+  f.save(preload, `const fs = require('node:fs')
+const { unlinkSync, lstatSync } = fs
+const isOwnName = target => /hook-recovery-[a-f0-9]{64}\\.json\\.\\d+\\.[a-f0-9]{32}\\.new$/.test(String(target))
+const say = () => fs.appendFileSync(${JSON.stringify(log)}, (process.argv.includes('--recover-pending') ? 'job' : process.argv.includes('--recover-hooks') ? 'pass' : 'hook') + '\\n')
+if (${JSON.stringify(what)} === 'held') fs.unlinkSync = (target, ...rest) => {
+  if (!isOwnName(target)) return unlinkSync(target, ...rest)
+  say()
+  throw Object.assign(new Error('EBUSY: resource busy or locked, unlink'), { code: 'EBUSY' })
+}
+else fs.lstatSync = (target, ...rest) => {
+  // Gone for certain before the look goes on: a removal refused for a moment is made again.
+  const end = Date.now() + 2000
+  for (let isThere = isOwnName(target); isThere;) {
+    try { unlinkSync(target); isThere = false } catch (error) { if (error.code === 'ENOENT') isThere = false; else if (Date.now() > end) throw error }
+    if (!isThere) say()
+  }
+  return lstatSync(target, ...rest)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  return { env: { ...probe.env, NODE_OPTIONS: `${probe.env.NODE_OPTIONS} --require ${JSON.stringify(preload)}` }, seen: () => [...new Set(existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])] }
+}
+const claimFiles = recovery => readdirSync(dirname(recovery.lease)).filter(name => name.startsWith('hook-recovery-'))
+
+test('a claim whose writer\'s own second name cannot be removed still has its event replayed by the job its hook starts (#2743)', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const name = secondNameEnvironment(f, probe, 'held')
+  try {
+    await expectOneRecovery(f, recovery, probe, 'held-name', name.env)
+    await waitHelpersEnded(probe)
+    assert.deepEqual(name.seen(), ['hook', 'job', 'pass'], 'the hook, its job and the pass each met the held name')
+    assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
+    const left = claimFiles(recovery)
+    assert.equal(left.length, 1, 'only the held name is left: ' + left)
+    assert.match(left[0], /\.json\.\d+\.[a-f0-9]{32}\.new$/)
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+test('a hook that meets a young claim whose own second name cannot be removed starts no second job and reports no failure (#2743)', { timeout: 15000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const name = secondNameEnvironment(f, probe, 'held')
+  const holder = exitedProcessPid(f), token = 'c'.repeat(32)
+  const claim = claimBytes(holder, token, Date.now() - 1000)
+  f.save(recovery.lease, claim)
+  linkSync(recovery.lease, `${recovery.lease}.${holder}.${token}.new`)
+  try {
+    const hook = await fireStopWorker(f, name.env, 'young-held-name')
+    assert.equal(hook.status, 0, hook.stderr)
+    assert.deepEqual(name.seen(), ['hook'])
+    assert.equal(probe.starts().length, 0, 'the claim still holds new jobs back')
+    assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
+    assert.equal(readFileSync(recovery.lease, 'utf8'), claim)
+    assert.equal(pendingFiles(f).length, 1, 'the event waits for the claim\'s holder')
+  } finally { await stopRecoveryHelpers(probe) }
+}))
+
+const takeOverTwoNamedClaim = async (f, what) => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const probe = recoveryProbe(f)
+  const name = secondNameEnvironment(f, probe, what)
+  const dead = exitedProcessPid(f), token = 'c'.repeat(32)
+  f.save(recovery.lease, claimBytes(dead, token, Date.now() - 60000))
+  linkSync(recovery.lease, `${recovery.lease}.${dead}.${token}.new`)
+  try {
+    await expectOneRecovery(f, recovery, probe, `old-${what}`, name.env)
+    await waitHelpersEnded(probe)
+    assert.equal(name.seen()[0], 'hook')
+    assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
+    // Held names stay behind, the old claim's and the hook's own; no claim does.
+    assert.deepEqual(claimFiles(recovery).filter(left => what === 'gone' || !left.endsWith('.new')), [])
+  } finally { await stopRecoveryHelpers(probe) }
+}
+test('an old claim whose own second name cannot be removed is taken over by the next hook\'s job (#2743)', { timeout: 30000 }, () => fixture(f => takeOverTwoNamedClaim(f, 'held')))
+test('a claim whose own second name another reader removes while it is read is still read as its holder\'s (#2743)', { timeout: 30000 }, () => fixture(f => takeOverTwoNamedClaim(f, 'gone')))
+
+// One claim of this process, a minute old, under the names given besides its own, and the pass that asks to take it over.
+const askWithSecondName = (f, nameOf, env) => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f), token = 'c'.repeat(32), created = Date.now()
+  f.save(recovery.lease, claimBytes(process.pid, token, created - 60000))
+  linkSync(recovery.lease, nameOf(recovery.lease, token))
+  const holder = () => JSON.parse(readFileSync(recovery.lease, 'utf8')).token
+  return { ask: () => askRecoveryPass(f, { previous: token, token: 'd'.repeat(32), created }, env?.(recovery.lease)), holder, token }
+}
+const ownSecondName = (lease, token) => `${lease}.${process.pid}.${token}.new`
+
+test('a recovery pass takes a claim over with its writer\'s own second name still there (#2743)', () => fixture(f => {
+  const { ask, holder } = askWithSecondName(f, ownSecondName)
+  assert.equal(ask().owned, true)
+  assert.equal(holder(), 'd'.repeat(32))
+}))
+
+test('a recovery pass refuses a claim with a second name that is not its writer\'s (#2743, guard)', async t => {
+  for (const [what, nameOf] of [['another token', lease => ownSecondName(lease, 'e'.repeat(32))], ['another name', lease => `${lease}.link`]]) await t.test(what, () => fixture(f => {
+    const { ask, holder, token } = askWithSecondName(f, nameOf)
+    assert.throws(ask, /UNSAFE_RECOVERY_CLAIM/)
+    assert.equal(holder(), token, 'the claim is left as it is')
+  }))
+})
+
+// Another program links the claim once the pass has removed the writer's own name: the count is two again, and no check of the first look holds.
+test('a recovery pass refuses a claim that gets a new second name after its writer\'s own one is removed (#2743, guard)', () => fixture(f => {
+  const { ask, holder, token } = askWithSecondName(f, ownSecondName, lease => {
+    const preload = join(f.home, 'late-link.cjs')
+    f.save(preload, `const fs = require('node:fs')
+const { unlinkSync } = fs
+fs.unlinkSync = (target, ...rest) => {
+  if (!String(target).endsWith('.new')) return unlinkSync(target, ...rest)
+  // Gone for certain before the late link: a removal refused for a moment is made again.
+  const end = Date.now() + 2000
+  for (let isThere = true; isThere;) {
+    try { unlinkSync(target); isThere = false } catch (error) { if (error.code === 'ENOENT') isThere = false; else if (Date.now() > end) throw error }
+  }
+  fs.linkSync(${JSON.stringify(lease)}, ${JSON.stringify(`${lease}.link`)})
+}
+require('node:module').syncBuiltinESMExports()
+`)
+    return { ...f.env, NODE_OPTIONS: `${f.env.NODE_OPTIONS ?? ''} --require ${JSON.stringify(preload)}`.trim() }
+  })
+  assert.throws(ask, /RECOVERY_CLAIM_CHANGED|UNSAFE_RECOVERY_CLAIM/)
+  assert.equal(holder(), token, 'the claim is left as it is')
 }))
 
 test('automatic hook recovery refuses an oversize or hard-linked claim at any age (#2623)', { timeout: 15000 }, () => fixture(async f => {

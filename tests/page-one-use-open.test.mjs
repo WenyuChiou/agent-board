@@ -1882,7 +1882,6 @@ test('the session-lost screen closes the wide-window detail panel and a resize d
     const page = await runServedPageInOrigin(html, link, new Map([[board.origin, store]]), { innerWidth: 1600 })
     assert.equal((await page.firstBoardPoll).status, 200)
     await waitUntil(() => page.findByClass('shelf-head').length > 0, 'the board draws the Other work fold')
-    page.press('view-all')
     const otherWork = page.findByClass('shelf-head')[0]
     assert.equal(otherWork?.childNodes[1]?.textContent, EN.pgOthers)
     page.click(otherWork)

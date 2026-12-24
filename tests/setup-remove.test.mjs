@@ -989,18 +989,21 @@ describe('setup --remove', { concurrency: 4 }, () => {
   // while it still holds the folder.
   test('a served board counts as ended for the cleanup only once it has let go of its data folder (#2387)', { skip: process.platform !== 'win32' && 'only Windows keeps a folder a process runs in from being removed' }, () => removeHome('setup-remove-2387-ended-', async ({ home }) => {
     const address = await serveBoard(home, makeEnv(home))
-    const board = startedBoards.get(home).at(-1)
-    const token = new URL(JSON.parse(readFileSync(recordOf(home), 'utf8')).url).searchParams.get('t')
-    const closed = await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) })
-    assert.equal(closed.status, 200, 'the board agrees to close')
-    for (const until = Date.now() + 10_000; Date.now() < until && !board.isEnded();) await new Promise(done => setImmediate(done))
-    assert.ok(board.isEnded(), 'the board ended within 10 s of its close')
-    // Moving the folder needs what removing it needs: no process may hold it open as its current folder.
-    const folder = join(home, '.agent-board')
-    let held = null
-    try { renameSync(folder, `${folder}-moved`) } catch (error) { held = error.code }
-    if (held === null) renameSync(`${folder}-moved`, folder)
-    assert.equal(held, null, 'the data folder is free when the board counts as ended')
+    // A step that fails before the close leaves the board running, and it does not end by itself (#2474).
+    try {
+      const board = startedBoards.get(home).at(-1)
+      const token = new URL(JSON.parse(readFileSync(recordOf(home), 'utf8')).url).searchParams.get('t')
+      const closed = await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) })
+      assert.equal(closed.status, 200, 'the board agrees to close')
+      for (const until = Date.now() + 10_000; Date.now() < until && !board.isEnded();) await new Promise(done => setImmediate(done))
+      assert.ok(board.isEnded(), 'the board ended within 10 s of its close')
+      // Moving the folder needs what removing it needs: no process may hold it open as its current folder.
+      const folder = join(home, '.agent-board')
+      let held = null
+      try { renameSync(folder, `${folder}-moved`) } catch (error) { held = error.code }
+      if (held === null) renameSync(`${folder}-moved`, folder)
+      assert.equal(held, null, 'the data folder is free when the board counts as ended')
+    } finally { await stopBoard(home, makeEnv(home)) }
   }))
 
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {

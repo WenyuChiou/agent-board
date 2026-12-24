@@ -245,6 +245,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Grew with #2467's shelf-load tests (#2603) and #2412's two: 45.3 s on Windows Node 24 part 4/15 (run 50470211455,
   // #2604), over the 42 s line of the 60 s default. By the rule of #1715: 45.3 x 1.3 / 0.7, rounded up to five seconds.
   'tests/serve-model.test.mjs': 85_000, // slowest 45.3 s
+  // Grew with #2684's tests of the two facts (six tests, 15.8 s): 44.6 s on Windows Node 24 part 11/15 (run 51421659174,
+  // #2745), over the 42 s line of the 60 s default. By the rule of #1715: 44.6 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/settings-agents.test.mjs': 85_000, // slowest 44.6 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 
@@ -625,7 +628,7 @@ export const partLoads = (files, total) => {
 // Today's number of parts of each split job on each system, on every Node line (#1917): the counts test.yml falls back to
 // when the planner names no matrices, and the most a pull request's selection ever gets.
 export const PART_COUNTS = Object.freeze({
-  board: Object.freeze({ 'ubuntu-latest': 4, 'windows-latest': 15 }),
+  board: Object.freeze({ 'ubuntu-latest': 4, 'windows-latest': 17 }),
   messaging: Object.freeze({ 'ubuntu-latest': 2, 'windows-latest': 3 }),
   journeys: Object.freeze({ 'ubuntu-latest': 1, 'windows-latest': 3 }),
 })
