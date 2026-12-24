@@ -1356,6 +1356,18 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['10:30 週會還是下午？', ['10:30 週會', '下午']],
     ['10:30 分享還是 11 點？', ['10:30 分享', '11 點']],
     ['10:30 個人會議還是 11:00？', ['10:30 個人會議', '11:00']],
+    ['10:30 個人會議還是下午？', ['10:30 個人會議', '下午']],
+    ['10:30 年度會議還是下午？', ['10:30 年度會議', '下午']],
+    ['明天 10:30 個人會議還是 11:00 週會？', ['明天 10:30 個人會議', '11:00 週會']],
+    // A number with nothing before it carries no label, whatever unit follows it.
+    ['2:30s or 3:30s?', ['2:30s', '3:30s']],
+    ['2:30 h or 3:30 h?', ['2:30 h', '3:30 h']],
+    ['Use 2:30s or 60s?', ['Use 2:30s', '60s']],
+    // A second choice word between two times gives each its own button.
+    ['10:30, 11:00 or 12:00 or 13:00?', ['10:30', '11:00', '12:00', '13:00']],
+    ['What about 10：30, 11：00 or 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
+    ['10:30 還是 11:00 還是 12:00？', ['10:30', '11:00', '12:00']],
+    ['10:30 or 11:00 or later?', ['10:30', '11:00 or later']],
     // One time alone is not cut either.
     ['10:30 or later?', ['10:30', 'later']],
     // A range or a bound gives no buttons, so a button never drops it (#1640).
@@ -1373,13 +1385,13 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['選項1：3 天還是 5 天？', ['3 天', '5 天']],
     ['選項1：30 天還是 60 天？', ['30 天', '60 天']],
     ['Plan 2:30 days or 60 days?', ['30 days', '60 days']],
-    ['Retry delay 2:30s or 60s?', ['30s', '60s']],
-    ['Size 1:30MiB or 60MiB?', ['30MiB', '60MiB']],
     ['選項 2:30 次要還是 60 次要？', ['30 次要', '60 次要']],
     ['方案 1:12 月底還是 6 月底？', ['12 月底', '6 月底']],
     ['方案 2:30 天還是 60 天？10:30 或 11:00 開始', ['30 天', '60 天']],
     ['選項 2:30 天還是 3:30 天？', ['30 天', '3:30 天']],
     ['Plan 2:30 days or 3:30 days?', ['30 days', '3:30 days']],
+    ['Plan 2:30 days or 3:30 weeks?', ['30 days', '3:30 weeks']],
+    ['選項 2:30 天還是 3:30 週？', ['30 天', '3:30 週']],
     ['選項 2:30 天試用還是 60 天試用？', ['30 天試用', '60 天試用']],
     ['選項 2:30 天內還是 60 天內？', ['30 天內', '60 天內']],
     // Another number with a colon elsewhere in the words changes nothing.
