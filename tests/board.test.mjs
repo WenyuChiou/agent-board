@@ -4904,8 +4904,8 @@ test('every serve page action on every card kind from every agent answers with a
           model.hidden.length && s.hiddenCount(model.hidden.length),
         ].filter(Boolean)
         openBoardView(dom, 'all', ...folds)
-        // Copy again lives inside .state and only appears once something was copied; it is not an offered action.
-        const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain]
+        // Copy again and Change live inside .state and only appear once something was copied; they are not offered actions.
+        const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain, runtime.s.pgChangeAnswer]
         const actionButtons = dom.buttons().filter(button => !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
           button.className === 'answer-send'
             ? pressWalk(pageCard(button)).filter(node => node.className === 'choice').map(choice => ({ button, choice }))
@@ -4954,7 +4954,7 @@ test('every serve page action on every card kind from every agent answers with a
       }
       if (projected.expected === 0) {
         const dom = await pageDom(html, projected.model)
-        assert.equal(dom.buttons().filter(button => ![runtime.s.pgCopyAgain].includes(button.textContent)).length, 0, `${cell.title}: the retained shelf is explicitly read-only`)
+        assert.equal(dom.buttons().filter(button => ![runtime.s.pgCopyAgain, runtime.s.pgChangeAnswer].includes(button.textContent)).length, 0, `${cell.title}: the retained shelf is explicitly read-only`)
       }
     }
     assert.deepEqual([...seen].sort(), PRESS_CELLS.map(cell => cell.title).sort())
@@ -13741,6 +13741,34 @@ test('the choices and Write your own hide in write and copied modes while detail
   assert.equal(visibleButton(EN.pgWriteOwn), undefined)
   assert.deepEqual(visibleActions(), [EN.serveCopyCommand, EN.serveOpenLink, EN.serveCopyResume])
   assert.ok(visibleButton(EN.answeredHide))
+})
+
+test('Change stands beside a copied answer, also after the board is drawn again, and never beside one that was sent (#2678)', async () => {
+  const html = await sourcePage()
+  const labels = dom => pressWalk(cardWithKey(dom, 'ask')).filter(node => node.tag === 'button' && isPageVisible(node) && node.hidden !== true).map(node => node.textContent)
+  const answered = async (fields, options) => {
+    const model = cardsModel()
+    model.asks[0] = { ...model.asks[0], kind: 'choose', answers: ['A', 'B'], ...fields }
+    const dom = await pageDom(html, model, options)
+    pressWalk(cardWithKey(dom, 'ask')).find(node => node.className === 'choice' && node.textContent === 'A').click()
+    pressWalk(cardWithKey(dom, 'ask')).find(node => node.className === 'answer-send').click()
+    await dom.settle()
+    return { dom, model }
+  }
+  const { dom, model } = await answered({}, { copyAllowed: true })
+  assert.ok(labels(dom).includes(EN.pgChangeAnswer), labels(dom).join())
+  await dom.redraw(model)
+  assert.ok(labels(dom).includes(EN.pgChangeAnswer), `after a redraw: ${labels(dom).join()}`)
+  pressWalk(cardWithKey(dom, 'ask')).find(node => node.textContent === EN.pgChangeAnswer).click()
+  await dom.redraw(model)
+  const choices = pressWalk(cardWithKey(dom, 'ask')).filter(node => node.className === 'choice')
+  assert.deepEqual(choices.map(node => [node.textContent, isPageVisible(node), node.getAttribute('aria-pressed')]), [['A', true, 'true'], ['B', true, 'false']])
+  assert.ok(!labels(dom).includes(EN.pgChangeAnswer), `back at the choices: ${labels(dom).join()}`)
+  for (const send of ['send', 'connected']) {
+    const sent = await answered({ agent: 'codex', send, session: 'synthetic-session', fp: 'f1', delivery: { id: 'c1', turn: 'session', agent: 'codex' } }, { post: async () => ({ ok: true, json: async () => ({ ok: true }) }) })
+    assert.equal(sent.dom.requests.length, 1, send)
+    assert.ok(!labels(sent.dom).includes(EN.pgChangeAnswer), `${send}: ${labels(sent.dom).join()}`)
+  }
 })
 
 test('retained question does not borrow steps from another agent or session with the same project and task', async () => {

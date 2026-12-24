@@ -51,6 +51,34 @@ test('at phone widths nothing on the page runs past its edge', { timeout: 180_00
   })
 })
 
+// An open block cuts 4px outside its edge for the focus ring; a long line inside it must not push it wider than its card.
+test('an open question and an open row with a long line keep to the width of the page', { timeout: 120_000 }, async () => {
+  await browserFixture('open-long-line', async ({ page, progress, startServer }) => {
+    const path = `C:/synthetic/${'a-very-long-folder-name/'.repeat(8)}report.txt`
+    const note = `kept in ${path} and read again by the next run, which writes its own report beside it`
+    const long = (id, project, title, state, steps) => `## ${project}\n<!-- auto session=${id} agent=codex state=${state} updated=${new Date().toISOString()} -->\n### ${title}\n- [x] Read the log — ${note}\n${steps}\n- [ ] Write it down — ${note}\n<!-- /auto session=${id} -->\n`
+    writeProgress(progress, [
+      long('47710301', 'Synthetic asking work', 'Pick the folder', 'waiting', `- [?] Which folder is the right one for ${path}?\n<!-- options=["The first one","${path}"] -->`),
+      long('47710302', 'Synthetic running work', 'Copy the report', 'working', `- [~] Copy ${path} — ${note}`),
+    ].join('\n'))
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const board = new BoardPage(page)
+    await page.setViewportSize({ width: 375, height: 800 })
+    await board.open(await startServer())
+    for (const width of [375, 1000]) {
+      for (const what of ['question', 'row']) {
+        await page.setViewportSize({ width, height: 800 })
+        await page.reload()
+        const opened = what === 'question' ? await board.openQuestion('Which folder is the right one') : await board.openTask('Copy the report')
+        await opened.waitFor()
+        const found = await page.evaluate(pastTheEdge)
+        assert.equal(found.page <= 0, true, `${width}px, open ${what}: the page scrolls sideways by ${found.page}px`)
+        assert.deepEqual(found.out, [], `${width}px, open ${what}: boxes end past the screen edge`)
+      }
+    }
+  })
+})
+
 test('pressing a waiting question opens its sheet with its answers', { timeout: 120_000 }, async () => {
   await browserFixture('phone-question-sheet', async ({ page, progress, startServer }) => {
     writeProgress(progress, [
