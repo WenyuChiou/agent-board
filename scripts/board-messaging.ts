@@ -243,6 +243,19 @@ export const readQueuedMessaging = (directory: string, now: number) => {
   } catch { return undefined }
 }
 
+// A computer that stops in the middle of a save can leave the file full of zeros, empty or cut short (#2771). The next start of
+// the board puts such a file aside under this name and goes on with a new one: it says so for a day and keeps the copy for a week.
+// Whole JSON that breaks a rule of the store may come from a newer version: it stays in place and is refused.
+const TORN_STORE = /^messages\.json\.torn-(\d{1,15})-\d+$/
+const TORN_SAID_MS = 86400000
+const TORN_KEPT_MS = 7 * TORN_SAID_MS
+const isTornStore = (file: string): boolean => {
+  if (lstatSync(file, { throwIfNoEntry: false })?.isFile() !== true) return false
+  const text = readFileSync(file, 'utf8')
+  try { JSON.parse(text) } catch { return true }
+  return false
+}
+
 // Any schema or field validation failure in parseMessageStore means a damaged store rather than bad caller input (#2124).
 const parseStored = (text: string, now: number): MessageState => {
   try { return parseMessageStore(text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
@@ -315,6 +328,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
   }
   let state: MessageState = { messages: [] }
+  // When this folder's newest damaged message file was put aside (#2771).
+  let tornAt = Number.NEGATIVE_INFINITY
   const connections = new Map<string, Live>()
   const offered = (): Live[] => {
     const isOffered = gate?.offering?.()
@@ -442,6 +457,18 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // A hub killed between writing and renaming leaves its temp file; with the lock held, none is in use.
     for (const name of readdirSync(root)) {
       if (/^(?:messages\.json|server\.owner)\.\d+\.tmp$/.test(name)) try { unlinkSync(join(root, name)) } catch {}
+      const torn = TORN_STORE.exec(name)
+      if (torn === null) continue
+      const at = Number(torn[1]), age = Date.now() - at
+      if (age > TORN_KEPT_MS) try { unlinkSync(join(root, name)) } catch {}
+      // A name from the future (the clock was set back) says nothing about when.
+      if (age >= 0 && at > tornAt) tornAt = at
+    }
+    if (isTornStore(file)) {
+      claim.check(root)
+      const now = Date.now()
+      // One that cannot be moved is refused below, as any other unreadable store.
+      try { replaceFile(file, `${file}.torn-${now}-${process.pid}`); tornAt = now } catch {}
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
@@ -493,6 +520,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     return one
   }
   return {
+    // Whether a damaged message file was replaced within the last day, so a person who was away still reads it (#2771).
+    hasLostMessages: (now: number): boolean => now - tornAt < TORN_SAID_MS,
     recordOwner: (port: number, url: string): void => {
       requireOpen()
       const temp = `${owner}.${process.pid}.tmp`

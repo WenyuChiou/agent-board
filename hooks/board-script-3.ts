@@ -7177,6 +7177,8 @@ export const LINES = [
 "    if (group.updateLine !== undefined)",
 "      model.health = [...model.health ?? [], group.updateLine];",
 "  }",
+"  if (group?.hasLostMessages === true && !isLan)",
+"    model.health = [...model.health ?? [], s.serveMessagesLost];",
 "  if (isLan) {",
 "    for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap((one) => one.rows), ...model.finished, ...model.recent])",
 "      delete item.dir;",

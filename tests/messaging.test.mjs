@@ -4274,6 +4274,165 @@ test('hub startup over a stored record with a bad id or text throws INVALID_MESS
   } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+// #2771: a computer crash can leave messages.json full of zeros, empty or cut short. The next board start puts it aside.
+const DAY_MS = 86400000
+const crashDamage = [
+  ['full of zeros', text => '\0'.repeat(Buffer.byteLength(text))],
+  ['empty', () => ''],
+  ['cut short', text => text.slice(0, Math.floor(text.length / 2))],
+]
+const setAside = dir => readdirSync(dir).filter(name => /^messages\.json\.torn-\d+-\d+$/.test(name))
+const damageStore = (dir, damage = crashDamage[0][1]) => {
+  const file = join(dir, 'messages.json')
+  const text = damage(readFileSync(file, 'utf8'))
+  writeFileSync(file, text)
+  return text
+}
+
+test('a board start puts a message file a crash damaged aside and opens a new one (#2771)', () => {
+  for (const [name, damage] of crashDamage) {
+    const dir = mkdtempSync(join(tmpdir(), 'board-torn-store-'))
+    let store
+    try {
+      const now = Date.now()
+      acceptedMailboxFixture(dir, now)
+      const damaged = damageStore(dir, damage)
+      store = createMessaging(dir)
+      const kept = setAside(dir)
+      assert.equal(kept.length, 1, name)
+      assert.equal(readFileSync(join(dir, kept[0]), 'utf8'), damaged, name)
+      assert.deepEqual(store.snapshot(now).messages, [], name)
+      assert.equal(store.hasLostMessages(now), true, name)
+      assert.throws(() => createMessaging(dir), /MESSAGE_STORE_IN_USE/, name)
+      const receiver = store.act('register', { agent: 'codex', session: 'after-crash', turn: 'turn1', surface: 'CLI' }, now)
+      assert.equal(store.act('send', { ...input, id: 'AB-AFTER-1', target: receiver.id }, now).status, 'queued', name)
+      assert.equal(parseMessageStore(readFileSync(join(dir, 'messages.json'), 'utf8'), now).messages[0].id, 'AB-AFTER-1', name)
+      store.close()
+      store = createMessaging(dir)
+      assert.deepEqual(setAside(dir), kept, name)
+    } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
+  }
+})
+
+test('a page over a message file full of zeros opens and says that an answer may be lost, and the network page does not (#2771)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-page-'))
+  let board
+  try {
+    const messages = join(dir, 'messages')
+    mkdirSync(messages, { mode: 0o700 })
+    acceptedMailboxFixture(messages)
+    damageStore(messages)
+    board = await start(dir, syntheticLan)
+    const health = async () => (await board.call('/api/board')).body.model.health ?? []
+    assert.deepEqual((await health()).filter(line => line === EN.serveMessagesLost), [EN.serveMessagesLost])
+    const lan = (await board.call('/api/lan', { address: '192.168.50.2' })).body.url
+    const phone = await lanCall(lan, '/api/board')
+    assert.equal(phone.status, 200)
+    assert.equal(JSON.stringify(phone.body).includes(EN.serveMessagesLost), false)
+    // The line is still there after the page starts again: the person may not have looked in between.
+    await board.close()
+    board = await start(dir)
+    assert.deepEqual((await health()).filter(line => line === EN.serveMessagesLost), [EN.serveMessagesLost])
+  } finally { await board?.close().catch(() => undefined); await removeKilledPageFolder(dir) }
+})
+
+test('a receipt for a message that went with a damaged message file sends nothing again (#2771)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-receipt-'))
+  let store
+  try {
+    const now = Date.now()
+    const { msg } = acceptedMailboxFixture(dir, now)
+    damageStore(dir)
+    store = createMessaging(dir)
+    const late = { agent: 'codex', session: 'alpha', id: msg.id, nonce: msg.nonce }
+    const ack = { ...late, reply: `ACK ${msg.nonce}` }
+    assert.throws(() => store.act('mailbox-ack', ack, now), /^Error: OFFLINE$/)
+    assert.equal(store.act('mailbox-turn', { agent: 'codex', session: 'alpha', surface: 'CLI', ref: 'abcdef123457' }, now).message, null)
+    assert.throws(() => store.act('mailbox-accept', late, now), /^Error: TARGET_MISMATCH$/)
+    assert.throws(() => store.act('mailbox-ack', ack, now), /^Error: TARGET_MISMATCH$/)
+    assert.deepEqual(store.snapshot(now).messages, [])
+  } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the page speaks of a damaged message file for a day and the board keeps the file for a week (#2771)', () => {
+  const at = age => Date.now() - age
+  const opened = (...ages) => {
+    const dir = mkdtempSync(join(tmpdir(), 'board-torn-age-'))
+    let store
+    try {
+      const names = ages.map(age => `messages.json.torn-${at(age)}-4242`)
+      for (const name of names) writeFileSync(join(dir, name), '')
+      store = createMessaging(dir)
+      return { isSaid: store.hasLostMessages(Date.now()), kept: names.map(name => existsSync(join(dir, name))) }
+    } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
+  }
+  const hour = DAY_MS / 24
+  assert.deepEqual(opened(), { isSaid: false, kept: [] })
+  assert.deepEqual(opened(23 * hour), { isSaid: true, kept: [true] })
+  assert.deepEqual(opened(25 * hour), { isSaid: false, kept: [true] })
+  assert.deepEqual(opened(6 * DAY_MS, 23 * hour), { isSaid: true, kept: [true, true] })
+  assert.deepEqual(opened(8 * DAY_MS, 6 * DAY_MS), { isSaid: false, kept: [false, true] })
+  // A clock set back leaves a name from the future: it is kept, and nothing is said for longer than a day.
+  assert.deepEqual(opened(-30 * DAY_MS), { isSaid: false, kept: [true] })
+})
+
+test('a message file that is whole JSON but breaks a rule stays in place and is refused, as does one that is no file (#2771, guard)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-whole-store-'))
+  const file = join(dir, 'messages.json')
+  try {
+    for (const text of ['{"version":99,"messages":[]}', '{"version":2,"messages":[{"id":"../bad"}]}', '[]', 'null']) {
+      writeFileSync(file, text)
+      assert.throws(() => createMessaging(dir), /^Error: INVALID_MESSAGE_STORE$/, text)
+      assert.equal(readFileSync(file, 'utf8'), text)
+      assert.equal(existsSync(join(dir, 'server.lock')), false, text)
+    }
+    unlinkSync(file)
+    mkdirSync(file)
+    assert.throws(() => createMessaging(dir), /^Error: UNSAFE_MESSAGE_FILE$/)
+    assert.deepEqual(setAside(dir), [])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a damaged message file that cannot be moved is refused with the lock given back, and the next start that can move it opens (#2771)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-held-'))
+  let store
+  try {
+    acceptedMailboxFixture(dir)
+    const damaged = damageStore(dir)
+    const rename = fs.renameSync
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (/\.torn-\d+-\d+$/.test(String(to))) throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      return rename(from, to)
+    })
+    syncBuiltinESMExports()
+    assert.throws(() => createMessaging(dir), /^Error: INVALID_MESSAGE_STORE$/)
+    assert.equal(readFileSync(join(dir, 'messages.json'), 'utf8'), damaged)
+    assert.equal(existsSync(join(dir, 'server.lock')), false)
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    store = createMessaging(dir)
+    assert.equal(setAside(dir).length, 1)
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    store?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a hook with no page running leaves a damaged message file where it is and names the fault (#2771, guard)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-hook-'))
+  try {
+    acceptedMailboxFixture(dir)
+    const damaged = damageStore(dir)
+    const box = hookMailbox(dir, 2000)
+    assert.equal(await box.turn('codex', 'alpha', 'CLI', Date.now()), null)
+    assert.equal(box.error, 'INVALID_MESSAGE_STORE')
+    assert.equal(readFileSync(join(dir, 'messages.json'), 'utf8'), damaged)
+    assert.deepEqual(setAside(dir), [])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('a temp file an earlier save could not remove does not block the saves after it', () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-message-stuck-temp-'))
   let store
@@ -6073,9 +6232,11 @@ test('failed message store initialization releases its claim without changing me
   const file = join(dir, 'messages.json')
   let next
   try {
-    writeFileSync(file, '{malformed')
+    // Whole JSON that breaks a rule: a file with no readable JSON is put aside instead (#2771).
+    const refused = '{"version":2,"messages":5}'
+    writeFileSync(file, refused)
     assert.throws(() => createMessaging(dir))
-    assert.equal(readFileSync(file, 'utf8'), '{malformed')
+    assert.equal(readFileSync(file, 'utf8'), refused)
     assert.equal(existsSync(join(dir, 'server.lock')), false)
     assert.deepEqual(storeClaims(dir), [])
     writeFileSync(file, JSON.stringify({ version: 2, messages: [] }))

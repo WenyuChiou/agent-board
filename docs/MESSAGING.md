@@ -452,6 +452,14 @@ delivery evidence; do not resend uncertain messages. Permission errors ask you
 to check that the folder belongs to your account and other accounts cannot open it. Other
 store errors suggest moving a possibly damaged `messages.json` out before retrying.
 
+A computer that stops in the middle of a save can leave `messages.json` full of zeros, empty
+or cut short. The next start of the page moves such a file to
+`messages.json.torn-<time>-<PID>`, goes on with a new one, and says on the page for a day
+that an answer may be lost. The first start after seven days removes the copy. A hook that
+runs while no page is open leaves the file alone and reports `INVALID_MESSAGE_STORE`. A
+file that is whole JSON but breaks a rule of the store stays where it is and the page does
+not open: a newer version may have written it.
+
 Keep the store private and local. Do not use a shared drive or publish it. Any local
 program that can read the address file or `server.owner`, which holds the same bearer URL,
 can send with it; the board cannot identify the person pressing Send. Such a program can

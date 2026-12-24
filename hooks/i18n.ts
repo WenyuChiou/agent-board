@@ -1041,6 +1041,7 @@ export const ZH_TW = {
   serveStoreHeld: (pid: number, isBoard: boolean): string => isBoard
     ? `Agent Board 沒有開啟：一個 Agent Board 頁面（程序 ${pid}）佔著它的訊息資料夾，看板無法確認它已停止服務。請結束程序 ${pid}，再開啟看板。`
     : `Agent Board 沒有開啟：程序 ${pid} 佔著它的訊息資料夾，它不是這個看板能停止的 Agent Board 頁面。請結束程序 ${pid}，再開啟看板。`,
+  serveMessagesLost: '看板的訊息檔壞了，可能是電腦在存檔時當機，看板已換上新的檔案。還沒送到 AI 的回答可能遺失；AI 沒有反應的話，請再回答一次。',
   serveStoreFailed: (code: string, folder: string) => code === 'MESSAGE_STORE_IN_USE'
     ? `看板無法開啟訊息資料夾（${code}）：${folder}。請先停止所有看板 server，一併檢查 server.lock、server.owner 與 .message-claim-*.json。確認沒有 hub 執行後，僅移除已核實過期的持有者資料。請保留 messages.json 與不確定是否送達的紀錄，勿重送這些訊息。`
     : code === 'MESSAGE_STORE_CLOSED'
