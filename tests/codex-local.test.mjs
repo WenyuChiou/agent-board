@@ -1808,14 +1808,32 @@ test('a Codex Stop whose progress write is queued with under 300 ms left persist
   const lock = `${f.progress}.agent-board-lock`
   const serverLock = join(f.directory, 'server.lock')
   const serverOwner = join(f.directory, 'server.owner')
+  // The hook's clock stands at 1,200 ms before its deadline until its event is queued, then at 200 ms before it, so a slow
+  // start or a slow save cannot use that time up.
+  const clock = join(f.home, 'late-stop-clock.cjs')
+  f.save(clock, `const fs = require('node:fs')
+const rename = fs.renameSync
+const deadline = Number(process.env.AB_DEADLINE)
+let now = deadline - 1200
+Date.now = () => now
+fs.renameSync = (from, to) => {
+  const result = rename(from, to)
+  if (/[\\\\/]pending[\\\\/][^\\\\/]+[.]json$/.test(String(to))) now = deadline - 200
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const deadline = String(Date.now() + 1200)
   try {
     writeFileSync(serverLock, String(process.pid))
     writeFileSync(serverOwner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
     f.save(lock, 'held by another process')
-    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 1200)])
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', deadline], { NODE_OPTIONS: `--require ${JSON.stringify(clock)}`, AB_DEADLINE: deadline })
     assert.equal(busy.status, 0, busy.stderr)
     assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
-    assert.equal(calls.length, 0)
+    // This process stood still while the hook ran, so a call the hook made is read only now, before this one.
+    await (await fetch(`http://127.0.0.1:${server.address().port}/after`)).text()
+    assert.deepEqual(calls, ['/after'])
     assert.equal(stopMessage(f).status, 'accepted')
     assert.equal(stopClaimFiles(f).length, 1)
     assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)

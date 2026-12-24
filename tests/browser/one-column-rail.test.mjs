@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { BoardPage } from './board-page.mjs'
-import { browserFixture, writeProgress } from './fixture.mjs'
+import { BoardPage, hasFocus } from './board-page.mjs'
+import { browserFixture, replaceProgress, writeProgress } from './fixture.mjs'
 
 const FIXTURE_MD = () => {
   const updated = new Date().toISOString()
@@ -142,7 +142,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     // Esc closes the rail without manually focusing #detail-close and restores focus to the row trigger.
     await page.keyboard.press('Escape')
     await page.locator('#detail-rail').waitFor({ state: 'hidden' })
-    assert.equal(await rowBtn.evaluate(node => document.activeElement === node), true, 'closing row rail should restore focus to the row trigger')
+    assert.equal(await hasFocus(rowBtn), true, 'closing row rail should restore focus to the row trigger')
 
     // Expanding Older shows older cards without a details button and clicking one does not open the rail.
     await page.locator('.older-line button.link').click()
@@ -169,11 +169,11 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.ok(await page.locator('#detail-rail .steps').count() >= 1, 'card detail rail renders card steps')
     const writeOwnInRail = page.locator('#detail-rail').getByRole('button', { name: 'Write your own' })
     await writeOwnInRail.focus()
-    const beforeRedrawFocus = await writeOwnInRail.evaluate(node => document.activeElement === node)
+    const beforeRedrawFocus = await hasFocus(writeOwnInRail)
     assert.equal(beforeRedrawFocus, true)
     // Advancing progress triggers a live redraw without dropping focus from the focused rail action button, and board triggers keep focus on poll redraw even while the rail is open.
     const movedMd = FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping')
-    writeProgress(progress, movedMd)
+    replaceProgress(progress, movedMd)
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Write your own', 'live redraw preserves focus on the active rail button')
     for (const [label, triggerLoc, updatedLine] of [
@@ -182,14 +182,14 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
       ['q-toggle', board.question('Retry upload with backoff').locator('.q-toggle'), '- [~] Stream rows & ping q'],
     ]) {
       await triggerLoc.focus()
-      writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', updatedLine))
+      replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', updatedLine))
       await page.locator('.r-step').filter({ hasText: updatedLine.replace('- [~] ', '') }).first().waitFor({ state: 'visible', timeout: 15_000 })
-      assert.equal(await triggerLoc.evaluate(node => document.activeElement === node), true, `board ${label} keeps focus across poll while rail is open`)
+      assert.equal(await hasFocus(triggerLoc), true, `board ${label} keeps focus across poll while rail is open`)
     }
     await page.locator('#detail-close').focus()
     await page.keyboard.press('Escape')
     await page.locator('#detail-rail').waitFor({ state: 'hidden' })
-    assert.equal(await cardBtn.evaluate(node => document.activeElement === node), true, 'closing rail should restore focus to the card detail button')
+    assert.equal(await hasFocus(cardBtn), true, 'closing rail should restore focus to the card detail button')
 
     // Manual waiting card ticks real serveAction via its owning row key/tickFp, preserves duplicate-name step focus via data-step-line, falls back to #detail-close when blank line shifts duplicate steps or an action disappears.
     const manualCard = board.question('Confirm manual checklist?')
@@ -199,11 +199,11 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.equal(await manualBtns.count(), 4, 'manual card rail renders per-step Done controls')
     const secondRepeatLine = await manualBtns.nth(3).getAttribute('data-step-line')
     await manualBtns.nth(3).focus()
-    writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 2'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 2'))
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping 2' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-step-line')), secondRepeatLine, 'live redraw preserves focus on matching duplicate step by data-step-line')
     // Inserting a blank line above both duplicate "Repeat check" steps shifts line numbers ambiguously: focus falls back to #detail-close rather than shifting onto the first occurrence.
-    writeProgress(progress, FIXTURE_MD().replace('- [ ] Repeat check\n- [ ] Repeat check', '\n- [ ] Repeat check\n- [ ] Repeat check'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [ ] Repeat check\n- [ ] Repeat check', '\n- [ ] Repeat check\n- [ ] Repeat check'))
     await page.waitForFunction((oldLine) => {
       const btns = document.querySelectorAll('#detail-rail .steps li button')
       return btns.length === 4 && btns[2].getAttribute('data-step-line') === oldLine && document.activeElement?.id === 'detail-close'
@@ -211,15 +211,15 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     // Even with >6 folded duplicate steps where inserting/removing a duplicate keeps the visible button count and file line identical, changed step-fp falls back to #detail-close.
     const foldedSeven = Array.from({ length: 7 }, () => '- [ ] Repeat check').join('\n')
     const foldedEight = Array.from({ length: 8 }, () => '- [ ] Repeat check').join('\n')
-    writeProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedSeven))
+    replaceProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedSeven))
     await page.waitForFunction(() => document.querySelectorAll('#detail-rail .steps li button').length === 5, undefined, { timeout: 15_000 })
     await manualBtns.nth(2).focus()
-    writeProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedEight))
+    replaceProgress(progress, FIXTURE_MD().replace('- [ ] Check tag signature\n- [ ] Repeat check\n- [ ] Repeat check', foldedEight))
     await page.waitForFunction(() => {
       const btns = document.querySelectorAll('#detail-rail .steps li button')
       return btns.length === 5 && document.activeElement?.id === 'detail-close'
     }, undefined, { timeout: 15_000 })
-    writeProgress(progress, FIXTURE_MD())
+    replaceProgress(progress, FIXTURE_MD())
     await page.waitForFunction(() => document.querySelectorAll('#detail-rail .steps li button').length === 4, undefined, { timeout: 15_000 })
     await manualBtns.nth(1).focus()
     await manualBtns.nth(1).click()
@@ -279,7 +279,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.equal(await askCard.locator('.card-fold > .fold-in').isVisible(), false, 'closing card rail after resize collapses inline fold height to zero')
     // Narrowing back to 1300px + live redraw after closing rail keeps card collapsed inline (write mode was reset to ask while keeping draft).
     await page.setViewportSize({ width: 1300, height: 900 })
-    writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 3'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 3'))
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping 3' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await askCard.evaluate(node => node.classList.contains('open')), false, 'narrow live redraw after rail close keeps card collapsed')
     assert.equal(await askCard.locator('.card-fold > .fold-in').isVisible(), false, 'narrow live redraw after rail close keeps composer hidden')
@@ -297,7 +297,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     await page.keyboard.press('Escape')
     await page.locator('#detail-rail').waitFor({ state: 'hidden' })
     await page.setViewportSize({ width: 1300, height: 900 })
-    writeProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 4'))
+    replaceProgress(progress, FIXTURE_MD().replace('- [~] Stream rows to temporary file', '- [~] Stream rows & ping 4'))
     await page.locator('.r-step').filter({ hasText: 'Stream rows & ping 4' }).first().waitFor({ state: 'visible', timeout: 15_000 })
     assert.equal(await askCard.evaluate(node => node.classList.contains('open')), false, 'switching rail away from write card then closing keeps card collapsed after narrow redraw')
     assert.equal(await askCard.locator('.card-fold > .fold-in').isVisible(), false, 'switching rail away from write card hides inline composer after narrow redraw')

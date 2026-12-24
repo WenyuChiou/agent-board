@@ -631,7 +631,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await page.mouse.down()
       // The file changes while the button is held, and the board's next answer carries the new model.
       const moved = page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/board' && answer.status() === 200)
-      writeProgress(progress, [stopped, working('- [~] Inspect the second synthetic step')].join('\n'))
+      replaceProgress(progress, [stopped, working('- [~] Inspect the second synthetic step')].join('\n'))
       await moved
       // The page asks again only after it has handled the last answer, so the next answer means that one was handled.
       await page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/board')
@@ -658,7 +658,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await board.openView('working')
       await page.getByText('Inspect the first synthetic step').first().waitFor()
       await page.evaluate(`(() => { ${pointerSource} ${hold} })()`)
-      writeProgress(progress, working('- [~] Inspect the second synthetic step'))
+      replaceProgress(progress, working('- [~] Inspect the second synthetic step'))
       await page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/board' && answer.status() === 200)
       await nextBoard(page)
       assert.equal(await page.getByText('Inspect the second synthetic step').count(), 0, 'the board drew under the held press')
@@ -752,7 +752,7 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       // The lost card keeps the question's words, so the detach wait must name the card, not any article.
       await firstCard.waitFor({ state: 'detached' })
       // The second question's row leaves the board with no press of its own: the file drops its block.
-      writeProgress(progress, first)
+      replaceProgress(progress, first)
       await board.task('Choose the second synthetic plan').waitFor({ state: 'detached' })
       // Hold a real press on the first card's Show again button.
       const showAgain = notice.getByRole('button', { name: 'Show again', exact: true })
