@@ -361,18 +361,19 @@ export const relativeTime = (then: number, now: number, s: Strings = ZH_TW): str
   return s.daysAgo(Math.floor(gap / DAY))
 }
 
-// `10-31` or `2026-10-31`; a date with no year is the nearest one, at most two months back.
+// `10-31` or `2026-10-31`; a date with no year is the nearest one, at most two months back. Today is the computer's own day.
 export const dueDays = (due: string, now: number): number | null => {
   const parts = due.split('-').map(Number)
   const today = new Date(now)
   const [year, month, day] =
-    parts.length === 3 ? parts : [today.getUTCFullYear(), parts[0] ?? Number.NaN, parts[1] ?? Number.NaN]
+    parts.length === 3 ? parts : [today.getFullYear() - 1, parts[0] ?? Number.NaN, parts[1] ?? Number.NaN]
   if (year === undefined || month === undefined || day === undefined) return null
   if ([year, month, day].some(Number.isNaN)) return null
   if (month < 1 || month > 12 || day < 1 || day > 31) return null
-  const midnight = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())
+  // Both ends are counted as days of UTC, so a change to summer time never makes a day longer or shorter.
+  const midnight = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())
   let target = Date.UTC(year, month - 1, day)
-  if (parts.length === 2 && target < midnight - 60 * DAY) target = Date.UTC(year + 1, month - 1, day)
+  if (parts.length === 2) for (let next = year + 1; target < midnight - 60 * DAY; next += 1) target = Date.UTC(next, month - 1, day)
 
   return Math.round((target - midnight) / DAY)
 }
