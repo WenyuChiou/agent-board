@@ -4345,9 +4345,11 @@ test('a receipt for a message that went with a damaged message file sends nothin
     damageStore(dir)
     store = createMessaging(dir)
     const late = { agent: 'codex', session: 'alpha', id: msg.id, nonce: msg.nonce }
-    assert.throws(() => store.act('mailbox-ack', { ...late, reply: `ACK ${msg.nonce}` }, now))
+    const ack = { ...late, reply: `ACK ${msg.nonce}` }
+    assert.throws(() => store.act('mailbox-ack', ack, now), /^Error: OFFLINE$/)
     assert.equal(store.act('mailbox-turn', { agent: 'codex', session: 'alpha', surface: 'CLI', ref: 'abcdef123457' }, now).message, null)
-    assert.throws(() => store.act('mailbox-accept', late, now))
+    assert.throws(() => store.act('mailbox-accept', late, now), /^Error: TARGET_MISMATCH$/)
+    assert.throws(() => store.act('mailbox-ack', ack, now), /^Error: TARGET_MISMATCH$/)
     assert.deepEqual(store.snapshot(now).messages, [])
   } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
