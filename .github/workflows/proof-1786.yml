@@ -58,6 +58,7 @@ jobs:
           for i in 1 2 3; do
             for where in system work; do
               if [ $where = system ]; then export TEMP="$system" TMP="$system"; else export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"; fi
+              echo "TMPDIR $where $(node -p 'os.tmpdir()')"
               for f in archive-scope board-storage prompt-hooks doctor; do
                 s=$(date +%s%N); node --test tests/$f.test.mjs > out.txt 2>&1; c=$?; e=$(date +%s%N)
                 echo "TIMES $i $where $f exit $c $(( (e - s) / 1000000 )) ms $(grep -aE 'ℹ (pass|fail)' out.txt | tr '\n' ' ')"
