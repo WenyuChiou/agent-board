@@ -131,7 +131,7 @@ test('serve: scratch and own writes stay quiet while foreign and progress change
     assert.ok(board.reads > before, 'the request reached the server')
     const heldReads = board.reads
     writeFileSync(board.progress, blockOf('Foreign companion change'))
-    for (const name of ['progress.md.123.board-tmp', 'progress-seen.json.tmp', 'progress.md.tmp-abc-def-3', 'progress.md.agent-board-lock', 'progress.md.agent-board-lock.stale', 'progress-questions.json.agent-board-lock.4242.0a1b2c3d.board-tmp', 'progress-seen.json']) folderChange('change', name)
+    for (const name of ['progress.md.123.board-tmp', 'progress-seen.json.tmp', 'progress.md.tmp-abc-def-3', 'progress.md.agent-board-lock', 'progress.md.agent-board-lock.stale', 'progress.md.last-good', 'progress-questions.json.agent-board-lock.4242.0a1b2c3d.board-tmp', 'progress-seen.json']) folderChange('change', name)
     assert.equal(await settledWithin(waiting, 250), undefined, 'scratch and own writes must not answer the request')
     assert.equal(board.reads, heldReads, 'scratch and own writes must not rebuild the board')
 

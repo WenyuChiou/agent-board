@@ -1176,6 +1176,27 @@ test('a rewrite of the answered file calls no flush (#2628)', () => {
   }
 })
 
+test('an open page puts a zero-filled board back, with the press made on it before (#2771)', async () => {
+  const board = await page()
+  try {
+    const rows = async () => servedModel(await board.call('GET', '/api/board')).groups.flatMap(group => group.rows)
+    const row = (await rows()).find(one => one.title === 'Fabrikam fellowship')
+    const reply = await board.call('POST', '/api/act', { body: { key: row.key, type: 'done', fp: row.fp } })
+    assert.equal(reply.status, 200, reply.body)
+    const whole = readFileSync(board.path, 'utf8')
+    assert.ok(whole.includes('- [x] Ask two referees'), whole)
+    // The page server writes the copy beside its other work, so the press answers before the copy is there.
+    const copy = `${board.path}.last-good`
+    for (let tries = 0; tries < 400 && !(existsSync(copy) && readFileSync(copy, 'utf8') === whole); tries += 1) await delay(25)
+    assert.equal(readFileSync(copy, 'utf8'), whole)
+    writeFileSync(board.path, '\0'.repeat(Buffer.byteLength(whole)))
+    const shown = JSON.stringify((await board.call('GET', '/api/board')).json().model)
+    for (const title of ['Fabrikam fellowship', 'Pick the cache', 'Fix the broken links']) assert.ok(shown.includes(title), title)
+    assert.equal(readFileSync(board.path, 'utf8'), whole)
+    assert.equal(JSON.parse(readFileSync(board.path.replace(/\.md$/, '-restored.json'), 'utf8')).version, 1)
+  } finally { await board.close() }
+})
+
 // Guard (#2628): the page server answers polls, claims and releases on one event loop, so it writes the ledger as main
 // does, with no flush that could hold every message while the disk answers. The flush here fails, so a server that
 // flushed would keep the old (missing) ledger; one that does not writes it and never asks for the flush.
