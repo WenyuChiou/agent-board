@@ -15154,7 +15154,9 @@ test('a report that gives the open row a new title keeps it open, with the words
       box.value = 'half typed'
       box.events.input()
       await dom.redraw(second.model)
-      assert.ok(row('Zzz renamed sample run'), `${width}: the row shows its new title`)
+      const now = row('Zzz renamed sample run')
+      assert.ok(now, `${width}: the row shows its new title`)
+      assert.equal(width === 800 ? hasOpenClass(now) : dom.node('detail-rail').querySelectorAll('textarea[data-key]').length === 1, true, `${width}: it is still open`)
       assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'], `${width}: the words are still in their box`)
     }
   } finally { await first.board.close(); await second.board.close() }
@@ -15220,8 +15222,57 @@ test('words whose send ends after their row got a new title are not back in its 
     assert.deepEqual(typingBoxes(dom).map(one => one.value), ['sent words'], 'still there while the send is on its way')
     answer()
     await dom.settle()
-    assert.deepEqual(typingBoxes(dom).map(one => one.value), [])
+    const boxesOf = title => rowNamed(title).querySelectorAll('textarea[data-key]').map(one => one.value)
+    assert.equal(hasOpenClass(rowNamed('Zzz renamed sample run')), true, 'the row is still open')
+    assert.deepEqual(boxesOf('Zzz renamed sample run'), [''])
+    // The session is away for a while and comes back under its first title: that row's box is emptied by its own send.
+    const away = connected(first.model)
+    const isOther = ref => ref.key !== away.groups.flatMap(group => group.rows).find(one => one.title === 'Sample run 1').key
+    await dom.redraw({ ...away, view: { ...away.view, working: away.view.working.filter(isOther), all: { ...away.view.all, open: away.view.all.open.filter(isOther) } } })
+    await dom.redraw(away)
+    if (!hasOpenClass(rowNamed('Sample run 1'))) rowNamed('Sample run 1').querySelectorAll('button')[0].click()
+    const again = rowNamed('Sample run 1').querySelectorAll('textarea[data-key]')[0]
+    again.value = 'more words'
+    again.events.input()
+    pressWalk(rowNamed('Sample run 1')).find(node => node.tag === 'button' && node.className === 'primary').click()
+    await dom.settle()
+    assert.deepEqual(boxesOf('Sample run 1'), [''])
   } finally { await first.board.close(); await second.board.close() }
+})
+
+test('a session that begins its next task keeps the words half typed to it, and two rows never put their words in one box (#2759)', async () => {
+  const one = (title, minutes) => running(1, 'alpha-demo', minutes, title)
+  const first = await groupedPage([one('Task one', 1), running(4, 'alpha-demo')].join('\n'))
+  const next = await groupedPage([one('Task two', 0), running(4, 'alpha-demo')].join('\n'))
+  const typeIn = (dom, title, words) => {
+    const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === title)
+    row.querySelectorAll('button')[0].click()
+    const box = row.querySelectorAll('textarea[data-key]')[0]
+    box.value = words
+    box.events.input()
+  }
+  try {
+    // Task one is finished: its row is among the finished ones, and the session's next task runs.
+    const dom = await pageDom(first.html, first.model, { width: 800 })
+    typeIn(dom, 'Task one', 'half typed')
+    const old = first.model.groups.flatMap(group => group.rows).find(row => row.title === 'Task one')
+    const finished = { ...first.model.view.working.find(ref => ref.key === old.key), key: `row:${old.key}` }
+    await dom.redraw({ ...next.model, finished: [{ ...old, key: finished.key }], view: { ...next.model.view, all: { ...next.model.view.all, done: [finished] } } })
+    const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === 'Task two')
+    assert.deepEqual(row.querySelectorAll('textarea[data-key]').map(box => box.value), ['half typed'])
+
+    // Both rows of one made-up session go and one new row comes: neither row's words take the place of the other's.
+    const shared = model => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(item => ({ ...item, session: 'synthetic-session', sessionId: 'synthetic-session' })) })) })
+    const two = await pageDom(first.html, shared(first.model), { width: 800 })
+    typeIn(two, 'Task one', 'words for one')
+    typeIn(two, 'Sample run 4', 'words for four')
+    const after = shared(next.model)
+    const isNew = ref => ref.key === after.groups.flatMap(group => group.rows).find(item => item.title === 'Task two').key
+    await two.redraw({ ...after, view: { ...after.view, working: after.view.working.filter(isNew), all: { ...after.view.all, open: after.view.all.open.filter(isNew) } } })
+    assert.deepEqual(typingBoxes(two).map(box => box.value), [], 'no box shows the words of one of them')
+    await two.redraw(shared(first.model))
+    assert.deepEqual(typingBoxes(two).map(box => box.value).sort(), ['words for four', 'words for one'], 'both are still held')
+  } finally { await first.board.close(); await next.board.close() }
 })
 
 test('while a running row is open, a new session takes its project\'s place at once, not the top (#2722)', async () => {

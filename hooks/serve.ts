@@ -2936,6 +2936,8 @@ const PAGE_SCRIPT = String.raw`
     // The connection id and turn are not part of it: a receiver that goes away and registers again
     // changes them, and the person's text stays; a send reads the connection that is drawn at that moment (#782).
     var draftKey = [key, session || '', asked || ''].join('\u0001');
+    // A box that is drawn holds its own words, also when an earlier row of this name took its words to another (#2759).
+    delete movedDrafts[draftKey];
     holdDraft(input, draftKey, function () { draftTyped[draftKey] = { at: ++typedCount, text: input.value }; });
     // The card's route, from its receiver's record, says what the button is called and whether Copy sits beside it:
     // a route that waits for a turn or for the chat to open keeps Copy, one that goes in now, at a step's end,
@@ -4777,13 +4779,14 @@ const PAGE_SCRIPT = String.raw`
   }
   // A report that gives a task a new title gives its row a new key, and what the person has on a row is kept by its key: the
   // open row, the open panel and the words half typed. They go along to the one new row or card of the same session, so the
-  // box being typed in stays (#2759). A task that finished is not followed: its Done row is a row of its own.
+  // box being typed in stays (#2759). A box writes to the session, not to a task: when the session finished its task and
+  // began the next one, the words stay in the next one's box, in the place its row takes (settle), not in Finished.
   function heldRefs() {
     var view = pg.model && pg.model.view;
     if (!view) return [];
     return everyRef(view).filter(function (ref) {
       return sessionOf(ref) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
-    }).map(function (ref) { return Object.assign(refFacts(ref), { ref: ref }); });
+    }).map(refFacts);
   }
   function everyRef(view) {
     var seen = Object.create(null);
@@ -4818,10 +4821,11 @@ const PAGE_SCRIPT = String.raw`
     held.forEach(function (old) {
       if (facts.some(function (one) { return one.key === old.key && one.same === old.same; })) return;
       var next = facts.filter(function (one) { return one.same === old.same && !known[one.key + '\u0001' + one.same]; });
-      if (next.length !== 1) return;
-      renamed[old.key] = next[0].key;
-      moves.push([old, next[0]]);
+      if (next.length === 1) moves.push([old, next[0]]);
     });
+    // Two rows that would both go to one keep what they have: the words of one would take the place of the other's.
+    moves = moves.filter(function (move) { return moves.filter(function (other) { return other[1] === move[1]; }).length === 1; });
+    moves.forEach(function (move) { renamed[move[0].key] = move[1].key; });
     // All are taken out before any is put back: a title two rows share can hand one row the key the other had.
     var put = [];
     var take = function (from, key, to) {
