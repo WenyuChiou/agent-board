@@ -1143,7 +1143,8 @@ require('node:module').syncBuiltinESMExports()
     assert.ok(existsSync(ledger), 'the page server wrote the ledger for the board\'s question')
     assert.ok(JSON.parse(readFileSync(ledger, 'utf8')).records.length > 0, 'the ledger holds the question')
     assert.equal(existsSync(flushes), false, 'the page server asked for no ledger flush')
-    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp')), [])
+    // The running server takes the ledger's lock again on its next look, and the lock's own unfinished name can stand at this moment.
+    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp') && !name.includes('.agent-board-lock.')), [])
   } finally {
     await board?.close()
     rmSync(faults, { recursive: true, force: true })
