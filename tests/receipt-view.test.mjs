@@ -103,7 +103,7 @@ const pageButtons = (receipt, agent = 'codex', canSend = true) => {
     return page.slice(start, page.indexOf('\n  }\n', start) + 4)
   }
   // Before #2150 the page kept its own failed rule, receiptFailed.
-  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'endButton', 'claudeReceipt', 'receiptLine']
+  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine']
   const node = (tag, cls, text) => {
     const one = { tag, cls, text, children: [], attributes: {} }
     one.setAttribute = (name, value) => { one.attributes[name] = value }

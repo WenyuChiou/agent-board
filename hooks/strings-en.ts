@@ -1245,6 +1245,7 @@ export const EN: Strings = {
   serveSendFailed: (agent: string, why: string): string => `Couldn't send to ${agent}: ${why}`,
   serveSendBusy: 'Another message is on its way to this session, so send again once it replies.',
   serveSendHeld: (button: string): string => `Send works again once the reply is in, or after you press "${button}".`,
+  serveSendHeldOther: (button: string): string => `Another message still holds this session: Send waits for its reply, or for you to press "${button}".`,
   serveSendOpen: (agent: string): string => `${agent} isn't connected to this board. Copy this and paste it there.`,
   serveSendNone: (agent: string): string => `${agent} can't take a message from here: copy it and paste it into its chat.`,
   serveLanSend: (agent: string): string => `A reply to ${agent} runs a program on the computer, so it is sent from the computer's own page. You can copy the answer here.`,

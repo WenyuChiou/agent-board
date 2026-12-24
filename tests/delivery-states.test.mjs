@@ -62,7 +62,7 @@ const pageFunction = name => {
   return page.slice(start, page.indexOf('\n  }\n', start) + 4)
 }
 const selector = page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0]
-  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
+  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
 const node = (tag, cls, text) => {
   const one = { tag, cls, text, children: [], attributes: {} }
   one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -199,6 +199,73 @@ test('a Codex message with no confirmed reply is dismissed on its row, and the n
     assert.equal(dom.requests.at(-1).body.text, 'First words')
     assert.notEqual(dom.requests.at(-1).body.id, first)
     assert.equal(store.messages.filter(one => one.status === 'queued').length, 1)
+  }
+})
+
+test('a message the card does not show, which keeps its session from the next one, has its own line and button there (#2678)', async () => {
+  const now = Date.now()
+  const session = 'sample-s1'
+  const connection = { ...sampleBinding('codex', 'live'), session, surface: SURFACE_IDS.codexDaemon, expires: now + 120_000 }
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const ids = ['1'.repeat(64), '2'.repeat(64)]
+  const fileOf = steps => `## Synthetic\n<!-- auto session=ab267802 agent=codex resume=${session} state=waiting updated=${new Date(now).toISOString()} -->\n### Codex row\n${steps}\n<!-- /auto session=ab267802 -->\n`
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const pageOf = async (steps, first) => {
+      let store = first
+      const viewOf = () => {
+        const view = buildView(parseProgress(fileOf(steps)), [], null, now, 0, {}, s)
+        view.waiting.forEach((ask, index) => { ask.questionId = ids[index] })
+        return view
+      }
+      const modelOf = () => serveModel(viewOf(), [], s, new Set(), false, { connections: [connection], mailboxes: [], messages: store.messages.map(shownMessage) }, false, group, RECEIVER_ROUTES)
+      const dom = await pageDom(servePage(s, 'synthetic'), modelOf(), async request => {
+        if (request.path === '/api/messages/dismiss') store = dismissMessage(store, request.body.id, now)
+        return { ok: true, json: async () => ({ ok: true }) }
+      })
+      return { dom, modelOf, redraw: () => dom.redraw(modelOf()), message: id => store.messages.find(one => one.id === id) }
+    }
+    // The board's message ended with no confirmed reply, and another AI's message waits behind it.
+    let store = queueMessage({ messages: [], mailboxes: [] }, { id: 'mine', target: connection.id, turn: connection.turn, text: 'mine' }, 'board', connection, now - 60_000).state
+    store = claimMessages(store, connection, now - 59_000, 'abcdef').state
+    store = messageReceipt(store, connection, { id: 'mine', nonce: 'abcdef', status: 'uncertain', error: 'ACK_MISSING' }, now - 58_000)
+    store = { ...store, messages: store.messages.map(one => ({ ...one, error: 'DISCONNECTED' })) }
+    store = queueMessage(store, { id: 'peer', target: connection.id, turn: connection.turn, text: 'peer' }, 'claude:other-session', connection, now - 1000).state
+    const row = await pageOf('- [ ] Step', store)
+    openBoardView(row.dom, 'all', s.pgOthers)
+    const card = () => row.dom.cards().find(one => row.dom.inputs(one).length)
+    const press = word => row.dom.buttons(card()).find(one => one.textContent === word)
+    assert.equal(press(s.serveSend('Codex')).disabled, true)
+    assert.ok(row.dom.text().includes(s.serveSendHeldOther(s.messageDismiss)), row.dom.text())
+    assert.ok(!row.dom.text().includes(s.serveSendHeld(s.messageTakeBack)), 'the shown message is not the only one')
+    // Each button ends its own message, and Send is on once none is left.
+    press(s.messageDismiss).click()
+    await row.dom.flush()
+    assert.deepEqual(row.dom.requests.at(-1).body, { id: 'mine' })
+    await row.redraw()
+    assert.equal(row.message('peer').status, 'queued')
+    assert.equal(press(s.serveSend('Codex')).disabled, true)
+    assert.ok(row.dom.text().includes(s.serveSendHeld(s.messageTakeBack)), row.dom.text())
+    assert.ok(!row.dom.text().includes(s.serveSendHeldOther(s.messageDismiss)), row.dom.text())
+    press(s.messageTakeBack).click()
+    await row.dom.flush()
+    assert.deepEqual(row.dom.requests.at(-1).body, { id: 'peer' })
+    await row.redraw()
+    assert.equal(press(s.serveSend('Codex')).disabled, false)
+
+    // The answer to the session's first question waits, so the second one says why it cannot be sent yet.
+    const steps = '- [?] First question?\n- [?] Second question?'
+    const asked = await pageOf(steps, queueMessage({ messages: [], mailboxes: [] }, { id: 'one', target: connection.id, turn: connection.turn, text: 'yes', answers: ids[0] }, 'board', connection, now - 1000).state)
+    assert.deepEqual(asked.modelOf().asks.map(ask => [ask.receipt?.ends, ask.held]), [['takeBack', undefined], [undefined, { id: 'one', ends: 'takeBack' }]])
+    const second = () => asked.dom.cards().find(one => asked.dom.buttons(one).some(button => button.textContent === s.messageTakeBack) && one.readText.includes('Second question?'))
+    assert.ok(second().readText.includes(s.serveSendHeldOther(s.messageTakeBack)), second().readText)
+    asked.dom.buttons(second()).find(one => one.textContent === s.messageTakeBack).click()
+    await asked.dom.flush()
+    assert.deepEqual(asked.dom.requests.at(-1).body, { id: 'one' })
+    await asked.redraw()
+    assert.ok(!asked.dom.text().includes(s.serveSendHeldOther(s.messageTakeBack)), asked.dom.text())
+    // On its way, or in the board's own run of the turn, it ends by itself: no line, no button.
+    const going = claimMessages(queueMessage({ messages: [], mailboxes: [] }, { id: 'one', target: connection.id, turn: connection.turn, text: 'yes', answers: ids[0] }, 'board', connection, now).state, connection, now, 'abcdef').state
+    assert.deepEqual((await pageOf(steps, going)).modelOf().asks.map(ask => [ask.isSending, ask.receipt?.ends, ask.held]), [[true, undefined, undefined], [true, undefined, undefined]])
   }
 })
 

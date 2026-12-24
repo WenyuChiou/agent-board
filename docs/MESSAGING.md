@@ -598,7 +598,9 @@ is needed; LAN requests are refused. On the page, a message that keeps its sessi
 the next one has a button, on every AI's card: Take back while it is queued, Dismiss once
 it is handed over or while its reply is not confirmed. For every AI but Claude there is
 none in the first seconds after a claim, nor while the board's own background run of the
-turn lasts. A replied, stopped or expired message has neither.
+turn lasts. A session kept by a message the card does not show, such as the answer to its
+other question or another AI's message, has a line that says so with that message's button.
+A replied, stopped or expired message has neither.
 Dismissing a queued message rejects it, so it is not handed out after that; a message a hook
 handed back may already have been shown to its host (`queued` in the status table above).
 An accepted or uncertain
