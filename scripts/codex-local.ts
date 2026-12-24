@@ -21,6 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
+import { isLastGoodDue, keepCopy, mendedBoard, noteRestored, saveRemains } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -423,13 +424,16 @@ const isYamlMapping = (text: string): boolean => {
 // and fails when the name is taken, and setup then stops as busy. Where a link is refused for any other reason, as on a
 // disk with no hard links, setup checks again before falling back to a rename. A file that lands between that check
 // and the rename can be written over, a stated limit.
-const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false): void => {
+// `isFlushed` is for progress.md and its journal, which nothing can make again: the text reaches the disk before it takes
+// the old file's place, so a hard stop of the computer leaves the old board or the new one, never a file of zeros (#2771).
+const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false, isFlushed = false): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
   let isOpen = true
   try {
     writeFileSync(fd, text)
+    if (isFlushed) fsyncSync(fd)
     closeSync(fd)
     isOpen = false
     let delay = 10, waited = 0, isFree = isFresh
@@ -1453,7 +1457,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           atomic(progress, next, () => {
             checkDeadline()
             if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
-          })
+          }, false, false, true)
         } catch (error) {
           if (error === changed) continue
           throw error
@@ -1523,13 +1527,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const changed = new Error('PROGRESS_CHANGED')
       let savedTail: Buffer | null = null
       let finalReport: CodexReport
+      let savedBoard: Buffer | null = null
       // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock:
       // check the bytes read at the start right before the replace and verify the written snapshot right
       // after it, re-reading and reapplying over fresh bytes within checkDeadline when progress.md moved (#2627).
       for (;;) {
         checkDeadline()
         const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
-        const text = bytes.toString('utf8')
+        // A board that a hard stop of the computer left full of zeros is put back with this write (#2771).
+        const mended = mendedBoard(progress, bytes)
+        const board = mended?.bytes ?? bytes
+        const text = board.toString('utf8')
         const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
         const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
         const given = reportPlan(payload, previous, agent)
@@ -1636,7 +1644,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
               atomic(journal, next, () => {
                 checkDeadline()
                 if ((readLocal(journal) ?? '') !== past) throw changed
-              })
+              }, false, false, true)
             } catch (error) {
               if (error === changed) continue
               throw error
@@ -1654,7 +1662,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         }
         // A replay can skip writes only after a board completion reached the cache too.
         // A new hook event is not a replay even when the block reads the same: its record keeps the event.
-        const repaired = reporterTail(bytes)
+        const repaired = reporterTail(board)
         const named = blockClaimOf(text, owner, agent, session)
         const namedHost = agent === 'antigravity' ? blockHostOf(text, owner, agent, session) : null
         const { claim, hostOnly } = agent === 'antigravity'
@@ -1663,7 +1671,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
             : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
         const namedHostOnly = named === null ? namedHost : null
-        if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
+        if (mended === null && repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
           if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
           return report
         }
@@ -1676,11 +1684,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
           ? saveReporterTail(progress, repaired.fragment)
           : null
+        if (mended !== null) saveRemains(progress, mended)
         try {
           atomic(progress, next, () => {
             checkDeadline()
             if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
-          })
+          }, false, false, true)
         } catch (error) {
           if (aside !== null) {
             try { unlinkSync(aside) } catch {}
@@ -1689,7 +1698,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           throw error
         }
         if (aside !== null) savedTail = repaired.fragment
+        if (mended !== null) noteRestored(progress, mended, Date.now())
         if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(next)) continue
+        savedBoard = mended === null ? next : null
         finalReport = report
         break
       }
@@ -1697,6 +1708,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // Once progress.md holds the event the session record follows it even past the
       // deadline: a record left behind would make the next Stop fail as a stale turn.
       atomic(recordFile, `${JSON.stringify(finalReport, null, 2)}\n`, undefined, true)
+      if (savedBoard !== null && isLastGoodDue(progress, Date.now())) keepCopy(progress, savedBoard)
       return finalReport
     }
     const pending = join(root, 'pending')

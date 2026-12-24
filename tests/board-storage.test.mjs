@@ -5,7 +5,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { registerHooks } from 'node:module'
 import { basename, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
@@ -454,3 +456,307 @@ syncBuiltinESMExports()
     }
   })
 }
+
+// #2771: a hard stop of the computer left progress.md at its full length with only zeros in it. The board keeps one copy
+// beside it and puts it back. These run on the real clock, since the copy's age is a file time.
+const HAND = '# Progress\n\n## Synthetic\n\n### Kept by hand\n- [ ] Water the plants\n- [x] Buy soil\n'
+const boardRun = (dir, args, input, preload = '') => {
+  const fault = join(dir, 'fault.cjs')
+  if (preload) writeFileSync(fault, `const fs = require('node:fs')\nconst path = require('node:path')\n${preload}\nrequire('node:module').syncBuiltinESMExports()\n`)
+  return [process.execPath, [...(preload ? ['-r', fault] : []), join(dir, 'agent-board.mjs'), '--lang', 'en', ...args], {
+    cwd: dir, encoding: 'utf8', timeout: 20_000, ...(input === undefined ? {} : { input: JSON.stringify(input) }),
+    env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir, ...codexHomes(join(dir, '.codex')), CLAUDE_PROGRESS_FILE: join(dir, 'progress.md'), NO_COLOR: '1' },
+  }]
+}
+const reported = (title, step = 'Next') => ({ project: 'Synthetic', title, state: 'working', steps: [`- [ ] ${step}`] })
+const lostFixture = run => fixture(({ dir, paths }) => {
+  writeFileSync(paths.board, HAND)
+  const copy = `${paths.board}.last-good`, note = join(dir, 'progress-restored.json')
+  const act = (args, input, preload) => {
+    const ran = spawnSync(...boardRun(dir, args, input, preload))
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr)
+    return ran.stdout
+  }
+  const report = (session, title, step, preload) => act(['--codex-report', '--session', session], reported(title, step), preload)
+  const board = () => readFileSync(paths.board, 'utf8')
+  const zero = (after = '', before = '') => writeFileSync(paths.board, `${before}${'\0'.repeat(Math.max(4096, statSync(paths.board).size))}${after}`)
+  const times = word => board().split(word).length - 1
+  const age = minutes => { const at = new Date(Date.now() - minutes * 60_000); utimesSync(copy, at, at) }
+  const torn = () => readdirSync(dir).filter(name => name.startsWith('progress.md.torn-')).map(name => readFileSync(join(dir, name), 'utf8'))
+  run({ dir, paths, copy, note, act, report, board, zero, times, age, torn })
+})
+
+test('a zero-filled board is put back from its last good copy (#2771)', () => lostFixture(({ copy, note, report, board, zero, times }) => {
+  report('synthetic-one', 'First task')
+  const whole = board()
+  assert.equal(readFileSync(copy, 'utf8'), whole)
+  assert.equal(existsSync(note), false)
+  zero()
+  report('synthetic-two', 'Second task')
+  assert.ok(board().startsWith(whole.trimEnd()), board())
+  assert.equal(times('### Second task'), 1)
+  assert.equal(board().includes('\0'), false)
+  const said = JSON.parse(readFileSync(note, 'utf8'))
+  assert.equal(said.copyAt, statSync(copy).mtime.toISOString())
+  assert.equal(readFileSync(copy, 'utf8'), whole, 'the copy it came from stays until the next one is due')
+}))
+
+test('a hook event puts a zero-filled board back too, also when its own block does not change (#2771)', () => lostFixture(({ copy, act, board, zero, times }) => {
+  const start = { session_id: 'synthetic-hook', hook_event_name: 'SessionStart' }
+  act(['--codex-event'], start)
+  const whole = board()
+  assert.equal(readFileSync(copy, 'utf8'), whole)
+  zero()
+  act(['--codex-event'], start)
+  assert.ok(board().includes('### Kept by hand'), board())
+  assert.equal(times('<!-- auto session='), 1)
+}))
+
+test('a report to a zero-filled board does not write after the zeros (#2771)', () => lostFixture(({ copy, note, report, board, zero }) => {
+  zero()
+  report('synthetic-one', 'Only task')
+  assert.equal(board().includes('\0'), false)
+  assert.ok(board().includes('### Only task'))
+  assert.equal(JSON.parse(readFileSync(note, 'utf8')).copyAt, null)
+  assert.equal(existsSync(copy), false, 'a board that came back with no copy is copied by the next report')
+  report('synthetic-one', 'Only task', 'Second step')
+  assert.equal(readFileSync(copy, 'utf8'), board())
+}))
+
+test('text written after the zeros is kept (#2771)', () => lostFixture(({ report, board, zero, times }) => {
+  report('synthetic-one', 'First task', 'Old step')
+  report('synthetic-two', 'Second task')
+  const newer = board().slice(board().indexOf('<!-- auto session='), board().indexOf('-->\n', board().indexOf('<!-- /auto session=')) + 4).replace('Old step', 'Newer step')
+  assert.ok(newer.includes('### First task') && !newer.includes('Second task'), newer)
+  zero(`\n## Synthetic\n${newer}\n## Elsewhere\n\n### Written by hand later\n- [ ] Call back\n`)
+  report('synthetic-two', 'Second task', 'Another step')
+  for (const word of ['### First task', '### Second task', '### Kept by hand', '### Written by hand later', 'Newer step', '## Synthetic', '## Elsewhere']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  assert.equal(times('Old step'), 0)
+}))
+
+test('a board whose end is zeros keeps the newer tasks before them, and its cut-off text in a file of its own (#2771)', () => lostFixture(({ report, board, zero, times, torn }) => {
+  report('synthetic-one', 'First task', 'Old step')
+  const whole = board()
+  zero('', whole.replace('Old step', 'Newer step').replace('- [ ] Water the plants', '- [x] Water the plants'))
+  report('synthetic-two', 'Second task')
+  assert.equal(times('Newer step'), 1)
+  assert.equal(times('Old step'), 0)
+  assert.equal(times('- [x] Water the plants'), 1)
+  assert.equal(times('- [ ] Water the plants'), 0)
+  assert.equal(torn().length, 1)
+  assert.ok(torn()[0].includes('- [x] Water the plants'))
+}))
+
+test('without a copy the tasks before the zeros stay (#2771)', () => lostFixture(({ copy, report, board, zero, times, torn }) => {
+  report('synthetic-one', 'First task')
+  rmSync(copy)
+  zero('', board())
+  report('synthetic-two', 'Second task')
+  for (const word of ['### Kept by hand', '- [ ] Water the plants', '### First task', '### Second task']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  assert.equal(board().includes('\0'), false)
+  assert.equal(torn().length, 1)
+}))
+
+test('a hand-kept title that the board holds twice does not come a third time, and a new task before the zeros stays (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
+  const twice = '## Synthetic\n\n### Call\n- [ ] First call\n\n### Other\n- [ ] Else\n\n### Call\n- [ ] Second call\n'
+  writeFileSync(copy, twice)
+  writeFileSync(paths.board, `${twice.slice(0, twice.lastIndexOf('### Call'))}${'\0'.repeat(4096)}`)
+  report('synthetic-one', 'First task')
+  assert.equal(times('### Call'), 2, board())
+  for (const word of ['First call', 'Second call', '### Other', '### First task']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  // Without a copy, a title on each side of the hole.
+  rmSync(copy)
+  writeFileSync(paths.board, `## Synthetic\n\n### Call\n- [ ] First call\n\n### Other\n- [ ] Else\n${'\0'.repeat(4096)}\n## Synthetic\n\n### Call\n- [ ] Second call\n`)
+  report('synthetic-one', 'First task')
+  assert.equal(times('### Call'), 2, board())
+  // The task that stands last before the zeros is not in the copy, so it is not left out.
+  writeFileSync(copy, HAND)
+  writeFileSync(paths.board, `${HAND}\n### Added since\n- [ ] New by hand\n${'\0'.repeat(4096)}`)
+  report('synthetic-one', 'First task')
+  for (const word of ['### Kept by hand', '### Added since', 'New by hand']) assert.equal(times(word), 1, `${word}: ${board()}`)
+}))
+
+test('a few stray zeros at an end of a whole board change nothing on it (#2771)', () => lostFixture(({ paths, copy, note, report, board, times }) => {
+  report('synthetic-one', 'First task')
+  const whole = readFileSync(copy, 'utf8')
+  for (const [before, after] of [['', '\0'], ['\0', ''], ['', '\0\0\0']]) {
+    writeFileSync(paths.board, `${before}${whole.replace('- [ ] Water the plants', '- [x] Water the plants\n- [ ] Added by hand')}${after}`)
+    report('synthetic-one', 'First task', 'Second step')
+    for (const word of ['- [x] Water the plants', '- [ ] Added by hand', 'Second step']) assert.equal(times(word), 1, `${word}: ${board()}`)
+    assert.equal(existsSync(note), false)
+  }
+}))
+
+test('the rest of a damaged board is saved before the board is put back, and without it the board stays as it is (#2771)', () => lostFixture(({ dir, paths, note, report, board, zero, times, torn }) => {
+  report('synthetic-one', 'First task')
+  zero('', board().replace('Buy soil', 'Buy more soil'))
+  const damaged = board()
+  // The disk refuses the file that the rest goes to, so neither a report nor a press may replace the board.
+  const refused = `const original = fs.renameSync
+fs.renameSync = (from, to) => { if (String(to).includes('.torn-')) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return original(from, to) }`
+  for (const [args, input] of [[['--codex-report', '--session', 'synthetic-two'], reported('Second task')], [['--keys', 'down x']]]) {
+    spawnSync(...boardRun(dir, args, input, refused))
+    assert.equal(board(), damaged, args[0])
+    assert.equal(existsSync(note), false)
+  }
+  // Another program writes between the save and the replace, once: the change is made again, and one file holds the rest.
+  report('synthetic-two', 'Second task', 'Next', `const original = fs.renameSync
+let isDone = false
+fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
+  assert.equal(times('### Second task'), 1)
+  assert.equal(torn().length, 1)
+  assert.ok(torn()[0].includes('Buy more soil'))
+}))
+
+test('a board with a hole of zeros keeps the newer blocks on both sides, and no task comes twice (#2771)', () => lostFixture(({ paths, report, board, times, age, torn }) => {
+  for (const [session, title] of [['synthetic-one', 'First task'], ['synthetic-two', 'Second task'], ['synthetic-three', 'Third task']]) {
+    report(session, title, `Old step of ${title}`)
+    age(6)
+  }
+  report('synthetic-three', 'Third task', 'Old step of Third task')
+  const newer = board().replaceAll('Old step', 'Newer step')
+  // The hole goes from inside the second block to inside the third one's first line, over the end of the hand-kept part.
+  const from = newer.indexOf('Newer step of Second task') + 5, to = newer.indexOf('### Third task') - 20
+  assert.ok(from > newer.indexOf('Newer step of First task') && to > from, newer)
+  writeFileSync(paths.board, `${newer.slice(0, from)}${'\0'.repeat(4096)}${newer.slice(to)}\n### Kept by hand\n- [x] Water the plants\n`)
+  report('synthetic-four', 'Fourth task')
+  for (const word of ['### Kept by hand', '### First task', '### Second task', '### Third task', '### Fourth task', 'Newer step of First task', 'Old step of Second task', 'Old step of Third task']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  assert.equal(times('<!-- auto '), times('<!-- /auto '))
+  assert.equal(torn().length, 1)
+  for (const word of ['Newer step of Third task', '- [x] Water the plants']) assert.ok(torn()[0].includes(word), word)
+}))
+
+test('two reports that find the zeros restore the board once (#2771)', async () => {
+  await new Promise((resolve, reject) => {
+    // fixture() removes the folder when its callback returns, so the two runs are waited for by the callback's own loop.
+    lostFixture(({ dir, report, board, zero, times, torn }) => {
+      report('synthetic-one', 'First task')
+      zero('', board())
+      const runs = ['synthetic-two', 'synthetic-three'].map(session => boardRun(dir, ['--codex-report', '--session', session], reported(session)))
+      const { env, cwd } = runs[0][2]
+      // Both reports get their environment from this process: written into the command, it passed the length Windows allows on a CI runner.
+      const pair = `const { spawn } = require('node:child_process')
+for (const [args, input] of ${JSON.stringify(runs.map(([, args, options]) => [args, options.input]))}) { const child = spawn(process.execPath, args, { stdio: ['pipe', 'ignore', 'inherit'] }); child.on('exit', code => { if (code) process.exitCode = 1 }); child.stdin.end(input) }`
+      const ran = spawnSync(process.execPath, ['-e', pair], { encoding: 'utf8', timeout: 20_000, env, cwd })
+      assert.equal(ran.error, undefined)
+      assert.equal(ran.status, 0, ran.stderr)
+      for (const word of ['### Kept by hand', '### First task', '### synthetic-two', '### synthetic-three']) assert.equal(times(word), 1, `${word}: ${board()}`)
+      assert.equal(torn().length, 1)
+    })
+    resolve()
+  })
+})
+
+test('a block written during the restore is not written over (#2771)', () => lostFixture(({ paths, report, board, zero, times }) => {
+  report('synthetic-one', 'First task')
+  zero()
+  // Another program adds to the file between this report's read and its replace, once.
+  report('synthetic-two', 'Second task', 'Next', `const original = fs.renameSync
+let isDone = false
+const board = ${JSON.stringify(paths.board)}
+const realFsync = fs.fsyncSync
+fs.fsyncSync = fd => { if (!isDone) { isDone = true; fs.appendFileSync(board, '\\n## Late\\n\\n### Added meanwhile\\n- [ ] Keep me\\n') } return realFsync(fd) }`)
+  for (const word of ['### Kept by hand', '### First task', '### Second task', '### Added meanwhile']) assert.equal(times(word), 1, `${word}: ${board()}`)
+}))
+
+test('an emptied board is not put back by itself (#2771)', () => lostFixture(({ paths, copy, note, report, board }) => {
+  report('synthetic-one', 'First task')
+  const whole = readFileSync(copy, 'utf8')
+  writeFileSync(paths.board, '')
+  report('synthetic-two', 'Second task')
+  assert.equal(board().includes('### Kept by hand'), false)
+  assert.equal(board().includes('### First task'), false)
+  assert.equal(existsSync(note), false)
+  assert.equal(readFileSync(copy, 'utf8'), whole)
+}))
+
+test('a board with no file stays new (#2771)', () => lostFixture(({ paths, note, act, report, board }) => {
+  rmSync(paths.board)
+  assert.match(act(['--print']), /No agent has reported to this board yet/)
+  report('synthetic-one', 'First task')
+  assert.ok(board().includes('### First task'))
+  assert.equal(existsSync(note), false)
+}))
+
+test('the last good copy is made again when it is older than five minutes (#2771)', () => lostFixture(({ copy, report, board, age }) => {
+  report('synthetic-one', 'First task')
+  const first = readFileSync(copy, 'utf8')
+  report('synthetic-one', 'First task', 'Second step')
+  assert.equal(readFileSync(copy, 'utf8'), first)
+  age(6)
+  report('synthetic-one', 'First task', 'Third step')
+  assert.equal(readFileSync(copy, 'utf8'), board())
+}))
+
+test('a damaged board never replaces the last good copy (#2771)', () => lostFixture(({ paths, copy, report, board, age }) => {
+  report('synthetic-one', 'First task')
+  const whole = readFileSync(copy, 'utf8')
+  writeFileSync(paths.board, board().replace('Buy soil', 'Buy\0soil'))
+  age(6)
+  report('synthetic-one', 'First task', 'Second step')
+  assert.ok(board().includes('Second step'))
+  assert.equal(readFileSync(copy, 'utf8'), whole)
+}))
+
+test('a command that only reads shows the tasks of a zero-filled board and writes nothing (#2771)', () => lostFixture(({ dir, act, report, board, zero }) => {
+  report('synthetic-one', 'First task')
+  zero()
+  const lost = board(), files = () => readdirSync(dir).filter(name => name.startsWith('progress')).sort()
+  const there = files()
+  for (const args of [['--print'], ['--json'], ['--chat']]) {
+    const shown = act(args)
+    for (const title of ['First task', 'Kept by hand']) assert.ok(shown.includes(title), `${args[0]}: ${shown}`)
+    assert.equal(board(), lost, args[0])
+    assert.deepEqual(files(), there, args[0])
+  }
+  act(['--status'])
+  assert.equal(board(), lost, '--status')
+  assert.deepEqual(files(), there, '--status')
+}))
+
+test('a press on the terminal board puts a zero-filled board back (#2771)', () => lostFixture(({ note, act, report, board, zero }) => {
+  report('synthetic-one', 'First task')
+  const whole = board()
+  zero()
+  act(['--keys', 'down x'])
+  assert.equal(board().replace(/- \[x\] Water the plants.*/, '- [ ] Water the plants'), whole)
+  assert.ok(board().includes('- [x] Water the plants'), board())
+  assert.equal(existsSync(note), true)
+}))
+
+// The page server makes its copies beside its other work, and a press in a terminal copies from a program of its own.
+test('a copy that waited for the disk does not take the place of a newer one from another program (#2771)', async () => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  const { copyPath, keepCopy, keepCopyLater } = await import('../scripts/last-good.ts').finally(() => resolver.deregister())
+  const dir = mkdtempSync(join(tmpdir(), 'agent-board-copy-'))
+  const progress = join(dir, 'progress.md'), copied = () => readFileSync(copyPath(progress), 'utf8')
+  const settled = async () => { for (let tries = 0; tries < 400 && readdirSync(dir).some(name => name.endsWith('.tmp')); tries += 1) await delay(10); assert.deepEqual(readdirSync(dir), ['progress.md.last-good']) }
+  try {
+    keepCopyLater(progress, Buffer.from('an older board\n'))
+    const until = Date.now() + 50
+    while (Date.now() <= until);
+    keepCopy(progress, Buffer.from('a newer board\n'))
+    await delay(50)
+    await settled()
+    assert.equal(copied(), 'a newer board\n')
+    for (const word of ['one', 'two', 'three']) keepCopyLater(progress, Buffer.from(`${word}\n`))
+    for (let tries = 0; tries < 400 && copied() !== 'three\n'; tries += 1) await delay(10)
+    await settled()
+    assert.equal(copied(), 'three\n', 'its own copies stay in order')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a press on the board makes the copy again at once, so a restore does not undo it (#2771)', () => lostFixture(({ copy, act, report, board, zero }) => {
+  report('synthetic-one', 'First task')
+  act(['--keys', 'down x'])
+  assert.equal(readFileSync(copy, 'utf8'), board())
+  assert.ok(!board().includes('- [ ] Water the plants'), board())
+  zero()
+  report('synthetic-one', 'First task', 'Second step')
+  assert.ok(board().includes('- [x] Water the plants'), board())
+}))
