@@ -895,6 +895,19 @@ ${code}
 require('node:module').syncBuiltinESMExports()
 `
 
+test('a due date is counted from the day of the computer, also at New Year (#2793)', () => {
+  // An evening in New York is the next day in UTC, an early morning in Taipei the day before.
+  for (const [TZ, at, due, words] of [
+    ['America/New_York', '2026-12-25T00:30:00Z', '12-24', 'due today'],
+    ['Asia/Taipei', '2026-12-24T23:00:00Z', '12-25', 'due today'],
+    ['America/New_York', '2027-01-02T15:00:00Z', '12-28', '5 days overdue'],
+  ]) {
+    const ran = chatRun(['--print'], { file: () => `## Demo\n### Report\n> due ${due}\n- [ ] Write it\n`, env: { TZ }, preload: `Date.now = () => ${Date.parse(at)}` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.ok(ran.stdout.includes(words), `${TZ} ${at}: ${ran.stdout}`)
+  }
+})
+
 test('the terminal board quarantines torn ledgers and rebuilds captured identities so hiding works again', () => {
   const seed = chatRun(['--keys', ''], { inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)

@@ -138,7 +138,7 @@ A task is a `###` heading with its notes and steps.
 - `/` is stored as `-`.
 - A month outside 1–12 or a day outside 1–31 makes no date: `due 13-45` is ignored, and so is `due 26-10-31` (read as month 26, day 10). A day the month does not have, such as `due 2-30`, rolls over into the next month.
 
-A date without a year means that day this year, or next year's if this year's is more than 60 days past. Dates are compared with today in UTC. An open hand-kept task due within 14 days, or already late, is listed under "due soon" instead of with other work. It is marked urgent when it is due within 3 days or late, and "soon" within 7. A block can carry a date too, but a block in state `waiting` is listed with the questions instead.
+A date without a year is the nearest such day that is at most 60 days past: on January 2, `due 12-28` is five days late and `due 10-31` is next October. Days are counted from today on the computer that draws the board. An open hand-kept task due within 14 days, or already late, is listed under "due soon" instead of with other work. It is marked urgent when it is due within 3 days or late, and "soon" within 7. A block can carry a date too, but a block in state `waiting` is listed with the questions instead.
 
 Examples: `> due 10-31`, `> due: 2026-11-05`, `> 截止 11/20`. The pane's quick add writes the note as `> 截止 MM-DD` (zh-TW, zh-CN) or `> due MM-DD` (English).
 
