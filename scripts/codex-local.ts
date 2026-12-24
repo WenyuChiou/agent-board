@@ -12,7 +12,7 @@ import { installCommand, installContext } from './setup-command.mjs'
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isEarlier, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isBefore, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -1478,16 +1478,16 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const saved = readLocal(recordFile)
       type Kept = CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }
       const original = saved === null ? null : JSON.parse(saved) as Kept
-      // An event of the present is newer than a record whose times are still ahead of the clock, which was set back since
-      // (#2795): those times become the second before the event, so it is applied and stamped as any other.
-      const settled = <T extends Kept | null>(record: T): T => {
+      // A record can hold times still ahead of the clock, which was set back since (#2795). For an event that is applied
+      // they become the second before it, so the record and the row get the event's own time again.
+      const caughtUp = <T extends Kept | null>(record: T): T => {
         const isAhead = (time: unknown): boolean => Number(typeof time === 'string' ? Date.parse(time) : time) > observedAt
         if (record === null || ![record.updated, record.appliedAt, record.replied, record.reportedAt].some(isAhead)) return record
         const before = Math.floor(Math.min(sourceAt, displayAt) / 1000 - 1) * 1000, stamp = new Date(before).toISOString()
         return { ...record, updated: isAhead(record.updated) ? stamp : record.updated,
           ...(isAhead(record.appliedAt) ? { appliedAt: before } : {}), ...(isAhead(record.replied) ? { replied: stamp } : {}), ...(isAhead(record.reportedAt) ? { reportedAt: before } : {}) }
       }
-      const last = settled(original)
+      const last = caughtUp(original)
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1504,7 +1504,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // A marked report over a day old by a clock read after the record is refused too, as the hook refuses an older line.
       if (isMarkedReport && entry === current && Date.now() - sourceAt > MARK_MAX_AGE) throw new Error('MARK_TOO_OLD')
       // Direct events can arrive out of order too, before they ever enter the pending queue.
-      if (mode !== '--codex-report' && original !== null && isEarlier(sourceAt, original.appliedAt ?? Date.parse(original.updated), observedAt)) {
+      if (mode !== '--codex-report' && original !== null && isBefore(sourceAt, original.appliedAt ?? Date.parse(original.updated), observedAt)) {
         const signal = cleanSignal(run)
         // A newer explicit person statement is never undone by older run proof.
         // A strong record with no parent still takes a late proof that names one (#2272).
@@ -1541,7 +1541,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         checkDeadline()
         const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
         const text = bytes.toString('utf8')
-        const previous = original === null || mode === '--codex-report' || isRun ? last : settled(boardConfirmedReport(text, original, owner, observedAt))
+        const previous = original === null || mode === '--codex-report' || isRun ? last : caughtUp(boardConfirmedReport(text, original, owner, observedAt))
         const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
         const given = reportPlan(payload, previous, agent)
         // A reply that ends on a question waits for the person, even after the agent reported its own steps done.
@@ -1739,9 +1739,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const saved = readLocal(join(root, 'sessions', `${hash(`${entry.agent}:${entry.session}`)}.json`))
       if (saved === null) return false
       const record = object(JSON.parse(saved))
-      const at = entry.at ?? Date.parse(entry.now), now = Date.now()
-      // A Codex event ahead of the clock goes on to its own check in apply, which refuses it by name.
-      return !(entry.mode === '--codex-event' && at > now) && isEarlier(at, typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)), now)
+      return isBefore(entry.at ?? Date.parse(entry.now), typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)), Date.now())
     }
     // Only hooks have the 2.4 s cap to stay within their 3 s timeout. A Codex Stop that may hold the app wait has 610 s, and
     // finding the app can take 8 s of it (#1840): capped, it would queue its question and the page would have no card to answer.

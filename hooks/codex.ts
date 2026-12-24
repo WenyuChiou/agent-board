@@ -425,10 +425,9 @@ const stepLines = (report: CodexReport, owner: string, isAsking: boolean, native
     return [step, ...(isNative ? [NATIVE_CODEX] : []), ...token, ...(options === '' ? [] : [options])]
   })
 
-// Which of two times came first. One still ahead of the clock was written before the computer's clock was set back, so
-// every time that is not came after it (#2795).
-export const isEarlier = (at: number, other: number, now: number): boolean =>
-  at > now !== other > now ? at > now : at < other
+// Whether `at` came before `was`. When only `was` is still ahead of the clock, the computer's clock was set back after it
+// was written, so `at` is the newer one (#2795).
+export const isBefore = (at: number, was: number, now: number): boolean => at < was && (was <= now || at > now)
 
 // A board completion is authoritative only for this exact owned task. Lifecycle
 // metadata reads it under the existing board lock before reusing its session cache.
@@ -441,7 +440,7 @@ export const boardConfirmedReport = (text: string, previous: CodexReport, owner:
   const attrs = parseAttrs(lines[span.start] ?? '')
   if (attrs.owner !== owner || attrs.agent !== (previous.agent ?? 'codex')) return previous
   const at = Date.parse(attrs.updated ?? '')
-  if (!Number.isFinite(at) || isEarlier(at, Date.parse(previous.updated), now)) return previous
+  if (!Number.isFinite(at) || isBefore(at, Date.parse(previous.updated), now)) return previous
   const steps = previous.steps.map(step => step.replace(/^(- \[)[ ~?>!](\] .*)$/, '$1x$2'))
   const actual = lines.slice(span.start + 1, span.end)
   const bodyStart = previous.context !== undefined ? 2 : 1
