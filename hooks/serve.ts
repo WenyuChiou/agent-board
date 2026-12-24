@@ -1532,6 +1532,7 @@ body{overflow-wrap:anywhere}
 .search-retry{display:block;padding:0 0 var(--s2);border:0;background:none;color:var(--muted);font:inherit;font-size:var(--text-xs);text-align:left;text-decoration:underline;cursor:pointer}
 .agent-note{display:grid;gap:var(--s1);padding-top:var(--s2);padding-bottom:var(--s2);color:var(--muted)}
 .agent-note:empty{display:none}
+.agent-note p{margin:0}.agent-note summary{cursor:pointer;display:inline}.agent-note summary::before{content:none}
 .left-out{margin:0;padding:var(--s2) var(--s4);color:var(--muted)}
 #offline{position:sticky;top:0;color:var(--alert);overflow-wrap:anywhere;padding:var(--s2) 0;border-bottom:1px solid var(--line)}
 #offline:empty{display:none}
@@ -3180,7 +3181,8 @@ const PAGE_SCRIPT = String.raw`
     var shelfFailed = Object.keys(pg.model && pg.model.shelves || {}).some(function (name) { var load = shelfLoad(name); return load && load.failed; });
     if (node) {
       setText(node, w(shelfFailed ? 'pressFailed' : 'pgSearchNotesFailed'));
-      node.hidden = !((isFailed || shelfFailed) && pg.query.trim());
+      // A page that has stopped offers no press, also when a load ends after it.
+      node.hidden = isClosed || !((isFailed || shelfFailed) && pg.query.trim());
     }
   }
   function drawForSearch() {
@@ -3474,7 +3476,6 @@ const PAGE_SCRIPT = String.raw`
     if (quiet && quiet.kind === 'stopped') return w('pgQuietStopped', agentName(quiet.agent), Math.max(1, Math.round((now - quiet.at) / 60000)));
     return w('pgNoWorking');
   }
-  function nameOf(id) { return agentName(id); }
   // The project a card or a row belongs to, as the page names it.
   function projectOf(ref) { return clean(ref.repo || source(ref).project || ref.project || ''); }
   // Interface classification: app/IDE/web vs CLI/TUI. Cursor shares 'IDE (Composer)' between its IDE and

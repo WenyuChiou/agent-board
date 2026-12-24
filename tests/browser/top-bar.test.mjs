@@ -159,6 +159,7 @@ test('a part a count at the top brings into sight is not under the top bar', { t
         await page.locator(button).click()
         const { bar, top } = await page.evaluate(selector => ({ bar: document.getElementById('head').getBoundingClientRect().bottom, top: document.querySelector(selector).getBoundingClientRect().top }), part)
         assert.ok(top >= bar - 0.5, `${width}px ${button}: the part starts at ${top}, under a bar that ends at ${bar}`)
+        assert.ok(top < 420, `${width}px ${button}: the part starts at ${top}, below the window`)
       }
       await context.close()
     }

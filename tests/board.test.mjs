@@ -13461,8 +13461,10 @@ test('the page names each agent by its brand name on questions, older questions 
       assert.equal(pressWalk(cardWithKey(dom, 'hidden')).find(node => node.className?.startsWith('ag '))?.getAttribute('title'), name)
       assert.equal(pressWalk(cardWithKey(dom, 'hidden')).find(node => node.className === 'c-meta').childNodes.find(node => !String(node.className).includes('ag')).textContent, 'Demo › Hidden plan')
       // The name a person reads is a name the search finds the question by.
+      await seek(dom, 'other-agent')
+      assert.ok(!shownWords(dom.node('needs')).includes('Publish, OK?'), `${lang}: another name leaves it out`)
       await seek(dom, name)
-      assert.ok(cardWithKey(dom, 'ask'), `${lang}: ${name}`)
+      assert.ok(shownWords(dom.node('needs')).includes('Publish, OK?'), `${lang}: ${name}`)
     }
   }
 })
@@ -13517,8 +13519,10 @@ test('an agent without a brand name keeps its own name', async () => {
     const dom = await pageDom(html, cardsModel(agent))
     const mark = pressWalk(cardRoot(cardWithKey(dom, 'ask'))).find(node => node.className === 'ag ag-other')
     assert.equal(mark.getAttribute('title'), shown)
+    await seek(dom, 'other-agent')
+    assert.ok(!shownWords(dom.node('needs')).includes('Publish, OK?'), 'another name leaves it out')
     await seek(dom, shown)
-    assert.ok(cardWithKey(dom, 'ask'), shown)
+    assert.ok(shownWords(dom.node('needs')).includes('Publish, OK?'), shown)
     assert.equal(mark.textContent, shown[0].toUpperCase())
   }
   const dom = await pageDom(html, cardsModel('CODEX'))
@@ -15982,6 +15986,7 @@ test('the search and the theme keep working while the board is unreachable', asy
   await seek(dom, 'Beta')
   assert.ok(shownWords(dom.node('needs')).includes('Beta question'))
   assert.ok(!shownWords(dom.node('needs')).includes('Alpha question'))
+  assert.equal(dom.requests.length, 0, 'and sends nothing')
   const theme = themeDom(html)
   theme.pick('dark')
   assert.equal(theme.attributes['data-theme'], 'dark')
@@ -17038,6 +17043,7 @@ const cutNotesPage = async () => {
   const asked = async request => {
     const how = answers.shift() ?? 'board'
     if (how === 'refuse') return { ok: false, json: async () => ({}) }
+    if (how === 'signed out') return { ok: false, status: 403, json: async () => ({}) }
     if (how === 'lose') throw new Error('Synthetic lost connection')
     const answer = await board.call('GET', request.path)
     if (how !== 'board') await how
@@ -17394,6 +17400,23 @@ test('a search whose notes do not answer times out to the retry under the search
     await dom.settle()
     assert.equal(retry.hidden, true)
     assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('a page that is signed out while a search loads its notes offers no press to search again (#2722)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    answers.push('signed out')
+    const search = dom.node('search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    assert.equal(dom.node('search-wrap').hidden, true, 'the page has stopped')
+    // The time limit of the load that never ended runs out after that.
+    dom.timeNotes()
+    await dom.settle()
+    assert.equal(dom.node('search-retry').hidden, true)
   } finally { await board.close() }
 })
 

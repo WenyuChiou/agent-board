@@ -244,7 +244,6 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .head{display:block;position:sticky;top:0;z-index:6;background:var(--ground);border-bottom:1px solid var(--line)}
 .topbar{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s2) var(--s3);padding-block:var(--s2)}.topbar>.seg{margin-left:auto}
 .brand{display:flex;align-items:center;gap:var(--s2);min-width:0;flex:1 1 auto}
-.brand h1{margin:0;font-size:var(--text-sm);line-height:1.4;font-weight:650}
 .icon-btn{display:inline-grid;place-items:center;width:32px;height:32px;padding:0;border:0;border-radius:var(--radius-m);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 .icon-btn:hover{background:var(--hover);color:var(--ink)}
 .icon-btn:active{background:var(--press)}
@@ -252,7 +251,6 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .quiet,.meta{color:var(--muted)}
 button:hover,.btn:hover,summary:hover{background-color:var(--hover)}
 @media (prefers-reduced-motion:no-preference){.theming,.theming *,.theming *::before,.theming *::after{transition:background-color var(--dur-theme) ease,border-color var(--dur-theme) ease,color var(--dur-theme) ease,fill var(--dur-theme) ease,box-shadow var(--dur-theme) ease!important}}
-@media (max-width:600px){.brand h1{font-size:var(--text-sm)}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 `
 
