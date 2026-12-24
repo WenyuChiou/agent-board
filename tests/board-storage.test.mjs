@@ -632,10 +632,13 @@ test('two reports that find the zeros restore the board once (#2771)', async () 
     lostFixture(({ dir, report, board, zero, times, torn }) => {
       report('synthetic-one', 'First task')
       zero('', board())
+      const runs = ['synthetic-two', 'synthetic-three'].map(session => boardRun(dir, ['--codex-report', '--session', session], reported(session)))
+      const { env, cwd } = runs[0][2]
+      // Both reports get their environment from this process: written into the command, it passed the length Windows allows on a CI runner.
       const pair = `const { spawn } = require('node:child_process')
-const runs = ${JSON.stringify(['synthetic-two', 'synthetic-three'].map(session => boardRun(dir, ['--codex-report', '--session', session], reported(session)).slice(0, 3)))}
-for (const [file, args, options] of runs) { const child = spawn(file, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'ignore', 'inherit'] }); child.on('exit', code => { if (code) process.exitCode = 1 }); child.stdin.end(options.input) }`
-      const ran = spawnSync(process.execPath, ['-e', pair], { encoding: 'utf8', timeout: 20_000 })
+for (const [args, input] of ${JSON.stringify(runs.map(([, args, options]) => [args, options.input]))}) { const child = spawn(process.execPath, args, { stdio: ['pipe', 'ignore', 'inherit'] }); child.on('exit', code => { if (code) process.exitCode = 1 }); child.stdin.end(input) }`
+      const ran = spawnSync(process.execPath, ['-e', pair], { encoding: 'utf8', timeout: 20_000, env, cwd })
+      assert.equal(ran.error, undefined)
       assert.equal(ran.status, 0, ran.stderr)
       for (const word of ['### Kept by hand', '### First task', '### synthetic-two', '### synthetic-three']) assert.equal(times(word), 1, `${word}: ${board()}`)
       assert.equal(torn().length, 1)
