@@ -16951,13 +16951,16 @@ test('two candidates for one torn recovery claim: exactly one takes it over, at 
   assert.equal(f.install('--apply').status, 0)
   const selected = process.platform === 'win32' ? resolve(f.progress).toLowerCase() : resolve(f.progress)
   const claim = join(f.root, `hook-recovery-${createHash('sha256').update(selected).digest('hex')}.json`)
+  // Written once, before either candidate starts: writing the script again empties it for a moment, and a candidate that
+  // starts from the empty file ends with 0 and no answer (#2717).
+  const script = passAskScript(f)
   for (const age of [0, 10 * 60000]) {
     f.save(claim, '{"version":1,"pid":')
     if (age > 0) ageFile(claim, age)
     const created = Date.now()
     // A torn claim names no token: a candidate names the bytes it read, by their fingerprint (the first 32 hex digits of their SHA-256).
     const fingerprint = tornFingerprint(readFileSync(claim))
-    const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [passAskScript(f), f.root, f.progress, JSON.stringify({ previous: fingerprint, token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
+    const results = await Promise.all(['3', '4'].map(token => nativeProcess(process.execPath, [script, f.root, f.progress, JSON.stringify({ previous: fingerprint, token: token.repeat(32), created })], f.env, '', callback => setTimeout(callback, 5000))))
     const outcomes = results.map(result => {
       assert.equal(result.error, undefined, hookFailure(result))
       assert.equal(result.status, 0, `a pass must answer, not fail, on a torn claim (age ${age} ms): ${hookFailure(result)}`)
