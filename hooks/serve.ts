@@ -3570,8 +3570,10 @@ const PAGE_SCRIPT = String.raw`
     var isAfter = state.mode === 'copied' || state.mode === 'sent' || state.mode === 'queued';
     if (state.mode === 'write' && !hasCardPanel() && parts.openCard) parts.openCard();
     reveal(parts.ask, state.mode === 'ask');
-    reveal(parts.askDetail, state.mode === 'ask');
-    if (parts.askMore) reveal(parts.askMore, state.mode === 'ask');
+    // "Change" stands in the row, beside what was copied. The wide panel has no such line, so its own choices stay there to pick again.
+    var isPanelAsking = state.mode === 'ask' || state.mode === 'copied' && !!parts.askDetail;
+    reveal(parts.askDetail, isPanelAsking);
+    if (parts.askMore) reveal(parts.askMore, isPanelAsking);
     reveal(parts.reply, state.mode === 'write');
     reveal(parts.routeNote, !isAfter && !parts.hasReceipt);
     if (parts.routePill) parts.routePill.hidden = isAfter || parts.hasReceipt;
