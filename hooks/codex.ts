@@ -205,8 +205,8 @@ export const typedAnswer = (report: CodexReport): number[] => {
 
 // While an answered question is still open, `replied` keeps the row's questions out of Needs you: only when the row asks
 // nothing else, so a question nobody has answered yet always shows.
-const isAwaitingEnd = (steps: readonly string[], answered: readonly number[], asked?: number): boolean => {
-  const open = steps.flatMap((step, index) => step.startsWith('- [?] ') && index !== asked ? [index] : [])
+const isAwaitingEnd = (steps: readonly string[], answered: readonly number[]): boolean => {
+  const open = steps.flatMap((step, index) => step.startsWith('- [?] ') ? [index] : [])
   return open.length > 0 && open.every(index => answered.includes(index))
 }
 
@@ -215,7 +215,7 @@ const isAwaitingEnd = (steps: readonly string[], answered: readonly number[], as
 export const settleAnswered = (steps: string[], answered: readonly number[], before: number | undefined, asked: number | undefined, isTurnEnd: boolean): { answered: number[]; isWaiting: boolean } => {
   const kept = [...new Set([...answered, ...(before === undefined ? [] : [before])])].filter(index => index !== asked && steps[index] !== undefined)
   if (isTurnEnd) for (const index of kept) steps[index] = closedStep(steps[index]!)
-  return { answered: kept, isWaiting: isAwaitingEnd(steps, kept, asked) }
+  return { answered: kept, isWaiting: isAwaitingEnd(steps, kept) }
 }
 
 export const withoutAnswered = ({ answered: _answered, replied: _replied, ...kept }: CodexReport): CodexReport => kept
