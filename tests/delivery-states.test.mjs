@@ -62,7 +62,7 @@ const pageFunction = name => {
   return page.slice(start, page.indexOf('\n  }\n', start) + 4)
 }
 const selector = page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0]
-  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
+  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
 const node = (tag, cls, text) => {
   const one = { tag, cls, text, children: [], attributes: {} }
   one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -103,6 +103,103 @@ test('every card line in the delivery table is the one the page picks (#1543)', 
     }
   }
   assert.deepEqual(wrong, [], wrong.join('\n'))
+})
+
+// The buttons under a card's line, by the name of their words.
+const buttonsOf = (receipt, agent) => {
+  const scope = { ...pageScope, button: label => node('button', '', label), dismissButton: label => node('button', '', label) }
+  runInNewContext(selector, scope)
+  const named = one => one == null ? [] : [...(one.tag === 'button' ? [one.text] : []), ...one.children.flatMap(named)]
+  return named(scope.receiptLine(receipt, 'k', agent, true))
+}
+
+test('a message that keeps its session from the next one can be ended on every AI\'s card, in every state of the table (#2678)', () => {
+  const wrong = []
+  const ways = new Set()
+  // A minute later the seconds on its way are over, so a claim nothing answered reads Unsure.
+  const now = SAMPLE_NOW + 60_000
+  for (const name of DELIVERY_STATES) {
+    for (const shape of shapeNames(name)) {
+      const { message, binding, state } = sampleOf(name, shape)
+      const [agent] = message.to.split(':')
+      let isBlocked = false
+      try { queueMessage(state, { id: 'next', target: binding.id, turn: binding.turn, text: 'next words' }, 'board', binding, now) } catch (error) {
+        assert.equal(error.message, 'PAIR_BUSY', label(name, shape))
+        isBlocked = true
+      }
+      const one = { ...shownMessage(message), ...(isMailboxSurfaceLost(message, state.mailboxes) ? { isSurfaceLost: true } : {}) }
+      const receipt = rowReceipt(agent, 's1', [one], now, EN).receipt
+      const drawn = buttonsOf(receipt, agent).filter(word => ['messageTakeBack', 'messageDismiss'].includes(word))
+      const wanted = !isBlocked ? [] : [message.status === 'queued' || receipt.isSurfaceLost === true ? 'messageTakeBack' : 'messageDismiss']
+      drawn.forEach(word => ways.add(word))
+      if (drawn.join() !== wanted.join()) wrong.push(`${label(name, shape)} (${agent}, ${receipt?.shown?.line}): draws ${drawn.join() || 'none'}, not ${wanted.join() || 'none'}`)
+      // A Claude card draws its own buttons (#316), and none of its messages may hold the session without one either.
+      const claude = buttonsOf(receipt, 'claude').filter(word => ['messageTakeBack', 'messageDismiss'].includes(word))
+      if (isBlocked && claude.join() !== wanted.join()) wrong.push(`${label(name, shape)} (claude): draws ${claude.join() || 'none'}, not ${wanted.join()}`)
+      // What the button does lets the next message in.
+      if (isBlocked) queueMessage(dismissMessage(state, message.id, now), { id: 'next', target: binding.id, turn: binding.turn, text: 'next words' }, 'board', binding, now)
+    }
+  }
+  assert.deepEqual(wrong, [], wrong.join('\n'))
+  assert.deepEqual([...ways].sort(), ['messageDismiss', 'messageTakeBack'])
+})
+
+test('a Codex message with no confirmed reply is dismissed on its row, and the next one is sent, in three languages (#2678)', async () => {
+  const now = Date.now()
+  const session = 'sample-s1'
+  const file = `## Synthetic\n<!-- auto session=ab267801 agent=codex resume=${session} state=waiting updated=${new Date(now).toISOString()} -->\n### Codex row\n- [ ] Step\n<!-- /auto session=ab267801 -->\n`
+  const connection = { ...sampleBinding('codex', 'live'), session, surface: SURFACE_IDS.codexDaemon, expires: now + 120_000 }
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    let store = { messages: [], mailboxes: [] }
+    const modelOf = () => serveModel(buildView(parseProgress(file), [], null, now, 0, {}, s), [], s, new Set(), false, { connections: [connection], mailboxes: [], messages: store.messages.map(shownMessage) }, false, group, RECEIVER_ROUTES)
+    const dom = await pageDom(servePage(s, 'synthetic'), modelOf(), async request => {
+      if (request.path === '/api/messages/dismiss') {
+        store = dismissMessage(store, request.body.id, now)
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
+      const { id, text, connection: target, turn } = request.body
+      store = queueMessage(store, { id, target, turn, text }, 'board', connection, now - 60_000).state
+      return { ok: true, json: async () => ({ ok: true, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
+    })
+    openBoardView(dom, 'all', s.pgOthers)
+    const card = () => dom.cards().find(one => dom.inputs(one).length)
+    const press = word => dom.buttons(card()).find(one => one.textContent === word)
+    const read = async () => { await dom.redraw(modelOf()); return dom.text() }
+    dom.inputs(card())[0].value = 'First words'
+    press(s.serveSend('Codex')).click()
+    await dom.flush()
+    const first = dom.requests[0].body.id
+    // While it waits it can be taken back, and the note under the box says so.
+    let words = await read()
+    assert.equal(press(s.serveSend('Codex')).disabled, true)
+    assert.ok(press(s.messageTakeBack), words)
+    assert.ok(words.includes(s.serveSendHeld(s.messageTakeBack)), words)
+    // Codex took it, and the connection ended before a reply was confirmed.
+    store = claimMessages(store, connection, now - 59_000, 'abcdef').state
+    store = messageReceipt(store, connection, { id: first, nonce: 'abcdef', status: 'accepted' }, now - 58_000)
+    store = disconnectMessages(store, connection.id, now - 57_000)
+    words = await read()
+    assert.ok(words.includes(s.statusUnsure(s.statusWhyDelivered)), words)
+    assert.equal(press(s.serveSend('Codex')).disabled, true)
+    assert.ok(words.includes(s.serveSendHeld(s.messageDismiss)), words)
+    assert.ok(!words.includes(s.serveSendBusy), words)
+    assert.equal(press(s.messageTakeBack), undefined, 'it was delivered, so nothing is taken back')
+    press(s.messageDismiss).click()
+    await dom.flush()
+    assert.deepEqual(dom.requests.at(-1).body, { id: first })
+    words = await read()
+    assert.equal(press(s.messageDismiss), undefined, words)
+    assert.ok(!words.includes(s.serveSendHeld(s.messageDismiss)), words)
+    assert.equal(press(s.serveSend('Codex')).disabled, false)
+    // The same words again are a message of their own.
+    dom.inputs(card())[0].value = 'First words'
+    press(s.serveSend('Codex')).click()
+    await dom.flush()
+    assert.equal(dom.requests.at(-1).body.text, 'First words')
+    assert.notEqual(dom.requests.at(-1).body.id, first)
+    assert.equal(store.messages.filter(one => one.status === 'queued').length, 1)
+  }
 })
 
 test('the page colours the line by its tone and reads only a line that needs the person out at once', () => {

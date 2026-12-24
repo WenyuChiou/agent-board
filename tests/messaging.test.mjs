@@ -1593,7 +1593,8 @@ test('a queued mailbox message shows busy on the card when a live poller connect
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
     page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
     assert.equal(page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.serveSend('Codex')).disabled, true)
-    assert.ok(page.text().includes(EN.serveSendBusy), page.text())
+    // It waits, so the note names the button that takes it back (#2678).
+    assert.ok(page.text().includes(EN.serveSendHeld(EN.messageTakeBack)), page.text())
 
     // A peer queues a live message behind the mailbox message; the poller takes them in order.
     hub.act('send', { id: 'live-second', target: live.id, turn: 'turn1', text: 'second from peer', source: peer.id, secret: peer.secret }, now + 2)
@@ -10556,6 +10557,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
     await rowPage.redraw(rowModel)
     assert.ok(rowPage.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), rowPage.text())
     assert.ok(!rowPage.text().includes(EN.serveSendBusy), `${error} row card must not show serveSendBusy`)
+    assert.ok(!rowPage.text().includes(EN.serveSendHeld(EN.messageDismiss)), `${error} row card must not say the session is held`)
     const rowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
     const rowSend = rowPage.buttons(rowCard).find(one => one.textContent === EN.serveSend('Codex'))
     assert.equal(rowSend.disabled, false, `${error} row send button must be enabled`)
@@ -10595,6 +10597,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
     await askPage.redraw(askModel)
     assert.ok(askPage.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), askPage.text())
     assert.ok(!askPage.text().includes(EN.serveSendBusy), `${error} ask card must not show serveSendBusy`)
+    assert.ok(!askPage.text().includes(EN.serveSendHeld(EN.messageDismiss)), `${error} ask card must not say the session is held`)
     askPage.cards().flatMap(card => askPage.buttons(card)).find(one => one.textContent === EN.pgWriteOwn)?.click()
     const askCard = askPage.cards().find(one => askPage.inputs(one).length)
     askPage.inputs(askCard)[0].value = 'Continue'

@@ -45,7 +45,9 @@ type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
 type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
-type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
+// ends: the button that ends a message which still keeps its session from the next one: take it back while it waits, dismiss it
+// once it may have gone in. None in the seconds it is on its way, nor while the board's own run of its turn lasts.
+type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone }; ends?: 'takeBack' | 'dismiss' }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -77,7 +79,9 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
-  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+  const isOnItsWay = one.status === 'uncertain' && (status === 'accepted' || said?.state === 'queued')
+  const ends = !holdsSession(one) || isOnItsWay ? undefined : one.status === 'queued' ? 'takeBack' : 'dismiss'
+  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(ends === undefined ? {} : { ends }), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The last message a row's session sent, while it is newer than any message to that session: the sender's card says how it
 // went, as the terminal board does (`fallbackMessageLine`, hooks/board.ts). A line only, with no take back or Send again: the
@@ -1486,7 +1490,7 @@ const PAGE_WORDS = [
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
-  'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
+  'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'serveSendHeld', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
@@ -2819,9 +2823,9 @@ const PAGE_SCRIPT = String.raw`
   }
   function isClaudeAgent(agent) { return !agent || String(agent).toLowerCase() === 'claude'; }
   function agentName(agent) { return brand(agent || 'claude'); }
-  // Take back and Dismiss both end a message on the hub, and free the session for the next one.
-  // Take back is offered only while the message waits, when it does keep it from Claude. Once
-  // delivered, Dismiss clears the card and stops nothing in Claude's window.
+  // Take back and Dismiss both end a message on the hub, and free the session for the next one, on every AI's card.
+  // Take back is offered only while the message waits, when it does keep it from the AI. Once
+  // delivered, Dismiss clears the card and stops nothing in the AI's window.
   function dismissButton(label, receipt, key) {
     return button(label, function () {
       call('/api/messages/dismiss', { id: receipt.id }).then(function (data) {
@@ -2862,6 +2866,10 @@ const PAGE_SCRIPT = String.raw`
     line.setAttribute('role', 'status');
     return line;
   }
+  // The button that ends a message which still keeps its session from the next one, as the server says (receipt.ends).
+  function endButton(receipt, key) {
+    return receipt.ends ? dismissButton(w(receipt.ends === 'takeBack' ? 'messageTakeBack' : 'messageDismiss'), receipt, key) : null;
+  }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
@@ -2879,7 +2887,7 @@ const PAGE_SCRIPT = String.raw`
     var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
     var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
-      : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
+      : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt, endButton(receipt, key))
       // The hub has already let go of an expired message: nothing is left to dismiss.
       : isUnconfirmed ? add(el('div', 'acts'), copyIt, error === 'EXPIRED' ? null : dismissButton(w('messageDismiss'), receipt, key))
       : isReplied ? null
@@ -2908,11 +2916,13 @@ const PAGE_SCRIPT = String.raw`
     if (isSentUnconfirmed) {
       return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     }
-    if (!isFailed) return lineEl;
+    if (!isFailed && !receipt.ends) return lineEl;
     // A row the message was not sent from, such as the Done row of a task that finished without taking it (#2431), has no
-    // send of its own to repeat; the words this page sent stay to copy.
-    if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
-    return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
+    // send of its own to repeat; the words this page sent stay to copy. A message that waits or was delivered is not in doubt.
+    var retryIt = isFailed && last ? button(w('serveRetry'), function () { last.again(); }) : null;
+    var copyIt = words && (isFailed || receipt.status === 'uncertain' || receipt.error) ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
+    var endIt = endButton(receipt, key);
+    return retryIt || copyIt || endIt ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), retryIt, copyIt, endIt)) : lineEl;
   }
   // The server's own rule for a reply's words and limit, so the box and the server count the same.
   var replyText = ${replyText};
@@ -2979,7 +2989,9 @@ const PAGE_SCRIPT = String.raw`
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go.click(); }
     });
     var footer = el('div', 'cf');
-    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy')));
+    // Why Send is off: the row's own message holds the session, and which button beside it lets go; or another message does.
+    var heldBy = extras && extras.ends;
+    if (isSending === true && mode !== 'mailbox' && (heldBy || !results[key]) && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', heldBy ? w('serveSendHeld', w(heldBy === 'takeBack' ? 'messageTakeBack' : 'messageDismiss')) : w('serveSendBusy')));
     if (where) add(footer, el('div', 'where', where));
     if (extras && extras.onCancel) add(footer, navButton(w('pgCancel'), extras.onCancel));
     add(box, input, add(footer, go));
@@ -3942,6 +3954,7 @@ const PAGE_SCRIPT = String.raw`
     if (canWrite) {
       parts.reply = fx(replyBox(key, w('serveReplyPlaceholder'), sends(mode) ? mode : 'copy', agent, sends(mode) ? ask.where : '', ask.isSending, ask.session, ask.text, ask.fp, ask.delivery, {
         line: ask.line,
+        ends: ask.receipt && ask.receipt.ends,
         onCancel: function () { setMode(key, 'ask'); },
         onDone: function (value) { setMode(key, postMode, value); },
       }), false);
@@ -4094,7 +4107,7 @@ const PAGE_SCRIPT = String.raw`
       if (row.handoff) add(inner, el('p', 'context', row.handoff));
       if (row.runs) add(inner, el('p', 'context', row.runs));
       if (row.lineText) add(inner, el('p', 'context', row.lineText));
-      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line }));
+      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends }));
       else if (row.hasCopyBox) add(inner, replyBox(row.key, w('serveReplyPlaceholder'), 'copy', row.agent, '', false, row.session, row.question));
       if (row.isOwn && section !== 'done' && row.next) {
         // The press names the next step by its file line and its shown text, the same way
@@ -4119,7 +4132,7 @@ const PAGE_SCRIPT = String.raw`
       // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has, with the
       // same line on how it arrives (#2504).
       if (sends(row.send) && row.lineText) add(inner, el('p', 'context', row.lineText));
-      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, '', row.fp, row.delivery, { line: row.line }));
+      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, '', row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends }));
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));

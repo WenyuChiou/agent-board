@@ -594,9 +594,11 @@ answers `MESSAGE_STORE_BUSY`.
 
 The local hub accepts `POST /api/messages/dismiss` with only `{ "id": "<message-id>" }`,
 using the board token and the same browser-origin rules as sending. No receiver secret
-is needed; LAN requests are refused. On the page, only a Claude card's message has the
-buttons: Take back while it is queued; Dismiss once it is handed over, or while it is
-unconfirmed and not expired. A replied, stopped or expired message has neither.
+is needed; LAN requests are refused. On the page, a message that keeps its session from
+the next one has a button, on every AI's card: Take back while it is queued, Dismiss once
+it is handed over or while its reply is not confirmed. For every AI but Claude there is
+none in the first seconds after a claim, nor while the board's own background run of the
+turn lasts. A replied, stopped or expired message has neither.
 Dismissing a queued message rejects it, so it is not handed out after that; a message a hook
 handed back may already have been shown to its host (`queued` in the status table above).
 An accepted or uncertain
