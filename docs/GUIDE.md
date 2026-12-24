@@ -67,7 +67,7 @@ Chat shows questions first, then unprocessed progress reports with their source 
 
 The page is one list. **Needs you** comes first: the questions that wait for your answer and the sessions that are stuck. **Working now** holds the tasks with activity in the last 30 minutes. Under them stand **Other work**, **Stopped** and **Done**, each with its count; press a heading to open or fold it.
 
-The search field at the top finds work by project, AI, or any word in a task's title, steps and notes, also in a folded group. With several words, all of them have to match.
+The search field at the top finds work by project, AI, or any word in a task's title, steps and notes. A folded group stays folded, and its count shows how many match; press its heading to see them. With several words, all of them have to match.
 
 Press a task to open its steps. You can tick the steps of your own tasks, archive, copy a reply or a resume command, hide a question you have answered in its own chat (**Already answered, hide**) and show it again. Hiding only changes this board; it sends nothing. A substantively new question appears again. There is no general task-editing form.
 
