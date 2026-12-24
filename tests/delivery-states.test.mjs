@@ -19,7 +19,7 @@ const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 const { mailboxAction } = await import('../scripts/board-messaging.ts')
-const { handledOnly, rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
+const { cardSendKey, handledOnly, rowReceipt, sendKey, serveModel, servePage } = await import('../hooks/serve.ts')
 const { STRINGS } = await import('../hooks/strings.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -309,6 +309,11 @@ test('a question whose choices are off for another message on its way says so on
       const cardOf = choice => dom.cards().find(one => dom.buttons(one).some(button => button.textContent === choice))
       assert.equal(dom.buttons(cardOf('east')).find(one => one.textContent === 'east').disabled, true, name)
       assert.equal(count(cardOf('east').readText, s.serveSendBusy), 1, `${name}: ${cardOf('east').readText}`)
+      // No line beside it says that an answer goes in at once.
+      const { lineText } = model.asks[1]
+      assert.ok(lineText, name)
+      dom.buttons(cardOf('east')).find(one => String(one.className).includes('q-toggle')).click()
+      assert.equal(count(cardOf('east').readText, lineText), 0, `${name}, opened: ${cardOf('east').readText}`)
       // The answered question's own line says where its message is.
       assert.equal(count(cardOf('red').readText, s.serveSendBusy), 0, `${name}: ${cardOf('red').readText}`)
       dom.buttons(cardOf('east')).find(one => one.textContent === s.pgWriteOwn).click()
@@ -316,6 +321,25 @@ test('a question whose choices are off for another message on its way says so on
       assert.equal(dom.buttons(cardOf('east')).filter(one => [s.messageTakeBack, s.messageDismiss].includes(one.textContent)).length, 0, name)
     }
   }
+})
+
+test('while the board runs a closed session again for one question, its other question says why its choices are off (#2678)', async () => {
+  // Only with --allow-resume. The run brings the session back, so its other question can stand on the board with a route of its own.
+  const now = Date.now()
+  const session = 'sample-s1'
+  const binding = { ...sampleBinding('codex', 'mailbox'), session, surface: SURFACE_IDS.cli, expires: now + 120_000 }
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const file = `## Synthetic\n<!-- auto session=ab267804 agent=codex resume=${session} dir=%2Fwork%2Fsynthetic state=waiting updated=${new Date(now).toISOString()} -->\n### Sample row\n- [?] First: red or blue?\n- [?] Second: east or west?\n<!-- /auto session=ab267804 -->\n`
+  const view = buildView(parseProgress(file), [], null, now, 0, {}, EN)
+  const running = sendKey(view.waiting[0].target)
+  const modelWith = sending => serveModel(view, [], EN, sending, false, { connections: [], mailboxes: [binding], messages: [] }, true, group, RECEIVER_ROUTES)
+  const free = modelWith(new Set())
+  assert.deepEqual(free.asks.map(ask => [ask.send, ask.isSending, ask.held]), [['mailbox', false, undefined], ['mailbox', false, undefined]])
+  const busy = modelWith(new Set([running, cardSendKey(free.asks[0].key)]))
+  assert.deepEqual(busy.asks.map(ask => [ask.isSending, ask.held]), [[true, undefined], [true, { isGoing: true }]])
+  // A copied answer goes nowhere, so nothing holds it: no route, no line.
+  const copied = serveModel(view, [], EN, new Set([running]), false, undefined, true, group, RECEIVER_ROUTES)
+  assert.deepEqual(copied.asks.map(ask => [ask.isSending, ask.held]), [[true, undefined], [true, undefined]])
 })
 
 test('a question nobody answered yet is not marked as queued (#2678)', () => {
