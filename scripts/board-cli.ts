@@ -1327,7 +1327,9 @@ let isWriting = false
 const rewrite = (file: string, change: (text: string, isLast: boolean) => string | null | typeof AGAIN, onReplaced?: () => void): string | null => {
   // Only progress and its journal share the reporters' lock; polling the independent
   // ledgers keeps their existing optimistic writes. Nested journal writes retain it.
-  const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
+  const stem = path.replace(/\.md$/i, '')
+  const isSharedFile = file === path || file.startsWith(`${stem}-journal-`)
+  const isArchive = file.startsWith(`${stem}-archive-`)
   if (!isWriting && isSharedFile) {
     if (isSharedLockBlocked && stuckLock !== null && stuckLock === sharedLockMark()) throw new BoardFileError(file, 'LOCK_BUSY')
     try {
@@ -1391,12 +1393,12 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       isOwned = true
       closeSync(fd)
       writeFileSync(temp, after)
-      // The ledger (#2628), progress.md and its journal (#2771) are flushed before they are placed, so a power loss cannot
-      // leave an empty, zero-filled or partial file under their names; a flush that fails leaves the old file as it is. It
-      // comes before the chmod, since a read-only mode would refuse the flush's own open. Not in the page server
-      // (`--serve-child`, the only process that runs startServer): it answers every message on this event loop, and a flush
-      // there would hold them all while the disk answers; its writes stay as main's until #2628 flushes them off the loop.
-      if ((isLedger || isSharedFile) && !args.includes('--serve-child')) flushFile(temp)
+      // The ledger (#2628), progress.md, its journal and its archive (#2771) are flushed before they are placed, so a
+      // power loss cannot leave an empty, zero-filled or partial file under their names; a flush that fails leaves the old
+      // file as it is. It comes before the chmod, since a read-only mode would refuse the flush's own open. Not in the page
+      // server (`--serve-child`, the only process that runs startServer): it answers every message on this event loop, and a
+      // flush there would hold them all while the disk answers, so what it writes stays unflushed, as on main.
+      if ((isLedger || isSharedFile || isArchive) && !args.includes('--serve-child')) flushFile(temp)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
