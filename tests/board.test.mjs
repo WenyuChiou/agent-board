@@ -1176,7 +1176,7 @@ test('a rewrite of the answered file calls no flush (#2628)', () => {
   }
 })
 
-test('an open page puts a zero-filled board back, with the press made on it before (#2771)', async () => {
+test('an open page shows the tasks of a zero-filled board, and the next press puts it back with the press made before (#2771)', async () => {
   const board = await page()
   try {
     const rows = async () => servedModel(await board.call('GET', '/api/board')).groups.flatMap(group => group.rows)
@@ -1189,11 +1189,18 @@ test('an open page puts a zero-filled board back, with the press made on it befo
     const copy = `${board.path}.last-good`
     for (let tries = 0; tries < 400 && !(existsSync(copy) && readFileSync(copy, 'utf8') === whole); tries += 1) await delay(25)
     assert.equal(readFileSync(copy, 'utf8'), whole)
-    writeFileSync(board.path, '\0'.repeat(Buffer.byteLength(whole)))
+    const lost = '\0'.repeat(Buffer.byteLength(whole)), note = board.path.replace(/\.md$/, '-restored.json')
+    writeFileSync(board.path, lost)
     const shown = JSON.stringify((await board.call('GET', '/api/board')).json().model)
     for (const title of ['Fabrikam fellowship', 'Pick the cache', 'Fix the broken links']) assert.ok(shown.includes(title), title)
-    assert.equal(readFileSync(board.path, 'utf8'), whole)
-    assert.equal(JSON.parse(readFileSync(board.path.replace(/\.md$/, '-restored.json'), 'utf8')).version, 1)
+    assert.equal(readFileSync(board.path, 'utf8'), lost)
+    assert.equal(existsSync(note), false)
+    const next = servedModel(await board.call('GET', '/api/board')).finished.find(one => one.title === 'Fix the broken links')
+    const pressed = await board.call('POST', '/api/act', { body: { key: next.key, type: 'archive', fp: next.fp } })
+    assert.equal(pressed.status, 200, pressed.body)
+    const back = readFileSync(board.path, 'utf8')
+    assert.ok(back.includes('- [x] Ask two referees') && back.includes('Pick the cache') && !back.includes('\0'), back)
+    assert.equal(JSON.parse(readFileSync(note, 'utf8')).version, 1)
   } finally { await board.close() }
 })
 
