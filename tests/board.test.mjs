@@ -1083,9 +1083,43 @@ test('a ledger another writer replaced during the flush is not overwritten (#262
   assert.deepEqual(ran.temps, [])
 })
 
-// Guard (#2628): only the question ledger is flushed. Progress.md, its journal, and the answered and hidden files
-// keep their rewrite as it was: no flush, so a press does not wait for the disk more than once.
-test('a rewrite of progress.md or of the answered file calls no flush (#2628)', () => {
+// #2771: a hard stop of the computer left progress.md at its full length with only zeros in it, and every task on it was gone.
+// The same order holds for it: the whole new text reaches the disk before the temp file takes the board's name.
+const boardFlushFault = (onFlush = '') => ledgerFlushFault(onFlush)
+  .replace("const ledger = path.join(__dirname, 'progress-questions.json')", "const ledger = path.join(__dirname, 'progress.md')")
+  .replace("String(name).endsWith('.board-tmp')", "/\\.(?:board-)?tmp$/.test(String(name))")
+const boardDir = dir => ({ board: readFileSync(join(dir, 'progress.md'), 'utf8'), temps: readdirSync(dir).filter(name => /^progress\.md\..*tmp$/.test(name)) })
+const boardWrites = [
+  ['a press on the board', ['--keys', 'x'], undefined, '- [x] Ship it, OK?'],
+  ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], { project: 'Flushed', title: 'Reported task', state: 'working', steps: ['- [ ] Next'] }, '### Reported task'],
+  ['a hook event', ['--codex-event'], { session_id: 'synthetic-flush-2771', hook_event_name: 'SessionStart' }, 'source=codex-local'],
+]
+
+test('progress.md is flushed to the disk before a press, a report or a hook event replaces it (#2771)', () => {
+  for (const [name, args, payload, landed] of boardWrites) {
+    const ran = chatRun(args, { file: () => HAND_FILE, input: payload && JSON.stringify(payload), inspect: boardDir, preload: boardFlushFault() })
+    assert.equal(ran.status, 0, `${name}: ${ran.stderr}`)
+    assert.ok(ran.board.includes(landed), `${name}: ${ran.board}`)
+    const landings = flushTrace(ran).filter(entry => entry.step === 'rename')
+    assert.ok(landings.length > 0, `${name}: progress.md was renamed into place`)
+    for (const landing of landings) assert.deepEqual([landing.isFlushed, landing.isWhole, landing.isClosed], [true, true, true], name)
+    assert.deepEqual(ran.temps, [], name)
+  }
+})
+
+test('a flush of progress.md that fails keeps the old board and says the write failed (#2771)', () => {
+  for (const [name, args, payload] of boardWrites) {
+    const ran = chatRun(args, { file: () => HAND_FILE, input: payload && JSON.stringify(payload), inspect: boardDir, preload: boardFlushFault(`throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`) })
+    assert.equal(ran.status, 1, `${name}: ${ran.stdout}${ran.stderr}`)
+    assert.match(ran.stderr.replace(/^TRACE .*$/gm, ''), /\S/, `${name} says it failed`)
+    assert.equal(ran.board, HAND_FILE, name)
+    assert.deepEqual(ran.temps, [], name)
+  }
+})
+
+// Guard (#2628, #2771): the question ledger, progress.md and its journal are flushed. The answered and hidden files keep
+// their rewrite as it was: they hold nothing the board cannot do without.
+test('a rewrite of the answered file calls no flush (#2628)', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
   const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
@@ -1108,7 +1142,7 @@ fs.fsyncSync = fd => {
   assert.equal(hidden.status, 0, hidden.stderr)
   assert.ok(hidden.answered, 'the answered file was rewritten')
   for (const ran of [ticked, hidden]) {
-    for (const name of flushedNames(ran)) assert.ok(name.startsWith('progress-questions.json.'), `${name} was flushed, and only the ledger's temp file is`)
+    for (const name of flushedNames(ran)) assert.ok(/^progress(?:-questions\.json|\.md)\./.test(name), `${name} was flushed, and only the ledger's and the board's temp files are`)
   }
 })
 
