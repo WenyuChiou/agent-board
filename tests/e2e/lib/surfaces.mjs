@@ -20,13 +20,16 @@ export const isZombie = pid => {
     return stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z')
   } catch { return false }
 }
-// What /proc says about a process, for a teardown failure message: its state and its parent.
+// What /proc says about a process, for a teardown failure message: its state, its parent and what each of its threads
+// waits in. A process that has called process.exit still waits for the work in Node's thread pool (#1478).
 const procState = pid => {
   if (process.platform !== 'linux') return 'no /proc here'
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
     const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
-    return `state ${state}, parent ${parent}`
+    const read = path => { try { return readFileSync(path, 'utf8').trim() } catch { return '?' } }
+    const threads = readdirSync(`/proc/${pid}/task`).map(id => `${read(`/proc/${pid}/task/${id}/comm`)} ${read(`/proc/${pid}/task/${id}/wchan`)}`)
+    return `state ${state}, parent ${parent}, threads: ${threads.join(', ')}`
   } catch { return 'no /proc entry' }
 }
 const ownedChildren = new Set()
@@ -432,6 +435,8 @@ export const serve = {
   // never lost mid-journey.
   start: async (world, args = [], { lifetimeMs = 90000, idleMinutes = 5, launch } = {}) => {
     let pid, timer, url, recordPath, isStopped = false
+    // Each answer to a close, in order: a journey's own stop can fail first and the teardown then asks again.
+    const closes = []
     // The address file holds a `path` of its own (the progress.md it serves), so the file's own
     // place is kept as `file`, apart from what it holds.
     const records = () => readdirSync(world.root, { recursive: true }).map(String)
@@ -474,14 +479,14 @@ export const serve = {
       clearTimeout(timer)
       discover()
       try {
-        const isCloseTaken = url ? await fetch(new URL('/api/close', url), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(1500) }).then(response => response.ok, () => false) : false
+        closes.push(url ? await fetch(new URL('/api/close', url), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(1500) }).then(response => `answered ${response.status}`, error => `got no answer, ${error.cause?.code ?? error.name}`) : 'not sent, no address')
         if (pid) {
           for (let n = 0; n < 30 && alive(); n++) await pause(50)
           // Recheck the record and authenticated endpoint before killing a detached server.
           await owner.killRecorded()
           for (let n = 0; n < 30 && alive(); n++) await pause(50)
           // Say what teardown saw, so a server that outlives it names its own cause (#1478).
-          if (alive()) assert.fail(`Owned server ${pid} survived teardown (close ${isCloseTaken ? 'answered OK' : 'not answered OK'}; record ${isRecorded() ? 'still names it' : 'gone'}; ${procState(pid)})`)
+          if (alive()) assert.fail(`Owned server ${pid} survived teardown (close ${closes.join(', then ')}; record ${isRecorded() ? 'still names it' : 'gone'}; ${procState(pid)})`)
         }
         isStopped = true
       } finally { ownedServers.delete(owner) }
