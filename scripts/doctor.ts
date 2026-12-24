@@ -7,6 +7,7 @@ import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { isSharedLockAging, isSharedLockHalfWritten, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
+import { lostBoard } from '../hooks/lost-board'
 import { isQuestionProof, isTornLedger, questionProofOf, questionsPath } from '../hooks/questions'
 import { pause } from './local-lock'
 import { questionFilesLockPath } from './question-prune'
@@ -319,7 +320,9 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     for (const [path, file] of sources) {
       const text = path === progress ? readProgress() : fs.read(path)
       if (text === null) continue
-      if (text.includes('\0')) add({ file }, d.torn, 'NUL_BYTES', file)
+      // The board puts back one that a computer crash filled with zeros (#2771); a stray zero stays for the person.
+      if (path === progress && lostBoard(Buffer.from(text).toString('latin1')) !== null) add({ file }, d.boardLost, 'BOARD_LOST', file)
+      else if (text.includes('\0')) add({ file }, d.torn, 'NUL_BYTES', file)
       else if (path === progress ? progressTail(text) !== null : isTornLedger(text)) add({ file }, d.torn, 'TORN_FILE', file)
     }
     const dir = dirname(progress)
@@ -489,6 +492,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'PLUGIN_NOT_INSTALLED') add(p.pluginNotInstalled, String(check.fix))
     else if (code === 'PLUGIN_DISABLED') add(p.pluginDisabled, String(check.fix))
     else if (code === 'CLAUDE_RUN') add(p.claudeRun(Number(check.count)), p.steps.updatePlugin)
+    else if (code === 'BOARD_LOST') add(p.boardLost(String(check.file)), p.steps.changeBoard)
     else if (code === 'NUL_BYTES' || code === 'TORN_FILE') add(p.torn(String(check.file)), p.steps.restoreFile(String(check.file)))
     else if (code === 'TEMP_LEFTOVER') add(p.temps(Number(check.count)), fixStep)
     else if (code === 'RECOVERY_GATE_STUCK') add(p.gate(check.scope === 'questions' ? 'questions' : 'shared'), fixStep)

@@ -3,6 +3,8 @@ import { open, rename, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { progressTail } from '../hooks/parse'
 import { lostBoard, restoredBoard } from '../hooks/lost-board'
+import { localStamp } from '../hooks/journal'
+import type { Strings } from '../hooks/i18n'
 
 // One copy of progress.md is kept beside it, so a board that a hard stop of the computer left full of zeros comes back
 // (#2771). A report makes it again when it is older than COPY_AGE_MS; a press on the board makes it again at once, so a
@@ -95,4 +97,22 @@ export const saveRemains = (progress: string, mended: MendedBoard): void => {
 // Called right after it: when, and how old the copy was.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
   try { place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`)) } catch {}
+}
+
+// The person is told for a day: what a restore could not know (a task kept by hand and changed since the copy) shows only
+// when somebody looks for it. A board that is damaged now is said to be so from the read itself (`lost`), before any write.
+const TOLD_MS = 24 * 60 * 60_000
+export const lostLines = (progress: string, lost: MendedBoard | null, now: number, s: Strings): string[] => {
+  let copyAt = lost?.copyAt
+  if (copyAt === undefined) {
+    try {
+      const said = JSON.parse(readFileSync(restoredPath(progress), 'utf8')) as { version?: unknown; at?: unknown; copyAt?: unknown }
+      const age = now - Date.parse(String(said.at))
+      if (said.version !== 1 || !(age >= 0 && age < TOLD_MS)) return []
+      copyAt = said.copyAt === null ? null : String(said.copyAt)
+    } catch { return [] }
+  }
+  if (copyAt === null) return [s.boardPartLost]
+  const at = Date.parse(copyAt)
+  return Number.isNaN(at) ? [] : [s.boardRestored(localStamp(at))]
 }
