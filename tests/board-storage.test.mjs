@@ -763,9 +763,9 @@ test('a copy that waited for the disk does not take the place of a newer one fro
       return next(`${specifier}.ts`, context)
     }
   } })
-  const { copyPath, keepCopy, keepCopyLater } = await import('../scripts/last-good.ts').finally(() => resolver.deregister())
+  const { keepCopy, keepCopyLater } = await import('../scripts/last-good.ts').finally(() => resolver.deregister())
   const dir = mkdtempSync(join(tmpdir(), 'agent-board-copy-'))
-  const progress = join(dir, 'progress.md'), copied = () => readFileSync(copyPath(progress), 'utf8')
+  const progress = join(dir, 'progress.md'), copied = () => readFileSync(`${progress}.last-good`, 'utf8')
   const settled = async () => { for (let tries = 0; tries < 400 && readdirSync(dir).some(name => name.endsWith('.tmp')); tries += 1) await delay(10); assert.deepEqual(readdirSync(dir), ['progress.md.last-good']) }
   try {
     keepCopyLater(progress, Buffer.from('an older board\n'))

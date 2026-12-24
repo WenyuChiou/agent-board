@@ -100,8 +100,8 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
-import { lostBoard } from '../hooks/lost-board'
-import { keepCopy, keepCopyLater, lostLines, mendedBoard, noteRestored, saveRemains } from './last-good'
+import { lostBoard, lostLines } from '../hooks/lost-board'
+import { keepCopy, keepCopyLater, lostTold, mendedBoard, noteRestored, saveRemains } from './last-good'
 import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
@@ -1148,7 +1148,7 @@ const readBoardView = (source: string, now: number) => {
   const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some(one => one.isMore))] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
-  const health = [...lostLines(path, lostRead, now, s), ...progressHealthCache.lines]
+  const health = [...lostLines(lostTold(path, lostRead), now, s), ...progressHealthCache.lines]
   const droppedAt = Date.now()
   if (droppedLogCache === null || droppedAt < droppedLogCache.at || droppedAt - droppedLogCache.at >= 60000) {
     droppedLogCache = { at: droppedAt, text: read(join(dirname(path), 'progress-inbox', 'dropped.log')) }

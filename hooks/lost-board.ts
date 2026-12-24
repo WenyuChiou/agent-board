@@ -1,4 +1,35 @@
 import { closingLinesOf, eolOf, linesOf, manualTaskLast, scanBlocks, seenOf } from './blocks'
+import type { Strings } from './i18n'
+import { localStamp } from './journal'
+import { progressTail } from './parse'
+
+// One copy of progress.md is kept beside it, so a board that a hard stop of the computer left full of zeros comes back
+// (#2771). A report makes it again when it is older than COPY_AGE_MS; a press on the board makes it again at once, so a
+// tick or a task moved to the archive is not undone. Only a whole board is copied: with text, without a zero byte and
+// without a last task that a writer cut off. A copy that cannot be made is no reason to fail a report or a press. The
+// board's own script (scripts/last-good.ts) and the pane (hooks/register.tsx) share the copy and these rules.
+export const COPY_AGE_MS = 5 * 60_000
+export const copyPath = (progress: string): string => `${progress}.last-good`
+// When the board was last put back, and how old the copy was; `copyAt` is null when there was none.
+export const restoredPath = (progress: string): string => `${progress.replace(/\.md$/i, '')}-restored.json`
+export const restoredNote = (now: number, copyAt: string | null): string => `${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt })}\n`
+// The person is told for a day: what a restore could not know (a task kept by hand and changed since the copy) shows only
+// when somebody looks for it. `at` is when the board was put back, null while it is still damaged.
+const TOLD_MS = 24 * 60 * 60_000
+export type Told = { at: number | null; copyAt: string | null }
+export const toldOf = (note: string): Told | null => {
+  try {
+    const { version, at, copyAt } = JSON.parse(note) as { version?: unknown; at?: unknown; copyAt?: unknown }
+    return version === 1 ? { at: Date.parse(String(at)), copyAt: copyAt === null ? null : String(copyAt) } : null
+  } catch { return null }
+}
+export const lostLines = (told: Told | null, now: number, s: Strings): string[] => {
+  if (told === null || (told.at !== null && !(now >= told.at && now - told.at < TOLD_MS))) return []
+  if (told.copyAt === null) return [s.boardPartLost]
+  const at = Date.parse(told.copyAt)
+  return Number.isNaN(at) ? [] : [s.boardRestored(localStamp(at))]
+}
+export const isWhole = (text: string): boolean => text.trim() !== '' && !text.includes('\0') && progressTail(text) === null
 
 // A hard stop of the computer can leave progress.md at its full length with zero bytes where its text was (#2771): the file
 // system kept the new name and size, and the text had not reached the disk. The zeros are one run. `before` and `after` are
@@ -10,19 +41,32 @@ export type LostBoard = { before: string; after: string; isAdded: boolean }
 // is for doctor to name (NUL_BYTES). `text` holds one character for each byte (latin1), so an index is a place on the disk.
 const SECTOR = 512
 
-export const lostBoard = (text: string): LostBoard | null => {
+export const lostBoard = (text: string, isSectorStart = (start: number): boolean => start % SECTOR === 0): LostBoard | null => {
   const start = text.indexOf('\0')
   if (start < 0) return null
   let end = start
   while (text.charCodeAt(end) === 0) end += 1
   if (text.indexOf('\0', end) >= 0) return null
   const before = text.slice(0, start), after = text.slice(end)
-  const isTail = end === text.length && start % SECTOR === 0
+  const isTail = end === text.length && isSectorStart(start)
   if ((before + after).trim() !== '' && end - start < SECTOR && !isTail) return null
   // A program adds a heading or a whole block. Text that begins inside a block is the end of the lost text.
   const opens = after.indexOf('<!-- auto '), closes = after.indexOf('<!-- /auto ')
   const isAdded = before === '' && /^\s*(?:#{2,3} |<!-- auto )/.test(after) && (closes < 0 || (opens >= 0 && opens < closes))
   return { before, after, isAdded }
+}
+
+// The same for text that was read as UTF-8, whose characters take one to four bytes. A character that the zeros cut in two
+// reads as one U+FFFD, which stands for the one to three bytes left of it and would take three itself.
+export const lostText = (text: string): LostBoard | null => lostBoard(text, start => {
+  const bytes = new TextEncoder().encode(text.slice(0, start)).length
+  return (text[start - 1] === '\uFFFD' ? [0, 1, 2] : [0]).some(fewer => (bytes - fewer) % SECTOR === 0)
+})
+
+// What is left of a lost board's own text, or null when nothing is.
+export const remainsOf = (lost: LostBoard): string | null => {
+  const parts = [lost.before, ...(lost.isAdded ? [] : [lost.after])].filter(part => part.trim() !== '')
+  return parts.length === 0 ? null : parts.join('\n')
 }
 
 // One task as its lines stand in the file: an agent's closed block, known by its conversation, or a task kept by hand, known
