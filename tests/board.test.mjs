@@ -3867,20 +3867,38 @@ test('a press on the page for a task whose block another session took under the 
     // Another Grok session replaces the block between the page's draw and the press.
     const swapped = readFileSync(path, 'utf8').replaceAll('b2c3d4e5', 'd4e5f6a7').replaceAll(GROK_ID, '22222222-2222-2222-2222-222222222222')
     writeFileSync(path, swapped)
-    const press = fp => call('POST', '/api/act', { body: { key: row.key, type: 'archive', text: '', session: row.session, fp } })
-    const refused = await press(row.fp)
+    const press = (drawn, fp) => call('POST', '/api/act', { body: { key: drawn.key, type: 'archive', text: '', session: drawn.session, fp } })
+    const refused = await press(row, row.fp)
     assert.equal(refused.status, 409, refused.body)
     assert.equal(refused.json().note, LINE_CHANGED)
     assert.equal(readFileSync(path, 'utf8'), swapped)
-    // A page from before the fingerprint existed sends none: refused the same way.
-    assert.equal((await press(undefined)).status, 409)
+    // A page from before the fingerprint existed sends none: refused the same way, also on the row that is there now.
+    const now = await rowOf('Pick the cache')
+    for (const drawn of [row, now]) assert.equal((await press(drawn, undefined)).status, 409)
     assert.equal(readFileSync(path, 'utf8'), swapped)
     // Drawn again, the line has a fingerprint of its own, and the press archives that block.
-    const now = await rowOf('Pick the cache')
     assert.notEqual(now.fp, row.fp)
-    const archived = await press(now.fp)
+    const archived = await press(now, now.fp)
     assert.equal(archived.status, 200, archived.body)
     assert.ok(!readFileSync(path, 'utf8').includes('d4e5f6a7'))
+  } finally {
+    await board.close()
+  }
+})
+
+test('a press on the page for a task is refused when the same session has begun another one since, and nothing is archived (#1418)', { timeout: 30_000 }, async () => {
+  const board = await page()
+  try {
+    const { call, path, rowOf } = board
+    const row = await rowOf('Pick the cache')
+    const next = readFileSync(path, 'utf8').replace('Pick the cache', 'Write the release note')
+    writeFileSync(path, next)
+    const now = await rowOf('Write the release note')
+    assert.equal(now.key, row.key, 'the row of a session keeps its key')
+    const refused = await call('POST', '/api/act', { body: { key: row.key, type: 'archive', text: '', session: row.session, fp: row.fp } })
+    assert.equal(refused.status, 409, refused.body)
+    assert.equal(refused.json().note, LINE_CHANGED)
+    assert.equal(readFileSync(path, 'utf8'), next)
   } finally {
     await board.close()
   }
@@ -6270,8 +6288,11 @@ test('a typed answer stays when the same session and question get a new connecti
     // The receiver went away and registered again: same session, same question, new connection id and turn.
     await dom.redraw(withDelivery('synthetic-connection-2', 'synthetic-turn-2'))
     assert.equal(dom.boxes()[0].value, 'blue', 'the same session and question keep the draft')
-    // The same title under another session starts an empty box, so the text cannot go to that session.
-    await dom.redraw(withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session'))
+    // The same title and question under another session is another row (#1418), with an empty box, so the text cannot go to that session.
+    const other = withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session')
+    const otherKey = other.asks[0].key.replace(/~[0-9a-f]{8}/, '~00000000')
+    assert.notEqual(otherKey, model.asks[0].key)
+    await dom.redraw({ ...other, asks: [{ ...other.asks[0], key: otherKey }] })
     assert.equal(dom.boxes()[0].value, '', 'another session never gets the draft')
   } finally { await board.close() }
 })
