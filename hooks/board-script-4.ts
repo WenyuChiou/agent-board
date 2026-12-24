@@ -6694,7 +6694,7 @@ export const LINES = [
 "    return { kind: \"approval\" };",
 "  if (o.trust === \"unknown\" || o.installed === null)",
 "    return { kind: \"unchecked\" };",
-"  const updated = Math.max(-Infinity, ...o.blocks.flatMap((one) => (one.agent || \"claude\") === o.agent && one.updated > 0 ? [one.updated] : []));",
+"  const updated = Math.max(-Infinity, ...o.blocks.flatMap((one) => (one.agent || \"claude\") === o.agent && one.updated > 0 ? [one.reported ?? one.updated] : []));",
 "  const unsavedAt = unsavedReportAt(o, updated);",
 "  if (unsavedAt !== undefined)",
 "    return { kind: \"stopped\", at: unsavedAt };",
