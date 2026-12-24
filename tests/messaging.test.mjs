@@ -6216,9 +6216,11 @@ test('failed message store initialization releases its claim without changing me
   const file = join(dir, 'messages.json')
   let next
   try {
-    writeFileSync(file, '{malformed')
+    // Whole JSON that breaks a rule: a file with no readable JSON is put aside instead (#2771).
+    const refused = '{"version":2,"messages":5}'
+    writeFileSync(file, refused)
     assert.throws(() => createMessaging(dir))
-    assert.equal(readFileSync(file, 'utf8'), '{malformed')
+    assert.equal(readFileSync(file, 'utf8'), refused)
     assert.equal(existsSync(join(dir, 'server.lock')), false)
     assert.deepEqual(storeClaims(dir), [])
     writeFileSync(file, JSON.stringify({ version: 2, messages: [] }))

@@ -983,7 +983,7 @@ export const ZH_CN: Strings = {
   serveStoreHeld: (pid: number, isBoard: boolean): string => isBoard
     ? `Agent Board 没有打开：一个 Agent Board 页面（进程 ${pid}）占着它的消息文件夹，看板无法确认它已停止服务。请结束进程 ${pid}，再打开看板。`
     : `Agent Board 没有打开：进程 ${pid} 占着它的消息文件夹，它不是这个看板能停止的 Agent Board 页面。请结束进程 ${pid}，再打开看板。`,
-  serveMessagesLost: '看板的消息文件坏了，可能是电脑在保存时死机，看板已换上新的文件。还没送到 AI 的回答可能丢失；AI 没有反应的话，请再发一次。',
+  serveMessagesLost: '看板的消息文件坏了，可能是电脑在保存时死机，看板已换上新的文件。还没送到 AI 的回答可能丢失；AI 没有反应的话，请再回答一次。',
   serveStoreFailed: (code: string, folder: string) => code === 'MESSAGE_STORE_IN_USE'
     ? `看板无法打开消息文件夹（${code}）：${folder}。请先停止所有看板 server，一并检查 server.lock、server.owner 与 .message-claim-*.json。确认没有 hub 运行后，仅移除已核实过期的持有者数据。请保留 messages.json 与不确定是否送达的记录，不要重发这些消息。`
     : code === 'MESSAGE_STORE_CLOSED'
