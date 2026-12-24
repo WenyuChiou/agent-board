@@ -408,3 +408,43 @@ test('at >640px with coarse pointer the top card checkbox keeps a 44px unclipped
     assert.equal(hitEdges.bottomHit, true, 'coarse-pointer checkbox outer bottom edge (+20px from center) is hittable')
   }, { hasTouch: true })
 })
+
+test('when the first of two tasks with one title is removed, what the person opened on it is not open on the other (#1418)', { timeout: 180_000 }, async () => {
+  const twin = (index, updated) => `<!-- auto session=4849010${index} agent=codex state=working updated=${updated} -->
+### Shared title
+- [x] Read the notes of AI ${index}
+- [~] Compare the samples
+- [ ] Write the summary of AI ${index}
+- [ ] Send it
+<!-- /auto session=4849010${index} -->
+`
+  for (const width of [1440, 1000, 390]) {
+    await browserFixture(`twin-title-${width}`, async ({ page, progress, startServer }) => {
+      const updated = new Date().toISOString()
+      writeProgress(progress, `## Twin Project\n${twin(1, updated)}${twin(2, updated)}`)
+      await page.setViewportSize({ width, height: 900 })
+      const board = new BoardPage(page)
+      await board.open(await startServer({ language: null }))
+      const rows = page.locator('li[data-k^="row:"]')
+      await rows.nth(1).waitFor()
+      const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
+      const first = page.locator(`li[data-k="${keys.toSorted((a, b) => a.length - b.length)[0]}"]`)
+      const opened = width >= 1440 ? page.locator('#detail-rail') : first
+      await first.locator('button').first().click()
+      const folds = opened.locator('details:not([open]) > summary')
+      await folds.first().waitFor({ state: 'visible' })
+      const openedAi = (await opened.textContent()).includes('notes of AI 1') ? 1 : 2
+      while (await folds.count()) await folds.first().click()
+      assert.ok(await opened.locator('details[open]').count() > 2, `${width}: the folds of the row are open`)
+      replaceProgress(progress, `## Twin Project\n${twin(3 - openedAi, updated)}`)
+      await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
+      assert.equal(await rows.getAttribute('data-k'), await first.getAttribute('data-k'), `${width}: the row that is left has the key of the one that went`)
+      const open = await page.evaluate(() => ({
+        row: /(^| )(open|selected)( |$)/.test(document.querySelector('li[data-k^="row:"]').className),
+        panel: (document.querySelector('#detail-rail')?.textContent ?? '').includes('notes of AI'),
+        folds: document.querySelectorAll('details[open]').length,
+      }))
+      assert.deepEqual(open, { row: false, panel: false, folds: 0 }, `${width}: nothing is open on the other task`)
+    })
+  }
+})
