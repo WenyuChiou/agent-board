@@ -268,7 +268,12 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     get(id).textContent = visibleHtml(found[2])
     for (const attr of ['data-local', 'data-static']) if (found[1].includes(attr)) get(id).setAttribute(attr, '')
   }
-  let model = first, scheduled, pollMs
+  let model = first, scheduled, pollMs, passed = 0
+  // The page's clock: the computer's, and ahead of it by what away() let pass.
+  class PageDate extends Date {
+    constructor(...at) { super(...(at.length ? at : [Date.now() + passed])) }
+    static now() { return Date.now() + passed }
+  }
   const requests = [], copied = []
   const pending = [], waiting = []
   const script =[...source.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]).find(code => code.includes('(function ()'))
@@ -293,7 +298,7 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     activeElement: null,
   }
   runInNewContext(script, {
-    document, location: { search: '?t=synthetic' }, URLSearchParams,
+    document, location: { search: '?t=synthetic' }, URLSearchParams, Date: PageDate,
     navigator,
     crypto: { randomUUID }, window: { confirm: () => true, isSecureContext: true },
     setTimeout: (callback, ms) => {
@@ -352,6 +357,17 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     // The line a press writes next to its card or row.
     slot: node => descendants(node).find(one => String(one.className).split(' ').includes('press-result')),
     redraw: async next => {
+      model = next
+      scheduled()
+      await flush()
+    },
+    // The person leaves the tab, comes back after some minutes, and the next answer is in.
+    away: async (minutes, next) => {
+      document.hidden = true
+      document.events.visibilitychange()
+      passed += minutes * 60_000
+      document.hidden = false
+      document.events.visibilitychange()
       model = next
       scheduled()
       await flush()

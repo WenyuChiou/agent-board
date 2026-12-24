@@ -353,6 +353,52 @@ test('a closed shelf whose only row changed while it was closed keeps counting i
   } finally { await world.close() }
 })
 
+// A shelf that was opened and closed keeps its last rows only to draw itself while it loads; they say nothing about who is
+// open. A Codex session that ended while its row sat on the closed Stopped shelf reads closed, as on a page that never
+// loaded that shelf (#2466). The line that greets a person who comes back names an agent that closed meanwhile.
+test('an agent whose session ended while its row sat on a closed shelf reads closed, not open from the shelf\'s old rows (#2466)', async () => {
+  const world = makeWorld()
+  try {
+    // 13 hours old, so the session's row is on the Stopped shelf.
+    const stamp = new Date(world.now - 13 * 60 * 60_000).toISOString()
+    const md = state => `## Synthetic project
+<!-- auto session=aa002466 agent=codex state=${state} updated=${stamp} -->
+### Synthetic long task
+- [~] Still going
+<!-- /auto session=aa002466 -->
+`
+    writeFileSync(world.path, md('working'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    // The session's own window is open (send: 'open'), which this made-up board cannot show: the answer and the shelf's
+    // rows say so here, as the server says for a session whose window it finds.
+    const opened = { ...first, shelfPresence: { ...first.shelfPresence, codex: { isOpen: true } } }
+    const url = new URL(server.url)
+    const html = (await server.get(url.pathname + url.search)).body
+    const page = await pageDom(html, opened, async request => {
+      const result = await server.get(request.path)
+      const data = result.json()
+      if (request.path.includes('shelf=stopped') && Array.isArray(data.items)) data.items = data.items.map(item => ({ ...item, send: 'open' }))
+      return { ok: result.status === 200, json: async () => data }
+    })
+    const toggle = name => page.buttons(page.node('board')).find(button => button.getAttribute('data-shelf') === name)
+    const greeting = () => page.node('away-line-in').textContent
+    openBoardView(page, 'all')
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic long task'), 'the open shelf shows its row')
+    toggle('stopped').click()
+    await page.flush()
+    assert.equal(toggle('stopped')?.getAttribute('aria-expanded'), 'false', 'the shelf is closed again')
+    writeFileSync(world.path, md('ended'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.ok(next.shelfPresence?.codex?.closed !== undefined && next.shelfPresence.codex.isOpen === undefined, 'the answer says the Codex session closed')
+    await page.away(10, opened)
+    assert.equal(greeting(), '', 'the session with its window open reads open: nothing to say')
+    await page.away(10, next)
+    assert.ok(greeting().includes(EN.awayOfflineNamed(EN.agentNames.codex)), `the closed shelf's old row does not keep the agent open: ${greeting()}`)
+  } finally { await world.close() }
+})
+
 // A row that moved from one open shelf to another is not drawn on the new shelf from the old shelf's copy of it, with
 // its old steps and presses; it waits for the new shelf's rows (#2291).
 test('a row that moved to another open shelf waits for that shelf\'s new rows instead of showing its old copy (#2291)', async () => {
