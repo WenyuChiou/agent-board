@@ -370,6 +370,20 @@ test('two questions in one task and folder that differ only in their note show t
   expect(result.needs.cards.map(card => card.key)).toEqual(['ask:production', 'ask:staging'])
 })
 
+test('the questions of one conversation stay together and keep their order', () => {
+  const of = (session: string, n: number, minutes: number, over: Partial<GroupingAsk> = {}): GroupingAsk =>
+    ask('codex', 'demo', 'Port the parser', `Question ${n} of ${session}?`, { key: `${session}-${n}`, session, at: ago(minutes * MIN), ...over })
+  const order = (...asks: GroupingAsk[]): string[] => groupBoard(board({ asks, groups: grouped([]) }), NOW, none, EN).needs.cards.map(card => card.key)
+  // The end of a turn asks its last question again, so that one is newer than the two reported with it.
+  expect(order(of('one', 1, 10), of('one', 2, 10), of('one', 3, 9))).toEqual(['one-1', 'one-2', 'one-3'])
+  // The newest question of a conversation gives all of them their place; another one of the same title keeps its own.
+  expect(order(of('two', 1, 9.5), of('one', 1, 10), of('one', 2, 9), of('six', 1, 8))).toEqual(['six-1', 'one-1', 'one-2', 'two-1'])
+  expect(order(of('one', 1, 5), of('two', 1, 5), of('one', 2, 5))).toEqual(['one-1', 'one-2', 'two-1'])
+  // What can be sent still comes first, and approvals keep newest first.
+  expect(order(of('one', 1, 10), of('one', 2, 10, { send: 'send' }))).toEqual(['one-2', 'one-1'])
+  expect(order(of('one', 1, 10, { isApproval: true }), of('one', 2, 9, { isApproval: true }))).toEqual(['one-2', 'one-1'])
+})
+
 test('grouping lists each unanswered question once in Needs you and leaves a carded task out of Open', () => {
   const parser = ask('codex', 'demo', 'Port the parser', 'Merge the synthetic branch, OK?', { key: 'ask:demo::Port the parser::1@a', at: ago(4 * MIN) })
   // The same question in a second block of the same task: one question, kept at the newer time.

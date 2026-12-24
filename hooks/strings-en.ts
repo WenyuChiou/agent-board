@@ -1379,7 +1379,7 @@ export const EN: Strings = {
   pgSearchLabel: 'Search by project, AI or work',
   pgInterfaceCli: 'CLI',
   pgInterfaceApp: 'App',
-  pgRouteQueue: 'Queued',
+  pgRouteQueue: 'Arrives later',
   pgPasteNeeded: 'Paste needed',
   pgRowStaleHint: 'No update for 10+ minutes',
   pgSearchEmpty: (q: string): string => `Nothing matches "${q}"`,

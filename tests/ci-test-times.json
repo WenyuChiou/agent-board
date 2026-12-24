@@ -2700,7 +2700,7 @@
     "tests/serve-opener.test.mjs": 18812,
     "tests/serve-watch.test.mjs": 57806,
     "tests/session-liveness.test.mjs": 8918,
-    "tests/settings-agents.test.mjs": 44600,
+    "tests/settings-agents.test.mjs": 60000,
     "tests/settings-symlink.test.mjs": 28674,
     "tests/setup-board-command.test.mjs": 4070,
     "tests/setup-claude-plugin-steps.test.mjs": 16889,
