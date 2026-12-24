@@ -300,9 +300,11 @@ let lostRead: MendedBoard | null = null
 const readFresh = (file: string): string => {
   if (file === path) lostRead = null
   try {
+    const text = readFileSync(file, 'utf8')
+    if (file !== path || !text.includes('\0')) return text
     const bytes = readFileSync(file)
-    if (file === path) lostRead = mendedBoard(path, bytes)
-    return ((file === path ? lostRead?.bytes : null) ?? bytes).toString('utf8')
+    lostRead = mendedBoard(path, bytes)
+    return (lostRead?.bytes ?? bytes).toString('utf8')
   } catch (error) {
     if ((error as { code?: string } | null)?.code === 'ENOENT') return ''
     throw fileError(file, error, true)
