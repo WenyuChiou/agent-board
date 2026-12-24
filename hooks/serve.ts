@@ -2498,6 +2498,36 @@ const PAGE_SCRIPT = String.raw`
     });
     return found;
   }
+  // Words typed and not sent outlive a reload of this tab: F5, a new language in Settings, a tab the browser let go of in
+  // the background (#2782). The tab's storage holds them, with what the person had open, only while the page is away, so
+  // words sent later cannot come back. The reason for an approval is left out: a page that was loaded again has no buttons
+  // for it.
+  var LEFT = 'agent-board.left';
+  // The rows those words belong to, until the first draw: a row can have got another key while the page was away.
+  var leftRows = [];
+  function holdForReload() {
+    var drafts = {};
+    Object.keys(pg.drafts).forEach(function (key) {
+      if (key.indexOf('approval:') !== 0 && String(pg.drafts[key]).trim()) drafts[key] = pg.drafts[key];
+    });
+    if (!Object.keys(drafts).length) { dropHeld(); return; }
+    var writing = Object.keys(cardState).filter(function (key) { return cardState[key].mode === 'write'; });
+    try { sessionStorage.setItem(LEFT, JSON.stringify({ drafts: drafts, opened: opened, writing: writing, selected: selectedKey, moved: railTransferredKey, rows: heldRefs() })); } catch (error) {}
+  }
+  function dropHeld() { try { sessionStorage.removeItem(LEFT); } catch (error) {} }
+  function takeHeld() {
+    var held = null;
+    try { held = JSON.parse(sessionStorage.getItem(LEFT)); } catch (error) {}
+    // A page that loads out of sight can be let go of again without a word, so the storage keeps its copy until it is seen.
+    if (!document.hidden) dropHeld();
+    if (!held || !held.drafts || !held.opened || !held.writing || !Array.isArray(held.rows)) return;
+    pg.drafts = held.drafts;
+    opened = held.opened;
+    held.writing.forEach(function (key) { cardState[key] = { mode: 'write', text: '' }; });
+    selectedKey = held.selected;
+    railTransferredKey = held.moved;
+    leftRows = held.rows;
+  }
   // A page that has stopped shows one sentence, and under it the words that may be only in this page, each with a button
   // that copies it.
   function lastWords(sentence, unsent) {
@@ -2561,11 +2591,13 @@ const PAGE_SCRIPT = String.raw`
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
+    holdForReload();
     try { fetch('/api/page-gone', { method: 'POST', keepalive: true, headers: { 'x-board-token': token, 'x-board-page': pageId, 'content-type': 'application/json' }, body: '{}' }).catch(function () {}); } catch (error) {}
   });
   // A page the browser kept in its back/forward cache and shows again is the same document, but the board forgot its id
   // and retired its secret when it left: it names itself anew, drops any approval secret and asks at once (#1028, #1378).
   if (typeof window.addEventListener === 'function') window.addEventListener('pageshow', function (event) {
+    if (event && event.persisted) dropHeld();
     if (!event || !event.persisted || isClosed) return;
     // The tab may have followed a used link since, which ended its session in storage: a page that
     // came back with that session in memory must not poll with it. A page opened by ?t= has its token
@@ -2852,6 +2884,7 @@ const PAGE_SCRIPT = String.raw`
     boxes.forEach(function (box) { if (box.value.trim() === sentText) box.value = kept === null ? '' : kept; });
     if (kept !== null) pg.drafts[draftKey] = kept;
     else if (String(pg.drafts[draftKey] || '').trim() === sentText || pg.drafts[draftKey] === undefined) pg.drafts[draftKey] = '';
+    if (document.hidden) holdForReload();
   }
   function brand(agent) {
     if (!agent) return '';
@@ -3321,6 +3354,7 @@ const PAGE_SCRIPT = String.raw`
   var selectedKey = '';
   var railTriggerKind = '';
   var railTransferredKey = '';
+  takeHeld();
   var railItems = Object.create(null);
   function isWideDetail() { return typeof window.innerWidth === 'number' && window.innerWidth >= 1440; }
   function isPhoneDetail() { return typeof window.innerWidth === 'number' && window.innerWidth < 640; }
@@ -4836,9 +4870,9 @@ const PAGE_SCRIPT = String.raw`
   // task and begins the next, the words stay in the next one's box, in the place its row takes (settle), not in Finished.
   function heldRefs() {
     var view = pg.model && pg.model.view;
-    if (!view) return [];
+    if (!view) return leftRows;
     return everyRef(view).filter(function (ref) {
-      return sessionOf(ref) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
+      return (sessionOf(ref) || nameOf(ref)) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
     }).map(refFacts);
   }
   function everyRef(view) {
@@ -4849,14 +4883,23 @@ const PAGE_SCRIPT = String.raw`
       return true;
     });
   }
+  // An AI's key without its project: what still names the session of a row whose shelf has not loaded (hooks/view.ts).
+  function nameOf(ref) {
+    var at = ref.key.lastIndexOf('::~');
+    return at < 0 ? '' : JSON.stringify([ref.kind, ref.key.slice(at)]);
+  }
   function refFacts(ref) {
     var one = source(ref);
     return {
       key: ref.key,
-      sourceKey: one.key || ref.key,
+      sourceKey: one.key || ref.sourceKey || ref.key,
       // The same work under another key: its session, and for a question its words.
-      same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
+      same: sessionOf(ref) ? JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']) : '',
+      name: nameOf(ref),
     };
+  }
+  function isSameWork(old, one) {
+    return old.same && one.same ? old.same === one.same : !!old.name && old.name === one.name;
   }
   var OPEN_PARTS = ['', 'card:', 'context:', 'done:', 'more:steps:', 'note:', 'ctask:'];
   var movedDrafts = Object.create(null);
@@ -4871,8 +4914,8 @@ const PAGE_SCRIPT = String.raw`
     var facts = everyRef(view).map(refFacts);
     var moves = [];
     held.forEach(function (old) {
-      if (facts.some(function (one) { return one.key === old.key && one.same === old.same; })) return;
-      var next = facts.filter(function (one) { return one.same === old.same && !known[one.key + '\u0001' + one.same]; });
+      if (facts.some(function (one) { return one.key === old.key && isSameWork(old, one); })) return;
+      var next = facts.filter(function (one) { return isSameWork(old, one) && !known[one.key + '\u0001' + one.same]; });
       if (next.length === 1) moves.push([old, next[0]]);
     });
     // Two rows that would both go to one keep what they have: the words of one would take the place of the other's.
@@ -5629,7 +5672,7 @@ const PAGE_SCRIPT = String.raw`
     }
     var held = heldRefs();
     var known = Object.create(null);
-    if (held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
+    if (pg.model && held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;
     latest = model;
     if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
@@ -6140,11 +6183,13 @@ const PAGE_SCRIPT = String.raw`
     // The open request told the board whether this tab was in sight; a new one tells it now, and a tab coming back
     // gets its away line at once instead of when the board next changes (#359).
     if (!document.hidden) {
+      dropHeld();
       if (awaySnap && !awaySnap.back) awaySnap.back = Date.now();
       // Answered at once, not held, so the away line comes with it as before.
       refresh(true);
       return;
     }
+    holdForReload();
     clearAwayLine();
     var snap = awaySnapshot();
     if (snap) awaySnap = snap;

@@ -178,3 +178,55 @@ test('a copied answer can be changed: the choices come back with the copied one 
     assert.equal(await box.inputValue(), 'large')
   })
 })
+
+// The page loads again when the person presses F5, and by itself when the language changes in Settings.
+test('an answer half typed is in its open box after a reload and after a language change, at every width (#2782)', { concurrency: false, timeout: 120_000 }, async () => {
+  await browserFixture('half-typed-reload', async ({ page, progress: file, startServer }) => {
+    writeProgress(file, `${progress}<!-- auto session=a11ce203 agent=codex state=working updated=${new Date().toISOString()} -->
+### Synthetic running task
+- [~] Read the synthetic code
+<!-- /auto session=a11ce203 -->
+`)
+    const board = new BoardPage(page)
+    await board.open(await startServer({ language: null }))
+    // The words of every box a person can see and type in: a part that is folded away is inert.
+    const shown = () => page.locator('textarea').evaluateAll(boxes => boxes.filter(box => box.getClientRects().length > 0 && !box.closest('[inert]')).map(box => box.value).filter(Boolean))
+    const left = () => page.evaluate(() => sessionStorage.getItem('agent-board.left'))
+    for (const width of [1440, 1000, 375]) {
+      await page.setViewportSize({ width, height: 1000 })
+      const card = await board.openQuestion('Blue or green?')
+      await card.getByRole('button', { name: 'Write your own', exact: true }).click()
+      await card.getByRole('textbox').fill(`Teal at ${width}`)
+      await page.reload()
+      await page.locator('#board > *').first().waitFor()
+      await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(box => box.value && !box.closest('[inert]')))
+      assert.deepEqual(await shown(), [`Teal at ${width}`])
+      assert.equal(await left(), null, 'the tab holds nothing while the page is in sight')
+      // Emptied by the person, the box stays empty after the next reload.
+      await page.locator('textarea').evaluateAll(boxes => boxes.filter(box => box.value).forEach(box => { box.value = ''; box.dispatchEvent(new Event('input')) }))
+      await page.reload()
+      await page.locator('#board > *').first().waitFor()
+      assert.deepEqual(await shown(), [])
+    }
+    for (const width of [1440, 1000]) {
+      await page.setViewportSize({ width, height: 1000 })
+      const row = await board.openTask('Synthetic running task')
+      await row.getByRole('textbox').fill(`Also at ${width}`)
+      await page.reload()
+      await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(box => box.value && !box.closest('[inert]')))
+      assert.deepEqual(await shown(), [`Also at ${width}`], 'the row is open as it was left')
+      await page.locator('textarea').evaluateAll(boxes => boxes.filter(box => box.value).forEach(box => { box.value = ''; box.dispatchEvent(new Event('input')) }))
+      await page.reload()
+      await page.locator('#board > *').first().waitFor()
+    }
+    await page.setViewportSize({ width: 1000, height: 1000 })
+    const card = await board.openQuestion('Small or large?')
+    await card.getByRole('button', { name: 'Write your own', exact: true }).click()
+    await card.getByRole('textbox').fill('Medium, please')
+    await page.locator('[data-settings-toggle]:visible').first().click()
+    await page.locator('#settings-lang').selectOption('zh-TW')
+    await page.getByRole('dialog', { name: '設定', exact: true }).waitFor({ state: 'visible' })
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await shown(), ['Medium, please'])
+  })
+})
