@@ -91,8 +91,8 @@ const READ = () => {
     return {
       box: box(card), question, age: age ? box(age) : null,
       meta: box(card.querySelector('.c-line2 .c-meta')), metaWords: card.querySelector('.c-line2 .c-meta').textContent,
-      buttons: buttons.map(button => ({ ...box(button), words: button.textContent.trim(), name: button.getAttribute('aria-label') || button.textContent.trim(), title: button.title })),
-      extras: [...card.querySelectorAll('.route-pill:not(.route-more),.surf-pill')].filter(isShown).length,
+      buttons: buttons.map(button => ({ ...box(button), words: button.textContent.trim(), name: button.getAttribute('aria-label') || button.textContent.trim(), title: button.title, isWhole: button.scrollWidth <= button.clientWidth + 1 && button.scrollHeight <= button.clientHeight + 1 })),
+      extras: [...card.querySelectorAll('.route-pill,.surf-pill')].filter(isShown).length,
     }
   })
   const count = document.querySelector('#needs .sec-head .count')
@@ -135,6 +135,56 @@ test('twelve pieces of work, two of them questions, are all on a 1920 x 1080 scr
         assert.equal(card.buttons[2].title, s.pgSendChoice)
       }
       assert.equal(seen.gold, 'rgb(244, 180, 26)', `${lang}: the count beside Needs you is filled gold`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+const LONG_CHOICE = { en: 'Run it again on one large machine tonight', 'zh-TW': '今天晚上用一台記憶體比較大的機器把失敗的批次從頭到尾重新執行一次，做完之後再告訴我結果', 'zh-CN': '今天晚上用一台内存比较大的机器把失败的批次从头到尾重新运行一次，做完之后再告诉我结果' }
+const FIVE = { en: ['One large machine', 'Two batches', 'Wait for Monday', 'Skip the bad files', 'Ask the data team'], 'zh-TW': ['一台大機器', '分成兩批', '等到星期一', '略過壞檔案', '問資料組'], 'zh-CN': ['一台大机器', '分成两批', '等到星期一', '跳过坏文件', '问数据组'] }
+test('two, three and five choices and one of 40 letters are all under the question, whole, on the closed card (#2686)', { timeout: 120_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const width of [375, 1280]) for (const choices of [FIVE[lang].slice(0, 2), FIVE[lang].slice(0, 3), FIVE[lang], [LONG_CHOICE[lang], FIVE[lang][1]]]) {
+      const where = `${lang} ${width} ${choices.length} ${choices[0].length}`
+      const { page, context, s } = await open(browser, lang, { viewport: { width, height: 900 } }, model => { model.asks[0].answers = choices })
+      const seen = await page.evaluate(READ)
+      const card = seen.cards[0]
+      assert.deepEqual(card.buttons.map(button => button.name), [...choices, s.pgSendChoice], `${where}: every choice, then the send button`)
+      for (const button of card.buttons) {
+        assert.ok(button.top >= card.meta.bottom - 1 && button.left >= card.box.left && button.right <= card.box.right + 0.5 && button.bottom <= card.box.bottom + 0.5, `${where} ${button.words}: under the question and inside the card, ${JSON.stringify([button, card.box])}`)
+        assert.ok(button.isWhole, `${where} ${button.words}: whole`)
+      }
+      const send = card.buttons.at(-1), last = card.buttons.at(-2)
+      const isBeside = Math.abs(send.top - last.top) <= 12 && send.left - last.right <= 12
+      assert.ok(isBeside || last.right + 8 + send.width > card.box.right - 13, `${where}: the send button follows the last choice where there is room, ${JSON.stringify([last, send])}`)
+      assert.doesNotMatch(card.metaWords, /\+\d/, `${where}: no count of hidden choices`)
+      assert.ok(seen.sideways <= 0, `${where}: no sideways scroll`)
+      const order = await page.locator('#needs article.card').first().evaluate(node => {
+        const parts = ['.q', '.c-ai', '.choice', '.answer-send'].map(part => node.querySelector(part))
+        return parts.slice(1).every((part, index) => !!(parts[index].compareDocumentPosition(part) & Node.DOCUMENT_POSITION_FOLLOWING))
+      })
+      assert.ok(order, `${where}: read out as question, AI, choices, send`)
+      if (process.env.AB_SHOW) await page.screenshot({ path: `${process.env.AB_SHOW}/choices-${lang}-${width}-${choices.length}-${choices[0].length}.png` })
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('what opens under a question names its task and then says when the answer arrives, both after the choices, on the card, in the panel and in the phone sheet (#2686)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail'], [375, '#detail-rail']]) {
+      const { page, context } = await open(browser, lang, { viewport: { width, height: 900 } }, model => {
+        Object.assign(model.asks[0], { task: 'Synthetic batch task', lineText: 'Synthetic arrival line', answers: FIVE[lang] })
+      })
+      await page.locator('#needs article.card').first().locator('button.q-toggle').click()
+      const opened = page.locator(place).first()
+      await opened.getByText('Synthetic arrival line').waitFor()
+      const read = await opened.evaluate(node => [...node.querySelectorAll('.q, .c-ai, .choice, .answer-send, .c-task, .note')]
+        .filter(one => one.checkVisibility() && !one.closest('[inert]')).map(one => one.matches('.answer-send') ? 'send' : one.matches('.c-task, .note, .choice') ? one.textContent.trim() : one.classList[0]))
+      assert.deepEqual(read.slice(read.indexOf(FIVE[lang][0])), [...FIVE[lang], 'send', 'Synthetic batch task', 'Synthetic arrival line'], `${lang} ${width}`)
+      if (width === 1280) assert.deepEqual(read.slice(0, 2), ['q', 'c-ai'], lang)
       await context.close()
     }
   } finally { await browser.close() }

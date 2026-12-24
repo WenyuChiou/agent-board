@@ -491,7 +491,7 @@ test('a board over every size limit shows no storage notice on the first screen'
   }
 })
 
-test("a waiting question's folded item is one line at 1280 px", async () => {
+test("a waiting question's folded item holds the question, the project, the AI and every choice, and nothing else", async () => {
   const s = STRINGS.en
   const html = servePage(s, 'n')
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
@@ -537,14 +537,13 @@ test("a waiting question's folded item is one line at 1280 px", async () => {
   const age = descendants.find(node => String(node.className ?? '') === 'c-age')
   assert.ok(age?.textContent.includes('7'), 'the age is beside the question')
   const visibleButtons = descendants.filter(node => node.tag === 'button' && node !== toggle && !isInert(node))
-  assert.ok(visibleButtons.length <= 3, `folded item shows at most 3 controls, got ${visibleButtons.length}`)
+  assert.deepEqual(visibleButtons.slice(0, 4).map(node => node.textContent), ['ECMWF', 'Local model', 'Hybrid', 'Skip'])
+  assert.equal(visibleButtons.length, 5, 'the four choices and the press that sends or copies one')
   const foldedText = card.visibleText
   for (const hiddenSnippet of [
     'Compare rainfall model error rates across stations',
     'Need the Q4 report pick before Friday review.',
     'Load station series',
-    'Hybrid',
-    'Skip',
     '$ bun run compare-models',
     s.pgWriteOwn,
     s.answeredHide,
@@ -558,8 +557,6 @@ test("a waiting question's folded item is one line at 1280 px", async () => {
     'Compare rainfall model error rates across stations',
     'Need the Q4 report pick before Friday review.',
     'Load station series',
-    'Hybrid',
-    'Skip',
     '$ bun run compare-models',
     s.pgWriteOwn,
     s.answeredHide,
@@ -1182,7 +1179,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const hasClass = (node, name) => String(node?.className ?? '').split(/\s+/).includes(name)
 
-  // Route pills mark a deferred queue, a required paste, and +2 hidden options.
+  // Route pills mark a deferred queue and a required paste. No choice is hidden behind a count (#2686).
   const dom = await pageDom(html, model)
   const cardNamed = needle => walk(dom.node('needs')).find(n => n.tag === 'article' && n.textContent.includes(needle))
   const liveCard = cardNamed('Proceed with live rollout?')
@@ -1192,10 +1189,10 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.equal(walk(liveCard).some(n => hasClass(n, 'route-pill')), false, 'immediate live card shows no redundant route badge')
   assert.equal(walk(liveMailboxCard).some(n => hasClass(n, 'route-pill')), false, 'immediate mailbox route (line: now) omits Queued badge')
   const queuePill = walk(queueCard).find(n => hasClass(n, 'route-queue'))
-  const morePill = walk(queueCard).find(n => hasClass(n, 'route-more'))
   const pasteTag = walk(copyCard).find(n => hasClass(n, 'route-paste'))
   assert.equal(queuePill?.textContent, s.pgRouteQueue)
-  assert.equal(morePill?.textContent, '+2')
+  assert.equal(walk(queueCard).filter(n => hasClass(n, 'choice')).length, 4)
+  assert.equal(walk(queueCard).some(n => /^\+\d+$/.test(n.textContent)), false)
   assert.equal(pasteTag?.textContent, s.pgPasteNeeded)
 
   const staleRight = walk(dom.node('working-now')).find(n => hasClass(n, 'r-right') && hasClass(n, 't-stale'))
