@@ -317,12 +317,16 @@ describe('life-cycle kit', { concurrency: true }, () => {
 
   test('the text of an update is all it printed before its question, or before the board when it asks nothing (#2475)', () => {
     const board = 'Progress  ⚠ 0 need you\n\nNothing needs you\n'
-    assert.equal(updateText('Checking\nUpdate now? [y/N] \nUpdated\n' + board, 'Update now? [y/N] ', 'Progress'), 'Checking\nUpdate now? [y/N] ')
-    assert.equal(updateText('Checking\nUpdated\n' + board, undefined, 'Progress'), 'Checking\nUpdated\n')
+    const said = (stdout, asked, stderr = '') => updateText({ stdout, stderr }, asked, 'Progress')
+    assert.equal(said('Checking\nUpdate now? [y/N] \nUpdated\n' + board, 'Update now? [y/N] '), 'Checking\nUpdate now? [y/N] ')
+    assert.equal(said('Checking\nUpdated\n' + board), 'Checking\nUpdated\n')
     const long = 'Progress of the update: one more line\n'.repeat(1000)
-    assert.equal(updateText(long + board, undefined, 'Progress'), long)
-    assert.equal(updateText('Checking\nUpdated\n', undefined, 'Progress'), 'Checking\nUpdated\n')
-    assert.equal(updateText(board, undefined, 'Progress'), '')
+    assert.equal(said(long + board), long)
+    assert.equal(said('Checking\nUpdated\n'), 'Checking\nUpdated\n')
+    assert.equal(said(board), '')
+    // What goes to the error stream counts too, with a question and without one.
+    assert.equal(said('Checking\n' + board, undefined, long), 'Checking\n' + long)
+    assert.equal(said('Update now? [y/N] \n' + board, 'Update now? [y/N] ', long), 'Update now? [y/N] ' + long)
   })
 
   test('the first line of an installed script gives its language and progress file, and a line without them is refused (#2475)', () => {

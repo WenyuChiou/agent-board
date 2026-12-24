@@ -35,12 +35,13 @@ export const skipOrFail = (step, reason, env) => {
 }
 
 // What an update printed before the board it opens: up to its question or, with none asked, up to the board's first line, which
-// starts with the board's name and two spaces. Without that line all of it counts, so a changed board cannot read as an update that printed nothing.
-export const updateText = (output, asked, boardName) => {
-  if (asked !== undefined) return output.slice(0, output.indexOf(asked) + asked.length)
-  const all = output.split('\n')
+// starts with the board's name and two spaces. Without that line all of it counts, so a changed board cannot read as an update that
+// printed nothing. The error stream counts whole: the board is never on it, and a person sees both.
+export const updateText = ({ stdout, stderr }, asked, boardName) => {
+  if (asked !== undefined && stdout.includes(asked)) return stdout.slice(0, stdout.indexOf(asked) + asked.length) + stderr
+  const all = stdout.split('\n')
   const at = all.findIndex(line => line.startsWith(boardName + '  '))
-  return at < 0 ? output : all.slice(0, at).map(line => line + '\n').join('')
+  return (at < 0 ? stdout : all.slice(0, at).map(line => line + '\n').join('')) + stderr
 }
 
 // The account's own settings in an installed script's first line: the language and the progress file.

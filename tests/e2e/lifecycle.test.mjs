@@ -425,7 +425,7 @@ const steps = [
       }
       const asked = questions(output(result))
       // The plugin's reply is the whole text the person reads, so all of it counts against the caps.
-      const prompt = shape === 'plugin' ? output(result) : updateText(output(result), asked[0], ZH_TW.paneTitle)
+      const prompt = shape === 'plugin' ? output(result) : updateText(result, asked[0], ZH_TW.paneTitle)
       const failures = []
       const installed = readFileSync(world.script, 'utf8')
       if (result.status !== 0 || isBoardOf(installed)) failures.push('the installed 0.25.1 board was not updated')
