@@ -21713,50 +21713,83 @@ test('a report is saved when the record of its conversation cannot be read', () 
   }
 }))
 
-test('a turn after the record of its conversation became unreadable keeps the steps and the question on the board', () => fixture(f => {
+test('a turn after the record of its conversation became unreadable leaves the board as a turn with the record does', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
-  for (const [index, [name, broken]] of brokenRecords.entries()) {
-    assert.equal(f.event('UserPromptSubmit', `turn-${index}`).status, 0)
-    assert.equal(f.command(['--codex-report'], { title: `Task ${name}`, project: 'Project of the test', context: 'Why it is done', state: 'working', steps: ['- [x] First', '- [~] Second', '- [>] Third'] }).status, 0)
-    assert.equal(f.event('Stop', `turn-${index}`, { last_assistant_message: 'Red or blue?' }).status, 0)
-    const before = readFileSync(f.progress, 'utf8')
-    assert.match(before, /- \[\?\] Red or blue\?/, name)
-    const held = JSON.parse(readFileSync(record, 'utf8'))
-    writeFileSync(record, broken(readFileSync(record)))
-    // The reply starts a turn: the question is answered, and every step of the task stays.
-    const next = f.event('UserPromptSubmit', `turn-${index}-reply`)
-    assert.equal(next.status, 0, `${name}: ${next.stderr}`)
-    const text = readFileSync(f.progress, 'utf8')
-    assert.equal(text.match(/<!-- auto session=/g).length, 1, name)
-    for (const line of [`### Task ${name}`, '- [x] First', '- [~] Second', '- [>] Third', '- [x] Red or blue?']) assert.ok(text.includes(line), `${name}: ${line}\n${text}`)
-    assert.match(text, /state=working/, name)
-    const saved = JSON.parse(readFileSync(record, 'utf8'))
-    for (const key of ['session', 'title', 'project', 'context', 'asked', 'askedRevision']) assert.deepEqual(saved[key], held[key], `${name}: ${key}`)
+  const plain = text => text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
+  // A task with a closing question, its reply, an approval and the end of the turn: what the board says after each.
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    const ok = result => assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+    const after = result => {
+      ok(result)
+      const text = readFileSync(f.progress, 'utf8')
+      writeFileSync(record, broken(readFileSync(record)))
+      return plain(text)
+    }
+    ok(f.event('UserPromptSubmit', 'turn-1'))
+    return [
+      after(f.command(['--codex-report'], { title: 'The task', project: 'Project of the test', context: 'Why it is done', state: 'working', steps: ['- [x] First', '- [~] Second <b>', '- [>] Third', '- [!] Fourth', '- [-] Fifth', '- [ ] Sixth: é 中文'] })),
+      after(f.event('Stop', 'turn-1', { last_assistant_message: 'Red or blue?' })),
+      after(f.event('UserPromptSubmit', 'turn-2')),
+      after(f.event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'npm test' } })),
+      after(f.event('Stop', 'turn-2', { last_assistant_message: 'All of it is in place.' })),
+      after(f.event('SessionEnd', null)),
+    ]
   }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected[1], /- \[\?\] Red or blue\?/)
+  assert.match(expected[2], / replied=TIME /)
+  assert.match(expected[3], /- \[\?\] .*npm test/)
+  assert.match(expected[4], /- \[x\] Red or blue\?/)
+  assert.match(expected[5], /state=ended/)
+  for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
+}))
+
+test('another AI keeps its task and its question when the record of its conversation cannot be read', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'test-grok-session-123'
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`)
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    const status = (state, extra = {}) => {
+      const result = f.command(['--agent-status', '--agent', 'grok', '--state', state], { sessionId: id, ...extra })
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+      const text = readFileSync(f.progress, 'utf8')
+      writeFileSync(record, broken(readFileSync(record)))
+      return text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
+    }
+    status('working')
+    const reported = f.command(['--report', '--agent', 'grok', '--session', id], { title: 'Its task', project: 'Its project', state: 'working', steps: ['- [x] One', '- [~] Two'] })
+    assert.equal(reported.status, 0, reported.stderr)
+    writeFileSync(record, broken(readFileSync(record)))
+    return [status('waiting', { lastAssistantMessage: 'All is ready.\n\nWhich one?' }), status('working'), status('ended')]
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected[0], /- \[~\] Two\n- \[\?\] Which one\?/)
+  for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
 }))
 
 test('a queued event of a conversation whose record cannot be read is applied, and so is one of another conversation', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
-  const owner = id => createHash('sha256').update(`codex:${id}`).digest('hex')
+  const recordOf = id => join(f.root, 'sessions', `${createHash('sha256').update(`codex:${id}`).digest('hex')}.json`)
   const other = 'test-codex-session-456'
+  assert.equal(f.command(['--codex-event'], { session_id: other, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' }).status, 0)
   assert.equal(f.report('working', ['- [~] Mine']).status, 0)
-  const record = join(f.root, 'sessions', `${owner(session)}.json`)
-  writeFileSync(record, Buffer.alloc(readFileSync(record).length))
+  writeFileSync(recordOf(session), Buffer.alloc(readFileSync(recordOf(session)).length))
   mkdirSync(join(f.root, 'pending'), { recursive: true })
-  const queued = (id, number) => {
-    const at = Date.now()
-    writeFileSync(join(f.root, 'pending', `${String(number).padStart(15, '0')}-queued.json`), `${JSON.stringify({
-      version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session: id, now: new Date(at).toISOString().replace(/\.\d+Z$/, 'Z'), at,
-      isPrompt: false, isBoardPrompt: false, payload: { session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1' },
+  const at = Date.now()
+  for (const [index, id] of [session, other].entries()) {
+    writeFileSync(join(f.root, 'pending', `${String(at + index).padStart(15, '0')}-queued.json`), `${JSON.stringify({
+      version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session: id, now: new Date(at).toISOString(), at,
+      isPrompt: false, isBoardPrompt: false, payload: { session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1', has_response: true },
     })}\n`)
   }
-  queued(session, 1)
-  queued(other, 2)
   const third = f.command(['--codex-event'], { session_id: 'test-codex-session-789', hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' })
   assert.equal(third.status, 0, third.stderr)
   assert.deepEqual(readdirSync(join(f.root, 'pending')), [])
-  assert.equal(JSON.parse(readFileSync(record, 'utf8')).state, 'waiting')
+  for (const id of [session, other]) assert.equal(JSON.parse(readFileSync(recordOf(id), 'utf8')).state, 'waiting', id)
   assert.ok(readFileSync(f.progress, 'utf8').includes('- [~] Mine'))
-  assert.equal(JSON.parse(readFileSync(join(f.root, 'sessions', `${owner(other)}.json`), 'utf8')).state, 'waiting')
 }))
