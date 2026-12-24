@@ -133,8 +133,8 @@ export type Card = (GroupedQuestion & { type: 'question' }) | (StuckCard & { typ
 export type Counts = { open: number; needs: number; stopped: number; done: number; older: number }
 
 export type Lists = {
-  // Approvals first, then sendable asks, then other asks, with the newest first in each tier. One conversation's
-  // questions stay together, in the order its AI wrote them.
+  // Approvals first, then sendable asks, then other asks, with the newest first in each tier. The questions
+  // a session has open on a task stay together, in the order the view gives them.
   cards: Card[]
   open: GroupedTask[]
   stopped: GroupedTask[]
@@ -249,7 +249,7 @@ const cardTier = (card: Card, sendable?: ReadonlySet<string>): number => {
   return 3
 }
 
-// The conversation a question card belongs to; '' for an approval, a stuck task and a question that names none.
+// The task and session a question card belongs to; '' for an approval, a stuck task and a question that names no session.
 const conversationOf = (card: Card): string => {
   if (card.type !== 'question' || card.isApproval === true) return ''
   const { sessionId, session } = card.source as { sessionId?: string | null; session?: string | null }
@@ -257,8 +257,8 @@ const conversationOf = (card: Card): string => {
   return token === '' ? '' : `${identity(card.agent, card.isOwn, card.project, card.task, '')}@${token}`
 }
 
-// The newest question of a conversation gives all of them their place, and among them the order its AI wrote stays:
-// the end of a turn asks the last one again, so it alone would jump over the ones asked with it.
+// The newest question of a conversation gives all of them their place, and among them the view's order stays (what can be
+// settled at once, then as written): the end of a turn asks the last one again, so it alone would jump over the others.
 const sortCards = (list: readonly Card[], sendable?: ReadonlySet<string>): Card[] => {
   const places = new Map<string, { at: number; index: number }>()
   const cards = list.map((item, index) => {

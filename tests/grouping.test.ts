@@ -370,7 +370,7 @@ test('two questions in one task and folder that differ only in their note show t
   expect(result.needs.cards.map(card => card.key)).toEqual(['ask:production', 'ask:staging'])
 })
 
-test('the questions of one conversation stay together, in the order its AI wrote them', () => {
+test('the questions of one conversation stay together and keep their order', () => {
   const of = (session: string, n: number, minutes: number, over: Partial<GroupingAsk> = {}): GroupingAsk =>
     ask('codex', 'demo', 'Port the parser', `Question ${n} of ${session}?`, { key: `${session}-${n}`, session, at: ago(minutes * MIN), ...over })
   const order = (...asks: GroupingAsk[]): string[] => groupBoard(board({ asks, groups: grouped([]) }), NOW, none, EN).needs.cards.map(card => card.key)

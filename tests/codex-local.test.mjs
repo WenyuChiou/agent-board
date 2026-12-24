@@ -21707,7 +21707,7 @@ test('a native progress write stops at its deadline under continuous interferenc
   assert.equal(readFileSync(recordPath, 'utf8'), beforeRecord)
 }))
 
-test('three questions of one report stay in the order Codex wrote them after its turn ends on the last one', async () => fixture(async f => {
+test('three questions of one report keep their order after the turn ends on the last one', async () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('SessionStart').status, 0)
   assert.equal(f.event('UserPromptSubmit', 'turn-1', { prompt: 'Plan the launch' }).status, 0)
@@ -21718,11 +21718,13 @@ test('three questions of one report stay in the order Codex wrote them after its
     const pass = f.command(['--keys', 'down']), board = f.command(['--json'])
     assert.equal(pass.status, 0, pass.stderr)
     assert.equal(board.status, 0, board.stderr)
-    return JSON.parse(board.stdout).needs.map(one => one.text)
+    return JSON.parse(board.stdout).needs
   }
-  assert.deepEqual(needs(), asked)
+  assert.deepEqual(needs().map(one => one.text), asked)
   // The block says when it was asked in whole seconds, so the end of the turn is a second later.
   await new Promise(resolve => setTimeout(resolve, 1100))
   assert.equal(f.event('Stop', 'turn-1', { stop_hook_active: false, last_assistant_message: asked.join('\n') }).status, 0)
-  assert.deepEqual(needs(), asked)
+  const after = needs()
+  assert.deepEqual(after.map(one => one.text), asked)
+  assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
 }))
