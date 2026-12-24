@@ -12,7 +12,7 @@ export type StatusState = typeof MESSAGE_STATES[number]
 export type StatusTone = 'wait' | 'done' | 'alert'
 export type MessageStatus = { state: StatusState; line: string; tone: StatusTone; updatedAt: number }
 export type StatusMessage = Pick<Message, 'id' | 'status' | 'error' | 'reply' | 'updated' | 'claimed' | 'target'>
-  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers' | 'to' | 'lapsedAt'>> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
+  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers' | 'to' | 'lapsedAt' | 'holdUntil'>> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 
 // A claim, and a message on a route that goes in now, read Unsure this long after their last event. A route that waits
 // for a step's end or a turn has no clock and shows its age (owner, #1843 answers 2 and 3).
@@ -66,7 +66,13 @@ export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_T
   if (one.status === 'rejected') return one.hasAccepted === true ? unsure(s.statusWhyDelivered)
     : notDelivered(one.error === 'STOPPED' ? s.statusWhyStopped : one.error === 'APP_STILL_OPEN' ? s.statusWhyAppOpen : one.error === MOVED_ON ? s.statusWhyMovedOn : s.statusWhyRefused)
   // A delivered message whose holder went away is never said to be delivered, nor queued again (answer 4).
-  if (one.status === 'accepted') return one.error === '' ? shown('delivered', s.statusDelivered(relativeTime(one.updated, now, s)), 'done') : unsure(s.statusWhyDelivered)
+  if (one.status === 'accepted' && one.error !== '') return unsure(s.statusWhyDelivered)
+  if (one.status === 'accepted') {
+    const line = s.statusDelivered(relativeTime(one.updated, now, s))
+    // While the board's own resume of a closed Codex terminal session runs, Codex opens that conversation read-only (#2411).
+    const isResumeRunning = one.isCliResume === true && one.holdUntil !== undefined && one.holdUntil > now
+    return shown('delivered', isResumeRunning ? `${line} · ${s.statusResumeRunning}` : line, 'done')
+  }
   // Once something took it, it is never said to be undelivered, even when its mailbox now reads another surface.
   if (one.hasAccepted === true) return unsure(s.statusWhyDelivered)
   if (one.isSurfaceLost === true) return notDelivered(s.statusWhySurfaceLost)

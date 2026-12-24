@@ -318,6 +318,7 @@ export const ZH_CN: Strings = {
   statusRetrying: '发送中 · 尚未确认，重试中',
   statusQueued: (when: string): string => `已排入 · ${when}`,
   statusDelivered: (when: string): string => `已送达 · ${when}`,
+  statusResumeRunning: '回复进来前，重开它的窗口只能看，不能打字',
   statusRead: (reply: string): string => reply === '' ? '已读' : `已读 · ${reply}`,
   statusAnswered: '已回复 · 在看板上',
   statusUnsure: (why: string): string => `不确定 · ${why} · 看它的窗口`,
