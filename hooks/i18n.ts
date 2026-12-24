@@ -1399,6 +1399,7 @@ export const ZH_TW = {
   pgSentTo: (_agent: string, text: string): string => `已送出：「${text}」。`,
   pgAnswered: '已回答',
   pgCopyAgain: '再複製一次',
+  pgChangeAnswer: '改答案',
   pgCancel: '取消',
   pgSearchElsewhere: (query: string, count: number): string => `還有 ${count} 項在等你，但不符合「${query}」。`,
   pgNoOthers: '沒有其他工作。',

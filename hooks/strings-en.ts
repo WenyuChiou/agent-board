@@ -1359,6 +1359,7 @@ export const EN: Strings = {
   pgSentTo: (_agent: string, text: string): string => `Sent: "${text}".`,
   pgAnswered: 'Answered',
   pgCopyAgain: 'Copy again',
+  pgChangeAnswer: 'Change',
   pgCancel: 'Cancel',
   pgSearchElsewhere: (query: string, count: number): string => `Waiting for you but not matching "${query}": ${count}`,
   pgNoOthers: 'No other work.',

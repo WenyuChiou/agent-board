@@ -100,3 +100,49 @@ test('a person answers one question with the keyboard only in a 480 px wide page
     }
   })
 })
+
+// How far the ring of the focused control (2px wide, 2px away) stands outside the part of the page that is not cut off, by side.
+const CUT_RING = () => {
+  const node = document.activeElement
+  if (node === document.body) return null
+  const look = getComputedStyle(node), at = node.getBoundingClientRect(), room = parseFloat(look.outlineWidth) + parseFloat(look.outlineOffset), cut = []
+  // The page's own overflow (body, while the sheet is open) belongs to the window and cuts nothing at body's edge.
+  for (let over = node.parentElement; over !== document.body && look.outlineStyle !== 'none'; over = over.parentElement) {
+    const style = getComputedStyle(over)
+    if (!/hidden|clip/.test(style.overflow)) continue
+    const edge = over.getBoundingClientRect(), margin = style.overflow === 'clip' ? parseFloat(style.overflowClipMargin) || 0 : 0
+    const sides = { top: edge.top - at.top, bottom: at.bottom - edge.bottom, left: edge.left - at.left, right: at.right - edge.right }
+    for (const [side, past] of Object.entries(sides)) if (past + room - margin > 0.6) cut.push(side)
+  }
+  return { name: node.textContent.slice(0, 40) || node.id, isRinged: look.outlineStyle !== 'none', cut }
+}
+
+test('every control the Tab key reaches shows its whole focus ring, on a closed question and on an open one', { concurrency: false, timeout: 120_000 }, async () => {
+  await browserFixture('page-key-ring', async ({ page, progress, startServer }) => {
+    const question = 'When should we run the first check?'
+    writeProgress(progress, [
+      block('47710211', 'First check', question),
+      `## Synthetic older work\n<!-- auto session=47710212 agent=codex state=ended updated=${new Date(Date.now() - 60 * 60_000).toISOString()} -->\n### Older check\n- [ ] Read the log\n<!-- /auto session=47710212 -->`,
+    ].join('\n\n'))
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const board = new BoardPage(page)
+    await board.open(await startServer({ language: null }))
+    for (const width of [390, 1000, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      for (const isOpen of [false, true]) {
+        if (isOpen) await board.openQuestion(question)
+        await page.evaluate(() => { document.activeElement.blur(); scrollTo(0, 0) })
+        const names = []
+        for (let presses = 0; presses < 40; presses += 1) {
+          await page.keyboard.press('Tab')
+          const stop = await page.evaluate(CUT_RING)
+          if (stop === null) break
+          assert.deepEqual(stop.cut, [], `${width} px, ${isOpen ? 'open' : 'closed'}: the ring of "${stop.name}"`)
+          if (stop.isRinged) names.push(stop.name)
+        }
+        for (const name of ['Morning', 'Evening']) assert.ok(names.includes(name), `${width} px, ${isOpen ? 'open' : 'closed'}: ${name} is reached (${names.join(' | ')})`)
+      }
+      await page.keyboard.press('Escape')
+    }
+  })
+})

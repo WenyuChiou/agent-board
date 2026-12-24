@@ -1351,6 +1351,7 @@ export const ZH_CN: Strings = {
   pgSentTo: (_agent: string, text: string): string => `已发送：“${text}”。`,
   pgAnswered: '已回答',
   pgCopyAgain: '再复制一次',
+  pgChangeAnswer: '改答案',
   pgCancel: '取消',
   pgSearchElsewhere: (query: string, count: number): string => `还有 ${count} 项在等你，但不符合“${query}”。`,
   pgNoOthers: '没有其他工作。',
