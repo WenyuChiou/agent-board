@@ -1397,7 +1397,7 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
       const changedAt = await $.clock.now()
       if (!isCurrent()) return
       progressChangedAt = changedAt
-      boardTold = mended === null ? restored : { at: changedAt, copyAt: mended.copyAt }
+      boardTold = mended === null ? restored : { at: null, copyAt: mended.copyAt }
       progressCutSettled = cutOffSpans(source, true).length === 0
       await update($, now, () => changedAt)
       await update($, snapshot, () => ({
@@ -1992,9 +1992,10 @@ const putBack = async ($: EngineInterface, path: string, raw: string, mended: Me
       await flushFile($, file)
     }
   }
+  // First, so that whoever sees the board come back finds it.
+  await $.fs.write(restoredPath(path), restoredNote(await $.clock.now(), mended.copyAt)).catch(() => undefined)
   if (await readText($, path) !== raw) return false
   await $.fs.write(path, mended.text)
-  await $.fs.write(restoredPath(path), restoredNote(await $.clock.now(), mended.copyAt)).catch(() => undefined)
 
   return true
 }
@@ -2014,15 +2015,15 @@ const keepCopy = async ($: EngineInterface, path: string, text: string, isPress:
     copyLookAt = made.mtimeMs + COPY_AGE_MS
     return
   }
+  // The name of a leftover here is one that doctor already knows as the board's own. Written before any wait: its time says
+  // how old the text is.
+  const from = `${path}.${crypto.randomUUID()}.board-tmp`
+  const own = await $.fs.write(from, text).then(() => $.fs.stat(from)).catch(() => undefined)
   copying = copying.then(async () => {
     const isWin = await isWindows($, path)
-    // The name of a leftover here is one that doctor already knows as the board's own.
-    const from = `${path}.${await $.session.id()}.board-tmp`
     let isPlaced = false
     try {
-      await $.fs.write(from, text)
-      const own = await $.fs.stat(from)
-      if (await flushFile($, from) && ((await $.fs.stat(to).catch(() => undefined))?.mtimeMs ?? 0) <= own.mtimeMs) isPlaced = (await replaceFiles($, [[from, to]], isWin))[0] === true
+      if (own !== undefined && await flushFile($, from) && ((await $.fs.stat(to).catch(() => undefined))?.mtimeMs ?? 0) <= own.mtimeMs) isPlaced = (await replaceFiles($, [[from, to]], isWin))[0] === true
     } catch {}
     if (!isPlaced) await removeFiles($, [from], isWin)
   }).catch(() => undefined)
@@ -2896,7 +2897,7 @@ const takeAgentPrompt = async ($: EngineInterface, prompt: AgentTurn): Promise<v
     const s = await wordsOf($)
     let written: string | null = null
     let original: string | undefined
-    await rewrite($, path, async before => {
+    const wrote = await rewrite($, path, async before => {
       if (JSON.stringify((await agentMirror($, prompt.id)) ?? null) !== JSON.stringify(stored)) throw new Error('PROMPT_CHANGED')
       const matches = parseProgress(before).flatMap(project => project.tasks).filter(task => task.auto?.session === prompt.id)
       if (matches.length !== 1 || matches[0]?.auto?.agent !== prompt.agent || matches[0]?.auto?.resume !== prompt.session) return null
@@ -2910,6 +2911,7 @@ const takeAgentPrompt = async ($: EngineInterface, prompt: AgentTurn): Promise<v
       return upsertAutoBlock(before, next, s)
     }, check => extractAutoBlock(check, prompt.id, prompt.agent, prompt.session) === written)
     if (written === null) return
+    if (wrote !== null) await keepCopy($, path, wrote, false)
     if (extractAutoBlock(await readText($, path), prompt.id, prompt.agent, prompt.session) !== written) throw new Error(NOT_KEPT)
     // No owner-key write: a later owner may advance while this await is pending.
     // Every receipt has its own key, so simultaneous prompts do not erase barriers.
@@ -3802,7 +3804,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
     await poll($)
     return 0
   }
-  await keepCopy($, path, wrote, isNow)
+  await keepCopy($, path, wrote, isNow || isCleanUp)
   await removePendingArchiveNote($, path, s)
   if (keys.size > 0) {
     await update($, doneSeen, old => Object.fromEntries(Object.entries(old).filter(([key]) => !keys.has(key))))

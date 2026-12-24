@@ -14,9 +14,9 @@ export const copyPath = (progress: string): string => `${progress}.last-good`
 export const restoredPath = (progress: string): string => `${progress.replace(/\.md$/i, '')}-restored.json`
 export const restoredNote = (now: number, copyAt: string | null): string => `${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt })}\n`
 // The person is told for a day: what a restore could not know (a task kept by hand and changed since the copy) shows only
-// when somebody looks for it. `at` is when the board was put back, or now for a board that is still damaged.
+// when somebody looks for it. `at` is when the board was put back, null while it is still damaged.
 const TOLD_MS = 24 * 60 * 60_000
-export type Told = { at: number; copyAt: string | null }
+export type Told = { at: number | null; copyAt: string | null }
 export const toldOf = (note: string): Told | null => {
   try {
     const { version, at, copyAt } = JSON.parse(note) as { version?: unknown; at?: unknown; copyAt?: unknown }
@@ -24,7 +24,7 @@ export const toldOf = (note: string): Told | null => {
   } catch { return null }
 }
 export const lostLines = (told: Told | null, now: number, s: Strings): string[] => {
-  if (told === null || !(now >= told.at && now - told.at < TOLD_MS)) return []
+  if (told === null || (told.at !== null && !(now >= told.at && now - told.at < TOLD_MS))) return []
   if (told.copyAt === null) return [s.boardPartLost]
   const at = Date.parse(told.copyAt)
   return Number.isNaN(at) ? [] : [s.boardRestored(localStamp(at))]
