@@ -4302,6 +4302,7 @@ test('a board start puts a message file a crash damaged aside and opens a new on
       assert.equal(kept.length, 1, name)
       assert.equal(readFileSync(join(dir, kept[0]), 'utf8'), damaged, name)
       assert.deepEqual(store.snapshot(now).messages, [], name)
+      assert.equal(store.hasLostMessages(now), true, name)
       assert.throws(() => createMessaging(dir), /MESSAGE_STORE_IN_USE/, name)
       const receiver = store.act('register', { agent: 'codex', session: 'after-crash', turn: 'turn1', surface: 'CLI' }, now)
       assert.equal(store.act('send', { ...input, id: 'AB-AFTER-1', target: receiver.id }, now).status, 'queued', name)

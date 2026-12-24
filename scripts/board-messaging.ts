@@ -467,8 +467,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     if (isTornStore(file)) {
       claim.check(root)
       const now = Date.now()
-      try { replaceFile(file, `${file}.torn-${now}-${process.pid}`) } catch (error) { throw new Error('INVALID_MESSAGE_STORE', { cause: error }) }
-      tornAt = now
+      // One that cannot be moved is refused below, as any other unreadable store.
+      try { replaceFile(file, `${file}.torn-${now}-${process.pid}`); tornAt = now } catch {}
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
