@@ -9001,7 +9001,9 @@ test('a Codex receiver whose daemon connection is lost while its interrupt is on
     await waitFor(async () => daemon.calls().filter(one => one.argv).length === 2)
     // The turn still waits on its approval in the daemon. The next interrupt is answered.
     writeFileSync(interruptFlag, '')
-    await pause(1500)
+    await waitFor(async () => codexLastProxy(daemon).some(one => one.method === 'turn/interrupt'))
+    // Long enough for a second one, which must not come.
+    await pause(500)
     const methods = codexLastProxy(daemon).filter(one => one.method).map(one => one.method)
     assert.deepEqual([codexLastProxy(daemon).filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId), methods.includes('thread/read') && methods.indexOf('thread/read') < methods.indexOf('turn/interrupt'), codexStarts(daemon)], [['turn-delivery'], true, 1])
   } finally { await receiver.close() }
@@ -9012,14 +9014,20 @@ test('a Codex turn that waits on an approval when the daemon connection is lost 
   const daemon = codexDaemon(dir, { approval: 'hold', pidFile })
   const receiver = codexReceiver(board, daemon, { approvalMs: 3000 })
   try {
-    assert.equal(await codexSend(board, await codexConnection(board)), 200)
+    const connection = await codexConnection(board)
+    // Before the message is sent, so before its turn can have begun to wait.
+    const sent = Date.now()
+    assert.equal(await codexSend(board, connection), 200)
     await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'accepted')
     const began = Date.now()
     process.kill(Number(readFileSync(pidFile, 'utf8')))
     await waitFor(async () => daemon.calls().filter(one => one.argv).length === 2)
     assert.ok(Date.now() - began < 2500, 'the connection was lost before the approval limit')
     assert.equal(codexMethods(daemon).includes('turn/interrupt'), false)
-    await pause(Math.max(0, 3000 - (Date.now() - began)) + 1500)
+    await waitFor(async () => codexLastProxy(daemon).some(one => one.method === 'turn/interrupt'))
+    assert.ok(Date.now() - sent >= 3000, 'the turn was stopped at the limit, not before')
+    // Long enough for a second one, which must not come.
+    await pause(500)
     assert.deepEqual([codexLastProxy(daemon).filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId), codexStarts(daemon)], [['turn-delivery'], 1])
   } finally { await receiver.close() }
 }))
