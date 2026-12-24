@@ -1355,8 +1355,6 @@ export const ZH_TW = {
   pgCopyAnswer: '複製回答',
   pgStuck: '卡住了',
   pgTodo: '待辦',
-  pgLast: (step: string): string => `上次：${step}`,
-  pgStoppedAt: (step: string): string => `停止於：${step}`,
   pgDoneSteps: (n: number): string => `${n} 個步驟已完成`,
   pgDoneStepsOne: (n: number): string => `${n} 個步驟已完成`,
   pgMoreSteps: (n: number): string => `還有 ${n} 個步驟`,

@@ -13488,7 +13488,7 @@ test('a Claude Code card says Claude Code, a hand-kept card shows a round check 
   const codexCheck = pressWalk(codexOwnCard).find(node => node.className === 'chk')
   assert.ok(codexCheck)
   const codexBody = pressWalk(codexOwnCard).find(node => node.className === 'c-body')
-  assert.equal(codexBody.childNodes[0].className, 'q-toggle')
+  assert.equal(codexBody.childNodes[0].className, 'c-head')
   assert.equal(codexBody.childNodes[1].className, 'c-line2')
   assert.ok(pressWalk(codexBody.childNodes[1]).some(node => String(node.className).includes('ag-codex')))
   codexCheck.click()
@@ -14802,7 +14802,7 @@ test('no own tasks chip is shown when hand-kept to-dos exist, and AI-authored ha
   assert.match(codexChip.getAttribute('aria-label'), /1 needs you/)
 })
 
-test('a hand-written own task with one unfinished step shows no Last: for it and one Done button per step', async () => {
+test('a hand-written own task with one unfinished step shows its step no second time and one Done button per step', async () => {
   const model = redesignModel()
   model.groups = [{
     project: 'home',
@@ -14815,11 +14815,11 @@ test('a hand-written own task with one unfinished step shows no Last: for it and
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
   dom.node('jump-stop').click()
   const board = dom.node('board').textContent
-  assert.ok(!board.includes('Last: Draft the notes'), board)
+  assert.ok(!board.includes('Last:'), board)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
 })
 
-test('an own task with a finished step still shows Last: for the finished step', async () => {
+test('an own task with a finished step shows that step on its row, with no Last: before it', async () => {
   const model = redesignModel()
   model.groups = [{
     project: 'home',
@@ -14835,8 +14835,9 @@ test('an own task with a finished step still shows Last: for the finished step',
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
   dom.node('jump-stop').click()
   const board = dom.node('board').textContent
-  assert.ok(board.includes('Last: Draft the outline'), board)
-  assert.ok(!board.includes('Last: Draft the notes'), board)
+  const meta = pressWalk(dom.node('board')).find(node => node.className === 'r-meta')
+  assert.equal(meta.childNodes.find(node => node.className === 'r-step').textContent, 'Draft the outline')
+  assert.ok(!board.includes('Last:'), board)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the outline').length, 0)
 })
@@ -16199,7 +16200,7 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(primary.includes('var(--act)') && primary.includes('var(--on-act)'), primary)
   // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, a progress-bar cell for a step that waits on the person (#1085),
   // and on the first line the dot beside the Needs you count and the stale pill that asks for a refresh (#1023).
-  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting'].sort())
+  assert.deepEqual(using('waiting'), ['#needs .sec-head h2:not([data-needs-count="0"])+.count', '.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting'].sort())
   // The blue accent is on the live page only when the person picks the Blue progress-bar style (#1085), and on its swatch in the look menu.
   assert.deepEqual(using('accent'), ['[data-bar="blue"] .pbar .c-x,[data-bar="blue"] .pbar .c-c,[data-bar="blue"] .pbar.cont b,[data-bar="blue"] .pbar.cont u.c-c,[data-sw="blue"] .sw .c-x,[data-sw="blue"] .sw .c-c'], 'the blue accent is only the Blue bar style')
   // The question card's send arrow is an action, so it is ink on the page colour, like a primary button (#1107).

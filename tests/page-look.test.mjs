@@ -540,7 +540,6 @@ test("a waiting question's folded item is one line at 1280 px", async () => {
   assert.equal(mark?.getAttribute('role'), 'img', 'AI mark exposes role="img" to screen readers')
   assert.equal(mark?.getAttribute('aria-label'), 'Codex', 'AI mark exposes AI name to screen readers')
   assert.equal(mark?.getAttribute('aria-hidden'), null, 'AI mark is not hidden from screen readers')
-  assert.equal(descendants.some(node => String(node.className ?? '').split(' ').includes('who')), false, 'folded item carries no inline AI name word')
   const toggle = descendants.find(node => node.tag === 'button' && String(node.className ?? '').split(' ').includes('q-toggle'))
   assert.ok(toggle, 'line 1 question uses a collapsible toggle button')
   const arrow = toggle.childNodes.find(node => node.className === 'q-arrow')
@@ -552,7 +551,9 @@ test("a waiting question's folded item is one line at 1280 px", async () => {
   assert.ok(qNode?.textContent.includes('Choose model for'), qNode?.textContent)
   const line2 = descendants.find(node => String(node.className ?? '').split(' ').includes('c-line2'))
   assert.ok(line2, 'folded item has line 2 container (.c-line2)')
-  assert.ok(line2.textContent.includes('weather-model') && line2.textContent.includes('7'), 'line 2 shows project and age')
+  assert.ok(line2.textContent.includes('weather-model') && line2.textContent.includes('Codex'), 'line 2 shows project and AI name')
+  const age = descendants.find(node => String(node.className ?? '') === 'c-age')
+  assert.ok(age?.textContent.includes('7'), 'the age is beside the question')
   const visibleButtons = descendants.filter(node => node.tag === 'button' && node !== toggle && !isInert(node))
   assert.ok(visibleButtons.length <= 3, `folded item shows at most 3 controls, got ${visibleButtons.length}`)
   const foldedText = card.visibleText
@@ -620,8 +621,6 @@ test('no text inside an item is over 14 px', () => {
   const toggleQRule = rules.find(rule => rule.selector === '.q-toggle .q')
   assert.equal(toggleQRule?.declarations.find(d => d.property === '-webkit-line-clamp')?.value, '2', '.q-toggle .q folded question wraps to two lines before it is cut (#2564)')
   assert.notEqual(toggleQRule?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap', '.q-toggle .q folded question is not held to one line (#2564)')
-  const compact = rules.find(rule => rule.selector === '.card:not(.open) .c-body:has(>.q-toggle)')
-  assert.equal(compact?.declarations.find(d => d.property === 'grid-template-columns')?.value, 'minmax(0,1fr) minmax(0,1fr)')
   const line2Rule = rules.find(rule => rule.selector === '.c-line2')
   assert.equal(resolveFontPx(line2Rule?.declarations.find(d => d.property === 'font-size')?.value), 13, '.c-line2 metadata is 13 px')
   const headingRule = rules.find(one => one.selector === '.sec-head h2')
@@ -876,7 +875,7 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   assert.ok(!rules.some(r => r.selector === '.chip[aria-pressed="true"] .c-name'))
   assert.ok(ruleFor('.shell[data-rail="1"] .s-agent .surf-wrap')?.declarations.some(d => d.property === 'display' && d.value === 'none'))
   assert.ok(ruleFor('.side .badge')?.declarations.some(d => d.property === 'margin-left' && d.value === 'auto'))
-  assert.ok(ruleFor('.r-meta>span+span'), 'uses direct-child combinator .r-meta>span+span')
+  assert.ok(ruleFor('.r-meta>span+span::before'), 'the parts of line 2 are separated by a middle dot')
   assert.ok(ruleFor('.surf-cli')?.declarations.some(d => d.property === 'background' && d.value === 'var(--surf-cli-bg)'))
   assert.ok(ruleFor('.surf-app')?.declarations.some(d => d.property === 'background' && d.value === 'var(--surf-app-bg)'))
   assert.ok(ruleFor('.surf-pill.surf-icon'), 'has compact icon-only pill rule for #chips')
@@ -951,11 +950,14 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
 
   // .c-meta and .r-meta render .surf-pill and zero visible vendor names.
   const cardMeta = walk(dom.node('needs')).find(n => hasClass(n, 'c-meta'))
-  assert.ok(walk(cardMeta).some(n => hasClass(n, 'surf-cli') && n.textContent.includes('CLI')))
-  assert.ok(!cardMeta.textContent.includes('Codex'))
+  assert.ok(!walk(cardMeta).some(n => hasClass(n, 'surf-pill')))
+  assert.ok(cardMeta.textContent.includes('Codex'))
+  const cardTop = walk(dom.node('needs')).find(n => hasClass(n, 'open-top'))
+  assert.ok(walk(cardTop).some(n => hasClass(n, 'surf-cli') && n.textContent.includes('CLI')))
+  const rowTop = walk(dom.node('working-now')).find(n => hasClass(n, 'open-top'))
+  assert.ok(walk(rowTop).some(n => hasClass(n, 'surf-app') && n.textContent.includes('App')))
   const rowMeta = walk(dom.node('working-now')).find(n => hasClass(n, 'r-meta'))
-  assert.ok(walk(rowMeta).some(n => hasClass(n, 'surf-app') && n.textContent.includes('App')))
-  assert.ok(!rowMeta.textContent.includes('Antigravity'))
+  assert.ok(rowMeta.textContent.includes('Antigravity') && !walk(rowMeta).some(n => hasClass(n, 'surf-pill')))
 
   // .hid .c-meta renders agentMark icon instead of visible vendor name.
   const hidNode = walk(dom.node('board')).find(n => hasClass(n, 'hid'))
@@ -1009,10 +1011,9 @@ test('narrow cockpit HUD promotes live working steps, toggles idle filters, and 
   assert.ok(evalRow, 'working row renders')
   const evalMeta = walk(evalRow).find(n => hasClass(n, 'r-meta'))
   const metaClasses = evalMeta.childNodes.map(n => String(n.className || ''))
-  const progIdx = metaClasses.findIndex(cls => cls.split(' ').includes('prog'))
-  const stepIdx = metaClasses.findIndex(cls => cls.split(' ').includes('r-step'))
-  const projIdx = metaClasses.findIndex(cls => cls.split(' ').includes('r-proj'))
-  assert.ok(progIdx >= 0 && stepIdx === progIdx + 1 && projIdx > stepIdx, `expected prog -> r-step -> r-proj, got ${metaClasses.join(',')}`)
+  assert.deepEqual(metaClasses, ['r-proj', 'r-ai', 'r-step'], 'project, AI name, step')
+  const stepIdx = 2
+  assert.ok(walk(evalRow).some(n => hasClass(n, 'open-top') && walk(n).some(c => hasClass(c, 'prog'))), 'the bar is in what opens')
   assert.equal(evalMeta.childNodes[stepIdx].textContent, 'Run hybrid rerank benchmark')
 
   const staleRow = workingChildren.find(li => li.textContent.includes('Background refactor'))
@@ -1057,8 +1058,8 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
   assert.equal(ruleFor('.row:not(.open) .r-title')?.declarations.find(d => d.property === 'text-overflow')?.value, 'ellipsis')
   assert.equal(ruleFor('.row.open .r-title')?.declarations.find(d => d.property === 'white-space')?.value, 'normal')
   assert.equal(ruleFor('.r-meta')?.declarations.find(d => d.property === 'display')?.value, 'flex')
-  assert.equal(ruleFor('.r-meta .r-step')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
-  assert.equal(ruleFor('.r-meta .r-proj')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
+  assert.equal(ruleFor('.r-meta')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
+  assert.equal(ruleFor('.r-meta>.r-step')?.declarations.find(d => d.property === 'flex-shrink')?.value, '10000', 'the step is cut first')
   assert.equal(ruleFor('#board')?.declarations.find(d => d.property === 'gap')?.value, '0')
   assert.ok(ruleFor('#board>:not(.gone)~:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
   assert.equal(ruleFor('.sec>.fx.gone,.sheet>.fx.gone')?.declarations.find(d => d.property === 'display')?.value, 'none')
@@ -1139,7 +1140,7 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
 
   const wideRow = workRows.find(r => walk(r).some(n => hasClass(n, 'r-title') && n.textContent === 'Wide glyph step test'))
   const wideStepNode = walk(wideRow).find(n => hasClass(n, 'r-step'))
-  assert.equal(wideStepNode?.getAttribute('title'), wideGlyphStep, '40ch-clippable <=72-char step still gets tooltip')
+  assert.equal(wideStepNode?.getAttribute('title'), wideGlyphStep, 'a cut <=72-char step still gets its tooltip')
 
   // Long waiting-card task title uses <details class="clip"> inside expanded card body.
   const waitCard = walk(dom.node('needs')).find(n => n.tag === 'article' && n.getAttribute('data-ref-key'))
@@ -1150,6 +1151,7 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
   // Surface pills on card and row carry tooltip title while label sits inside .surf-lbl.
   const cardPill = walk(waitCard).find(n => hasClass(n, 'surf-pill'))
   const rowPill = walk(workRow).find(n => hasClass(n, 'surf-pill'))
+  assert.ok(walk(workRow).some(n => hasClass(n, 'open-top') && walk(n).includes(rowPill)), 'the mark is in what opens')
   assert.equal(cardPill?.getAttribute('title'), s.pgInterfaceCli)
   assert.equal(rowPill?.getAttribute('title'), s.pgInterfaceCli)
 
@@ -1278,8 +1280,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
   const compactRules = rules.filter(r => r.ancestors.some(a => a.includes('max-width:559px')))
   assert.equal(compactRules.find(r => r.selector === '.pbar')?.declarations.find(d => d.property === 'min-width')?.value, '52px')
-  assert.equal(compactRules.find(r => r.selector === '.r-meta .r-proj')?.declarations.find(d => d.property === 'max-width')?.value, '13ch')
-
+  
   // Twin manual tasks keep distinct per-step tickKey/tickFp matching each twin's own row key (#2).
   const twinMd = [
     '## twin-proj',
@@ -1583,7 +1584,7 @@ test('pressing the strip grey count shows the stopped rows it counts', async () 
   assert.match(stopped().textContent, /Second stopped plan/)
 })
 
-// The folded row's layout (#2144), read from the boxes a headless browser draws for one synthetic board
+// The folded row's layout (#2722), read from the boxes a headless browser draws for one synthetic board
 // (tests/kit/row-board.mjs): fourteen rows at 1280 px, at 800 px with the sidebar shown and folded, and at 480 px.
 // One load serves them all. With no browser these skip on a computer and fail in CI, so none is read as a pass.
 const noBrowser = !browserPath() && !process.env.CI ? 'no Chromium browser on this computer' : false
@@ -1593,48 +1594,54 @@ const rowViews = () => drawnRows ??= measurePage({ text: rowBoard, requests: 1, 
   assert.deepEqual([views.side.isRail, views.rail.isRail], [false, true], 'one 800 px load shows the sidebar and one folds it')
   return views
 })
-const WIDE_LOADS = ['wide', 'side', 'rail']
-const PLANNED = ['R2', 'R3', 'R4', 'R5', 'R6', 'R7']
-const rowsOf = (views, load, names) => views[load].rows.filter(row => names.includes(row.name))
 const isInside = (box, outer) => box !== null && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5
+const partOf = (row, cls) => row.parts.find(part => part.cls.split(' ').includes(cls))
+const PLANNED = ['R2', 'R3', 'R4', 'R5', 'R6', 'R7']
 
-test('a folded working row shows its current step inside the row at 800 px and wider', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) {
-    for (const row of rowsOf(views, load, PLANNED)) {
-      assert.ok(isInside(row.step, row.text), `${load} ${row.name}: the step ends inside the row, ${JSON.stringify(row.step)}`)
-      assert.ok(row.step.width >= 60, `${load} ${row.name}: the step keeps some width, ${row.step.width} px`)
+test('a folded row is two lines of the same height at every width, with no bar, count or CLI / App mark', { skip: noBrowser }, async () => {
+  for (const [load, view] of Object.entries(await rowViews())) {
+    for (const row of view.rows) {
+      const where = `${load} ${row.name}`
+      assert.ok(row.row.height >= 39.5 && row.row.height <= 42, `${where}: about 40 px, ${row.row.height}`)
+      assert.equal(row.extras, 0, where)
+      assert.ok(row.parts.every(part => !part.box || (part.box.top >= row.title.bottom - 1 && part.box.height <= 19)), `${where}: one title line and one line under it`)
+      assert.ok(isInside(row.title, row.row) && isInside(row.age, row.row), `${where}: the title and the age are in the row`)
+      for (const part of row.parts.filter(one => one.box)) assert.ok(isInside(part.box, row.row), `${where} ${part.cls} "${part.text}": inside the row`)
     }
   }
 })
 
-test('the bar of a folded row is the same width whatever the number of steps', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) assert.deepEqual(rowsOf(views, load, PLANNED).map(row => Math.round(row.bar?.width)), PLANNED.map(() => 52), load)
-})
-
-test('sixty-four cancelled steps add no cell to a folded row', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) {
-    const [live, first, second] = rowsOf(views, load, ['R2', 'R3', 'R6'])
-    assert.deepEqual([first.cells, second.cells], [2, 2], `${load}: only the two live steps have a cell`)
-    assert.equal(first.bar.width, live.bar.width, load)
+test('a folded row keeps its project, AI name and step on line 2, and no page scrolls sideways', { skip: noBrowser }, async () => {
+  for (const [load, view] of Object.entries(await rowViews())) {
+    assert.equal(view.overflowPx, 0, load)
+    for (const row of view.rows.filter(one => PLANNED.includes(one.name))) {
+      assert.deepEqual(row.parts.map(part => part.cls), ['r-proj', 'r-ai', 'r-step'], `${load} ${row.name}`)
+      assert.ok(partOf(row, 'r-proj').box.width >= 40 && partOf(row, 'r-ai').isWhole && partOf(row, 'r-step').box.width >= 24, `${load} ${row.name}: all three can be read`)
+    }
   }
 })
 
-// An open row draws its bar with the cancelled steps' cells unless CSS hides them, so 64 of them made the bar some
+test('two rows with one title keep the context that tells them apart, and the step is cut before it', { skip: noBrowser }, async () => {
+  for (const [load, view] of Object.entries(await rowViews())) {
+    for (const row of view.rows.filter(one => ['R8', 'R9', 'RA', 'RB'].includes(one.name))) {
+      assert.ok((partOf(row, 'r-ctx')?.box.width ?? 0) >= 40, `${load} ${row.name}: the context is there`)
+    }
+  }
+})
+
+// An open row draws its bar with the cancelled steps' cells unless they are left out, so 64 of them made the bar some
 // 460 px wide (#2203). The rows with two live and 64 cancelled steps (R3, R6) are opened by a press at each width.
 const READ_OPEN = `(() => {
   ${SHOW_ROWS}
   const box = node => { if (!node || node.getClientRects().length === 0) return null; const { left, right, width } = node.getBoundingClientRect(); return { left, right, width } }
-  const rows = [...document.querySelectorAll('.row')].filter(row => row.querySelector('.r-meta .pcount')?.textContent === '1/2' &&
-    row.querySelector('.r-meta .r-step')?.textContent === 'Check the second sample batch against the list')
+  const rows = [...document.querySelectorAll('.row')].filter(row => row.querySelector('.r-meta .r-step')?.textContent === 'Check the second sample batch against the list' &&
+    row.querySelector('.r-title').textContent.length > 0 && row.querySelector('.row-btn').getAttribute('aria-expanded') !== null)
   rows.forEach(row => { if (!row.classList.contains('open')) row.querySelector('.row-btn').click() })
-  return rows.map(row => {
+  return rows.filter(row => row.querySelector('.open-top .pcount')?.textContent === '1/2').map(row => {
     const step = row.querySelector('.r-meta .r-step')
     return {
-      isOpen: row.classList.contains('open'), text: box(row.querySelector('.r-text')), bar: box(row.querySelector('.r-meta .pbar')),
-      step: box(step), isStepCut: !step || step.scrollWidth > step.clientWidth + 1, cells: row.querySelectorAll('.r-meta .pbar i').length,
+      isOpen: row.classList.contains('open'), top: box(row.querySelector('.open-top')), bar: box(row.querySelector('.open-top .pbar')),
+      isStepCut: step.scrollWidth > step.clientWidth + 1, cells: row.querySelectorAll('.open-top .pbar i').length,
     }
   })
 })()`
@@ -1647,166 +1654,8 @@ test('an open row with sixty-four cancelled steps keeps its bar inside the row a
       const name = `${load} ${index ? 'R6' : 'R3'}`
       assert.equal(row.isOpen, true, `${name}: the press opens the row`)
       assert.equal(row.cells, 2, `${name}: only the two live steps have a cell`)
-      if (row.bar) assert.ok(row.bar.width <= row.text.width + 0.5 && isInside(row.bar, row.text), `${name}: the bar is inside the row, ${JSON.stringify(row.bar)} in ${JSON.stringify(row.text)}`)
-      assert.ok(isInside(row.step, row.text), `${name}: the step is inside the row, ${JSON.stringify(row.step)}`)
+      if (row.bar) assert.ok(isInside(row.bar, row.top), `${name}: the bar is inside what opened, ${JSON.stringify(row.bar)}`)
       assert.equal(row.isStepCut, false, `${name}: the step shows in full`)
     }
-  }
-})
-
-test('a long title is cut and still leaves the count and the step on the line', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) {
-    for (const row of rowsOf(views, load, ['R5', 'R6', 'R7'])) {
-      if (load !== 'side') assert.ok(row.title.width <= row.text.width / 2 + 0.5, `${load} ${row.name}: the title takes at most half, ${row.title.width} of ${row.text.width} px`)
-      else assert.ok(row.title.width <= row.text.width + 0.5 && row.count.top >= row.title.bottom - 0.5, `${load} ${row.name}: two lines, the title on its own line`)
-      assert.ok(isInside(row.count, row.text) && isInside(row.step, row.text), `${load} ${row.name}: the count and the step are on the line`)
-    }
-  }
-})
-
-// One-line rows measure 35.99997 or 36 px depending on the run; a wrapped row is a full line taller.
-const sameHeight = (a, b) => Math.abs(a - b) <= 0.5
-
-test('one-line row heights match within half a pixel and a full-pixel gap does not', () => {
-  assert.ok(sameHeight(35.99997, 36))
-  assert.ok(!sameHeight(36, 37))
-})
-
-test('a row too narrow for one line keeps two, with its project and mark; a wider one has one line', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  const height = (load, name) => rowsOf(views, load, [name])[0].row.height
-  for (const row of rowsOf(views, 'side', PLANNED)) {
-    assert.ok(row.project && row.mark, `side ${row.name}: the meta line keeps the project and the mark`)
-    assert.ok(row.row.height > height('rail', row.name) + 8, `side ${row.name}: two lines are taller than one, ${row.row.height} against ${height('rail', row.name)} px`)
-  }
-  assert.ok(rowsOf(views, 'side', ['R1'])[0].project, 'a row with no step keeps its project')
-  for (const load of ['wide', 'rail']) for (const row of rowsOf(views, load, PLANNED)) assert.ok(row.project && row.mark, `${load} ${row.name}: there is room for both`)
-  for (const name of ROW_NAMES) assert.ok(sameHeight(height('wide', name), height('rail', name)), `${name}: one line at 1280 px and at 800 px with the sidebar folded`)
-})
-
-test('at 800 px with the sidebar shown every folded row has the same height', { skip: noBrowser }, async () => {
-  const heights = (await rowViews()).side.rows.map(row => row.row.height)
-  assert.ok(sameHeight(Math.max(...heights), Math.min(...heights)), `folded rows differ in height: ${heights.join(', ')}`)
-})
-
-test('a folded row never makes the page scroll sideways at 800 px and wider', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  assert.deepEqual(WIDE_LOADS.map(load => views[load].overflowPx), [0, 0, 0])
-})
-
-const SAME_TITLE = ['R8', 'R9', 'RA', 'RB']
-const CAP_PX = 24 * 9 // 24ch of the meta line, with room for a wider digit than the zero a ch is measured on
-const FIXED_PARTS = ['prog', 'surf-pill', 'r-step']
-
-test('two rows with one title keep their current step when one has a long Context', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) {
-    for (const row of rowsOf(views, load, SAME_TITLE)) {
-      assert.ok(isInside(row.step, row.text), `${load} ${row.name}: the step ends inside the row, ${JSON.stringify(row.step)}`)
-      assert.ok(row.step.width >= 60 && row.step.width >= row.floor - 0.5, `${load} ${row.name}: the step keeps its floor, ${row.step.width} px of ${row.floor}`)
-      assert.ok(isInside(row.count, row.text), `${load} ${row.name}: the count is on the line`)
-    }
-  }
-})
-
-test('the Context of a same-title row is cut before its current step', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) {
-    for (const row of rowsOf(views, load, ['R8', 'RA', 'RB'])) {
-      const context = row.parts.find(part => part.cls === 'r-ctx')
-      assert.ok(context, `${load} ${row.name}: the Context span has its class`)
-      assert.ok((context.box?.width ?? 0) <= CAP_PX, `${load} ${row.name}: the Context is cut to 24ch, ${context.box?.width} px`)
-    }
-  }
-  const [wide] = rowsOf(views, 'wide', ['R8'])
-  assert.ok(wide.parts.find(part => part.cls === 'r-ctx').box.width < 600, 'a 200-character Context does not keep its full width')
-  for (const row of rowsOf(views, 'side', SAME_TITLE)) assert.equal(row.step.width >= row.floor - 0.5, true, `side ${row.name}: the step is not cut under its floor`)
-})
-
-test('every part of a folded row ends inside the row and no part but the bar, the mark and the step is wider than 24ch', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const [load, view] of Object.entries(views)) {
-    for (const row of view.rows) {
-      for (const part of row.parts.filter(one => one.box)) {
-        const where = `${load} ${row.name} ${part.cls || 'step'} "${part.text}"`
-        assert.ok(isInside(part.box, row.text), `${where}: inside the row, ${JSON.stringify(part.box)} in ${JSON.stringify(row.text)}`)
-        if (!FIXED_PARTS.some(name => part.cls.split(' ').includes(name))) assert.ok(part.box.width <= CAP_PX, `${where}: at most 24ch, ${part.box.width} px`)
-      }
-    }
-  }
-})
-
-test('no part of a folded row pushes the current step under its floor or past the row', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of WIDE_LOADS) {
-    for (const row of views[load].rows.filter(one => one.step)) {
-      assert.ok(row.floor >= 60, `${load} ${row.name}: the step has a floor, ${row.floor} px`)
-      assert.ok(row.step.width >= row.floor - 0.5, `${load} ${row.name}: the step is not under its floor, ${row.step.width} of ${row.floor} px`)
-      assert.ok(row.parts.every(part => !part.box || part.box.right <= row.row.right + 0.5), `${load} ${row.name}: no part passes the row's right edge`)
-    }
-  }
-})
-
-test('a row of Other work cuts its Last step and its status and keeps its title', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of Object.keys(views)) {
-    for (const row of rowsOf(views, load, ['RC', 'RD', 'RE'])) {
-      assert.ok(row.title.width >= 100, `${load} ${row.name}: the title keeps its width, ${row.title.width} px`)
-      assert.ok(row.parts.length >= 2 && row.parts.every(part => !part.box || part.box.width <= CAP_PX || part.cls.includes('prog')), `${load} ${row.name}: every part is at most 24ch`)
-    }
-  }
-})
-
-test('a row with no steps shows its title and age and no bar', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  for (const load of Object.keys(views)) {
-    const [row] = rowsOf(views, load, ['R1'])
-    assert.deepEqual([row.bar, row.count], [null, null], load)
-    assert.ok(isInside(row.title, row.row) && isInside(row.age, row.row), `${load}: the title and the age are in the row`)
-  }
-})
-
-test('at 480 px a folded row keeps n/m, draws no bar and the page does not scroll sideways', { skip: noBrowser }, async () => {
-  const views = await rowViews()
-  assert.deepEqual([views.phone.width, views.phone.overflowPx], [480, 0])
-  for (const row of rowsOf(views, 'phone', PLANNED)) {
-    assert.equal(row.bar, null, `${row.name}: no bar`)
-    assert.ok(isInside(row.count, row.text) && isInside(row.step, row.text), `${row.name}: the count and the step are in the row`)
-  }
-})
-
-// The gate (#2144): a folded row is one line only when its parts fit, measured on the row's own text area. The text area
-// is made narrower and wider in steps of 2 px, at 1280 and 480 px, with the page's font and with a wider face and 8% larger
-// text. At each width no part may pass the text area's edge or overlap its neighbour, and the current step may not be under
-// its floor; none of these has a tolerance beyond 1/64 px, the browser's layout unit. Each row must change from two lines to one at one width and never back.
-let sweptRows
-const sweptViews = () => sweptRows ??= measurePage({ text: rowBoard, requests: 1, width: 1280, views: SWEEP_VIEWS }).then(({ views }) => views)
-
-test('a folded row keeps all its parts inside its text area and the step above its floor at every width, on any font', { skip: noBrowser }, async () => {
-  for (const [load, sweep] of Object.entries(await sweptViews())) {
-    assert.ok(sweep.points >= 200, `${load}: the sweep read ${sweep.points} widths`)
-    assert.deepEqual(sweep.violations.slice(0, 5), [], `${load}: ${sweep.violations.length} violations`)
-  }
-})
-
-test('a folded row is two lines below the gate and one line above it, and never flips back', { skip: noBrowser }, async () => {
-  for (const [load, sweep] of Object.entries(await sweptViews())) {
-    const names = Object.keys(sweep.rows)
-    assert.equal(names.length, ROW_NAMES.length, `${load}: every row was swept`)
-    for (const name of names) {
-      const { firstLine, lastTwoLines, flips } = sweep.rows[name]
-      assert.ok(firstLine !== null && lastTwoLines !== null, `${load} ${name}: the sweep shows both layouts`)
-      assert.equal(flips, 1, `${load} ${name}: one change from two lines to one`)
-      assert.ok(firstLine > lastTwoLines && firstLine - lastTwoLines <= 4, `${load} ${name}: two lines up to ${lastTwoLines} px, one line from ${firstLine} px`)
-    }
-  }
-})
-
-test('a wider font raises the gate, and the page font keeps one line on a normal wide row', { skip: noBrowser }, async () => {
-  const swept = await sweptViews()
-  for (const name of Object.keys(swept.wide.rows)) {
-    assert.ok(swept.wideFont.rows[name].firstLine > swept.wide.rows[name].firstLine, `${name}: the gate grows with the font`)
-    assert.ok(swept.wide.rows[name].firstLine <= 460, `${name}: the gate is ${swept.wide.rows[name].firstLine} px, not above a normal wide row`)
   }
 })

@@ -1316,8 +1316,6 @@ export const EN: Strings = {
   pgCopyAnswer: 'Copy answer',
   pgStuck: 'Stuck',
   pgTodo: 'To do',
-  pgLast: (step: string): string => `Last: ${step}`,
-  pgStoppedAt: (step: string): string => `Stopped at: ${step}`,
   pgDoneSteps: (n: number): string => `${n} steps done`,
   pgDoneStepsOne: (n: number): string => `${n} step done`,
   pgMoreSteps: (n: number): string => `${n} more steps`,

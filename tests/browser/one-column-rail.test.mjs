@@ -136,7 +136,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     assert.match(railBox.railText, /Stream rows to temporary file/)
     assert.equal(railBox.rowInlineOpen, false, 'selected item should open in the rail, not inline')
     assert.equal(await row.locator('.row-open').isVisible(), false)
-    assert.equal(await page.locator('#detail-rail .d-head .surf-pill.surf-cli').count(), 1, 'detail rail head renders CLI .surf-pill')
+    assert.equal(await page.locator('#detail-rail .d-body .open-top .surf-pill.surf-cli').count(), 1, 'the rail body opens with the CLI .surf-pill')
     assert.equal((await page.locator('#detail-rail .d-head .d-meta').innerText()).includes('Codex'), false, 'detail rail meta omits visible AI vendor name')
 
     // Esc closes the rail without manually focusing #detail-close and restores focus to the row trigger.
@@ -164,7 +164,7 @@ test('at 1440x900 a selected item opens in the rail', { timeout: 180_000 }, asyn
     })
     assert.ok(cardRail.width > 0 && cardRail.width <= 340, `expected rail width <= 340px, got ${cardRail.width}px`)
     assert.match(cardRail.text, /Retry upload with backoff/)
-    assert.equal(await page.locator('#detail-rail .d-head .surf-pill.surf-cli').count(), 1, 'card detail rail head renders CLI .surf-pill')
+    assert.equal(await page.locator('#detail-rail .d-body .open-top .surf-pill.surf-cli').count(), 1, 'the card rail body opens with the CLI .surf-pill')
     assert.equal((await page.locator('#detail-rail .d-head .d-meta').innerText()).includes('Claude'), false, 'card detail rail meta omits visible AI vendor name')
     assert.ok(await page.locator('#detail-rail .steps').count() >= 1, 'card detail rail renders card steps')
     const writeOwnInRail = page.locator('#detail-rail').getByRole('button', { name: 'Write your own' })
