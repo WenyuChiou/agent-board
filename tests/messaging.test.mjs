@@ -4,6 +4,7 @@ import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFil
 import { hostname, tmpdir } from 'node:os'
 import { basename, join, sep } from 'node:path'
 import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
 import { createHash } from 'node:crypto'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
@@ -4645,6 +4646,71 @@ test('a board held 2 s that nobody polls still stops as idle (#1958)', async () 
   const ended = await Promise.race([board.exited.then(code => 'exited ' + code), pause(15000).then(() => 'still running')])
   assert.equal(ended, 'exited 0')
 }, stallFault(), ['--idle-minutes', '0.03']))
+
+// #2492: a kept connection's idle limit, cut to about 2 s, that passes while the board is held. A request with `x-hold`
+// holds the whole board that many ms before it is answered, without using the CPU, as a slow synchronous call does.
+const keptFault = `const http = require('node:http')
+const { listen, emit } = http.Server.prototype
+http.Server.prototype.listen = function (...rest) {
+  this.keepAliveTimeout = 1000
+  return listen.apply(this, rest)
+}
+http.Server.prototype.emit = function (event, req, ...rest) {
+  if (event === 'request' && req.headers['x-hold']) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(req.headers['x-hold']))
+  return emit.call(this, event, req, ...rest)
+}
+`
+// One connection to the board, kept open between its requests. An answer is its status, or how the connection ended.
+const keptConnection = async address => {
+  const url = new URL(address)
+  const socket = connect({ host: url.hostname, port: Number(url.port) })
+  let text = ''
+  let answer = () => {}
+  let how = 'closed'
+  const ended = new Promise(done => socket.on('close', () => { answer(how); done(how) }))
+  socket.on('error', error => { how = error.code })
+  socket.on('data', data => {
+    text += data
+    const status = /^HTTP\/1\.1 (\d+) /.exec(text)
+    if (status !== null && /\r\n\r\n./.test(text)) answer(Number(status[1]))
+  })
+  await new Promise((done, fail) => { socket.once('connect', done); socket.once('error', fail) })
+  const ask = (hold = 0) => new Promise(done => {
+    text = ''
+    answer = done
+    if (socket.destroyed) return done(how)
+    socket.write(`GET /api/ping HTTP/1.1\r\nhost: ${url.host}\r\nx-board-token: ${url.searchParams.get('t')}\r\n${hold === 0 ? '' : `x-hold: ${hold}\r\n`}\r\n`)
+  })
+  return { ask, ended, close: () => socket.destroy() }
+}
+
+test('a request that waits on a kept connection while the board is held is answered, on the computer and on the phone (#2492)', { timeout: 60_000 }, async t => fixture(async board => {
+  // The phone's page has no ping: its answer is 404. A request that is cut off has no status at all.
+  const pages = [[board.address, 200]]
+  const phone = await board.call('/api/lan', {})
+  if (phone.status === 200) pages.push([phone.body.url, 404])
+  else t.diagnostic('No private network address: the phone page is not tried; the computer\'s page is.')
+  for (const [at, answer] of pages) {
+    const [holding, waiting] = [await keptConnection(at), await keptConnection(at)]
+    try {
+      assert.deepEqual(await Promise.all([holding.ask(), waiting.ask()]), [answer, answer])
+      // Held for longer than both connections may be idle; the second request arrives while the board is held.
+      const held = holding.ask(3500)
+      await pause(300)
+      assert.deepEqual([await waiting.ask(), await held], [answer, answer])
+      assert.equal(await waiting.ask(), answer)
+    } finally { holding.close(); waiting.close() }
+  }
+}, keptFault))
+
+test('a kept connection that brings nothing for its limit is still closed by the board (#2492)', { timeout: 60_000 }, async () => fixture(async board => {
+  const idle = await keptConnection(board.address)
+  try {
+    assert.equal(await idle.ask(), 200)
+    assert.equal(await Promise.race([idle.ended, pause(10_000).then(() => 'still open')]), 'closed')
+    assert.equal((await board.call('/api/ping')).status, 200)
+  } finally { idle.close() }
+}, keptFault))
 
 // The flag file holds an error code and how many renames of the claimed store fail with it.
 const failingRename = `const original = fs.renameSync
