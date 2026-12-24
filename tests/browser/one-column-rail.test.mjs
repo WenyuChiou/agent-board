@@ -377,7 +377,7 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
       const body = await res.json().catch(() => null)
       return JSON.stringify(body?.model ?? {}).includes('Parse updated CSV schema')
     })
-    writeProgress(progress, md.replace('Parse CSV schema', 'Parse updated CSV schema'))
+    replaceProgress(progress, md.replace('Parse CSV schema', 'Parse updated CSV schema'))
     await redraw
     await page.waitForFunction(() => document.body.textContent.includes('Build export worker'))
     assert.equal(await box.inputValue(), '')

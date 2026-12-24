@@ -274,7 +274,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       await page.getByText('Your board is ready', { exact: true }).waitFor()
       // There is no paste box any more: a web chat's report reaches the board as a progress block in the file.
       assert.equal(await page.locator('textarea#paste').count(), 0)
-      writeProgress(progress, museQuestion)
+      replaceProgress(progress, museQuestion)
 
       const question = board.question('Bold or quiet?')
       await question.waitFor()

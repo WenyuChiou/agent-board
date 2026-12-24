@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { BoardPage } from './board-page.mjs'
-import { browserFixture, writeProgress } from './fixture.mjs'
+import { browserFixture, replaceProgress, writeProgress } from './fixture.mjs'
 
 const guideLocations = [
   ['docs/GUIDE.md', ['at the right end of the bar at the top']],
@@ -121,7 +121,7 @@ test('a press of Space turns each switch in Settings, shows it, and leaves the f
 
 test('a page whose session ended or moved closes Settings, so the sentence that says what to do shows (#2705)', { timeout: 120_000 }, async () => {
   await browserFixture('settings-session-lost', async ({ page, progress, startServer }) => {
-    const step = count => writeProgress(progress, `## Synthetic project\n### Synthetic task\n- [ ] Check the ended page ${count}\n`)
+    const step = count => replaceProgress(progress, `## Synthetic project\n### Synthetic task\n- [ ] Check the ended page ${count}\n`)
     step(0)
     const board = new BoardPage(page)
     const url = await startServer({ language: null })
