@@ -21706,3 +21706,21 @@ test('a native progress write stops at its deadline under continuous interferenc
   assert.doesNotMatch(diskText, /Uncommitted racing title/)
   assert.equal(readFileSync(recordPath, 'utf8'), beforeRecord)
 }))
+
+test('three questions of one report stay in the order Codex wrote them after its turn ends on the last one', async () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('SessionStart').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { prompt: 'Plan the launch' }).status, 0)
+  const asked = ['Which page goes first?', 'Which colour has the button?', 'Which day do we launch?']
+  assert.equal(f.report('waiting', asked.map(text => `- [?] ${text}`)).status, 0)
+  const needs = () => {
+    const board = f.command(['--json'])
+    assert.equal(board.status, 0, board.stderr)
+    return JSON.parse(board.stdout).needs.map(one => one.text)
+  }
+  assert.deepEqual(needs(), asked)
+  // The block says when it was asked in whole seconds, so the end of the turn is a second later.
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  assert.equal(f.event('Stop', 'turn-1', { stop_hook_active: false, last_assistant_message: asked.join('\n') }).status, 0)
+  assert.deepEqual(needs(), asked)
+}))
