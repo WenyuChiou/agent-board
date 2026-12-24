@@ -332,6 +332,22 @@ test('plain words for time, dates and titles', () => {
   expect(cleanTitle('任務名稱：求職追蹤')).toBe('求職追蹤')
 })
 
+test('a due date without a year is late in the new year when it was at most sixty days ago (#2793)', () => {
+  const noon = (year: number, month: number, day: number): number => new Date(year, month - 1, day, 12).getTime()
+  expect(dueDays('12-31', noon(2027, 1, 1))).toBe(-1)
+  expect(dueDays('12-28', noon(2027, 1, 2))).toBe(-5)
+  expect(dueDays('11-03', noon(2027, 1, 2))).toBe(-60)
+  expect(dueDays('11-02', noon(2027, 1, 2))).toBe(304)
+  expect(dueDays('12-31', noon(2027, 2, 28))).toBe(-59)
+  // The rest of the year, and a date that names its year, read as they did.
+  expect(dueDays('01-05', noon(2026, 12, 29))).toBe(7)
+  expect(dueDays('12-31', noon(2026, 12, 31))).toBe(0)
+  expect(dueDays('08-17', noon(2026, 10, 16))).toBe(-60)
+  expect(dueDays('08-16', noon(2026, 10, 16))).toBe(304)
+  expect(dueDays('2027-12-28', noon(2027, 1, 2))).toBe(360)
+  expect(dueDays('2026-12-28', noon(2027, 1, 2))).toBe(-5)
+})
+
 test('the view sorts work into this session, waiting on you, due soon, other and done', () => {
   const others = `# 專案進度
 
