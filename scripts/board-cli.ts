@@ -100,6 +100,7 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { keepCopy, keepCopyLater, mendedBoard, noteRestored } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
 import type { AgentFacts } from '../hooks/agent-facts'
@@ -292,12 +293,41 @@ const storageNote = (error: BoardFileError, isLan = false): string =>
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
 
 const readFresh = (file: string): string => {
+  let text: string
   try {
-    return readFileSync(file, 'utf8')
+    text = readFileSync(file, 'utf8')
   } catch (error) {
     if ((error as { code?: string } | null)?.code === 'ENOENT') return ''
     throw fileError(file, error, true)
   }
+  return file === path && !isMending && text.includes('\0') ? mendedRead(text) : text
+}
+
+// progress.md as a hard stop of the computer left it, full of zeros, is put back from its last good copy by the first read
+// that finds it (#2771). When it cannot be written now (the lock is held, the disk refuses), the board still shows what it
+// would write, and the next read tries again.
+let isMending = false
+const mendedRead = (text: string): string => {
+  isMending = true
+  try {
+    const shown = mendedBoard(path, readFileSync(path))
+    if (shown === null) return text
+    let mended: typeof shown | null = null
+    try {
+      const wrote = rewrite(path, () => {
+        mended = mendedBoard(path, readFileSync(path))
+        return mended === null ? null : mended.bytes.toString('utf8')
+      })
+      if (wrote === null || mended === null) return readFresh(path)
+      noteRestored(path, mended, Date.now())
+      return wrote
+    } catch (error) {
+      if (!(error instanceof BoardFileError)) throw error
+      return shown.bytes.toString('utf8')
+    }
+  } catch (error) {
+    throw error instanceof BoardFileError ? error : fileError(path, error, true)
+  } finally { isMending = false }
 }
 
 // The page server's idle poll reads the files of progress.md's folder and of the inbox only when a
@@ -1470,6 +1500,8 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     const stamp = isViewQuestionRead && file !== path ? ownWriteStamp(file) : null
     if (readFresh(file) === after) {
       rememberOwnWrite(file, stamp)
+      // A press is not undone by a copy from before it (#2771).
+      if (file === path && !isMending) (args.includes('--serve-child') ? keepCopyLater : keepCopy)(path, Buffer.from(after))
       return after
     }
     failure = { code: 'EAGAIN' }

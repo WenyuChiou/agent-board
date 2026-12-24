@@ -137,7 +137,7 @@ export const watchBoard = ({
           // A temporary or lock file changes nothing a page shows: the rename that puts a copy in place names the
           // real file. A companion file the server just wrote for its own read is not news either (#2067); the
           // same name changed by another writer still is, so it is told apart by its stamp, not by its name.
-          if (/\.board-tmp$|\.tmp$|\.tmp-.+-\d+$|\.agent-board-lock/.test(name) || isOwn?.(name)) return
+          if (/\.board-tmp$|\.tmp$|\.tmp-.+-\d+$|\.last-good$|\.agent-board-lock/.test(name) || isOwn?.(name)) return
         }
         if (name === null || name === inboxName) onInboxError()
         onChange()
