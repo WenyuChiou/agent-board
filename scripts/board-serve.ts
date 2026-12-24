@@ -165,7 +165,7 @@ const isWindows = process.platform === 'win32'
 const MAX_BODY = 64 * 1024
 // The most rows one press of a Done section's archive icon takes (#2499).
 const ARCHIVE_SHOWN_LIMIT = 500
-// That press sends each row's key, which holds its project heading and task title, and fingerprint: 500 rows of ordinary
+// That press sends each row's key, which holds its project heading, its title and its fingerprint: 500 rows of ordinary
 // titles pass 64 KB, and short titles under one long heading pass 1 MB, so its body from the computer has a budget of its
 // own, 500 rows of about 8,000 characters each (Greptile and Codex on #2534). The page on the network keeps 64 KB. The
 // request is checked for its token before the body is read.
@@ -1986,8 +1986,9 @@ export const startServer = (o: ServeOptions): void => {
           seen.add(key)
           const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
           if (action.type === 'archive') { actions.push(action); continue }
-          const named = items.find(item => item.type === 'row' && item.row.key === key)
-          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+          // A row that left the board since the page drew it is named by the title the page showed.
+          const named = items.find(item => item.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : text(one.title) || key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
         }
         if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
         const result = o.archiveMany(actions, refusals)

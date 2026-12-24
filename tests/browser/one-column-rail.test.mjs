@@ -450,3 +450,77 @@ test('the buttons of an opened row stand at their place from the first frame, be
     }
   })
 })
+
+test('when the first of two tasks with one title is removed, what the person opened on it is not open on the other (#1418)', { timeout: 180_000 }, async () => {
+  const twin = (index, updated) => `<!-- auto session=4849010${index} agent=codex state=working updated=${updated} -->
+### Shared title
+- [x] Read the notes of AI ${index}
+- [~] Compare the samples
+- [ ] Write the summary of AI ${index}
+- [ ] Send it
+<!-- /auto session=4849010${index} -->
+`
+  for (const width of [1440, 1000, 390]) {
+    await browserFixture(`twin-title-${width}`, async ({ page, progress, startServer }) => {
+      const updated = new Date().toISOString()
+      writeProgress(progress, `## Twin Project\n${twin(1, updated)}${twin(2, updated)}`)
+      await page.setViewportSize({ width, height: 900 })
+      const board = new BoardPage(page)
+      await board.open(await startServer({ language: null }))
+      const rows = page.locator('li[data-k^="row:"]')
+      await rows.nth(1).waitFor()
+      const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
+      const first = page.locator(`li[data-k="${keys[0]}"]`)
+      const opened = width >= 1440 ? page.locator('#detail-rail') : first
+      await first.locator('button').first().click()
+      const folds = opened.locator('details:not([open]) > summary')
+      await folds.first().waitFor({ state: 'visible' })
+      const openedAi = (await opened.textContent()).includes('notes of AI 1') ? 1 : 2
+      while (await folds.count()) await folds.first().click()
+      assert.ok(await opened.locator('details[open]').count() > 2, `${width}: the folds of the row are open`)
+      replaceProgress(progress, `## Twin Project\n${twin(3 - openedAi, updated)}`)
+      await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
+      assert.equal(await rows.getAttribute('data-k'), keys[1], `${width}: the row that is left keeps its own key`)
+      const open = await page.evaluate(() => ({
+        row: /(^| )(open|selected)( |$)/.test(document.querySelector('li[data-k^="row:"]').className),
+        panel: (document.querySelector('#detail-rail')?.textContent ?? '').includes('notes of AI'),
+        folds: document.querySelectorAll('details[open]').length,
+      }))
+      assert.deepEqual(open, { row: false, panel: false, folds: 0 }, `${width}: nothing is open on the other task`)
+    })
+  }
+})
+
+test('archiving the first of two tasks with one title says so and offers Undo, and the other one stays closed (#1418)', { timeout: 180_000 }, async () => {
+  const updated = new Date(Date.now() - 3 * 3600_000).toISOString()
+  const twin = (index, state) => `<!-- auto session=4849010${index} agent=codex state=${state} updated=${updated} -->
+### Shared title
+- [x] Read the notes of AI ${index}
+- [${state === 'done' ? 'x' : ' '}] Write the summary of AI ${index}
+<!-- /auto session=4849010${index} -->
+`
+  for (const [state, shelf] of [['ended', 'stopped'], ['done', 'done']]) {
+    await browserFixture(`twin-archive-${state}`, async ({ page, progress, startServer }) => {
+      writeProgress(progress, `## Twin Project\n${twin(1, state)}${twin(2, state)}`)
+      await page.setViewportSize({ width: 1000, height: 900 })
+      const board = new BoardPage(page)
+      await board.open(await startServer({ language: null }))
+      await board.openView('all', shelf)
+      const rows = page.locator('li[data-k^="row:"]')
+      await rows.nth(1).waitFor()
+      const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
+      const first = page.locator(`li[data-k="${keys[0]}"]`)
+      await first.locator('button').first().click()
+      await first.getByRole('button', { name: 'Archive', exact: true }).first().click()
+      await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
+      const undo = page.getByRole('button', { name: 'Undo', exact: true })
+      await undo.waitFor({ state: 'visible' })
+      assert.equal(await undo.count(), 1, `${state}: one Undo`)
+      assert.equal(await rows.locator('.press-result', { hasText: 'Archived' }).count(), 0, `${state}: the line is not on the other task`)
+      assert.equal(await rows.evaluate(row => /(^| )open( |$)/.test(row.className)), false, `${state}: the other task is closed`)
+      await undo.click()
+      await rows.nth(1).waitFor()
+      assert.deepEqual((await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))).toSorted(), keys.toSorted(), `${state}: both tasks are back`)
+    })
+  }
+})

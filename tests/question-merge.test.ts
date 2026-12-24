@@ -368,7 +368,7 @@ test('the same question in two blocks of one agent and folder shows as one card 
     const ledger = ledgerOf([{ text: text.replace(/## [^\n]*\n<!-- auto session=bbbb2222[\s\S]*$/, ''), at: START }, { text, at: START + HOUR }])
     const view = viewOf(text, ledger)
     expect(view.waiting).toHaveLength(1)
-    expect(view.waiting[0]?.key).toContain('Task bbbb2222')
+    expect(view.waiting[0]?.task).toBe('Task bbbb2222')
     expect(view.waiting[0]?.when).toBe(relativeTime(START + HOUR, NOW, EN))
     expect(view.overview.waiting).toBe(1)
   }
@@ -444,7 +444,7 @@ test('hiding or answering the one card closes every copy of it', () => {
   const asked = ledgerOf([{ text, at: START + HOUR }, { text: later, at: NOW - 1 }])
   const first = viewOf(text, asked, [], [])
   const key = first.waiting[0]?.hideKey ?? ''
-  expect(viewOf(later, asked, [], [key]).waiting.map(item => item.key)).toEqual([expect.stringContaining('Task dddd4444')])
+  expect(viewOf(later, asked, [], [key]).waiting.map(item => item.task)).toEqual(['Task dddd4444'])
 })
 
 test('the count beside Waiting on you counts the question once', () => {
@@ -478,7 +478,7 @@ test('a stopped session\'s copy joins the live card instead of listing the quest
   // One card for the live session, with its own time; Older does not list the stopped copy a second
   // time, and the stopped task keeps its own.
   expect(view.waiting).toHaveLength(1)
-  expect(view.waiting[0]?.key).toContain('Task bbbb2222')
+  expect(view.waiting[0]?.task).toBe('Task bbbb2222')
   expect(view.waiting[0]?.when).toBe(relativeTime(START, NOW, EN))
   expect(view.older ?? []).toHaveLength(0)
   expect(view.stoppedAsking).toBeUndefined()
@@ -490,7 +490,7 @@ test('a stopped session\'s copy joins the live card instead of listing the quest
   expect(alone.stoppedAsking).toBe(1)
   // A stopped copy recorded after the live one does not take the card: the live session is the one to answer.
   const later = viewOf(text, ledgerOf([{ text: block('bbbb2222', 'codex', 'demo', QUESTION), at: START }, { text, at: START + HOUR }]))
-  expect(later.waiting.map(item => item.key)).toEqual([expect.stringContaining('Task bbbb2222')])
+  expect(later.waiting.map(item => item.task)).toEqual(['Task bbbb2222'])
   expect(later.overview.waiting).toBe(1)
   expect(later.older ?? []).toHaveLength(0)
 })
@@ -512,7 +512,7 @@ test("hiding a question also hides a stopped session's copy that was recorded af
   const text = live + ended('bbbb2222', QUESTION, START - 10 * 24 * HOUR)
   const ledger = ledgerOf([{ text: live, at: START }, { text, at: START + HOUR }])
   const shown = viewOf(text, ledger)
-  expect(shown.waiting.map(item => item.key)).toEqual([expect.stringContaining('Task aaaa1111')])
+  expect(shown.waiting.map(item => item.task)).toEqual(['Task aaaa1111'])
   const hidden = viewOf(text, ledger, [], [shown.waiting[0]!.hideKey])
   expect(hidden.waiting).toHaveLength(0)
   expect(hidden.reminder ?? []).toHaveLength(0)
@@ -587,7 +587,7 @@ test('a question asked again after a different one does not bring back a copy it
   const ledger = ledgerOf([{ text: first, at: START }, { text: asked, at: START + HOUR }, { text: moved, at: START + 2 * HOUR }, { text: again, at: START + 2.5 * HOUR }])
   const view = viewOf(again, ledger)
   // The first session's copy was covered before the second session asked again.
-  expect(view.waiting.map(item => item.key)).toEqual([expect.stringContaining('Task bbbb2222')])
+  expect(view.waiting.map(item => item.task)).toEqual(['Task bbbb2222'])
   expect(view.waiting[0]?.when).toBe(relativeTime(START + 2.5 * HOUR, NOW, EN))
 })
 
@@ -608,7 +608,7 @@ test('a question asked again after a different one stays closed when recovered r
   }))
   expect(recovered.records.map(record => record.firstObserved)).toEqual([START, START + HOUR, START + 2.5 * HOUR, START + 2 * HOUR])
   const view = viewOf(again, recovered)
-  expect(view.waiting.map(item => item.key)).toEqual([expect.stringContaining('Task bbbb2222')])
+  expect(view.waiting.map(item => item.task)).toEqual(['Task bbbb2222'])
   expect(view.waiting[0]?.when).toBe(relativeTime(START + 2.5 * HOUR, NOW, EN))
 })
 

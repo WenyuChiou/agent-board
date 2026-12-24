@@ -12,7 +12,7 @@ import { STRINGS } from '../hooks/strings'
 import { answeredJson, answeredPath } from '../hooks/view'
 import { EN } from '../hooks/strings-en'
 import { finished, ledgerOf, reopened } from './fixtures/question-files'
-import { engineBeneath, FILE, INBOX, makeWorld, PANE, PROPS, visiblePaneText } from './fixtures/pane-world'
+import { engineBeneath, FILE, INBOX, makeWorld, PANE, PROPS, taskKey, visiblePaneText } from './fixtures/pane-world'
 import type { World } from './fixtures/pane-world'
 import { BLOCKS, IDLE_POLL_FILE_OPS, LEDGER_RECORDS, LIVE_SESSIONS } from './e2e/lib/budget'
 
@@ -1100,7 +1100,7 @@ test('a caller waiting behind two successive ten-second question passes gives up
     reached()
     return new Promise<void>(resolve => { releases.push(resolve) })
   }
-  const key = 'demo::Add a shelf::0::hide'
+  const key = `${taskKey('demo', 'codex', 'a1b2c301')}::0::hide`
   const first = ui.press({ key })
   await entered
   const second = ui.press({ key })
@@ -1502,7 +1502,7 @@ test('the pane refuses a hide when the question block loses its end marker befor
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    const key = 'demo::Add a shelf::0::hide'
+    const key = `${taskKey('demo', 'codex', '55fb44cb')}::0::hide`
     expect(await ui.find({ type: 'Button', key })).toBeDefined()
     // Keeping the empty marker line leaves the parsed tasks equal to the pane's snapshot.
     world.files.set(FILE, cut)
@@ -1559,7 +1559,7 @@ test('the pane refuses a resolution when the stopped question block loses its en
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    const key = 'demo::Add a shelf::0::resolve'
+    const key = `${taskKey('demo', 'codex', '55fb44cb')}::0::resolve`
     expect(await ui.find({ type: 'Button', key })).toBeDefined()
     world.files.set(FILE, cut)
     world.mtime += 1
@@ -2274,8 +2274,8 @@ test('an explicit archive and the automatic one keep a waiting block\'s question
   expect(world.files.get(FILE)).toContain('session=a1b2c402')
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    await ui.press({ key: 'demo::Synthetic plan a1b2c402' })
-    await ui.press({ key: 'demo::Synthetic plan a1b2c402::archive' })
+    await ui.press({ key: taskKey('demo', 'codex', 'a1b2c402') })
+    await ui.press({ key: `${taskKey('demo', 'codex', 'a1b2c402')}::archive` })
     await clock.advance(2000)
     expect(world.files.get(FILE)).not.toContain('session=a1b2c402')
     // Both blocks left the file the same way: each has a saved copy of its question, marked archived.
@@ -2443,8 +2443,8 @@ test("the person's Archive of a block that asks starts again from the text when 
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    await ui.press({ key: 'demo::Synthetic plan a1b2c301' })
-    await ui.press({ key: 'demo::Synthetic plan a1b2c301::archive' })
+    await ui.press({ key: taskKey('demo', 'codex', 'a1b2c301') })
+    await ui.press({ key: `${taskKey('demo', 'codex', 'a1b2c301')}::archive` })
     await clock.advance(2000)
   } finally { await ui.unmount() }
   expect(isChanged).toBe(true)

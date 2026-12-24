@@ -2,6 +2,7 @@ import type { NativeAsk, ProgressAuto, ProgressMirror, ProgressProject, Progress
 import { askOf, askRank, optionsGiven } from './ask'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
+import { blockId } from './inbox'
 import { agentLabel } from './strings'
 import type { AskKind } from './ask'
 import { confirmKey, matchesSpan, shortId, stepWords, upsertAutoBlock } from './blocks'
@@ -1158,8 +1159,9 @@ export const buildView = (
       }
       order += 1
       const title = task.title || s.unnamed
-      // A repeated title gets #2, #3, … so its row and buttons are its own (#940).
-      const base = `${name}::${title}`
+      // An AI's task goes by its session, so its row is the same one when its title changes, or when another task with that
+      // title comes or goes (#1418). A hand-kept task has only its title; a repeated one gets #2, #3, … (#940).
+      const base = task.auto === null ? `${name}::${title}` : `${name}::~${blockId(task.auto.agent, task.auto.resume ?? task.auto.session)}`
       const key = nextKey(base)
       const clock = observedTime(task.auto, now, seen)
       const updated = clock.updated

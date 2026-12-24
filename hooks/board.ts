@@ -865,9 +865,9 @@ const twinsOf = (item: BoardItem, items: readonly BoardItem[]): number => {
   return tasks.size
 }
 
-// Which block a line is and the words it shows, as a short hash. A key is only a project and a
-// title (and a question's step number), which another session's block, or the same step
-// reworded, can take over between a draw and a press. Whoever draws a line keeps its
+// Which block a line is and the words it shows, as a short hash. A key names an AI's session or a hand-kept
+// task's title (and a question's step number): the session can begin another task, and another task can take
+// the title, or the same step be reworded, between a draw and a press. Whoever draws a line keeps its
 // fingerprint, and a tick, an archive, a reply or a copy acts only while the line still has it.
 // `items` are the lines drawn together with it: a hand-kept task has no block id, so its
 // fingerprint also holds how many tasks share its project and title.

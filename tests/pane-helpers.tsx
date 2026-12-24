@@ -27,6 +27,7 @@ import { sha256 } from '../hooks/sha256'
 import { RELEASE_0_18_1, RELEASE_0_20_5 } from './fixtures/released'
 import { memoryConnect } from './fixtures/connect-memory'
 import { nameLimitProbe, traceHandlers } from './fixtures/limit-probe'
+import { taskKey } from './fixtures/pane-world'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../hooks/connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from '../hooks/settings-script'
 import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../hooks/ledger-move'
@@ -716,7 +717,7 @@ const outside = (on: On, world?: World) => {
 }
 
 const LIVE_PRESS = '# Progress\n\n## Demo\n<!-- auto session=a1b2c3d4 agent=claude state=working updated=2026-10-16T11:59:00Z resume=a1b2c3d4-1111-2222-3333 -->\n### Worktree removal\n- [?] Remove the old worktree, OK?\n<!-- /auto session=a1b2c3d4 -->\n'
-const LIVE_PRESS_KEY = 'Demo::Worktree removal::0'
+const LIVE_PRESS_KEY = `${taskKey('Demo', 'claude', 'a1b2c3d4-1111-2222-3333')}::0`
 
 type PressNode = { type: string; key?: string; props?: { key?: string }; text?: string; children?: readonly (PressNode | string)[] }
 const pressChildren = (node: PressNode): readonly (PressNode | string)[] => node.children ?? []
@@ -1196,8 +1197,10 @@ const fromEarlierRelease = async ($: Engine, on: On, put: (world: World, written
   return { world, shared, written, notices: seen.notified.slice(before) }
 }
 
+const stoppedPaneSession = (index: number): string => (0x40000000 + index).toString(16)
+const stoppedPaneKey = (index: number): string => taskKey('Synthetic', 'codex', stoppedPaneSession(index))
 const stoppedPaneBoard = (count: number, at: number): string => '## Synthetic\n' + Array.from({ length: count }, (_, index) => {
-  const session = (0x40000000 + index).toString(16)
+  const session = stoppedPaneSession(index)
   return `<!-- auto session=${session} agent=codex state=ended updated=${new Date(at - 13 * 3600000).toISOString()} -->\n### Plan ${index}\n- [?] Synthetic question ${index}, OK?\n<!-- /auto session=${session} -->\n`
 }).join('\n')
 
@@ -1365,9 +1368,11 @@ export {
   start,
   startBackgroundJob,
   stoppedPaneBoard,
+  stoppedPaneKey,
   storedQuestion,
   takeInbox,
   takenName,
+  taskKey,
   takenOf,
   test,
   upsertAutoBlock,
