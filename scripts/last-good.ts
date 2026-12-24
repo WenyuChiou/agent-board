@@ -1,21 +1,9 @@
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, rename, stat, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { progressTail } from '../hooks/parse'
-import { lostBoard, restoredBoard } from '../hooks/lost-board'
-import { localStamp } from '../hooks/journal'
-import type { Strings } from '../hooks/i18n'
+import { COPY_AGE_MS, copyPath, isWhole, lostBoard, remainsOf, restoredBoard, restoredNote, restoredPath, toldOf } from '../hooks/lost-board'
+import type { Told } from '../hooks/lost-board'
 
-// One copy of progress.md is kept beside it, so a board that a hard stop of the computer left full of zeros comes back
-// (#2771). A report makes it again when it is older than COPY_AGE_MS; a press on the board makes it again at once, so a
-// tick or a task moved to the archive is not undone. Only a whole board is copied: with text, without a zero byte and
-// without a last task that a writer cut off. A copy that cannot be made is no reason to fail a report or a press.
-export const COPY_AGE_MS = 5 * 60_000
-export const copyPath = (progress: string): string => `${progress}.last-good`
-// When the board was last put back, and how old the copy was: `{version, at, copyAt}`, `copyAt` null when there was none.
-export const restoredPath = (progress: string): string => `${progress.replace(/\.md$/i, '')}-restored.json`
-
-const isWhole = (text: string): boolean => text.trim() !== '' && !text.includes('\0') && progressTail(text) === null
 // The name of a leftover here is one that doctor already knows as the board's own.
 const temporary = (progress: string): string => `${progress}.${process.pid}.${randomUUID()}.tmp`
 
@@ -86,8 +74,8 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
-  const remains = [lost.before, ...(lost.isAdded ? [] : [lost.after])].filter(part => part.trim() !== '')
-  return { bytes: Buffer.from(restoredBoard(copy, lost), 'latin1'), copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1') }
+  const remains = remainsOf(lost)
+  return { bytes: Buffer.from(restoredBoard(copy, lost), 'latin1'), copyAt, remains: remains === null ? null : Buffer.from(remains, 'latin1') }
 }
 
 // Called before the mended board takes the damaged one's place: what is left of the lost text is kept in a file of its own, as
@@ -101,23 +89,12 @@ export const saveRemains = (progress: string, mended: MendedBoard): void => {
 
 // Called right after it: when, and how old the copy was.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
-  try { place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`)) } catch {}
+  try { place(progress, restoredPath(progress), Buffer.from(restoredNote(now, mended.copyAt))) } catch {}
 }
 
-// The person is told for a day: what a restore could not know (a task kept by hand and changed since the copy) shows only
-// when somebody looks for it. A board that is damaged now is said to be so from the read itself (`lost`), before any write.
-const TOLD_MS = 24 * 60 * 60_000
-export const lostLines = (progress: string, lost: MendedBoard | null, now: number, s: Strings): string[] => {
-  let copyAt = lost?.copyAt
-  if (copyAt === undefined) {
-    try {
-      const said = JSON.parse(readFileSync(restoredPath(progress), 'utf8')) as { version?: unknown; at?: unknown; copyAt?: unknown }
-      const age = now - Date.parse(String(said.at))
-      if (said.version !== 1 || !(age >= 0 && age < TOLD_MS)) return []
-      copyAt = said.copyAt === null ? null : String(said.copyAt)
-    } catch { return [] }
-  }
-  if (copyAt === null) return [s.boardPartLost]
-  const at = Date.parse(copyAt)
-  return Number.isNaN(at) ? [] : [s.boardRestored(localStamp(at))]
+// What the person is told about it: a board that is damaged now from the read itself (`lost`), before any write, and one that
+// was put back from the note.
+export const lostTold = (progress: string, lost: MendedBoard | null, now: number): Told | null => {
+  if (lost !== null) return { at: now, copyAt: lost.copyAt }
+  try { return toldOf(readFileSync(restoredPath(progress), 'utf8')) } catch { return null }
 }

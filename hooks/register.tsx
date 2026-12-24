@@ -43,6 +43,8 @@ import {
 import type { ConfirmedTask, ConfirmRef } from './blocks'
 import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, dropOwnNotes, hasNote } from './archived-block'
 import type { NoteKey } from './archived-block'
+import { COPY_AGE_MS, copyPath, isWhole, lostLines, lostText, remainsOf, restoredBoard, restoredNote, restoredPath, toldOf } from './lost-board'
+import type { Told } from './lost-board'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
 import { isSharedLockStuck, lockOwnerOf } from './lock-state'
 import type { LockOwnerState } from './lock-state'
@@ -257,7 +259,7 @@ const finishApproval = async ($: EngineInterface): Promise<void> => {
     await settle($)
     if (!isCurrent()) return
     const path = await progressPath($)
-    if (!(await pollQuestions($, path, parseProgress(await readText($, path))))) return
+    if (!(await pollQuestions($, path, parseProgress(await readBoard($, path))))) return
     // A new approval can arrive during any engine call, including the mirror update.
     if (!isCurrent()) return
     await saveMine($, one => {
@@ -830,7 +832,7 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
       outcome = 'race'
       return false
     }
-    const source = await readText($, path)
+    const source = await readBoard($, path)
     const isCutSettled = progressChangedAt !== null && at - progressChangedAt >= CUT_SETTLE_MS
     if (!isQuestionSnapshot(source, isCutSettled) || JSON.stringify(parseProgress(source)) !== JSON.stringify(projects)) {
       outcome = 'race'
@@ -840,7 +842,7 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
     let expected = ''
     let wasMissing = false
     await rewrite($, file, async before => {
-      if (await readText($, path) !== source) return AGAIN
+      if (await readBoard($, path) !== source) return AGAIN
       wasMissing = before.trim() === '' && !(await $.fs.exists(file))
       const parsed = parseQuestions(before, wasMissing)
       if (parsed === null && isTornLedger(before)) {
@@ -1040,7 +1042,7 @@ const pollAnsweredQuestions = async ($: EngineInterface, path: string, projects:
     // A pass skipped as unchanged had no answer added since the clean pass it stands for, which
     // carried every answer in this batch, so they still age out below.
     if (key === null || key !== questionsSeen) {
-      if (!(await pollQuestions($, path, projects ?? parseProgress(await readText($, path)), false, [], batch.map(([, turn]) => turn)))) return
+      if (!(await pollQuestions($, path, projects ?? parseProgress(await readBoard($, path)), false, [], batch.map(([, turn]) => turn)))) return
       questionsSeen = key
     }
     const now = await $.clock.now()
@@ -1080,7 +1082,7 @@ const setAnswered = async ($: EngineInterface, item: WaitingItem, isHidden: bool
     let fresh: ProgressProject[]
     let source: string
     try {
-      source = await readText($, snap.path || (await progressPath($)))
+      source = await readBoard($, snap.path || (await progressPath($)))
       fresh = parseProgress(source)
     } catch {
       reason = 'progressUnreadable'
@@ -1354,7 +1356,7 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
     if (isSame && previous.error === null && !previous.isMissing) {
       if (progressChangedAt === null) progressChangedAt = pollStartedAt
       if (!progressCutSettled && pollStartedAt - progressChangedAt >= CUT_SETTLE_MS) {
-        const source = await $.fs.read(path).catch(() => null)
+        const source = await $.fs.read(path).then(text => asBoard($, path, text)).catch(() => null)
         if (!isCurrent()) return
         if (source !== null) {
           progressCutSettled = true
@@ -1387,13 +1389,15 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
       return
     }
     try {
-      const source = await $.fs.read(path)
+      const raw = await $.fs.read(path), mended = await mendedText($, path, raw), source = mended?.text ?? raw
+      const restored = mended === null ? toldOf(await readText($, restoredPath(path)).catch(() => '')) : null
       const projects = parseProgress(source)
       // Every view of this change (the pane, the line under the prompt, the reminders) is built
       // for the same moment, so it is built once (viewCache).
       const changedAt = await $.clock.now()
       if (!isCurrent()) return
       progressChangedAt = changedAt
+      boardTold = mended === null ? restored : { at: changedAt, copyAt: mended.copyAt }
       progressCutSettled = cutOffSpans(source, true).length === 0
       await update($, now, () => changedAt)
       await update($, snapshot, () => ({
@@ -1451,6 +1455,8 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
 // Pending turns are optional: an unavailable inbox must not stop the board or its reminders.
 let pendingCache: TurnCache = null
 let pageStateFailure: string | null = null
+// What the person is told about a board that was damaged (#2771), as the last poll of a changed board found it.
+let boardTold: Told | null = null
 let pageBacklogDueAt: number | null = null
 let publishedPageDone: string | null = null
 let publishedPageState: string | null = null
@@ -1616,13 +1622,13 @@ const viewTime = async ($: EngineInterface): Promise<number> => (await read($, n
 
 // What the pane and the page say above the board when the file is cut off, the line
 // saying what the board cleared lately (its own, since it is not a warning), and the health
-// section at the bottom when a block has no end marker.
+// section at the bottom when the board file was damaged or a block has no end marker.
 const warningOf = (snap: { projects: readonly ProgressProject[]; tornTail?: { tasks: number } | null; cutBlocks?: readonly CutBlock[] }, s: Strings, seen: Readonly<Record<string, number>>, at: number): { warning?: string; isCleanable?: true; details?: string; pruned?: string; health?: string[] } => {
   const lines = [...(snap.tornTail ? [s.progressIncomplete(snap.tornTail.tasks)] : []), ...(pageStateFailure === null ? [] : [s.pageStateFailed(pageStateFailure)])]
   const finished = countManualDone(snap.projects, at, (_key, project, task) => handKeptSeenAt(seen, project, task, at))
   const details = storageDetails(finished, s)
   const pruned = prunedNote(measuredPruned, s)
-  const health = cutBlockLines(snap.cutBlocks ?? [], s)
+  const health = [...lostLines(boardTold, at, s), ...cutBlockLines(snap.cutBlocks ?? [], s)]
   return { ...(lines.length === 0 ? {} : { warning: lines.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
@@ -1957,6 +1963,71 @@ const enqueue = <T,>(job: () => Promise<T>): Promise<T> => {
 // What a change answers to have the file read again before it is made: a write caught half-way.
 const AGAIN = Symbol('again')
 const WRITE_RACE = Symbol('write race')
+// progress.md as a hard stop of the computer left it, full of zeros, reads as the board it will be put back to (#2771), as
+// the board's own script reads it (scripts/last-good.ts). Reading writes nothing: the next change of the board puts it back
+// first (`putBack`). Null for a board that is not lost and for any other file. A last good copy that is there and cannot be
+// read fails the call: a write without it would lose it for good.
+type MendedText = { text: string; copyAt: string | null; remains: string | null }
+const mendedText = async ($: EngineInterface, path: string, text: string): Promise<MendedText | null> => {
+  const lost = text.includes('\0') && path === await progressPath($) ? lostText(text) : null
+  if (lost === null) return null
+  const found = await readText($, copyPath(path))
+  const copy = isWhole(found) ? found : ''
+  const stat = copy === '' ? undefined : await $.fs.stat(copyPath(path))
+
+  return { text: restoredBoard(copy, lost), copyAt: stat === undefined ? null : new Date(stat.mtimeMs).toISOString(), remains: remainsOf(lost) }
+}
+const asBoard = async ($: EngineInterface, path: string, text: string): Promise<string> => (await mendedText($, path, text))?.text ?? text
+const readBoard = async ($: EngineInterface, path: string): Promise<string> => asBoard($, path, await readText($, path))
+
+// What is left of the lost text goes to a file of its own first, since some of its lines may be nowhere else; when that file
+// does not hold it, the damaged board stays. False when another program changed the board meanwhile: it is read again.
+const putBack = async ($: EngineInterface, path: string, raw: string, mended: MendedText): Promise<boolean> => {
+  if (mended.remains !== null) {
+    const file = `${path}.torn-${sha256(mended.remains).slice(0, 16)}`
+    if (await readText($, file) !== mended.remains) {
+      await $.fs.write(file, mended.remains)
+      if (await readText($, file) !== mended.remains) throw new Error('BOARD_REMAINS_NOT_SAVED')
+      // The file is whole now. A flush that fails (a Node that does not start) must not keep the board damaged for good.
+      await flushFile($, file)
+    }
+  }
+  if (await readText($, path) !== raw) return false
+  await $.fs.write(path, mended.text)
+  await $.fs.write(restoredPath(path), restoredNote(await $.clock.now(), mended.copyAt)).catch(() => undefined)
+
+  return true
+}
+
+// The last good copy, made from a board this session has just written. A report makes it when the one that is there is five
+// minutes old, a press of the person at once. Nothing waits for it: it takes a flush and a rename, each a program of its own.
+// Another program may make a newer copy meanwhile, and this one then gives way. A failure leaves the copy that was there.
+let copyLookAt = 0
+let copying: Promise<void> = Promise.resolve()
+const keepCopy = async ($: EngineInterface, path: string, text: string, isPress: boolean): Promise<void> => {
+  const now = await $.clock.now()
+  if (!isWhole(text) || (!isPress && now < copyLookAt)) return
+  copyLookAt = now + COPY_AGE_MS
+  const to = copyPath(path)
+  const made = isPress ? undefined : await $.fs.stat(to).catch(() => undefined)
+  if (made !== undefined && made.mtimeMs <= now && now - made.mtimeMs < COPY_AGE_MS) {
+    copyLookAt = made.mtimeMs + COPY_AGE_MS
+    return
+  }
+  copying = copying.then(async () => {
+    const isWin = await isWindows($, path)
+    // The name of a leftover here is one that doctor already knows as the board's own.
+    const from = `${path}.${await $.session.id()}.board-tmp`
+    let isPlaced = false
+    try {
+      await $.fs.write(from, text)
+      const own = await $.fs.stat(from)
+      if (await flushFile($, from) && ((await $.fs.stat(to).catch(() => undefined))?.mtimeMs ?? 0) <= own.mtimeMs) isPlaced = (await replaceFiles($, [[from, to]], isWin))[0] === true
+    } catch {}
+    if (!isPlaced) await removeFiles($, [from], isWin)
+  }).catch(() => undefined)
+}
+
 // How many times `rewrite` makes a change; it tells the change which try is the last.
 const REWRITE_TRIES = 3
 
@@ -1976,7 +2047,15 @@ const rewrite = async (
 ): Promise<string | null> => {
   let wrote: string | null = null
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
-    const before = await readText($, path)
+    let before = await readText($, path)
+    const mended = await mendedText($, path, before)
+    if (mended !== null) {
+      if (!(await putBack($, path, before, mended))) {
+        wrote = null
+        continue
+      }
+      before = await readText($, path)
+    }
     const after = await change(before, attempt === REWRITE_TRIES - 1)
     if (after === AGAIN) {
       wrote = null
@@ -2062,6 +2141,7 @@ const writeMine = async ($: EngineInterface): Promise<void> => {
   )
   // The session wrote a block that differs from the one the board archived: that note has done its work (#2548).
   if (wrote !== null && await $.fs.exists(archivedNotesPath(path)).catch(() => false)) await changeNotes($, path, text => dropOwnNotes(text, mirror, s))
+  if (wrote !== null) await keepCopy($, path, wrote, false)
   await poll($)
 }
 
@@ -2787,6 +2867,7 @@ const takeAgentTurns = async ($: EngineInterface, turns: readonly AgentTurn[], a
       if (wrote === null) throw WRITE_RACE
       throw new Error(NOT_KEPT)
     }
+    if (wrote !== null) await keepCopy($, path, wrote, false)
     if (answeredLater !== undefined) {
       answeredLater.push(...evidence)
       return
@@ -3163,7 +3244,7 @@ const keepInboxQuestions = async ($: EngineInterface, captured: readonly Pending
     // Taken before the read: a poll that sees a change while it is under way must not mark this
     // older text as the one the held turns were checked against.
     const changedAt = progressChangedAt
-    const text = await readText($, path).catch(() => null)
+    const text = await readBoard($, path).catch(() => null)
     const isCutSettled = changedAt !== null && at - changedAt >= CUT_SETTLE_MS
     if (text === null || !isQuestionSnapshot(text, isCutSettled)) {
       await pendingQuestionsProblem($, true)
@@ -3721,6 +3802,7 @@ const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false):
     await poll($)
     return 0
   }
+  await keepCopy($, path, wrote, isNow)
   await removePendingArchiveNote($, path, s)
   if (keys.size > 0) {
     await update($, doneSeen, old => Object.fromEntries(Object.entries(old).filter(([key]) => !keys.has(key))))
@@ -3888,6 +3970,7 @@ const archiveOne = async ($: EngineInterface, ref: TaskRef, asked?: { text: stri
     await replaceNoted($, path, pendingBefore, text, at, () => $.fs.write(path, text))
   })
   if (wrote === null) return false
+  await keepCopy($, path, wrote, true)
   await removePendingArchiveNote($, path, s)
   if (ref.session === null) {
     const key = doneKey(ref.project, ref.title)
@@ -3904,7 +3987,7 @@ const confirmOne = async ($: EngineInterface, ref: ConfirmRef): Promise<(Confirm
   const path = await progressPath($)
   const at = await $.clock.now()
   const s = await wordsOf($)
-  const original = await readText($, path)
+  const original = await readBoard($, path)
   const observed = await read($, firstSeen)
   // A session whose agent process is gone has stopped (#1092): the row offers the
   // press, and the write guard checks the same gone set on the read text.
@@ -3923,7 +4006,7 @@ const confirmOne = async ($: EngineInterface, ref: ConfirmRef): Promise<(Confirm
     }
   }
   let confirmed: ConfirmedTask | null = null
-  await rewrite($, path, async text => {
+  const wrote = await rewrite($, path, async text => {
     if (confirmed !== null && confirmMatches(text, confirmed.ref, s)) return text
     // The gone set comes from the text this retry reads, so a session that
     // resumed since the press was drawn is never confirmed as gone (#1092).
@@ -3935,6 +4018,7 @@ const confirmOne = async ($: EngineInterface, ref: ConfirmRef): Promise<(Confirm
   })
   const found = confirmed as ConfirmedTask | null
   if (found === null || !confirmMatches(await readText($, path), found.ref, s)) return null
+  if (wrote !== null) await keepCopy($, path, wrote, true)
   const block = confirmedTarget(found.text, found.ref, s)
   let isMirrorSaved = true
   try {
@@ -4395,7 +4479,8 @@ const tickStep = async ($: EngineInterface, ref: StepRef): Promise<boolean> => {
   // moved lines put a twin there instead, or gave the line to another task, and the tick is gone
   // (#1228); words it changed elsewhere, another step of the same task included, are not.
   const last: { ticked: { lines: string[]; at: number } | null; refused: string | null } = { ticked: null, refused: null }
-  const wrote = await rewrite($, await progressPath($), async before => {
+  const path = await progressPath($)
+  const wrote = await rewrite($, path, async before => {
     const after = setManualStep(before, ref, 'x', await $.clock.now(), s)
     if (after === before) {
       last.refused = before
@@ -4410,6 +4495,7 @@ const tickStep = async ($: EngineInterface, ref: StepRef): Promise<boolean> => {
   await poll($)
   const { ticked, refused } = last
   if (wrote === null || ticked === null) return false
+  await keepCopy($, path, wrote, true)
   if (refused === null) return true
   const now = refused.split(/\r?\n/)
   if (ticked.at < 0 || now[ticked.at] !== ticked.lines[ticked.at]) return false
@@ -4455,11 +4541,12 @@ const quickAdd = async ($: EngineInterface, input: string): Promise<string> => {
     // heading already there one more time than at the first read.
     let count: number | null = null
     const path = await progressPath($)
-    await rewrite($, path, before => {
+    const wrote = await rewrite($, path, before => {
       const found = manualTaskCount(before, entry)
       if (count === null) count = found
       return found > count ? null : addManualTask(before, entry, s)
     })
+    if (wrote !== null) await keepCopy($, path, wrote, true)
     await poll($)
     return count !== null && manualTaskCount(await readText($, path), entry) > count
   })
@@ -5538,7 +5625,7 @@ export const register: Register = (on, options) => {
         enqueue(async () => {
           const snap = await read($, snapshot)
           const path = snap.path || (await progressPath($))
-          const source = await readText($, path)
+          const source = await readBoard($, path)
           const projects = parseProgress(source)
           const savedResolution = async (): Promise<boolean> => {
             const captures = await questionCapturesFor($, path)
