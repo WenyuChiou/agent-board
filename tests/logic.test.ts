@@ -4,6 +4,7 @@ import { countedText } from './fixtures/counted-work'
 
 import type { ProgressMirror } from '../types'
 import { archivableAsking, countManualDone, confirmTask, extractAutoBlock, removeAutoBlock, renderAutoBlock, scanBlocks, setManualStep, stateWords, takeArchivable, takeManualDone, takeTask, upsertAutoBlock, cutEntries, stepWords } from '../hooks/blocks'
+import { localDay } from '../hooks/journal'
 import { answeredStep } from '../hooks/step-words'
 import { ZH_TW } from '../hooks/i18n'
 import { STRINGS } from '../hooks/strings'
@@ -25,6 +26,8 @@ import { answeredJson, answeredPath, buildView, dueDays, foldSteps, handKeptSeen
 
 const NOW = Date.parse('2026-10-16T12:00:00.000Z')
 const HOUR = 60 * 60 * 1000
+// A due date is counted from the computer's own day, which at NOW is already the 17th in the east: a due day here is counted from it too.
+const dueIn = (days: number): string => localDay(NOW + days * 24 * HOUR)
 
 const sampleMirror = (): ProgressMirror => {
   let mirror = emptyMirror('2be48af2-6193-5040', 'persona_framework', NOW)
@@ -325,11 +328,28 @@ test('plain words for time, dates and titles', () => {
   expect(relativeTime(NOW - 5 * 60 * 1000, NOW)).toBe('5 分鐘前')
   expect(relativeTime(NOW - 3 * HOUR, NOW)).toBe('3 小時前')
   expect(relativeTime(NOW - 30 * HOUR, NOW)).toBe('昨天')
-  expect(dueDays('10-31', NOW)).toBe(15)
-  expect(dueDays('2026-10-14', NOW)).toBe(-2)
-  expect(dueDays('01-05', NOW)).toBe(81)
+  const noon = new Date(2026, 9, 16, 12).getTime()
+  expect(dueDays('10-31', noon)).toBe(15)
+  expect(dueDays('2026-10-14', noon)).toBe(-2)
+  expect(dueDays('01-05', noon)).toBe(81)
   expect(cleanTitle('「重做進度面板」。\n')).toBe('重做進度面板')
   expect(cleanTitle('任務名稱：求職追蹤')).toBe('求職追蹤')
+})
+
+test('a due date without a year is late in the new year when it was at most sixty days ago (#2793)', () => {
+  const noon = (year: number, month: number, day: number): number => new Date(year, month - 1, day, 12).getTime()
+  expect(dueDays('12-31', noon(2027, 1, 1))).toBe(-1)
+  expect(dueDays('12-28', noon(2027, 1, 2))).toBe(-5)
+  expect(dueDays('11-03', noon(2027, 1, 2))).toBe(-60)
+  expect(dueDays('11-02', noon(2027, 1, 2))).toBe(304)
+  expect(dueDays('12-31', noon(2027, 2, 28))).toBe(-59)
+  // The rest of the year, and a date that names its year, read as they did.
+  expect(dueDays('01-05', noon(2026, 12, 29))).toBe(7)
+  expect(dueDays('12-31', noon(2026, 12, 31))).toBe(0)
+  expect(dueDays('08-17', noon(2026, 10, 16))).toBe(-60)
+  expect(dueDays('08-16', noon(2026, 10, 16))).toBe(304)
+  expect(dueDays('2027-12-28', noon(2027, 1, 2))).toBe(360)
+  expect(dueDays('2026-12-28', noon(2027, 1, 2))).toBe(-5)
 })
 
 test('the view sorts work into this session, waiting on you, due soon, other and done', () => {
@@ -344,7 +364,7 @@ test('the view sorts work into this session, waiting on you, due soon, other and
 
 ## 求職
 ### Google 暑期實習
-> 截止 10-18
+> 截止 ${dueIn(2).slice(5)}
 - [x] 改履歷
 - [?] 推薦信 — 等教授回覆
 - [ ] 投遞
@@ -1067,13 +1087,13 @@ test("an old unanswered question leaves actionable counts and remains recoverabl
 test("a task due within two weeks, this session's own block and a future timestamp are never hidden as idle", () => {
   const file = `## demo
 ### Due
-> due 2026-10-30
+> due ${dueIn(14)}
 - [?] Ship, OK?
 ### Late
-> due 2026-10-15
+> due ${dueIn(-1)}
 - [ ] Finish
 ### Later
-> due 2026-10-31
+> due ${dueIn(15)}
 - [ ] Finish
 ### Completed
 - [x] Finished
