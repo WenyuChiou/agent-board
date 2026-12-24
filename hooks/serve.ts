@@ -4779,8 +4779,8 @@ const PAGE_SCRIPT = String.raw`
   }
   // A report that gives a task a new title gives its row a new key, and what the person has on a row is kept by its key: the
   // open row, the open panel and the words half typed. They go along to the one new row or card of the same session, so the
-  // box being typed in stays (#2759). A box writes to the session, not to a task: when the session finished its task and
-  // began the next one, the words stay in the next one's box, in the place its row takes (settle), not in Finished.
+  // box being typed in stays (#2759). A box writes to the session, not to a task: when one report finishes the session's
+  // task and begins the next, the words stay in the next one's box, in the place its row takes (settle), not in Finished.
   function heldRefs() {
     var view = pg.model && pg.model.view;
     if (!view) return [];
@@ -4828,6 +4828,7 @@ const PAGE_SCRIPT = String.raw`
     moves.forEach(function (move) { renamed[move[0].key] = move[1].key; });
     // All are taken out before any is put back: a title two rows share can hand one row the key the other had.
     var put = [];
+    var boxes = [];
     var take = function (from, key, to) {
       if (!Object.prototype.hasOwnProperty.call(from, key)) return;
       var value = from[key];
@@ -4844,13 +4845,20 @@ const PAGE_SCRIPT = String.raw`
           if (parts[0] !== pair[0] || parts[1] !== old.draftSession) return;
           var to = [pair[1], parts[1], parts[2]].join('\u0001');
           [pg.drafts, draftTyped, draftPressed].forEach(function (from) { take(from, held, to); });
+          boxes.push(to);
           put.push(function () { delete movedDrafts[to]; movedDrafts[held] = to; });
         });
         if (railTransferredKey === pair[0] || railTransferredKey === 'card:' + pair[0]) railTransferredKey = railTransferredKey.slice(0, -pair[0].length) + pair[1];
       });
       take(cardState, old.sourceKey, next.sourceKey);
     });
+    var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
     put.forEach(function (one) { one(); });
+    // Words a box of that title held from before are not lost: they stand under the ones being typed.
+    boxes.forEach(function (key, index) {
+      var words = String(pg.drafts[key] || '');
+      if (before[index].trim() && before[index] !== words) pg.drafts[key] = words.trim() ? words + '\n' + before[index] : before[index];
+    });
     if (renamed[selectedKey]) selectedKey = renamed[selectedKey];
     return renamed;
   }

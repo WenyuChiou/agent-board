@@ -15240,6 +15240,32 @@ test('words whose send ends after their row got a new title are not back in its 
   } finally { await first.board.close(); await second.board.close() }
 })
 
+test('a row that gets a title whose box still holds words keeps both, the ones being typed first (#2759)', async () => {
+  const at = async title => groupedPage([running(1, 'alpha-demo', 1, title), running(4, 'alpha-demo')].join('\n'))
+  const first = await at('Task one'), second = await at('Task two')
+  const typeIn = (dom, title, words) => {
+    const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === title)
+    if (!hasOpenClass(row)) row.querySelectorAll('button')[0].click()
+    const box = row.querySelectorAll('textarea[data-key]')[0]
+    box.value = words
+    box.events.input()
+  }
+  const wordsOf = (dom, title) => rowsIn(dom.node('working-now')).find(node => titleIn(node) === title).querySelectorAll('textarea[data-key]').map(box => box.value)
+  const without = model => { const isKept = ref => ref.key.includes('Sample run 4'); return { ...model, view: { ...model.view, working: model.view.working.filter(isKept), all: { ...model.view.all, open: model.view.all.open.filter(isKept) } } } }
+  try {
+    for (const [typed, shown] of [['second words', 'second words\nfirst words'], ['', 'first words'], ['first words', 'first words']]) {
+      const dom = await pageDom(first.html, first.model, { width: 800 })
+      typeIn(dom, 'Task one', 'first words')
+      // The row is away for one refresh, so its words stay held under "Task one"; the session comes back as "Task two".
+      await dom.redraw(without(first.model))
+      await dom.redraw(second.model)
+      typeIn(dom, 'Task two', typed)
+      await dom.redraw(first.model)
+      assert.deepEqual(wordsOf(dom, 'Task one'), [shown], JSON.stringify(typed))
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
 test('a session that begins its next task keeps the words half typed to it, and two rows never put their words in one box (#2759)', async () => {
   const one = (title, minutes) => running(1, 'alpha-demo', minutes, title)
   const first = await groupedPage([one('Task one', 1), running(4, 'alpha-demo')].join('\n'))
