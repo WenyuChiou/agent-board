@@ -544,6 +544,25 @@ test('a board whose end is zeros keeps the newer block before them, and its cut-
   assert.ok(readFileSync(join(dir, torn[0]), 'utf8').includes('- [x] Water the plants'))
 }))
 
+test('a board with a hole of zeros keeps the newer blocks on both sides, and no task comes twice (#2771)', () => lostFixture(({ dir, paths, report, board, times, age }) => {
+  for (const [session, title] of [['synthetic-one', 'First task'], ['synthetic-two', 'Second task'], ['synthetic-three', 'Third task']]) {
+    report(session, title, `Old step of ${title}`)
+    age(6)
+  }
+  report('synthetic-three', 'Third task', 'Old step of Third task')
+  const newer = board().replaceAll('Old step', 'Newer step')
+  // The hole goes from inside the second block to inside the third one's first line, over the end of the hand-kept part.
+  const from = newer.indexOf('Newer step of Second task') + 5, to = newer.indexOf('### Third task') - 20
+  assert.ok(from > newer.indexOf('Newer step of First task') && to > from, newer)
+  writeFileSync(paths.board, `${newer.slice(0, from)}${'\0'.repeat(4096)}${newer.slice(to)}\n### Kept by hand\n- [x] Water the plants\n`)
+  report('synthetic-four', 'Fourth task')
+  for (const word of ['### Kept by hand', '### First task', '### Second task', '### Third task', '### Fourth task', 'Newer step of First task', 'Old step of Second task', 'Old step of Third task']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  assert.equal(times('<!-- auto '), times('<!-- /auto '))
+  const torn = readdirSync(dir).filter(name => name.startsWith('progress.md.torn-'))
+  assert.equal(torn.length, 1)
+  for (const word of ['Newer step of Third task', '- [x] Water the plants']) assert.ok(readFileSync(join(dir, torn[0]), 'utf8').includes(word), word)
+}))
+
 test('two reports that find the zeros restore the board once (#2771)', async () => {
   await new Promise((resolve, reject) => {
     // fixture() removes the folder when its callback returns, so the two runs are waited for by the callback's own loop.

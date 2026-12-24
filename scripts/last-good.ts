@@ -61,7 +61,7 @@ export const keepCopyLater = (progress: string, bytes: Buffer): void => {
   })
 }
 
-export type MendedBoard = { bytes: Buffer; copyAt: string | null; before: Buffer | null }
+export type MendedBoard = { bytes: Buffer; copyAt: string | null; cut: Buffer | null }
 
 // What a lost board becomes, or null for a board that is not lost. Bytes pass through as latin1, so no text is changed on
 // the way. A copy that is there and cannot be read now (another program holds it) fails the call: writing without it would
@@ -79,14 +79,14 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
-  return { bytes: Buffer.from(restoredBoard(copy, lost), 'latin1'), copyAt, before: lost.before.trim() === '' ? null : Buffer.from(lost.before, 'latin1') }
+  return { bytes: Buffer.from(restoredBoard(copy, lost), 'latin1'), copyAt, cut: lost.cut.length === 0 ? null : Buffer.from(lost.cut.join('\n'), 'latin1') }
 }
 
-// Called once the mended board is in place. Text that stood before the zeros is kept in a file of its own, as a cut-off last
+// Called once the mended board is in place. What is left of the lost text is kept in a file of its own, as a cut-off last
 // task is: some of its lines may be newer than the copy's.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
   try {
-    if (mended.before !== null) place(progress, `${progress}.torn-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID()}`, mended.before)
+    if (mended.cut !== null) place(progress, `${progress}.torn-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID()}`, mended.cut)
     place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`))
   } catch {}
 }

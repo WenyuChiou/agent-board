@@ -328,7 +328,7 @@ The pane writes a line when a Claude step becomes completed and when a person ti
 
 A computer that stops hard can leave `progress.md` at its full length with zero bytes where its text was. So the board keeps one copy beside it, `progress.md.last-good` (for `board.md`, `board.md.last-good`). A report makes the copy again when it is older than five minutes, and a press on the board makes it again at once. A board with a zero byte, without text or with a cut-off last task is never copied.
 
-The first report, hook event or board that finds the zeros puts the copy back. A task block that the damaged file still holds whole takes the place of the copy's older one, and what was written after the zeros is kept. Text that stood before the zeros is also kept as it was, in `progress.md.torn-<time>-<id>`. `progress-restored.json` then holds `{"version":1,"at":"<time>","copyAt":"<time of the copy, or null>"}`. An emptied or deleted `progress.md` is not put back: a person may have done that.
+The first report, hook event or board that finds the zeros puts the copy back. A task block that the damaged file still holds whole takes the place of the copy's older one, and what a program added after a file of zeros is kept. What is left of the lost text itself is also kept as it was, in `progress.md.torn-<time>-<id>`. `progress-restored.json` then holds `{"version":1,"at":"<time>","copyAt":"<time of the copy, or null>"}`. An emptied or deleted `progress.md` is not put back: a person may have done that.
 
 ### Inbox
 
