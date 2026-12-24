@@ -650,9 +650,9 @@ AB-<nonce>>>>
 ```
 
 When the message answers a question on the board, `<the text>` is two lines, `Question: <the question>` and `Answer: <what the
-person sent>`, so an AI that asked several at once knows which one is meant. The question is the whole line the AI wrote, the part
-after a dash included, cut at 300 characters. The store holds it in the `question` field for as long as the message keeps its
-words, and it is left out when it would read as part of the envelope.
+person sent>`, so an AI that asked several at once knows which one is meant. The question is the line as the board holds it, the
+part after a dash included, cut at 300 characters (a step line in an AI's block is already cut at 120). The store holds it in the
+`question` field for as long as the message keeps its words, and it is left out when it would read as part of the envelope.
 
 Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.` and the ack line is `Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`
 With a source (or `'unverified'`), the who line is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.` and the ack line is the neutral `Reply first with this line alone: ACK <nonce>`.

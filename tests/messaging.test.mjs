@@ -2549,7 +2549,7 @@ test('an answer pressed on one of three questions tells the AI which of them it 
   assert.equal(JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-THREE-1').text, 'Yes')
 }))
 
-test('an answer names the whole line of its question, the part after a dash too', async () => fixture(async (board, dir) => {
+test('an answer names its question with the part after a dash too', async () => fixture(async (board, dir) => {
   const thread = '11111111-2222-4333-8444-555555555555'
   writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${thread} state=waiting source=turns updated=${new Date().toISOString()} -->\n### Release notes\n- [?] Write the release notes — Which database do we name?\n`)
   const connected = (await board.call('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).body

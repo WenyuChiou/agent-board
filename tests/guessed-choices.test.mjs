@@ -538,7 +538,7 @@ test('a page press on the first digest question\'s card does not answer a second
   const second = digestDraw(digestAsk(digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW), DIGEST_ASK, NOW + 1), first.ledger)
   assert.deepEqual(second.card?.ask.options, ['Postgres', 'SQLite'])
   // The second question's own card answers it, tied to its own record.
-  assert.deepEqual(pressFrom(second, second.items), { type: 'message', connection: { id: LIVE.id, turn: LIVE.turn, agent: 'claude' }, text: 'Postgres', title: 'Cache check', answers: second.card.ask.questionId })
+  assert.deepEqual(pressFrom(second, second.items), { type: 'message', connection: { id: LIVE.id, turn: LIVE.turn, agent: 'claude' }, text: 'Postgres', title: 'Cache check', question: 'Postgres or SQLite?', answers: second.card.ask.questionId })
   // The first question's card, still on screen, is refused: it never sends to the second.
   assert.notEqual(second.card.ask.questionId, first.card.ask.questionId)
   assert.equal(pressFrom(first, second.items).type, 'refuse')

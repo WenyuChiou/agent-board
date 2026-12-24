@@ -7426,7 +7426,7 @@ export const LINES = [
 "    return { type: \"refuse\", note: s.messagesContested };",
 "  if (request.type === \"message\") {",
 "    const question = item.type === \"ask\" ? item.ask.text : item.row.question ?? \"\";",
-"    const line = item.type === \"ask\" && item.ask.note !== \"\" ? `${question} — ${item.ask.note}` : question;",
+"    const line = item.type === \"ask\" && item.ask.note !== \"\" && item.ask.note !== question ? `${question} — ${item.ask.note}` : question;",
 "    if (isLan || !connected || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? \"\") !== question || !text)",
 "      return { type: \"refuse\", note: s.messagesFailed };",
 "    return { type: \"message\", connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true } : {} }, text, title, ...item.type === \"ask\" ? { question: line, ...item.ask.questionId === undefined ? {} : { answers: item.ask.questionId } } : {} };",
