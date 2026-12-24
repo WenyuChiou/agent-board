@@ -4001,7 +4001,7 @@ const viewed = model => {
 // The stub now reads every static button with its attributes (#1163). The bulk tidy's confirm and
 // cancel start disabled and wait for a preview, online or not, so the offline checks leave them out.
 const WAITS_FOR_PREVIEW = ['tidy-confirm', 'tidy-cancel']
-const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, onReload, onFocus, hash = '' } = {}) => {
+const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, onReload, onFocus, hash = '' } = {}) => {
   const nodes = new Map()
   class Element {
     constructor(tag) {
@@ -4150,7 +4150,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     querySelectorAll: selector => [...nodes.values()].flatMap(node => [...(matches(node, selector) ? [node] : []), ...node.querySelectorAll(selector)]),
     activeElement: null,
     title: '',
-    hidden: false,
+    hidden: isHidden,
     events: {},
     addEventListener(name, run) {
       const previous = this.events[name]
@@ -6441,6 +6441,98 @@ test('a reason typed for Deny stays in its box while the person searches the boa
   search.events.input()
   await dom.settle()
   assert.equal(reason().value, 'Synthetic reason')
+})
+
+// What a tab holds for its next page, and a question that takes a direct answer.
+const LEFT = 'agent-board.left'
+const reloadedQuestion = async run => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    await run(html, { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] })
+  } finally { await board.close() }
+}
+
+test('words typed and not sent are in their box after the page loads again, and the tab holds them only while it is away (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map()
+    const dom = await pageDom(html, model, { sessionStore })
+    dom.boxes()[0].value = 'half typed'
+    dom.boxes()[0].events.input()
+    assert.equal(sessionStore.has(LEFT), false, 'nothing is held while the page is in sight')
+    dom.hideTab()
+    assert.match(sessionStore.get(LEFT), /half typed/, 'a browser can let go of a tab in the background without a word')
+    dom.showTab()
+    assert.equal(sessionStore.has(LEFT), false, 'nothing is held once the page is in sight again')
+    dom.leave({ persisted: true })
+    assert.match(sessionStore.get(LEFT), /half typed/)
+    dom.restore(true)
+    assert.equal(sessionStore.has(LEFT), false, 'a page the browser shows again has its words itself')
+    dom.leave({ persisted: false })
+    const again = await pageDom(html, model, { sessionStore })
+    assert.equal(again.boxes()[0].value, 'half typed')
+    assert.equal(sessionStore.has(LEFT), false, 'the words are taken once')
+  })
+})
+
+test('words sent from a tab that went out of sight meanwhile do not come back when the page loads again (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map()
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, model, {
+      sessionStore, post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    dom.boxes()[0].value = 'blue'
+    dom.boxes()[0].events.input()
+    dom.send().click()
+    await dom.flush()
+    dom.hideTab()
+    assert.match(sessionStore.get(LEFT), /blue/, 'the board has not said yet that it took them')
+    answer()
+    await dom.settle()
+    assert.equal(sessionStore.has(LEFT), false)
+    assert.equal((await pageDom(html, model, { sessionStore })).boxes()[0].value, '')
+  })
+})
+
+test('a page that loads again out of sight still holds its words for the next time (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map([[LEFT, JSON.stringify({ drafts: { 'synthetic-key': 'half typed' }, opened: {}, writing: [], selected: '', moved: '' })]])
+    const dom = await pageDom(html, model, { sessionStore, isHidden: true })
+    assert.match(sessionStore.get(LEFT), /half typed/)
+    dom.showTab()
+    assert.equal(sessionStore.has(LEFT), false)
+  })
+})
+
+test('a tab whose storage refuses every call, or holds something else, shows the board and keeps typed words as before (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const refuse = () => { throw new Error('synthetic refusal') }
+    for (const sessionStore of [{ get: refuse, set: refuse, delete: refuse }, new Map([[LEFT, '{"drafts":']]), new Map([[LEFT, '[]']])]) {
+      const dom = await pageDom(html, model, { sessionStore })
+      dom.boxes()[0].value = 'half typed'
+      dom.boxes()[0].events.input()
+      dom.hideTab()
+      dom.showTab()
+      await dom.redraw({ ...model, background: 'synthetic change' })
+      assert.equal(dom.boxes()[0].value, 'half typed')
+    }
+  })
+})
+
+test('the reason typed for Deny is not held for the next page, which has no approval buttons (#2782)', async () => {
+  const { servePage } = await sourceBoard()
+  const card = { id: 'synthetic-2782', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
+  const sessionStore = new Map()
+  const dom = await pageDom(servePage(EN, 'synthetic'), redesignModel(), { sessionStore, currentBoard: () => ({ approvals: { cards: [card] } }) })
+  pressWalk(dom.node('board')).find(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy).click()
+  const reason = pressWalk(dom.node('board')).find(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
+  reason.value = 'Synthetic reason'
+  reason.events.input()
+  dom.leave({ persisted: false })
+  assert.equal(sessionStore.has(LEFT), false)
 })
 
 test('the same words typed again in one box of a card while their send is on its way stay, and the card\'s empty box takes them (#2484)', async () => {
