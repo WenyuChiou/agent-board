@@ -1254,3 +1254,21 @@ test('a reason closed under Needs does not come back when the answer to its pres
     assert.deepEqual(page.replacements(), [syntheticHandoff])
   } finally { await board.close() }
 })
+
+test('a page whose session is gone lists the words typed and not sent, each with a button that copies it (#2759)', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  try {
+    writeFileSync(board.progress, QUESTION)
+    for (const typed of ['Take the second route', '']) {
+      const link = (await board.call('/api/open-link', {})).body.url
+      const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map())
+      await waitUntil(() => page.replyBoxes().length === 1, 'the board draws the question')
+      page.replyBoxes()[0].value = typed
+      // 64 newer pages push this page out of the sessions the board keeps; its next poll is refused.
+      for (let index = 0; index < 64; index += 1) await (await fetch((await board.call('/api/open-link', {})).body.url)).text()
+      await waitUntil(() => { page.runTimers(); return page.mainText().includes(EN.serveSessionLost) }, 'the tab says that its session is gone')
+      assert.deepEqual(page.mainBoxes(), typed === '' ? [] : [typed], `typed: ${JSON.stringify(typed)}`)
+      assert.equal(page.mainText().includes(EN.serveMovedUnsent), typed !== '', 'the line that says what the boxes are')
+    }
+  } finally { await board.close() }
+})
