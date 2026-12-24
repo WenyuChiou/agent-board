@@ -190,6 +190,7 @@ const now = atom({ plugin: 'agent-board', key: 'now' } as const, 0)
 const hasTaskTools = atom({ plugin: 'agent-board', key: 'hasTaskTools' } as const, true)
 
 const expanded = atom({ plugin: 'agent-board', key: 'expanded' } as const, '')
+const expandedBlock = atom({ plugin: 'agent-board', key: 'expandedBlock' } as const, '')
 const pressResults = atom({ plugin: 'agent-board', key: 'pressResults' } as const, {} as Record<string, PressResult>)
 const answer = atom({ plugin: 'agent-board', key: 'answer' } as const, null as ProgressAnswer | null)
 const resolveResult = atom({ plugin: 'agent-board', key: 'resolveResult' } as const, null as ResolveResult | null)
@@ -5319,6 +5320,14 @@ export const register: Register = (on, options) => {
       return { ...built, ...warningOf(latest, s, seen, currentAt), ...(await read($, isSharedLockBlocked) ? { isSharedLockBlocked: true } : {}) }
     }
     const view = await paneView()
+    // Whose the row under a key is now: a row that took the title of the opened one is not open (#1418).
+    const blockAt = (key: string): string =>
+      [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows), ...(view.doneRows ?? [])].filter(row => row.key === key).map(row => row.block ?? '')[0] ?? ''
+    const expandedKey = async (): Promise<string> => {
+      const key = await read($, expanded)
+
+      return blockAt(key) === await read($, expandedBlock) ? key : ''
+    }
     const ui: PaneUi = {
       Box: table.Box,
       Text: table.Text,
@@ -5344,7 +5353,7 @@ export const register: Register = (on, options) => {
     const model: PaneModel = {
       view,
       results: await read($, pressResults),
-      expanded: await read($, expanded),
+      expanded: await expandedKey(),
       revising: await read($, revising),
       opened: await read($, opened),
       answer: await read($, answer),
@@ -5413,8 +5422,9 @@ export const register: Register = (on, options) => {
         return results[at]?.button !== key ? results : Object.fromEntries(Object.entries(results).filter(([one]) => one !== at))
       }),
       toggle: async key => {
-        const isClosing = await read($, expanded) === key
-        await update($, expanded, open => open === key ? '' : key)
+        const isClosing = await expandedKey() === key
+        await update($, expandedBlock, () => blockAt(key))
+        await update($, expanded, () => isClosing ? '' : key)
         return isClosing ? s.pressClosed : s.pressOpened
       },
       continueHere: () => submitted(s.continueText),

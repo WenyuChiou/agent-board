@@ -5811,7 +5811,7 @@ export const LINES = [
 "        confirm: isManual && task.line >= 0 && task.steps.some((step) => step.status !== \"done\" && step.status !== \"cancelled\") || task.auto !== null && task.auto.state !== \"done\" && auto === \"ended\" && (!isSilence || isGone) && (isDoneRow ? task.steps.length > 0 : task.steps.some((step) => step.status !== \"done\" && step.status !== \"cancelled\")) ? { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: expectedKey() } : null,",
 "        archive: isManual && task.line >= 0 ? { project: name, title: task.title, line: task.line, session: null } : auto === \"ended\" && (!isSilence || isGone) && task.auto !== null ? { project: name, title: task.title, line: task.line, session: task.auto.session } : auto === \"working\" && !isSilence && task.auto !== null && hasTime(updated) && !isWorkingTask(task.steps, updated, now) ? { project: name, title: task.title, line: task.line, session: task.auto.session } : null,",
 "        target: effectiveTarget,",
-"        ...task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session },",
+"        ...task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session, block: task.auto.session },",
 "        ...group === undefined ? {} : { runs: runsText(group, now, s) }",
 "      };",
 "      if (isDoneRow) {",

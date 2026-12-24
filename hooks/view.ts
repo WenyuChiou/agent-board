@@ -175,6 +175,8 @@ export type Focus =
 
 export type TaskRow = {
   nativeSession?: string
+  // The session its block names. Two tasks with one title take turns at a key; this tells them apart (#1418).
+  block?: string
   // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
   doneOf?: string
   // idle when the Done row's block waits (state=waiting), is alive (neither stale nor its process gone) and is the only block of
@@ -1563,7 +1565,7 @@ export const buildView = (
                 ? { project: name, title: task.title, line: task.line, session: task.auto.session }
                 : null,
         target: effectiveTarget,
-        ...(task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session }),
+        ...(task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session, block: task.auto.session }),
         ...(group === undefined ? {} : { runs: runsText(group, now, s) }),
       }
 
