@@ -15512,7 +15512,8 @@ test('a row that comes back to a project where its box still holds words keeps b
     box.events.input()
   }
   const wordsOf = (dom, title) => rowsIn(dom.node('working-now')).find(node => titleIn(node) === title).querySelectorAll('textarea[data-key]').map(box => box.value)
-  const without = model => { const isKept = ref => ref.key.includes('Sample run 4'); return { ...model, view: { ...model.view, working: model.view.working.filter(isKept), all: { ...model.view.all, open: model.view.all.open.filter(isKept) } } } }
+  const stays = first.model.groups.flatMap(group => group.rows).find(row => row.title === 'Sample run 4').key
+  const without = model => { const isKept = ref => ref.key === stays; return { ...model, view: { ...model.view, working: model.view.working.filter(isKept), all: { ...model.view.all, open: model.view.all.open.filter(isKept) } } } }
   try {
     for (const [typed, shown] of [['second words', 'second words\nfirst words'], ['', 'first words'], ['first words', 'first words']]) {
       const dom = await pageDom(first.html, first.model, { width: 800 })
@@ -17707,7 +17708,7 @@ test('notes that changed under one item while another with the same notes waits 
     assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
     const boxes = boxesOf(rows[0].contextLine)
     assert.equal(boxes.length, 2)
-    const first = boxes.find(box => String(box.getAttribute?.('data-k') ?? '').includes('First twin')) ?? boxes[0]
+    const [first] = boxes
     const second = boxes.find(box => box !== first)
     // The first twin's notes change before the page hears of it; its request is held while the second box opens.
     writeFileSync(board.path, blocks(changed))
