@@ -21,7 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
-import { isLastGoodDue, keepCopy, mendedBoard, noteRestored } from './last-good'
+import { isLastGoodDue, keepCopy, mendedBoard, noteRestored, saveRemains } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -1527,7 +1527,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const changed = new Error('PROGRESS_CHANGED')
       let savedTail: Buffer | null = null
       let finalReport: CodexReport
-      let keepBoard = (): void => {}
+      let savedBoard: Buffer | null = null
       // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock:
       // check the bytes read at the start right before the replace and verify the written snapshot right
       // after it, re-reading and reapplying over fresh bytes within checkDeadline when progress.md moved (#2627).
@@ -1684,6 +1684,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
           ? saveReporterTail(progress, repaired.fragment)
           : null
+        if (mended !== null) saveRemains(progress, mended)
         try {
           atomic(progress, next, () => {
             checkDeadline()
@@ -1697,11 +1698,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           throw error
         }
         if (aside !== null) savedTail = repaired.fragment
+        if (mended !== null) noteRestored(progress, mended, Date.now())
         if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(next)) continue
-        keepBoard = () => {
-          if (mended !== null) noteRestored(progress, mended, Date.now())
-          else if (isLastGoodDue(progress, Date.now())) keepCopy(progress, next)
-        }
+        savedBoard = mended === null ? next : null
         finalReport = report
         break
       }
@@ -1709,7 +1708,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // Once progress.md holds the event the session record follows it even past the
       // deadline: a record left behind would make the next Stop fail as a stale turn.
       atomic(recordFile, `${JSON.stringify(finalReport, null, 2)}\n`, undefined, true)
-      keepBoard()
+      if (savedBoard !== null && isLastGoodDue(progress, Date.now())) keepCopy(progress, savedBoard)
       return finalReport
     }
     const pending = join(root, 'pending')

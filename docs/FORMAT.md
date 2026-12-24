@@ -326,9 +326,9 @@ The pane writes a line when a Claude step becomes completed and when a person ti
 
 ### Last good copy
 
-A computer that stops hard can leave `progress.md` at its full length with zero bytes where its text was. So the board keeps one copy beside it, `progress.md.last-good` (for `board.md`, `board.md.last-good`). A report makes the copy again when it is older than five minutes, and a press on the board makes it again at once. A board with a zero byte, without text or with a cut-off last task is never copied.
+A computer that stops hard can leave `progress.md` at its full length with zero bytes where its text was. So the board keeps one copy beside it, `progress.md.last-good` (for `board.md`, `board.md.last-good`). The first report that changes the board after the copy is five minutes old makes it again, and a press on the page or on the terminal board makes it again at once. A board with a zero byte, without text or with a cut-off last task is never copied.
 
-The first report, hook event or board that finds the zeros puts the copy back. A task block that the damaged file still holds whole takes the place of the copy's older one, and what a program added after a file of zeros is kept. What is left of the lost text itself is also kept as it was, in `progress.md.torn-<time>-<id>`. `progress-restored.json` then holds `{"version":1,"at":"<time>","copyAt":"<time of the copy, or null>"}`. An emptied or deleted `progress.md` is not put back: a person may have done that.
+The next report, hook event or press puts the copy back with its own write. Until then every view and `--json` show the tasks as they will be, and write nothing. A task that the damaged file still holds whole, an AI's block or one kept by hand, takes the place of the copy's older one, and what a program added after a file of zeros is kept. What is left of the lost text itself is first saved as it was in `progress.md.torn-<first 16 hex digits of its SHA-256>`; when that fails, the damaged file stays. `progress-restored.json` then holds `{"version":1,"at":"<time>","copyAt":"<time of the copy, or null>"}`. Text with fewer than 512 zero bytes in it is not taken for such a loss, unless they run from a multiple of 512 bytes to the end of the file, and stays as it is. An emptied or deleted `progress.md` is not put back: a person may have done that.
 
 ### Inbox
 

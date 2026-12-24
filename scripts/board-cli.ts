@@ -100,7 +100,8 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
-import { keepCopy, keepCopyLater, mendedBoard, noteRestored } from './last-good'
+import { keepCopy, keepCopyLater, mendedBoard, noteRestored, saveRemains } from './last-good'
+import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
 import type { AgentFacts } from '../hooks/agent-facts'
@@ -292,42 +293,21 @@ const storageNote = (error: BoardFileError, isLan = false): string =>
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
 
+// progress.md as a hard stop of the computer left it, full of zeros, reads as the board it will be put back to (#2771).
+// Reading writes nothing: the next press, report or hook event puts it back with its own write. `lostRead` is what the last
+// read of it found.
+let lostRead: MendedBoard | null = null
 const readFresh = (file: string): string => {
-  let text: string
+  let bytes: Buffer
   try {
-    text = readFileSync(file, 'utf8')
+    bytes = readFileSync(file)
+    if (file !== path) return bytes.toString('utf8')
+    lostRead = mendedBoard(path, bytes)
   } catch (error) {
     if ((error as { code?: string } | null)?.code === 'ENOENT') return ''
     throw fileError(file, error, true)
   }
-  return file === path && !isMending && text.includes('\0') ? mendedRead(text) : text
-}
-
-// progress.md as a hard stop of the computer left it, full of zeros, is put back from its last good copy by the first read
-// that finds it (#2771). When it cannot be written now (the lock is held, the disk refuses), the board still shows what it
-// would write, and the next read tries again.
-let isMending = false
-const mendedRead = (text: string): string => {
-  isMending = true
-  try {
-    const shown = mendedBoard(path, readFileSync(path))
-    if (shown === null) return text
-    let mended: typeof shown | null = null
-    try {
-      const wrote = rewrite(path, () => {
-        mended = mendedBoard(path, readFileSync(path))
-        return mended === null ? null : mended.bytes.toString('utf8')
-      })
-      if (wrote === null || mended === null) return readFresh(path)
-      noteRestored(path, mended, Date.now())
-      return wrote
-    } catch (error) {
-      if (!(error instanceof BoardFileError)) throw error
-      return shown.bytes.toString('utf8')
-    }
-  } catch (error) {
-    throw error instanceof BoardFileError ? error : fileError(path, error, true)
-  } finally { isMending = false }
+  return (lostRead?.bytes ?? bytes).toString('utf8')
 }
 
 // The page server's idle poll reads the files of progress.md's folder and of the inbox only when a
@@ -1388,6 +1368,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   let isFreshRead = !isKept()
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
     const before = isFreshRead ? readFresh(file) : read(file)
+    const lost = file === path && isFreshRead ? lostRead : null
     const isLedger = file === questionsPath(path)
     if (isLedger && tornQuestions(before)) {
       if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
@@ -1429,6 +1410,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       // server (`--serve-child`, the only process that runs startServer): it answers every message on this event loop, and a
       // flush there would hold them all while the disk answers, so what it writes stays unflushed, as on main.
       if ((isLedger || isSharedFile || isArchive) && !args.includes('--serve-child')) flushFile(temp)
+      if (lost !== null) saveRemains(path, lost)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
@@ -1496,12 +1478,13 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     }
     writes += 1
     // The file is replaced now, even if reading it back fails below.
+    if (lost !== null) noteRestored(path, lost, Date.now())
     onReplaced?.()
     const stamp = isViewQuestionRead && file !== path ? ownWriteStamp(file) : null
     if (readFresh(file) === after) {
       rememberOwnWrite(file, stamp)
       // A press is not undone by a copy from before it (#2771).
-      if (file === path && !isMending) (args.includes('--serve-child') ? keepCopyLater : keepCopy)(path, Buffer.from(after))
+      if (file === path) (args.includes('--serve-child') ? keepCopyLater : keepCopy)(path, Buffer.from(after))
       return after
     }
     failure = { code: 'EAGAIN' }
@@ -3081,9 +3064,15 @@ const appCodexHome = (): string | null => {
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.codex') : null
 }
+// The board as the receivers read it: a file that is missing or cannot be read throws, and one that a hard stop filled with
+// zeros reads as the board it will be put back to, so no conversation on it is let go meanwhile (#2771).
+const boardText = (path: string): string => {
+  const bytes = readFileSync(path)
+  return (mendedBoard(path, bytes)?.bytes ?? bytes).toString('utf8')
+}
 const codexSessions = (path: string): ReturnType<typeof createCodexSessions> | undefined => {
   const home = appCodexHome()
-  return home === null ? undefined : createCodexSessions({ home, read: () => readFileSync(path, 'utf8') })
+  return home === null ? undefined : createCodexSessions({ home, read: () => boardText(path) })
 }
 // The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
 // anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
@@ -3107,7 +3096,7 @@ const openclawHome = (): string | null => {
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
 }
 // The OpenClaw sessions the board has not read as ended, as the plugin's reports list them.
-const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(readFileSync(path, 'utf8'))
+const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(boardText(path))
 const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
   const home = openclawHome()
   if (home === null) return undefined
@@ -3180,7 +3169,7 @@ const serveChild = (): void => {
       codex: {
         // Read now, not the page's cache: a tick has no page poll behind it, so a cache would keep an ended session attached and miss a new one.
         // A file that is missing or cannot be read throws, so the tick keeps every thread: only a row read as ended or gone ends one.
-        threads: () => parseProgress(readFileSync(path, 'utf8')).flatMap(project => project.tasks.flatMap(task => task.auto?.agent === 'codex' && task.auto.state !== 'ended' ? [task.auto.resume ?? task.auto.session] : [])),
+        threads: () => parseProgress(boardText(path)).flatMap(project => project.tasks.flatMap(task => task.auto?.agent === 'codex' && task.auto.state !== 'ended' ? [task.auto.resume ?? task.auto.session] : [])),
         executable: codexReceiverExecutable(),
         // The daemon's own unload delay and a margin, which the receiver knows, unless a test process started this page and
         // names a shorter wait for its stand-in daemon (`testUnloadMs`).

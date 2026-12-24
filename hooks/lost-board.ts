@@ -1,60 +1,103 @@
-import { eolOf, linesOf, scanBlocks } from './blocks'
-import type { BlockSpan } from './blocks'
+import { closingLinesOf, eolOf, linesOf, manualTaskLast, scanBlocks, seenOf } from './blocks'
 
 // A hard stop of the computer can leave progress.md at its full length with zero bytes where its text was (#2771): the file
-// system kept the new name and size, and the text had not reached the disk. The zeros are one run. `added` was written later,
-// by a program that added to a file of zeros. `cut` is what is left of the lost text itself, before or after a hole: its
-// whole blocks are newer than the last good copy, and its other lines may break off anywhere.
-export type LostBoard = { cut: string[]; added: string }
+// system kept the new name and size, and the text had not reached the disk. The zeros are one run. `before` and `after` are
+// the text around it; `isAdded` says that `after` was written later, by a program that added to a file of zeros.
+export type LostBoard = { before: string; after: string; isAdded: boolean }
 
-// A disk writes whole sectors, so a run this long inside the text is a hole too. A shorter one in the middle is some
-// program's own mistake: the text around it is whole, and it stays for doctor to name (NUL_BYTES).
+// A disk loses whole sectors. So where text is left, only a run this long, or a shorter one from a sector's start to the end
+// of the file, is a loss. Any other zeros are some program's own mistake: the text around them is whole, and it stays as it
+// is for doctor to name (NUL_BYTES). `text` holds one character for each byte (latin1), so an index is a place on the disk.
 const SECTOR = 512
 
 export const lostBoard = (text: string): LostBoard | null => {
-  const first = text.indexOf('\0')
-  if (first < 0) return null
-  const last = text.lastIndexOf('\0')
-  let end = first
+  const start = text.indexOf('\0')
+  if (start < 0) return null
+  let end = start
   while (text.charCodeAt(end) === 0) end += 1
-  if (end !== last + 1) return null
-  const before = text.slice(0, first), after = text.slice(end)
-  if (before.trim() !== '' && after.trim() !== '' && end - first < SECTOR) return null
+  if (text.indexOf('\0', end) >= 0) return null
+  const before = text.slice(0, start), after = text.slice(end)
+  const isTail = end === text.length && start % SECTOR === 0
+  if ((before + after).trim() !== '' && end - start < SECTOR && !isTail) return null
   // A program adds a heading or a whole block. Text that begins inside a block is the end of the lost text.
   const opens = after.indexOf('<!-- auto '), closes = after.indexOf('<!-- /auto ')
   const isAdded = before === '' && /^\s*(?:#{2,3} |<!-- auto )/.test(after) && (closes < 0 || (opens >= 0 && opens < closes))
-  return { cut: [before, ...(isAdded ? [] : [after])].filter(part => part.trim() !== ''), added: isAdded ? after : '' }
+  return { before, after, isAdded }
 }
 
-const keyOf = (span: BlockSpan): string => `${(span.agent || 'claude').toLowerCase()}\0${span.resume ?? span.session}`
-type Block = { project: string; lines: string[] }
-const blocksOf = (lines: readonly string[]): { span: BlockSpan; key: string }[] =>
-  scanBlocks(lines).filter(span => span.isClosed).map(span => ({ span, key: keyOf(span) }))
-
-// The board after a loss: the last good copy, with each task block that the damaged file still holds whole in the place of the
-// copy's block of the same conversation, then what was added after the zeros. The other lines of `cut` are not used, since the
-// copy has their older form; the caller keeps them.
-export const restoredBoard = (copy: string, lost: LostBoard): string => {
-  const eol = eolOf(copy === '' ? lost.added : copy)
-  const newer = new Map<string, Block>()
-  for (const part of [...lost.cut, lost.added]) {
-    const lines = linesOf(part)
-    for (const { span, key } of blocksOf(lines)) newer.set(key, { project: span.project, lines: lines.slice(span.start, span.end + 1) })
+// One task as its lines stand in the file: an agent's closed block, known by its conversation, or a task kept by hand, known
+// by its project and title. A title that a project holds twice names neither.
+type Piece = { key: string; project: string; start: number; end: number; isHand: boolean }
+const piecesOf = (lines: readonly string[]): Piece[] => {
+  const seen = seenOf(lines), spans = scanBlocks(lines), closers = closingLinesOf(lines)
+  const pieces: Piece[] = []
+  let project = ''
+  for (let at = 0; at < lines.length; at += 1) {
+    const line = seen[at] ?? ''
+    const span = spans.find(one => one.start === at)
+    if (span !== undefined) {
+      if (span.isClosed) pieces.push({ key: `${(span.agent || 'claude').toLowerCase()}\0${span.resume ?? span.session}`, project: span.project, start: at, end: span.end, isHand: false })
+      at = span.end
+      continue
+    }
+    project = /^##\s+(.+?)\s*#*\s*$/.exec(line)?.[1] ?? project
+    if (!/^###\s/.test(line)) continue
+    const end = manualTaskLast(lines, seen, at, closers)
+    pieces.push({ key: `\0${project}\0${line.trim()}`, project, start: at, end, isHand: true })
+    at = end
   }
-  const lines = linesOf(copy)
-  for (const { span, key } of blocksOf(lines).reverse()) {
-    const block = newer.get(key)
-    if (block === undefined) continue
-    lines.splice(span.start, span.end - span.start + 1, ...block.lines)
+  return pieces.filter(piece => !piece.isHand || pieces.filter(one => one.key === piece.key).length === 1)
+}
+
+// What of the lost text can be read on its own: before the hole all but a block and a line that it cuts off, after it what
+// follows the first line and the block that this line may stand in. The hole may have cut the last task kept by hand too,
+// which nothing in it shows, unless a block began after it (`isTaskCut`).
+const headOf = (before: string): { lines: string[]; isTaskCut: boolean } => {
+  const lines = linesOf(before.slice(0, before.lastIndexOf('\n') + 1))
+  const open = scanBlocks(lines).find(span => !span.isClosed)
+  return open === undefined ? { lines, isTaskCut: true } : { lines: lines.slice(0, open.start), isTaskCut: false }
+}
+const tailOf = (after: string): string[] => {
+  const lines = linesOf(after).slice(1)
+  const closes = lines.findIndex(line => line.startsWith('<!-- /auto ')), opens = lines.findIndex(line => line.startsWith('<!-- auto '))
+  return closes >= 0 && (opens < 0 || closes < opens) ? lines.slice(closes + 1) : lines
+}
+
+// The board after a loss: the last good copy, with each task that the damaged file still holds whole in the place of the
+// copy's, then what was added after the zeros. Without a copy it is what the damaged file still holds. The caller keeps the
+// lost text's own remains in a file, since lines that are in no whole task are not used beside a copy.
+export const restoredBoard = (copy: string, lost: LostBoard): string => {
+  const { lines: head, isTaskCut } = headOf(lost.before), tail = lost.isAdded ? [] : tailOf(lost.after), late = lost.isAdded ? linesOf(lost.after) : []
+  const lines = copy === '' ? [...head, ...tail] : linesOf(copy)
+  const newer = new Map<string, { project: string; lines: string[] }>()
+  for (const part of [head, tail, late]) {
+    for (const piece of piecesOf(part)) {
+      const isLast = isTaskCut && part === head && part.slice(piece.end + 1).every(line => line.trim() === '')
+      // A task kept by hand is known by its project too, and the hole may have taken that heading.
+      if (piece.isHand && (isLast || piece.project === '')) continue
+      newer.set(piece.key, { project: piece.project, lines: part.slice(piece.start, piece.end + 1) })
+    }
+  }
+  const placed = new Set<string>()
+  for (const { key, start, end } of piecesOf(lines).reverse()) {
+    const piece = newer.get(key)
+    if (piece === undefined) continue
+    lines.splice(start, end - start + 1, ...piece.lines)
     newer.delete(key)
+    placed.add(key)
   }
   // The rest of what was added keeps its order; a heading with nothing left under it goes.
-  const late = linesOf(lost.added)
-  for (const { span, key } of blocksOf(late).reverse()) if (!newer.delete(key)) late.splice(span.start, span.end - span.start + 1)
+  for (const { key, start, end } of piecesOf(late).reverse()) {
+    if (placed.has(key)) late.splice(start, end - start + 1)
+    else newer.delete(key)
+  }
   const kept = late.filter((line, at) => !/^## /.test(line) || late.slice(at + 1).find(next => next.trim() !== '')?.startsWith('## ') === false)
-  for (const block of newer.values()) kept.unshift(`## ${block.project}`, '', ...block.lines, '')
+  // A block whose heading the hole took comes first, so under the board's last project: better there than nowhere.
+  const rest = [...newer.values()].sort((a, b) => Number(a.project === '') - Number(b.project === ''))
+  for (const { project, lines: piece } of rest) kept.unshift(...(project === '' ? [] : [`## ${project}`, '']), ...piece, '')
   while (kept[0]?.trim() === '') kept.shift()
   while (lines.at(-1)?.trim() === '') lines.pop()
   const all = kept.some(line => line.trim() !== '') ? [...lines, ...(lines.length > 0 ? [''] : []), ...kept] : lines
+  const eol = eolOf(copy + lost.before + lost.after)
   return all.length === 0 ? '' : `${all.map(line => line.replace(/\r$/, '')).join(eol)}${eol}`
 }

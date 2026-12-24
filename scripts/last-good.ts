@@ -1,6 +1,6 @@
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, rename, unlink } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { progressTail } from '../hooks/parse'
 import { lostBoard, restoredBoard } from '../hooks/lost-board'
 
@@ -61,11 +61,11 @@ export const keepCopyLater = (progress: string, bytes: Buffer): void => {
   })
 }
 
-export type MendedBoard = { bytes: Buffer; copyAt: string | null; cut: Buffer | null }
+export type MendedBoard = { bytes: Buffer; copyAt: string | null; remains: Buffer | null }
 
-// What a lost board becomes, or null for a board that is not lost. Bytes pass through as latin1, so no text is changed on
-// the way. A copy that is there and cannot be read now (another program holds it) fails the call: writing without it would
-// lose it for good.
+// What a lost board becomes, or null for a board that is not lost; nothing is written. Bytes pass through as latin1, so no
+// text is changed on the way. A copy that is there and cannot be read now (another program holds it) fails the call: writing
+// without it would lose it for good.
 export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null => {
   const lost = bytes.includes(0) ? lostBoard(bytes.toString('latin1')) : null
   if (lost === null) return null
@@ -79,14 +79,20 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
-  return { bytes: Buffer.from(restoredBoard(copy, lost), 'latin1'), copyAt, cut: lost.cut.length === 0 ? null : Buffer.from(lost.cut.join('\n'), 'latin1') }
+  const remains = [lost.before, ...(lost.isAdded ? [] : [lost.after])].filter(part => part.trim() !== '')
+  return { bytes: Buffer.from(restoredBoard(copy, lost), 'latin1'), copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1') }
 }
 
-// Called once the mended board is in place. What is left of the lost text is kept in a file of its own, as a cut-off last
-// task is: some of its lines may be newer than the copy's.
+// Called before the mended board takes the damaged one's place: what is left of the lost text is kept in a file of its own, as
+// a cut-off last task is, since some of its lines may be nowhere else. When that fails the damaged board must stay. The name
+// comes from the text, so a second try, or a second program, keeps one file.
+export const saveRemains = (progress: string, mended: MendedBoard): void => {
+  if (mended.remains === null) return
+  const file = `${progress}.torn-${createHash('sha256').update(mended.remains).digest('hex').slice(0, 16)}`
+  if (!existsSync(file)) place(progress, file, mended.remains)
+}
+
+// Called right after it: when, and how old the copy was.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
-  try {
-    if (mended.cut !== null) place(progress, `${progress}.torn-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID()}`, mended.cut)
-    place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`))
-  } catch {}
+  try { place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`)) } catch {}
 }
