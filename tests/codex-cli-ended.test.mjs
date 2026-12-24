@@ -11,7 +11,7 @@ import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CLI, DAEMON, ENDED_OFF, OTHER, ROUTES, THREAD, candidate, mockDaemon, pause, waitFor, withWorld } from './helpers/codex-ended.mjs'
+import { CLI, DAEMON, ENDED_OFF, OTHER, ROUTES, THREAD, candidate, mockDaemon, pause, readCalls, waitFor, withWorld } from './helpers/codex-ended.mjs'
 
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -236,12 +236,19 @@ test('codex-cli-ended: an ended row\'s answer runs Codex\'s resume command once,
 
 test('codex-cli-ended: the daemon connection stays open while an ended row can still be resumed', { timeout: 30_000 }, () => withHub(async f => {
   candidate(f.world)
-  const daemon = f.startDaemon(f.daemon('kept'))
+  // isListed also reads a listing a late tick left old as undefined (#2485), so open and closed are told from the stand-in's side:
+  // a connection is one proxy process, which writes its number to pidFile and one `argv` line to its log.
+  const pidFile = join(f.dir, 'kept.pid'), log = join(f.dir, 'kept', 'rpc.log')
+  const daemon = f.startDaemon(f.daemon('kept', { pidFile }))
+  const listings = () => readCalls(log).filter(one => one.method === 'thread/loaded/list').length
+  const isOpen = () => { try { process.kill(Number(readFileSync(pidFile, 'utf8')), 0); return true } catch { return false } }
   await waitFor(() => daemon.isListed(THREAD) === false, 10_000, 'a listing with only an ended row')
-  await pause(700)
-  assert.equal(daemon.isListed(THREAD), false, 'still connected ticks later')
+  const before = listings()
+  await waitFor(() => listings() >= before + 5, 10_000, 'listed again, ticks later')
+  assert.equal(readCalls(log).filter(one => one.argv).length, 1, 'on the one connection')
+  assert.equal(isOpen(), true, 'still connected')
   f.world.archive(THREAD)
-  await waitFor(() => daemon.isListed(THREAD) === undefined, 10_000, 'closed once no row can be resumed')
+  await waitFor(() => !isOpen(), 10_000, 'closed once no row can be resumed')
 }))
 
 test('codex-cli-ended: no connection, no listing or a stale listing never resumes an ended row', { timeout: 30_000 }, async () => {

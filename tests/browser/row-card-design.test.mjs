@@ -20,13 +20,13 @@ const WORKING = [
   ['data-pipeline', 'codex', 'Retry a failed load', 'Run the tests'],
   ['data-pipeline', 'claude', 'Tidy the billing export', 'Compare the November figures'],
   ['demo-site', 'cursor', 'Convert the images to WebP', 'Convert the gallery'],
-  ['demo-site', 'grok-build', 'Fix the phone menu', 'Resize the buttons'],
+  ['demo-site', 'grok', 'Fix the phone menu', 'Resize the buttons'],
   ['reservoir-paper', 'claude', 'Rewrite the second method paragraph', 'Check the wording'],
-  ['reservoir-paper', 'deepseek-harness', 'Tidy the references', 'Add the missing identifiers'],
+  ['reservoir-paper', 'deepseek', 'Tidy the references', 'Add the missing identifiers'],
   [LONG_PROJECT, 'claude', 'Draw the rainfall error chart', 'Change to one colour scale for every station in the whole synthetic network, one by one'],
   ['weather-model', 'opencode', 'Update the station list', 'Compare the coordinates'],
 ]
-const STOPPED = [['weather-model', 'hermes-agent', 'Download the radar data', 'Sign in to the data site'], ['demo-site', 'codex', 'Check the dead links', 'Scan every page']]
+const STOPPED = [['weather-model', 'hermes', 'Download the radar data', 'Sign in to the data site'], ['demo-site', 'codex', 'Check the dead links', 'Scan every page']]
 const ASKS = [
   ['data-pipeline', 'claude', 'How should the failed batch be run again?', ['One large machine', 'Two batches']],
   ['weather-model', 'codex', 'Which source should the nightly forecast use?', ['ECMWF', 'Local model']],
@@ -197,7 +197,35 @@ test('the words that warn are never cut on a closed row: the project and the ste
   } finally { await browser.close() }
 })
 
-test('the bar, the count, the CLI / App mark and how an answer gets there are the first line of what opens (#2722)', { timeout: 60_000 }, async () => {
+test('with letters twice the size nothing on a row is cut through, and a long project name in an opened row stays clear of the AI name (#2722)', { timeout: 60_000 }, async () => {
+  const UNBROKEN = 'SyntheticNightlyImporterForRegionalForecasts'
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const { page, context } = await open(browser, 'en', { viewport: { width: 1280, height: 900 } }, model => {
+      for (const one of model.view.working) if (one.repo === LONG_PROJECT) Object.assign(one, { project: UNBROKEN, repo: UNBROKEN })
+    })
+    const row = page.locator('#working-now li.row').filter({ hasText: 'Draw the rainfall error chart' })
+    await row.locator('.row-btn').click()
+    await row.locator('.row-open').waitFor()
+    const seen = await row.evaluate(node => {
+      const words = part => { const range = document.createRange(); range.selectNodeContents(node.querySelector(part)); const { left, right, top, bottom } = range.getBoundingClientRect(); return { left, right, top, bottom } }
+      return { text: node.querySelector('.r-proj').textContent, project: words('.r-proj'), name: words('.r-ai'), edge: node.getBoundingClientRect().right }
+    })
+    assert.equal(seen.text, UNBROKEN)
+    assert.ok(seen.project.right <= seen.name.left + 1 || seen.project.bottom <= seen.name.top + 1, `the names do not lie on each other, ${JSON.stringify(seen)}`)
+    assert.ok(seen.project.right <= seen.edge, `the project ends inside the row, ${JSON.stringify(seen)}`)
+    await page.evaluate(() => { document.documentElement.style.fontSize = '32px' })
+    const lines = await page.evaluate(() => [...document.querySelectorAll('#board .r-title, #board .r-meta, #needs .c-age')].map(node => {
+      const { fontSize, lineHeight } = getComputedStyle(node)
+      return { part: node.className, font: parseFloat(fontSize), line: parseFloat(lineHeight) }
+    }))
+    assert.ok(lines.length > 10 && lines.some(one => one.part === 'c-age'))
+    for (const one of lines) assert.ok(one.font >= 26 && one.line >= one.font * 1.3, `the line is higher than its letters, ${JSON.stringify(one)}`)
+    await context.close()
+  } finally { await browser.close() }
+})
+
+test('the bar, the count, the CLI / App mark and the mark of an answer that waits or is pasted are the first line of what opens (#2722)', { timeout: 60_000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
     for (const width of [1280, 1600]) {

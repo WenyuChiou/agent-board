@@ -3565,11 +3565,12 @@ Synthetic answer` })
 // The page a board script serves, its address record, whether its process still runs, and `end`, which a test calls last.
 // The page runs in the folder of progress.md, and on Windows a process that signal 0 already calls ended may hold that
 // folder for a moment more, so a home removed right then fails its test (#1827). endWaiter tells the end only after that.
+// The page is told this test's process, so a run killed before `end` leaves no page behind (#2474).
 const servePage = async (f, board, env) => {
   const waiter = endWaiter()
   let pid
   try {
-    const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+    const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env: { ...env, AGENT_BOARD_TEST_PID: String(process.pid) }, encoding: 'utf8', windowsHide: true, timeout: 20000 })
     assert.equal(started.status, 0, started.stderr + started.stdout)
     const folder = join(f.home, '.cache', 'agent-board')
     const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
@@ -3805,7 +3806,7 @@ const afterScriptLoads = home => {
 }
 
 // The page prints its address once it has written its record, and exits at once when it does not start: whichever comes
-// first settles the start.
+// first settles the start. The end is read at `close`: `exit` can come before the last of the output has been read (#2474).
 const pageStart = (f, script, env) => {
   const page = spawn(process.execPath, ['--import', afterScriptLoads(f.home), script, '--progress-file', f.progress, '--serve-child'], { cwd: f.home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
   let out = ''
@@ -3817,7 +3818,7 @@ const pageStart = (f, script, env) => {
       const url = /http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+/.exec(out)?.[0]
       if (url !== undefined) done({ url })
     })
-    page.once('exit', code => done({ code, out, err }))
+    page.once('close', code => done({ code, out, err }))
   })
   return { page, settled }
 }
