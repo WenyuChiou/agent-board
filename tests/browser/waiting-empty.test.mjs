@@ -58,11 +58,6 @@ test('the default page scopes empty Waiting wording and preserves older-question
           const empty = page.locator('#needs .empty').first()
           await empty.waitFor({ state: 'visible' })
           assert.ok((await empty.innerText()).includes(expected), lang)
-          const agent = page.locator('[data-agent="codex"]:visible').first()
-          await agent.click()
-          assert.ok((await empty.innerText()).includes(s.pgNoQuestions('Codex')))
-          await agent.click()
-          assert.ok((await empty.innerText()).includes(expected))
           const older = page.locator('#needs .older-line')
           await older.waitFor({ state: 'visible' })
           assert.match(await older.innerText(), /1/)
@@ -319,7 +314,7 @@ test('opened Needs you cards show every choice and send the same answer as the r
   })
 })
 
-test('each agent row in the sidebar carries the agent name as a tooltip and accessible name at 1280 px in all three languages (#2454)', { timeout: 60_000 }, async () => {
+test('each running row names its agent at 1280 px in all three languages (#2454)', { timeout: 60_000 }, async () => {
   const agents = [['codex', 'Codex'], ['antigravity', 'Antigravity'], ['opencode', 'OpenCode'], ['claude', 'Claude Code'], ['cursor', 'Cursor']]
   const source = ['## Synthetic rainfall forecast and validation', ...agents.map(([agent], index) => [
     `<!-- auto session=abcd123${index} agent=${agent} state=working updated=2026-10-30T11:59:00Z -->`,
@@ -343,18 +338,13 @@ test('each agent row in the sidebar carries the agent name as a tooltip and acce
         })
         await page.setViewportSize({ width: 1280, height: 800 })
         await page.goto('https://agent-board.example.test/?t=synthetic')
-        await page.locator('#side-agents .s-agent').first().waitFor()
-        const rows = await page.locator('#side-agents .s-agent').evaluateAll(nodes => nodes.map(node => ({
-          id: node.getAttribute('data-agent'), title: node.getAttribute('title') ?? '', label: node.getAttribute('aria-label') ?? '', text: node.textContent ?? '',
-        })))
-        for (const [id, name] of agents) {
-          const row = rows.find(one => one.id === id)
-          if (!row || !row.title.startsWith(name) || !row.label.startsWith(name) || !row.text.includes(name)) missing.push({ lang, id, name, row })
-        }
+        await page.locator('#working-now li.row').first().waitFor()
+        const rows = await page.locator('#working-now li.row .r-ai').allInnerTexts()
+        for (const [id, name] of agents) if (!rows.includes(name)) missing.push({ lang, id, name, rows })
       } finally { await page.close() }
     }
   } finally { await browser.close() }
-  assert.deepEqual(missing, [], 'every agent row names its agent in its tooltip and its accessible name')
+  assert.deepEqual(missing, [], 'every running row names its agent')
 })
 
 test('a pick on a copy-only Needs you card shows a labeled Copy choice step, and the question wraps to two lines before it cuts (#2564)', { timeout: 90_000 }, async () => {

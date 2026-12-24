@@ -108,7 +108,7 @@ const varsUsed = value => [...value.matchAll(/var\(\s*--([\w-]+)/g)].map(match =
 
 const NAMED_COLOURS = new Set(`aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen`.split(' '))
 const bareValue = value => value.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'/g, '')
-const textSize = /^var\(--text-(?:2xs|xs|sm|lg)\)$/
+const textSize = /^var\(--text-(?:2xs|xs|sm|lg|field)\)$/
 const fontFamily = /^var\(--font-(?:sans|mono)\)$/
 const fontShorthand = /^(?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|\d{3})\s+)*var\(--text-(?:2xs|xs|sm|lg)\)(?:\s*\/\s*(?:normal|[\d.]+|var\(--[\w-]+\)))?\s+var\(--font-(?:sans|mono)\)$/
 const isMobile = rule => rule.ancestors.some(ancestor => /@media\s*\([^)]*max-width\s*:\s*(?:600|640|760)px\s*\)/.test(ancestor))
@@ -119,7 +119,7 @@ const surfaceAllowed = selector => /(?:^|\s)(?:textarea|input|select)(?=$|[:[\s]
 
 test('the page uses only colour, size, radius, spacing and motion tokens from page-look', () => {
   const expected = {
-    text: { 'text-2xs': 'max(12px,.75rem)', 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-lg': 'max(18px,1.125rem)' },
+    text: { 'text-2xs': 'max(12px,.75rem)', 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-lg': 'max(18px,1.125rem)', 'text-field': 'max(16px,1rem)' },
     radius: { 'radius-s': '6px', 'radius-m': '10px', 'radius-round': '999px' },
     dur: { 'dur-fast': '120ms', 'dur-base': '200ms', 'dur-layout': '260ms', 'dur-glow': '1.6s', 'dur-dots': '1.2s', 'dur-theme': '.28s' },
     ease: { 'ease-out': 'cubic-bezier(.2,0,0,1)', 'ease-in': 'cubic-bezier(.4,0,1,1)' },
@@ -149,7 +149,7 @@ test('the page uses only colour, size, radius, spacing and motion tokens from pa
       assert.deepEqual(rule.ancestors, tokenRules[index].ancestors, `${name}: automatic dark tokens stay inside their media query`)
       assert.deepEqual(rule.declarations.filter(item => item.property !== '--head-h'), tokenRules[index].declarations.filter(item => item.property !== '--head-h'), `${name}: token definitions match pageTokens`)
     }
-    assert.equal(valuesOf(roots[0])['head-h'], '56px', `${name}: the header fallback height remains defined`)
+    assert.equal(valuesOf(roots[0])['head-h'], '52px', `${name}: the header fallback height remains defined`)
     for (const rule of rules.filter(rule => !isTokenRule(rule))) {
       for (const { property, value } of rule.declarations) {
         const where = `${name}: ${rule.selector} { ${property}:${value} }`
@@ -265,21 +265,7 @@ test('every text colour passes 4.5:1 and every mark colour 3:1 on its surface in
       assert.equal(declared(rules, '.s-running', 'color'), 'var(--alive)', `${name}: a running step is the alive green`)
       assert.equal(declared(rules, '.s-blocked', 'color'), 'var(--alert)', `${name}: a blocked step is the alert red`)
     }
-    assert.equal(declared(rules, '.badge', 'background'), 'var(--inset)', `${name}: the badge is a neutral count`)
-    assert.equal(declared(rules, '.badge', 'color'), 'var(--ink)', `${name}: the badge numerals are ink`)
-    assert.equal(declared(rules, '.badge:not(.bad)::before', 'background'), 'var(--waiting)', `${name}: an amber dot says it waits for the person`)
-    assert.equal(declared(rules, '.badge.bad', 'background'), 'var(--alert)', `${name}: the "!" badge is the alert colour`)
-    assert.equal(declared(rules, '.badge.bad', 'color'), 'var(--on-accent)', `${name}: the "!" badge numerals use on-accent`)
-    assert.equal(declared(rules, '.badge', 'border'), '2px solid var(--ground)', `${name}: the badge has the 2px ground ring`)
-    assert.ok(!rules.some(rule => /data-presence[^,]*\.ag(?!::)/.test(rule.selector)), `${name}: no state repaints an agent's icon`)
-    assert.equal(declared(rules, '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', 'border-color'), 'var(--alive)', `${name}: an open agent's mark is a green ring`)
-    assert.equal(declared(rules, '.chip[data-presence="offline"]::after', 'background'), 'var(--muted)', `${name}: a closed agent's mark is a grey square`)
-    assert.ok(declared(rules, '.chip[data-presence="notseen"]::after', 'background')?.includes('8px 2px'), `${name}: a quiet agent's mark is a grey dash`)
-    assert.equal(declared(rules, '.chip.working::after', 'background'), 'var(--alive)', `${name}: a working agent's mark is a green dot`)
-    assert.ok(!rules.some(rule => rule.selector.includes('.chip') && rule.declarations.some(item => item.property === 'opacity')), `${name}: no icon is dimmed with opacity`)
     assert.equal(declared(rules, '.pulse-bar .p-need::before', 'background'), 'var(--waiting)', `${name}: the strip marks what waits with an amber dot`)
-    assert.equal(declared(rules, '.side .badge', 'color'), 'var(--ink)', `${name}: the sidebar waiting count is neutral`)
-    assert.equal(declared(rules, '.side .badge.bad', 'color'), 'var(--on-accent)', `${name}: sidebar alert badge uses on-accent`)
   }
 })
 
@@ -361,39 +347,35 @@ const withoutTemplates = html => html.replace(/<template\b[\s\S]*?<\/template>/g
 const logosOf = html => [...withoutTemplates(html).matchAll(/<svg\b(?=[^>]*\bclass="ab-(?:logo|icon)\b)[^>]*>[\s\S]*?<\/svg>/g)].map(match => match[0])
 const isLogoRule = rule => /^\.ab-(?:logo|icon)(?=$|[\s.:])/.test(rule.selector)
 
-test('the sidebar, the rail and the narrow header carry the Corner Light logo, scoped and in the page’s theme', () => {
+test('the top bar carries the Corner Light logo, scoped and in the page’s theme', () => {
   assert.equal(boardPath, BOARD_PATH, 'the board is the Corner Light outline')
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
     const { html } = renders(lang)[0]
     const s = STRINGS[lang]
     const logos = logosOf(html)
-    assert.equal(logos.length, 3, lang + ': the name in the sidebar, the icon for the rail and the name in the narrow header')
-    const [name, rail, narrow] = logos
-    for (const [where, svg] of [['the sidebar', name], ['the narrow header', narrow]]) {
-      assert.match(svg, /^<svg class="ab-logo is-idle" width="108" height="18" viewBox="-3 -103 830\.63 135\.66" role="img" aria-label="Agent Board">/, lang + ': ' + where + ' shows the designed name as one labelled picture, idle to begin with')
-      assert.ok(svg.includes('<title>' + s.serveLiveHint + '</title>'), lang + ': the live hint is the name’s tooltip in ' + where)
-    }
-    assert.match(rail, /^<svg class="ab-icon is-idle" width="28" height="28" viewBox="0 0 64 64" role="img" aria-label="Agent Board">/, lang + ': the rail icon')
-    assert.ok(html.includes('<h1>' + narrow + '</h1>'), lang + ': the narrow header’s heading is the designed name, not typed text')
-    assert.doesNotMatch(html, /<h1>Agent Board<\/h1>/, lang + ': no typed name is left in the narrow header')
+    assert.equal(logos.length, 1, lang + ': the icon in the top bar is the one picture on the page')
+    const [bar] = logos
+    assert.match(bar, /^<svg class="ab-icon is-idle" width="24" height="24" viewBox="0 0 64 64" role="img" aria-label="Agent Board">/, lang + ': the top bar icon, idle to begin with')
+    assert.ok(bar.includes('<title>' + s.serveLiveHint + '</title>'), lang + ': the live hint is the icon’s tooltip')
+    assert.ok(html.includes('<h1 class="brand">' + bar + '</h1>'), lang + ': the top bar’s heading is the board’s icon, not typed text')
+    assert.doesNotMatch(html, /<h1>Agent Board<\/h1>/, lang + ': no typed name is left in the top bar')
     for (const svg of logos) {
       assert.ok(Buffer.byteLength(svg) < 8192, lang + ': each inline picture stays under 8 KB')
       assert.doesNotMatch(svg, /<style|xmlns|<image|<text|font/i, lang + ': paths and circles only; the page’s stylesheet carries the motion')
     }
-    for (const svg of [rail]) assert.ok(svg.includes('d="' + BOARD_PATH + '"') && svg.includes('<circle class="ab-dot" cx="44" cy="20" r="12"/>'), lang + ': the icon is the board with its light')
+    for (const svg of [bar]) assert.ok(svg.includes('d="' + BOARD_PATH + '"') && svg.includes('<circle class="ab-dot" cx="44" cy="20" r="12"/>'), lang + ': the icon is the board with its light')
     assert.doesNotMatch(html, /class="live"|class="b-name"|lg-mark|class="mark"/, lang + ': the live pill, the typed name and the old mark are gone')
     const template = /<template id="fresh-mark">(<svg[^>]*>)/.exec(html)?.[1] ?? ''
     assert.match(template, /class="ab-icon is-idle is-arriving"[^>]*width="44"|width="44"[^>]*class="ab-icon is-idle is-arriving"|class="ab-icon is-idle is-arriving" width="44"/, lang + ': the first run’s 44 px mark waits in a template')
     const rules = styleRules(html)
     const logoRules = rules.filter(isLogoRule)
-    assert.ok(logoRules.length > 20, lang + ': the logo’s rules are in the page’s stylesheet')
+    assert.ok(logoRules.length > 10, lang + ': the logo’s rules are in the page’s stylesheet')
     const keyframes = [...html.matchAll(/@keyframes ([\w-]+)/g)].map(match => match[1]).filter(keyName => keyName.startsWith('ab-'))
-    assert.ok(keyframes.length >= 10 && keyframes.every(keyName => /^ab-[li]-/.test(keyName)), lang + ': the keyframes are named ab-l-* and ab-i-*')
+    assert.ok(keyframes.length >= 5 && keyframes.every(keyName => /^ab-i-/.test(keyName)), lang + ': the keyframes are named ab-i-*')
     for (const state of ['is-working', 'is-waiting', 'is-offline']) {
-      assert.ok(logoRules.some(rule => rule.selector.includes('.ab-logo.' + state)), lang + ': the name has a ' + state + ' look')
       assert.ok(logoRules.some(rule => rule.selector.includes('.ab-icon.' + state)), lang + ': the icon has a ' + state + ' look')
     }
-    for (const owner of ['.ab-logo', '.ab-icon']) {
+    for (const owner of ['.ab-icon']) {
       assert.ok(rules.some(rule => rule.selector === owner + ' *' && rule.ancestors.some(ancestor => ancestor.includes('prefers-reduced-motion:reduce')) && rule.declarations.some(item => item.property === 'animation' && item.value.startsWith('none'))), lang + ': reduced motion stops ' + owner)
     }
     assert.doesNotMatch(html, PRIVACY, lang + ': the full output satisfies the privacy contract')
@@ -591,7 +573,7 @@ test('no text inside an item is over 14 px', () => {
   const rules = styleRules(html)
   const pxFloor = value => Number(/^max\((\d+)px/.exec(String(value ?? ''))?.[1] ?? NaN)
   const tokenPx = Object.fromEntries(
-    ['text-2xs', 'text-xs', 'text-sm', 'text-lg'].map(name => [name, pxFloor(light[name])]),
+    ['text-2xs', 'text-xs', 'text-sm', 'text-lg', 'text-field'].map(name => [name, pxFloor(light[name])]),
   )
   const resolveFontPx = value => {
     const match = /var\(--(text-(?:2xs|xs|sm|lg))\)/.exec(String(value ?? ''))
@@ -654,7 +636,6 @@ test('waiting-on-others task folds under Needs you without duplicating in Other 
   assert.equal(waitFold.inert, true, 'wait-only fold starts inert')
   const others = othersSection(enDom)
   assert.ok(!others || !others.visibleText.includes('Review downstream feedback'), 'wait-only task does not render a duplicate row in Other work')
-  assert.ok(enDom.node('side-projects').textContent.includes('wait-only-repo'), 'solo wait-only project stays in sidebar')
 
   waitToggle.click()
   assert.equal(waitToggle.getAttribute('aria-expanded'), 'true')
@@ -726,8 +707,6 @@ test('row-backed wait task folds into Waiting on others without duplicating in O
   assert.ok(!working || !working.visibleText.includes('Ship API endpoint'), 'row-backed wait task must not duplicate in Working')
   const others = sectionBy(dom, 'others')
   assert.ok(!others || (!others.visibleText.includes('Ship API endpoint') && !others.visibleText.includes('Manual review wait')), 'row-backed wait tasks must not duplicate in Other work')
-  assert.ok(dom.node('side-projects').textContent.includes('wait-row-repo'), 'row-backed wait project stays in sidebar')
-  assert.ok(dom.node('side-projects').textContent.includes('manual-wait-repo'), 'manual row-backed wait project stays in sidebar')
 })
 
 test('parseProgress -> buildView -> serveModel orders cards by updated= age, puts AI before manual, and folds reminder/older into Earlier', async () => {
@@ -839,7 +818,7 @@ test('Redesign 2 pale washi & Yamabuki palette tokens keep terminal LIGHT/DARK u
   assert.equal(PAGE_DARK['surf-app-bg'], '#182930')
 })
 
-test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges, and keeps vendor names in [AI] filter checklist', async () => {
+test('Redesign 2 uses icon-only AI identity and distinct CLI/App .surf-pill badges', async () => {
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const updated = new Date(now - 2 * 60_000).toISOString()
   const md = [
@@ -870,15 +849,9 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   const html = servePage(s, 'n')
   const rules = styleRules(html)
   const ruleFor = sel => rules.find(r => r.selector === sel)
-  assert.ok(ruleFor('.s-agent .s-txt')?.declarations.some(d => d.property === 'clip-path' && d.value === 'inset(50%)'))
-  assert.ok(ruleFor('.chip .c-name')?.declarations.some(d => d.property === 'clip-path' && d.value === 'inset(50%)'))
-  assert.ok(!rules.some(r => r.selector === '.chip[aria-pressed="true"] .c-name'))
-  assert.ok(ruleFor('.shell[data-rail="1"] .s-agent .surf-wrap')?.declarations.some(d => d.property === 'display' && d.value === 'none'))
-  assert.ok(ruleFor('.side .badge')?.declarations.some(d => d.property === 'margin-left' && d.value === 'auto'))
   assert.ok(ruleFor('.r-meta>span+span::before'), 'the parts of line 2 are separated by a middle dot')
   assert.ok(ruleFor('.surf-cli')?.declarations.some(d => d.property === 'background' && d.value === 'var(--surf-cli-bg)'))
   assert.ok(ruleFor('.surf-app')?.declarations.some(d => d.property === 'background' && d.value === 'var(--surf-app-bg)'))
-  assert.ok(ruleFor('.surf-pill.surf-icon'), 'has compact icon-only pill rule for #chips')
   assert.match(html, /<template id="surf-cli-icon">/)
   assert.match(html, /<template id="surf-app-icon">/)
 
@@ -886,23 +859,7 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const hasClass = (node, name) => String(node.className ?? '').split(' ').includes(name)
 
-  // #side-agents renders full CLI/App .surf-pill badges while keeping vendor names and surface labels in aria-label/title.
-  const sideCodex = dom.node('side-agents').childNodes.find(n => n.getAttribute?.('data-agent') === 'codex')
-  const sideAntig = dom.node('side-agents').childNodes.find(n => n.getAttribute?.('data-agent') === 'antigravity')
-  assert.ok(sideCodex.getAttribute('aria-label').includes('Codex · CLI'))
-  assert.ok(sideAntig.getAttribute('aria-label').includes('Antigravity · App'))
-  assert.ok(walk(sideCodex).some(n => hasClass(n, 'surf-cli') && !hasClass(n, 'surf-icon') && n.textContent.includes('CLI')))
-  assert.ok(walk(sideAntig).some(n => hasClass(n, 'surf-app') && !hasClass(n, 'surf-icon') && n.textContent.includes('App')))
-
-  // #chips renders compact icon-only .surf-icon pills and exposes surface labels in aria-label.
-  const chipCodex = dom.node('chips').childNodes.find(n => n.getAttribute?.('data-agent') === 'codex')
-  const chipAntig = dom.node('chips').childNodes.find(n => n.getAttribute?.('data-agent') === 'antigravity')
-  assert.ok(chipCodex.getAttribute('aria-label').includes('Codex · CLI'))
-  assert.ok(chipAntig.getAttribute('aria-label').includes('Antigravity · App'))
-  assert.ok(walk(chipCodex).some(n => hasClass(n, 'surf-cli') && hasClass(n, 'surf-icon') && n.textContent.trim() === ''))
-  assert.ok(walk(chipAntig).some(n => hasClass(n, 'surf-app') && hasClass(n, 'surf-icon') && n.textContent.trim() === ''))
-
-  // Multi-surface agent (both CLI and App sessions at once) renders both badges and includes both surfaces in aria-label.
+  // Multi-surface agent (both CLI and App sessions at once) shows both badges.
   const multiMd = [
     '## cli-repo',
     `<!-- auto session=cc200001 agent=codex state=waiting updated=${updated} -->`,
@@ -934,17 +891,9 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
     for (const [isLan, messaging] of [[false, rawMessaging], [true, redacted]]) {
       const multiModel = serveModel(multiView, [], words, new Set(), isLan, messaging, false, group)
       const multiDom = await pageDom(servePage(words, 'n', isLan), multiModel)
-      const multiSide = multiDom.node('side-agents').childNodes.find(n => n.getAttribute?.('data-agent') === 'codex')
-      const multiChip = multiDom.node('chips').childNodes.find(n => n.getAttribute?.('data-agent') === 'codex')
-      const expectSurf = `${words.pgInterfaceCli} · ${words.pgInterfaceApp}`
-      assert.ok(multiSide.getAttribute('aria-label').includes(expectSurf), `${locale} lan=${isLan} side aria-label: ${multiSide.getAttribute('aria-label')}`)
-      assert.ok(multiSide.getAttribute('title').includes(expectSurf), `${locale} lan=${isLan} side title: ${multiSide.getAttribute('title')}`)
-      assert.ok(multiChip.getAttribute('aria-label').includes(expectSurf), `${locale} lan=${isLan} chip aria-label: ${multiChip.getAttribute('aria-label')}`)
-      assert.ok(multiChip.getAttribute('title').includes(expectSurf), `${locale} lan=${isLan} chip title: ${multiChip.getAttribute('title')}`)
-      assert.ok(walk(multiSide).some(n => hasClass(n, 'surf-cli') && !hasClass(n, 'surf-icon')))
-      assert.ok(walk(multiSide).some(n => hasClass(n, 'surf-app') && !hasClass(n, 'surf-icon')))
-      assert.ok(walk(multiChip).some(n => hasClass(n, 'surf-cli') && hasClass(n, 'surf-icon')))
-      assert.ok(walk(multiChip).some(n => hasClass(n, 'surf-app') && hasClass(n, 'surf-icon')))
+      const badges = walk(multiDom.node('board')).filter(n => hasClass(n, 'surf-pill'))
+      assert.ok(badges.some(n => hasClass(n, 'surf-cli') && n.textContent.includes(words.pgInterfaceCli)), `${locale} lan=${isLan}: the CLI badge`)
+      assert.ok(badges.some(n => hasClass(n, 'surf-app') && n.textContent.includes(words.pgInterfaceApp)), `${locale} lan=${isLan}: the App badge`)
     }
   }
 
@@ -964,13 +913,9 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   assert.ok(walk(hidNode).some(n => hasClass(n, 'ag') && n.getAttribute('title') === 'Codex'))
   assert.ok(!walk(hidNode).find(n => hasClass(n, 'c-meta')).textContent.includes('Codex'))
 
-  // [AI ▾] filter checklist retains vendor names.
-  const aiGroup = walk(dom.node('filter-bar')).find(n => n.getAttribute?.('data-filter-kind') === 'agent')
-  const aiLabels = walk(aiGroup).filter(n => hasClass(n, 'f-opt-lbl')).map(n => n.textContent)
-  assert.ok(aiLabels.includes('Codex') && aiLabels.includes('Antigravity'))
 })
 
-test('narrow cockpit HUD promotes live working steps, toggles idle filters, and keeps finished work folded', async () => {
+test('narrow cockpit HUD promotes live working steps and keeps finished work folded', async () => {
   const s = STRINGS.en
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const freshIso = new Date(now - 2 * 60_000).toISOString()
@@ -1004,7 +949,7 @@ test('narrow cockpit HUD promotes live working steps, toggles idle filters, and 
   const model = serveModel(view, [], s, new Set(), false, undefined, false, group)
   const html = servePage(s, 'n')
 
-  // Test live step order, stale heartbeat class, HUD filter toggle, and live Done shelf auto-open.
+  // Test live step order, stale heartbeat class and live Done shelf auto-open.
   const dom = await pageDom(html, model)
   const workingChildren = dom.node('working-now').querySelectorAll('li.row')
   const evalRow = workingChildren.find(li => li.textContent.includes('Evaluate 4 retrieval methods'))
@@ -1020,21 +965,6 @@ test('narrow cockpit HUD promotes live working steps, toggles idle filters, and 
   assert.ok(staleRow, 'quiet working row renders')
   const staleRight = walk(staleRow).find(n => hasClass(n, 'r-right'))
   assert.ok(hasClass(staleRight, 't-stale'), `expected t-stale on quiet working row, got ${staleRight?.className}`)
-
-  // Idle filter bar starts collapsed behind #hud-filter-btn and expands on click or active filter.
-  const bar = dom.node('filter-bar')
-  const btn = dom.node('hud-filter-btn')
-  assert.equal(bar.getAttribute('data-hud-idle'), '1')
-  assert.equal(btn.getAttribute('aria-expanded'), 'false')
-  assert.equal(btn.getAttribute('data-active'), '0')
-  btn.click()
-  assert.equal(bar.getAttribute('data-hud-idle'), '0')
-  assert.equal(btn.getAttribute('aria-expanded'), 'true')
-  btn.click()
-  assert.equal(bar.getAttribute('data-hud-idle'), '1')
-  const aiChip = walk(bar).find(n => n.tag === 'button' && hasClass(n, 'f-chip'))
-  aiChip.click()
-  assert.equal(bar.getAttribute('data-hud-idle'), '0')
 
   // Done shelf starts closed and stays closed when a working AI finishes live (#2722).
   const doneShelf = () => walk(dom.node('board')).find(n => hasClass(n, 'shelf') && walk(n).some(c => c.textContent === s.pgDone))
@@ -1063,10 +993,6 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
   assert.equal(ruleFor('#board')?.declarations.find(d => d.property === 'gap')?.value, '0')
   assert.ok(ruleFor('#board>:not(.gone)~:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
   assert.equal(ruleFor('.sec>.fx.gone,.sheet>.fx.gone')?.declarations.find(d => d.property === 'display')?.value, 'none')
-  assert.equal(ruleFor('.side .pfoot .set-row')?.declarations.find(d => d.property === 'margin-left')?.value, 'auto')
-  assert.ok(!ruleFor('.side .pfoot .set-row')?.declarations.some(d => d.property === 'flex-basis'), 'sidebar footer keeps single-row layout')
-
-  assert.match(html, /<button[^>]*class="icon-btn drawer-btn"[^>]*id="drawer-btn"/)
   assert.match(html, new RegExp(`<button[^>]*id="settings-toggle"[^>]*title="${s.settingsTitle}"`))
   for (const id of ['copy-icon', 'rail-peek-icon', 'archive-icon']) {
     assert.match(html, new RegExp(`<template id="${id}"><svg[^>]*>`))
@@ -1360,10 +1286,10 @@ test('no row shows a Copy-only pill', async () => {
   assert.doesNotMatch(board.textContent, /Copy[ -]only|僅複製|仅复制/i)
 })
 
-test('the list explains an empty search or filter and lets the person clear it', async () => {
+test('the list explains an empty search and lets the person clear it', async () => {
   const { dom, s } = await quietBoard()
   const board = dom.node('board')
-  const search = dom.node('side-search')
+  const search = dom.node('search')
   const query = 'synthetic no match'
   const expectEmpty = message => {
     const empty = byClass(board, 'empty').find(node => !node.parentNode.parentNode.inert && node.visibleText.includes(message))
@@ -1378,10 +1304,6 @@ test('the list explains an empty search or filter and lets the person clear it',
   expectEmpty(s.pgSearchEmpty(query))
   assert.equal(search.value, '')
 
-  const app = byClass(dom.node('filter-bar'), 'f-opt').find(node => byClass(node, 'f-opt-lbl')[0]?.textContent === s.pgInterfaceApp)
-  app.click()
-  expectEmpty(s.pgNoOthersFor(s.pgInterfaceApp))
-  assert.equal(app.getAttribute('aria-checked'), 'false')
 })
 
 test('a closed fold draws no rows', async () => {
@@ -1512,13 +1434,14 @@ test('no heading on the page has a clip-path or a filled background', async () =
   }
 })
 
-test('the page uses font sizes 12, 13, 14 and 18 only', () => {
+// 16 is the search field's words under a finger: a phone zooms into a field whose words are smaller (#2722).
+test('the page uses font sizes 12, 13, 14, 16 and 18 only', () => {
   const tokens = tokenRules.flatMap(rule => rule.declarations).filter(item => item.property.startsWith('--text-'))
-  assert.deepEqual([...new Set(tokens.map(item => floorPx(item.value)))].sort((a, b) => a - b), [12, 13, 14, 18])
+  assert.deepEqual([...new Set(tokens.map(item => floorPx(item.value)))].sort((a, b) => a - b), [12, 13, 14, 16, 18])
   for (const rule of styleRules(servePage(STRINGS.en, 'n')).filter(one => !isTokenRule(one))) {
     for (const { property, value } of rule.declarations) {
       if (property !== 'font-size' && property !== 'font') continue
-      assert.ok(value === 'inherit' || [12, 13, 14, 18].includes(sizeOf(value)), `${rule.selector} { ${property}:${value} }`)
+      assert.ok(value === 'inherit' || [12, 13, 14, 16, 18].includes(sizeOf(value)), `${rule.selector} { ${property}:${value} }`)
     }
   }
 })
@@ -1585,13 +1508,12 @@ test('pressing the strip grey count shows the stopped rows it counts', async () 
 })
 
 // The folded row's layout (#2722), read from the boxes a headless browser draws for one synthetic board
-// (tests/kit/row-board.mjs): fourteen rows at 1280 px, at 800 px with the sidebar shown and folded, and at 480 px.
+// (tests/kit/row-board.mjs): fourteen rows at 1280 px, at 800 px and at 480 px.
 // One load serves them all. With no browser these skip on a computer and fail in CI, so none is read as a pass.
 const noBrowser = !browserPath() && !process.env.CI ? 'no Chromium browser on this computer' : false
 let drawnRows
 const rowViews = () => drawnRows ??= measurePage({ text: rowBoard, requests: 1, width: 1280, views: ROW_VIEWS }).then(({ views }) => {
   for (const [load, view] of Object.entries(views)) assert.deepEqual(view.rows.map(row => [row.name, row.isOpen]).sort(), ROW_NAMES.map(name => [name, false]).sort(), `${load}: every row is drawn, folded`)
-  assert.deepEqual([views.side.isRail, views.rail.isRail], [false, true], 'one 800 px load shows the sidebar and one folds it')
   return views
 })
 const isInside = (box, outer) => box !== null && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5
@@ -1646,7 +1568,7 @@ const READ_OPEN = `(() => {
   })
 })()`
 test('an open row with sixty-four cancelled steps keeps its bar inside the row and its step in full', { skip: noBrowser }, async () => {
-  const loads = [['wide', 1280], ['side', 800], ['phone', 480]]
+  const loads = [['wide', 1280], ['mid', 800], ['phone', 480]]
   const { views } = await measurePage({ text: rowBoard, requests: 1, width: 1280, views: loads.map(([name, width]) => ({ name, width, read: READ_OPEN })) })
   for (const [load] of loads) {
     assert.equal(views[load].length, 2, `${load}: both rows with 64 cancelled steps are drawn`)
