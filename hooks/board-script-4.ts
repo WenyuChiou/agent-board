@@ -8871,7 +8871,7 @@ export const LINES = [
 "  const warnings = [...tail === null ? [] : [s.progressIncomplete(tail.tasks)], ...doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [], ...droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some((one) => one.isMore))] : []];",
 "  const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now));",
 "  const details = storageDetails(finished, s);",
-"  const health = [...lostLines(path, lostRead, now, s), ...progressHealthCache.lines];",
+"  const health = [...lostLines(() => read(restoredPath(path)), lostRead, now, s), ...progressHealthCache.lines];",
 "  const droppedAt = Date.now();",
 "  if (droppedLogCache === null || droppedAt < droppedLogCache.at || droppedAt - droppedLogCache.at >= 60000) {",
 "    droppedLogCache = { at: droppedAt, text: read(join31(dirname18(path), \"progress-inbox\", \"dropped.log\")) };",

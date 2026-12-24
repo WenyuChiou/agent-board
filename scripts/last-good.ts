@@ -107,11 +107,12 @@ export const noteRestored = (progress: string, mended: MendedBoard, now: number)
 // The person is told for a day: what a restore could not know (a task kept by hand and changed since the copy) shows only
 // when somebody looks for it. A board that is damaged now is said to be so from the read itself (`lost`), before any write.
 const TOLD_MS = 24 * 60 * 60_000
-export const lostLines = (progress: string, lost: MendedBoard | null, now: number, s: Strings): string[] => {
+// `note` reads the file at restoredPath: the page server's poll keeps its text until the folder changes (#254).
+export const lostLines = (note: () => string, lost: MendedBoard | null, now: number, s: Strings): string[] => {
   let copyAt = lost?.copyAt
   if (copyAt === undefined) {
     try {
-      const said = JSON.parse(readFileSync(restoredPath(progress), 'utf8')) as { version?: unknown; at?: unknown; copyAt?: unknown }
+      const said = JSON.parse(note()) as { version?: unknown; at?: unknown; copyAt?: unknown }
       const age = now - Date.parse(String(said.at))
       if (said.version !== 1 || !(age >= 0 && age < TOLD_MS)) return []
       copyAt = said.copyAt === null ? null : String(said.copyAt)
