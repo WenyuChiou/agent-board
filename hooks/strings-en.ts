@@ -886,7 +886,19 @@ export const EN: Strings = {
   reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
     ? `The report could not be saved (${reason}): another program is saving, or one that just ended left its lock. Try again in 30 seconds; if it still fails, run agent-board doctor.`
     : `The report could not be saved (${reason}); check the progress file and retry.`,
-  reporterInvalidStep: (step: string): string => `Cannot read the step "${step}". Write it as "- [ ] step".`,
+  reporterInvalidStep: (step: string): string => `Cannot read the step "${step}". Write it as "- [ ] step", up to 500 characters.`,
+  reporterBadInput: (reason: string): string => {
+    switch (reason) {
+      case 'INVALID_JSON':
+      case 'INVALID_JSON_OBJECT': return 'The report must be JSON with a title, a state and steps; nothing was changed.'
+      case 'INVALID_STATE': return 'The report\'s state must be "working", "waiting", "done" or "ended"; nothing was changed.'
+      case 'INVALID_STEPS': return 'The report needs a list of steps, each written as "- [ ] step"; nothing was changed.'
+      case 'UNFINISHED_STEPS': return 'A report with the state "done" can only have steps marked [x] or [-]; nothing was changed.'
+      case 'INVALID_TEXT': return 'The report\'s title and project must be text of 1 to 500 characters; nothing was changed.'
+      case 'UNSUPPORTED_AGENT': return 'The name after --agent is not an AI the board knows; nothing was changed.'
+      default: return ''
+    }
+  },
   reporterLockDenied: 'Can\'t create files next to progress.md (permission denied); check the folder permissions and retry.',
   reportKept: 'The board cannot be written from here, so the report is kept in this conversation\'s output and reaches the board at the conversation\'s next step. Nothing to do.',
   tailRepairFailed: 'The incomplete end could not be safely repaired; nothing changed. Check the progress file before retrying.',

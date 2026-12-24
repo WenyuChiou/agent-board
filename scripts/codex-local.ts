@@ -1239,7 +1239,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const hookDeadline = isRecovery ? Math.min(Date.now() + 1800, suppliedDeadline) : suppliedDeadline
     const checkDeadline = (): void => { if (Date.now() >= hookDeadline) throw new Error('HOOK_TIMEOUT') }
     checkDeadline()
-    const raw: Json = isRecovery ? {} : planInput ?? await input()
+    // A report that is not JSON says so (#1274); a damaged session record read later keeps the words of a failed save.
+    const raw: Json = isRecovery ? {} : planInput ?? await input().catch((error: unknown) => { throw mode === '--codex-report' && error instanceof SyntaxError ? new Error('INVALID_JSON') : error })
     checkDeadline()
     type Pending = {
       version: number; progress: string; mode: string; agent: LocalAgent; session: string; now: string; at?: number

@@ -925,7 +925,19 @@ export const ZH_TW = {
   reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
     ? `進度回報未能儲存（${reason}）：另一個程式正在存檔，或剛結束的程式留下了鎖。請 30 秒後再試；如果還是失敗，請執行 agent-board doctor。`
     : `進度回報未能儲存（${reason}），請檢查進度檔後再試。`,
-  reporterInvalidStep: (step: string): string => `無法讀取步驟「${step}」，請寫成「- [ ] 步驟」這種格式。`,
+  reporterInvalidStep: (step: string): string => `無法讀取步驟「${step}」，請寫成「- [ ] 步驟」這種格式，最多 500 個字元。`,
+  reporterBadInput: (reason: string): string => {
+    switch (reason) {
+      case 'INVALID_JSON':
+      case 'INVALID_JSON_OBJECT': return '回報必須是 JSON，內含 title、state 和 steps；這次沒有改動任何內容。'
+      case 'INVALID_STATE': return '回報的 state 必須是 working、waiting、done 或 ended；這次沒有改動任何內容。'
+      case 'INVALID_STEPS': return '回報需要一份 steps 清單，每一步寫成「- [ ] 步驟」；這次沒有改動任何內容。'
+      case 'UNFINISHED_STEPS': return 'state 是 done 的回報，步驟只能標成 [x] 或 [-]；這次沒有改動任何內容。'
+      case 'INVALID_TEXT': return '回報的 title 和 project 必須是 1 到 500 個字元的文字；這次沒有改動任何內容。'
+      case 'UNSUPPORTED_AGENT': return '--agent 後面的名稱不是看板認得的 AI；這次沒有改動任何內容。'
+      default: return ''
+    }
+  },
   reporterLockDenied: '無法在 progress.md 旁建立檔案（權限遭拒），請檢查資料夾權限後再試。',
   reportKept: '這裡無法寫入看板，所以回報已留在這段對話的輸出裡，會在對話的下一步送到看板，不用做任何事。',
   tailRepairFailed: '無法安全修復不完整的結尾，沒有改任何東西。請檢查進度檔後再重新回報。',
