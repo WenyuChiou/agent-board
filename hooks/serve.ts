@@ -2503,6 +2503,8 @@ const PAGE_SCRIPT = String.raw`
   // words sent later cannot come back. The reason for an approval is left out: a page that was loaded again has no buttons
   // for it.
   var LEFT = 'agent-board.left';
+  // The rows those words belong to, until the first draw: a row can have got another key while the page was away.
+  var leftRows = [];
   function holdForReload() {
     var drafts = {};
     Object.keys(pg.drafts).forEach(function (key) {
@@ -2510,7 +2512,7 @@ const PAGE_SCRIPT = String.raw`
     });
     if (!Object.keys(drafts).length) { dropHeld(); return; }
     var writing = Object.keys(cardState).filter(function (key) { return cardState[key].mode === 'write'; });
-    try { sessionStorage.setItem(LEFT, JSON.stringify({ drafts: drafts, opened: opened, writing: writing, selected: selectedKey, moved: railTransferredKey })); } catch (error) {}
+    try { sessionStorage.setItem(LEFT, JSON.stringify({ drafts: drafts, opened: opened, writing: writing, selected: selectedKey, moved: railTransferredKey, rows: heldRefs() })); } catch (error) {}
   }
   function dropHeld() { try { sessionStorage.removeItem(LEFT); } catch (error) {} }
   function takeHeld() {
@@ -2518,12 +2520,13 @@ const PAGE_SCRIPT = String.raw`
     try { held = JSON.parse(sessionStorage.getItem(LEFT)); } catch (error) {}
     // A page that loads out of sight can be let go of again without a word, so the storage keeps its copy until it is seen.
     if (!document.hidden) dropHeld();
-    if (!held || !held.drafts || !held.opened || !held.writing) return;
+    if (!held || !held.drafts || !held.opened || !held.writing || !held.rows) return;
     pg.drafts = held.drafts;
     opened = held.opened;
     held.writing.forEach(function (key) { cardState[key] = { mode: 'write', text: '' }; });
     selectedKey = held.selected;
     railTransferredKey = held.moved;
+    leftRows = held.rows;
   }
   // A page that has stopped shows one sentence, and under it the words that may be only in this page, each with a button
   // that copies it.
@@ -5658,9 +5661,9 @@ const PAGE_SCRIPT = String.raw`
       caret = [railDraftFocus.start, railDraftFocus.end];
       railDraftFocus = null;
     }
-    var held = heldRefs();
+    var held = pg.model ? heldRefs() : leftRows;
     var known = Object.create(null);
-    if (held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
+    if (pg.model && held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;
     latest = model;
     if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });

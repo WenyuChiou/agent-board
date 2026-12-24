@@ -6476,6 +6476,21 @@ test('words typed and not sent are in their box after the page loads again, and 
   })
 })
 
+test('half-typed words follow their row when it stands under another project name after the page loads again (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const { key, project } = model.asks[0], sessionStore = new Map()
+    const dom = await pageDom(html, model, { sessionStore, width: 800 })
+    dom.boxes()[0].value = 'half typed'
+    dom.boxes()[0].events.input()
+    dom.leave({ persisted: false })
+    // The session moved, or it has no project and the page speaks another language now: the name is part of every key.
+    const moved = JSON.parse(JSON.stringify(model).replaceAll(`${project}::`, '（未分類）::'))
+    assert.notEqual(moved.asks[0].key, key)
+    const again = await pageDom(html, moved, { sessionStore, width: 800 })
+    assert.equal(again.boxes()[0].value, 'half typed')
+  })
+})
+
 test('words sent from a tab that went out of sight meanwhile do not come back when the page loads again (#2782)', async () => {
   await reloadedQuestion(async (html, model) => {
     const sessionStore = new Map()
@@ -6499,7 +6514,7 @@ test('words sent from a tab that went out of sight meanwhile do not come back wh
 
 test('a page that loads again out of sight still holds its words for the next time (#2782)', async () => {
   await reloadedQuestion(async (html, model) => {
-    const sessionStore = new Map([[LEFT, JSON.stringify({ drafts: { 'synthetic-key': 'half typed' }, opened: {}, writing: [], selected: '', moved: '' })]])
+    const sessionStore = new Map([[LEFT, JSON.stringify({ drafts: { 'synthetic-key': 'half typed' }, opened: {}, writing: [], selected: '', moved: '', rows: [] })]])
     const dom = await pageDom(html, model, { sessionStore, isHidden: true })
     assert.match(sessionStore.get(LEFT), /half typed/)
     dom.showTab()
