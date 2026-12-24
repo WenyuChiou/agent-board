@@ -1089,18 +1089,26 @@ const boardFlushFault = (onFlush = '') => ledgerFlushFault(onFlush)
   .replace("const ledger = path.join(__dirname, 'progress-questions.json')", "const ledger = path.join(__dirname, 'progress.md')")
   .replace("String(name).endsWith('.board-tmp')", "/\\.(?:board-)?tmp$/.test(String(name))")
 const boardDir = dir => ({ board: readFileSync(join(dir, 'progress.md'), 'utf8'), temps: readdirSync(dir).filter(name => /^progress\.md\..*tmp$/.test(name)) })
-// Names every file the run flushes, whatever it is.
-const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
-const names = new Map()
+// Names every file the run flushes, whatever it is, and for each rename whether the flushed file was the one that landed.
+const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalRename = fs.renameSync
+const names = new Map(), flushed = new Map()
 fs.openSync = (name, ...rest) => {
   const fd = originalOpen(name, ...rest)
   names.set(fd, path.basename(String(name)))
   return fd
 }
 fs.fsyncSync = fd => {
-  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
+  const name = names.get(fd) ?? '?'
+  process.stderr.write('FLUSHED ' + name + '\\n')
+  if (name !== '?') flushed.set(name, fs.readFileSync(path.join(__dirname, name), 'utf8'))
   return originalFsync(fd)
+}
+fs.renameSync = (from, to) => {
+  const name = path.basename(String(from))
+  if (path.dirname(path.resolve(String(to))) === __dirname) process.stderr.write('LANDED ' + JSON.stringify({ file: path.basename(String(to)), isFlushed: flushed.has(name) && flushed.get(name) === fs.readFileSync(from, 'utf8') }) + '\\n')
+  return originalRename(from, to)
 }`)
+const landed = (ran, pattern) => ran.stderr.split('\n').filter(line => line.startsWith('LANDED ')).map(line => JSON.parse(line.slice(7))).filter(one => pattern.test(one.file))
 const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
 const boardWrites = [
   ['a press on the board', ['--keys', 'x'], undefined, '- [x] Ship it, OK?'],
@@ -1130,24 +1138,29 @@ test('a flush of progress.md that fails keeps the old board and says the write f
   }
 })
 
-// The journal keeps finished work, and the whole text of a step too long for the board. No later report brings a lost line back.
-test('the journal is flushed to the disk before a press or a report replaces it (#2771)', () => {
+// The journal keeps finished work and the whole text of a step too long for the board, and the archive holds the tasks
+// that left the board. No later report brings a lost line of either back.
+test('the journal and the archive are flushed to the disk before a new text replaces them (#2771)', () => {
   const long = `Read every page of the plan ${'and check its numbers '.repeat(8)}to the end`
   const report = { project: 'Flushed', title: 'Reported task', state: 'working', steps: [`- [ ] ${long}`] }
-  for (const [name, args, payload, landed] of [
-    ['a press on the board', ['--keys', 'x'], undefined, 'Ship it, OK?'],
-    ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], report, long],
+  const old = '# Progress\n\n## Flushed\n\n<!-- auto session=aaaa1111 agent=codex state=done updated=2020-01-01T00:00:00.000Z -->\n### Old task\n- [x] Long gone\n<!-- /auto session=aaaa1111 -->\n'
+  for (const [name, args, payload, file, target, text] of [
+    ['a press on the board', ['--keys', 'x'], undefined, HAND_FILE, /^progress-journal-\d{4}-\d{2}\.md$/, 'Ship it, OK?'],
+    ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], report, HAND_FILE, /^progress-journal-\d{4}-\d{2}\.md$/, long],
+    ['a sweep of old tasks', ['--tidy'], undefined, old, /^progress-archive-\d{4}-\d{2}\.md$/, 'Old task'],
   ]) {
-    const inspect = dir => ({ journal: readdirSync(dir).filter(file => /^progress-journal-\d{4}-\d{2}\.md$/.test(file)).map(file => readFileSync(join(dir, file), 'utf8')).join('') })
-    const ran = chatRun(args, { file: () => HAND_FILE, input: payload && JSON.stringify(payload), inspect, preload: everyFlush })
+    const inspect = dir => ({ kept: readdirSync(dir).filter(one => target.test(one)).map(one => readFileSync(join(dir, one), 'utf8')).join('') })
+    const ran = chatRun(args, { file: () => file, input: payload && JSON.stringify(payload), inspect, preload: everyFlush })
     assert.equal(ran.status, 0, `${name}: ${ran.stderr}`)
-    assert.ok(ran.journal.includes(landed), `${name}: ${ran.journal}`)
-    assert.ok(flushedNames(ran).some(file => /^progress-journal-\d{4}-\d{2}\.md\..*tmp$/.test(file)), `${name}: ${flushedNames(ran).join(', ')}`)
+    assert.ok(ran.kept.includes(text), `${name}: ${ran.kept}`)
+    const landings = landed(ran, target)
+    assert.ok(landings.length > 0, `${name}: ${ran.stderr}`)
+    for (const landing of landings) assert.equal(landing.isFlushed, true, `${name}: ${landing.file}`)
   }
 })
 
-// Guard (#2628, #2771): the question ledger, progress.md and its journal are flushed. The answered and hidden files keep
-// their rewrite as it was: they hold nothing the board cannot do without.
+// Guard (#2628, #2771): the question ledger, progress.md, its journal and its archive are flushed. The answered and hidden
+// files keep their rewrite as it was: they hold nothing the board cannot do without.
 test('a rewrite of the answered file calls no flush (#2628)', () => {
   const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
