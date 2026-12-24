@@ -264,9 +264,9 @@ test('a message the card does not show, which keeps its session from the next on
     assert.deepEqual(asked.dom.requests.at(-1).body, { id: 'one' })
     await asked.redraw()
     assert.ok(!asked.dom.text().includes(s.serveSendHeldOther(s.messageTakeBack)), asked.dom.text())
-    // On its way, or in the board's own run of the turn, it ends by itself: no line, no button.
+    // On its way, or in the board's own run of the turn, it ends by itself: the other question says so, with no button.
     const going = claimMessages(queueMessage({ messages: [], mailboxes: [] }, { id: 'one', target: connection.id, turn: connection.turn, text: 'yes', answers: ids[0] }, 'board', connection, now).state, connection, now, 'abcdef').state
-    assert.deepEqual((await pageOf(steps, going)).modelOf().asks.map(ask => [ask.isSending, ask.receipt?.ends, ask.held]), [[true, undefined, undefined], [true, undefined, undefined]])
+    assert.deepEqual((await pageOf(steps, going)).modelOf().asks.map(ask => [ask.isSending, ask.receipt?.ends, ask.held]), [[true, undefined, undefined], [true, undefined, { isGoing: true }]])
     // A message on its way holds the session too, though it has no button yet: the one that waits behind it is not said to be enough.
     const behind = queueMessage(going, { id: 'peer', target: connection.id, turn: connection.turn, text: 'peer' }, 'claude:other-session', connection, now).state
     const both = { id: 'peer', ends: 'takeBack', isMany: true }
@@ -286,6 +286,41 @@ test('a message the card does not show, which keeps its session from the next on
     two = queueMessage({ ...two, messages: two.messages.map(one => ({ ...one, error: 'DISCONNECTED' })) }, { id: 'peer', target: connection.id, turn: connection.turn, text: 'peer' }, 'claude:other-session', connection, now).state
     assert.deepEqual((await pageOf(steps, two)).modelOf().asks[1].held, { id: 'one', ends: 'dismiss', isMany: true })
   }
+})
+
+test('a question whose choices are off for another message on its way says so once, on every route and in both views of its answer (#2678)', async () => {
+  const now = Date.now()
+  const session = 'sample-s1'
+  const ids = ['1'.repeat(64), '2'.repeat(64)]
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const count = (text, part) => text.split(part).length - 1
+  for (const [lang, s] of Object.entries({ en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN })) {
+    for (const [agent, kind, surface] of [['codex', 'live', SURFACE_IDS.codexDaemon], ['codex', 'mailbox', SURFACE_IDS.cli], ['claude', 'live', SURFACE_IDS.claude]]) {
+      const name = `${lang} ${agent} ${kind}`
+      const binding = { ...sampleBinding(agent, kind), session, surface, expires: now + 120_000 }
+      const file = `## Synthetic\n<!-- auto session=ab267803 agent=${agent} resume=${session} state=waiting updated=${new Date(now).toISOString()} -->\n### Sample row\n- [?] First: red or blue?\n- [?] Second: east or west?\n<!-- /auto session=ab267803 -->\n`
+      const view = buildView(parseProgress(file), [], null, now, 0, {}, s)
+      view.waiting.forEach((ask, index) => { ask.questionId = ids[index] })
+      const sent = queueMessage({ messages: [], mailboxes: kind === 'mailbox' ? [binding] : [] }, { id: 'going', target: binding.id, turn: binding.turn, text: 'red', answers: ids[0] }, 'board', binding, now).state
+      const store = claimMessages(sent, binding, now, 'abcdef').state
+      const model = serveModel(view, [], s, new Set(), false, { connections: kind === 'live' ? [binding] : [], mailboxes: kind === 'mailbox' ? [binding] : [], messages: store.messages.map(shownMessage) }, false, group, RECEIVER_ROUTES)
+      const dom = await pageDom(servePage(s, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+      assert.deepEqual(model.asks.map(ask => ask.isSending), [true, true], name)
+      const cardOf = choice => dom.cards().find(one => dom.buttons(one).some(button => button.textContent === choice))
+      assert.equal(dom.buttons(cardOf('east')).find(one => one.textContent === 'east').disabled, true, name)
+      assert.equal(count(cardOf('east').readText, s.serveSendBusy), 1, `${name}: ${cardOf('east').readText}`)
+      // The answered question's own line says where its message is.
+      assert.equal(count(cardOf('red').readText, s.serveSendBusy), 0, `${name}: ${cardOf('red').readText}`)
+      dom.buttons(cardOf('east')).find(one => one.textContent === s.pgWriteOwn).click()
+      assert.equal(count(cardOf('east').readText, s.serveSendBusy), 1, `${name}, own words: ${cardOf('east').readText}`)
+      assert.equal(dom.buttons(cardOf('east')).filter(one => [s.messageTakeBack, s.messageDismiss].includes(one.textContent)).length, 0, name)
+    }
+  }
+})
+
+test('a question nobody answered yet is not marked as queued (#2678)', () => {
+  for (const s of [EN, ZH_TW, ZH_CN]) assert.ok(!s.statusQueued('').startsWith(s.pgRouteQueue), s.pgRouteQueue)
+  assert.deepEqual([EN, ZH_TW, ZH_CN].map(s => s.pgRouteQueue), ['Arrives later', '稍後送達', '稍后送达'])
 })
 
 test('the page colours the line by its tone and reads only a line that needs the person out at once', () => {

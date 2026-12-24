@@ -171,6 +171,41 @@ test('two, three and five choices and one of 40 letters are all under the questi
   } finally { await browser.close() }
 })
 
+test('a choice that is off looks different from one that can be pressed, and the one that was picked keeps its look (#2678)', { timeout: 60_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const colorScheme of ['light', 'dark']) {
+      const { page, context } = await open(browser, 'en', { viewport: { width: 1280, height: 900 }, colorScheme }, model => {
+        model.asks[1].isSending = true
+        model.asks[1].held = { isGoing: true }
+      })
+      const looks = index => page.locator('#needs article.card').nth(index).locator('.choice').evaluateAll(nodes => nodes.map(node => {
+        const { color, borderTopColor, cursor, backgroundColor } = getComputedStyle(node)
+        return { isOff: node.disabled, words: color, line: borderTopColor, cursor, fill: backgroundColor }
+      }))
+      const [on] = await looks(0), off = await looks(1)
+      assert.equal(on.isOff, false)
+      assert.equal(on.cursor, 'pointer')
+      for (const one of off) {
+        assert.equal(one.isOff, true)
+        assert.equal(one.cursor, 'not-allowed', colorScheme)
+        assert.notEqual(one.words, on.words, `${colorScheme}: fainter words`)
+        assert.notEqual(one.line, on.line, `${colorScheme}: a fainter line`)
+      }
+      // The choice whose own answer is on its way still shows which one it is.
+      const first = page.locator('#needs article.card').first().locator('.choice').first()
+      await first.click()
+      await page.mouse.move(0, 0)
+      const picked = (await looks(0))[0]
+      await first.evaluate(node => { node.disabled = true })
+      const [own, other] = await looks(0)
+      assert.deepEqual([own.words, own.line, own.fill], [picked.words, picked.line, picked.fill], `${colorScheme}: the picked one`)
+      assert.notDeepEqual([other.line, other.fill], [own.line, own.fill])
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
 test('what opens under a question names its task and then says when the answer arrives, both after the choices, on the card, in the panel and in the phone sheet (#2686)', { timeout: 90_000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
