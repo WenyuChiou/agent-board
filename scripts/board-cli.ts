@@ -118,7 +118,7 @@ const BOOL_FLAGS = new Set([
   '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
   '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
-  '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
+  '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--question-pass', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
   '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '--version-check', '-v', '--watch',
 ])
@@ -541,8 +541,8 @@ let lastStat = { stat: '', at: 0 }
 let lastQuestions = emptyQuestions()
 const questionWriter = randomUUID()
 let questionWrite = 0
-const isQuestionWriter = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child', '--keys'])
-const isPersistentQuestions = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child'])
+const isQuestionWriter = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child', '--keys', '--question-pass'])
+const isPersistentQuestions = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child', '--question-pass'])
 let isViewQuestionRead = false
 // Only a verified write of this process can silence its own folder-watch event.
 const ownWrites = new Map<string, string>()
@@ -1149,6 +1149,44 @@ const readBoardView = (source: string, now: number) => {
 const view = (source = read(path), now = Date.now()) => {
   isViewQuestionRead = true
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
+}
+
+// `--question-pass` (#417): the board looks as an open board does until a look finds nothing left to save, and ends. It is for
+// a question file over the 4 MiB the plugin can write. The copies and proofs beside that file come first: reading thousands of
+// them takes longer than progress.md stays as it is, and a look that finds it changed saves nothing. A question that left the
+// board is closed only when progress.md has stood still for a second (`isSettled`), so each look has a second before it. One
+// look can leave work for the next, and progress.md can change in the middle of one. So the run says `ok` only after a look that
+// wrote nothing and before and after which progress.md read the same. With no such look among five it says `fault`.
+const PASS_LOOKS = 5
+const questionPass = async (): Promise<void> => {
+  let isDone = false
+  let failure: unknown
+  const statNow = (): string => {
+    try {
+      const { mtimeMs, size } = statSync(path)
+      return `${mtimeMs}:${size}`
+    } catch { return '' }
+  }
+  readQuestionCaptures()
+  readQuestionProofs()
+  for (let look = 0; look < PASS_LOOKS && !isDone; look += 1) {
+    const stat = statNow()
+    lastStat = { stat, at: Date.now() }
+    await new Promise(resolve => setTimeout(resolve, 1010))
+    // Without progress.md there is no board to look at, and a look would save the inbox on its own.
+    if (statNow() === '') continue
+    try {
+      const source = read(path)
+      const landed = writes
+      const { isUnsaved } = view(source)
+      flushQuestionCaptures(Number.POSITIVE_INFINITY)
+      isDone = writes === landed && isUnsaved !== true && doneSaveError === null && pendingQuestionCaptures.size + pendingQuestionProofs.size === 0
+        && lastStat.stat === stat && read(path) === source
+    } catch (error) { failure = error }
+  }
+  if (!isDone && failure !== undefined) failureNote(failure)
+  process.stdout.write(isDone ? 'ok\n' : 'fault\n')
+  process.exitCode = isDone ? 0 : 1
 }
 
 // The text the board was last drawn from: the read a press's fingerprints were checked against (#2499). The page answers a
@@ -4910,6 +4948,8 @@ const run = async (): Promise<void> => {
   } else if (hasFlag('--chat')) {
     // Before the flags that serve, open or write: a chat reply never starts a page.
     chat()
+  } else if (hasFlag('--question-pass')) {
+    await questionPass()
   } else if (hasFlag('--tidy')) {
     if (!runBulkTidy()) process.stdout.write(`${tidy(false)}\n`)
   } else if (hasFlag('--serve')) {
