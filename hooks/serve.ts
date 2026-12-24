@@ -4855,6 +4855,7 @@ const PAGE_SCRIPT = String.raw`
       key: ref.key,
       sourceKey: one.key || ref.key,
       draftSession: String(one.session || ''),
+      owner: one.isOwn ? ['own'] : [one.session, one.sessionId].filter(Boolean).map(String),
       // The same work under another title: its session, and for a question its words.
       same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
     };
@@ -4866,9 +4867,33 @@ const PAGE_SCRIPT = String.raw`
     while (movedDrafts[draftKey]) draftKey = movedDrafts[draftKey];
     return draftKey;
   }
+  // Whose row each key was when it was last drawn. Two tasks with one title take turns at a key: when the first is gone,
+  // the second one gets it, and what the person opened on the first may not stand open on the second (#1418).
+  var keyOwners = Object.create(null);
+  // A session is known by a short id, a whole one or both, and which of them a row has changes with its connection.
+  function isOneOwner(before, now) {
+    return before.some(function (one) {
+      return now.some(function (other) { return one.indexOf(other) === 0 || other.indexOf(one) === 0; });
+    });
+  }
+  function forgetOther(key, owner) {
+    if (!owner.length) return;
+    var before = keyOwners[key];
+    keyOwners[key] = owner;
+    if (!before || isOneOwner(before, owner)) return;
+    OPEN_PARTS.forEach(function (part) { delete opened[part + key]; });
+    Object.keys(opened).forEach(function (ref) { if (stepOf(ref, key)) delete opened[ref]; });
+    if (railTransferredKey === key || railTransferredKey === 'card:' + key) railTransferredKey = '';
+    if (selectedKey === key) selectedKey = '';
+  }
+  // The number of the step whose words an open state is about, or '' when it is not about a step of that row.
+  function stepOf(ref, key) {
+    var start = 'step:' + key + ':';
+    var step = ref.indexOf(start) === 0 ? ref.slice(start.length) : '';
+    return /^[0-9]+$/.test(step) ? step : '';
+  }
   function followNewTitles(held, known, view) {
     var renamed = Object.create(null);
-    if (!held.length) return renamed;
     var facts = everyRef(view).map(refFacts);
     var moves = [];
     held.forEach(function (old) {
@@ -4893,6 +4918,7 @@ const PAGE_SCRIPT = String.raw`
       var next = move[1];
       [[old.key, next.key]].concat(old.sourceKey === old.key ? [] : [[old.sourceKey, next.sourceKey]]).forEach(function (pair) {
         OPEN_PARTS.forEach(function (part) { take(opened, part + pair[0], part + pair[1]); });
+        Object.keys(opened).forEach(function (ref) { var step = stepOf(ref, pair[0]); if (step) take(opened, ref, 'step:' + pair[1] + ':' + step); });
         Object.keys(pg.drafts).forEach(function (held) {
           var parts = held.split('\u0001');
           if (parts[0] !== pair[0] || parts[1] !== old.draftSession) return;
@@ -4901,18 +4927,23 @@ const PAGE_SCRIPT = String.raw`
           boxes.push(to);
           put.push(function () { delete movedDrafts[to]; movedDrafts[held] = to; });
         });
-        if (railTransferredKey === pair[0] || railTransferredKey === 'card:' + pair[0]) railTransferredKey = railTransferredKey.slice(0, -pair[0].length) + pair[1];
+        if (railTransferredKey === pair[0] || railTransferredKey === 'card:' + pair[0]) {
+          var transferred = railTransferredKey.slice(0, -pair[0].length) + pair[1];
+          put.push(function () { railTransferredKey = transferred; });
+        }
       });
       take(cardState, old.sourceKey, next.sourceKey);
     });
     var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
+    var selected = selectedKey;
+    facts.forEach(function (one) { forgetOther(one.key, one.owner); if (one.sourceKey !== one.key) forgetOther(one.sourceKey, one.owner); });
     put.forEach(function (one) { one(); });
     // Words a box of that title held from before are not lost: they stand under the ones being typed.
     boxes.forEach(function (key, index) {
       var words = String(pg.drafts[key] || '');
       if (before[index].trim() && before[index] !== words) pg.drafts[key] = words.trim() ? words + '\n' + before[index] : before[index];
     });
-    if (renamed[selectedKey]) selectedKey = renamed[selectedKey];
+    if (renamed[selected]) selectedKey = renamed[selected];
     return renamed;
   }
   function settle(name, refs) {
