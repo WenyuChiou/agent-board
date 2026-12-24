@@ -4096,6 +4096,8 @@ const PAGE_SCRIPT = String.raw`
       add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
     if (ask.held) add(isCardSheetSelected ? detailHost : body, heldLine(ask.held, key));
+    // The wide panel has the choices a second time, so it says a second time why they are off.
+    if (ask.held && isCardRailSelected && !isCardSheetSelected) add(detailHost, heldLine(ask.held, key));
     if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     if (ask.codexWaitUntil) {

@@ -225,6 +225,38 @@ test('what opens under a question names its task and then says when the answer a
   } finally { await browser.close() }
 })
 
+test('a question whose choices are off for another message says why wherever its choices stand: on the card, in the side panel and in the phone sheet (#2678)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const [width, places] of [[1280, ['#needs article.card']], [1440, ['#needs article.card', '#detail-rail']], [375, ['#detail-rail']]]) {
+      for (const held of [{ isGoing: true }, { id: 'synthetic-other', ends: 'takeBack' }]) {
+        const { page, context, s } = await open(browser, 'zh-TW', { viewport: { width, height: 900 } }, model => {
+          Object.assign(model.asks[0], { isSending: true, held, lineText: 'Synthetic arrival line' })
+        })
+        await page.locator('#needs article.card').first().locator('button.q-toggle').click()
+        const line = held.isGoing ? s.serveSendBusy : s.serveSendHeldOther(s.messageTakeBack)
+        for (const place of places) {
+          const name = `${width} ${place} ${line}`
+          const part = page.locator(place).first()
+          await part.getByText(line, { exact: true }).waitFor()
+          assert.equal(await part.locator('.choice').first().isDisabled(), true, name)
+          assert.equal(await part.getByText(line, { exact: true }).count(), 1, name)
+          assert.equal(await part.getByText('Synthetic arrival line').count(), 0, `${name}: nothing beside it says when an answer arrives`)
+          assert.equal(await part.getByRole('button', { name: s.messageTakeBack, exact: true }).count(), held.isGoing ? 0 : 1, name)
+        }
+        if (!held.isGoing) {
+          const [ending] = await Promise.all([
+            page.waitForRequest('**/api/messages/dismiss'),
+            page.locator(places.at(-1)).first().getByRole('button', { name: s.messageTakeBack, exact: true }).click(),
+          ])
+          assert.deepEqual(ending.postDataJSON(), { id: 'synthetic-other' }, `${width}: the button there ends it`)
+        }
+        await context.close()
+      }
+    }
+  } finally { await browser.close() }
+})
+
 test('at 375 px a row is 44 px or more, its step is cut first and project and AI name stay readable (#2722)', { timeout: 90_000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
