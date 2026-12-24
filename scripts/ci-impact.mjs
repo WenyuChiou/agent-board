@@ -156,7 +156,8 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // times to re-derive it from by the same rule.
   'tests/legacy-connect.test.mjs': 275_000, // slowest 148.0 s
   'tests/page-regressions.test.mjs': 90_000,
-  'tests/codex-fallback.test.mjs': 115_000, // slowest 60.0 s
+  // Then 70.8 s in a Windows job of main (run 51675158224): 70.8 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/codex-fallback.test.mjs': 135_000, // slowest 70.8 s
   // Re-derived by the same rule (#1603): 49.3-67.9 s on Windows Node 24 on code that does not touch it; 67.9 s in run 43899299170.
   'tests/prompt-hooks.test.mjs': 130_000, // slowest 67.9 s
   // Grew past the floor with #1162's terminal setup tests (#1159); slowest 52.6 s after #1361.
@@ -185,7 +186,8 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // the 42 s line of the 60 s default. By the rule of #1715: 43.4 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2212's record tests: 89.7 s on a Linux cloud computer against 38.5 s for the file before them, so about
   // 101 s on Windows Node 24 by that ratio. An estimate until CI times it, by the rule of #1715: 101 x 1.3 / 0.7, rounded up.
-  'tests/setup-codex-path.test.mjs': 190_000, // estimate, about 100 s on CI
+  // Then 102.6 s in a Windows job of main (run 51675158224): 102.6 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-codex-path.test.mjs': 195_000, // slowest 102.6 s
   // Grew with #2146's terminal remove case table (rows that start a board or a stand-in and run remove): 47.6 s on Windows
   // Node 24 (run 47481885742), over the 42 s line of the 60 s default. By the rule of #1715: 47.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew again with #2311's terminal remove rows (each starts a board): 63.7 s on Windows Node 24 (run 47573871895), over
@@ -216,13 +218,15 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // on Windows Node 24 (run 46093905631), over the 70 s line of 100 s. By the rule of #1715: 79.7 x 1.3 / 0.7, rounded up to five seconds.
   // Cut in two for #2409: the whole file had grown to 105.8 s on Windows Node 24 (run 51470404217). By that run's times of each
   // test 61.5 s stay here and 45.2 s went to page-hand-over. By the rule of #1715, rounded up to five seconds, for both.
-  'tests/page-one-use-open.test.mjs': 115_000, // slowest 61.5 s
+  // Then 65.5 s in a Windows job of main (run 51675158224): 65.5 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/page-one-use-open.test.mjs': 125_000, // slowest 65.5 s
   'tests/page-hand-over.test.mjs': 85_000, // slowest 45.2 s
   // Grew with #1881's test of the 20 s clock (#1843), which waits the real 20 s: 56.6 s on Windows Node 24 (run
   // 45763999753), over the 42 s line of the 60 s default. By the rule of #1715: 56.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2532's keep timer tests (#2529), which wait out real stand-downs and settling reads: 79.0 s on Windows Node 24
   // (run 49694492441), over the 77 s line of 110 s. By the rule of #1715: 79.0 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/serve-watch.test.mjs': 150_000, // slowest 79.0 s
+  // Then 85.0 s in a Windows job of main (run 51675158224): 85.0 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/serve-watch.test.mjs': 160_000, // slowest 85.0 s
   // Grew with #2081's agy hold tests (#2045): 43.8 s on Windows Node 24 (run 46568697042), over the 42 s line of the 60 s
   // default. By the rule of #1715: 43.8 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2045's long-hold tests (StopHold): 83.7 s on Windows Node 24 (run 46976103358), over the 59.5 s line of 85 s.
@@ -244,7 +248,8 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // 12/15 (run 51011716887, #2701), over the 59.5 s line of the 85 s before. By the rule of #1715: 60.3 x 1.3 / 0.7, rounded up.
   'tests/doctor.test.mjs': 115_000, // slowest 60.3 s
   // New with #1819: 24.0 s on Windows Node 24 locally; 36 s (1.5x) until main measures it. By the rule of #1715, rounded up.
-  'tests/version-check.test.mjs': 70_000, // slowest 36.0 s (estimated)
+  // Then 42.7 s in a Windows job of main (run 51675158224): 42.7 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/version-check.test.mjs': 80_000, // slowest 42.7 s
   // Grew with #2467's shelf-load tests (#2603) and #2412's two: 45.3 s on Windows Node 24 part 4/15 (run 50470211455,
   // #2604), over the 42 s line of the 60 s default. By the rule of #1715: 45.3 x 1.3 / 0.7, rounded up to five seconds.
   'tests/serve-model.test.mjs': 85_000, // slowest 45.3 s
@@ -257,6 +262,13 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // 51607324247, #2777, which does not touch it), over the 42 s line of the 60 s default. By the rule of #1715:
   // 42.4 x 1.3 / 0.7, rounded up to five seconds.
   'tests/kit.test.mjs': 80_000, // slowest 42.4 s
+  // Close to the 42 s line of the 60 s default on main (run 51675158224), so 1.3x that time is over it. By the rule of
+  // #1715: each time x 1.3 / 0.7, rounded up to five seconds (#1912).
+  'tests/antigravity-ack.test.mjs': 65_000, // slowest 33.4 s
+  'tests/codex-cli-ended-board.test.mjs': 65_000, // slowest 32.9 s
+  'tests/same-release-page-reuse.test.mjs': 65_000, // slowest 33.2 s
+  'tests/serve-opener-front.test.mjs': 70_000, // slowest 35.4 s
+  'tests/setup-guidance-followup.test.mjs': 70_000, // slowest 35.7 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 

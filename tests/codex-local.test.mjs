@@ -15016,6 +15016,18 @@ require('node:module').syncBuiltinESMExports()
   for (const id of sessions) assert.equal(r2622Record(f, 'codex', id).events.filter(one => one === 'Stop:turn-1').length, 1, id)
 }))
 
+// Empties the queue the way recovery does. A pass stops at its own 1.8 s limit, so a slow computer needs more of them; each one
+// has to take something off the queue. No clock is held still: the pass has a second limit that reads another clock (#2653).
+const drainByPasses = f => {
+  for (let left = pendingFiles(f).length; left > 0;) {
+    const pass = f.command(['--recover-hooks'])
+    assert.equal(pass.status, 0, pass.stderr)
+    const now = pendingFiles(f).length
+    assert.ok(now < left, `a recovery pass left all ${left} events in the queue`)
+    left = now
+  }
+}
+
 test('a full queue drains each event exactly once and clears its warning (#2622)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('UserPromptSubmit').status, 0)
@@ -15036,12 +15048,10 @@ test('a full queue drains each event exactly once and clears its warning (#2622)
   assert.match(full.stdout, /full/i)
   assert.match(full.stdout, /is dropped/)
   unlinkSync(locked.marker)
-  // The next hook of the board, then recovery, with the clock for the replay's limit standing still.
-  const clock = replayClock(f, 0)
-  const next = f.event('UserPromptSubmit', 'own-2', { session_id: 'r2622-own-session' }, clock)
+  // The next hook of the board, then recovery.
+  const next = f.event('UserPromptSubmit', 'own-2', { session_id: 'r2622-own-session' })
   assert.equal(next.status, 0, next.stderr)
-  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
-  assert.deepEqual(pendingFiles(f), [])
+  drainByPasses(f)
   for (const id of sessions) assert.deepEqual(r2622Record(f, 'codex', id).events, Array.from({ length: 100 }, (_, index) => `UserPromptSubmit:d-${index}`), id)
   const own = r2622Record(f, 'codex', 'r2622-own-session')
   assert.equal(own.turn, 'own-2')
@@ -15094,9 +15104,7 @@ test('the board shows the queue warning and the full-queue reason until the queu
   for (const lang of languages) assert.equal(print(lang), full[lang], `${lang} after a refused event`)
   // Once the queue is drained neither is shown.
   unlinkSync(locked.marker)
-  const clock = replayClock(f, 0)
-  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
-  assert.deepEqual(pendingFiles(f), [])
+  drainByPasses(f)
   for (const lang of languages) assert.doesNotMatch(print(lang), r2622QueueWord[lang], `${lang} after the drain`)
 }))
 
