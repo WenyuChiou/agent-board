@@ -9603,7 +9603,7 @@ export const LINES = [
 "    updated: new Date(span.updated).toISOString(),",
 "    events: [],",
 "    retiredTurns: [],",
-"    ...attrs.origin === \"run\" ? { origin: \"run\", ...attrs.parent === undefined ? {} : { parent: attrs.parent } } : {},",
+"    ...attrs.origin === \"run\" ? { origin: \"run\", isWeak: true, ...attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {} } : {},",
 "    ...attrs.endedby === \"daemon\" ? { isDaemonEnd: true } : {},",
 "    ...Number.isFinite(Date.parse(attrs.replied ?? \"\")) ? { replied: attrs.replied } : {}",
 "  };",

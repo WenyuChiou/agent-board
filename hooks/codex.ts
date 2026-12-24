@@ -485,7 +485,9 @@ export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, 
   const report: CodexReport = {
     session, ...(agent === 'codex' ? {} : { agent }), turn: null, state: span.state, title: /^### (.+)$/.exec(heading)?.[1] ?? '', project: span.project, steps: [],
     updated: new Date(span.updated).toISOString(), events: [], retiredTurns: [],
-    ...(attrs.origin === 'run' ? { origin: 'run' as const, ...(attrs.parent === undefined ? {} : { parent: attrs.parent }) } : {}),
+    // The marker does not say whether a host stated the run or a hint guessed it, and a stated run with a parent has no block:
+    // read as a guess, so the row keeps following its events and the host's next word still counts.
+    ...(attrs.origin === 'run' ? { origin: 'run' as const, isWeak: true as const, ...(attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {}) } : {}),
     ...(attrs.endedby === 'daemon' ? { isDaemonEnd: true as const } : {}), ...(Number.isFinite(Date.parse(attrs.replied ?? '')) ? { replied: attrs.replied } : {}),
   }
   for (const one of body) {
