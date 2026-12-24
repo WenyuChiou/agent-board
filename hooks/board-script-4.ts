@@ -11746,7 +11746,7 @@ export const LINES = [
 "  let drawn = null;",
 "  const paintScreen = (text, focus = null) => {",
 "    const under = sshHint === \"\" ? [] : [\"\", mutedLine(sshHint, options2())];",
-"    const underRows = sshHint === \"\" ? 0 : 1 + Math.ceil(displayColumns(sshHint, true) / (process.stdout.columns || 80));",
+"    const underRows = sshHint === \"\" ? 0 : 1 + Math.ceil(displayColumns(sshHint, true) / ((process.stdout.columns || 80) - 1));",
 "    const out = frame(drawn, text, process.stdout.rows || 0, focus, under, underRows);",
 "    drawn = text;",
 "    if (out !== null)",

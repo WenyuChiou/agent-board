@@ -4208,7 +4208,8 @@ const runWatchTerminal = async (): Promise<void> => {
   let drawn: string | null = null
   const paintScreen = (text: string, focus: readonly [number, number] | null = null): void => {
     const under = sshHint === '' ? [] : ['', mutedLine(sshHint, options())]
-    const underRows = sshHint === '' ? 0 : 1 + Math.ceil(displayColumns(sshHint, true) / (process.stdout.columns || 80))
+    // One column less than the window has: a two-column character that does not fit at the end of a row goes to the next one.
+    const underRows = sshHint === '' ? 0 : 1 + Math.ceil(displayColumns(sshHint, true) / ((process.stdout.columns || 80) - 1))
     const out = frame(drawn, text, process.stdout.rows || 0, focus, under, underRows)
     drawn = text
     if (out !== null) process.stdout.write(out)
