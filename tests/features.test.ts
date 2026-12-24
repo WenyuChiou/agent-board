@@ -1340,11 +1340,44 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['10：30 還是 11：00？', ['10：30', '11：00']],
     ['Run it at 10:59:15 or 11:30:15?', ['10:59:15', '11:30:15']],
     ['Use 16:9 or 4:3?', ['16:9', '4:3']],
+    // Every item of such a list keeps its colon, not only the two around the choice word.
+    ['10：30、11：00 還是 12：00？', ['10：30', '11：00', '12：00']],
+    ['1:2, 3:4 or 5:6?', ['1:2', '3:4', '5:6']],
+    ['1:2, 3:4, or 5:6?', ['1:2', '3:4', '5:6']],
+    // `What about` opens a question here and bounds nothing.
+    ['What about 10:30 or 11:00?', ['10:30', '11:00']],
+    ['How about 10:30 or 11:00?', ['10:30', '11:00']],
+    ['How about 10:30 AM or 2:30 PM?', ['10:30 AM', '2:30 PM']],
+    ['What about 10:30, 11:00 or 12:00?', ['10:30', '11:00', '12:00']],
+    ['What about 10：30, 11：00, 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
+    // A word that starts like a unit is no unit.
+    ['10:30 分享還是 11:00？', ['10:30 分享', '11:00']],
+    ['10:30 天氣好還是 11:00？', ['10:30 天氣好', '11:00']],
+    ['10:30 週會還是下午？', ['10:30 週會', '下午']],
+    ['10:30 分享還是 11 點？', ['10:30 分享', '11 點']],
+    ['10:30 個人會議還是 11:00？', ['10:30 個人會議', '11:00']],
+    ['10:30 個人會議還是下午？', ['10:30 個人會議', '下午']],
+    ['明天 10:30 年度會議還是下午？', ['明天 10:30 年度會議', '下午']],
+    ['明天 10:30 日期確認還是下午？', ['明天 10:30 日期確認', '下午']],
+    ['明天 10:30 個人會議還是 11:00 週會？', ['明天 10:30 個人會議', '11:00 週會']],
+    // A number with nothing before it carries no label, whatever unit follows it.
+    ['2:30s or 3:30s?', ['2:30s', '3:30s']],
+    ['2:30 h or 3:30 h?', ['2:30 h', '3:30 h']],
+    ['Use 2:30s or 60s?', ['Use 2:30s', '60s']],
+    // A second choice word between two times gives each its own button.
+    ['10:30, 11:00 or 12:00 or 13:00?', ['10:30', '11:00', '12:00', '13:00']],
+    ['What about 10：30, 11：00 or 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
+    ['10:30 還是 11:00 還是 12:00？', ['10:30', '11:00', '12:00']],
+    ['10:30 or 11:00 or later?', ['10:30', '11:00 or later']],
     // One time alone is not cut either.
     ['10:30 or later?', ['10:30', 'later']],
     // A range or a bound gives no buttons, so a button never drops it (#1640).
     ['Meet from 9:00 to 10:30 or 11:00?', []],
     ['Slots 10:30, 11:00 or 12:00?', []],
+    ['Meet about 10:30 or 11:00?', []],
+    // What `What about` names before the list is no choice.
+    ['What about the logs, delete or keep?', ['delete', 'keep']],
+    ['What about 10:30, keep or move it?', ['keep', 'move it']],
   ] as const) expect([question, read(question)]).toEqual([question, [...options]])
   // A colon that closes a label still starts the options, with or without a space after it.
   for (const [question, options] of [
@@ -1353,6 +1386,16 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['選項1：3 天還是 5 天？', ['3 天', '5 天']],
     ['選項1：30 天還是 60 天？', ['30 天', '60 天']],
     ['Plan 2:30 days or 60 days?', ['30 days', '60 days']],
+    ['選項 2:30 次要還是 60 次要？', ['30 次要', '60 次要']],
+    ['方案 1:12 月底還是 6 月底？', ['12 月底', '6 月底']],
+    ['方案 2:30 天還是 60 天？10:30 或 11:00 開始', ['30 天', '60 天']],
+    ['選項 2:30 天還是 3:30 天？', ['30 天', '3:30 天']],
+    ['Plan 2:30 days or 3:30 days?', ['30 days', '3:30 days']],
+    ['Plan 2:30 days or 3:30 weeks?', ['30 days', '3:30 weeks']],
+    ['Plan (B) 2:30 days or 60 days?', ['30 days', '60 days']],
+    ['選項 2:30 天還是 3:30 週？', ['30 天', '3:30 週']],
+    ['選項 2:30 天試用還是 60 天試用？', ['30 天試用', '60 天試用']],
+    ['選項 2:30 天內還是 60 天內？', ['30 天內', '60 天內']],
     // Another number with a colon elsewhere in the words changes nothing.
     ['Step 2:5 passed. Step 3:7 or 9?', ['7', '9']],
     ['Since 10:30 it fails. Step 3:5 or 7?', ['5', '7']],
@@ -2930,7 +2973,7 @@ test('a list beside the board is work, whichever mark it has and whichever marks
     const told = s.lang === 'en' ? ['Fixed the retry handler', 'Added regression tests'] : s.lang === 'zh-TW' ? ['修好重試', '加上回歸測試'] : ['修好重试', '加上回归测试']
     for (const [marks, line] of [['today’s marks', count], ['the old marks', count.replace('◐', '▸').replace('⚠', '●')]] as const) {
       if (!isBoardAnswer(line)) wrong.push(`${s.lang} ${marks} alone`)
-      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '1. ', '1、']) {
+      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '1. ', '1、', '•', '◦', '‣']) {
         if (isBoardAnswer(`${line}\n\n${told.map(words => `${mark}${words}`).join('\n')}`)) wrong.push(`${s.lang} ${marks}: ${mark}`)
       }
       // The board's own lines stay the board's, the tasks done today with their `✓` among them.
