@@ -649,6 +649,10 @@ If you have already answered message <nonce>, reply only ACK <nonce> and do noth
 AB-<nonce>>>>
 ```
 
+When the message answers a question on the board, `<the text>` is two lines, `Question: <the question>` and `Answer: <what the
+person sent>`, so an AI that asked several at once knows which one is meant. The question is one line of at most 300 characters,
+kept in the store's `question` field until the message finishes; it is left out when it would read as part of the envelope.
+
 Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.` and the ack line is `Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`
 With a source (or `'unverified'`), the who line is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.` and the ack line is the neutral `Reply first with this line alone: ACK <nonce>`.
 Only the source's agent name appears, never its session id. A line beginning with optional

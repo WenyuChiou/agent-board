@@ -4268,7 +4268,7 @@ export const LINES = [
 "          if (isLan)",
 "            return json(res, 403, {});",
 "          o.dropUndo?.();",
-"          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...action.answers === undefined ? {} : { answers: action.answers, ...body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn } } }, action.connection.agent);",
+"          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...action.question === undefined ? {} : { question: action.question }, ...action.answers === undefined ? {} : { answers: action.answers, ...body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn } } }, action.connection.agent);",
 "        }",
 "        if (action.type === \"send\") {",
 "          o.dropUndo?.();",

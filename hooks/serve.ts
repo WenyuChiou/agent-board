@@ -1314,7 +1314,7 @@ export type ServeAction =
   | { type: 'hide'; key: string; text: string }
   | { type: 'unhide'; key: string | null }
   | { type: 'send'; target: AgentTarget; text: string; title: string }
-  | { type: 'message'; connection: Delivery; text: string; title: string; answers?: string }
+  | { type: 'message'; connection: Delivery; text: string; title: string; answers?: string; question?: string }
   | { type: 'refuse'; note: string }
 
 const MAX_REPLY = 4000
@@ -1425,7 +1425,7 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (request.type === 'message') {
     const question = item.type === 'ask' ? item.ask.text : item.row.question ?? ''
     if (isLan || !connected || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
-    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
+    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' ? { question, ...(item.ask.questionId === undefined ? {} : { answers: item.ask.questionId }) } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
   if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }

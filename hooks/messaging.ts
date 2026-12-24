@@ -1,3 +1,4 @@
+import { clipLine } from './clip.ts'
 import { type Strings, ZH_TW } from './i18n.ts'
 import { sha256 } from './sha256.ts'
 
@@ -46,6 +47,9 @@ export type Message = {
   attempted?: number
   // The id of the question this message answers, set only by the board: a kept question finds its own receipt by it.
   answers?: string
+  // The words of the question this answers, in one line, set only by the board, so an AI that asked several is told which
+  // one is meant. Dropped with the text.
+  question?: string
   // For an answer to a mailbox, the turn its session's hook last named when the board queued it (#319): a step end of a
   // later turn refuses it as moved on (MOVED_ON) instead of handing it over.
   boundTurn?: string
@@ -300,7 +304,7 @@ export const senderLabel = (from: string): string => {
 export const textHash = (text: string): string => sha256(JSON.stringify(text))
 // What anyone but the receiver is shown of a message: no nonce or hash, no wake error code (#1609), and a reply without
 // the nonce its ACK line carries.
-export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError'> => ({
+export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, question: _question, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError' | 'question'> => ({
   ...one,
   reply: nonce !== '' && (one.reply === `ACK ${nonce}` || one.reply.startsWith(`ACK ${nonce} `)) ? one.reply.slice(`ACK ${nonce}`.length).trimStart() : one.reply,
 })
@@ -357,7 +361,11 @@ export const dropTurnHolds = (state: MessageState, targets: ReadonlySet<string>)
     : state
 // A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds; an answer settleDone refused
 // keeps its words until its `wordsUntil` (#2431).
-const settled = (one: Message): Message => isFinished(one) && one.wordsUntil === undefined && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+const settled = (one: Message): Message => {
+  if (!isFinished(one) || one.wordsUntil !== undefined || one.text === '' && one.question === undefined && one.reply.length <= ACK_MAX) return one
+  const { question: _question, ...rest } = one
+  return { ...rest, text: '', reply: one.reply.slice(0, ACK_MAX) }
+}
 // An answer settleDone refused, past its `wordsUntil`: from then on it is a finished message like any other.
 const wordsKept = (one: Message, now: number): Message => {
   if (one.wordsUntil === undefined || now < one.wordsUntil) return one
@@ -421,7 +429,7 @@ export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
   ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
   message.from === 'board' ? s.messagesDeliveryAck(message.nonce) : s.messagesDeliveryAckAgent(message.nonce),
   `<<<AB-${message.framingNonce ?? message.nonce}`,
-  message.text,
+  message.question === undefined ? message.text : `Question: ${message.question}\nAnswer: ${message.text}`,
   `AB-${message.framingNonce ?? message.nonce}>>>`,
 ].join('\n')
 
@@ -443,6 +451,16 @@ export const observeSession = (one: SessionExpectation, reports: readonly Progre
 export const messageText = (value: unknown, max = 8000): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error('INVALID_TEXT')
   return value
+}
+// Words that would read as the frame a message goes out in.
+const readsAsFrame = (text: string): boolean =>
+  /^\s*agent board message(?:,| from )/im.test(text) || /reply first with this line alone|start your reply with the line ack|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(text)
+const QUESTION_MAX = 300
+export const isQuestionWords = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= QUESTION_MAX * 2 && !/[\r\n\0]/.test(value)
+// A question's words for the frame: one line, cut when long, and none at all when they would read as the frame.
+const questionWords = (value: unknown): string | undefined => {
+  const { line } = clipLine(typeof value === 'string' ? value.replace(/\0/g, ' ') : '', QUESTION_MAX)
+  return line === '' || readsAsFrame(line) ? undefined : line
 }
 export const isAnswersId = (value: unknown): value is string => typeof value === 'string' && value.length >= 1 && value.length <= 200 && !/[\r\n\0]/.test(value)
 // A turn id a hook names (Codex's `turn_id`), kept as it came.
@@ -476,11 +494,12 @@ export const dismissMessage = (state: MessageState, id: string, now: number): Me
 }
 
 export const queueMessage = (state: MessageState, input: Record<string, unknown>, from: string, target: Connection | undefined, now: number, origin: Origin = 'local', framingNonce?: string, line?: RouteLine, surface?: string): { state: MessageState; message: Message } => {
-  messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
+  messageFields(input, ['id', 'target', 'turn', 'text', 'answers', 'question'])
   if (input.answers !== undefined && !isAnswersId(input.answers)) throw new Error('INVALID_ID')
   const answers = from === 'board' ? input.answers : undefined
+  const question = from === 'board' ? questionWords(input.question) : undefined
   const request = { id: messageId(input.id), target: messageId(input.target), turn: messageId(input.turn), from, text: messageText(input.text) }
-  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|start your reply with the line ack|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
+  if (readsAsFrame(request.text)) throw new Error('TEXT_REFUSED')
   const existing = state.messages.find(one => one.id === request.id)
   if (existing) {
     const isMovedMailbox = request.target === `mailbox_${sha256(existing.to).slice(0, 24)}` && request.turn === 'session'
@@ -510,7 +529,7 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (open.filter(one => one.from === from).length >= PAIR_OPEN_CAP) throw new Error('PAIR_BUSY')
   // Finished messages the count cannot drop still fill the file, so the file has a ceiling of its own.
   if (state.messages.filter(isOpen).length >= OPEN_CAP || state.messages.length >= OPEN_CAP + FINISHED_KEEP_COUNT) throw new Error('MESSAGE_LIMIT')
-  const message: Message = { ...request, ...(answers === undefined ? {} : { answers }), ...(answers === undefined || target.hostTurn === undefined ? {} : { boundTurn: target.hostTurn }), ...(line === undefined ? {} : { line }), ...(surface === undefined ? {} : { surface }), ...(framingNonce === undefined ? {} : { framingNonce }), hash: textHash(request.text), origin, to, hops, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '' }
+  const message: Message = { ...request, ...(answers === undefined ? {} : { answers }), ...(question === undefined ? {} : { question }), ...(answers === undefined || target.hostTurn === undefined ? {} : { boundTurn: target.hostTurn }), ...(line === undefined ? {} : { line }), ...(surface === undefined ? {} : { surface }), ...(framingNonce === undefined ? {} : { framingNonce }), hash: textHash(request.text), origin, to, hops, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '' }
   return { state: { ...state, messages: [...state.messages, message] }, message }
 }
 // `stepEndTurn`: the turn a step-end take ends (Codex's Stop hook, #319).
