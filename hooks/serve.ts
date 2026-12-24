@@ -2520,7 +2520,7 @@ const PAGE_SCRIPT = String.raw`
     try { held = JSON.parse(sessionStorage.getItem(LEFT)); } catch (error) {}
     // A page that loads out of sight can be let go of again without a word, so the storage keeps its copy until it is seen.
     if (!document.hidden) dropHeld();
-    if (!held || !held.drafts || !held.opened || !held.writing || !held.rows) return;
+    if (!held || !held.drafts || !held.opened || !held.writing || !Array.isArray(held.rows)) return;
     pg.drafts = held.drafts;
     opened = held.opened;
     held.writing.forEach(function (key) { cardState[key] = { mode: 'write', text: '' }; });
@@ -4870,9 +4870,9 @@ const PAGE_SCRIPT = String.raw`
   // task and begins the next, the words stay in the next one's box, in the place its row takes (settle), not in Finished.
   function heldRefs() {
     var view = pg.model && pg.model.view;
-    if (!view) return [];
+    if (!view) return leftRows;
     return everyRef(view).filter(function (ref) {
-      return sessionOf(ref) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
+      return (sessionOf(ref) || nameOf(ref)) && (opened[ref.key] === true || opened['card:' + ref.key] === true || selectedKey === ref.key || hasDraft(ref));
     }).map(refFacts);
   }
   function everyRef(view) {
@@ -4883,14 +4883,23 @@ const PAGE_SCRIPT = String.raw`
       return true;
     });
   }
+  // An AI's key without its project: what still names the session of a row whose shelf has not loaded (hooks/view.ts).
+  function nameOf(ref) {
+    var at = ref.key.lastIndexOf('::~');
+    return at < 0 ? '' : JSON.stringify([ref.kind, ref.key.slice(at)]);
+  }
   function refFacts(ref) {
     var one = source(ref);
     return {
       key: ref.key,
-      sourceKey: one.key || ref.key,
+      sourceKey: one.key || ref.sourceKey || ref.key,
       // The same work under another key: its session, and for a question its words.
-      same: JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']),
+      same: sessionOf(ref) ? JSON.stringify([ref.kind, ref.agent, sessionOf(ref), ref.kind === 'question' ? String(one.text || '') : '']) : '',
+      name: nameOf(ref),
     };
+  }
+  function isSameWork(old, one) {
+    return old.same && one.same ? old.same === one.same : !!old.name && old.name === one.name;
   }
   var OPEN_PARTS = ['', 'card:', 'context:', 'done:', 'more:steps:', 'note:', 'ctask:'];
   var movedDrafts = Object.create(null);
@@ -4905,8 +4914,8 @@ const PAGE_SCRIPT = String.raw`
     var facts = everyRef(view).map(refFacts);
     var moves = [];
     held.forEach(function (old) {
-      if (facts.some(function (one) { return one.key === old.key && one.same === old.same; })) return;
-      var next = facts.filter(function (one) { return one.same === old.same && !known[one.key + '\u0001' + one.same]; });
+      if (facts.some(function (one) { return one.key === old.key && isSameWork(old, one); })) return;
+      var next = facts.filter(function (one) { return isSameWork(old, one) && !known[one.key + '\u0001' + one.same]; });
       if (next.length === 1) moves.push([old, next[0]]);
     });
     // Two rows that would both go to one keep what they have: the words of one would take the place of the other's.
@@ -5661,7 +5670,7 @@ const PAGE_SCRIPT = String.raw`
       caret = [railDraftFocus.start, railDraftFocus.end];
       railDraftFocus = null;
     }
-    var held = pg.model ? heldRefs() : leftRows;
+    var held = heldRefs();
     var known = Object.create(null);
     if (pg.model && held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;

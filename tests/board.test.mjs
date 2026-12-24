@@ -6491,6 +6491,41 @@ test('half-typed words follow their row when it stands under another project nam
   })
 })
 
+test('half-typed words follow a stopped row before its shelf has loaded, also through a second load of the page (#2782)', async () => {
+  // The page as the server first gives it: the stopped row is only named, and its words come with its shelf.
+  const opened = async (project, sessionStore, isShelfHeld) => {
+    const source = ['49960001', '49960002'].map((session, index) => groupedBlock(session, 'codex', index ? 'working' : 'ended', project,
+      `Synthetic task ${index}`, ['- [x] Read the notes', '- [ ] Write the summary'], 5, undefined, `synthetic-thread-${index}`)).join('\n')
+    const { board, html } = await groupedPage(source)
+    try {
+      const { model } = (await board.call('GET', '/api/board?group=agent&shelves=first')).json()
+      const shelf = (await board.call('GET', '/api/item?shelf=stopped')).json()
+      assert.equal(shelf.revision, model.shelves.stopped)
+      const items = shelf.items.map(item => ({ ...item, hasCopyBox: true }))
+      const [key] = items.map(item => item.key)
+      const dom = await pageDom(html, model, { sessionStore, width: 800, post: ({ path }) => path === '/api/item?shelf=stopped' && isShelfHeld
+        ? new Promise(() => {}) : Promise.resolve({ ok: true, json: async () => ({ ...shelf, items }) }) })
+      // Not settle for a held shelf: it waits for that request.
+      if (!isShelfHeld) await dom.settle()
+      const row = () => rowsIn(dom.node('board')).find(node => node.getAttribute('data-k') === key)
+      return { dom, key, row }
+    } finally { await board.close() }
+  }
+  for (const between of [[], ['beta-demo'], ['beta-demo', 'gamma-demo']]) {
+    const sessionStore = new Map()
+    const { dom, key, row } = await opened('alpha-demo', sessionStore, false)
+    row().querySelectorAll('button')[0].click()
+    const box = dom.boxes().find(one => one.getAttribute('data-key').startsWith(key))
+    box.value = 'half typed'
+    box.events.input()
+    dom.leave({ persisted: false })
+    for (const project of between) (await opened(project, sessionStore, true)).dom.leave({ persisted: false })
+    const last = await opened('delta-demo', sessionStore, false)
+    assert.notEqual(last.key, key)
+    assert.deepEqual(typingBoxes(last.dom, 'board').map(one => [one.getAttribute('data-key').startsWith(last.key), one.value]), [[true, 'half typed']], `loads between: ${between.length}`)
+  }
+})
+
 test('words sent from a tab that went out of sight meanwhile do not come back when the page loads again (#2782)', async () => {
   await reloadedQuestion(async (html, model) => {
     const sessionStore = new Map()
