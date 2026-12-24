@@ -2520,8 +2520,11 @@ test('an answer reaches its AI with the question it answers, and a message that 
   }
   // Another agent cannot say that it answers a question.
   assert.equal(framed(given({ answers: 'synthetic-q2', question: 'Ship on Friday?' }, 'gemini:synthetic-sender').message), 'Yes')
-  // The question goes with the words of a finished message.
+  // The question stays as long as the words do, and goes with them.
   const taken = given({ answers: 'synthetic-q2', question: 'Ship on Friday?' })
+  const refused = { ...taken.state, messages: [{ ...taken.state.messages[0], status: 'rejected', error: 'MOVED_ON', wordsUntil: now + 1000 }] }
+  assert.equal(pruneMessages(refused, now).messages[0].question, 'Ship on Friday?')
+  assert.equal(pruneMessages(refused, now + 2000).messages[0].question, undefined)
   const done = messageReceipt(taken.state, taken.state.mailboxes[0], { id: 'AB-NAMED', nonce: 'abcdef', status: 'acknowledged', reply: 'ACK abcdef' }, now + 2)
   const [kept] = pruneMessages(done, now + 3).messages
   assert.equal(kept.text, '')
@@ -2538,8 +2541,23 @@ test('an answer pressed on one of three questions tells the AI which of them it 
   const [claimed] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
   assert.match(claimed.prompt, /\nQuestion: Ship on Friday\?\nAnswer: Yes\n/)
   assert.doesNotMatch(claimed.prompt, /Delete the old page|Tell the team/)
+  // Handed back unsent, it goes out again with its question.
+  assert.equal((await board.call('/api/messages/receipt', { connection: connected.id, secret: connected.secret, id: 'AB-THREE-1', nonce: claimed.nonce, status: 'unsent' })).status, 200)
+  const [again] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
+  assert.match(again.prompt, /\nQuestion: Ship on Friday\?\nAnswer: Yes\n/)
   // The board keeps the answer as the person gave it, so the page shows only that.
   assert.equal(JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-THREE-1').text, 'Yes')
+}))
+
+test('an answer names the whole line of its question, the part after a dash too', async () => fixture(async (board, dir) => {
+  const thread = '11111111-2222-4333-8444-555555555555'
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${thread} state=waiting source=turns updated=${new Date().toISOString()} -->\n### Release notes\n- [?] Write the release notes — Which database do we name?\n`)
+  const connected = (await board.call('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).body
+  const [ask] = (await board.call('/api/board')).body.model.asks
+  assert.equal(ask.text, 'Write the release notes')
+  assert.equal((await board.call('/api/act', { key: ask.key, type: 'message', id: 'AB-DASH-1', text: 'Redis', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })).status, 200)
+  const [claimed] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
+  assert.match(claimed.prompt, /\nQuestion: Write the release notes — Which database do we name\?\nAnswer: Redis\n/)
 }))
 
 test('a private folder check accepts only a protected folder with one full-control entry for the current user', () => {

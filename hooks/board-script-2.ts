@@ -257,7 +257,7 @@ export const LINES = [
 "var QUESTION_MAX = 300;",
 "var isQuestionWords = (value) => typeof value === \"string\" && value !== \"\" && value.length <= QUESTION_MAX * 2 && !/[\\r\\n\\0]/.test(value);",
 "var questionWords3 = (value) => {",
-"  const { line } = clipLine(typeof value === \"string\" ? value.replace(/\\0/g, \" \") : \"\", QUESTION_MAX);",
+"  const { line } = clipLine(typeof value === \"string\" ? value.replace(/[\\0-\\x1f\\x7f-\\x9f]/g, \" \") : \"\", QUESTION_MAX);",
 "  return line === \"\" || readsAsFrame(line) ? undefined : line;",
 "};",
 "var isAnswersId = (value) => typeof value === \"string\" && value.length >= 1 && value.length <= 200 && !/[\\r\\n\\0]/.test(value);",

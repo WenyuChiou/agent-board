@@ -459,7 +459,7 @@ const QUESTION_MAX = 300
 export const isQuestionWords = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= QUESTION_MAX * 2 && !/[\r\n\0]/.test(value)
 // A question's words for the frame: one line, cut when long, and none at all when they would read as the frame.
 const questionWords = (value: unknown): string | undefined => {
-  const { line } = clipLine(typeof value === 'string' ? value.replace(/\0/g, ' ') : '', QUESTION_MAX)
+  const { line } = clipLine(typeof value === 'string' ? value.replace(/[\0-\x1f\x7f-\x9f]/g, ' ') : '', QUESTION_MAX)
   return line === '' || readsAsFrame(line) ? undefined : line
 }
 export const isAnswersId = (value: unknown): value is string => typeof value === 'string' && value.length >= 1 && value.length <= 200 && !/[\r\n\0]/.test(value)

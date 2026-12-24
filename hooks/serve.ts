@@ -1424,8 +1424,10 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (!isLan && !connected && connections.some(one => one.scope !== 'mailbox' && one.agent === (agent || 'claude') && one.session === native)) return { type: 'refuse', note: s.messagesContested }
   if (request.type === 'message') {
     const question = item.type === 'ask' ? item.ask.text : item.row.question ?? ''
+    // The whole line the AI wrote: what it asks can stand after the dash.
+    const line = item.type === 'ask' && item.ask.note !== '' ? `${question} — ${item.ask.note}` : question
     if (isLan || !connected || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
-    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' ? { question, ...(item.ask.questionId === undefined ? {} : { answers: item.ask.questionId }) } : {}) }
+    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' ? { question: line, ...(item.ask.questionId === undefined ? {} : { answers: item.ask.questionId }) } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
   if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }
