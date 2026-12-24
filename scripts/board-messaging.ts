@@ -716,7 +716,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         if (source === undefined && secret !== undefined) throw new Error('UNKNOWN_FIELD')
         const sender = source === undefined ? undefined : authenticated(source, secret, now)
         const from = sender === undefined ? 'board' : address(sender.agent, sender.session)
-        messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
+        messageFields(input, ['id', 'target', 'turn', 'text', 'answers', 'question'])
         const isKnown = state.messages.some(one => one.id === input.id)
         if (isStopping && !isKnown) throw new Error('BOARD_STOPPING')
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)

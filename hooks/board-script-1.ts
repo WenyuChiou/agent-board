@@ -11279,5 +11279,18 @@ export const LINES = [
 "`;",
 "var powershellReporter = (fromShell) => reporterSource(fromShell);",
 "var reporterPs1 = () => powershellReporter(false);",
+"",
+"// hooks/clip.ts",
+"var LINE_ROOM = 400;",
+"var LABEL_ROOM = 36;",
+"var LIST_ROOM = 160;",
+"var REASON_MAX = 2000;",
+"var clipLine = (text, room) => {",
+"  const start = text.length > room * 8 + 64 ? text.slice(0, room * 8 + 64) : text;",
+"  const head = Array.from(start.replace(/\\s+/g, \" \").trim());",
+"  if (start !== text && head.length <= room)",
+"    return clipLine(text.replace(/\\s+/g, \" \"), room);",
+"  return { line: head.length > room ? `${head.slice(0, Math.max(1, room - 1)).join(\"\").trimEnd()}…` : head.join(\"\") };",
+"};",
 ""
 ]
