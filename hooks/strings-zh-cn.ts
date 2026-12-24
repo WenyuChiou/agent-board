@@ -1371,7 +1371,7 @@ export const ZH_CN: Strings = {
   pgSearchLabel: '找项目、AI 或内容',
   pgInterfaceCli: 'CLI',
   pgInterfaceApp: 'App',
-  pgRouteQueue: '排队',
+  pgRouteQueue: '稍后送达',
   pgPasteNeeded: '需粘贴',
   pgRowStaleHint: '超过 10 分钟未更新进度',
   pgSearchEmpty: (q: string): string => `找不到“${q}”`,

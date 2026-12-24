@@ -1420,7 +1420,7 @@ export const ZH_TW = {
   pgSearchLabel: '找專案、AI 或內容',
   pgInterfaceCli: 'CLI',
   pgInterfaceApp: 'App',
-  pgRouteQueue: '排隊',
+  pgRouteQueue: '稍後送達',
   pgPasteNeeded: '需貼上',
   pgRowStaleHint: '超過 10 分鐘未更新進度',
   pgSearchEmpty: (q: string): string => `找不到「${q}」`,

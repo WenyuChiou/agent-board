@@ -48,7 +48,7 @@ type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { i
 // ends: the button that ends this message, while it keeps its session from the next one (`endOf`).
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone }; ends?: HeldEnd }
 type HeldEnd = 'takeBack' | 'dismiss'
-type Held = { id: string; ends: HeldEnd; isMany?: true } | { isMany: true }
+type Held = { id: string; ends: HeldEnd; isMany?: true } | { isMany: true } | { isGoing: true }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -672,8 +672,9 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const isMessageSurfaceLost = (one: ShownMessage): boolean => isMailboxSurfaceLost(one, messaging?.mailboxes)
   // held: a message the card does not show that keeps its session from the next one, such as the answer to the session's other
   // question or another AI's message: the oldest that has a button to end it. isMany: ending one alone does not free the session,
-  // which holds as well for one on its way, though it has no button yet.
-  const heldOf = (connection: Connection | undefined, shown: Receipt | undefined): { held?: Held } => {
+  // which holds as well for one on its way, though it has no button yet. isGoing: such a one alone, or the
+  // board's own background run for another question of the session (isRunning); either ends by itself.
+  const heldOf = (connection: Connection | undefined, shown: Receipt | undefined, isRunning = false): { held?: Held } => {
     if (isLan || connection === undefined) return {}
     const to = address(connection.agent, connection.session)
     const holders = (messaging?.messages ?? []).filter(one => one.to === to && holdsSession(one))
@@ -683,7 +684,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       return ends === undefined ? [] : [{ id: one.id, ends }]
     })
     if (first !== undefined) return { held: { ...first, ...(isMany ? { isMany: true as const } : {}) } }
-    return isMany && shown?.ends !== undefined ? { held: { isMany } } : {}
+    if (isMany && shown?.ends !== undefined) return { held: { isMany } }
+    return isRunning || holders.some(one => one.id !== shown?.id) ? { held: { isGoing: true } } : {}
   }
   const onLan = (mode: SendMode): SendMode => (isLan && mode === 'send' ? 'open' : mode)
   const lanInfo = (mode: SendMode, agent: string): string | null => (isLan && mode === 'send' ? s.serveLanSend(agentLabel(agent || 'claude', s)) : null)
@@ -786,7 +788,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(appWait === undefined ? {} : { hostTurn: appWait.hostTurn }) } }),
         ...(appWait?.question === undefined ? {} : { codexWaitUntil: appWait.until }),
         ...receiptOf,
-        ...heldOf(connection, receiptOf.receipt),
+        ...heldOf(connection, receiptOf.receipt, isSending(ask.target) && !sending.has(cardSendKey(item.key))),
         key: item.key,
         ...(ask.questionId === undefined ? {} : { questionId: ask.questionId }),
         project: ask.project,
@@ -1655,6 +1657,8 @@ ${sheetCss}
 .c-line2 .answers:has(.answer-picks){flex-wrap:wrap}
 .c-line2 .answer-picks{display:contents}
 .btn,.answers button,.acts button,.state button,.composer button,.shelf-head,.pfoot .btn{font:inherit;font-size:var(--text-sm);display:inline-flex;align-items:center;max-width:100%;min-height:var(--hit);padding:0 var(--s3);border:1px solid var(--btn-line);border-radius:var(--radius-m);background:var(--surface);color:var(--ink);cursor:pointer;text-align:left;overflow-wrap:anywhere;text-decoration:none;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
+.answers button:disabled,.acts button:disabled,.state button:disabled,.composer button:disabled{border-color:var(--line);color:var(--muted);cursor:not-allowed}
+button.quiet:disabled{border-color:transparent}
 button.primary{background:var(--act);border-color:var(--act);color:var(--on-act)}
 button.quiet{border-color:transparent;background:transparent;color:var(--ink);text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
 .btn:hover:not(.primary):not(:disabled),.answers button:hover:not(.primary):not(:disabled),.acts button:hover:not(.primary):not(:disabled),.state button:hover:not(.primary):not(:disabled),.composer button:hover:not(.primary):not(:disabled){background-color:color-mix(in srgb,var(--ink) 6%,var(--surface))}
@@ -1664,7 +1668,7 @@ button.primary:disabled{background:var(--act);border-color:var(--act);color:var(
 button.chk{position:relative;width:20px;height:20px;margin:0;padding:0;border:1.5px solid var(--line-strong);border-radius:var(--radius-round);background:var(--surface);color:transparent;display:grid;place-items:center;cursor:pointer;font-size:var(--text-xs);line-height:1;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 button.chk:hover,button.chk:focus-visible{border-color:var(--done);color:var(--done);background-color:color-mix(in srgb,var(--done) 10%,var(--surface))}
 .ag.ag-sm{width:16px;height:16px;border-radius:var(--radius-s);font-size:var(--text-xs)}
-.answers button.choice[aria-pressed="true"]{border-color:var(--act);background:color-mix(in srgb,var(--act) 12%,var(--hover))}
+.answers button.choice[aria-pressed="true"]{border-color:var(--act);color:var(--ink);background:color-mix(in srgb,var(--act) 12%,var(--hover))}
 .answers button.answer-send{flex:0 0 var(--hit);width:var(--hit);min-width:var(--hit);justify-content:center;margin-left:auto;padding:0;background:var(--act);border-color:var(--act);color:var(--on-act);font-size:var(--text-sm)}
 .c-line2 .answers button.answer-send{flex:0 0 36px;width:36px;min-width:36px;margin-left:0;padding:0}
 .answers button.answer-send[data-copy="1"]{flex:0 0 auto;width:auto;min-width:var(--hit);gap:var(--s1);padding:0 var(--s3);background:var(--surface);border-color:var(--btn-line);color:var(--ink)}
@@ -2943,7 +2947,7 @@ const PAGE_SCRIPT = String.raw`
   // A message this card does not show keeps the session from the next one: why Send is off, and the button that ends it.
   function heldLine(held, key) {
     var word = w(endWord(held.ends));
-    var box = add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)));
+    var box = add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isGoing ? w('serveSendBusy') : held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)));
     return held.ends ? add(box, add(el('div', 'acts'), dismissButton(word, held, key, true))) : box;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
@@ -3902,7 +3906,8 @@ const PAGE_SCRIPT = String.raw`
       canWrite = true;
       // When a message from the board reaches this agent, from its receiver's record. A question the board has
       // no receiver for (not connected, or on the local network) has no such line: its own words say why it is only copied.
-      var routeNote = ask.lineText && !ask.codexWaitUntil ? fx(el('p', 'note', ask.lineText), true) : null;
+      // While another message holds the session, the line that says so stands in its place.
+      var routeNote = ask.lineText && !ask.codexWaitUntil && !ask.held ? fx(el('p', 'note', ask.lineText), true) : null;
       if (routeNote) add(detailHost, routeNote);
       else if (ask.info) add(detailHost, el('p', 'note', ask.info));
       if (options.length) {
@@ -4091,6 +4096,8 @@ const PAGE_SCRIPT = String.raw`
       add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
     if (ask.held) add(isCardSheetSelected ? detailHost : body, heldLine(ask.held, key));
+    // The wide panel has the choices a second time, so it says a second time why they are off.
+    if (ask.held && isCardRailSelected && !isCardSheetSelected) add(detailHost, heldLine(ask.held, key));
     if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     if (ask.codexWaitUntil) {

@@ -171,6 +171,41 @@ test('two, three and five choices and one of 40 letters are all under the questi
   } finally { await browser.close() }
 })
 
+test('a choice that is off looks different from one that can be pressed, and the one that was picked keeps its look (#2678)', { timeout: 60_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const colorScheme of ['light', 'dark']) {
+      const { page, context } = await open(browser, 'en', { viewport: { width: 1280, height: 900 }, colorScheme }, model => {
+        model.asks[1].isSending = true
+        model.asks[1].held = { isGoing: true }
+      })
+      const looks = index => page.locator('#needs article.card').nth(index).locator('.choice').evaluateAll(nodes => nodes.map(node => {
+        const { color, borderTopColor, cursor, backgroundColor } = getComputedStyle(node)
+        return { isOff: node.disabled, words: color, line: borderTopColor, cursor, fill: backgroundColor }
+      }))
+      const [on] = await looks(0), off = await looks(1)
+      assert.equal(on.isOff, false)
+      assert.equal(on.cursor, 'pointer')
+      for (const one of off) {
+        assert.equal(one.isOff, true)
+        assert.equal(one.cursor, 'not-allowed', colorScheme)
+        assert.notEqual(one.words, on.words, `${colorScheme}: fainter words`)
+        assert.notEqual(one.line, on.line, `${colorScheme}: a fainter line`)
+      }
+      // The choice whose own answer is on its way still shows which one it is.
+      const first = page.locator('#needs article.card').first().locator('.choice').first()
+      await first.click()
+      await page.mouse.move(0, 0)
+      const picked = (await looks(0))[0]
+      await first.evaluate(node => { node.disabled = true })
+      const [own, other] = await looks(0)
+      assert.deepEqual([own.words, own.line, own.fill], [picked.words, picked.line, picked.fill], `${colorScheme}: the picked one`)
+      assert.notDeepEqual([other.line, other.fill], [own.line, own.fill])
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
 test('what opens under a question names its task and then says when the answer arrives, both after the choices, on the card, in the panel and in the phone sheet (#2686)', { timeout: 90_000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -186,6 +221,38 @@ test('what opens under a question names its task and then says when the answer a
       assert.deepEqual(read.slice(read.indexOf(FIVE[lang][0])), [...FIVE[lang], 'send', 'Synthetic batch task', 'Synthetic arrival line'], `${lang} ${width}`)
       if (width === 1280) assert.deepEqual(read.slice(0, 2), ['q', 'c-ai'], lang)
       await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('a question whose choices are off for another message says why wherever its choices stand: on the card, in the side panel and in the phone sheet (#2678)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const [width, places] of [[1280, ['#needs article.card']], [1440, ['#needs article.card', '#detail-rail']], [375, ['#detail-rail']]]) {
+      for (const held of [{ isGoing: true }, { id: 'synthetic-other', ends: 'takeBack' }]) {
+        const { page, context, s } = await open(browser, 'zh-TW', { viewport: { width, height: 900 } }, model => {
+          Object.assign(model.asks[0], { isSending: true, held, lineText: 'Synthetic arrival line' })
+        })
+        await page.locator('#needs article.card').first().locator('button.q-toggle').click()
+        const line = held.isGoing ? s.serveSendBusy : s.serveSendHeldOther(s.messageTakeBack)
+        for (const place of places) {
+          const name = `${width} ${place} ${line}`
+          const part = page.locator(place).first()
+          await part.getByText(line, { exact: true }).waitFor()
+          assert.equal(await part.locator('.choice').first().isDisabled(), true, name)
+          assert.equal(await part.getByText(line, { exact: true }).count(), 1, name)
+          assert.equal(await part.getByText('Synthetic arrival line').count(), 0, `${name}: nothing beside it says when an answer arrives`)
+          assert.equal(await part.getByRole('button', { name: s.messageTakeBack, exact: true }).count(), held.isGoing ? 0 : 1, name)
+        }
+        if (!held.isGoing) {
+          const [ending] = await Promise.all([
+            page.waitForRequest('**/api/messages/dismiss'),
+            page.locator(places.at(-1)).first().getByRole('button', { name: s.messageTakeBack, exact: true }).click(),
+          ])
+          assert.deepEqual(ending.postDataJSON(), { id: 'synthetic-other' }, `${width}: the button there ends it`)
+        }
+        await context.close()
+      }
     }
   } finally { await browser.close() }
 })
