@@ -656,6 +656,24 @@ test('a Done row of an idle Claude session with no connection has no send route 
   assert.equal(card.canSend, undefined)
 })
 
+test('a Done row that can be sent to names an earlier message that keeps Send off, with the button that ends it (#2678)', async () => {
+  const to = 'claude:c1000001'
+  const unconfirmed = doneMessage({ id: 'first', to, status: 'uncertain', error: 'DISCONNECTED', created: NOW - 60_000 })
+  const waiting = doneMessage({ id: 'second', to, status: 'queued', created: NOW - 1000 })
+  const modelWith = messages => serveModel(buildView(parseProgress(idleClaudeDone), [], null, NOW, 0, {}, EN), [], EN, new Set(), false, { connections: [claudeConnection], messages }, false, GROUP)
+  const [card] = modelWith([unconfirmed, waiting]).finished
+  assert.deepEqual([card.isSending, card.receipt.id, card.receipt.ends, card.held], [true, 'second', 'takeBack', { id: 'first', ends: 'dismiss', isMany: true }])
+  assert.equal(modelWith([waiting]).finished[0].held, undefined, 'the message it shows is no other one')
+  assert.equal(modelWith([{ ...unconfirmed, to: 'claude:c1000002' }, waiting]).finished[0].held, undefined, 'nor is one to another session')
+  const dom = await pageDom(servePage(EN, 'synthetic'), modelWith([unconfirmed, waiting]), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(dom, 'all', EN.pgDone)
+  const board = dom.node('board')
+  assert.ok(board.readText.includes(EN.serveSendHeldMany), board.readText)
+  dom.buttons(board).find(one => one.textContent === EN.messageDismiss).click()
+  await dom.flush()
+  assert.deepEqual(dom.requests.at(-1).body, { id: 'first' })
+})
+
 test('the network page never gets a send route on a Done row (#2504)', () => {
   const [card] = doneModelWith(idleClaudeDone, { isLan: true }).finished
   assert.equal(card.send, undefined)

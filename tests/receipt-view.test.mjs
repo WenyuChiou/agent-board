@@ -103,7 +103,7 @@ const pageButtons = (receipt, agent = 'codex', canSend = true) => {
     return page.slice(start, page.indexOf('\n  }\n', start) + 4)
   }
   // Before #2150 the page kept its own failed rule, receiptFailed.
-  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'claudeReceipt', 'receiptLine']
+  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine']
   const node = (tag, cls, text) => {
     const one = { tag, cls, text, children: [], attributes: {} }
     one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -139,7 +139,7 @@ test('an ended-uncertain receipt reads failed on the page and offers a retry', (
   const queued = surfacesOf(v, messagingOf('queuedForHook', { from: 'board', to: TO, answers: QUESTION }), now).page.asks[0].receipt
   assert.equal(queued?.shown?.state, 'queued')
   assert.equal('isFailed' in queued, false)
-  assert.deepEqual(pageButtons(queued), [])
+  assert.deepEqual(pageButtons(queued), ['messageTakeBack'])
 })
 
 test('a Claude card offers Send again when its turn ended uncertain, keeps rejected retry, and preserves other branches (#2220)', () => {
@@ -208,6 +208,12 @@ test('a message held for a running app turn reads accepted in the terminal board
   // The store read the way the pane's register.tsx reads it gives the same message.
   const text = JSON.stringify({ version: 2, ...sampleOf('claimed').state })
   assert.equal(queuedMessagingOf(text, NOW).messages.length, 1)
+  // On the page it draws no button while the board's own run of the turn lasts: the run ends by itself (#2678).
+  const onPage = stored => surfacesOf(v, stored, now).page.groups.flatMap(g => g.rows).find(r => r.agent === 'codex').receipt
+  assert.equal(onPage(messaging).ends, undefined)
+  // Nor in the seconds a claim is on its way; after them nothing else would let the next message in.
+  assert.equal(onPage(messagingOf('claimed', { created: now, claimed: now, updated: now })).ends, undefined)
+  assert.equal(onPage(messagingOf('claimed')).ends, 'dismiss')
   // Once its receipt is in, or an error came, it reads by that receipt on every surface.
   const lost = surfacesOf(v, messagingOf('claimed', { isAfterAppQuit: true, error: 'DISCONNECTED' }), now)
   assert.equal(lost.json.working.find(r => r.agent === 'codex')?.message?.state, 'unsure')
