@@ -413,11 +413,13 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       }
       const releasedAt = Date.now()
       const until = releasedAt + 10_000
-      while (readRecord().state !== 'waiting' && Date.now() < until) await new Promise(done => setTimeout(done, 25))
+      // The replay writes the record first and takes the event's file away last.
+      const waitingFiles = () => readdirSync(join(data, 'pending')).filter(name => name.endsWith('.json'))
+      while ((readRecord().state !== 'waiting' || waitingFiles().length > 0) && Date.now() < until) await new Promise(done => setTimeout(done, 25))
       const after = readRecord()
       assert.equal(after.state, 'waiting')
       assert.ok(queued.some(entry => entry.at === after.appliedAt))
-      assert.deepEqual(readdirSync(join(data, 'pending')).filter(name => name.endsWith('.json')), [])
+      assert.deepEqual(waitingFiles(), [])
       // The page has no separate "is working" label any more (a task in Working now is working); after the queued Stop
       // is applied it still shows the one task, once, with the lifecycle step the record now holds.
       await page.reload()
