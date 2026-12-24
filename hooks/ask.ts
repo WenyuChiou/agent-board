@@ -203,11 +203,11 @@ const LAST_NUMBER = /(?:還是|还是|或是?|\bor\b)\s*\d+([:：]\d+)?(.*)/i
 // Whether the number after the colon is an amount, so the colon closes a label. A label has a word right before its number, so
 // `2:30 h or 3:30 h?` has none. A unit after the number that follows the choice word says it is an amount (`Plan 2:30 days or 3:30
 // weeks?`), a time with no unit there says it is not (`10:30 個人會議還是 11:00？`), and a word that only opens like a unit is none
-// (`10:30 週會還是下午？`) unless the same one follows there (`選項 2:30 次要還是 60 次要？`). Only the words up to the end of the
+// (`10:30 週會還是下午？`) unless a plain number with the same one follows there (`選項 2:30 次要還是 60 次要？`). Only the words up to the end of the
 // question tell.
 const isLabelled = (before: string, after: string): boolean => {
   const unit = UNIT_NEXT.exec(after)?.[1]
-  if (unit === undefined || !/[\p{L}\p{N}]\s*$/u.test(before)) return false
+  if (unit === undefined || !/[\p{L}\p{N})）\]】」]\s*$/u.test(before)) return false
   const last = LAST_NUMBER.exec(after.split(/[。！？!?；;\n]/)[0] ?? '')
   const lastUnit = UNIT_NEXT.exec(last?.[2] ?? '')?.[1]
   if (last?.[1] !== undefined) return lastUnit !== undefined && !UNIT_WORD.test(after)
@@ -259,13 +259,14 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
   return isList && items.length >= 2 && items.every(isItem) ? items : null
 }
 
-// Splits `0.6.0 還是 1.0.0？` or a list Claude gave into options. The first option is the
-// clause right before 還是 / or, so `先開旗標，還是全部開？` and `A first, or B?` read too.
 // Two times that a second choice word joins are two choices, never one button that sends both (`10:30, 11:00 or 12:00 or 13:00?`).
 const eachTime = (option: string): string[] => {
   const each = option.split(/\s*(?:還是|还是|或是?|\bor\b)\s*/i)
   return each.every(one => /^\d+[\uFDD0\uFDD1:：]\d/.test(one)) ? each : [option]
 }
+
+// Splits `0.6.0 還是 1.0.0？` or a list Claude gave into options. The first option is the
+// clause right before 還是 / or, so `先開旗標，還是全部開？` and `A first, or B?` read too.
 // `What about 10:30, 11:00 or 12:00?` only asks: with nothing but times up to the choice word, its `about` bounds none of them
 // and belongs to none. Before anything else it may name the subject (`What about 10:30, keep or move it?`) and stays (#2690).
 const ASKS_TIMES = /\b(?:what|how)\s+about\s+(?=(?:\d+(?:[\uFDD0\uFDD1]\d+)+(?!\d)(?:\s*[ap]\.?m\b\.?)?(?:\s*,)?\s*)+or\b)/i

@@ -5671,7 +5671,7 @@ export const LINES = [
 "var LAST_NUMBER = /(?:還是|还是|或是?|\\bor\\b)\\s*\\d+([:：]\\d+)?(.*)/i;",
 "var isLabelled = (before, after) => {",
 "  const unit = UNIT_NEXT.exec(after)?.[1];",
-"  if (unit === undefined || !/[\\p{L}\\p{N}]\\s*$/u.test(before))",
+"  if (unit === undefined || !/[\\p{L}\\p{N})）\\]】」]\\s*$/u.test(before))",
 "    return false;",
 "  const last = LAST_NUMBER.exec(after.split(/[。！？!?；;\\n]/)[0] ?? \"\");",
 "  const lastUnit = UNIT_NEXT.exec(last?.[2] ?? \"\")?.[1];",
