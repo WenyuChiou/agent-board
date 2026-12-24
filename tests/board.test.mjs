@@ -15043,6 +15043,26 @@ test('tasks done on the away line opens the Done list', async () => {
   assert.equal(shelf.scrolled, true)
 })
 
+test('a task that finished while away counts and is marked new though a search leaves it out, and the line shows it (#2472)', async () => {
+  const base = cardsModel('codex')
+  const later = { ...base, groups: [], recent: [{ ...base.groups[0].rows[0] }] }
+  const dom = await pageDom(await sourcePage('en'), base, { now: ONE_LINE_NOW })
+  await seek(dom, 'nothing-has-this-word')
+  dom.hideTab()
+  dom.setNow(ONE_LINE_NOW + 42 * 60 * 1000)
+  dom.showTab()
+  await dom.redraw(later)
+  await dom.settle()
+  assert.equal(awayLine(dom), 'Away for 42 min · 1 task done')
+  const finished = () => dom.query('[data-k="row"]')[0]
+  assert.ok(!finished() || !isPageVisible(finished()) || finished().hidden, 'the search leaves the finished task out')
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'link').click()
+  await dom.settle()
+  assert.equal(dom.node('search').value, '', 'the search that hid it is gone')
+  assert.ok(finished() && isPageVisible(finished()) && !finished().hidden, 'the finished task shows')
+  assert.equal(finished().getAttribute('data-mark'), 'fresh', 'and carries the new mark')
+})
+
 test('status marks: a task that finished while away carries the new mark through a refresh until the away line goes', async () => {
   const base = cardsModel('codex')
   const later = {
