@@ -3754,7 +3754,7 @@ test('a live question with the id of a retained one offers no Resolve on its car
     world.mtime += 1
     await clock.advance(2_000)
     expect(JSON.stringify(await ui.drawn())).not.toContain(`"${key}::resolve"`)
-    expect(JSON.stringify(await ui.drawn())).not.toMatch(/`${taskKey('demo', 'codex', 'a1b2c3d4')}::1::resolve`/)
+    expect(JSON.stringify(await ui.drawn())).not.toContain(`"${taskKey('demo', 'codex', 'a1b2c3d4')}::1::resolve"`)
   } finally {
     await ui.unmount()
   }
