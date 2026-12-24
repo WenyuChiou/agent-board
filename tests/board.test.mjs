@@ -15405,6 +15405,26 @@ test('a question on a task that gets a new title keeps the answer half typed und
   } finally { await board.close() }
 })
 
+test('a choice picked before the end of the turn asks its question again stays picked', async () => {
+  const model = cardsModel()
+  const asked = (key, text) => {
+    const next = JSON.parse(JSON.stringify(model).replaceAll(JSON.stringify(model.asks[0].key), JSON.stringify(key)))
+    next.asks[0] = { ...next.asks[0], text, answers: ['Blue', 'Green'], send: 'send', session: 'synthetic-session' }
+    return next
+  }
+  const dom = await pageDom(await sourcePage(), asked('ask:first', 'Blue or green?'))
+  const picked = key => pressWalk(cardWithKey(dom, key)).filter(node => node.className === 'choice' && node.getAttribute('aria-pressed') === 'true').map(node => node.textContent)
+  selectAnswer(cardWithKey(dom, 'ask:first'), 'Green')
+  assert.deepEqual(picked('ask:first'), ['Green'])
+  // The turn ends: the same question has a new key.
+  await dom.redraw(asked('ask:again', 'Blue or green?'))
+  assert.deepEqual(picked('ask:again'), ['Green'])
+  assert.equal(pressWalk(cardWithKey(dom, 'ask:again')).find(node => node.className === 'answer-send').disabled, false)
+  // Another question in its place starts with nothing picked.
+  await dom.redraw(asked('ask:other', 'Green or blue?'))
+  assert.deepEqual(picked('ask:other'), [])
+})
+
 test('a new title that hands another row the first one\'s key opens only the renamed row, with its words (#2759)', async () => {
   const twin = (index, title, minutes) => running(index, 'alpha-demo', minutes, title)
   const first = await groupedPage([twin(0, 'Shared title', 1), twin(1, 'Shared title', 2)].join('\n'))
