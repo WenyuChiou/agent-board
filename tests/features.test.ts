@@ -4897,8 +4897,8 @@ test('a key does nothing to a line that took the chosen one’s place before the
   const docs = before.findIndex(item => item.type === 'row' && item.row.title === 'Fix the broken links')
   let state = pinned(emptyBoardState, before)
   for (let index = 0; index < docs; index += 1) state = pinned(boardKey(state, 'down', before, STRINGS.en).state, before)
-  // Another session archives the block under the cursor; another line now sits where it was.
-  const after = boardItems(buildView(parseProgress(WORK_FILE.replace('Fix the broken links', 'Wire the money')), [], null, now, 0, {}, STRINGS.en), [])
+  // Another session archives the block under the cursor; another session's line now sits where it was.
+  const after = boardItems(buildView(parseProgress(WORK_FILE.replaceAll('b2c3d4e5', 'c3d4e5f6').replace('Fix the broken links', 'Wire the money')), [], null, now, 0, {}, STRINGS.en), [])
   const pressed = boardKey(pinned(state, after), 'a', after, STRINGS.en)
   expect(pressed.action).toBeNull()
   expect(pressed.state.note).toBe(STRINGS.en.boardLineChanged)
@@ -4962,16 +4962,17 @@ test('on the terminal board a row that takes the title of a removed one is not o
     `<!-- auto session=${session} agent=codex state=working updated=2026-10-17T08:${minute}:00Z -->\n### Shared title\n- [~] Now ${session}\n- [ ] Later ${session}\n<!-- /auto session=${session} -->\n`
   const itemsOf = (...blocks: string[]) => boardItems(buildView(parseProgress(`## api\n${blocks.join('')}`), [], null, now, 0, {}, STRINGS.en), [])
   const both = itemsOf(block('a1000000', 44), block('a2000000', 43))
-  const at = both.findIndex(item => !item.key.endsWith('#2'))
-  const drawn = pinned({ ...emptyBoardState, selected: at, key: both[at]!.key }, both)
-  const opened = pinned(boardKey(drawn, 'enter', both, STRINGS.en).state, both)
-  expect(opened.open).toBe(both[at]!.key)
-  const sessionOf = (item: (typeof both)[number]): string => item.type === 'row' ? item.row.target?.session ?? '' : ''
-  const [mine, other] = sessionOf(both[at]!) === 'a1000000' ? [block('a1000000', 44), block('a2000000', 43)] : [block('a2000000', 43), block('a1000000', 44)]
-  expect(itemsOf(other)[0]!.key).toBe(both[at]!.key)
-  expect(pinned(opened, itemsOf(other)).open).toBe(null)
-  expect(pinned(opened, itemsOf(mine)).open).toBe(both[at]!.key)
-  expect(pinned(boardKey(pinned(opened, itemsOf(other)), 'enter', itemsOf(other), STRINGS.en).state, itemsOf(other)).open).toBe(both[at]!.key)
+  const left = [itemsOf(block('a1000000', 44)), itemsOf(block('a2000000', 43))]
+  for (const at of [0, 1]) {
+    const mine = left.find(items => items[0]!.key === both[at]!.key)!, other = left.find(items => items !== mine)!
+    expect(both.length).toBe(2)
+    const opened = pinned(boardKey(pinned({ ...emptyBoardState, selected: at, key: both[at]!.key }, both), 'enter', both, STRINGS.en).state, both)
+    // `boardLayout` opens the line whose key `open` holds.
+    expect(opened.open).toBe(both[at]!.key)
+    expect(other[0]!.key).toBe(both[1 - at]!.key)
+    expect(pinned(opened, mine).open).toBe(mine[0]!.key)
+    expect(pinned(opened, other).open === other[0]!.key).toBe(false)
+  }
 })
 
 test('two hand-kept tasks with the same title and next step are told apart by how many share them: a press meant for the first is refused once it has gone, on the page and on the board', () => {

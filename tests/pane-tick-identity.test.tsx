@@ -195,19 +195,21 @@ test('a pane row that takes the title of a removed one is not open, and opens wi
   await probeStart($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const isShown = async (session: string): Promise<boolean> => JSON.stringify(await ui.findAll({ type: 'Text' })).includes(`Later ${session}`)
-  const key = 'Demo::Shared title'
-  await ui.press({ key })
+  const rows = async (): Promise<string[]> => (await ui.findAll({ type: 'Button' })).map(one => String(one.key)).filter(key => /^Demo::[^:]*$/.test(key))
+  const [first] = await rows()
+  expect((await rows()).length).toBe(2)
+  await ui.press({ key: first! })
   const opened = await isShown('a1000000') ? 'a1000000' : 'a2000000'
   const other = opened === 'a1000000' ? 'a2000000' : 'a1000000'
   expect([await isShown(opened), await isShown(other)]).toEqual([true, false])
   world.files.set(FILE, `## Demo\n${block(other, 57)}`)
   world.mtime += 1
   await clock.advance(2100)
-  expect(await ui.find({ type: 'Button', key: `${key}#2` })).toBeUndefined()
-  expect(await isShown(other)).toBe(false)
-  await ui.press({ key })
+  const [key, ...more] = await rows()
+  expect([more.length, await isShown(other)]).toEqual([0, false])
+  await ui.press({ key: key! })
   expect(await isShown(other)).toBe(true)
-  await ui.press({ key })
+  await ui.press({ key: key! })
   expect(await isShown(other)).toBe(false)
   await ui.unmount()
 })

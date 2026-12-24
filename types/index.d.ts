@@ -319,7 +319,6 @@ declare module 'claude-code' {
       now: number
       hasTaskTools: boolean
       expanded: string
-      expandedOwner: string
       pressResults: Record<string, ProgressPressResult>
       answer: ProgressAnswer | null
       resolveResult: ResolveResult | null

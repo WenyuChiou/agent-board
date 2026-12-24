@@ -83,6 +83,7 @@ import {
   takeInbox,
   takenName,
   takenOf,
+  taskKey,
   test,
   upsertAutoBlock,
   withSeen,
@@ -264,9 +265,9 @@ test('a torn question ledger is moved aside and rebuilt from its source copies, 
   expect(storedQuestion(world, 'Publish, OK?')).toBe(id)
   for (const [path, text] of captures) expect(world.files.get(path)).toBe(text)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'demo::Release::0::hide' })
+  await ui.press({ key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::0::hide` })
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}').answered).toEqual([id])
-  expect(await ui.find({ type: 'Button', key: 'demo::Release::0::unhide' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::0::unhide` })).toBeDefined()
   expect(world.files.get(FILE)).toBe(board)
   let ledgerReads = 0
   world.beforeRead = path => {
@@ -275,7 +276,7 @@ test('a torn question ledger is moved aside and rebuilt from its source copies, 
   await clock.advance(2100)
   expect([...world.files].filter(([path]) => path.startsWith(`${QUESTIONS}.torn-`)).map(([, text]) => text)).toEqual([torn, '{"records":['])
   expect(storedQuestion(world, 'Publish, OK?')).toBe(id)
-  expect(await ui.find({ type: 'Button', key: 'demo::Release::0::unhide' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::0::unhide` })).toBeDefined()
   await ui.unmount()
 })
 
@@ -730,11 +731,11 @@ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) for (const days of [4, 8])
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'ask::demo::Release::0' })
-  expect(await ui.find({ type: 'Button', key: 'demo::Release::0::hide' })).toBeDefined()
-  await ui.press({ key: 'demo::Release::0::hide' })
+  await ui.press({ key: `ask::${taskKey('demo', 'codex', 'a1b2c3d4')}::0` })
+  expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::0::hide` })).toBeDefined()
+  await ui.press({ key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::0::hide` })
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}').answered).toEqual([ledger.records[0]!.id])
-  await ui.press({ key: 'demo::Release::0::unhide' })
+  await ui.press({ key: `${taskKey('demo', 'codex', 'a1b2c3d4')}::0::unhide` })
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}').answered).toEqual([])
   expect(world.files.get(FILE)).toBe(board)
   expect(JSON.parse(world.files.get(QUESTIONS) ?? '{}').records.find((row: { id: string }) => row.id === ledger.records[0]!.id)?.firstObserved).toBe(firstAt)
@@ -781,11 +782,11 @@ test('a closed Claude session question folds into Older unanswered when its sess
   expect(await ui.find({ type: 'Button', key: 'section::waiting' })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'section::older' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'section::stoppedAsking' })).toBeDefined()
-  await ui.press({ key: 'ask::older::demo::Release::0' })
-  expect(await ui.find({ type: 'Button', key: 'older::demo::Release::0::hide' })).toBeDefined()
-  await ui.press({ key: 'older::demo::Release::0::hide' })
+  await ui.press({ key: `ask::older::${taskKey('demo', 'claude', 'a1b2c3d4')}::0` })
+  expect(await ui.find({ type: 'Button', key: `older::${taskKey('demo', 'claude', 'a1b2c3d4')}::0::hide` })).toBeDefined()
+  await ui.press({ key: `older::${taskKey('demo', 'claude', 'a1b2c3d4')}::0::hide` })
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}').answered).toEqual([id])
-  expect(await ui.find({ type: 'Button', key: 'demo::Release::0::unhide' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('demo', 'claude', 'a1b2c3d4')}::0::unhide` })).toBeDefined()
   await ui.unmount()
 })
 
@@ -795,26 +796,26 @@ test('a pane hide survives step movement and whitespace and a corrupt identity f
   const clock = engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  await ui.press({ key: 'data-pipeline::Ship::1::hide' })
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::1::hide` })
   const hidden = world.files.get(ANSWERED)
   world.files.set(FILE, board.replace('- [x] Read\n- [?] Ship it, OK?', '- [?] Ship  it,\tOK?\n- [x] Read\n- [x] Inserted'))
   world.mtime += 1
   await clock.advance(2100)
-  expect(await ui.find({ type: 'Button', key: 'data-pipeline::Ship::0::hide' })).toBeUndefined()
-  expect(await ui.find({ type: 'Button', key: 'data-pipeline::Ship::0::unhide' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0::hide` })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0::unhide` })).toBeDefined()
   expect(world.files.get(ANSWERED)).toBe(hidden)
-  await ui.press({ key: 'data-pipeline::Ship::0::unhide' })
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0::unhide` })
   world.files.set(QUESTIONS, '{"version":999}')
   world.mtime += 1
   await clock.advance(2100)
-  await ui.press({ key: 'data-pipeline::Ship::0::hide' })
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0::hide` })
   expect(world.files.get(QUESTIONS)).toBe('{"version":999}')
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}')).toEqual({ answered: [] })
-  expect(besideButton(await ui.findAll({ type: 'Box' }), 'data-pipeline::Ship::0::hide')).toContain(ZH_TW.pressLedgerFailed)
+  expect(besideButton(await ui.findAll({ type: 'Box' }), `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0::hide`)).toContain(ZH_TW.pressLedgerFailed)
   world.files.set(QUESTIONS, '')
   world.mtime += 1
   await clock.advance(2100)
-  await ui.press({ key: 'data-pipeline::Ship::0::hide' })
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0::hide` })
   expect(world.files.get(QUESTIONS)).toBe('')
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}')).toEqual({ answered: [] })
   await ui.unmount()
@@ -833,16 +834,16 @@ test('an incomplete report cannot commit legacy migration and a falsely successf
   world.mtime += 1
   await clock.advance(4200)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Button', key: 'data-pipeline::Ship::1::unhide' })).toBeDefined()
-  await ui.press({ key: 'data-pipeline::Ship::1::unhide' })
+  expect(await ui.find({ type: 'Button', key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::1::unhide` })).toBeDefined()
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::1::unhide` })
   world.files.delete(QUESTIONS)
   world.ignoreQuestionWrites = true
   world.mtime += 1
   await clock.advance(2100)
-  await ui.press({ key: 'data-pipeline::Ship::1::hide' })
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::1::hide` })
   expect(world.files.get(QUESTIONS)).toBeUndefined()
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}')).toEqual({ answered: [] })
-  expect(besideButton(await ui.findAll({ type: 'Box' }), 'data-pipeline::Ship::1::hide')).toContain(ZH_TW.pressLedgerFailed)
+  expect(besideButton(await ui.findAll({ type: 'Box' }), `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::1::hide`)).toContain(ZH_TW.pressLedgerFailed)
   await ui.unmount()
 })
 
@@ -852,7 +853,7 @@ test('retirement proofs reject stale active replay and proof storage failures ke
   const clock = engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  const key = 'data-pipeline::Ship::0'
+  const key = `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0`
   await ui.press({ key: `${key}::hide` })
   const stale = world.files.get(QUESTIONS) ?? ''
   const oldHide = world.files.get(ANSWERED) ?? ''
@@ -903,7 +904,7 @@ test('a proof left pending after a failed write is written whole over the torn c
   const clock = engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  const key = 'data-pipeline::Ship::0'
+  const key = `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0`
   const id = storedQuestion(world, 'Ship it, OK?')
   const proof = questionProofPath(FILE, 'retired', sha256(id))
   // The write of the proof fails, so it stays pending.
@@ -952,7 +953,7 @@ test('a question marked answered leaves Waiting on you until that session asks s
   })
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  const key = "data-pipeline::Backfill last year's events::0"
+  const key = `${taskKey('data-pipeline', 'claude', 'a1b2c3d4-1111-2222-3333')}::0`
   expect(await ui.find({ type: 'Button', key: `${key}::hide`, text: '已回覆，先隱藏' })).toBeDefined()
 
   // Only the list beside progress.md changes: the block stays its session's, and no prompt goes.
@@ -1046,7 +1047,7 @@ test('historical hide marks survive failed reads while an observed renewed quest
   expect(page).toContain('Backfill last year')
   expect(JSON.parse(page).hidden).toHaveLength(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  const item = "data-pipeline::Backfill last year's events::0"
+  const item = `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0`
   expect(await ui.find({ type: 'Button', key: `${item}::unhide` })).toBeDefined()
 
   // Another program holds the list: a press does not write over it, and says it did not stick.
@@ -1105,7 +1106,7 @@ test('an unmappable historical hide is retained without holding up a later queue
   expect((await $.command.run(TIDY)).text).toBe(ZH_TW.tidyNothing)
   await clock.advance(2100)
   // The mark went, and a press queued after it still lands.
-  const item = "data-pipeline::Backfill last year's events::0"
+  const item = `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0`
   await ui.press({ key: `${item}::hide` })
   expect(JSON.parse(world.files.get(ANSWERED) ?? '{}')).toEqual({ answered: ['a1b2c3d4 1 Drop the old table, OK?', migrationKey('a1b2c3d4 1 Drop the old table, OK?'), storedQuestion(world, 'Keep the old table, OK?')] })
   await ui.unmount()
@@ -1178,7 +1179,7 @@ test('an answered list that is not JSON is left alone while it may be half-writt
   const clock = engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  const item = "data-pipeline::Backfill last year's events::0"
+  const item = `${taskKey('data-pipeline', 'claude', 'a1b2c3d4')}::0`
   expect(await ui.find({ type: 'Button', key: `${item}::unhide` })).toBeDefined()
   // Another write is caught half-way: the pane keeps the list in hand, and a press leaves the file.
   world.files.set(ANSWERED, '{')
@@ -1993,16 +1994,16 @@ test('another agent’s question is answered there, but its command can be copie
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
 
-  await ui.press({ key: "ask::data-pipeline::Backfill last year's events::1" })
+  await ui.press({ key: `ask::${taskKey('data-pipeline', 'gemini', '3db00eaf')}::1` })
   expect(await ui.find({ type: 'Text', text: '$ gcloud auth login' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /到「Backfill last year's events」那個對話（Gemini CLI）回覆/ })).toBeDefined()
   // A block that left no session id offers none to copy, and says there is no way back.
-  expect(await ui.find({ type: 'Button', key: "data-pipeline::Backfill last year's events::1::id" })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: `${taskKey('data-pipeline', 'gemini', '3db00eaf')}::1::id` })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /對話 ID|3db00eaf/ })).toBeUndefined()
-  await ui.press({ key: "data-pipeline::Backfill last year's events::1::copy" })
+  await ui.press({ key: `${taskKey('data-pipeline', 'gemini', '3db00eaf')}::1::copy` })
   expect(seen.copied.at(-1)).toBe('gcloud auth login')
 
-  await ui.press({ key: 'ask::docs-site::October release notes::0' })
+  await ui.press({ key: `ask::${taskKey('docs-site', 'cursor', '239098eb')}::0` })
   const links = (await ui.findAll({ type: 'Link' })).map(link => link.props.href)
   expect(links).toContain('https://docs.example.com/preview/2026-10')
   await ui.unmount()
@@ -2036,19 +2037,19 @@ test('another session shows its task without ids and copies only an actionable r
 
   // Two sessions in one folder: the folder alone would send the person to either.
   expect(await ui.find({ type: 'Text', text: /到 data-pipeline 的對話/ })).toBeUndefined()
-  await ui.press({ key: "ask::data-pipeline::Backfill last year's events::0" })
+  await ui.press({ key: `ask::${taskKey('data-pipeline', 'claude', 'a1b2c3d4-1111-2222-3333')}::0` })
   expect(await ui.find({ type: 'Text', text: /到「Backfill last year's events」那個對話回覆，這裡回不了/ })).toBeDefined()
-  await ui.press({ key: 'ask::data-pipeline::Rename the export job::0' })
+  await ui.press({ key: `ask::${taskKey('data-pipeline', 'claude', 'e5f6a7b8-4444-5555-6666')}::0` })
   expect(await ui.find({ type: 'Text', text: /到「Rename the export job」那個對話回覆，這裡回不了/ })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'data-pipeline::Rename the export job::0::id' })).toBeUndefined()
-  await ui.press({ key: 'data-pipeline::Rename the export job::0::resume' })
+  expect(await ui.find({ type: 'Button', key: `${taskKey('data-pipeline', 'claude', 'e5f6a7b8-4444-5555-6666')}::0::id` })).toBeUndefined()
+  await ui.press({ key: `${taskKey('data-pipeline', 'claude', 'e5f6a7b8-4444-5555-6666')}::0::resume` })
   expect(seen.copied.at(-1)).toBe('claude --resume e5f6a7b8-4444-5555-6666')
   expect(await ui.find({ type: 'Text', text: '已複製到剪貼簿' })).toBeDefined()
   // Another agent's session is named by the start of its own id, which is offered to copy with
   // the command that reopens it.
-  await ui.press({ key: 'ask::data-pipeline::Pick the cache::0' })
+  await ui.press({ key: `ask::${taskKey('data-pipeline', 'codex', '0199a2b3-c4d5-7e6f-8a9b-0c1d2e3f4a5b')}::0` })
   expect(await ui.find({ type: 'Text', text: /到「Pick the cache」那個對話（Codex）回覆/ })).toBeDefined()
-  await ui.press({ key: 'data-pipeline::Pick the cache::0::resume' })
+  await ui.press({ key: `${taskKey('data-pipeline', 'codex', '0199a2b3-c4d5-7e6f-8a9b-0c1d2e3f4a5b')}::0::resume` })
   expect(seen.copied.at(-1)).toBe('codex resume 0199a2b3-c4d5-7e6f-8a9b-0c1d2e3f4a5b')
   // The way back is on the line itself too, as on the other surfaces, with the command that
   // reopens the session once it is closed.
@@ -2068,8 +2069,8 @@ test('封存 on a row takes that task out of the file now and into this month’
   // A session of this project that stopped.
   await ui.press({ key: 'section::others' })
   await ui.press({ key: 'section::stopped' })
-  await ui.press({ key: 'persona_framework::修 CI' })
-  await ui.press({ key: 'persona_framework::修 CI::archive' })
+  await ui.press({ key: taskKey('persona_framework', 'claude', 'a81d0c42') })
+  await ui.press({ key: `${taskKey('persona_framework', 'claude', 'a81d0c42')}::archive` })
   expect(world.files.get(FILE)).not.toContain('修 CI')
   expect(world.files.get(ARCHIVE)).toBe('# 進度封存\n\n## persona_framework · 2026-10-16\n### 修 CI\n- [x] 看 log\n- [ ] 修測試\n')
   expect(await ui.find({ type: 'Text', text: '已封存「修 CI」。' })).toBeDefined()
@@ -2090,11 +2091,11 @@ test('封存 of a task someone changed meanwhile says so and leaves the file alo
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   await ui.press({ key: 'section::stopped' })
-  await ui.press({ key: 'persona_framework::修 CI' })
+  await ui.press({ key: taskKey('persona_framework', 'claude', 'a81d0c42') })
   // Another session reopened the block before the press: it has no end marker now.
   const changed = JOBS.replace('<!-- /auto session=a81d0c42 -->\n', '')
   world.files.set(FILE, changed)
-  await ui.press({ key: 'persona_framework::修 CI::archive' })
+  await ui.press({ key: `${taskKey('persona_framework', 'claude', 'a81d0c42')}::archive` })
   expect(world.files.get(FILE)).toBe(changed)
   expect(world.files.has(ARCHIVE)).toBe(false)
   expect(await ui.find({ type: 'Text', text: '找不到這件工作，可能已經改過或封存了。' })).toBeDefined()
@@ -3315,9 +3316,9 @@ test('a stopped session’s handoff line shows on its row and goes with 接手�
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   await ui.press({ key: 'section::stopped' })
-  await ui.press({ key: 'persona_framework::修 CI' })
+  await ui.press({ key: taskKey('persona_framework', 'claude', 'a81d0c42') })
   expect(await ui.find({ type: 'Text', text: '交接：log 看完了；卡在 flaky 測試；下一步重跑三次' })).toBeDefined()
-  await ui.press({ key: 'persona_framework::修 CI::take' })
+  await ui.press({ key: `${taskKey('persona_framework', 'claude', 'a81d0c42')}::take` })
   expect(submitted.at(-1)).toContain('交接：log 看完了；卡在 flaky 測試；下一步重跑三次')
   await ui.unmount()
 })
@@ -5376,9 +5377,9 @@ const paneArchive = async ($: Engine, world: World, before: () => void = () => u
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   await ui.press({ key: 'section::others' })
   await ui.press({ key: 'section::stopped' })
-  await ui.press({ key: 'persona_framework::修 CI' })
+  await ui.press({ key: taskKey('persona_framework', 'claude', 'a81d0c42') })
   before()
-  await press(() => ui.press({ key: 'persona_framework::修 CI::archive' }))
+  await press(() => ui.press({ key: `${taskKey('persona_framework', 'claude', 'a81d0c42')}::archive` }))
   await ui.unmount()
 }
 

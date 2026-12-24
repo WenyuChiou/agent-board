@@ -904,7 +904,8 @@ test('the capped watch screen keeps a selected recent task visible before a key 
   for (let i = 0; i < 6; i++) {
     state = pinned(state, items)
     const layout = boardLayout(view, [], state, s, { width: 80, isColor: false })
-    if (items[state.selected]?.key === 'row:demo::Finished 1') {
+    const chosen = items[state.selected]
+    if (chosen?.type === 'row' && chosen.row.title === 'Finished 1') {
       const screenLines = lineList(layout.screen)
       expect(screenLines.length).toBeLessThanOrEqual(24)
       expect(layout.focus).not.toBeNull()

@@ -2,6 +2,7 @@ import type { NativeAsk, ProgressAuto, ProgressMirror, ProgressProject, Progress
 import { askOf, askRank, optionsGiven } from './ask'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
+import { blockId } from './inbox'
 import { agentLabel } from './strings'
 import type { AskKind } from './ask'
 import { confirmKey, matchesSpan, shortId, stepWords, upsertAutoBlock } from './blocks'
@@ -175,9 +176,6 @@ export type Focus =
 
 export type TaskRow = {
   nativeSession?: string
-  // Its session, in every state (nativeSession is a live row's only). Two tasks with one title take turns at a key; this
-  // tells them apart (#1418).
-  owner?: string
   // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
   doneOf?: string
   // idle when the Done row's block waits (state=waiting), is alive (neither stale nor its process gone) and is the only block of
@@ -1161,8 +1159,9 @@ export const buildView = (
       }
       order += 1
       const title = task.title || s.unnamed
-      // A repeated title gets #2, #3, … so its row and buttons are its own (#940).
-      const base = `${name}::${title}`
+      // An AI's task goes by its session, so its row is the same one when its title changes, or when another task with that
+      // title comes or goes (#1418). A hand-kept task has only its title; a repeated one gets #2, #3, … (#940).
+      const base = task.auto === null ? `${name}::${title}` : `${name}::~${blockId(task.auto.agent, task.auto.resume ?? task.auto.session)}`
       const key = nextKey(base)
       const clock = observedTime(task.auto, now, seen)
       const updated = clock.updated
@@ -1566,7 +1565,7 @@ export const buildView = (
                 ? { project: name, title: task.title, line: task.line, session: task.auto.session }
                 : null,
         target: effectiveTarget,
-        ...(task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session, owner: task.auto.resume ?? task.auto.session }),
+        ...(task.auto === null ? {} : { nativeSession: task.auto.resume ?? task.auto.session }),
         ...(group === undefined ? {} : { runs: runsText(group, now, s) }),
       }
 

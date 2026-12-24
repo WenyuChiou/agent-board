@@ -470,7 +470,7 @@ test('when the first of two tasks with one title is removed, what the person ope
       const rows = page.locator('li[data-k^="row:"]')
       await rows.nth(1).waitFor()
       const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
-      const first = page.locator(`li[data-k="${keys.toSorted((a, b) => a.length - b.length)[0]}"]`)
+      const first = page.locator(`li[data-k="${keys[0]}"]`)
       const opened = width >= 1440 ? page.locator('#detail-rail') : first
       await first.locator('button').first().click()
       const folds = opened.locator('details:not([open]) > summary')
@@ -480,7 +480,7 @@ test('when the first of two tasks with one title is removed, what the person ope
       assert.ok(await opened.locator('details[open]').count() > 2, `${width}: the folds of the row are open`)
       replaceProgress(progress, `## Twin Project\n${twin(3 - openedAi, updated)}`)
       await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
-      assert.equal(await rows.getAttribute('data-k'), await first.getAttribute('data-k'), `${width}: the row that is left has the key of the one that went`)
+      assert.equal(await rows.getAttribute('data-k'), keys[1], `${width}: the row that is left keeps its own key`)
       const open = await page.evaluate(() => ({
         row: /(^| )(open|selected)( |$)/.test(document.querySelector('li[data-k^="row:"]').className),
         panel: (document.querySelector('#detail-rail')?.textContent ?? '').includes('notes of AI'),
@@ -509,15 +509,15 @@ test('archiving the first of two tasks with one title says so and offers Undo, a
       const rows = page.locator('li[data-k^="row:"]')
       await rows.nth(1).waitFor()
       const keys = await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))
-      const first = page.locator(`li[data-k="${keys.toSorted((a, b) => a.length - b.length)[0]}"]`)
+      const first = page.locator(`li[data-k="${keys[0]}"]`)
       await first.locator('button').first().click()
       await first.getByRole('button', { name: 'Archive', exact: true }).first().click()
       await page.waitForFunction(() => document.querySelectorAll('li[data-k^="row:"]').length === 1)
       const undo = page.getByRole('button', { name: 'Undo', exact: true })
       await undo.waitFor({ state: 'visible' })
       assert.equal(await undo.count(), 1, `${state}: one Undo`)
-      assert.equal(await first.locator('.press-result', { hasText: 'Archived' }).count(), 0, `${state}: the line is not on the other task`)
-      assert.equal(await first.evaluate(row => /(^| )open( |$)/.test(row.className)), false, `${state}: the other task is closed`)
+      assert.equal(await rows.locator('.press-result', { hasText: 'Archived' }).count(), 0, `${state}: the line is not on the other task`)
+      assert.equal(await rows.evaluate(row => /(^| )open( |$)/.test(row.className)), false, `${state}: the other task is closed`)
       await undo.click()
       await rows.nth(1).waitFor()
       assert.deepEqual((await rows.evaluateAll(all => all.map(row => row.getAttribute('data-k')))).toSorted(), keys.toSorted(), `${state}: both tasks are back`)
