@@ -3787,7 +3787,8 @@ syncBuiltinESMExports()
     assert.equal(hid.status, 409, hid.body)
     assert.equal(hid.json().note, EN.boardStorageFailed(EN.fileNamed('progress-answered.json'), EN.storageUnknown))
     assert.ok(!existsSync(join(dir, 'progress-answered.json')))
-    assert.ok(!readdirSync(dir).some(name => name.endsWith('.board-tmp')))
+    // Less the running server's own lock, as in the ledger flush test above.
+    assert.ok(!readdirSync(dir).some(name => name.endsWith('.board-tmp') && !name.includes('.agent-board-lock.')))
     // The question is still asked on the page.
     assert.ok((await call('GET', '/api/board')).json().model.asks.some(one => one.key === ask.key))
   } finally {
