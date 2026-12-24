@@ -203,11 +203,19 @@ export const typedAnswer = (report: CodexReport): number[] => {
   return report.origin === 'run' || open.length !== 1 || held.includes(open[0]!) ? held : [...held, open[0]!]
 }
 
-// Those questions after an event, in place: the end of the turn after the answer closes them. `isWaiting` while one is open.
-export const settleAnswered = (steps: string[], answered: readonly number[], asked: number | undefined, isTurnEnd: boolean): { answered: number[]; isWaiting: boolean } => {
-  const kept = answered.filter(index => index !== asked && steps[index] !== undefined)
+// While an answered question is still open, `replied` keeps the row's questions out of Needs you: only when the row asks
+// nothing else, so a question nobody has answered yet always shows.
+const isAwaitingEnd = (steps: readonly string[], answered: readonly number[], asked?: number): boolean => {
+  const open = steps.flatMap((step, index) => step.startsWith('- [?] ') && index !== asked ? [index] : [])
+  return open.length > 0 && open.every(index => answered.includes(index))
+}
+
+// Those questions after an event, in place: the end of the turn after the answer closes them. A line the closing question
+// has left stays among them, so it is still the board's own and does not count as one of the report's steps.
+export const settleAnswered = (steps: string[], answered: readonly number[], before: number | undefined, asked: number | undefined, isTurnEnd: boolean): { answered: number[]; isWaiting: boolean } => {
+  const kept = [...new Set([...answered, ...(before === undefined ? [] : [before])])].filter(index => index !== asked && steps[index] !== undefined)
   if (isTurnEnd) for (const index of kept) steps[index] = closedStep(steps[index]!)
-  return { answered: kept, isWaiting: kept.some(index => steps[index]!.startsWith('- [?] ')) }
+  return { answered: kept, isWaiting: isAwaitingEnd(steps, kept, asked) }
 }
 
 export const withoutAnswered = ({ answered: _answered, replied: _replied, ...kept }: CodexReport): CodexReport => kept
@@ -276,7 +284,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
   const earlier = previous?.approval !== undefined && previous.approval < held.length ? previous.approval : undefined
   const approvalSteps = held.map((step, index) => event !== 'SessionStart' && index === earlier ? step.replace(/^- \[\?\] /, '- [x] ') : step)
   const { steps, asked, askedRevision, askedOptions } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions)
-  const { answered, isWaiting } = settleAnswered(steps, typed, asked, isWorkStop)
+  const { answered, isWaiting } = settleAnswered(steps, typed, previous?.asked, asked, isWorkStop)
   const acceptedAt = isHumanPrompt ? sourceAt : Date.parse(previous?.replied ?? '')
   const replied = isWaiting || hasOpenQuestion && !isSettlingReply && (isHumanPrompt || previous?.replied !== undefined)
     ? acceptedAt > displayAt ? new Date(acceptedAt).toISOString() : now : undefined
@@ -387,7 +395,7 @@ export const codexReport = (previous: CodexReport | null, session: string, input
     if (!isOpen && title !== previous!.title) continue
     answered.push(steps.push(isOpen && !isReply && input.state !== 'done' ? held : closedStep(held)) - 1)
   }
-  const isWaiting = answered.some(index => steps[index]!.startsWith('- [?] '))
+  const isWaiting = isAwaitingEnd(steps, answered)
   const context = typeof input.context === 'string' && input.context.trim() !== '' ? line(input.context) : previous?.context
   return {
     session: line(session), turn: previous?.turn ?? null,

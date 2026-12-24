@@ -1303,8 +1303,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const isBoardPrompt = isBoardCommand || isDelivery
       // No longer changes any step (#243); kept so events queued by an older version still validate.
       const isPrompt = !isBoardPrompt && mode === '--agent-status' && status === 'working' && (payload.prompt_submitted === true || /^(?:UserPromptSubmit|user_prompt_submit|BeforeAgent)$/.test(String(payload.hook_event_name ?? payload.hookEventName)))
-      // A session that opens waits too, and ends no turn.
+      // A session that opens waits too, and ends no turn. Grok also sends Stop for a cancelled turn and as it closes: its `reason`
+      // tells, and a queued event no longer has it.
       const isTurnEnd = mode === '--agent-status' && status === 'waiting' && !/^(?:SessionStart|on_session_start)$/.test(String(payload.hook_event_name ?? payload.hookEventName))
+        && (agent !== 'grok' || payload.reason === 'end_turn')
       // Only Codex says it, and only as a session opens or takes a prompt; the other local agents
       // give no signal, so their sessions stay rows as they were.
       const opens = agent === 'codex' && mode === '--codex-event' && /^(?:SessionStart|UserPromptSubmit)$/.test(String(payload.hook_event_name))
@@ -1550,7 +1552,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
         const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated))
         const settled = mode !== '--agent-status' || previous === null ? { answered: [], isWaiting: false }
-          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(previous) : previous.answered ?? [], question.asked, entry.isTurnEnd === true && !isBoardPrompt)
+          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(previous) : previous.answered ?? [], previous.asked, question.asked, entry.isTurnEnd === true && !isBoardPrompt)
         // Keep the recovery format. Causality uses the host event's milliseconds,
         // which the display clock can round or carry forward.
         const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
