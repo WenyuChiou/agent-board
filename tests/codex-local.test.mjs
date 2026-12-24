@@ -22072,6 +22072,20 @@ test('a Grok session that is closed or cancelled in the middle of the answered t
   }
 }))
 
+test('a new question in a Grok turn that was stopped shows, although the reported one before it was answered (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  for (const reason of ['cancelled', 'shutdown', undefined]) {
+    const id = `stopped-grok-${reason}`
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', state], { session_id: id, ...payload }).status, 0)
+    assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: `Task ${reason}`, state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+    status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' })
+    assert.deepEqual(needsYou(f), [], reason)
+    status('waiting', { hook_event_name: 'Stop', hookEventName: 'stop', reason, last_assistant_message: 'Which folder should I use?' })
+    assert.ok(needsYou(f).includes('Which folder should I use?'), reason)
+    assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: `Task ${reason}`, state: 'done', steps: ['- [x] Update the guide'] }).status, 0)
+  }
+}))
+
 test('a full list of forty steps still takes a turn that ends on the reported question (#2680)', () => fixture(f => {
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
   const id = 'asked-grok-session-2'
