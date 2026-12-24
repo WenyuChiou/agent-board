@@ -8801,13 +8801,15 @@ test('a report refused for its own input says what is wrong in plain words, and 
   // The hook guard reads the code from the brackets, so a call with its deadline keeps it.
   const guarded = typed('plain words', '--lang', 'en', '--hook-deadline', String(Date.now() + 10_000))
   assert.equal(guarded.stderr, `${STRINGS.en.reporterFailed('INVALID_JSON')}\n`)
-  // A damaged session record is not the report's fault: a failed save keeps its words and its code.
+  // A record the disk refuses to read is not the report's fault: a failed save keeps its words and its code.
   assert.equal(typed(JSON.stringify(good)).status, 0)
   const saved = readFileSync(f.progress, 'utf8')
-  writeFileSync(join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json'), '{"title":')
+  const record = join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json')
+  rmSync(record)
+  mkdirSync(record)
   const failed = typed(JSON.stringify(good), '--lang', 'en')
   assert.equal(failed.status, 1)
-  assert.match(failed.stderr, /^The report could not be saved \(UNKNOWN\)/)
+  assert.match(failed.stderr, /^The report could not be saved \(EISDIR\)/)
   assert.equal(readFileSync(f.progress, 'utf8'), saved)
 }))
 
