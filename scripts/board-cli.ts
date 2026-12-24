@@ -100,6 +100,7 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { lostBoard } from '../hooks/lost-board'
 import { keepCopy, keepCopyLater, lostLines, mendedBoard, noteRestored, saveRemains } from './last-good'
 import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
@@ -4744,6 +4745,7 @@ const doctor = async (): Promise<void> => {
       }
     },
     versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    isBoardLost: () => lostBoard(readFileSync(path, 'latin1')) !== null,
     hasClaude: () => {
       const claude = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
       return hasBoardPlugin(claude) && !isBoardPluginDisabled(claude) && connector?.disabled !== true

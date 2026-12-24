@@ -5,7 +5,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { registerHooks } from 'node:module'
 import { basename, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
@@ -743,13 +745,39 @@ test('a board that came back from its copy says so, and from when it is, while i
   }
 }))
 
-test('a damaged board without a copy says that some tasks could not be read back (#2771)', () => lostFixture(({ act, report, zero }) => {
-  const line = "The board file was damaged, probably when the computer stopped, and some tasks could not be read back. An AI's task returns with its next report; write the tasks you keep by hand again."
+test('a damaged board without a copy says that some tasks may be missing (#2771)', () => lostFixture(({ act, report, zero }) => {
+  const line = "The board file was damaged, probably when the computer stopped, and some tasks may be missing. An AI's task returns with its next report; write the tasks you keep by hand again if they are gone."
   zero()
   assert.deepEqual(noticesOf(act), [line])
   report('synthetic-one', 'Only task')
   assert.deepEqual(noticesOf(act), [line])
 }))
+// The page server makes its copies beside its other work, and a press in a terminal copies from a program of its own.
+test('a copy that waited for the disk does not take the place of a newer one from another program (#2771)', async () => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  const { copyPath, keepCopy, keepCopyLater } = await import('../scripts/last-good.ts').finally(() => resolver.deregister())
+  const dir = mkdtempSync(join(tmpdir(), 'agent-board-copy-'))
+  const progress = join(dir, 'progress.md'), copied = () => readFileSync(copyPath(progress), 'utf8')
+  const settled = async () => { for (let tries = 0; tries < 400 && readdirSync(dir).some(name => name.endsWith('.tmp')); tries += 1) await delay(10); assert.deepEqual(readdirSync(dir), ['progress.md.last-good']) }
+  try {
+    keepCopyLater(progress, Buffer.from('an older board\n'))
+    const until = Date.now() + 5
+    while (Date.now() <= until);
+    keepCopy(progress, Buffer.from('a newer board\n'))
+    await delay(50)
+    await settled()
+    assert.equal(copied(), 'a newer board\n')
+    for (const word of ['one', 'two', 'three']) keepCopyLater(progress, Buffer.from(`${word}\n`))
+    for (let tries = 0; tries < 400 && copied() !== 'three\n'; tries += 1) await delay(10)
+    await settled()
+    assert.equal(copied(), 'three\n', 'its own copies stay in order')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
 
 test('a press on the board makes the copy again at once, so a restore does not undo it (#2771)', () => lostFixture(({ copy, act, report, board, zero }) => {
   report('synthetic-one', 'First task')

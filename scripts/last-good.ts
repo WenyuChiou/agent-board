@@ -1,5 +1,5 @@
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { open, rename, unlink } from 'node:fs/promises'
+import { open, rename, stat, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { progressTail } from '../hooks/parse'
 import { lostBoard, restoredBoard } from '../hooks/lost-board'
@@ -46,19 +46,24 @@ export const keepCopy = (progress: string, bytes: Buffer): void => {
 }
 
 // The page server's own: it answers every message on one event loop, so the disk is waited for beside it. One at a time,
-// in order, so an older board never lands on a newer copy.
+// in order. A press in a terminal may make its own copy meanwhile; so this one carries the time of its board, and gives way
+// to a newer one.
 let copying: Promise<void> = Promise.resolve()
 export const keepCopyLater = (progress: string, bytes: Buffer): void => {
   if (!isWhole(bytes.toString('utf8'))) return
+  const at = new Date()
   copying = copying.then(async () => {
     const temp = temporary(progress)
     try {
       const handle = await open(temp, 'wx', 0o600)
       try {
         await handle.writeFile(bytes)
+        await handle.utimes(at, at)
         await handle.sync()
       } finally { await handle.close() }
-      await rename(temp, copyPath(progress))
+      const there = await stat(copyPath(progress)).catch(() => null)
+      if (there !== null && there.mtimeMs > at.getTime()) await unlink(temp)
+      else await rename(temp, copyPath(progress))
     } catch { await unlink(temp).catch(() => {}) }
   })
 }

@@ -1657,10 +1657,15 @@ test('a progress.md that a computer crash filled with zeros is told apart from o
   const said = f.doctor()
   assert.equal(said.status, 1, said.stderr)
   assert.match(said.stdout, /progress\.md was damaged, probably when the computer stopped/)
-  assert.match(said.stdout, /open the board with agent-board; the next change you make there puts the file back/)
+  assert.match(said.stdout, /let an AI report once, or change something on the board \(agent-board\): either repairs the file/)
   const fixed = f.doctor('--fix')
   assert.match(fixed.stdout, /Not repaired here — BOARD_LOST <board>\/progress\.md/)
   assert.deepEqual(snapshot(f.home), before)
+  // The last sector is gone and the zeros cut a character in two: the place is one of bytes, not of decoded text.
+  const cut = Buffer.from(`# 合成\n${'看'.repeat(500)}`).subarray(0, 1024)
+  assert.ok(cut.toString('utf8').endsWith('\uFFFD'))
+  writeFileSync(f.progress, Buffer.concat([cut, Buffer.alloc(300)]))
+  assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.code === 'BOARD_LOST'))
 })
 
 test('--fix leaves a torn ledger unchanged and names it', t => {
