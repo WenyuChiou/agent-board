@@ -22352,3 +22352,166 @@ test('three questions of one report keep their order after the turn ends on the 
   assert.deepEqual(after.map(one => one.text), asked)
   assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
 }))
+
+// The computer's clock is ahead by `ms` for one run of the board script: what a person sees who then sets the clock right (#2795).
+const clockAhead2795 = ms => ({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(`const real = Date.now, Own = Date; globalThis.Date = class extends Own { constructor(...all) { super(...(all.length ? all : [real() + ${ms}])) } static now() { return real() + ${ms} } }`)}` })
+const HOURS_2795 = 5 * 3600000
+const recordOf2795 = (f, agent, id) => JSON.parse(readFileSync(join(f.root, 'sessions', `${createHash('sha256').update(`${agent}:${id}`).digest('hex')}.json`), 'utf8'))
+const needs2795 = f => {
+  const board = f.command(['--json'])
+  assert.equal(board.status, 0, board.stderr)
+  return JSON.parse(board.stdout).needs.map(one => one.text)
+}
+const isPresent2795 = (record, label) => {
+  assert.ok(record.appliedAt <= Date.now(), `${label}: the record orders by a time that has been`)
+  assert.ok(Date.parse(record.updated) <= Date.now(), `${label}: the row shows a time that has been`)
+}
+const openCode2795 = (f, id) => (state, name, env, extra = []) => {
+  const ran = f.command(['--agent-status', '--agent', 'opencode', '--state', state, ...extra], { session_id: id, hook_event_name: name, prompt: 'Synthetic prompt' }, env)
+  assert.equal(ran.status, 0, ran.stderr)
+}
+// The end of an OpenCode session, as a hook leaves it when the board was busy.
+const queueEnded2795 = (f, id, at) => f.save(join(f.root, 'pending', `${String(at).padStart(15, '0')}-synthetic.json`), JSON.stringify({
+  version: 1, mode: '--agent-status', progress: f.progress, agent: 'opencode', session: id, at, now: new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+  status: 'ended', isPrompt: false, isBoardPrompt: false, payload: { session_id: id },
+}))
+
+test('a Codex question asked after the clock was set back reaches Needs you, and later events keep their order', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  // Five hours, as after a wrong time zone, and a minute, as after the time service corrects a clock.
+  for (const [ms, id, question] of [[HOURS_2795, 'synthetic-clock-hours', 'Red or blue?'], [60000, 'synthetic-clock-minute', 'Tea or coffee?']]) {
+    const event = (name, turn, extra = {}, env = {}) => f.event(name, turn, { session_id: id, ...extra }, env)
+    assert.equal(event('UserPromptSubmit', 'turn-1', { prompt: 'Synthetic plan' }, clockAhead2795(ms)).status, 0)
+    assert.ok(sessionRecord(f, id).appliedAt > Date.now(), 'the clock was ahead')
+    const stopped = event('Stop', 'turn-1', { last_assistant_message: question })
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.ok(needs2795(f).includes(question), question)
+    const asked = sessionRecord(f, id)
+    assert.equal(asked.state, 'waiting')
+    isPresent2795(asked, question)
+    // From here on the times order events as always: one that began before the question is set aside.
+    const early = f.command(['--codex-event', '--hook-started', String(asked.appliedAt - 1000)], { session_id: id, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-0', prompt: 'Synthetic earlier prompt' })
+    assert.equal(early.status, 0, early.stderr)
+    assert.deepEqual(sessionRecord(f, id), asked)
+  }
+}))
+
+test('an answer typed after the clock was set back counts as the reply, and the next question is shown', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const ahead = clockAhead2795(HOURS_2795)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { prompt: 'Synthetic plan' }, ahead).status, 0)
+  assert.equal(f.event('Stop', 'turn-1', { last_assistant_message: 'Red or blue?' }, ahead).status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', { prompt: 'Blue' }).status, 0)
+  const answered = sessionRecord(f, session)
+  assert.equal(answered.state, 'working')
+  assert.equal(answered.turn, 'turn-2')
+  isPresent2795(answered, 'answered')
+  assert.ok(Date.parse(answered.replied) <= Date.now())
+  assert.deepEqual(needs2795(f), [])
+  assert.equal(f.event('Stop', 'turn-2', { last_assistant_message: 'Large or small?' }).status, 0)
+  assert.deepEqual(needs2795(f), ['Large or small?'])
+}))
+
+test('a reply stamped ahead of the clock does not hide the next question', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const ahead = clockAhead2795(HOURS_2795)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { prompt: 'Synthetic plan' }, ahead).status, 0)
+  assert.equal(f.event('Stop', 'turn-1', { last_assistant_message: 'Red or blue?' }, ahead).status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', { prompt: 'Blue' }, ahead).status, 0)
+  assert.ok(Date.parse(sessionRecord(f, session).replied) > Date.now())
+  assert.equal(f.event('Stop', 'turn-2', { last_assistant_message: 'Large or small?' }).status, 0)
+  assert.deepEqual(needs2795(f), ['Large or small?'])
+  assert.equal(sessionRecord(f, session).replied, undefined)
+}))
+
+test('a status and a report sent after the clock was set back are applied with the present time', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const ahead = clockAhead2795(HOURS_2795)
+  const status = openCode2795(f, 'synthetic-clock-status')
+  status('working', 'UserPromptSubmit', ahead)
+  status('waiting', 'Stop')
+  const waiting = recordOf2795(f, 'opencode', 'synthetic-clock-status')
+  assert.equal(waiting.state, 'waiting')
+  isPresent2795(waiting, 'status')
+  const id = 'synthetic-clock-report'
+  const report = (title, env) => f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title, state: 'working', steps: [`- [~] ${title} step`] }, env)
+  assert.equal(report('Synthetic before', ahead).status, 0)
+  assert.equal(report('Synthetic after').status, 0)
+  isPresent2795(recordOf2795(f, 'opencode', id), 'report')
+  openCode2795(f, id)('waiting', 'Stop')
+  assert.equal(recordOf2795(f, 'opencode', id).state, 'waiting')
+}))
+
+test('a status saved ahead of the clock does not keep the session from its next event', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const ahead = clockAhead2795(HOURS_2795)
+  for (const [id, env] of [['synthetic-clock-record-ahead', ahead], ['synthetic-clock-record-now', {}]]) {
+    const status = openCode2795(f, id)
+    status('working', 'UserPromptSubmit', env)
+    queueEnded2795(f, id, Date.now() + HOURS_2795 + 60000)
+    // The newest word of the session is the saved one, whatever the clock says: it is applied.
+    assert.equal(f.command(['--recover-hooks']).status, 0)
+    assert.equal(recordOf2795(f, 'opencode', id).state, 'ended')
+    status('waiting', 'Stop')
+    const live = recordOf2795(f, 'opencode', id)
+    assert.equal(live.state, 'waiting')
+    isPresent2795(live, id)
+  }
+  assert.deepEqual(readdirSync(join(f.root, 'pending')), [])
+  assert.doesNotMatch(hookLog(f), /PENDING_DROPPED/)
+}))
+
+test('a status saved after the clock was set back is applied over a record ahead of it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'synthetic-clock-queued'
+  openCode2795(f, id)('working', 'UserPromptSubmit', clockAhead2795(HOURS_2795))
+  queueEnded2795(f, id, Date.now())
+  assert.equal(f.command(['--recover-hooks']).status, 0)
+  const record = recordOf2795(f, 'opencode', id)
+  assert.equal(record.state, 'ended')
+  isPresent2795(record, id)
+  assert.doesNotMatch(hookLog(f), /PENDING_DROPPED/)
+}))
+
+test('of two statuses ahead of the clock the later one stays', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'synthetic-clock-both'
+  openCode2795(f, id)('working', 'UserPromptSubmit', clockAhead2795(HOURS_2795))
+  queueEnded2795(f, id, Date.now() + HOURS_2795 - 60000)
+  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(recordOf2795(f, 'opencode', id).state, 'working')
+  assert.match(hookLog(f), /PENDING_DROPPED_OVERDUE/)
+}))
+
+test('a task confirmed done stays done at the next event, whether the clock was ahead before or at the press', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const ahead = clockAhead2795(HOURS_2795)
+  for (const [id, reporting, pressing] of [['synthetic-clock-before', ahead, {}], ['synthetic-clock-press', {}, ahead]]) {
+    assert.equal(f.command(['--codex-report', '--session', id], { title: 'Synthetic task', state: 'ended', steps: ['- [ ] Old step'] }, reporting).status, 0)
+    const confirmed = f.command(['--keys', 'i d'], undefined, pressing)
+    assert.equal(confirmed.status, 0, confirmed.stderr)
+    assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /state=ended/)
+    assert.equal(f.event('Stop', 'turn-1', { session_id: id }).status, 0)
+    const record = sessionRecord(f, id)
+    assert.equal(record.state, 'done', id)
+    assert.deepEqual(record.steps, ['- [x] Old step'])
+    isPresent2795(record, id)
+    assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /state=(?:ended|waiting)/)
+  }
+}))
+
+test('an Antigravity report kept in its conversation is applied over a report time ahead of the clock', () => fixture(f => {
+  const a = agy1384(f)
+  assert.equal(a.report(a.plan('Synthetic before')).status, 0)
+  // The record as a report leaves it while the clock is five hours ahead.
+  const record = a.record(), later = record.reportedAt + HOURS_2795
+  writeFileSync(a.recordFile, `${JSON.stringify({ ...record, reportedAt: later, appliedAt: later, updated: new Date(later).toISOString() }, null, 2)}\n`)
+  const at = Date.now()
+  a.output(a.mark(a.conv, at, a.plan('Synthetic kept')))
+  assert.equal(a.hook().status, 0)
+  assert.match(a.text(), /### Synthetic kept/)
+  assert.equal(a.reportedAt(), at)
+  isPresent2795(a.record(), 'kept')
+}))

@@ -480,10 +480,14 @@ const stepLines = (report: CodexReport, owner: string, isAsking: boolean, native
     return [step, ...(isNative ? [NATIVE_CODEX] : []), ...token, ...(options === '' ? [] : [options])]
   })
 
+// Whether `at` came before `was`. When only `was` is still ahead of the clock, the computer's clock was set back after it
+// was written, so `at` is the newer one (#2795).
+export const isBefore = (at: number, was: number, now: number): boolean => at < was && (was <= now || at > now)
+
 // A board completion is authoritative only for this exact owned task. Lifecycle
 // metadata reads it under the existing board lock before reusing its session cache.
 // Explicit task reports carry fresh intent and deliberately supersede this projection.
-export const boardConfirmedReport = (text: string, previous: CodexReport, owner: string): CodexReport => {
+export const boardConfirmedReport = (text: string, previous: CodexReport, owner: string, now = Infinity): CodexReport => {
   const lines = text.split(/\r?\n/)
   const spans = localBlockSpans(lines, owner, previous.agent ?? 'codex', previous.session)
   const span = spans?.[0]
@@ -491,7 +495,7 @@ export const boardConfirmedReport = (text: string, previous: CodexReport, owner:
   const attrs = parseAttrs(lines[span.start] ?? '')
   if (attrs.owner !== owner || attrs.agent !== (previous.agent ?? 'codex')) return previous
   const at = Date.parse(attrs.updated ?? '')
-  if (!Number.isFinite(at) || at < Date.parse(previous.updated)) return previous
+  if (!Number.isFinite(at) || isBefore(at, Date.parse(previous.updated), now)) return previous
   const steps = previous.steps.map(step => step.replace(/^(- \[)[ ~?>!](\] .*)$/, '$1x$2'))
   const actual = lines.slice(span.start + 1, span.end)
   const bodyStart = previous.context !== undefined ? 2 : 1
