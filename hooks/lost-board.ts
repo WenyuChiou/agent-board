@@ -26,9 +26,9 @@ export const lostBoard = (text: string): LostBoard | null => {
 }
 
 // One task as its lines stand in the file: an agent's closed block, known by its conversation, or a task kept by hand, known
-// by its project and title. A title that a project holds twice names neither.
+// by its project and title.
 type Piece = { key: string; project: string; start: number; end: number; isHand: boolean }
-const piecesOf = (lines: readonly string[]): Piece[] => {
+const allPieces = (lines: readonly string[]): Piece[] => {
   const seen = seenOf(lines), spans = scanBlocks(lines), closers = closingLinesOf(lines)
   const pieces: Piece[] = []
   let project = ''
@@ -46,8 +46,11 @@ const piecesOf = (lines: readonly string[]): Piece[] => {
     pieces.push({ key: `\0${project}\0${line.trim()}`, project, start: at, end, isHand: true })
     at = end
   }
-  return pieces.filter(piece => !piece.isHand || pieces.filter(one => one.key === piece.key).length === 1)
+  return pieces
 }
+// A title that a project holds twice names neither task.
+const piecesOf = (lines: readonly string[]): Piece[] =>
+  allPieces(lines).filter((piece, _at, all) => !piece.isHand || all.filter(one => one.key === piece.key).length === 1)
 
 // What of the lost text can be read on its own: before the hole all but a block and a line that it cuts off, after it what
 // follows the first line and the block that this line may stand in. The hole may have cut the last task kept by hand too,
@@ -69,12 +72,14 @@ const tailOf = (after: string): string[] => {
 export const restoredBoard = (copy: string, lost: LostBoard): string => {
   const { lines: head, isTaskCut } = headOf(lost.before), tail = lost.isAdded ? [] : tailOf(lost.after), late = lost.isAdded ? linesOf(lost.after) : []
   const lines = copy === '' ? [...head, ...tail] : linesOf(copy)
+  const there = allPieces(lines).map(piece => piece.key)
   const newer = new Map<string, { project: string; lines: string[] }>()
   for (const part of [head, tail, late]) {
     for (const piece of piecesOf(part)) {
       const isLast = isTaskCut && part === head && part.slice(piece.end + 1).every(line => line.trim() === '')
-      // A task kept by hand is known by its project too, and the hole may have taken that heading.
-      if (piece.isHand && (isLast || piece.project === '')) continue
+      // A task kept by hand is known by its project too, and the hole may have taken that heading. One that the board holds
+      // already stays as it is there when the hole may have cut this one, or when its title is there twice.
+      if (piece.isHand && (piece.project === '' || there.filter(key => key === piece.key).length > (isLast ? 0 : 1))) continue
       newer.set(piece.key, { project: piece.project, lines: part.slice(piece.start, piece.end + 1) })
     }
   }

@@ -555,6 +555,25 @@ test('without a copy the tasks before the zeros stay (#2771)', () => lostFixture
   assert.equal(torn().length, 1)
 }))
 
+test('a hand-kept title that the board holds twice does not come a third time, and a new task before the zeros stays (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
+  const twice = '## Synthetic\n\n### Call\n- [ ] First call\n\n### Other\n- [ ] Else\n\n### Call\n- [ ] Second call\n'
+  writeFileSync(copy, twice)
+  writeFileSync(paths.board, `${twice.slice(0, twice.lastIndexOf('### Call'))}${'\0'.repeat(4096)}`)
+  report('synthetic-one', 'First task')
+  assert.equal(times('### Call'), 2, board())
+  for (const word of ['First call', 'Second call', '### Other', '### First task']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  // Without a copy, a title on each side of the hole.
+  rmSync(copy)
+  writeFileSync(paths.board, `## Synthetic\n\n### Call\n- [ ] First call\n\n### Other\n- [ ] Else\n${'\0'.repeat(4096)}\n## Synthetic\n\n### Call\n- [ ] Second call\n`)
+  report('synthetic-one', 'First task')
+  assert.equal(times('### Call'), 2, board())
+  // The task that stands last before the zeros is not in the copy, so it is not left out.
+  writeFileSync(copy, HAND)
+  writeFileSync(paths.board, `${HAND}\n### Added since\n- [ ] New by hand\n${'\0'.repeat(4096)}`)
+  report('synthetic-one', 'First task')
+  for (const word of ['### Kept by hand', '### Added since', 'New by hand']) assert.equal(times(word), 1, `${word}: ${board()}`)
+}))
+
 test('a few stray zeros at an end of a whole board change nothing on it (#2771)', () => lostFixture(({ paths, copy, note, report, board, times }) => {
   report('synthetic-one', 'First task')
   const whole = readFileSync(copy, 'utf8')

@@ -294,20 +294,19 @@ const storageNote = (error: BoardFileError, isLan = false): string =>
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
 
 // progress.md as a hard stop of the computer left it, full of zeros, reads as the board it will be put back to (#2771).
-// Reading writes nothing: the next press, report or hook event puts it back with its own write. `lostRead` is what the last
-// read of it found.
+// Reading writes nothing: the next press here, or a reporter's next write (scripts/codex-local.ts), puts it back.
+// `lostRead` is what the last read of it found.
 let lostRead: MendedBoard | null = null
 const readFresh = (file: string): string => {
-  let bytes: Buffer
+  if (file === path) lostRead = null
   try {
-    bytes = readFileSync(file)
-    if (file !== path) return bytes.toString('utf8')
-    lostRead = mendedBoard(path, bytes)
+    const bytes = readFileSync(file)
+    if (file === path) lostRead = mendedBoard(path, bytes)
+    return ((file === path ? lostRead?.bytes : null) ?? bytes).toString('utf8')
   } catch (error) {
     if ((error as { code?: string } | null)?.code === 'ENOENT') return ''
     throw fileError(file, error, true)
   }
-  return (lostRead?.bytes ?? bytes).toString('utf8')
 }
 
 // The page server's idle poll reads the files of progress.md's folder and of the inbox only when a
@@ -3066,13 +3065,13 @@ const appCodexHome = (): string | null => {
 }
 // The board as the receivers read it: a file that is missing or cannot be read throws, and one that a hard stop filled with
 // zeros reads as the board it will be put back to, so no conversation on it is let go meanwhile (#2771).
-const boardText = (path: string): string => {
+const savedBoard = (path: string): string => {
   const bytes = readFileSync(path)
   return (mendedBoard(path, bytes)?.bytes ?? bytes).toString('utf8')
 }
 const codexSessions = (path: string): ReturnType<typeof createCodexSessions> | undefined => {
   const home = appCodexHome()
-  return home === null ? undefined : createCodexSessions({ home, read: () => boardText(path) })
+  return home === null ? undefined : createCodexSessions({ home, read: () => savedBoard(path) })
 }
 // The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
 // anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
@@ -3096,7 +3095,7 @@ const openclawHome = (): string | null => {
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
 }
 // The OpenClaw sessions the board has not read as ended, as the plugin's reports list them.
-const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(boardText(path))
+const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(savedBoard(path))
 const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
   const home = openclawHome()
   if (home === null) return undefined
@@ -3169,7 +3168,7 @@ const serveChild = (): void => {
       codex: {
         // Read now, not the page's cache: a tick has no page poll behind it, so a cache would keep an ended session attached and miss a new one.
         // A file that is missing or cannot be read throws, so the tick keeps every thread: only a row read as ended or gone ends one.
-        threads: () => parseProgress(boardText(path)).flatMap(project => project.tasks.flatMap(task => task.auto?.agent === 'codex' && task.auto.state !== 'ended' ? [task.auto.resume ?? task.auto.session] : [])),
+        threads: () => parseProgress(savedBoard(path)).flatMap(project => project.tasks.flatMap(task => task.auto?.agent === 'codex' && task.auto.state !== 'ended' ? [task.auto.resume ?? task.auto.session] : [])),
         executable: codexReceiverExecutable(),
         // The daemon's own unload delay and a margin, which the receiver knows, unless a test process started this page and
         // names a shorter wait for its stand-in daemon (`testUnloadMs`).
