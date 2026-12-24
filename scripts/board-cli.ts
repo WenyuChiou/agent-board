@@ -100,7 +100,8 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
-import { keepCopy, keepCopyLater, mendedBoard, noteRestored, saveRemains } from './last-good'
+import { lostBoard } from '../hooks/lost-board'
+import { keepCopy, keepCopyLater, lostLines, mendedBoard, noteRestored, saveRemains } from './last-good'
 import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
@@ -1147,7 +1148,7 @@ const readBoardView = (source: string, now: number) => {
   const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some(one => one.isMore))] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
-  const health = progressHealthCache.lines
+  const health = [...lostLines(path, lostRead, now, s), ...progressHealthCache.lines]
   const droppedAt = Date.now()
   if (droppedLogCache === null || droppedAt < droppedLogCache.at || droppedAt - droppedLogCache.at >= 60000) {
     droppedLogCache = { at: droppedAt, text: read(join(dirname(path), 'progress-inbox', 'dropped.log')) }
@@ -4750,6 +4751,7 @@ const doctor = async (): Promise<void> => {
       }
     },
     versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    isBoardLost: () => lostBoard(readFileSync(path, 'latin1')) !== null,
     hasClaude: () => {
       const claude = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
       return hasBoardPlugin(claude) && !isBoardPluginDisabled(claude) && connector?.disabled !== true

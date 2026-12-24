@@ -1191,8 +1191,10 @@ test('an open page shows the tasks of a zero-filled board, and the next press pu
     assert.equal(readFileSync(copy, 'utf8'), whole)
     const lost = '\0'.repeat(Buffer.byteLength(whole)), note = board.path.replace(/\.md$/, '-restored.json')
     writeFileSync(board.path, lost)
+    const isTold = async () => (servedModel(await board.call('GET', '/api/board')).health ?? []).some(line => line.startsWith('The board file was damaged') && line.includes('The board is back as it was at'))
     const shown = JSON.stringify((await board.call('GET', '/api/board')).json().model)
     for (const title of ['Fabrikam fellowship', 'Pick the cache', 'Fix the broken links']) assert.ok(shown.includes(title), title)
+    assert.ok(await isTold(), shown)
     assert.equal(readFileSync(board.path, 'utf8'), lost)
     assert.equal(existsSync(note), false)
     const next = servedModel(await board.call('GET', '/api/board')).finished.find(one => one.title === 'Fix the broken links')
@@ -1201,6 +1203,7 @@ test('an open page shows the tasks of a zero-filled board, and the next press pu
     const back = readFileSync(board.path, 'utf8')
     assert.ok(back.includes('- [x] Ask two referees') && back.includes('Pick the cache') && !back.includes('\0'), back)
     assert.equal(JSON.parse(readFileSync(note, 'utf8')).version, 1)
+    assert.ok(await isTold(), 'the page still says it after the board is back')
   } finally { await board.close() }
 })
 
