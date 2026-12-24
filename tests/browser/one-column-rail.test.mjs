@@ -415,7 +415,7 @@ test('the buttons of an opened row stand at their place from the first frame, be
     await page.setViewportSize({ width: 1440, height: 1000 })
     const board = new BoardPage(page)
     await board.open(await startServer())
-    // In the panel, in place, and in the sheet of a phone.
+    // In the panel from 1440 px, and in place below it, at a desktop and a phone width.
     for (const [width, height] of [[1440, 1000], [1000, 1000], [390, 844]]) {
       await page.setViewportSize({ width, height })
       await page.reload()
@@ -423,22 +423,25 @@ test('the buttons of an opened row stand at their place from the first frame, be
       for (const title of ['Build export worker', 'Verify stopped draft persistence']) {
         const task = board.task(title)
         await task.waitFor({ state: 'visible' })
-        const seen = await task.evaluate(async row => {
+        const { places: seen, isOpen } = await task.evaluate(async (row, title) => {
           const head = row.querySelector('.row-btn'), places = []
+          let isOpen = false
           head.click()
           // Longer than the opening itself (260 ms), one look at each drawn frame.
           for (const end = performance.now() + 700; performance.now() < end;) {
             await new Promise(requestAnimationFrame)
             const rail = document.getElementById('detail-rail')
             const isInPlace = rail === null || getComputedStyle(rail).display === 'none'
+            isOpen = isInPlace ? row.classList.contains('open') : rail.textContent.includes(title)
             const button = [...(isInPlace ? row : rail).querySelectorAll('button')].filter(one => one !== head && one.offsetHeight > 0).at(-1)
             if (button === undefined) continue
             const top = button.getBoundingClientRect().top, edge = head.getBoundingClientRect()
             places.push({ top: Math.round(isInPlace ? top - edge.top : top), isOverHead: isInPlace && top < edge.bottom })
           }
-          return places
-        })
+          return { places, isOpen }
+        }, title)
         const at = `${title} at ${width} px`
+        assert.equal(isOpen, true, `${at}: the row did not open`)
         assert.ok(seen.length > 5, `${at}: only ${seen.length} frames showed a button`)
         assert.deepEqual([...new Set(seen.map(one => one.top))], [seen.at(-1).top], `${at}: the button moved after the row opened`)
         assert.equal(seen.some(one => one.isOverHead), false, `${at}: the button stood over the row's head`)
