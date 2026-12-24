@@ -1598,7 +1598,7 @@ test('J11a: 0.25.0 to current release asks one question for the changed board sc
   assert.equal(questions(output), 1, output)
   assertShort(questionText(output))
   assert.match(readFileSync(detailsFile(f), 'utf8'), /agent-board\.mjs/)
-  for (const shipped of ['Once a day, the board asks npm for the newest version number.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
+  for (const shipped of ['Once a day, the board asks npm for new versions.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
   for (const unshipped of ['the list of your Codex sessions', '"Show Codex sessions"']) {
     assert.equal(output.includes(unshipped), false, `unshipped use must not appear: ${unshipped}\n${output}`)
   }
@@ -1947,9 +1947,10 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
     const first = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'first update from 0.26.0')
     assert.equal(questions(first), 1, first)
     assertShort(questionText(first))
-    // The person decides at the question, so the question itself says how to turn the new use off (#2608), as the details file does.
-    const use = 'New: Once a day, the board asks npm for the newest version number. Off switch: "Check for new versions" in the board\'s Settings.'
-    for (const text of [questionText(first), readFileSync(detailsFile(g), 'utf8')]) assert.ok(text.includes(use), text)
+    // The person decides at the question, so the question itself says where to turn the new use off (#2608); the details file names the switch.
+    const use = 'New: Once a day, the board asks npm for new versions. Off switch: '
+    assert.ok(questionText(first).includes(`${use}Settings.`), first)
+    assert.ok(readFileSync(detailsFile(g), 'utf8').includes(`${use}"Check for new versions" in the board's Settings.`))
     assert.equal(readRecord(g, 'codex').version, '0.27.0')
     assert.equal(readFileSync(script, 'utf8').includes('version-check'), true, 'after the yes the board has the daily check')
 
