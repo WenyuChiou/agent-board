@@ -45,10 +45,14 @@ test('the dynamic port range is read whatever language Windows prints it in (#24
 test('socket state is recorded only for a socket-limit failure on Windows (#1810)', () => {
   const evidence = mkdtempSync(join(tmpdir(), 'agent-board-socket-state-'))
   try {
-    assert.equal(recordSocketState(new Error('Timeout 30000ms exceeded.'), evidence), null)
-    const record = recordSocketState(new Error('page.goto: net::ERR_NO_BUFFER_SPACE at http://127.0.0.1:1/'), evidence)
+    const lines = []
+    const print = line => lines.push(line)
+    assert.equal(recordSocketState(new Error('Timeout 30000ms exceeded.'), evidence, print), null)
+    assert.deepEqual(lines, [])
+    const record = recordSocketState(new Error('page.goto: net::ERR_NO_BUFFER_SPACE at http://127.0.0.1:1/'), evidence, print)
     if (process.platform !== 'win32') {
       assert.equal(record, null)
+      assert.deepEqual(lines, [])
       assert.deepEqual(readdirSync(evidence), [])
       return
     }
@@ -59,6 +63,7 @@ test('socket state is recorded only for a socket-limit failure on Windows (#1810
     assert.ok(record.sockets?.total > 0 || isTimedOut('netstat.exe'), JSON.stringify(record))
     assert.ok(record.dynamicPorts?.count > 0 || isTimedOut('netsh.exe'), JSON.stringify(record))
     assert.deepEqual(readdirSync(evidence), ['socket-state.json'])
+    assert.deepEqual(lines, [`socket state (#1810): ${JSON.stringify(record)}`])
   } finally {
     rmSync(evidence, { recursive: true, force: true })
   }
