@@ -423,13 +423,16 @@ const isYamlMapping = (text: string): boolean => {
 // and fails when the name is taken, and setup then stops as busy. Where a link is refused for any other reason, as on a
 // disk with no hard links, setup checks again before falling back to a rename. A file that lands between that check
 // and the rename can be written over, a stated limit.
-const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false): void => {
+// `isFlushed` is for progress.md and its journal, which nothing can make again: the text reaches the disk before it takes
+// the old file's place, so a hard stop of the computer leaves the old board or the new one, never a file of zeros (#2771).
+const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false, isFlushed = false): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
   let isOpen = true
   try {
     writeFileSync(fd, text)
+    if (isFlushed) fsyncSync(fd)
     closeSync(fd)
     isOpen = false
     let delay = 10, waited = 0, isFree = isFresh
@@ -1453,7 +1456,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           atomic(progress, next, () => {
             checkDeadline()
             if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
-          })
+          }, false, false, true)
         } catch (error) {
           if (error === changed) continue
           throw error
@@ -1636,7 +1639,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
               atomic(journal, next, () => {
                 checkDeadline()
                 if ((readLocal(journal) ?? '') !== past) throw changed
-              })
+              }, false, false, true)
             } catch (error) {
               if (error === changed) continue
               throw error
@@ -1680,7 +1683,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           atomic(progress, next, () => {
             checkDeadline()
             if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
-          })
+          }, false, false, true)
         } catch (error) {
           if (aside !== null) {
             try { unlinkSync(aside) } catch {}

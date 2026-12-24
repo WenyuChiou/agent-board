@@ -9118,7 +9118,7 @@ export const LINES = [
 "      isOwned = true;",
 "      closeSync17(fd);",
 "      writeFileSync13(temp, after);",
-"      if (isLedger && !args.includes(\"--serve-child\"))",
+"      if ((isLedger || isSharedFile) && !args.includes(\"--serve-child\"))",
 "        flushFile(temp);",
 "      if (mode !== undefined)",
 "        chmodSync3(temp, mode);",
