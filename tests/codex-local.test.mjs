@@ -21910,12 +21910,8 @@ const openQuestions = f => {
   assert.equal(f.command(['--keys', 'j']).status, 0)
   return JSON.parse(readFileSync(f.progress.replace(/\.md$/, '-questions.json'), 'utf8')).records.filter(one => one.isUnresolved).map(one => one.words)
 }
-// A process whose clock is this many milliseconds behind: a report or an event that started before what the board already holds.
-const behind = (f, ms) => {
-  const preload = join(f.home, 'behind.cjs')
-  f.save(preload, `const real = Date.now, start = real()\nDate.now = () => real() - ${ms}\nconst Real = Date\nglobalThis.Date = class extends Real { constructor(...given) { super(...(given.length ? given : [Real.now()])) } }\n`)
-  return { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"` }
-}
+// An event that started a minute ago and reaches the board only now, as a slow hook's does. The clock itself stays right.
+const startedEarlier = () => ['--hook-started', String(Date.now() - 60_000)]
 
 test('a typed prompt after a reported question takes it out of Needs you and keeps its record open (#2680)', () => fixture(f => {
   askInReport(f)
@@ -21994,7 +21990,8 @@ test('a prompt in a session started as a run proves nothing (#2680)', () => fixt
 test('a prompt older than the reported question proves nothing (#2680)', () => fixture(f => {
   askInReport(f)
   assert.deepEqual(openQuestions(f), [REPORTED])
-  typeAnswer(f, {}, behind(f, 60_000))
+  const late = f.command(['--codex-event', ...startedEarlier()], { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-2', prompt: 'SYNTHETIC-ANSWER' })
+  assert.equal(late.status, 0, late.stderr)
   assert.doesNotMatch(markerOf(f, session), / replied=/)
   reportOn(f)
   assert.deepEqual([openQuestions(f), needsYou(f)], [[REPORTED], [REPORTED]])
@@ -22004,7 +22001,7 @@ test('a report no newer than the typed prompt settles nothing and a repeated rep
   askInReport(f)
   assert.deepEqual(openQuestions(f), [REPORTED])
   typeAnswer(f)
-  const early = f.command(['--codex-report'], { title: 'Task', state: 'working', steps: ['- [~] Update the guide'] }, behind(f, 60_000))
+  const early = f.command(['--codex-report', ...startedEarlier()], { title: 'Task', state: 'working', steps: ['- [~] Update the guide'] })
   assert.equal(early.status, 0, early.stderr)
   assert.deepEqual(openQuestions(f), [REPORTED])
   reportOn(f)
@@ -22309,7 +22306,7 @@ test('a report that started before the answer and asks something new still shows
   askInReport(f)
   assert.deepEqual(openQuestions(f), [REPORTED])
   typeAnswer(f)
-  const early = f.command(['--codex-report'], { title: 'Task', state: 'waiting', steps: ['- [?] Who writes the release note?'] }, behind(f, 60_000))
+  const early = f.command(['--codex-report', ...startedEarlier()], { title: 'Task', state: 'waiting', steps: ['- [?] Who writes the release note?'] })
   assert.equal(early.status, 0, early.stderr)
   assert.ok(needsYou(f).includes('Who writes the release note?'), needsYou(f).join(' | '))
   assert.equal(f.event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'git status' } }).status, 0)
