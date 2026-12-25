@@ -3380,7 +3380,9 @@ test('the plugin registers one agent-board tool for the agent, described from th
     const commands = world.registered?.length ?? 0
     await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
     const registered = world.registeredTools?.slice(before) ?? []
-    expect(registered.map(({ name, description, whenToUse }) => ({ name, description, whenToUse }))).toEqual([{ name: 'agent-board', description: STRINGS[lang].liveBoardToolDescription, whenToUse: STRINGS[lang].liveBoardToolWhen }])
+    expect(registered.map(({ name, description }) => ({ name, description }))).toEqual([{ name: 'agent-board', description: STRINGS[lang].liveBoardToolDescription }])
+    // Claude Code 2.1.301, the version CI runs, takes the tool and leaves this field out; 2.1.355 passes it on.
+    expect([undefined, STRINGS[lang].liveBoardToolWhen]).toContain(registered[0]?.whenToUse)
     expect(registered[0]?.inputSchema).toEqual({ type: 'object', properties: { read: { type: 'string', enum: ['now', 'all'], description: STRINGS[lang].liveBoardToolRead } }, additionalProperties: false })
     expect(STRINGS[lang].liveBoardToolDescription.length).toBeGreaterThan(0)
     // The host's limit for the line the agent sees before it loads the tool.
