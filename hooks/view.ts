@@ -978,19 +978,44 @@ export const buildView = (
   // A Claude Done row can send, so a Claude block is counted by the short id of every id it carries (its block id and its
   // full id): a block that names the session by its full id, its short id or both always shares it (round cap of #2515),
   // and two Claude sessions whose ids share their first eight characters offer no Send from Done. Other agents' Done rows
-  // send nothing, so their blocks are counted by each id as written plus the short id of the full id: another session whose
-  // id only starts the same way leaves an idle Done row idle for peer messages (owner's call on #2515).
-  const namesOf = (auto: ProgressAuto): Set<string> => new Set(((auto.agent || 'claude') === 'claude'
-    ? [auto.resume, auto.session].map(id => id === null ? null : shortId(id))
-    : [auto.resume, auto.session, auto.resume === null ? null : shortId(auto.resume)]).flatMap(id => id === null ? [] : [`${auto.agent}\n${id}`]))
-  const blocksNaming = new Map<string, number>()
+  // send nothing, so blocks with a full id (resume= or a session= longer than eight characters) are counted by their full
+  // id rather than colliding on a shared eight-character prefix (#2668), while a short-id-only block still collides with
+  // matching full ids and aliases.
+  const claudeNames = new Map<string, number>()
+  const fullNames = new Map<string, number>()
+  const fullShortAliases = new Map<string, number>()
+  const shortOnlyNames = new Map<string, number>()
+  const bumpName = (map: Map<string, number>, key: string): void => { map.set(key, (map.get(key) ?? 0) + 1) }
+  const blockShape = (auto: ProgressAuto) => {
+    const agent = auto.agent || 'claude'
+    if (agent === 'claude') {
+      return { kind: 'claude' as const, keys: new Set([auto.resume, auto.session].flatMap(id => id === null ? [] : [`claude\n${shortId(id)}`])) }
+    }
+    if (auto.resume === null && auto.session.length <= 8) {
+      return { kind: 'short' as const, key: `${agent}\n${auto.session}` }
+    }
+    const full = new Set((auto.resume === null ? [auto.session] : auto.session.length > 8 ? [auto.resume, auto.session] : [auto.resume]).map(id => `${agent}\n${id}`))
+    const aliases = new Set((auto.resume === null ? [shortId(auto.session)] : [shortId(auto.resume), ...(auto.session.length > 8 ? [shortId(auto.session)] : [auto.session])]).map(id => `${agent}\n${id}`))
+    return { kind: 'full' as const, full, aliases }
+  }
   for (const project of projects) {
     for (const task of project.tasks) {
       if (task.auto === null) continue
-      for (const named of namesOf(task.auto)) blocksNaming.set(named, (blocksNaming.get(named) ?? 0) + 1)
+      const shape = blockShape(task.auto)
+      if (shape.kind === 'claude') for (const key of shape.keys) bumpName(claudeNames, key)
+      else if (shape.kind === 'short') bumpName(shortOnlyNames, shape.key)
+      else {
+        for (const key of shape.full) bumpName(fullNames, key)
+        for (const key of shape.aliases) bumpName(fullShortAliases, key)
+      }
     }
   }
-  const isOnlyBlock = (auto: ProgressAuto): boolean => [...namesOf(auto)].every(named => blocksNaming.get(named) === 1)
+  const isOnlyBlock = (auto: ProgressAuto): boolean => {
+    const shape = blockShape(auto)
+    if (shape.kind === 'claude') return [...shape.keys].every(key => claudeNames.get(key) === 1)
+    if (shape.kind === 'short') return shortOnlyNames.get(shape.key) === 1 && (fullShortAliases.get(shape.key) ?? 0) === 0
+    return [...shape.full].every(key => fullNames.get(key) === 1) && [...shape.aliases].every(key => (shortOnlyNames.get(key) ?? 0) === 0)
+  }
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.
   const folded = foldRuns(projects, { now, staleMs, gone, seen })
@@ -1573,9 +1598,12 @@ export const buildView = (
 
       if (isDoneRow) {
         // A Done row names its session as doneOf, never as nativeSession, so it is not a live row. It says the session is idle
-        // (doneState) only while its block waits, is alive, and is the only block that names the session (#2504); else nothing.
+        // (doneState) only while its block waits (or for Claude, finished its Task list as state=done, #2667), is not stale or
+        // process-gone (isStopped ignores state=done), and is the only block that names the session (#2504); else nothing.
         const { nativeSession, ...doneRow } = row
-        const doneState = !isGone && task.auto !== null && task.auto.state === 'waiting' && isOnlyBlock(task.auto) ? 'idle' as const : undefined
+        const isStaleOrGone = isGone || (updated > 0 && now - updated > staleMs) || livenessOf(task.auto, gone) === 'dead'
+        const isIdleDone = task.auto !== null && (task.auto.state === 'waiting' || ((task.auto.agent || 'claude') === 'claude' && task.auto.state === 'done'))
+        const doneState = !isStaleOrGone && isIdleDone && task.auto !== null && isOnlyBlock(task.auto) ? 'idle' as const : undefined
         doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(doneState === undefined ? {} : { doneState }) })
         continue
       }
