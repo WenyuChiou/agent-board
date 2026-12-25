@@ -2069,6 +2069,7 @@ const PAGE_SCRIPT = String.raw`
     if (isHeld()) return;
     if (searchStale) { searchStale = false; if (pg.model) keepCopyFocus(function () { draw(pg.model); }); }
     if (lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); }
+    drawSettled();
   }
   function pointerReleased(event) {
     var id = String(event && event.pointerId);
@@ -2210,6 +2211,10 @@ const PAGE_SCRIPT = String.raw`
   // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
   var sentIds = {};
   var storedIds = {};
+  // Of the messages in sentIds, the ones the board no longer holds, as its newest answer said. A redraw of the board the
+  // page already had cannot tell: a message sent after that board was read is not in it (#2348).
+  var settledIds = {};
+  var isSettledUndrawn = false;
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
@@ -2780,9 +2785,10 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   // isAnswer marks a picked answer: only a message that is not an answer is remembered for the card's reset (#1579),
-  // so a picked answer stays answered while the session works on it.
+  // so a picked answer stays answered while the session works on it, also after own words that were taken back.
   function nativeAct(key, text, delivery, session, asked, fp, go, line, isAnswer) {
     if (isUnreachable) return Promise.resolve(false);
+    if (isAnswer) delete sentIds[key];
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
     var slot = JSON.stringify([key, session, asked]);
@@ -4083,7 +4089,7 @@ const PAGE_SCRIPT = String.raw`
     if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
     // Once the session takes a free-text message, its still-open question offers answers again (#1579).
     // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
-    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || storedIds[sentIds[key]] && Array.isArray(pg.model && pg.model.holdingIds) && pg.model.holdingIds.indexOf(sentIds[key]) === -1);
+    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || settledIds[sentIds[key]]);
     if (isOwnSentSettled && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
@@ -5688,7 +5694,6 @@ const PAGE_SCRIPT = String.raw`
     if (pg.model && held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;
     latest = model;
-    if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
@@ -5958,13 +5963,26 @@ const PAGE_SCRIPT = String.raw`
     });
     if (!Array.isArray(model.holdingIds)) return;
     model.holdingIds.forEach(function (id) { storedIds[id] = true; });
-    if (isChanged) Object.keys(sentIds).forEach(function (k) { if (sentIds[k]) storedIds[sentIds[k]] = true; });
+    Object.keys(sentIds).forEach(function (k) {
+      var id = sentIds[k];
+      if (isChanged) storedIds[id] = true;
+      var isSettled = !!storedIds[id] && model.holdingIds.indexOf(id) === -1;
+      if (isSettled && !settledIds[id]) isSettledUndrawn = true;
+      settledIds[id] = isSettled;
+    });
     Object.keys(messageAttempts).forEach(function (slot) {
       var one = messageAttempts[slot];
       if (model.holdingIds.indexOf(one.id) !== -1) { one.isStored = true; return; }
       if (isChanged && one.isAnsweredOk) one.isStored = true;
       if (one.isStored && !one.sending) delete messageAttempts[slot];
     });
+  }
+  // A send can be answered after the page drew its message as settled. Nothing on the board changes then, so its card is
+  // drawn again here and offers the answers (#2347).
+  function drawSettled() {
+    if (!isSettledUndrawn || !pg.model || isHeld()) return;
+    isSettledUndrawn = false;
+    render(pg.model);
   }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
@@ -5985,7 +6003,7 @@ const PAGE_SCRIPT = String.raw`
       if (isNextHere && !unsentWords().length) { isClosed = true; location.replace(data.next); return; }
       // A newer page took over: this one stops asking and says so, once (#265).
       if (data.moved) { showMoved(data.superseded === true); return; }
-      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
+      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); drawSettled(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.
         if (data.note) { reachable(); isReadFailing = true; paintFresh(); say(data.note, 'alert'); }
@@ -6006,9 +6024,11 @@ const PAGE_SCRIPT = String.raw`
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).
       if (text !== last && isHeld()) {
         boardEtag = '';
+        isSettledUndrawn = false;
       }
       else if (text !== last) {
         last = text;
+        isSettledUndrawn = false;
         render(data.model);
         if (presence) { presence.remove(); presence = null; }
         // Show actionable progress delays, never transport inventory or native identifiers.
@@ -6023,6 +6043,7 @@ const PAGE_SCRIPT = String.raw`
           board.insertAdjacentElement('afterend', presence);
         }
       }
+      else drawSettled();
       // After any render, which sets the title.
       if (data.front) showFront(data.front);
       // The world on this refresh is the one the return is compared with.
