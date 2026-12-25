@@ -1373,7 +1373,7 @@ export const ZH_TW = {
   serveOlderScriptPlugin: (board: string, pkg: string): string => `看板程式是 ${board} 版，套件是 ${pkg}，由 Claude Code 外掛寫入。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`,
   pgUnreadable: (agent: string): string => `${agent} 有一份回報存到一半就斷了，部分步驟可能沒顯示。`,
   pgHowFix: '如何修復',
-  pgFixAdvice: '在同一個 session 裡請代理程式再回報一次進度，這則提示就會消失。如果那個 session 已經結束，可以自己補上結尾：做法在使用指南的「寫到一半被截斷的工作」。',
+  pgFixAdvice: '在同一個對話裡請代理程式再回報一次進度，這則提示就會消失。如果那個對話已經結束，可以自己補上結尾：做法在使用指南的「寫到一半被截斷的工作」。',
   pgReady: '你的看板準備好了',
   pgUnreadableReply: '無法讀取這段回應',
   pgUnknownAge: '時間不明',
