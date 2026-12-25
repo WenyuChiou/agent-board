@@ -5654,7 +5654,7 @@ test('a report stopped by the lock names agent-board doctor', () => fixture(f =>
   const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
   const direct = f.command(['--codex-report', '--lang', 'en'], report)
   assert.equal(direct.status, 1, direct.stderr)
-  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
+  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run npx @wenyuchiou\/agent-board doctor\./)
   const worker = join(f.root, 'agent-board-hook.mjs')
   const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
     env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
@@ -15016,6 +15016,18 @@ require('node:module').syncBuiltinESMExports()
   for (const id of sessions) assert.equal(r2622Record(f, 'codex', id).events.filter(one => one === 'Stop:turn-1').length, 1, id)
 }))
 
+// Empties the queue the way recovery does. A pass stops at its own 1.8 s limit, so a slow computer needs more of them; each one
+// has to take something off the queue. No clock is held still: the pass has a second limit that reads another clock (#2653).
+const drainByPasses = f => {
+  for (let left = pendingFiles(f).length; left > 0;) {
+    const pass = f.command(['--recover-hooks'])
+    assert.equal(pass.status, 0, pass.stderr)
+    const now = pendingFiles(f).length
+    assert.ok(now < left, `a recovery pass left all ${left} events in the queue`)
+    left = now
+  }
+}
+
 test('a full queue drains each event exactly once and clears its warning (#2622)', { timeout: 40000 }, () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('UserPromptSubmit').status, 0)
@@ -15036,12 +15048,10 @@ test('a full queue drains each event exactly once and clears its warning (#2622)
   assert.match(full.stdout, /full/i)
   assert.match(full.stdout, /is dropped/)
   unlinkSync(locked.marker)
-  // The next hook of the board, then recovery, with the clock for the replay's limit standing still.
-  const clock = replayClock(f, 0)
-  const next = f.event('UserPromptSubmit', 'own-2', { session_id: 'r2622-own-session' }, clock)
+  // The next hook of the board, then recovery.
+  const next = f.event('UserPromptSubmit', 'own-2', { session_id: 'r2622-own-session' })
   assert.equal(next.status, 0, next.stderr)
-  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
-  assert.deepEqual(pendingFiles(f), [])
+  drainByPasses(f)
   for (const id of sessions) assert.deepEqual(r2622Record(f, 'codex', id).events, Array.from({ length: 100 }, (_, index) => `UserPromptSubmit:d-${index}`), id)
   const own = r2622Record(f, 'codex', 'r2622-own-session')
   assert.equal(own.turn, 'own-2')
@@ -15094,9 +15104,7 @@ test('the board shows the queue warning and the full-queue reason until the queu
   for (const lang of languages) assert.equal(print(lang), full[lang], `${lang} after a refused event`)
   // Once the queue is drained neither is shown.
   unlinkSync(locked.marker)
-  const clock = replayClock(f, 0)
-  for (let pass = 0; pass < 3 && pendingFiles(f).length > 0; pass++) assert.equal(f.command(['--recover-hooks'], undefined, clock).status, 0)
-  assert.deepEqual(pendingFiles(f), [])
+  drainByPasses(f)
   for (const lang of languages) assert.doesNotMatch(print(lang), r2622QueueWord[lang], `${lang} after the drain`)
 }))
 
@@ -19567,14 +19575,28 @@ const planPlugin = async (f, agent, build, exercise) => {
   const saved = []
   const source = agent === 'opencode' ? opencodePlugin(process.execPath, worker, f.progress, 'Progress', f.home) : openclawLocalPlugin(process.execPath, worker, f.progress, f.home)
   const load = new Function('createRequire', 'spawnSync', 'tool', `${source.replace(/^import .*\n/gm, '').replaceAll('import.meta.url', JSON.stringify(import.meta.url)).replace('export default', 'const plugin =').replace(/^export /gm, '')}\n${build}`)
-  const spawn = (_node, args, options) => { saved.push({ args: [...args], input: options.input }); return { status: 0, stdout: '' } }
+  const spawn = (_node, args, options) => { saved.push({ args: [...args], input: options.input, at: Date.now() }); return { status: 0, stdout: '' } }
   const tool = Object.assign(value => value, { schema: { string: () => ({ describe: () => ({}) }), enum: () => ({}), array: () => ({}) } })
-  const exitListeners = process.listeners('exit')
+  const exitListeners = process.listeners('exit'), started = Date.now()
   try { await exercise(load(createRequire, spawn, tool), saved) } finally { dropExitReports(exitListeners) }
   return {
     saved,
-    // Runs a kept call the way the host would: the worker, with the plugin's own arguments and input.
-    deliver: call => spawnSync(process.execPath, [worker, ...call.args.slice(1)], { env: f.env, input: call.input, encoding: 'utf8', windowsHide: true, timeout: 15000 }),
+    // Runs a kept call the way the host would: the worker, with the plugin's own arguments and input. A plan that is late is
+    // dropped on purpose, as the agent's next one takes its place. These tests ask what a plan becomes, so the run leaves out
+    // both limits that drop it, the plugin's deadline and the worker's own: a slow computer only makes it slower.
+    deliver: call => {
+      const args = call.args.slice(1), at = args.indexOf('--hook-deadline')
+      assert.ok(at >= 0, 'the plugin gives the worker a deadline')
+      const [, deadline] = args.splice(at, 2).map(Number)
+      assert.ok(deadline >= started + 2000 && deadline <= call.at + 2000, 'the deadline is two seconds after the event')
+      const limit = `"${agent}":{"timeout":3000}`, parts = readFileSync(worker, 'utf8').split(limit)
+      assert.equal(parts.length, 2, `the worker's own limit for ${agent}`)
+      const patient = join(f.root, 'agent-board-hook-without-limit.mjs'), logged = hookLog(f)
+      f.save(patient, parts.join(`"${agent}":{"timeout":16000}`))
+      const ran = spawnSync(process.execPath, [patient, ...args], { env: f.env, input: call.input, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+      assert.equal(hookLog(f), logged, 'the worker logged an error')
+      return ran
+    },
   }
 }
 

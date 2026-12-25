@@ -169,7 +169,7 @@ test('the status line leaves out an answer queued for the next turn and says so,
   const file = '## Synthetic project\n' + block('aaaa1111', 'waiting', '- [?] First choice?', 5, 'codex', `resume=${session}`) + block('bbbb2222', 'waiting', '- [?] Continue, OK?', 10, 'claude')
   const result = run([], { file, store: { version: 2, ...queued.state } })
   assert.equal(result.status, 0, result.stderr)
-  assert.equal(result.stdout, '1 need you · 0 working · 1 queued\n')
+  assert.equal(result.stdout, '1 need you · 0 working · 1 sent\n')
   assert.equal(run([], { file }).stdout, '2 need you · 0 working\n')
 })
 
