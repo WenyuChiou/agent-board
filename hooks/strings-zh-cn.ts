@@ -852,7 +852,7 @@ export const ZH_CN: Strings = {
   boardNoAgents: '还没有 agent 向这个看板汇报。用这行接上一个：npx @wenyuchiou/agent-board setup',
   boardEmptyHow: 'agent 开始工作后，它的任务会出现在这里、它的名字下；它问你的事会放进“等你处理”。',
   boardStatusLine: (needs: number, working: number): string => `${needs} 项等你 · ${working} 项进行中`,
-  boardQueuedCount: (n: number): string => `${n} 项排队中`,
+  boardQueuedCount: (n: number): string => `${n} 项已送出`,
   boardUsage: '用法：agent-board | agent-board setup | agent-board stop | agent-board --json [--days N] · --help all 查看所有选项（--watch、--tidy [--stopped | --agent 名称 | --older 天数]、--all...）',
   boardUsageAll: '用法：agent-board [--print] [--status] [--watch] [--serve（旧）] [--stop] [--json] [--days <天数>] [--project <名称>] [--tidy] [--all] [--no-open] [--lan] [--port <端口>] [--lang en|zh-TW|zh-CN] [--no-color] [--theme light|dark] · --all 列出闲置和已停止项目',
   boardUnknownFlag: (flag: string): string => `agent-board：不认识的选项「${flag}」。请运行 npx @wenyuchiou/agent-board --version，或用 --help 查看用法。`,
