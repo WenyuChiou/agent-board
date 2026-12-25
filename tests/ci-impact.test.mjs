@@ -787,6 +787,14 @@ test('the Ubuntu times of a run of several files give each test to its file, als
   assert.throws(() => read(jobLog(listed, { lines: lines.filter(line => !/one title|built elsewhere/.test(line)) })), /synthetic: holds no test of tests\/a\.test\.mjs; read the log with .*--deal-from/)
 })
 
+test('a refresh of the Ubuntu times from the logs of some parts keeps the times of the files no log holds (#1912)', async () => {
+  const { ubuntuTimes } = await import('../scripts/ci-test-times.mjs')
+  const before = { 'tests/a.test.mjs': 100, 'tests/b.test.mjs': 200, 'tests/gone.test.mjs': 300 }
+  const jobs = [{ 'tests/a.test.mjs': 90.4 }, { 'tests/a.test.mjs': 80.2, 'tests/c.test.mjs': 50 }]
+  assert.deepEqual(ubuntuTimes(before, jobs, file => !file.includes('gone')), { 'tests/a.test.mjs': 80, 'tests/b.test.mjs': 200, 'tests/c.test.mjs': 50 })
+  assert.deepEqual(ubuntuTimes(undefined, jobs, () => true), { 'tests/a.test.mjs': 80, 'tests/c.test.mjs': 50 })
+})
+
 test('every Windows and Ubuntu board part runs a share of legacy-connect and host-upgrade, so no part holds either whole file beside its share of codex-local (#1741, #1912)', async () => {
   const { partFiles, selfPartedTests } = await import('../scripts/ci-impact.mjs')
   // Whole, legacy-connect took 101-179 s on Windows; the part that held it ran 483.2-505.0 s of its 480 s on main's

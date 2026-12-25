@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { codeTokens } from './ci-impact.mjs'
@@ -164,6 +164,14 @@ export const readUbuntuFiles = (text, { name, partFiles, selfPartedTests, readSo
 
 const sorted = object => Object.fromEntries(Object.keys(object).sort().map(key => [key, object[key]]))
 
+// The table's Ubuntu times after a refresh: the smallest new time of each file. A file that no log holds keeps the time it had,
+// so the logs of some parts lose nothing of the others; a file that is gone (`isKept` says no) leaves the table.
+export const ubuntuTimes = (before, jobs, isKept) => {
+  const fresh = {}
+  for (const job of jobs) for (const [file, ms] of Object.entries(job)) fresh[file] = Math.min(fresh[file] ?? Infinity, Math.round(ms))
+  return sorted({ ...Object.fromEntries(Object.entries(before ?? {}).filter(([file]) => isKept(file))), ...fresh })
+}
+
 // The table of the smallest time of every item over the jobs. A self-parted file's total is the sum of its tests.
 // `slowest` is the other end, for the time budgets (#1957): each file's largest time in one job over the jobs, which for a
 // self-parted file is one part's share (its tests in that job, with the file's start when the job ran it on its own).
@@ -201,10 +209,11 @@ const main = async () => {
   const readSource = file => readFileSync(join(root, file), 'utf8')
   const before = JSON.parse(readFileSync(TABLE_PATH, 'utf8'))
   if (isUbuntuOnly) {
-    const ubuntu = {}
-    for (const path of args) for (const [file, ms] of Object.entries(readUbuntuFiles(readFileSync(path, 'utf8'), { name: path, partFiles, selfPartedTests, readSource }))) ubuntu[file] = Math.min(ubuntu[file] ?? Infinity, Math.round(ms))
-    writeFileSync(TABLE_PATH, JSON.stringify({ ...before, ubuntu: sorted(ubuntu) }, null, 2) + '\n')
-    console.log('wrote the Ubuntu times of ' + Object.keys(ubuntu).length + ' files to ' + TABLE_PATH + ', from ' + args.length + ' logs')
+    const jobs = args.map(path => readUbuntuFiles(readFileSync(path, 'utf8'), { name: path, partFiles, selfPartedTests, readSource }))
+    const ubuntu = ubuntuTimes(before.ubuntu, jobs, file => existsSync(join(root, file)) && !selfPartedTests.includes(file))
+    writeFileSync(TABLE_PATH, JSON.stringify({ ...before, ubuntu }, null, 2) + '\n')
+    const read = new Set(jobs.flatMap(Object.keys)).size
+    console.log('wrote the Ubuntu times of ' + read + ' files to ' + TABLE_PATH + ', from ' + args.length + ' logs; ' + (Object.keys(ubuntu).length - read) + ' files that no log holds keep theirs')
     return
   }
   const built = buildTable(args.map(path => readJob(readFileSync(path, 'utf8'), { name: path, partFiles, selfPartedTests, readSource })))
