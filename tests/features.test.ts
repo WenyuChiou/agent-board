@@ -1403,6 +1403,21 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
   ] as const) expect([question, read(question)]).toEqual([question, [...options]])
 })
 
+test('a choice that is a Windows path or a link keeps its drive letter and its https (#521)', () => {
+  for (const [question, options] of [
+    ['Do you want C:/a, C:/b or C:/c?', ['C:/a', 'C:/b', 'C:/c']],
+    ['Should I use C:\\data\\a.txt or b.txt?', ['C:\\data\\a.txt', 'b.txt']],
+    ['Folder: C:/data or D:/data?', ['C:/data', 'D:/data']],
+    ['寫到C:/data還是D:/data？', ['寫到C:/data', 'D:/data']],
+    ['請選資料夾：C:/a、C:/b 還是 C:/c？', ['C:/a', 'C:/b', 'C:/c']],
+    ['要用 https://a.example.com 還是 http://localhost:3000？', ['https://a.example.com', 'http://localhost:3000']],
+    // A colon after the path or the link still opens the choices.
+    ['Log is at C:/logs/a.txt: delete or keep?', ['delete', 'keep']],
+    ['See https://a.example.com: ship or hold?', ['ship', 'hold']],
+    ['Folder://server/share or //backup/share?', ['//server/share', '//backup/share']],
+  ] as const) expect([question, askOf(question, '', { guessed: guessBinding('', question, '') }).options]).toEqual([question, [...options]])
+})
+
 test('an English question with a relative clause keeps its words and does not strip to the clause\'s verb', () => {
   expect(askOf('Should I keep files that are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files that are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
@@ -1507,14 +1522,14 @@ test('the away line sits above the can\'t-read line in the same block, and its w
   expect(STRINGS.en.awayAskedGeneric(2, 3)).toBe('2 agents asked 3 questions')
   expect(STRINGS.en.awayFinishedOne(1)).toBe('1 task done')
   expect(STRINGS.en.awayOfflineNamed('Codex')).toBe('Codex is offline')
-  expect(STRINGS.en.awayUnreadableNamed('Codex')).toBe('Codex still can\'t be read')
+  expect(STRINGS.en.awayUnreadableNamed('Codex')).toBe('Codex has a cut-off report')
   expect(STRINGS.en.awayDismiss).toBe('Dismiss')
   expect(STRINGS.en.awayOfflineOne(1)).toBe('1 agent is offline')
   expect(STRINGS['zh-TW'].awayForMinutes(42)).toBe('你離開 42 分鐘')
   expect(STRINGS['zh-TW'].awayAskedNamedOne('Codex')).toBe('Codex 問了 1 個問題')
   expect(STRINGS['zh-TW'].awayFinishedOne(1)).toBe('做完 1 件')
   expect(STRINGS['zh-TW'].awayOfflineNamed('Codex')).toBe('Codex 離線中')
-  expect(STRINGS['zh-TW'].awayUnreadableNamed('Codex')).toBe('Codex 還是讀不到')
+  expect(STRINGS['zh-TW'].awayUnreadableNamed('Codex')).toBe('Codex 有一份回報斷了')
   expect(STRINGS['zh-TW'].awayDismiss).toBe('收起這行')
   expect(STRINGS['zh-CN'].awayFinishedOne(1)).toBe('完成了 1 件')
   expect(STRINGS['zh-CN'].awayDismiss).toBe('收起这行')
@@ -2894,8 +2909,14 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(worded)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', worded)!)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', `Progress  ${worded}`)!)).toBe(false)
-  // The line the board prints, its queued count included, is still the board.
+  // The line the board prints, its count of sent answers included, is still the board.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 sent  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('進度  ⚠ 1 等你  ◌ 2 項已送出  ◐ 0 進行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项已送出  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 sent to staging  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
+  // A board from before #2505 calls the same answers queued.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('進度  ⚠ 1 等你  ◌ 2 項排隊中  ◐ 0 進行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   // Extra words in one middle field are a report too, not only after the last count.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◐ 0 in progress on staging  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)

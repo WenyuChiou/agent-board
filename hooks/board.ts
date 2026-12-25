@@ -256,7 +256,7 @@ const fitWords = (raw: string, width: number, isWide: boolean): string => {
 const MARK: Record<string, string> = { done: '✓', doing: '▸', todo: '○', waiting: '●', running: '◐', blocked: '!', cancelled: '–' }
 
 // A command to run stays on one line, so it can be copied.
-const NOTE_COMMAND = /agent-board doctor(?: --\w+)?/g
+const NOTE_COMMAND = /(?:npx @wenyuchiou\/)?agent-board doctor(?: --\w+)?/g
 // Recovery advice must stay readable even when it is longer than one terminal row.
 const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const columns = columnsOf(isWide)
@@ -374,16 +374,18 @@ const liveRows = (view: View): TaskRow[] => {
 }
 
 // `named` describes the project as each reader sees it, including `~` in chat.
-const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> =>
+const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; when: string; mayBeClosed?: true; source?: WaitingItem }> =>
   lines.map(line => {
-    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '' }
-    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title }
+    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '', when: '' }
+    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title, when: '' }
     const item = line.ask
     return {
       source: item,
       where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
       text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
       task: item.task,
+      // An age the board does not know is left out, as on the live screen.
+      when: item.when === s.questionAgeUnknown ? '' : item.when,
       ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
     }
   })
@@ -392,6 +394,11 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const c = paint(o)
   const isWide = isWideLang(s)
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
+  // Where a question comes from and how long it has waited; a long title is cut before the age is (#2071).
+  const askHead = (ask: { where: string; task: string; when: string }): string => {
+    const age = ask.when === '' ? '' : ` · ${ask.when}`
+    return `${c('project', cut(questionHead(ask.where, ask.task), o.width - 4 - displayColumns(age, isWide)))}${age === '' ? '' : c('quiet', age)}`
+  }
   const headerLines = (): string[] => {
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
     if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
@@ -424,7 +431,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     } else {
       lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
       for (const ask of capped.asks) {
-        lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+        lines.push(`  ${askHead(ask)}`, `    ${cut(ask.text, o.width - 6)}`)
         const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
         if (message !== null) lines.push(message)
         if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
@@ -510,7 +517,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   } else {
     lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
     for (const ask of asks) {
-      lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+      lines.push(`  ${askHead(ask)}`, `    ${cut(ask.text, o.width - 6)}`)
       const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
       if (message !== null) lines.push(message)
       // A Codex card with no process to check, quiet past two minutes (#1092): it may be closed, never closed.
@@ -691,7 +698,7 @@ export const chatText = (
   const isNext = (step: ViewStep): boolean => step.number !== null && step.isReplyPending !== true && !['done', 'cancelled', 'waiting'].includes(step.status)
   rows.forEach(({ row, mark }, index) => {
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
-    const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
+    const status = row.isChatReplied === true && (row.status === s.answeredWorking || row.status === s.answeredWaiting) ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
     const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
     const formattedMessage = rowMessage === undefined ? null : rowMessageLine(rowMessage, row, now ?? view.now, s)

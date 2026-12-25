@@ -1,4 +1,4 @@
-import { existsSync, statSync, watch as fsWatch } from 'node:fs'
+import { statSync, watch as fsWatch } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 
 // What the page server reads on an idle poll, kept while a folder watch says nothing changed (#254).
@@ -103,9 +103,9 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       current = watch(directory, (_event, name) => {
         if (folder.watcher !== current) return
         events += 1
-        // Windows can keep reporting a removed folder until its own watcher is closed (#2675). The next check()
-        // watches the folder again.
-        if (!existsSync(directory)) {
+        // Windows can keep reporting a removed folder until its own watcher is closed (#2675), also when a new folder has
+        // taken its place (#2694). The next check() watches the folder again.
+        if (stampOf(directory).identity !== identity) {
           disarm(folder)
           return
         }
