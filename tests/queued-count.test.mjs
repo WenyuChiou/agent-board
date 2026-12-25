@@ -181,7 +181,9 @@ test('one queued answer hands over its own question only: 1 needs you, 1 queued,
 // #2505: the question stays handed over after its session took the answer, and the count line still called that answer queued.
 test('an answer the session already took is still counted, and no count line calls it queued', () => {
   const taken = shown(storedFor('Q-1', mailbox(first)))
-  taken.messages = taken.messages.map(message => ({ ...message, state: 'accepted' }))
+  taken.messages = taken.messages.map(message => ({ ...message, status: 'accepted' }))
+  const card = serveModel(twoView(), [], EN, new Set(), false, taken, false, group).asks.find(ask => ask.text === 'Blue or green?')
+  assert.equal(card.receipt.status, 'accepted')
   for (const s of Object.values(STRINGS)) {
     const counts = boardCounts(twoView(), [], s, now, taken)
     assert.deepEqual({ needs: counts.needs, queued: counts.queued }, { needs: 1, queued: 1 })
