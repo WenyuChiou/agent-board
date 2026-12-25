@@ -74,6 +74,7 @@ export const settingsScript = String.raw`
   var isPermissionPending = false;
   var notified = new Set();
   var notificationModel = null;
+  var waitingWords = new Set();
   try {
     notificationsOn = localStorage.getItem('agent-board.notifications') === 'on';
     permissionAsked = localStorage.getItem('agent-board.notification-permission') === 'asked';
@@ -302,16 +303,26 @@ export const settingsScript = String.raw`
     notifyButton.textContent = w(notificationsOn ? 'settingsOn' : 'settingsOff');
     try { localStorage.setItem('agent-board.notifications', notificationsOn ? 'on' : 'off'); } catch (error) {}
   }
-  function notifyWaiting(model) {
+  // A question that waits when the switch is turned on, or that comes while the person looks at the board, is told of
+  // without a notice. One that waited at the last answer too keeps its session and words when the end of its turn gives
+  // it a new id, so it is not new either.
+  function notifyWaiting(model, isTurnedOn) {
     notificationModel = model;
     if (!notificationsOn || !notificationType || notificationType.permission !== 'granted') return;
+    var isSeen = isTurnedOn || !document.hidden && typeof document.hasFocus === 'function' && document.hasFocus();
+    var before = waitingWords;
+    waitingWords = new Set();
     (model.asks || []).forEach(function (ask) {
       if (ask.isOwn || ask.isSending || ask.receipt && ask.receipt.canHide) return;
       var key = JSON.stringify([ask.agent, ask.questionId || ask.key, ask.text]);
+      var words = JSON.stringify([ask.agent, ask.session, ask.text]);
+      waitingWords.add(words);
       if (notified.has(key)) return;
       try {
-        var notice = new notificationType(ask.text, { body: agentName(ask.agent), tag: key });
-        notice.onclick = function () { window.focus(); notice.close(); };
+        if (!isSeen && !before.has(words)) {
+          var notice = new notificationType(ask.text, { body: agentName(ask.agent), tag: key });
+          notice.onclick = function () { window.focus(); notice.close(); };
+        }
         notified.add(key);
         try { localStorage.setItem('agent-board.notified', JSON.stringify(Array.from(notified))); } catch (error) {}
       } catch (error) { settingsSay(w('settingsUnavailable'), true); }
@@ -338,7 +349,7 @@ export const settingsScript = String.raw`
       notificationsOn = value === 'granted';
       notificationState();
       settingsSay(value === 'denied' ? w('settingsDenied') : w('settingsChanged', w('settingsNotifications'), w(notificationsOn ? 'settingsOn' : 'settingsOff')), value === 'denied');
-      if (notificationModel) notifyWaiting(notificationModel);
+      if (notificationModel) notifyWaiting(notificationModel, true);
     }, function () { notificationsOn = false; notificationState(); settingsSay(w('settingsUnavailable'), true); }).finally(function () { isPermissionPending = false; });
   });
 `
