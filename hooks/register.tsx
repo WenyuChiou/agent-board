@@ -1768,7 +1768,7 @@ const openBoard = async ($: EngineInterface): Promise<{ text: string }> => {
 }
 
 // What the agent reads when the person asks what needs them (#884): the installed board's own document. Nothing opens.
-const readBoard = async ($: EngineInterface, isWhole: boolean): Promise<{ result: string; isError?: true }> => {
+const answerFromBoard = async ($: EngineInterface, isWhole: boolean): Promise<{ result: string; isError?: true }> => {
   const s = await wordsOf($)
   const progress = (await read($, snapshot)).path || (await progressPath($))
   const script = liveBoardScript(progress)
@@ -5147,7 +5147,7 @@ export const register: Register = (on, options) => {
     // engine takes one hook without a matcher, so it is answered here.
     if (boardToolName !== null && e.tool === boardToolName) {
       const part = (e as { read?: unknown }).read
-      return part ? readBoard($, part === 'all') : { result: (await openBoard($)).text }
+      return part ? answerFromBoard($, part === 'all') : { result: (await openBoard($)).text }
     }
     if (e.agentId !== undefined) return next(e)
     const ran = await next(e)
