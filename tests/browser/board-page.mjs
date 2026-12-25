@@ -1,3 +1,12 @@
+// Whether the button a locator names has the focus. The page is drawn again when the folded lists' rows come, some 10 ms after
+// it was drawn for a change (#2718), and a button found just before that is no longer on the page: it is looked up again.
+export const hasFocus = async locator => {
+  for (;;) {
+    const answer = await locator.evaluate(node => node.isConnected ? document.activeElement === node : null)
+    if (answer !== null) return answer
+  }
+}
+
 export class BoardPage {
   constructor(page) {
     this.page = page
@@ -6,7 +15,7 @@ export class BoardPage {
 
   async open(url) {
     await this.page.goto(url)
-    // The heading is in the header on a phone and in the sidebar's place from the rail up, where the header is hidden.
+    // The heading is the board's icon in the top bar.
     await this.page.getByRole('heading', { name: 'Agent Board', level: 1, includeHidden: true }).waitFor({ state: 'attached' })
     await this.page.locator('#board > *').first().waitFor()
   }
@@ -54,9 +63,9 @@ export class BoardPage {
     return task
   }
 
-  // The agent's button is in the icon row on a phone and in the sidebar from the rail up; press the one that shows.
+  // The search at the top narrows the page to one AI's work.
   async selectAgent(agent) {
-    await this.page.locator(`[data-agent="${agent}"]:visible`).first().click()
+    await this.page.locator('#search').fill(agent)
   }
 
   // Theme choices live in the shared Settings panel.

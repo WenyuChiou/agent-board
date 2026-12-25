@@ -103,7 +103,7 @@ const pageButtons = (receipt, agent = 'codex', canSend = true) => {
     return page.slice(start, page.indexOf('\n  }\n', start) + 4)
   }
   // Before #2150 the page kept its own failed rule, receiptFailed.
-  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'claudeReceipt', 'receiptLine']
+  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine']
   const node = (tag, cls, text) => {
     const one = { tag, cls, text, children: [], attributes: {} }
     one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -139,7 +139,7 @@ test('an ended-uncertain receipt reads failed on the page and offers a retry', (
   const queued = surfacesOf(v, messagingOf('queuedForHook', { from: 'board', to: TO, answers: QUESTION }), now).page.asks[0].receipt
   assert.equal(queued?.shown?.state, 'queued')
   assert.equal('isFailed' in queued, false)
-  assert.deepEqual(pageButtons(queued), [])
+  assert.deepEqual(pageButtons(queued), ['messageTakeBack'])
 })
 
 test('a Claude card offers Send again when its turn ended uncertain, keeps rejected retry, and preserves other branches (#2220)', () => {
@@ -208,6 +208,12 @@ test('a message held for a running app turn reads accepted in the terminal board
   // The store read the way the pane's register.tsx reads it gives the same message.
   const text = JSON.stringify({ version: 2, ...sampleOf('claimed').state })
   assert.equal(queuedMessagingOf(text, NOW).messages.length, 1)
+  // On the page it draws no button while the board's own run of the turn lasts: the run ends by itself (#2678).
+  const onPage = stored => surfacesOf(v, stored, now).page.groups.flatMap(g => g.rows).find(r => r.agent === 'codex').receipt
+  assert.equal(onPage(messaging).ends, undefined)
+  // Nor in the seconds a claim is on its way; after them nothing else would let the next message in.
+  assert.equal(onPage(messagingOf('claimed', { created: now, claimed: now, updated: now })).ends, undefined)
+  assert.equal(onPage(messagingOf('claimed')).ends, 'dismiss')
   // Once its receipt is in, or an error came, it reads by that receipt on every surface.
   const lost = surfacesOf(v, messagingOf('claimed', { isAfterAppQuit: true, error: 'DISCONNECTED' }), now)
   assert.equal(lost.json.working.find(r => r.agent === 'codex')?.message?.state, 'unsure')
@@ -404,6 +410,31 @@ test('parseMessageStore preserves valid holdUntil and rejects invalid values (#2
   }
 })
 
+// Side by side, the sender's card and the receiver's showed the same word for one message (#2616).
+test('the card of the AI that sent a message names the AI it went to, in each language, and the receipt of the other AI stays as it is (#2616)', () => {
+  const now = NOW + MINUTE
+  const base = messagingOf('acknowledged')
+  const [one] = base.messages
+  const source = `${WORKING}\n${WORKING.replaceAll('b1000001', 'b2000002').replace('agent=codex', 'agent=openclaw').replace(SESSION, 'synthetic-s2').replace('Check the codex route', 'Compare the logs')}`
+  const messaging = { ...base, messages: [{ ...one, from: TO, to: 'openclaw:synthetic-s2', reply: '', updated: NOW - MINUTE }] }
+  const words = { en: ['To OpenClaw · Read', 'Read'], 'zh-TW': ['給 OpenClaw 的訊息 · 已讀', '已讀'], 'zh-CN': ['给 OpenClaw 的消息 · 已读', '已读'] }
+  for (const [lang, [sent, received]] of Object.entries(words)) {
+    const s = strings.STRINGS[lang]
+    const v = view.buildView(parse.parseProgress(source), [], null, now, 0, {}, s)
+    const o = { width: 120, isColor: false, messaging }
+    const screens = { print: board.boardText(v, [], s, o), watch: board.boardLayout(v, [], board.emptyBoardState, s, o).screen }
+    for (const [surface, screen] of Object.entries(screens)) {
+      assert.ok(linesUnder(screen, 'Check the codex route').includes(sent), `${lang} ${surface}\n${screen}`)
+      assert.ok(linesUnder(screen, 'Compare the logs').includes(received), `${lang} ${surface}\n${screen}`)
+    }
+    const chat = board.chatText(v, [], [], s, '/synthetic-home', false, undefined, now, messaging)
+    assert.ok(chat.includes(sent), `${lang} chat\n${chat}`)
+    const rows = serve.serveModel(v, [], s, new Set(), false, messaging, false, group(now)).groups.flatMap(g => g.rows)
+    assert.equal(rows.find(row => row.title === 'Check the codex route')?.sent?.line, sent)
+    assert.equal(rows.find(row => row.title === 'Compare the logs')?.receipt?.shown?.line, received)
+  }
+})
+
 // A session's card shows how the last message it sent went, as the terminal board already does (#1903). It is a line
 // only: the message is that session's, so the person gets no take back or Send again for it.
 test("a session's card shows the status of the last message it sent, on the page and the terminal board, with no buttons (#1903)", () => {
@@ -413,10 +444,10 @@ test("a session's card shows the status of the last message it sent, on the page
   const [one] = base.messages
   const out = { ...one, id: 'synthetic-out', from: TO, to: 'codex:synthetic-s2', reply: '', updated: NOW - MINUTE }
   const read = surfacesOf(v, { ...base, messages: [out] }, now)
-  for (const surface of ['print', 'watch']) assert.ok(linesUnder(read[surface], 'Check the codex route').includes('Read'), `${surface}\n${read[surface]}`)
+  for (const surface of ['print', 'watch']) assert.ok(linesUnder(read[surface], 'Check the codex route').includes('To Codex · Read'), `${surface}\n${read[surface]}`)
   const rowOf = page => page.groups.flatMap(g => g.rows).find(r => r.title === 'Check the codex route')
   assert.equal(rowOf(read.page)?.receipt, undefined)
-  assert.deepEqual(rowOf(read.page)?.sent, { line: 'Read', tone: 'done' })
+  assert.deepEqual(rowOf(read.page)?.sent, { line: 'To Codex · Read', tone: 'done' })
   // The page draws it as a status line with no buttons.
   const page = serve.servePage(en, 'synthetic')
   const start = page.indexOf('\n  function sentShown(')
@@ -425,7 +456,7 @@ test("a session's card shows the status of the last message it sent, on the page
   const scope = { el: node }
   runInNewContext(page.slice(start, page.indexOf('\n  }\n', start) + 4), scope)
   const shown = scope.sentShown(rowOf(read.page).sent)
-  assert.deepEqual([shown.tag, shown.cls, shown.text, shown.children, shown.attributes.role], ['p', 'receipt t-done', 'Read', [], 'status'])
+  assert.deepEqual([shown.tag, shown.cls, shown.text, shown.children, shown.attributes.role], ['p', 'receipt t-done', 'To Codex · Read', [], 'status'])
   // A message to the session that came after the one it sent is the card's receipt, and the sent line goes.
   const back = { ...one, id: 'synthetic-in', from: 'codex:synthetic-s2', to: TO, reply: '', updated: NOW }
   const later = rowOf(surfacesOf(v, { ...base, messages: [out, back] }, now).page)

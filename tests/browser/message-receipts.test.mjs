@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { boardClient } from '../../scripts/message-client.mjs'
 import { EN } from '../../hooks/strings-en.ts'
 import { BoardPage } from './board-page.mjs'
-import { browserFixture, writeProgress } from './fixture.mjs'
+import { browserFixture, replaceProgress, writeProgress } from './fixture.mjs'
 
 const question = 'Use the blue plan?'
 const withQuestion = async (name, run) => browserFixture(name, async fixture => {
@@ -51,7 +51,7 @@ const withQuestion = async (name, run) => browserFixture(name, async fixture => 
       // The durable paragraph distinguishes the receipt from the duplicate local status under test.
       await card.locator('p[role="status"]').filter({ hasText: /^Queued · / }).waitFor()
     }
-    await run({ ...fixture, card, detailSurface, countQueued, send, deliveries, receive: () => { canReceive = true }, hold: reason => { canReceive = reason }, update: () => writeProgress(progress, block('Updated synthetic receipt context.')) })
+    await run({ ...fixture, card, detailSurface, countQueued, send, deliveries, receive: () => { canReceive = true }, hold: reason => { canReceive = reason }, update: () => replaceProgress(progress, block('Updated synthetic receipt context.')) })
     assert.deepEqual(errors, [])
   } finally {
     await receiver.close()
@@ -374,14 +374,15 @@ test('an open Codex task row with a queued message names why the receiver holds 
       const detail = await board.openTask('Draft the synthetic plan')
       await detail.getByRole('textbox', { name: 'What to tell Codex…', exact: true }).fill('Use the synthetic outline.')
       await detail.getByRole('button', { name: 'Send to Codex', exact: true }).click()
-      await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued · / }).waitFor()
+      await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued( · .*)?$/ }).waitFor()
       for (const reason of ['busy', 'cannot-tell']) {
         canReceive = reason
         await detail.getByText(HOLD_WORDS[reason], { exact: false }).first().waitFor()
         // The route line and the receipt are both in the open row: the reason is in one of them, once.
         assert.equal(await detail.getByText(HOLD_WORDS[reason], { exact: false }).count(), 1)
         assert.equal((await detail.textContent()).split(HOLD_WORDS[reason]).length - 1, 1)
-        assert.match(await detail.locator('p.receipt[role="status"]').textContent(), /^Queued · /)
+        // Under that line the receipt says Queued alone, not that the message goes in now.
+        await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued$/ }).waitFor()
       }
       canReceive = true
       await detail.getByText('Read · Synthetic reply.', { exact: true }).waitFor()

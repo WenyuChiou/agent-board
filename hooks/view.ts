@@ -1,7 +1,9 @@
 import type { NativeAsk, ProgressAuto, ProgressMirror, ProgressProject, ProgressStep, ProgressStepStatus, ProgressTask, QuestionRecord } from '../types'
 import { askOf, askRank, optionsGiven } from './ask'
+import { ownNoteWords } from './board-note'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
+import { blockId } from './inbox'
 import { agentLabel } from './strings'
 import type { AskKind } from './ask'
 import { confirmKey, matchesSpan, shortId, stepWords, upsertAutoBlock } from './blocks'
@@ -360,18 +362,19 @@ export const relativeTime = (then: number, now: number, s: Strings = ZH_TW): str
   return s.daysAgo(Math.floor(gap / DAY))
 }
 
-// `10-31` or `2026-10-31`; a date with no year is the nearest one, at most two months back.
+// `10-31` or `2026-10-31`; a date with no year is the nearest one, at most two months back. Today is the computer's own day.
 export const dueDays = (due: string, now: number): number | null => {
   const parts = due.split('-').map(Number)
   const today = new Date(now)
   const [year, month, day] =
-    parts.length === 3 ? parts : [today.getUTCFullYear(), parts[0] ?? Number.NaN, parts[1] ?? Number.NaN]
+    parts.length === 3 ? parts : [today.getFullYear() - 1, parts[0] ?? Number.NaN, parts[1] ?? Number.NaN]
   if (year === undefined || month === undefined || day === undefined) return null
   if ([year, month, day].some(Number.isNaN)) return null
   if (month < 1 || month > 12 || day < 1 || day > 31) return null
-  const midnight = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())
+  // Both ends are counted as days of UTC, so a change to summer time never makes a day longer or shorter.
+  const midnight = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())
   let target = Date.UTC(year, month - 1, day)
-  if (parts.length === 2 && target < midnight - 60 * DAY) target = Date.UTC(year + 1, month - 1, day)
+  if (parts.length === 2) for (let next = year + 1; target < midnight - 60 * DAY; next += 1) target = Date.UTC(next, month - 1, day)
 
   return Math.round((target - midnight) / DAY)
 }
@@ -423,23 +426,23 @@ export const mirrorMatchesTask = (mirror: ProgressMirror, project: string, task:
 // (`recordStepWords`), so the person reads its text field or a plain line, never the braces,
 // ids and paths inside. A hand-kept task's steps are the person's own words and stay as written,
 // which also keeps a press on one matching the line the file holds.
-const shownStep = (task: ProgressTask, text: string, s: Strings): { text: string; note: string } => {
-  const words = task.auto === null ? null : recordStepWords(text, s)
+const shownStep = (task: ProgressTask, step: ProgressStep, s: Strings): { text: string; note: string } => {
+  const words = task.auto === null ? null : recordStepWords(step.text, s)
 
-  return words === null ? splitNote(text) : { text: words, note: '' }
+  return words === null ? splitNote(ownNoteWords(task, step, s)) : { text: words, note: '' }
 }
 
 // `isAsked` leaves out a question the person marked answered.
 const stepPhrase = (task: ProgressTask, s: Strings, isAsked: (index: number) => boolean = () => true): { status: string; tone: Tone } => {
   const blocked = task.steps.find(step => step.status === 'blocked')
-  if (blocked !== undefined) return { status: s.stuck(shownStep(task, blocked.text, s).text), tone: 'alert' }
+  if (blocked !== undefined) return { status: s.stuck(shownStep(task, blocked, s).text), tone: 'alert' }
   const waiting = task.steps.find((step, index) => step.status === 'waiting' && isAsked(index))
-  if (waiting !== undefined) return { status: s.waitsOnYou(shownStep(task, waiting.text, s).text), tone: 'warn' }
+  if (waiting !== undefined) return { status: s.waitsOnYou(shownStep(task, waiting, s).text), tone: 'warn' }
   const running = task.steps.find(step => step.status === 'running')
-  if (running !== undefined) return { status: s.runningStep(shownStep(task, running.text, s).text), tone: 'running' }
+  if (running !== undefined) return { status: s.runningStep(shownStep(task, running, s).text), tone: 'running' }
   const current = task.steps[currentStepIndex(task)]
   if (current === undefined) return { status: s.noSteps, tone: 'quiet' }
-  const words = task.auto === null ? current.text : recordStepWords(current.text, s) ?? current.text
+  const words = task.auto === null ? current.text : recordStepWords(current.text, s) ?? ownNoteWords(task, current, s)
 
   return { status: current.status === 'doing' ? s.doingStep(words) : s.nextStep(words), tone: 'quiet' }
 }
@@ -480,19 +483,19 @@ const currentOf = (mirror: ProgressMirror, s: Strings): CurrentView | null => {
   const waitingYou = mirror.tasks.find(task => waitsOnYou(mirror, task) && !hasChatReply(task))
   const blocked = mirror.tasks.find(task => task.status !== 'completed' && task.blocked !== null)
   const done = mirror.tasks.filter(task => task.status === 'completed' && !task.handoffTo).length
-  let status = s.waitingReply
-  let tone: Tone = 'warn'
+  // A session that only stopped asked nothing, so its line is quiet; a question has a line of its own below (#221).
+  let status = s.waitingNext
+  let tone: Tone = 'quiet'
   if (mirror.state === 'done') {
     status = s.allDone
-    tone = 'quiet'
   } else if (waitingYou !== undefined) {
     status = s.waitsOnYou(waitingYou.subject)
+    tone = 'warn'
   } else if (blocked !== undefined) {
     status = s.stuck(blocked.blocked || blocked.subject)
     tone = 'alert'
   } else if (isReplied) {
-    status = s.answeredWaiting
-    tone = 'quiet'
+    status = mirror.isTurnRunning ? s.answeredWorking : s.answeredWaiting
   } else if (mirror.state === 'working') {
     status = doing === undefined ? ((mirror.backgroundJobs ?? 0) > 0 && !mirror.isTurnRunning ? s.backgroundRunning : s.claudeWorking) : s.doingStep(doing.activeForm || doing.subject)
     tone = 'accent'
@@ -664,7 +667,7 @@ const rowSteps = (task: ProgressTask, s: Strings, isReplied = false): ViewStep[]
     task.steps.map((step, index): ViewStep => {
       const isReplyPending = isRepliedStep(step, isReplied)
       return {
-        ...shownStep(task, step.text, s),
+        ...shownStep(task, step, s),
         status: isReplyPending ? 'todo' : step.status,
         ...(isReplyPending ? { isReplyPending: true as const } : {}),
         depth: step.depth,
@@ -1158,8 +1161,9 @@ export const buildView = (
       }
       order += 1
       const title = task.title || s.unnamed
-      // A repeated title gets #2, #3, … so its row and buttons are its own (#940).
-      const base = `${name}::${title}`
+      // An AI's task goes by its session, so its row is the same one when its title changes, or when another task with that
+      // title comes or goes (#1418). A hand-kept task has only its title; a repeated one gets #2, #3, … (#940).
+      const base = task.auto === null ? `${name}::${title}` : `${name}::~${blockId(task.auto.agent, task.auto.resume ?? task.auto.session)}`
       const key = nextKey(base)
       const clock = observedTime(task.auto, now, seen)
       const updated = clock.updated
@@ -1482,6 +1486,9 @@ export const buildView = (
       const shown = auto === 'working' ? { ...task, steps: task.steps.filter(step => !isLifecycleStep(step.text)) } : task
       const { done, total } = countSteps(shown)
       const isAnsweredWaiting = !isBlocked && (auto === 'waiting' || isRepliedTask) && (task.steps.some((step, index) => step.status === 'waiting' && !isAsked(index)) || (carriedAsks.length > 0 && !carriedUnresolved) || isRepliedTask)
+      // A reply starts the agent's turn, and it works on the answer until its next report. Hiding a question starts nothing,
+      // and a turn the person stopped leaves the session waiting.
+      const isCarryingOn = isRepliedTask && auto === 'working' && isWorkingTask(task.steps, repliedAt, now)
       const phrase =
         // An unsure row keeps its shelf (Q3) and its lifecycle step text (Q4);
         // only its status line changes, to the unsure wording with its age.
@@ -1492,7 +1499,7 @@ export const buildView = (
           : auto === 'working' && isBlocked
           ? stepPhrase(task, s, isPrompt)
           : isAnsweredWaiting
-            ? { status: s.answeredWaiting, tone: 'quiet' as const }
+            ? isCarryingOn ? { status: s.answeredWorking, tone: 'accent' as const } : { status: s.answeredWaiting, tone: 'quiet' as const }
             : auto === 'working'
             ? { status: task.auto?.agent === 'claude' ? s.claudeWorking : s.agentWorking(agentLabel(task.auto?.agent ?? '', s)), tone: 'accent' as const }
             : auto === 'ended'
@@ -1896,7 +1903,7 @@ export const buildView = (
     current.status = reminder.some(item => item.where === 'here') ? s.sectionQuestionReminders : s.sectionOlderQuestions
     current.tone = 'quiet'
   } else if (current !== null && (own.some(isResolved) || isRepliedMine) && !all.some(item => item.where === 'here')) {
-    current.status = isRepliedMine ? s.answeredWaiting : s.answeredNote
+    current.status = !isRepliedMine ? s.answeredNote : mine?.isTurnRunning ? s.answeredWorking : s.answeredWaiting
     current.tone = 'quiet'
   }
   const replyActions = provisional.filter(item => {

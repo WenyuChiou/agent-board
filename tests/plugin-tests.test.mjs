@@ -113,6 +113,16 @@ test('file names a Windows shell would read as syntax never reach a shell and co
   }
 })
 
+test('on a Windows CI machine the plugin tests work in the temp folder of the runner, not on the system disk; elsewhere nothing changes (#1786)', async () => {
+  const from = { ...process.env, TEMP: 'on-the-system-disk', TMP: 'on-the-system-disk' }
+  const told = async env => (await runChild('tests/a.test.ts', 'node -p "process.env.TEMP + 0 + process.env.TMP"', 'win32', env)).output.trim()
+  assert.equal(await told({ ...from, RUNNER_TEMP: 'beside-the-checkout' }), 'beside-the-checkout0beside-the-checkout')
+  delete from.RUNNER_TEMP
+  assert.equal(await told(from), 'on-the-system-disk0on-the-system-disk')
+  const linux = { TMPDIR: '/tmp', RUNNER_TEMP: '/home/runner/work/_temp' }
+  assert.equal(runner.childEnv(linux, 'linux'), linux)
+})
+
 test('selectPartFiles partitions every file across parts with no gaps or duplicates and orders heaviest first (#2173)', () => {
   assert.equal(typeof runner.selectPartFiles, 'function')
   const all = listTestFiles()

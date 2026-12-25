@@ -2,7 +2,7 @@ import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { boardCounts, currentBoardModel } from './board-status'
 import type { QueuedMessaging } from './board-status'
-import { formatMessageStatus, latestRowMessage } from './cli-send'
+import { latestRowMessage, rowMessageLine } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
 import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusTone } from './message-status'
@@ -30,6 +30,8 @@ export const BOARD_WAITING_SHOWN = NEEDS_SHOWN
 export const BOARD_ACTIVE_SHOWN = 5
 export const PRINT_MAX_LINES = 40
 export const WATCH_MAX_LINES = 24
+// The columns the footer keeps for the selected line's own keys beside the keys that move and quit.
+const OWN_KEYS_ROOM = 28
 
 const cappedLists = <TAsk, TRow>(
   asks: readonly TAsk[],
@@ -253,6 +255,8 @@ const fitWords = (raw: string, width: number, isWide: boolean): string => {
 
 const MARK: Record<string, string> = { done: '✓', doing: '▸', todo: '○', waiting: '●', running: '◐', blocked: '!', cancelled: '–' }
 
+// A command to run stays on one line, so it can be copied.
+const NOTE_COMMAND = /(?:npx @wenyuchiou\/)?agent-board doctor(?: --\w+)?/g
 // Recovery advice must stay readable even when it is longer than one terminal row.
 const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const columns = columnsOf(isWide)
@@ -260,7 +264,7 @@ const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const limit = Math.max(2, width)
   let line = ''
   let used = 0
-  for (const char of plain(raw)) {
+  for (const char of plain(raw).replace(NOTE_COMMAND, command => command.replaceAll(' ', '\u00a0'))) {
     if (used + columns(char) > limit) {
       const space = line.lastIndexOf(' ')
       lines.push(space > 0 ? line.slice(0, space) : line)
@@ -272,7 +276,7 @@ const wrapNote = (raw: string, width: number, isWide = false): string[] => {
     used += columns(char)
   }
   if (line !== '') lines.push(line)
-  return lines
+  return lines.map(one => one.replaceAll('\u00a0', ' '))
 }
 
 const stepLine = (step: ViewStep): string => `${MARK[step.status] ?? '○'} ${step.number === null ? '' : `${step.number} `}${step.text}${step.note ? ` — ${step.note}` : ''}`
@@ -312,7 +316,7 @@ const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptio
   const shown = receiptMessage(o.messaging.messages, row.agent, row.nativeSession)
   const rowMessage = latestRowMessage(o.messaging.messages, row)
   if (rowMessage === undefined || rowMessage.id === shown?.id) return null
-  const status = formatMessageStatus(rowMessage, view.now, s, row.at)
+  const status = rowMessageLine(rowMessage, row, view.now, s)
   return status === null ? null : `    ${paint(o)('quiet', fit(status, o.width - 6, isWideLang(s)))}`
 }
 
@@ -345,16 +349,20 @@ const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelv
 
 // The line of counts at the top of the board.
 // It is bold throughout, as the page's is.
-const countLine = (view: View, pending: readonly PendingTurn[], s: Strings, c: ReturnType<typeof paint>, messaging?: QueuedMessaging): string => {
+// room: the columns the live screen has. A line that does not fit there would wrap and push the screen up, so its marks and
+// numbers then stand without their words.
+const countLine = (view: View, pending: readonly PendingTurn[], s: Strings, c: ReturnType<typeof paint>, messaging?: QueuedMessaging, room = Infinity): string => {
   const { due, today } = view.overview
   // A row that needs the person is counted as waiting, as the page does, and not as moving too.
   const counts = boardCounts(view, pending, s, view.now, messaging)
-  const active = counts.working
-  const waiting = counts.needs
-  // An answer queued for the session's next turn is handled for the person: it leaves the waiting count and shows here.
-  const queued = counts.queued > 0 ? `  ${c('quiet', `◌ ${s.boardQueuedCount(counts.queued)}`, true)}` : ''
+  const drawn = (ink: typeof c, hasWords: boolean): string => {
+    const part = (tone: Ink, mark: string, count: number, word: string): string => ink(tone, `${mark} ${count}${hasWords ? ` ${word}` : ''}`, true)
+    // An answer queued for the session's next turn is handled for the person: it leaves the waiting count and shows here.
+    const queued = counts.queued > 0 ? [ink('quiet', `◌ ${hasWords ? s.boardQueuedCount(counts.queued) : counts.queued}`, true)] : []
+    return [ink('bold', s.paneTitle), part('needs', MARK_GLYPH.needs, counts.needs, s.countWaiting), ...queued, part('working', MARK_GLYPH.working, counts.working, s.countActive), part('alert', '⚑', due, s.countDue), part('done', '✓', today, s.countToday)].join('  ')
+  }
 
-  return `${c('bold', s.paneTitle)}  ${c('needs', `${MARK_GLYPH.needs} ${waiting} ${s.countWaiting}`, true)}${queued}  ${c('working', `${MARK_GLYPH.working} ${active} ${s.countActive}`, true)}  ${c('alert', `⚑ ${due} ${s.countDue}`, true)}  ${c('done', `✓ ${today} ${s.countToday}`, true)}`
+  return drawn(c, displayColumns(drawn(paint({ isColor: false }), true), isWideLang(s)) <= room)
 }
 
 // The rows still live, each once: a row can be both due and in its group, and one on the idle or
@@ -366,16 +374,18 @@ const liveRows = (view: View): TaskRow[] => {
 }
 
 // `named` describes the project as each reader sees it, including `~` in chat.
-const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> =>
+const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; when: string; mayBeClosed?: true; source?: WaitingItem }> =>
   lines.map(line => {
-    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '' }
-    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title }
+    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '', when: '' }
+    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title, when: '' }
     const item = line.ask
     return {
       source: item,
       where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
       text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
       task: item.task,
+      // An age the board does not know is left out, as on the live screen.
+      when: item.when === s.questionAgeUnknown ? '' : item.when,
       ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
     }
   })
@@ -384,6 +394,11 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const c = paint(o)
   const isWide = isWideLang(s)
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
+  // Where a question comes from and how long it has waited; a long title is cut before the age is (#2071).
+  const askHead = (ask: { where: string; task: string; when: string }): string => {
+    const age = ask.when === '' ? '' : ` · ${ask.when}`
+    return `${c('project', cut(questionHead(ask.where, ask.task), o.width - 4 - displayColumns(age, isWide)))}${age === '' ? '' : c('quiet', age)}`
+  }
   const headerLines = (): string[] => {
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
     if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
@@ -416,7 +431,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     } else {
       lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
       for (const ask of capped.asks) {
-        lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+        lines.push(`  ${askHead(ask)}`, `    ${cut(ask.text, o.width - 6)}`)
         const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
         if (message !== null) lines.push(message)
         if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
@@ -502,7 +517,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   } else {
     lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
     for (const ask of asks) {
-      lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+      lines.push(`  ${askHead(ask)}`, `    ${cut(ask.text, o.width - 6)}`)
       const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
       if (message !== null) lines.push(message)
       // A Codex card with no process to check, quiet past two minutes (#1092): it may be closed, never closed.
@@ -683,10 +698,10 @@ export const chatText = (
   const isNext = (step: ViewStep): boolean => step.number !== null && step.isReplyPending !== true && !['done', 'cancelled', 'waiting'].includes(step.status)
   rows.forEach(({ row, mark }, index) => {
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
-    const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
+    const status = row.isChatReplied === true && (row.status === s.answeredWorking || row.status === s.answeredWaiting) ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
     const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
-    const formattedMessage = rowMessage === undefined ? null : formatMessageStatus(rowMessage, now ?? view.now, s, row.at)
+    const formattedMessage = rowMessage === undefined ? null : rowMessageLine(rowMessage, row, now ?? view.now, s)
     const messageLine = formattedMessage === null ? '' : `\n${line(formattedMessage, 4)}`
     items.push(`${index === 0 ? '\n' : ''}${line(words)}${messageLine}`)
   })
@@ -857,9 +872,9 @@ const twinsOf = (item: BoardItem, items: readonly BoardItem[]): number => {
   return tasks.size
 }
 
-// Which block a line is and the words it shows, as a short hash. A key is only a project and a
-// title (and a question's step number), which another session's block, or the same step
-// reworded, can take over between a draw and a press. Whoever draws a line keeps its
+// Which block a line is and the words it shows, as a short hash. A key names an AI's session or a hand-kept
+// task's title (and a question's step number): the session can begin another task, and another task can take
+// the title, or the same step be reworded, between a draw and a press. Whoever draws a line keeps its
 // fingerprint, and a tick, an archive, a reply or a copy acts only while the line still has it.
 // `items` are the lines drawn together with it: a hand-kept task has no block id, so its
 // fingerprint also holds how many tasks share its project and title.
@@ -1073,15 +1088,18 @@ export const SCREEN_LEAVE = '\u001b[?25h\u001b[?1049l'
 // than the screen keeps its last line and drops what does not fit, so the terminal never scrolls.
 // `focus` is the selected line's first and last screen line: the window moves to show it, since
 // the keys act on that line and the second screen has no scrollback to find it in.
-export const frame = (previous: string | null, screen: string, rows = 0, focus: readonly [number, number] | null = null): string | null => {
+// `under` stays below the board and takes `underRows` of the rows: a long line in it is left for the terminal to wrap, so a
+// command there is still copied as one line, and the board keeps its keys line above it.
+export const frame = (previous: string | null, screen: string, height = 0, focus: readonly [number, number] | null = null, under: readonly string[] = [], underRows = under.length): string | null => {
   if (screen === previous) return null
   const all = screen.replace(/\n+$/, '').split('\n')
+  const rows = height > 0 ? Math.max(2, height - underRows) : 0
   const room = rows - 1
   const body = all.slice(0, -1)
   const from = focus === null ? 0 : Math.max(0, Math.min(focus[0], focus[1] - room + 1, body.length - room))
   const shown = rows > 1 && all.length > rows ? [...body.slice(from, from + room), all.at(-1) ?? ''] : all
 
-  return `\u001b[H${shown.map(line => `${line}\u001b[K`).join('\n')}\u001b[J`
+  return `\u001b[H${[...shown, ...under].map(line => `${line}\u001b[K`).join('\n')}\u001b[J`
 }
 
 export const boardScreen = (view: View, pending: readonly PendingTurn[], state: BoardState, s: Strings = ZH_TW, o: BoardOptions = { width: 80, isColor: false }): string =>
@@ -1094,10 +1112,12 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
   const cols = (text: string): number => displayColumns(text, isWide)
   const wrap = (text: string, width: number): string[] => wrapNote(text, width, isWide)
+  // What stopped the board from saving, or what to run, is read whole: over more lines, not cut and not left to the terminal to wrap.
+  const notice = (ink: Ink, text: string): string[] => wrap(text, o.width).map(line => c(ink, line))
   const routes = o.routes ?? {}
   const shelves = boardShelves(view, pending, s, o.messaging, state.isIdleOpen, routes)
   const items = watchItems(shelves, state)
-  const counts = countLine(view, pending, s, c, o.messaging)
+  const counts = countLine(view, pending, s, c, o.messaging, o.width)
   const earlier = shelves.earlier.length + view.hidden.length
   const shelfLabels = [earlier > 0 ? s.groupOlderCount(earlier) : '', shelves.waitingOthers.length > 0 ? s.groupWaitOthersCount(shelves.waitingOthers.length) : ''].filter(Boolean)
   const shelved = new Set([...view.idle, ...view.stopped].map(row => row.key))
@@ -1145,9 +1165,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     const lines: string[] = compactHeader
       ? [
           counts,
-          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
-          ...(view.warning ? [c('alert', view.warning)] : []),
-          ...(view.details ? [c('quiet', view.details)] : []),
+          ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
+          ...(view.warning ? notice('alert', view.warning) : []),
+          ...(view.details ? notice('quiet', view.details) : []),
           ...(() => {
             const stoppedAsking = view.stoppedAsking ?? 0
             // The counts stay visible longest, and the older questions share one key.
@@ -1175,17 +1195,17 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
         ]
       : [
           counts,
-          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
-          ...(view.warning ? [c('alert', view.warning)] : []),
-          ...(view.details ? [c('quiet', view.details)] : []),
-          ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`)] : []),
-          ...(view.hidden.length === 0 ? [] : [c('quiet', `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`)]),
+          ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
+          ...(view.warning ? notice('alert', view.warning) : []),
+          ...(view.details ? notice('quiet', view.details) : []),
+          ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', cut(`${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`, o.width))] : []),
+          ...(view.hidden.length === 0 ? [] : [c('quiet', cut(`${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`, o.width))]),
           ...shelfLabels.map(label => c('quiet', cut(`${label} · ${s.boardKeyOlder}`, o.width))),
-          ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', [
+          ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', cut([
             view.idle.length === 0 ? '' : s.idleCount(view.idle.length),
             view.stopped.length === 0 ? '' : s.stoppedCount(view.stopped.length),
             s.boardKeyIdle,
-          ].filter(part => part !== '').join(' · '))]),
+          ].filter(part => part !== '').join(' · '), o.width))]),
           ...(view.background ? [c('quiet', cut(view.background, o.width))] : []),
           '',
         ]
@@ -1379,7 +1399,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     // board has stopped rows to clean.
     const own = keysFor(items[at], s, routes).join(' · ')
     if (compactMode === 'none') lines.push('')
-    lines.push(c('quiet', own === '' ? cut(s.boardKeysMove, o.width) : `${fitWords(own, o.width - cols(s.boardKeysMove) - cols(' · ') - 1, isWide)} · ${s.boardKeysMove}`))
+    // In a narrow window the moving keys give up their words first: whole, they would leave the line's own keys no room.
+    const moves = o.width - cols(s.boardKeysMove) < (own === '' ? 0 : OWN_KEYS_ROOM) ? s.boardKeysMoveShort : s.boardKeysMove
+    lines.push(c('quiet', own === '' ? cut(moves, o.width) : `${fitWords(own, o.width - cols(moves) - cols(' · ') - 1, isWide)} · ${moves}`))
     if (view.stopped.length > 0 && compactMode === 'none') lines.push(c('quiet', s.boardKeyBulkArchive))
     if (result === undefined) resultLines('')
     for (const line of (compactHeader ? (view.health ?? []).slice(0, 1) : view.health ?? [])) lines.push(...wrap(line, o.width - 2).map(part => c('quiet', part)))

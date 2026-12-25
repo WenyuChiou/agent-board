@@ -192,12 +192,34 @@ const lastOption = (text: string): string => {
 // and never cuts at it (#2690). A numbered label's colon still cuts: one with a space after it
 // (`Step 3: 5 or 7?`), one that makes no time (`Step 3:5 or 7?`), one with a unit after its number
 // (`Plan 2:30 days or 60 days?`) or a full-width one (`選項1：30 還是 60？`). Two numbers with a colon
-// right around the choice word (`16:9 or 4:3?`, `10：30 還是 11：00？`) are the choices themselves.
-const TIME = /(?<!\d|\d[:：])(?:[01]?\d|2[0-3])(?::[0-5]\d){1,2}(?!\d|[:：]\d|\s*(?:[%天日週周月年個个分秒次元]|小時|小时|(?:ms|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]b)\b))/gi
-const COLONED_PAIR = /(?<!\d|\d[:：])\d+(?:[:：]\d+)+\s*(?:還是|还是|或是?|\bor\b)\s*\d+(?:[:：]\d+)+/gi
+// right around the choice word (`16:9 or 4:3?`, `10：30 還是 11：00？`) are the choices themselves, and so
+// are the ones listed before them (`10：30、11：00 還是 12：00？`).
+const TIME = /(?<!\d|\d[:：])(?:[01]?\d|2[0-3])(?::[0-5]\d){1,2}(?!\d|[:：]\d)/g
+const COLONED_PAIR = /(?<!\d|\d[:：])(?:\d+(?:[:：]\d+)+\s*[、,，]\s*){0,9}\d+(?:[:：]\d+)+\s*(?:[,，]\s*)?(?:還是|还是|或是?|\bor\b)\s*\d+(?:[:：]\d+)+/gi
+const UNIT_NEXT = /^\s*([%天日週周月年個个分秒次元]|小時|小时|(?:ms|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?|years?|[kmgt]b)\b)/i
+// Words that open with the same character as a unit (`分享`, `天氣`, `週會`, `個人`).
+const UNIT_WORD = /^\s*(?:分[享析類类組组开開]|天[氣气]|[週周月年][會会報报末底]|年度|日期|[個个]人|次要|元件)/
+const LAST_NUMBER = /(?:還是|还是|或是?|\bor\b)\s*\d+([:：]\d+)?(.*)/i
+// Whether the number after the colon is an amount, so the colon closes a label. A label has a word right before its number, so
+// `2:30 h or 3:30 h?` has none. A unit after the number that follows the choice word says it is an amount (`Plan 2:30 days or 3:30
+// weeks?`), a time with no unit there says it is not (`10:30 個人會議還是 11:00？`), and a word that only opens like a unit is none
+// (`10:30 週會還是下午？`) unless a plain number with the same one follows there (`選項 2:30 次要還是 60 次要？`). Only the words up to the end of the
+// question tell.
+const isLabelled = (before: string, after: string): boolean => {
+  const unit = UNIT_NEXT.exec(after)?.[1]
+  if (unit === undefined || !/[\p{L}\p{N})）\]】」]\s*$/u.test(before)) return false
+  const last = LAST_NUMBER.exec(after.split(/[。！？!?；;\n]/)[0] ?? '')
+  const lastUnit = UNIT_NEXT.exec(last?.[2] ?? '')?.[1]
+  if (last?.[1] !== undefined) return lastUnit !== undefined && !UNIT_WORD.test(after)
+  return !UNIT_WORD.test(after) || lastUnit?.toLowerCase() === unit.toLowerCase()
+}
+// The colon of a drive (`C:/data`, `C:\data`) or of a link (`https://`) belongs to a choice and never opens a list (#521).
+// A link starts with a small letter: `Folder://server/share` is a label and a network path.
+const PATH_COLON = /(?<![A-Za-z\d])(?:[A-Za-z]:(?=[\\/])|[a-z][a-z\d+.-]{0,20}:(?=\/\/))/g
 const hideColons = (text: string): string => {
   const hidden = (part: string): string => part.replaceAll(':', '\uFDD0').replaceAll('：', '\uFDD1')
-  return text.replace(COLONED_PAIR, hidden).replace(TIME, hidden)
+  return text.replace(PATH_COLON, hidden).replace(COLONED_PAIR, hidden)
+    .replace(TIME, (time, at: number) => isLabelled(text.slice(Math.max(0, at - 9), at), text.slice(at + time.length, at + time.length + 200)) ? time : hidden(time))
 }
 const showColons = (text: string): string => text.replaceAll('\uFDD0', ':').replaceAll('\uFDD1', '：')
 const isColoned = (text: string): boolean => /^\d+(?:[\uFDD0\uFDD1]\d+)+$/.test(text)
@@ -240,11 +262,20 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
   return isList && items.length >= 2 && items.every(isItem) ? items : null
 }
 
+// Two times that a second choice word joins are two choices, never one button that sends both (`10:30, 11:00 or 12:00 or 13:00?`).
+const eachTime = (option: string): string[] => {
+  const each = option.split(/\s*(?:還是|还是|或是?|\bor\b)\s*/i)
+  return each.every(one => /^\d+[\uFDD0\uFDD1:：]\d/.test(one)) ? each : [option]
+}
+
 // Splits `0.6.0 還是 1.0.0？` or a list Claude gave into options. The first option is the
 // clause right before 還是 / or, so `先開旗標，還是全部開？` and `A first, or B?` read too.
+// `What about 10:30, 11:00 or 12:00?` only asks: with nothing but times up to the choice word, its `about` bounds none of them
+// and belongs to none. Before anything else it may name the subject (`What about 10:30, keep or move it?`) and stays (#2690).
+const ASKS_TIMES = /\b(?:what|how)\s+about\s+(?=(?:\d+(?:[\uFDD0\uFDD1]\d+)+(?!\d)(?:\s*[ap]\.?m\b\.?)?(?:\s*,)?\s*)+or\b)/i
 const optionsOf = (text: string): string[] => {
-  const read = optionsIn(hideColons(text))
-  return read === UNCLEAR_AMOUNTS ? read : read.map(showColons)
+  const read = optionsIn(hideColons(text).replace(ASKS_TIMES, ''))
+  return read === UNCLEAR_AMOUNTS ? read : read.flatMap(eachTime).map(showColons)
 }
 const optionsIn = (text: string): string[] => {
   const hasChoice = CHOICE_MARKER.test(text)

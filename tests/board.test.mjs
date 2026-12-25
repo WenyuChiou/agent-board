@@ -895,6 +895,19 @@ ${code}
 require('node:module').syncBuiltinESMExports()
 `
 
+test('a due date is counted from the day of the computer, also at New Year (#2793)', () => {
+  // An evening in New York is the next day in UTC, an early morning in Taipei the day before.
+  for (const [TZ, at, due, words] of [
+    ['America/New_York', '2026-12-25T00:30:00Z', '12-24', 'due today'],
+    ['Asia/Taipei', '2026-12-24T23:00:00Z', '12-25', 'due today'],
+    ['America/New_York', '2027-01-02T15:00:00Z', '12-28', '5 days overdue'],
+  ]) {
+    const ran = chatRun(['--print'], { file: () => `## Demo\n### Report\n> due ${due}\n- [ ] Write it\n`, env: { TZ }, preload: `Date.now = () => ${Date.parse(at)}` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.ok(ran.stdout.includes(words), `${TZ} ${at}: ${ran.stdout}`)
+  }
+})
+
 test('the terminal board quarantines torn ledgers and rebuilds captured identities so hiding works again', () => {
   const seed = chatRun(['--keys', ''], { inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
@@ -1143,7 +1156,8 @@ require('node:module').syncBuiltinESMExports()
     assert.ok(existsSync(ledger), 'the page server wrote the ledger for the board\'s question')
     assert.ok(JSON.parse(readFileSync(ledger, 'utf8')).records.length > 0, 'the ledger holds the question')
     assert.equal(existsSync(flushes), false, 'the page server asked for no ledger flush')
-    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp')), [])
+    // The running server takes the ledger's lock again on its next look, and the lock's own unfinished name can stand at this moment.
+    assert.deepEqual(readdirSync(board.dir).filter(name => name.endsWith('.board-tmp') && !name.includes('.agent-board-lock.')), [])
   } finally {
     await board?.close()
     rmSync(faults, { recursive: true, force: true })
@@ -3786,7 +3800,8 @@ syncBuiltinESMExports()
     assert.equal(hid.status, 409, hid.body)
     assert.equal(hid.json().note, EN.boardStorageFailed(EN.fileNamed('progress-answered.json'), EN.storageUnknown))
     assert.ok(!existsSync(join(dir, 'progress-answered.json')))
-    assert.ok(!readdirSync(dir).some(name => name.endsWith('.board-tmp')))
+    // Less the running server's own lock, as in the ledger flush test above.
+    assert.ok(!readdirSync(dir).some(name => name.endsWith('.board-tmp') && !name.includes('.agent-board-lock.')))
     // The question is still asked on the page.
     assert.ok((await call('GET', '/api/board')).json().model.asks.some(one => one.key === ask.key))
   } finally {
@@ -3865,20 +3880,38 @@ test('a press on the page for a task whose block another session took under the 
     // Another Grok session replaces the block between the page's draw and the press.
     const swapped = readFileSync(path, 'utf8').replaceAll('b2c3d4e5', 'd4e5f6a7').replaceAll(GROK_ID, '22222222-2222-2222-2222-222222222222')
     writeFileSync(path, swapped)
-    const press = fp => call('POST', '/api/act', { body: { key: row.key, type: 'archive', text: '', session: row.session, fp } })
-    const refused = await press(row.fp)
+    const press = (drawn, fp) => call('POST', '/api/act', { body: { key: drawn.key, type: 'archive', text: '', session: drawn.session, fp } })
+    const refused = await press(row, row.fp)
     assert.equal(refused.status, 409, refused.body)
     assert.equal(refused.json().note, LINE_CHANGED)
     assert.equal(readFileSync(path, 'utf8'), swapped)
-    // A page from before the fingerprint existed sends none: refused the same way.
-    assert.equal((await press(undefined)).status, 409)
+    // A page from before the fingerprint existed sends none: refused the same way, also on the row that is there now.
+    const now = await rowOf('Pick the cache')
+    for (const drawn of [row, now]) assert.equal((await press(drawn, undefined)).status, 409)
     assert.equal(readFileSync(path, 'utf8'), swapped)
     // Drawn again, the line has a fingerprint of its own, and the press archives that block.
-    const now = await rowOf('Pick the cache')
     assert.notEqual(now.fp, row.fp)
-    const archived = await press(now.fp)
+    const archived = await press(now, now.fp)
     assert.equal(archived.status, 200, archived.body)
     assert.ok(!readFileSync(path, 'utf8').includes('d4e5f6a7'))
+  } finally {
+    await board.close()
+  }
+})
+
+test('a press on the page for a task is refused when the same session has begun another one since, and nothing is archived (#1418)', { timeout: 30_000 }, async () => {
+  const board = await page()
+  try {
+    const { call, path, rowOf } = board
+    const row = await rowOf('Pick the cache')
+    const next = readFileSync(path, 'utf8').replace('Pick the cache', 'Write the release note')
+    writeFileSync(path, next)
+    const now = await rowOf('Write the release note')
+    assert.equal(now.key, row.key, 'the row of a session keeps its key')
+    const refused = await call('POST', '/api/act', { body: { key: row.key, type: 'archive', text: '', session: row.session, fp: row.fp } })
+    assert.equal(refused.status, 409, refused.body)
+    assert.equal(refused.json().note, LINE_CHANGED)
+    assert.equal(readFileSync(path, 'utf8'), next)
   } finally {
     await board.close()
   }
@@ -3981,7 +4014,7 @@ const viewed = model => {
 // The stub now reads every static button with its attributes (#1163). The bulk tidy's confirm and
 // cancel start disabled and wait for a preview, online or not, so the offline checks leave them out.
 const WAITS_FOR_PREVIEW = ['tidy-confirm', 'tidy-cancel']
-const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, onReload, onFocus, hash = '' } = {}) => {
+const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, isLookedAt = () => false, onReload, onFocus, hash = '' } = {}) => {
   const nodes = new Map()
   class Element {
     constructor(tag) {
@@ -4130,7 +4163,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     querySelectorAll: selector => [...nodes.values()].flatMap(node => [...(matches(node, selector) ? [node] : []), ...node.querySelectorAll(selector)]),
     activeElement: null,
     title: '',
-    hidden: false,
+    hidden: isHidden,
+    hasFocus: () => isLookedAt(),
     events: {},
     addEventListener(name, run) {
       const previous = this.events[name]
@@ -4307,7 +4341,7 @@ const pageLostResults = (dom, label) => {
 
 // The light in the logo is the board's status (#1262): the page sets one of four classes on the name and on each icon.
 const LIGHT_CLASSES = ['is-idle', 'is-working', 'is-waiting', 'is-offline']
-const lightsOf = dom => dom.query('.ab-logo,.ab-icon').map(node => String(node.getAttribute('class')).split(' ').filter(name => LIGHT_CLASSES.includes(name)).join(' '))
+const lightsOf = dom => dom.query('.ab-icon').map(node => String(node.getAttribute('class')).split(' ').filter(name => LIGHT_CLASSES.includes(name)).join(' '))
 const lightHtml = () => run('en', ['--chat'], {}, FILE, `${BOARD_SCRIPT}\nprocess.stdout.write(servePage(STRINGS.en, 'synthetic'))\n`)
 const quietBoard = { asks: [], groups: [], hidden: [], idle: [], stopped: [], turns: [], recent: [] }
 const askedBoard = { ...quietBoard, asks: [{ key: 'ask-demo', task: 'Question card', project: 'Demo', text: 'Ship it, OK?', kind: 'confirm', chip: 'Confirm', answers: ['Yes', 'No'], canTick: true, canHide: true, command: 'echo demo', reopen: 'claude --resume synthetic-session', send: 'copy', fp: 'first' }] }
@@ -4326,27 +4360,27 @@ test('the logo and the icons carry the board’s state as a class: idle, working
   let isDown = false
   const dom = await pageDom(html, quietBoard, { getBoard: polling(() => current, () => isDown) })
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-idle', 'is-idle', 'is-idle'], 'the name in the sidebar, the icon in the rail and the name in the narrow header: a quiet, connected board is idle')
+  assert.deepEqual(lightsOf(dom), ['is-idle'], 'the icon in the top bar: a quiet, connected board is idle')
   for (const [name, model, expected] of [['an agent is busy', busyBoard, 'is-working'], ['something needs the person', askedBoard, 'is-waiting'], ['the board is quiet again', quietBoard, 'is-idle']]) {
     current = model
     await dom.redraw(model)
     await dom.settle()
-    assert.deepEqual(lightsOf(dom), [expected, expected, expected], name)
+    assert.deepEqual(lightsOf(dom), [expected], name)
   }
   // Something that needs the person outranks work in progress.
   current = { ...busyBoard, view: { ...busyBoard.view, needs: { ...busyBoard.view.needs, n: 1 } } }
   await dom.redraw(current)
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-waiting', 'is-waiting', 'is-waiting'], 'a question outranks the work')
+  assert.deepEqual(lightsOf(dom), ['is-waiting'], 'a question outranks the work')
   isDown = true
   await dom.redraw(current)
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-offline', 'is-offline', 'is-offline'], 'the page lost the board')
+  assert.deepEqual(lightsOf(dom), ['is-offline'], 'the page lost the board')
   isDown = false
   current = quietBoard
   await dom.redraw(quietBoard)
   await dom.settle()
-  assert.deepEqual(lightsOf(dom), ['is-idle', 'is-idle', 'is-idle'], 'the board is back')
+  assert.deepEqual(lightsOf(dom), ['is-idle'], 'the board is back')
   assert.ok(dom.query('.ab-icon').every(node => String(node.getAttribute('class')).split(' ').includes('ab-icon')), 'the picture keeps its own class while the state changes')
 })
 
@@ -4374,12 +4408,12 @@ test('a page that stops, because a newer page took over or the board closed, gre
   const calm = /<link rel="icon"[^>]*\bhref="([^"]+)"/.exec(html)?.[1]
   assert.ok(calm, 'the page names a calm tab icon')
   const tab = dom => dom.query('link[rel="icon"]')[0].getAttribute('href')
-  const offline = ['is-offline', 'is-offline', 'is-offline']
+  const offline = ['is-offline']
   // A newer page takes over while a question waits: this one stops asking.
   let isMoved = false
   const moved = await pageDom(html, askedBoard, { getBoard: async () => ({ ok: true, json: async () => (isMoved ? { moved: true } : { model: askedBoard, now: 1 }) }) })
   await moved.settle()
-  assert.deepEqual(lightsOf(moved), ['is-waiting', 'is-waiting', 'is-waiting'], 'the question waits')
+  assert.deepEqual(lightsOf(moved), ['is-waiting'], 'the question waits')
   assert.notEqual(tab(moved), calm, 'the tab is amber while the question waits')
   isMoved = true
   await moved.redraw(askedBoard)
@@ -4393,6 +4427,7 @@ test('a page that stops, because a newer page took over or the board closed, gre
   closed.node('close').click()
   await closed.flush(); await closed.flush()
   assert.deepEqual(lightsOf(closed), offline, 'the closed board shows no live status')
+  assert.deepEqual([closed.node('search-wrap').hidden, closed.node('settings-toggle').hidden], [true, true], 'and offers no search or Settings')
   assert.equal(tab(closed), calm, 'the closed board’s tab is calm')
 })
 
@@ -4903,8 +4938,8 @@ test('every serve page action on every card kind from every agent answers with a
           model.hidden.length && s.hiddenCount(model.hidden.length),
         ].filter(Boolean)
         openBoardView(dom, 'all', ...folds)
-        // Copy again lives inside .state and only appears once something was copied; it is not an offered action.
-        const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain]
+        // Copy again and Change live inside .state and only appear once something was copied; they are not offered actions.
+        const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain, runtime.s.pgChangeAnswer]
         const actionButtons = dom.buttons().filter(button => !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
           button.className === 'answer-send'
             ? pressWalk(pageCard(button)).filter(node => node.className === 'choice').map(choice => ({ button, choice }))
@@ -4953,7 +4988,7 @@ test('every serve page action on every card kind from every agent answers with a
       }
       if (projected.expected === 0) {
         const dom = await pageDom(html, projected.model)
-        assert.equal(dom.buttons().filter(button => ![runtime.s.pgCopyAgain].includes(button.textContent)).length, 0, `${cell.title}: the retained shelf is explicitly read-only`)
+        assert.equal(dom.buttons().filter(button => ![runtime.s.pgCopyAgain, runtime.s.pgChangeAnswer].includes(button.textContent)).length, 0, `${cell.title}: the retained shelf is explicitly read-only`)
       }
     }
     assert.deepEqual([...seen].sort(), PRESS_CELLS.map(cell => cell.title).sort())
@@ -5681,9 +5716,9 @@ test('the terminal board prints one final result for repeated empty actions and 
 
 test('the phone page explains how to open a new address in every language without LAN access', async () => {
   const lines = {
-    en: "Can't reach the board. On the computer, run agent-board --lan again and open the new address.",
-    'zh-TW': '連不上看板。請在電腦上再執行一次 agent-board --lan，再開啟新的網址。',
-    'zh-CN': '连不上看板。请在电脑上再运行一次 agent-board --lan，再打开新地址。',
+    en: "Can't reach the board. On the computer, run npx @wenyuchiou/agent-board --lan again and open the new address.",
+    'zh-TW': '連不上看板。請在電腦上再執行一次 npx @wenyuchiou/agent-board --lan，再開啟新的網址。',
+    'zh-CN': '连不上看板。请在电脑上再运行一次 npx @wenyuchiou/agent-board --lan，再打开新地址。',
   }
   for (const [lang, line] of Object.entries(lines)) {
     const source = `${BOARD_SCRIPT}\nprocess.stdout.write(servePage(STRINGS[${JSON.stringify(lang)}], 'synthetic', true))\n`
@@ -5794,7 +5829,7 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   await dom.flush()
   releaseStale({ ok: true, json: async () => ({ moved: true }) })
   await dom.settle()
-  assert.equal(dom.node('side').hidden, false)
+  assert.equal(dom.node('search-wrap').hidden, false)
   assert.equal(dom.sent.some(s => s.path === '/api/approvals/restore'), false)
   assert.ok(polls.length > before)
   for (const poll of polls.slice(before)) {
@@ -5805,7 +5840,7 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   // A moved reply for the restored page id itself closes it.
   moveRestored = true
   await dom.redraw({ asks: [], groups: [], hidden: [], idle: [], stopped: [], turns: [], recent: [] })
-  assert.equal(dom.node('side').hidden, true)
+  assert.deepEqual([dom.node('search-wrap').hidden, dom.node('settings-toggle').hidden], [true, true], 'a stopped page offers no search and no Settings')
 })
 
 test('a late failure of a poll sent under an earlier page id does not mark a persisted pageshow page offline (#1475)', async () => {
@@ -5856,7 +5891,7 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   failRestored = true
   await dom.redraw(emptyModel)
   assert.equal(dom.node('offline').textContent, JSON.parse(dom.node('words').textContent).serveOffline)
-  assert.deepEqual(lightsOf(dom), ['is-offline', 'is-offline', 'is-offline'])
+  assert.deepEqual(lightsOf(dom), ['is-offline'])
 })
 
 test('a page the board says was replaced stops asking and shows one line (#265)', async () => {
@@ -6047,14 +6082,14 @@ test('the page helper flush leaves a pending press available to resolve', async 
 
 test('L5 restarted server: an old page tab disables its buttons and says how to reconnect', { timeout: 30_000 }, async () => {
   const lines = {
-    en: "Can't reach the board. Run agent-board again; it opens a new page, and you can close this one.",
-    'zh-TW': '連不上看板。請再執行一次 agent-board；新的頁面會自動開啟，這個分頁可以關閉。',
-    'zh-CN': '连不上看板。请再运行一次 agent-board；新页面会自动打开，这个标签页可以关闭。',
+    en: "Can't reach the board. Run npx @wenyuchiou/agent-board again; it opens a new page, and you can close this one.",
+    'zh-TW': '連不上看板。請再執行一次 npx @wenyuchiou/agent-board；新的頁面會自動開啟，這個分頁可以關閉。',
+    'zh-CN': '连不上看板。请再运行一次 npx @wenyuchiou/agent-board；新页面会自动打开，这个标签页可以关闭。',
   }
   const phoneLines = {
-    en: "Can't reach the board. On the computer, run agent-board --lan again and open the new address.",
-    'zh-TW': '連不上看板。請在電腦上再執行一次 agent-board --lan，再開啟新的網址。',
-    'zh-CN': '连不上看板。请在电脑上再运行一次 agent-board --lan，再打开新地址。',
+    en: "Can't reach the board. On the computer, run npx @wenyuchiou/agent-board --lan again and open the new address.",
+    'zh-TW': '連不上看板。請在電腦上再執行一次 npx @wenyuchiou/agent-board --lan，再開啟新的網址。',
+    'zh-CN': '连不上看板。请在电脑上再运行一次 npx @wenyuchiou/agent-board --lan，再打开新地址。',
   }
   for (const [lang, line] of Object.entries(lines)) {
     const board = await page('', {}, ['--lang', lang])
@@ -6267,8 +6302,15 @@ test('a typed answer stays when the same session and question get a new connecti
     // The receiver went away and registered again: same session, same question, new connection id and turn.
     await dom.redraw(withDelivery('synthetic-connection-2', 'synthetic-turn-2'))
     assert.equal(dom.boxes()[0].value, 'blue', 'the same session and question keep the draft')
-    // The same title under another session starts an empty box, so the text cannot go to that session.
-    await dom.redraw(withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session'))
+    // The same title and question under another session is another row (#1418), with an empty box, so the text cannot go to that session.
+    const other = withDelivery('synthetic-connection-3', 'synthetic-turn-3', 'synthetic-other-session')
+    const otherKey = other.asks[0].key.replace(/~[0-9a-f]{8}/, '~00000000')
+    assert.notEqual(otherKey, model.asks[0].key)
+    // Every list of the page names the row by its key, so the new key goes in all of them.
+    const replaced = JSON.parse(JSON.stringify(other).replaceAll(JSON.stringify(model.asks[0].key).slice(1, -1), JSON.stringify(otherKey).slice(1, -1)))
+    assert.deepEqual(replaced.view.needs.cards.map(card => card.key), [otherKey], 'the card on the page is the other session\'s')
+    await dom.redraw(replaced)
+    assert.equal(dom.boxes().length, 1, 'the other session\'s question has its own box')
     assert.equal(dom.boxes()[0].value, '', 'another session never gets the draft')
   } finally { await board.close() }
 })
@@ -6378,7 +6420,7 @@ test('words sent from a card that a search then hides are not back in its box wh
     const dom = await pageDom(html, connected, {
       post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
     })
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     const type = text => { search.value = text; search.events.input() }
     const box = dom.boxes()[0]
     box.value = 'blue'
@@ -6396,6 +6438,140 @@ test('words sent from a card that a search then hides are not back in its box wh
   } finally { await board.close() }
 })
 
+// A page with one question of a Claude session, "Port 3000 or 8080?", and a board that keeps the messages sent to it. The
+// person opens "Write your own" and sends "Message C". `board.waits` holds the board's reads, `board.answers` the send's.
+const ownWordsPage = async width => {
+  const loader = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  const [{ serveModel }, { buildView }, { parseProgress }, { SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, queueMessage, shownMessage }] = await Promise.all([
+    import('../hooks/serve.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/messaging.ts')])
+    .finally(() => loader.deregister())
+  const now = Date.now()
+  const session = { id: 'c1', agent: 'claude', session: 'claude-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120_000 }
+  const file = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Synthetic port\n- [?] Port 3000 or 8080?\n<!-- /auto session=abcdef01 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const modelNow = () => serveModel(buildView(parseProgress(file), [], null, now, 0, {}, EN), [], EN, new Set(), false, { connections: [session], messages: board.store.messages }, false, group)
+  const board = { store: { messages: [] }, reads: null, answers: null, isUnchanged: false }
+  const handOver = (id, nonce, at) => {
+    board.store = claimMessages(board.store, session, at, nonce).state
+    board.store = messageReceipt(board.store, session, { id, nonce, status: 'accepted' }, at)
+    board.store = messageReceipt(board.store, session, { id, nonce, status: 'acknowledged', reply: `ACK ${nonce}` }, at)
+  }
+  // The session takes the person's message and then one of another agent, whose receipt the card shows from then on.
+  board.take = () => handOver(board.sentId, 'abcdef', now + 1)
+  board.settle = () => {
+    board.take()
+    board.store = queueMessage(board.store, { id: 'AB-PEER', target: session.id, turn: session.turn, text: 'Peer note' }, 'codex:peer', session, now + 2).state
+    handOver('AB-PEER', 'fedcba', now + 3)
+  }
+  const dom = await pageDom(await sourcePage(), modelNow(), {
+    width,
+    getBoard: async () => {
+      if (board.reads) await new Promise(done => board.reads.push(done))
+      if (board.isUnchanged) return { ok: false, status: 304 }
+      return { ok: true, status: 200, headers: { get: () => '"synthetic"' }, json: async () => ({ model: modelNow(), now: 1 }) }
+    },
+    post: async ({ path, body }) => {
+      if (path === '/api/messages/dismiss') {
+        board.store = dismissMessage(board.store, body.id, now)
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
+      board.sentId = body.id
+      board.store = queueMessage(board.store, { id: body.id, target: body.connection, turn: body.turn, text: body.text }, 'board', session, now).state
+      const receipt = shownMessage(board.store.messages.find(one => one.id === body.id))
+      if (board.answers) await new Promise(done => board.answers.push(done))
+      return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt }) }
+    },
+  })
+  const buttons = () => ['board', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).filter(node => node.tag === 'button' && node.hidden !== true && isPageVisible(node))
+  const rest = async () => { for (let i = 0; i < 8; i++) await dom.flush() }
+  return {
+    board, dom, rest,
+    press: async matches => {
+      buttons().find(matches).click()
+      await rest()
+    },
+    // The wide panel has the choices a second time.
+    offered: () => ['Port 3000', '8080'].filter(text => buttons().some(node => node.textContent === text)),
+    send: async () => {
+      buttons().find(node => node.className?.includes('q-toggle')).click()
+      await rest()
+      buttons().find(node => node.textContent === EN.pgWriteOwn).click()
+      const box = ['board', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).find(node => node.tag === 'textarea' && isPageVisible(node))
+      box.value = 'Message C'
+      buttons().find(node => node.textContent === EN.serveSend('Claude')).click()
+      await rest()
+    },
+  }
+}
+
+test('a question answered in own words stays answered when its panel is closed before the board is read again (#2348)', async () => {
+  const page = await ownWordsPage(1500)
+  page.board.reads = []
+  await page.send()
+  assert.deepEqual(page.offered(), [], 'the sent words took the place of the answers')
+  page.dom.key({ key: 'Escape', target: page.dom.body, preventDefault() {} })
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'closing the panel must not offer the answers again')
+  page.board.reads.splice(0).forEach(done => done())
+  page.board.reads = null
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'the board still holds the message')
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the session took the message and the question is still open')
+})
+
+for (const isUnchanged of [false, true]) {
+  test(`a send answered after its message was taken leaves the question open for an answer, ${isUnchanged ? 'with a board that says nothing changed' : 'with the same board read again'} (#2347)`, async () => {
+    const page = await ownWordsPage(900)
+    page.board.answers = []
+    await page.send()
+    page.board.settle()
+    await page.dom.redraw(null)
+    await page.rest()
+    page.board.isUnchanged = isUnchanged
+    page.board.answers.splice(0).forEach(done => done())
+    await page.rest()
+    assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+  })
+}
+
+test('a send answered while a button is held down draws its card when the button is let go (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  page.board.answers = []
+  await page.send()
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  page.dom.pointer('pointerdown', { pointerId: 1 })
+  page.board.answers.splice(0).forEach(done => done())
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'nothing is drawn under a press')
+  page.dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+})
+
+test('an answer picked after own words were taken back stays picked once the session took it (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  await page.send()
+  await page.press(node => node.textContent === EN.messageTakeBack)
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the words are taken back')
+  await page.press(node => node.textContent === '8080')
+  await page.press(node => String(node.className).includes('answer-send'))
+  assert.deepEqual(page.offered(), [], 'the answer is sent')
+  page.board.take()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'a picked answer keeps its place')
+})
+
 test('a reason typed for Deny stays in its box while the person searches the board (#2734)', async () => {
   const { servePage } = await sourceBoard()
   const model = redesignModel()
@@ -6408,11 +6584,153 @@ test('a reason typed for Deny stays in its box while the person searches the boa
   await dom.redraw({ ...model, background: 'synthetic change' })
   reason().value = 'Synthetic reason'
   reason().events.input?.()
-  const search = dom.node('side-search')
+  const search = dom.node('search')
   search.value = 'Synthetic'
   search.events.input()
   await dom.settle()
   assert.equal(reason().value, 'Synthetic reason')
+})
+
+// What a tab holds for its next page, and a question that takes a direct answer.
+const LEFT = 'agent-board.left'
+const reloadedQuestion = async run => {
+  const board = await page(LIVE_QUESTION)
+  try {
+    const model = (await board.call('GET', '/api/board')).json().model
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    await run(html, { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'grok' } }] })
+  } finally { await board.close() }
+}
+
+test('words typed and not sent are in their box after the page loads again, and the tab holds them only while it is away (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map()
+    const dom = await pageDom(html, model, { sessionStore, width: 800 })
+    dom.boxes()[0].value = 'half typed'
+    dom.boxes()[0].events.input()
+    assert.equal(sessionStore.has(LEFT), false, 'nothing is held while the page is in sight')
+    dom.hideTab()
+    assert.match(sessionStore.get(LEFT), /half typed/, 'a browser can let go of a tab in the background without a word')
+    dom.showTab()
+    assert.equal(sessionStore.has(LEFT), false, 'nothing is held once the page is in sight again')
+    dom.leave({ persisted: true })
+    assert.match(sessionStore.get(LEFT), /half typed/)
+    dom.restore(true)
+    assert.equal(sessionStore.has(LEFT), false, 'a page the browser shows again has its words itself')
+    dom.leave({ persisted: false })
+    const again = await pageDom(html, model, { sessionStore })
+    assert.equal(again.boxes()[0].value, 'half typed')
+    assert.equal(sessionStore.has(LEFT), false, 'the words are taken once')
+  })
+})
+
+test('half-typed words follow their row when it stands under another project name after the page loads again (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const { key, project } = model.asks[0], sessionStore = new Map()
+    const dom = await pageDom(html, model, { sessionStore, width: 800 })
+    dom.boxes()[0].value = 'half typed'
+    dom.boxes()[0].events.input()
+    dom.leave({ persisted: false })
+    // The session moved, or it has no project and the page speaks another language now: the name is part of every key.
+    const moved = JSON.parse(JSON.stringify(model).replaceAll(`${project}::`, '（未分類）::'))
+    assert.notEqual(moved.asks[0].key, key)
+    const again = await pageDom(html, moved, { sessionStore, width: 800 })
+    assert.equal(again.boxes()[0].value, 'half typed')
+  })
+})
+
+test('half-typed words follow a stopped row before its shelf has loaded, also through a second load of the page (#2782)', async () => {
+  // The page as the server first gives it: the stopped row is only named, and its words come with its shelf.
+  const opened = async (project, sessionStore, isShelfHeld) => {
+    const source = ['49960001', '49960002'].map((session, index) => groupedBlock(session, 'codex', index ? 'working' : 'ended', project,
+      `Synthetic task ${index}`, ['- [x] Read the notes', '- [ ] Write the summary'], 5, undefined, `synthetic-thread-${index}`)).join('\n')
+    const { board, html } = await groupedPage(source)
+    try {
+      const { model } = (await board.call('GET', '/api/board?group=agent&shelves=first')).json()
+      const shelf = (await board.call('GET', '/api/item?shelf=stopped')).json()
+      assert.equal(shelf.revision, model.shelves.stopped)
+      const items = shelf.items.map(item => ({ ...item, hasCopyBox: true }))
+      const [key] = items.map(item => item.key)
+      const dom = await pageDom(html, model, { sessionStore, width: 800, post: ({ path }) => path === '/api/item?shelf=stopped' && isShelfHeld
+        ? new Promise(() => {}) : Promise.resolve({ ok: true, json: async () => ({ ...shelf, items }) }) })
+      // Not settle for a held shelf: it waits for that request.
+      if (!isShelfHeld) await dom.settle()
+      const row = () => rowsIn(dom.node('board')).find(node => node.getAttribute('data-k') === key)
+      return { dom, key, row }
+    } finally { await board.close() }
+  }
+  for (const between of [[], ['beta-demo'], ['beta-demo', 'gamma-demo']]) {
+    const sessionStore = new Map()
+    const { dom, key, row } = await opened('alpha-demo', sessionStore, false)
+    row().querySelectorAll('button')[0].click()
+    const box = dom.boxes().find(one => one.getAttribute('data-key').startsWith(key))
+    box.value = 'half typed'
+    box.events.input()
+    dom.leave({ persisted: false })
+    for (const project of between) (await opened(project, sessionStore, true)).dom.leave({ persisted: false })
+    const last = await opened('delta-demo', sessionStore, false)
+    assert.notEqual(last.key, key)
+    assert.deepEqual(typingBoxes(last.dom, 'board').map(one => [one.getAttribute('data-key').startsWith(last.key), one.value]), [[true, 'half typed']], `loads between: ${between.length}`)
+  }
+})
+
+test('words sent from a tab that went out of sight meanwhile do not come back when the page loads again (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map()
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(html, model, {
+      sessionStore, post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } },
+    })
+    dom.boxes()[0].value = 'blue'
+    dom.boxes()[0].events.input()
+    dom.send().click()
+    await dom.flush()
+    dom.hideTab()
+    assert.match(sessionStore.get(LEFT), /blue/, 'the board has not said yet that it took them')
+    answer()
+    await dom.settle()
+    assert.equal(sessionStore.has(LEFT), false)
+    assert.equal((await pageDom(html, model, { sessionStore })).boxes()[0].value, '')
+  })
+})
+
+test('a page that loads again out of sight still holds its words for the next time (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const sessionStore = new Map([[LEFT, JSON.stringify({ drafts: { 'synthetic-key': 'half typed' }, opened: {}, writing: [], selected: '', moved: '', rows: [] })]])
+    const dom = await pageDom(html, model, { sessionStore, isHidden: true })
+    assert.match(sessionStore.get(LEFT), /half typed/)
+    dom.showTab()
+    assert.equal(sessionStore.has(LEFT), false)
+  })
+})
+
+test('a tab whose storage refuses every call, or holds something else, shows the board and keeps typed words as before (#2782)', async () => {
+  await reloadedQuestion(async (html, model) => {
+    const refuse = () => { throw new Error('synthetic refusal') }
+    for (const sessionStore of [{ get: refuse, set: refuse, delete: refuse }, new Map([[LEFT, '{"drafts":']]), new Map([[LEFT, '[]']])]) {
+      const dom = await pageDom(html, model, { sessionStore })
+      dom.boxes()[0].value = 'half typed'
+      dom.boxes()[0].events.input()
+      dom.hideTab()
+      dom.showTab()
+      await dom.redraw({ ...model, background: 'synthetic change' })
+      assert.equal(dom.boxes()[0].value, 'half typed')
+    }
+  })
+})
+
+test('the reason typed for Deny is not held for the next page, which has no approval buttons (#2782)', async () => {
+  const { servePage } = await sourceBoard()
+  const card = { id: 'synthetic-2782', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
+  const sessionStore = new Map()
+  const dom = await pageDom(servePage(EN, 'synthetic'), redesignModel(), { sessionStore, width: 800, currentBoard: () => ({ approvals: { cards: [card] } }) })
+  pressWalk(dom.node('board')).find(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy).click()
+  const reason = pressWalk(dom.node('board')).find(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
+  reason.value = 'Synthetic reason'
+  reason.events.input()
+  dom.leave({ persisted: false })
+  assert.equal(sessionStore.has(LEFT), false)
 })
 
 test('the same words typed again in one box of a card while their send is on its way stay, and the card\'s empty box takes them (#2484)', async () => {
@@ -6626,6 +6944,9 @@ test('a reply typed for one session is dropped when the box is redrawn for anoth
     writeFileSync(path, readFileSync(path, 'utf8').replaceAll('b2c3d4e5', 'd4e5f6a7').replaceAll(GROK_ID, '22222222-2222-2222-2222-222222222222'))
     const second = await model()
     await dom.redraw(second)
+    // The second session's task is a row of its own, closed until the person opens it (#1418).
+    assert.equal(dom.boxes().length, 0)
+    openBoardView(dom, 'all', EN.pgStopped)
     const [boxB] = dom.boxes()
     assert.equal(boxB.value, '')
     // Send with nothing in the box sends nothing.
@@ -6668,7 +6989,7 @@ test('--serve --quiet-board prints only the page address lines', { timeout: 40_0
     assert.ok(againOpenUrl, again)
     assert.equal(new URL(againOpenUrl).origin, new URL(openUrl).origin)
     assert.deepEqual(again.trim().split('\n'), [
-      'This board is configured to close after 10 minutes unused. Reopen with agent-board.',
+      'This board is configured to close after 10 minutes unused. Reopen with npx @wenyuchiou/agent-board.',
       `The board you can click (tick, archive, answer): ${againOpenUrl}`,
     ])
     writeFileSync(board.path, FILE)
@@ -7821,6 +8142,10 @@ test('over SSH inside an agent session, plain agent-board opens the page and say
       const other = otherOut.trim().split('\n')
       assert.ok(otherOpenUrl && other.at(-1) === otherOpenUrl, otherOut)
       assert.equal(other.at(-2), EN.serveSshHint(port, '-p 2222 203.0.113.9', otherOpenUrl), `${name}: the SSH port is named`)
+      // A cloud server that knows only its inner address: the person puts its name there (#1298).
+      const cloudRun = await runAgain({ SSH_CONNECTION: '203.0.113.5 50000 172.31.4.7 22' })
+      const cloudOpenUrl = board.openUrlOf(cloudRun, sshRead(EN.serveSshYours))
+      assert.equal(cloudRun.stdout.trim().split('\n').at(-2), EN.serveSshHint(port, EN.serveSshYours, cloudOpenUrl), `${name}: no inner address in the command`)
       // A page already open somewhere on the remote computer: the person here still needs the forward.
       await fetch(openUrl)
       const openRun = await runAgain({})
@@ -8115,16 +8440,33 @@ test('the SSH hint links to the page with its token', () => {
 
 test('the SSH forwarding command names a valid non-22 SSH port and the page port a URL leaves out (#1283)', () => {
   const at = port => ({ SSH_CONNECTION: `203.0.113.5 50000 203.0.113.9 ${port}`, HOSTNAME: 'board.example' })
-  assert.equal(sshTargetOf(at(22)), '203.0.113.9')
-  assert.equal(sshTargetOf(at(2222)), '-p 2222 203.0.113.9')
-  assert.equal(sshTargetOf(at(1)), '-p 1 203.0.113.9')
-  assert.equal(sshTargetOf(at(65535)), '-p 65535 203.0.113.9')
-  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad)), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
-  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }), 'board.example')
-  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }), 'host')
+  assert.equal(sshTargetOf(at(22), EN.serveSshYours), '203.0.113.9')
+  assert.equal(sshTargetOf(at(2222), EN.serveSshYours), '-p 2222 203.0.113.9')
+  assert.equal(sshTargetOf(at(1), EN.serveSshYours), '-p 1 203.0.113.9')
+  assert.equal(sshTargetOf(at(65535), EN.serveSshYours), '-p 65535 203.0.113.9')
+  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad), EN.serveSshYours), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
+  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }, EN.serveSshYours), 'board.example')
+  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }, EN.serveSshYours), EN.serveSshYours, 'no address and no name')
   assert.equal(pagePortOf('http://127.0.0.1:43210/?t=synthetic'), 43210)
   assert.equal(pagePortOf('http://127.0.0.1:80/?t=synthetic'), 80, 'a URL drops :80, the command must not say 0')
   assert.equal(pagePortOf('http://127.0.0.1/?t=synthetic'), 80)
+})
+
+test('over SSH from outside, the forwarding command does not name a cloud server by an inner address that the person cannot reach (#1298)', () => {
+  const target = (client, server, port = 22) => sshTargetOf({ SSH_CONNECTION: `${client} 50000 ${server} ${port}`, HOSTNAME: 'ip-172-31-4-7' }, EN.serveSshYours)
+  for (const inner of ['10.0.0.5', '172.16.0.1', '172.31.4.7', '192.168.1.20', '100.64.0.1', '100.127.255.254', '169.254.10.1', '127.0.0.1', '::ffff:10.0.0.5', '::1', 'fc00::1', 'FD12:3456::7', 'fe80::1%eth0', 'febf::1']) {
+    assert.equal(target('203.0.113.5', inner), EN.serveSshYours, `${inner}, from outside`)
+    assert.equal(target('2001:db8::5', inner), EN.serveSshYours, `${inner}, from outside over IPv6`)
+    // On the same network, over a VPN or through another server of that network, the address may well work: it stays.
+    for (const client of ['192.168.1.4', '::ffff:192.168.1.4', 'fd12:3456::4']) assert.equal(target(client, inner), inner, `${inner}, from ${client}`)
+  }
+  // The last address before and the first one after each range.
+  for (const outer of ['203.0.113.9', '9.255.255.255', '11.0.0.0', '100.63.255.255', '100.128.0.0', '126.255.255.255', '128.0.0.0', '169.253.255.255', '169.255.0.0',
+    '172.15.255.255', '172.32.0.0', '192.167.255.255', '192.169.0.0', '2001:db8::9', 'fbff::1', 'fe00::1', 'fe7f::1', 'fec0::1']) assert.equal(target('203.0.113.5', outer), outer)
+  assert.equal(target('203.0.113.5', '10.0.0.5', 2222), `-p 2222 ${EN.serveSshYours}`, 'the SSH port is still named')
+  assert.equal(target('UNKNOWN', 'UNKNOWN', 65535), EN.serveSshYours, 'sshd does not know the address or the port')
+  // One word in every language: /progress takes one there (liveBoardNote), and Markdown keeps it as it is.
+  for (const words of [EN, ZH_TW, ZH_CN]) assert.match(words.serveSshYours, /^[^\s<>*_`]+$/)
 })
 
 test('an agent or a pipe running agent-board with no surface flag opens one page and prints one bare URL', async () => {
@@ -13446,7 +13788,7 @@ const cardActionNodes = card => pressWalk(card).filter(node =>
 )
 const cardMore = card => pressWalk(card).filter(node => node.tag === 'button' && node.className === 'q-toggle')
 
-test('the page names each agent by its brand name on questions, older questions, the hidden shelf and the agent row', async () => {
+test('the page names each agent by its brand name on questions, older questions and the hidden shelf, and the search finds it by that name', async () => {
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
     const s = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }[lang]
     const html = await sourcePage(lang)
@@ -13459,13 +13801,11 @@ test('the page names each agent by its brand name on questions, older questions,
       assert.equal(markTitleOf('reminder'), name)
       assert.equal(pressWalk(cardWithKey(dom, 'hidden')).find(node => node.className?.startsWith('ag '))?.getAttribute('title'), name)
       assert.equal(pressWalk(cardWithKey(dom, 'hidden')).find(node => node.className === 'c-meta').childNodes.find(node => !String(node.className).includes('ag')).textContent, 'Demo › Hidden plan')
-      const chip = dom.node('chips').childNodes.find(node => node.getAttribute('data-agent') === agent)
-      assert.ok(chip, `${lang}: ${name}`)
-      assert.ok(chip.getAttribute('title').startsWith(name), chip.getAttribute('title'))
-      assert.ok(pressWalk(chip).find(node => node.className === 'c-name').textContent.startsWith(name))
-      assert.equal(chip.getAttribute('aria-pressed'), 'false')
-      chip.click()
-      assert.equal(chip.getAttribute('aria-pressed'), 'true', `${lang}: ${name}`)
+      // The name a person reads is a name the search finds the question by.
+      await seek(dom, 'other-agent')
+      assert.ok(!shownWords(dom.node('needs')).includes('Publish, OK?'), `${lang}: another name leaves it out`)
+      await seek(dom, name)
+      assert.ok(shownWords(dom.node('needs')).includes('Publish, OK?'), `${lang}: ${name}`)
     }
   }
 })
@@ -13488,7 +13828,7 @@ test('a Claude Code card says Claude Code, a hand-kept card shows a round check 
   const codexCheck = pressWalk(codexOwnCard).find(node => node.className === 'chk')
   assert.ok(codexCheck)
   const codexBody = pressWalk(codexOwnCard).find(node => node.className === 'c-body')
-  assert.equal(codexBody.childNodes[0].className, 'q-toggle')
+  assert.equal(codexBody.childNodes[0].className, 'c-head')
   assert.equal(codexBody.childNodes[1].className, 'c-line2')
   assert.ok(pressWalk(codexBody.childNodes[1]).some(node => String(node.className).includes('ag-codex')))
   codexCheck.click()
@@ -13500,10 +13840,6 @@ test('a Claude Code card says Claude Code, a hand-kept card shows a round check 
   assert.equal(rowMark('own-row'), 'ag ag-own')
   const rowText = key => cardRoot(cardWithKey(dom, key)).textContent
   assert.ok(!rowText('own-row').includes('Claude Code'))
-  const chips = dom.node('chips').childNodes.map(node => [node.getAttribute('data-agent'), pressWalk(node).find(one => one.className === 'c-name').textContent])
-  assert.ok(chips.some(([id, name]) => id === 'claude' && name.startsWith('Claude Code')), JSON.stringify(chips))
-  assert.ok(!chips.some(([id]) => id === 'own'), JSON.stringify(chips))
-  assert.ok(!dom.node('side-agents').childNodes.some(node => node.getAttribute('data-agent') === 'own'))
   const hiddenModel = cardsModel('')
   hiddenModel.hidden = [
     { key: 'hid-claude', project: 'demo', agent: '', task: 'Claude task', text: 'Hidden Claude question?' },
@@ -13524,9 +13860,10 @@ test('an agent without a brand name keeps its own name', async () => {
     const dom = await pageDom(html, cardsModel(agent))
     const mark = pressWalk(cardRoot(cardWithKey(dom, 'ask'))).find(node => node.className === 'ag ag-other')
     assert.equal(mark.getAttribute('title'), shown)
-    const chip = dom.node('chips').childNodes.find(node => node.getAttribute('data-agent') === shown)
-    assert.ok(chip, shown)
-    assert.ok(pressWalk(chip).find(node => node.className === 'c-name').textContent.startsWith(shown))
+    await seek(dom, 'other-agent')
+    assert.ok(!shownWords(dom.node('needs')).includes('Publish, OK?'), 'another name leaves it out')
+    await seek(dom, shown)
+    assert.ok(shownWords(dom.node('needs')).includes('Publish, OK?'), shown)
     assert.equal(mark.textContent, shown[0].toUpperCase())
   }
   const dom = await pageDom(html, cardsModel('CODEX'))
@@ -13603,16 +13940,16 @@ test('each choice button and each listed native option shows its choice as it is
   assert.deepEqual(listed.childNodes.map(node => node.textContent), answers)
 })
 
-test('a card with more than three actions shows two choices plus Copy/Send and the rest when opened', async () => {
+test('a closed card shows every choice plus Copy/Send, and its other actions when opened (#2686)', async () => {
   const model = cardsModel()
   model.asks[0] = { ...model.asks[0], answers: ['Yes', 'No', 'Maybe'] }
   const dom = await pageDom(await sourcePage(), model)
   openBoardView(dom, 'all', EN.pgOthers)
   const card = cardWithKey(dom, 'ask')
   const actions = cardActionNodes(card)
-  // Two choices + Copy choice show on line 2 (at most 3 controls); remaining choices, command, link, resume and hide wait behind the fold.
+  // Every choice and Copy choice are under the question; command, link, resume and hide wait behind the fold.
   assert.deepEqual(actions.filter(isPageVisible).map(node => node.textContent), [EN.pgCopyChoice])
-  assert.deepEqual(pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent), ['Yes', 'No'])
+  assert.deepEqual(pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent), ['Yes', 'No', 'Maybe'])
   const more = cardMore(card)
   assert.equal(more.length, 1)
   assert.equal(more[0].getAttribute('aria-expanded'), 'false')
@@ -13697,23 +14034,27 @@ test('a card with nothing behind More shows no More button', async () => {
   }
 })
 
-test('a question with four answers shows two choices and Copy/Send when folded, and reveals the rest on open', async () => {
+test('a question with four answers shows all four and Copy/Send when folded, and opening it moves none (#2686)', async () => {
   const model = cardsModel()
   model.asks[0] = { ...model.asks[0], kind: 'choose', answers: ['A', 'B', 'C', 'D'] }
   const dom = await pageDom(await sourcePage(), model)
   const card = cardWithKey(dom, 'ask')
   const visibleChoices = () => pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent)
-  assert.deepEqual(visibleChoices(), ['A', 'B'])
+  assert.deepEqual(visibleChoices(), ['A', 'B', 'C', 'D'])
   assert.deepEqual(cardActionNodes(card).filter(isPageVisible).map(node => node.textContent), [EN.pgCopyChoice])
+  const picks = pressWalk(card).find(node => node.className === 'answer-picks')
+  const line = picks.parentNode.parentNode.parentNode.parentNode
+  assert.equal(line.className, 'c-line2')
   const more = cardMore(card)[0]
   assert.ok(more)
   more.click()
+  assert.equal(pressWalk(line).includes(picks), true, 'the choices stay under the question')
   assert.equal(more.getAttribute('aria-expanded'), 'true')
   assert.deepEqual(visibleChoices(), ['A', 'B', 'C', 'D'])
   assert.deepEqual(cardActionNodes(card).filter(isPageVisible).map(node => node.textContent), [EN.pgCopyChoice, EN.serveCopyCommand, EN.serveOpenLink, EN.serveCopyResume, EN.answeredHide])
 })
 
-test('overflow choices and Write your own hide in write and copied modes while detail actions stay visible', async () => {
+test('the choices and Write your own hide in write and copied modes while detail actions stay visible', async () => {
   const model = cardsModel()
   model.asks[0] = { ...model.asks[0], kind: 'choose', answers: ['A', 'B', 'C', 'D'] }
   const dom = await pageDom(await sourcePage(), model, { copyAllowed: true })
@@ -13741,6 +14082,34 @@ test('overflow choices and Write your own hide in write and copied modes while d
   assert.equal(visibleButton(EN.pgWriteOwn), undefined)
   assert.deepEqual(visibleActions(), [EN.serveCopyCommand, EN.serveOpenLink, EN.serveCopyResume])
   assert.ok(visibleButton(EN.answeredHide))
+})
+
+test('Change stands beside a copied answer, also after the board is drawn again, and never beside one that was sent (#2678)', async () => {
+  const html = await sourcePage()
+  const labels = dom => pressWalk(cardWithKey(dom, 'ask')).filter(node => node.tag === 'button' && isPageVisible(node) && node.hidden !== true).map(node => node.textContent)
+  const answered = async (fields, options) => {
+    const model = cardsModel()
+    model.asks[0] = { ...model.asks[0], kind: 'choose', answers: ['A', 'B'], ...fields }
+    const dom = await pageDom(html, model, options)
+    pressWalk(cardWithKey(dom, 'ask')).find(node => node.className === 'choice' && node.textContent === 'A').click()
+    pressWalk(cardWithKey(dom, 'ask')).find(node => node.className === 'answer-send').click()
+    await dom.settle()
+    return { dom, model }
+  }
+  const { dom, model } = await answered({}, { copyAllowed: true })
+  assert.ok(labels(dom).includes(EN.pgChangeAnswer), labels(dom).join())
+  await dom.redraw(model)
+  assert.ok(labels(dom).includes(EN.pgChangeAnswer), `after a redraw: ${labels(dom).join()}`)
+  pressWalk(cardWithKey(dom, 'ask')).find(node => node.textContent === EN.pgChangeAnswer).click()
+  await dom.redraw(model)
+  const choices = pressWalk(cardWithKey(dom, 'ask')).filter(node => node.className === 'choice')
+  assert.deepEqual(choices.map(node => [node.textContent, isPageVisible(node), node.getAttribute('aria-pressed')]), [['A', true, 'true'], ['B', true, 'false']])
+  assert.ok(!labels(dom).includes(EN.pgChangeAnswer), `back at the choices: ${labels(dom).join()}`)
+  for (const send of ['send', 'connected']) {
+    const sent = await answered({ agent: 'codex', send, session: 'synthetic-session', fp: 'f1', delivery: { id: 'c1', turn: 'session', agent: 'codex' } }, { post: async () => ({ ok: true, json: async () => ({ ok: true }) }) })
+    assert.equal(sent.dom.requests.length, 1, send)
+    assert.ok(!labels(sent.dom).includes(EN.pgChangeAnswer), `${send}: ${labels(sent.dom).join()}`)
+  }
 })
 
 test('retained question does not borrow steps from another agent or session with the same project and task', async () => {
@@ -13946,11 +14315,33 @@ test('agent aliases and fallback labels keep the correct identity without changi
 const shownWords = root => (root.hidden || String(root.className ?? '').split(' ').includes('gone')) ? '' : root.text + root.childNodes.map(shownWords).join('')
 // The number a count at the top of the page shows, empty at 0.
 const shownCount = (dom, id) => dom.node(id).textContent.replace(/^0$/, '')
-const sideAgent = (dom, id) => dom.node('side-agents').querySelectorAll('[data-agent]').find(node => node.getAttribute('data-agent') === id)
-const rowAgent = (dom, id) => dom.node('chips').querySelectorAll('[data-agent]').find(node => node.getAttribute('data-agent') === id)
-const sideProject = (dom, name) => dom.node('side-projects').querySelectorAll('[data-project]').find(node => node.getAttribute('data-project') === name)
-const projectCount = (dom, name) => sideProject(dom, name).childNodes[1].textContent
-const badgeOf = node => node.childNodes.find(one => String(one.className ?? '').startsWith('badge'))
+// What the page takes an agent's presence for, read from what a person sees: the line under a copied answer says
+// to paste it later unless the agent is open, and the away line names an agent that is offline.
+const presenceOf = async (model, agent) => {
+  const asked = (from, by, key) => {
+    const next = from.view ? structuredClone(from) : viewed(structuredClone(from))
+    next.asks.push({ key, project: 'probe', agent: by, task: 'Probe', text: `${key}?`, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', session: key, fp: key, canHide: true })
+    next.view.needs.cards.push({ key, kind: 'question', agent: by, project: 'probe', repo: 'probe', at: next.view.now })
+    return next
+  }
+  const base = asked(model, agent, 'probe-own')
+  const dom = await awayAfter(base, asked(base, 'probe-other', 'probe-new'), 10, { copyAllowed: true })
+  const card = () => dom.node('needs').querySelectorAll('[data-ref-key]').find(one => shownWords(one).includes('probe-own?'))
+  const name = EN.agentNames[agent] ?? agent
+  selectAnswer(card(), 'Yes').click()
+  await dom.settle()
+  const isLate = shownWords(card()).includes(EN.pgPasteLater('Yes', name))
+  if (!isLate) assert.ok(shownWords(card()).includes(EN.pgPasteIn('Yes', name)), shownWords(card()))
+  const isOffline = awayLine(dom).includes(EN.awayOfflineNamed(name))
+  return isLate ? isOffline ? 'offline' : 'notseen' : 'open'
+}
+// Typing in the search at the top, as a person does.
+const seek = async (dom, words) => {
+  const search = dom.node('search')
+  search.value = words
+  search.events.input()
+  await dom.settle()
+}
 const markNames = node => descendants(node).filter(one => String(one.className ?? '').startsWith('ag ')).map(one => one.className)
 const sectionWords = (dom, name) => shownWords(dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === name))
 // The rules of one media query, with the braces matched.
@@ -14021,38 +14412,6 @@ test("the page shows what waits, then what runs, then projects, with each card's
   } finally { await board.close() }
 })
 
-test("the agent row shows each agent's counts and filters the page to that agent", async () => {
-  const quietClaude = groupedBlock('47700300', 'claude', 'working', 'shared-repo', 'Claude open task', ['- [~] Working on it'], 10)
-  const { board, model, html } = await groupedPage(`${groupedSource()}\n${quietClaude}`)
-  try {
-    const dom = await pageDom(html, model)
-    assert.deepEqual(dom.node('chips').querySelectorAll('[data-agent]').map(node => node.getAttribute('data-agent')), ['codex', 'gemini', 'cursor', 'claude'])
-    // Each icon names its agent, its interface(s), its state and how many questions wait; the badge carries the number.
-    assert.equal(rowAgent(dom, 'codex').getAttribute('aria-label'), `${EN.agentNames.codex} · ${EN.pgInterfaceCli} · ${EN.pgTipWorking}: ${EN.pgTipNeedsOne}`)
-    // Gemini wrote its waiting block 3 minutes ago, so it is open (not heard from: the reply test).
-    assert.equal(rowAgent(dom, 'gemini').getAttribute('aria-label'), `${EN.agentNames.gemini} · ${EN.pgInterfaceCli} · ${EN.pgStateOpen}: ${EN.pgTipNeedsOne}`)
-    assert.equal(badgeOf(rowAgent(dom, 'codex')).textContent, '1')
-    assert.equal(shownCount(dom, 'jump-needs'), String(model.view.needs.n))
-    // Pressing Codex leaves its cards and rows and takes the other agents' away; the sidebar copy agrees.
-    rowAgent(dom, 'codex').click()
-    assert.equal(rowAgent(dom, 'codex').getAttribute('aria-pressed'), 'true')
-    assert.equal(sideAgent(dom, 'codex').getAttribute('aria-pressed'), 'true')
-    assert.equal(rowAgent(dom, 'gemini').getAttribute('aria-pressed'), 'false')
-    const needs = shownWords(dom.node('needs'))
-    assert.ok(needs.includes('Blue or green?') && !needs.includes('Short or detailed?') && !needs.includes('Waiting for a fixture token'), needs)
-    assert.equal(shownCount(dom, 'jump-needs'), '1')
-    assert.ok(!sectionWords(dom, 'working').includes('Unblock'), sectionWords(dom, 'working'))
-    // An agent with nothing waiting says so; pressing the icon again shows every agent again.
-    rowAgent(dom, 'claude').click()
-    assert.ok(shownWords(dom.node('needs')).includes(EN.pgNoQuestionsElsewhere(EN.agentNames.claude, model.view.needs.n)), shownWords(dom.node('needs')))
-    rowAgent(dom, 'claude').click()
-    const all = shownWords(dom.node('needs'))
-    assert.ok(all.includes('Blue or green?') && all.includes('Short or detailed?'), all)
-    assert.equal(shownCount(dom, 'jump-needs'), String(model.view.needs.n))
-    assert.equal(rowAgent(dom, 'claude').getAttribute('aria-pressed'), 'false')
-  } finally { await board.close() }
-})
-
 test('the JSON board keeps working, waiting, stopped, and recently done work in distinct ordered lists', () => {
   const file = [
     groupedBlock('48000001', 'codex', 'working', 'Synthetic project', 'Working plan', ['- [~] Continue'], 5),
@@ -14120,7 +14479,7 @@ test('a working Codex session with no block of its own names its project once an
 
 // Review of #1670 (codex_501, P1 2): the row read ended, but the Agents list still said open, because its presence
 // reads only a closed source and fell back to the recent activity.
-test('the Agents list reads OpenCode as closed, not open, once the OpenCode process its row names has quit (#1595)', async () => {
+test('OpenCode reads as closed, not open, once the OpenCode process its row names has quit (#1595)', async () => {
   const { hostHashOf } = await import('../hooks/session-liveness.ts')
   const { hostname } = await import('node:os')
   const host = hostHashOf(process.platform, process.platform === 'win32' ? process.env.COMPUTERNAME ?? hostname() : process.env.HOSTNAME ?? hostname())
@@ -14131,46 +14490,29 @@ test('the Agents list reads OpenCode as closed, not open, once the OpenCode proc
   for (const [label, pid, expected] of [['open', process.pid, 'open'], ['quit', quit, 'offline']]) {
     const { board, model, html } = await groupedPage([groupedSource(), opencode(pid)].join('\n'))
     try {
-      const dom = await pageDom(html, model, { width: 1280 })
-      assert.equal(rowAgent(dom, 'opencode')?.getAttribute('data-presence'), expected, label)
-      if (expected === 'offline') assert.ok(shownWords(rowAgent(dom, 'opencode')).includes(EN.pgOffline), shownWords(rowAgent(dom, 'opencode')))
+      assert.equal(await presenceOf(model, 'opencode'), expected, label)
     } finally { await board.close() }
   }
 })
 
-test('an agent not heard from for 30 minutes keeps its icon colours, and its state is a mark and a word in every language', async () => {
+test('an agent not heard from for 30 minutes is neither open nor offline', async () => {
   // Gemini last wrote 45 minutes ago and nothing says its session ended; it still has a question.
   const geminiBlock = minutes => groupedBlock('47700002', 'gemini', 'waiting', 'docs-repo', 'Choose the short guide', ['- [?] Short or detailed?', '- [ ] Edit'], minutes)
   const { board, model, html } = await groupedPage(groupedSource().replace(geminiBlock(3), geminiBlock(45)))
   try {
-    const dom = await pageDom(html, model, { width: 1280 })
-    for (const node of [rowAgent(dom, 'gemini'), sideAgent(dom, 'gemini')]) {
-      assert.equal(node.getAttribute('data-presence'), 'notseen')
-      assert.equal(node.getAttribute('aria-label'), `${EN.agentNames.gemini} · ${EN.pgInterfaceCli} · ${EN.pgNotSeen}: ${EN.pgTipNeedsOne}`)
-      assert.ok(shownWords(node).includes(EN.pgNotSeen), shownWords(node))
-    }
-    assert.equal(badgeOf(rowAgent(dom, 'gemini')).textContent, '1')
-    // No rule of the page repaints an icon for its state, at any width or in any theme: only the mark moves.
-    assert.doesNotMatch(html, /data-presence="[a-z]+"\] \.ag[,{]/)
-    assert.match(html, /\.s-agent\[data-presence="notseen"\] \.ag::after\{/)
-    assert.match(html, /\.chip\[data-presence="notseen"\]::after\{/)
+    assert.equal(await presenceOf(model, 'gemini'), 'notseen')
   } finally { await board.close() }
   for (const table of [EN, ZH_TW, ZH_CN]) {
     assert.match(table.pgNotSeen, /30/)
-    for (const word of [table.pgStateOpen, table.pgOffline, table.pgNotSeen, table.pgTipWorking]) assert.ok(word.length > 0)
-    assert.equal(new Set([table.pgStateOpen, table.pgOffline, table.pgNotSeen, table.pgTipWorking]).size, 4)
+    assert.notEqual(table.pgOffline, table.pgNotSeen)
   }
 })
 
-test('the agent list says closed for an agent whose sessions ended, with no question left', async () => {
+test('an agent whose sessions ended reads as offline, with no question left', async () => {
   const model = redesignModel()
   model.stopped[0] = { ...model.stopped[0], isClosed: true }
   model.asks = []
-  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  const gemini = sideAgent(dom, 'gemini')
-  assert.equal(gemini.getAttribute('data-presence'), 'offline')
-  assert.equal(gemini.getAttribute('aria-label'), `${EN.agentNames.gemini} · ${EN.pgInterfaceCli} · ${EN.pgOffline}: ${EN.pgChipEmpty}`)
-  assert.ok(shownWords(gemini).includes(EN.pgOffline))
+  assert.equal(await presenceOf(model, 'gemini'), 'offline')
 })
 
 test('a reply button on an unconnected question says it copies and the card then says where to paste it', async () => {
@@ -14179,7 +14521,6 @@ test('a reply button on an unconnected question says it copies and the card then
   const { board, model, html } = await groupedPage(groupedSource().replace(geminiBlock(3), geminiBlock(45)))
   try {
     const dom = await pageDom(html, model, { copyAllowed: true })
-    assert.equal(rowAgent(dom, 'gemini').getAttribute('aria-label'), `${EN.agentNames.gemini} · ${EN.pgInterfaceCli} · ${EN.pgNotSeen}: ${EN.pgTipNeedsOne}`)
     const card = key => dom.node('needs').querySelectorAll('[data-ref-key]').find(one => shownWords(one).includes(key))
     // A question the board cannot send to has one Copy button for its choices.
     const labels = dom.buttons().map(button => button.getAttribute('aria-label'))
@@ -14271,7 +14612,6 @@ test('the empty page gives two lines about starting a session', async () => {
     assert.ok(!drawn.includes(words.agentNames.claude) && !drawn.includes(words.agentNames.codex), drawn)
     // One heading line and one instruction line. This page's computer has no AI, so the line says so and gives the command (#2681).
     assert.deepEqual(descendants(fresh.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgNoAgents])
-    assert.equal(fresh.node('chips').childNodes.length, 0)
     // An agent with a delivery connection is named in the instruction.
     const joined = await pageDom(html, empty, { messaging: { connections: [{ agent: 'gemini', id: 'gemini-1', session: 'synthetic' }], messages: [] } })
     await joined.settle()
@@ -14596,14 +14936,10 @@ test('an agent with no open session shows as offline and its answers copy', asyn
   // Gemini has one question and one stopped task whose session ended; nothing of it is open.
   model.asks[1] = { ...model.asks[1], answers: ['Yes', 'No'], canHide: true }
   model.stopped[0] = { ...model.stopped[0], isClosed: true }
+  assert.equal(await presenceOf(model, 'gemini'), 'offline')
+  // Codex has a task open in its window.
+  assert.equal(await presenceOf(model, 'codex'), 'open')
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  for (const node of [rowAgent(dom, 'gemini'), sideAgent(dom, 'gemini')]) {
-    assert.equal(node.getAttribute('data-presence'), 'offline')
-    assert.ok(node.getAttribute('aria-label').startsWith(`${EN.agentNames.gemini} · ${EN.pgInterfaceCli} · ${EN.pgOffline}:`), node.getAttribute('aria-label'))
-  }
-  // Codex has a task open in its window, so it carries no such word.
-  assert.equal(rowAgent(dom, 'codex').getAttribute('data-presence'), 'open')
-  assert.equal(rowAgent(dom, 'codex').getAttribute('aria-label').includes(EN.pgOffline), false)
   // Its question offers Copy, never Send; the card then says to paste once it is open again.
   const labels = dom.buttons().map(button => button.getAttribute('aria-label'))
   assert.ok(labels.includes(EN.pgCopyChoice), labels.join())
@@ -14620,12 +14956,7 @@ test('an agent with no open session shows as offline and its answers copy', asyn
     const reported = viewed(model)
     reported.view.now = Date.UTC(2026, 9, 31, 12)
     reported.view.agents.find(one => one.agent === 'gemini').last = reported.view.now - ago
-    const dom = await pageDom(await sourcePage(), reported, { width: 1280 })
-    for (const node of [rowAgent(dom, 'gemini'), sideAgent(dom, 'gemini')]) {
-      assert.equal(node.getAttribute('data-presence'), presence)
-      assert.equal(node.getAttribute('aria-label').includes(EN.pgOffline), presence === 'offline', node.getAttribute('aria-label'))
-    }
-    assert.equal(shownWords(sideAgent(dom, 'gemini')).includes(EN.pgOffline), presence === 'offline')
+    assert.equal(await presenceOf(reported, 'gemini'), presence)
   }
 })
 
@@ -14645,63 +14976,45 @@ test('an agent whose only session ended in the last 30 minutes shows as offline'
   }]
   const agent = model.view.agents.find(one => one.agent === 'gemini')
   if (agent) agent.last = model.view.now - 60_000
-  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  for (const node of [rowAgent(dom, 'gemini'), sideAgent(dom, 'gemini')]) {
-    assert.equal(node.getAttribute('data-presence'), 'offline')
-    assert.ok(node.getAttribute('aria-label').includes(EN.pgOffline), node.getAttribute('aria-label'))
-  }
+  assert.equal(await presenceOf(model, 'gemini'), 'offline')
 })
 
-const claudeChip = async (state, minutesAgo) => {
+const claudePresence = async (state, minutesAgo) => {
   const runtime = await sourceBoard()
   const at = new Date(groupedNow - minutesAgo * 60_000).toISOString()
   const source = `## Synthetic project\n<!-- auto session=aaaa1111 agent=claude state=${state} updated=${at} -->\n### Synthetic Claude task\n- [x] First step\n- [ ] Second step\n<!-- /auto session=aaaa1111 -->\n`
   const options = { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } }
   const model = runtime.serveModel(runtime.buildView(runtime.parseProgress(source), [], null, groupedNow, 0, {}, EN), [], EN, new Set(), false, undefined, false, options)
-  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false), model, { width: 1280 })
-  return { model, chip: rowAgent(dom, 'claude'), side: sideAgent(dom, 'claude') }
+  return { model, presence: await presenceOf(model, 'claude') }
 }
 
-test('a Claude Code block that recorded state=ended shows its chip as offline, the way a Codex chip does', async () => {
+test('a Claude Code block that recorded state=ended reads as offline, the way a Codex one does', async () => {
   for (const minutesAgo of [1, 45]) {
-    const { model, chip, side } = await claudeChip('ended', minutesAgo)
+    const { model, presence } = await claudePresence('ended', minutesAgo)
     assert.ok([...model.stopped, ...model.idle, ...model.groups.flatMap(group => group.rows)].some(row => row.isClosed === true), JSON.stringify(model.stopped))
-    for (const node of [chip, side]) {
-      assert.equal(node.getAttribute('data-presence'), 'offline', `${minutesAgo} minutes after the end`)
-      assert.ok(node.getAttribute('aria-label').includes(EN.pgOffline), node.getAttribute('aria-label'))
-    }
-    // The rendered chip says what an ended Codex chip says: the same word, from the same branch.
-    assert.ok(shownWords(chip).includes(EN.pgOffline), shownWords(chip))
-    assert.ok(shownWords(side).includes(EN.pgOffline), shownWords(side))
+    assert.equal(presence, 'offline', `${minutesAgo} minutes after the end`)
   }
 })
 
-test('a Claude Code block that is only quiet, for minutes or for hours, is not shown as offline', async () => {
+test('a Claude Code block that is only quiet, for minutes or for hours, does not read as offline', async () => {
   for (const minutesAgo of [45, 600, 800]) {
-    const { model, chip, side } = await claudeChip('waiting', minutesAgo)
+    const { model, presence } = await claudePresence('waiting', minutesAgo)
     assert.ok(![...model.stopped, ...model.idle, ...model.groups.flatMap(group => group.rows)].some(row => row.isClosed === true), `${minutesAgo} minutes`)
-    for (const node of [chip, side]) {
-      assert.notEqual(node.getAttribute('data-presence'), 'offline', `${minutesAgo} minutes`)
-      assert.ok(!shownWords(node).includes(EN.pgOffline), shownWords(node))
-    }
+    assert.notEqual(presence, 'offline', `${minutesAgo} minutes`)
   }
 })
 
-test('a Claude Code block that wrote state=ended and then writes again shows open again', async () => {
-  const ended = await claudeChip('ended', 5)
-  assert.equal(ended.chip.getAttribute('data-presence'), 'offline')
+test('a Claude Code block that wrote state=ended and then writes again reads as open again', async () => {
+  assert.equal((await claudePresence('ended', 5)).presence, 'offline')
   // The same block, written again by a later turn: it is no longer recorded as ended.
-  const again = await claudeChip('working', 1)
-  assert.equal(again.chip.getAttribute('data-presence'), 'open')
-  assert.ok(!shownWords(again.chip).includes(EN.pgOffline), shownWords(again.chip))
+  assert.equal((await claudePresence('working', 1)).presence, 'open')
 })
 
-test('a Claude Code block that is working keeps its chip open', async () => {
-  const { chip, side } = await claudeChip('working', 1)
-  for (const node of [chip, side]) assert.equal(node.getAttribute('data-presence'), 'open')
+test('a Claude Code block that is working reads as open', async () => {
+  assert.equal((await claudePresence('working', 1)).presence, 'open')
 })
 
-test('an agent with a recently finished task and no closed session shows as open', async () => {
+test('an agent with a recently finished task and no closed session reads as open', async () => {
   const base = redesignModel()
   base.asks = []
   base.working = []
@@ -14719,13 +15032,10 @@ test('an agent with a recently finished task and no closed session shows as open
   model.view.now = Date.UTC(2026, 9, 31, 12)
   const agent = model.view.agents.find(one => one.agent === 'codex')
   if (agent) agent.last = model.view.now - 60_000
-  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  const node = rowAgent(dom, 'codex')
-  assert.equal(node.getAttribute('data-presence'), 'open')
-  assert.equal(node.getAttribute('aria-label'), `Codex · ${EN.pgInterfaceCli} · ${EN.pgStateOpen}: No work yet`)
+  assert.equal(await presenceOf(model, 'codex'), 'open')
 })
 
-test('no own tasks chip is shown when hand-kept to-dos exist, and AI-authored hand-kept questions count under that AI', async () => {
+test('a hand-kept question an AI wrote is found under that AI', async () => {
   const model = redesignModel()
   // A hand-kept task with open steps (isOwn: true)
   model.groups = [{
@@ -14734,23 +15044,7 @@ test('no own tasks chip is shown when hand-kept to-dos exist, and AI-authored ha
       { key: 'row:own:1', project: 'compost-rota', title: 'Turn the compost heap', steps: ['- [ ] Water the heap'], isOwn: true },
     ],
   }]
-  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  assert.equal(rowAgent(dom, 'own'), undefined)
-  assert.equal(sideAgent(dom, 'own'), undefined)
-
-  // Multiple open hand-kept tasks still create no own chip
-  const multiModel = redesignModel()
-  multiModel.groups = [{
-    project: 'compost-rota',
-    rows: [
-      { key: 'row:own:1', project: 'compost-rota', title: 'Turn the compost heap', steps: ['- [ ] Water the heap'], isOwn: true },
-      { key: 'row:own:2', project: 'compost-rota', title: 'Check compost temperature', steps: ['- [ ] Measure temperature'], isOwn: true },
-    ],
-  }]
-  const multiDom = await pageDom(await sourcePage(), multiModel, { width: 1280 })
-  assert.equal(rowAgent(multiDom, 'own'), undefined)
-
-  // A hand-kept task written by Codex counts under Codex's badge (`needs you`, not `open`) and creates no own chip.
+  // A hand-kept task written by Codex is found under Codex.
   const questionModel = {
     ...redesignModel(),
     asks: [{
@@ -14796,13 +15090,11 @@ test('no own tasks chip is shown when hand-kept to-dos exist, and AI-authored ha
     },
   }
   const questionDom = await pageDom(await sourcePage(), questionModel, { width: 1280 })
-  assert.equal(rowAgent(questionDom, 'own'), undefined)
-  const codexChip = rowAgent(questionDom, 'codex')
-  assert.equal(badgeOf(codexChip).textContent, '1')
-  assert.match(codexChip.getAttribute('aria-label'), /1 needs you/)
+  await seek(questionDom, 'codex')
+  assert.deepEqual(questionsIn(questionDom), ['Which bin, OK?'])
 })
 
-test('a hand-written own task with one unfinished step shows no Last: for it and one Done button per step', async () => {
+test('a hand-written own task with one unfinished step shows its step no second time and one Done button per step', async () => {
   const model = redesignModel()
   model.groups = [{
     project: 'home',
@@ -14815,11 +15107,11 @@ test('a hand-written own task with one unfinished step shows no Last: for it and
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
   dom.node('jump-stop').click()
   const board = dom.node('board').textContent
-  assert.ok(!board.includes('Last: Draft the notes'), board)
+  assert.ok(!board.includes('Last:'), board)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
 })
 
-test('an own task with a finished step still shows Last: for the finished step', async () => {
+test('an own task with a finished step shows that step on its row, with no Last: before it', async () => {
   const model = redesignModel()
   model.groups = [{
     project: 'home',
@@ -14835,8 +15127,9 @@ test('an own task with a finished step still shows Last: for the finished step',
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
   dom.node('jump-stop').click()
   const board = dom.node('board').textContent
-  assert.ok(board.includes('Last: Draft the outline'), board)
-  assert.ok(!board.includes('Last: Draft the notes'), board)
+  const meta = pressWalk(dom.node('board')).find(node => node.className === 'r-meta')
+  assert.equal(meta.childNodes.find(node => node.className === 'r-step').textContent, 'Draft the outline')
+  assert.ok(!board.includes('Last:'), board)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the outline').length, 0)
 })
@@ -15027,7 +15320,7 @@ test('an agent that still can\'t be read while away is named on the line', async
   })
   later.view.agents.find(agent => agent.agent === 'codex').isUnreadable = true
   const dom = await awayAfter(base, later, 10)
-  assert.equal(awayLine(dom), 'Away for 10 min · Codex asked a question · Codex still can\'t be read')
+  assert.equal(awayLine(dom), 'Away for 10 min · Codex asked a question · Codex has a cut-off report')
 })
 
 test('the away line stays until you close it', async () => {
@@ -15040,8 +15333,8 @@ test('the away line stays until you close it', async () => {
   }
   const dom = await awayAfter(base, later, 42)
   assert.equal(awayLine(dom), 'Away for 42 min · Codex asked a question · 1 task done')
-  // A filter change does not hide it: it never hides by itself.
-  rowAgent(dom, 'codex').click()
+  // A search does not hide it: it never hides by itself.
+  await seek(dom, 'codex')
   assert.equal(awayLine(dom), 'Away for 42 min · Codex asked a question · 1 task done')
   // Only the × folds it away.
   dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'away-x').click()
@@ -15089,6 +15382,26 @@ test('tasks done on the away line opens the Done list', async () => {
   while (shelf && !(shelf.tag === 'section' && String(shelf.className).startsWith('shelf'))) shelf = shelf.parentNode
   assert.ok(shelf && String(shelf.className).includes('open'), 'the Done list is open')
   assert.equal(shelf.scrolled, true)
+})
+
+test('a task that finished while away counts and is marked new though a search leaves it out, and the line shows it (#2472)', async () => {
+  const base = cardsModel('codex')
+  const later = { ...base, groups: [], recent: [{ ...base.groups[0].rows[0] }] }
+  const dom = await pageDom(await sourcePage('en'), base, { now: ONE_LINE_NOW })
+  await seek(dom, 'nothing-has-this-word')
+  dom.hideTab()
+  dom.setNow(ONE_LINE_NOW + 42 * 60 * 1000)
+  dom.showTab()
+  await dom.redraw(later)
+  await dom.settle()
+  assert.equal(awayLine(dom), 'Away for 42 min · 1 task done')
+  const finished = () => dom.query('[data-k="row"]')[0]
+  assert.ok(!finished() || !isPageVisible(finished()) || finished().hidden, 'the search leaves the finished task out')
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'link').click()
+  await dom.settle()
+  assert.equal(dom.node('search').value, '', 'the search that hid it is gone')
+  assert.ok(finished() && isPageVisible(finished()) && !finished().hidden, 'the finished task shows')
+  assert.equal(finished().getAttribute('data-mark'), 'fresh', 'and carries the new mark')
 })
 
 test('status marks: a task that finished while away carries the new mark through a refresh until the away line goes', async () => {
@@ -15153,30 +15466,6 @@ test('new question cards get the arrive glow once', async () => {
   assert.ok(!String(again.className).split(' ').includes('arrived'), 'the glow does not repeat')
 })
 
-test('on a wide screen the sidebar lists agents and projects', async () => {
-  const { board, model, html } = await groupedPage()
-  try {
-    // The markup: the agents, the projects and the foot, in that order.
-    const at = id => html.indexOf(`id="${id}"`)
-    assert.ok(at('side-agent-group') < at('side-project-group') && at('side-project-group') < at('side-foot'))
-    // From 560px the sidebar shows (a rail of icons first, 232px from 800px); below that the icon row stays.
-    const wide = mediaBlocks(html, '(min-width:560px)').join('\n')
-    assert.ok(wide.includes('.side{display:flex'), 'the sidebar shows from 560px')
-    assert.ok(wide.includes('grid-template-columns:232px minmax(0,1fr)') && wide.includes('.shell[data-rail="1"]{grid-template-columns:64px minmax(0,1fr)}'))
-    assert.ok(wide.includes('.head,.agents-in{display:none}'), 'the icon row gives way to the sidebar')
-    assert.match(html, /\.side\{display:none\}/)
-    const dom = await pageDom(html, model, { width: 1280 })
-    // The agents of the icon row, with the same labels and numbers, and the projects that have something open.
-    assert.deepEqual(dom.node('side-agents').querySelectorAll('[data-agent]').map(node => node.getAttribute('data-agent')), ['codex', 'gemini', 'cursor'])
-    for (const id of ['codex', 'gemini', 'cursor']) assert.equal(sideAgent(dom, id).getAttribute('aria-label'), rowAgent(dom, id).getAttribute('aria-label'), id)
-    assert.equal(badgeOf(sideAgent(dom, 'codex')).textContent, '1')
-    assert.deepEqual(dom.node('side-projects').querySelectorAll('[data-project]').map(node => node.getAttribute('data-project')), ['client-repo', 'deep-project', 'docs-repo', 'shared-repo'])
-    assert.equal(projectCount(dom, 'docs-repo'), '1')
-    assert.equal(dom.node('side-agent-group').hidden, false)
-    assert.equal(dom.node('side-project-group').hidden, false)
-  } finally { await board.close() }
-})
-
 // ---- #2722 part 1: one list, in an order that does not move.
 const rowsIn = node => node.querySelectorAll('[data-k]')
 const titleIn = row => pressWalk(row).find(node => String(node.className ?? '').split(' ').includes('r-title'))?.textContent
@@ -15212,8 +15501,8 @@ test('running work is ordered by project, and a report moves no other row, also 
     const keysBefore = rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-k'))
     await dom.redraw(second.model)
     assert.deepEqual(runningTitles(dom), before.map(title => title === 'Sample run 8' ? 'Aaa renamed sample run' : title))
-    // A row's key holds its title, so it cannot be what orders the rows.
-    assert.notEqual(rowsIn(dom.node('working-now'))[5].getAttribute('data-k'), keysBefore[5])
+    // A row goes by its session, so it stays the same row under its new title (#1418).
+    assert.deepEqual(rowsIn(dom.node('working-now')).map(node => node.getAttribute('data-k')), keysBefore)
   } finally { await first.board.close(); await second.board.close() }
 })
 
@@ -15237,6 +15526,399 @@ test('while a running row is open, a report that renames another row leaves ever
       assert.ok(open().className.split(' ').includes('open'), 'the row being read is still open')
     }
   } finally { await first.board.close(); await second.board.close() }
+})
+
+// The box a person types in, wherever the open row shows: in the row (800 px) or in the panel beside the list (1600 px).
+const typingBoxes = (dom, part = 'working-now') => [dom.node(part), dom.node('detail-rail')].filter(Boolean)
+  .flatMap(node => node.querySelectorAll('textarea[data-key]')).filter(box => String(box.value).trim() !== '')
+
+const hasOpenClass = row => String(row.className ?? '').split(' ').includes('open')
+
+test('a report that gives the open row a new title keeps it open, with the words half typed in it (#2759)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  const second = await groupedPage(tenRunning({ 1: running(1, 'alpha-demo', 0, 'Zzz renamed sample run') }).join('\n'))
+  try {
+    for (const width of [800, 1600]) {
+      const dom = await pageDom(first.html, first.model, { width })
+      const row = title => rowsIn(dom.node('working-now')).find(one => titleIn(one) === title)
+      row('Sample run 1').querySelectorAll('button')[0].click()
+      const box = [dom.node('working-now'), dom.node('detail-rail')].flatMap(node => node.querySelectorAll('textarea[data-key]'))[0]
+      assert.ok(box, `${width}: an open row has a box to type in`)
+      box.value = 'half typed'
+      box.events.input()
+      await dom.redraw(second.model)
+      const now = row('Zzz renamed sample run')
+      assert.ok(now, `${width}: the row shows its new title`)
+      assert.equal(width === 800 ? hasOpenClass(now) : dom.node('detail-rail').querySelectorAll('textarea[data-key]').length === 1, true, `${width}: it is still open`)
+      assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'], `${width}: the words are still in their box`)
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+test('a question on a task that gets a new title keeps the answer half typed under it, and the box keeps the keyboard (#2759)', async () => {
+  const renamed = groupedBlock('49940001', 'gemini', 'waiting', 'beta-demo', 'Zzz renamed question', ['- [?] Ship sample 1?'], 0)
+  const { board, model, html } = await groupedPage([asking(1, 3), asking(2, 4)].join('\n'))
+  try {
+    const dom = await pageDom(html, model, { width: 1280 })
+    const card = dom.node('needs').querySelectorAll('[data-ref-key]').find(node => pressWalk(node).some(one => one.className === 'q' && one.textContent === 'Ship sample 1?'))
+    const box = card.querySelectorAll('textarea[data-key]')[0]
+    box.value = 'half typed'
+    box.events.input()
+    box.focus()
+    writeFileSync(board.path, [renamed, asking(2, 4)].join('\n'))
+    await dom.redraw((await board.call('GET', '/api/board?group=agent')).json().model)
+    const now = typingBoxes(dom, 'needs')
+    assert.deepEqual(now.map(one => one.value), ['half typed'])
+    assert.notEqual(now[0], box, 'the card was drawn again')
+    assert.equal(dom.active(), now[0], 'the next letter goes into the same words')
+  } finally { await board.close() }
+})
+
+test('a choice picked before the end of the turn asks its question again stays picked', async () => {
+  const model = cardsModel()
+  const asked = (key, text) => {
+    const next = JSON.parse(JSON.stringify(model).replaceAll(JSON.stringify(model.asks[0].key), JSON.stringify(key)))
+    next.asks[0] = { ...next.asks[0], text, answers: ['Blue', 'Green'], send: 'send', session: 'synthetic-session' }
+    return next
+  }
+  const dom = await pageDom(await sourcePage(), asked('ask:first', 'Blue or green?'))
+  const picked = key => pressWalk(cardWithKey(dom, key)).filter(node => node.className === 'choice' && node.getAttribute('aria-pressed') === 'true').map(node => node.textContent)
+  selectAnswer(cardWithKey(dom, 'ask:first'), 'Green')
+  assert.deepEqual(picked('ask:first'), ['Green'])
+  // The turn ends: the same question has a new key.
+  await dom.redraw(asked('ask:again', 'Blue or green?'))
+  assert.deepEqual(picked('ask:again'), ['Green'])
+  assert.equal(pressWalk(cardWithKey(dom, 'ask:again')).find(node => node.className === 'answer-send').disabled, false)
+  // Another question in its place starts with nothing picked.
+  await dom.redraw(asked('ask:other', 'Green or blue?'))
+  assert.deepEqual(picked('ask:other'), [])
+})
+
+test('a new title that hands another row the first one\'s key opens only the renamed row, with its words (#2759)', async () => {
+  const twin = (index, title, minutes) => running(index, 'alpha-demo', minutes, title)
+  const first = await groupedPage([twin(0, 'Shared title', 1), twin(1, 'Shared title', 2)].join('\n'))
+  const second = await groupedPage([twin(0, 'Zzz renamed sample run', 0), twin(1, 'Shared title', 2)].join('\n'))
+  const sessionOfRow = (model, title) => model.groups.flatMap(group => group.rows).find(row => row.title === title).session
+  try {
+    const opened = first.model.groups.flatMap(group => group.rows).find(row => row.session === sessionOfRow(second.model, 'Zzz renamed sample run'))
+    const dom = await pageDom(first.html, first.model, { width: 800 })
+    const row = rowsIn(dom.node('working-now')).find(one => one.getAttribute('data-k') === opened.key)
+    row.querySelectorAll('button')[0].click()
+    const box = row.querySelectorAll('textarea[data-key]')[0]
+    box.value = 'half typed'
+    box.events.input()
+    await dom.redraw(second.model)
+    const open = rowsIn(dom.node('working-now')).filter(one => hasOpenClass(one)).map(titleIn)
+    assert.deepEqual(open, ['Zzz renamed sample run'])
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'])
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+// Two tasks with one title in one project. A Claude session's row names no session while nothing connects it, so the agent
+// of the two counts.
+const twinRow = (index, minutes, agent) => groupedBlock(String(49930000 + index), agent, 'working', 'alpha-demo', 'Shared title', [
+  `- [x] Read the notes of AI ${index}`, '- [~] Compare the samples', '- [ ] Write the summary', '- [ ] Send it'], minutes)
+const twinRows = async (...indexes) => twinRowsOf('gemini', ...indexes)
+const twinRowsOf = async (agent, ...indexes) => {
+  const { board, model, html } = await groupedPage(indexes.map(index => twinRow(index, index + 1, agent)).join('\n'))
+  await board.close()
+  const rows = model.groups.flatMap(group => group.rows)
+  return { model, html, keyOf: index => rows.find(row => row.steps[0].text.endsWith(`AI ${index}`))?.key }
+}
+const rowWithKey = (dom, key) => rowsIn(dom.node('working-now')).find(one => one.getAttribute('data-k') === key)
+
+test('a row that takes the title of a removed one opens nothing the person did not open on it (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const only = [await twinRows(0), await twinRows(1)]
+  for (const width of [800, 1600]) {
+    const isShown = (dom, key) => width === 800 ? hasOpenClass(rowWithKey(dom, key)) : dom.node('detail-rail').querySelectorAll('textarea[data-key]').length === 1
+    for (const opened of [0, 1]) for (const left of [0, 1]) {
+      const dom = await pageDom(both.html, both.model, { width })
+      rowWithKey(dom, both.keyOf(opened)).querySelectorAll('button')[0].click()
+      assert.equal(isShown(dom, both.keyOf(opened)), true, `${width}: the row opened`)
+      await dom.redraw(only[left].model)
+      assert.equal(isShown(dom, only[left].keyOf(left)), left === opened, `${width}: opened ${opened}, left ${left}`)
+    }
+  }
+})
+
+test('the folds of a removed row are not open on the row that takes its title, also when that one comes later (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const only = [await twinRows(0), await twinRows(1)]
+  const none = await groupedPage(running(5, 'alpha-demo'))
+  await none.board.close()
+  const folds = (dom, key) => rowWithKey(dom, key).querySelectorAll('details')
+  for (const between of [[], [none.model]]) for (const left of [0, 1]) {
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const key = both.keyOf(1 - left)
+    rowWithKey(dom, key).querySelectorAll('button')[0].click()
+    for (const fold of folds(dom, key)) { fold.open = true; fold.events.toggle() }
+    await dom.redraw(both.model)
+    assert.ok(folds(dom, key).length > 2, 'the row has folds for its steps and their words')
+    assert.deepEqual(folds(dom, key).filter(fold => fold.open !== true), [], 'they stay open while their row is there')
+    for (const model of between) await dom.redraw(model)
+    await dom.redraw(only[left].model)
+    assert.deepEqual(folds(dom, only[left].keyOf(left)).filter(fold => fold.open === true), [], `redraws between: ${between.length}, left ${left}`)
+  }
+})
+
+test('a row that is left when its twin goes keeps what the person opened on it (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  for (const left of [0, 1]) {
+    const only = await twinRows(left)
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const folds = key => rowWithKey(dom, key).querySelectorAll('details')
+    rowWithKey(dom, both.keyOf(left)).querySelectorAll('button')[0].click()
+    for (const fold of folds(both.keyOf(left))) { fold.open = true; fold.events.toggle() }
+    await dom.redraw(only.model)
+    assert.equal(hasOpenClass(rowWithKey(dom, only.keyOf(left))), true)
+    assert.deepEqual(folds(only.keyOf(left)).filter(fold => fold.open !== true), [])
+  }
+})
+
+test('a stuck card that takes the title of a removed one is not open when the person opened the other (#1418)', async () => {
+  const stuck = async (...indexes) => {
+    const { board, model, html } = await groupedPage(indexes.map(index => groupedBlock(String(49930000 + index), 'gemini', 'working', 'beta-demo', 'Shared title', [`- [!] Sample ${index} waits`], index + 1)).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const both = await stuck(0, 1)
+  const only = [await stuck(0), await stuck(1)]
+  const cardsOf = dom => dom.node('needs').querySelectorAll('[data-ref-key]')
+  const isShown = card => ['open', 'selected'].some(name => card.className.split(' ').includes(name))
+  for (const width of [800, 1600]) for (const left of [0, 1]) for (const opened of [0, 1]) {
+    const dom = await pageDom(both.html, both.model, { width })
+    const at = cardsOf(dom).findIndex(card => pressWalk(card).some(node => String(node.textContent).includes(`Sample ${opened} waits`)))
+    cardsOf(dom)[at].querySelectorAll('button')[0].click()
+    assert.deepEqual(cardsOf(dom).map(isShown), [at === 0, at === 1], `${width}: the card opened`)
+    await dom.redraw(only[left].model)
+    assert.deepEqual(cardsOf(dom).map(isShown), [left === opened], `${width}: opened ${opened}, left ${left}`)
+  }
+})
+
+test('an open row stays open when its AI connects and the board knows its session by the whole id (#1418)', async () => {
+  const { board, model, html } = await groupedPage(tenRunning().join('\n'))
+  await board.close()
+  const rowOf = one => one.groups.flatMap(group => group.rows).find(row => row.title === 'Sample run 1')
+  // A row names a session in parts (ses_…, date_time_code) by the start of its last part.
+  const whole = [`${rowOf(model).session}-0000-4000-8000-000000000001`, `ses_${rowOf(model).session}f00000000001`].map(session => {
+    const connected = structuredClone(model)
+    Object.assign(rowOf(connected), { session, sessionId: undefined })
+    return connected
+  })
+  const dom = await pageDom(html, model, { width: 800 })
+  const row = () => rowWithKey(dom, rowOf(model).key)
+  row().querySelectorAll('button')[0].click()
+  const box = row().querySelectorAll('textarea[data-key]')[0]
+  box.value = 'half typed'
+  box.events.input()
+  for (const next of [whole[0], model, whole[1], model]) {
+    await dom.redraw(next)
+    assert.equal(hasOpenClass(row()), true)
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['half typed'])
+  }
+})
+
+test('words half typed to one of two tasks with one title are not in the box of the other, and are back when that task is (#1418)', async () => {
+  for (const agent of ['claude', 'codex']) for (const left of [0, 1]) {
+    const both = await twinRowsOf(agent, 0, 1)
+    const only = await twinRowsOf(agent, left)
+    const dom = await pageDom(both.html, both.model, { width: 800 })
+    const open = key => { if (!hasOpenClass(rowWithKey(dom, key))) rowWithKey(dom, key).querySelectorAll('button')[0].click() }
+    const boxOf = key => rowWithKey(dom, key).querySelectorAll('textarea[data-key]')
+    open(both.keyOf(1 - left))
+    boxOf(both.keyOf(1 - left))[0].value = 'For the one that goes'
+    boxOf(both.keyOf(1 - left))[0].events.input()
+    await dom.redraw(only.model)
+    open(only.keyOf(left))
+    assert.deepEqual(boxOf(only.keyOf(left)).map(one => one.value), [''], `${agent}, left ${left}: the other task's box is empty`)
+    await dom.redraw(both.model)
+    open(both.keyOf(1 - left))
+    assert.deepEqual(boxOf(both.keyOf(1 - left)).map(one => one.value), ['For the one that goes'], `${agent}, left ${left}: the words are back with their task`)
+  }
+})
+
+test('an open row and its half-typed words stay when the board shows the other of two blocks of one session (#1418)', async () => {
+  // A hook's block and a report's block can name one session by two words; the board shows the newer one.
+  const shown = async (...minutes) => {
+    const { board, model, html } = await groupedPage(['49930011', '49930012'].map((session, index) =>
+      groupedBlock(session, 'codex', 'working', 'alpha-demo', 'Shared title', [`- [~] Step of block ${index}`], minutes[index], undefined, 'synthetic-thread-11')).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const [before, after] = [await shown(1, 3), await shown(3, 1)]
+  const [one, other] = [before, after].map(({ model }) => model.groups.flatMap(group => group.rows))
+  assert.deepEqual([one, other].map(rows => rows.map(row => row.steps[0].text)), [['Step of block 0'], ['Step of block 1']])
+  const dom = await pageDom(before.html, before.model, { width: 800 })
+  rowWithKey(dom, one[0].key).querySelectorAll('button')[0].click()
+  const box = rowWithKey(dom, one[0].key).querySelectorAll('textarea[data-key]')[0]
+  box.value = 'half typed'
+  box.events.input()
+  await dom.redraw(after.model)
+  assert.equal(hasOpenClass(rowWithKey(dom, other[0].key)), true)
+  assert.deepEqual(typingBoxes(dom).map(node => node.value), ['half typed'])
+})
+
+test('a message that failed for one of two tasks with one title never offers the words sent to the other (#1418)', async () => {
+  const both = await twinRows(0, 1)
+  const receipt = { id: 'synthetic-message', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } }
+  const connected = (model, more) => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(row => ({ ...row, send: 'connected', delivery: { id: `connection-${row.session}`, turn: 'synthetic-turn', agent: 'gemini' }, ...more })) })) })
+  for (const left of [0, 1]) {
+    const only = await twinRows(left)
+    const dom = await pageDom(both.html, connected(both.model), { width: 800, post: async () => ({ ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) }) })
+    const offers = key => pressWalk(rowWithKey(dom, key)).filter(node => node.tag === 'button').map(node => node.textContent).filter(label => [EN.serveRetry, EN.serveCopyMessage].includes(label))
+    const sent = both.keyOf(1 - left)
+    rowWithKey(dom, sent).querySelectorAll('button')[0].click()
+    const box = rowWithKey(dom, sent).querySelectorAll('textarea[data-key]')[0]
+    box.value = 'For the one that goes'
+    box.events.input()
+    pressWalk(rowWithKey(dom, sent)).find(node => node.tag === 'button' && node.className === 'primary').click()
+    await dom.settle()
+    await dom.redraw(connected(both.model, { receipt }))
+    assert.deepEqual(offers(sent), [EN.serveRetry, EN.serveCopyMessage], 'the one it was sent to offers its own words')
+    await dom.redraw(connected(only.model, { receipt }))
+    const key = only.keyOf(left)
+    if (!hasOpenClass(rowWithKey(dom, key))) rowWithKey(dom, key).querySelectorAll('button')[0].click()
+    assert.ok(pressWalk(rowWithKey(dom, key)).some(node => node.textContent === receipt.shown.line), 'the other shows that its message failed')
+    assert.deepEqual(offers(key), [], `left ${left}`)
+  }
+})
+
+test('the line and the Undo of an archived task stand apart from the open task that took its title (#1418)', async () => {
+  const ended = async (...indexes) => {
+    const { board, model, html } = await groupedPage(indexes.map(index => groupedBlock(String(49940000 + index), 'claude', 'ended', 'alpha-demo', 'Shared title', [`- [x] Read the notes of AI ${index}`, `- [ ] Write the summary of AI ${index}`], 60 + index)).join('\n'))
+    await board.close()
+    return { model, html }
+  }
+  const both = await ended(0, 1)
+  const withClass = (node, name) => pressWalk(node).filter(one => String(one.className ?? '').split(' ').includes(name))
+  const lines = node => withClass(node, 'press-result').map(one => one.textContent).filter(Boolean)
+  const notes = { archive: 'Archived one of the two.', undo: 'Put it back.' }
+  for (const left of [0, 1]) {
+    const alone = await ended(left)
+    const dom = await pageDom(both.html, both.model, { width: 800, post: async ({ path }) => ({ ok: true, json: async () => path === '/api/undo' ? { ok: true, note: notes.undo } : { ok: true, note: notes.archive, canUndo: true, undoToken: 'synthetic-undo' } }) })
+    const lost = () => withClass(dom.node('board'), 'lost').flatMap(lines)
+    const rows = () => withClass(dom.node('board'), 'row')
+    const shelf = dom.query('[data-shelf="stopped"]')[0]
+    if (shelf.getAttribute('aria-expanded') !== 'true') shelf.click()
+    await dom.settle()
+    const goes = () => rows().find(row => pressWalk(row).some(node => String(node.textContent).includes(`AI ${1 - left}`)))
+    goes().querySelectorAll('button')[0].click()
+    goes().querySelectorAll('button').find(one => one.textContent === EN.serveArchive).click()
+    await dom.settle()
+    await dom.redraw(alone.model)
+    await dom.redraw({ ...alone.model, view: { ...alone.model.view, now: alone.model.view.now + 60_000 } })
+    assert.equal(hasOpenClass(rows()[0]), false, `left ${left}: the other task is not open`)
+    rows()[0].querySelectorAll('button')[0].click()
+    assert.deepEqual([lines(rows()[0]), lost()], [[], [notes.archive + EN.serveUndo]], `left ${left}`)
+    dom.allButtons().find(one => one.textContent === EN.serveUndo).click()
+    assert.deepEqual([lines(rows()[0]), lost()], [[], [EN.pressPending]], `left ${left}`)
+    await dom.settle()
+    assert.deepEqual([lines(rows()[0]), lost()], [[], [notes.undo]], `left ${left}`)
+  }
+})
+
+test('words whose send ends after their row got a new title are not back in its box (#2759)', async () => {
+  const first = await groupedPage(tenRunning().join('\n'))
+  const second = await groupedPage(tenRunning({ 1: running(1, 'alpha-demo', 0, 'Zzz renamed sample run') }).join('\n'))
+  // The made-up sessions have no connection, so one is given to the row that is renamed.
+  const connected = model => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(row => /^(?:Sample run 1|Zzz renamed sample run)$/.test(row.title)
+    ? { ...row, send: 'connected', delivery: { id: 'synthetic-connection-1', turn: 'synthetic-turn-1', agent: 'codex' } } : row) })) })
+  try {
+    let answer
+    const gate = new Promise(resolve => { answer = resolve })
+    const dom = await pageDom(first.html, connected(first.model), { width: 800, post: async () => { await gate; return { ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) } } })
+    const rowNamed = title => rowsIn(dom.node('working-now')).find(one => titleIn(one) === title)
+    rowNamed('Sample run 1').querySelectorAll('button')[0].click()
+    const box = rowNamed('Sample run 1').querySelectorAll('textarea[data-key]')[0]
+    box.value = 'sent words'
+    box.events.input()
+    pressWalk(rowNamed('Sample run 1')).find(node => node.tag === 'button' && node.className === 'primary').click()
+    await dom.flush()
+    await dom.redraw(connected(second.model))
+    assert.deepEqual(typingBoxes(dom).map(one => one.value), ['sent words'], 'still there while the send is on its way')
+    answer()
+    await dom.settle()
+    const boxesOf = title => rowNamed(title).querySelectorAll('textarea[data-key]').map(one => one.value)
+    assert.equal(hasOpenClass(rowNamed('Zzz renamed sample run')), true, 'the row is still open')
+    assert.deepEqual(boxesOf('Zzz renamed sample run'), [''])
+    // The session is away for a while and comes back under its first title: that row's box is emptied by its own send.
+    const away = connected(first.model)
+    const isOther = ref => ref.key !== away.groups.flatMap(group => group.rows).find(one => one.title === 'Sample run 1').key
+    await dom.redraw({ ...away, view: { ...away.view, working: away.view.working.filter(isOther), all: { ...away.view.all, open: away.view.all.open.filter(isOther) } } })
+    await dom.redraw(away)
+    if (!hasOpenClass(rowNamed('Sample run 1'))) rowNamed('Sample run 1').querySelectorAll('button')[0].click()
+    const again = rowNamed('Sample run 1').querySelectorAll('textarea[data-key]')[0]
+    again.value = 'more words'
+    again.events.input()
+    pressWalk(rowNamed('Sample run 1')).find(node => node.tag === 'button' && node.className === 'primary').click()
+    await dom.settle()
+    assert.deepEqual(boxesOf('Sample run 1'), [''])
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+test('a row that comes back to a project where its box still holds words keeps both, the ones being typed first (#2759)', async () => {
+  const at = async (project, title) => groupedPage([running(1, project, 1, title), running(4, 'alpha-demo')].join('\n'))
+  const first = await at('alpha-demo', 'Task one'), second = await at('beta-demo', 'Task two')
+  const typeIn = (dom, title, words) => {
+    const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === title)
+    if (!hasOpenClass(row)) row.querySelectorAll('button')[0].click()
+    const box = row.querySelectorAll('textarea[data-key]')[0]
+    box.value = words
+    box.events.input()
+  }
+  const wordsOf = (dom, title) => rowsIn(dom.node('working-now')).find(node => titleIn(node) === title).querySelectorAll('textarea[data-key]').map(box => box.value)
+  const stays = first.model.groups.flatMap(group => group.rows).find(row => row.title === 'Sample run 4').key
+  const without = model => { const isKept = ref => ref.key === stays; return { ...model, view: { ...model.view, working: model.view.working.filter(isKept), all: { ...model.view.all, open: model.view.all.open.filter(isKept) } } } }
+  try {
+    for (const [typed, shown] of [['second words', 'second words\nfirst words'], ['', 'first words'], ['first words', 'first words']]) {
+      const dom = await pageDom(first.html, first.model, { width: 800 })
+      typeIn(dom, 'Task one', 'first words')
+      // The row is away for one refresh, so its words stay held there; the session comes back in another project.
+      await dom.redraw(without(first.model))
+      await dom.redraw(second.model)
+      typeIn(dom, 'Task two', typed)
+      await dom.redraw(first.model)
+      assert.deepEqual(wordsOf(dom, 'Task one'), [shown], JSON.stringify(typed))
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
+test('a session that begins its next task keeps the words half typed to it, and two rows never put their words in one box (#2759)', async () => {
+  const one = (title, minutes) => running(1, 'alpha-demo', minutes, title)
+  const first = await groupedPage([one('Task one', 1), running(4, 'alpha-demo')].join('\n'))
+  const next = await groupedPage([one('Task two', 0), running(4, 'alpha-demo')].join('\n'))
+  const typeIn = (dom, title, words) => {
+    const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === title)
+    row.querySelectorAll('button')[0].click()
+    const box = row.querySelectorAll('textarea[data-key]')[0]
+    box.value = words
+    box.events.input()
+  }
+  try {
+    // Task one is finished: its row is among the finished ones, and the session's next task runs.
+    const dom = await pageDom(first.html, first.model, { width: 800 })
+    typeIn(dom, 'Task one', 'half typed')
+    const old = first.model.groups.flatMap(group => group.rows).find(row => row.title === 'Task one')
+    const finished = { ...first.model.view.working.find(ref => ref.key === old.key), key: `row:${old.key}` }
+    await dom.redraw({ ...next.model, finished: [{ ...old, key: finished.key }], view: { ...next.model.view, all: { ...next.model.view.all, done: [finished] } } })
+    const row = rowsIn(dom.node('working-now')).find(node => titleIn(node) === 'Task two')
+    assert.deepEqual(row.querySelectorAll('textarea[data-key]').map(box => box.value), ['half typed'])
+
+    // Both rows of one made-up session go and one new row comes: neither row's words take the place of the other's.
+    const shared = model => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(item => ({ ...item, session: 'synthetic-session', sessionId: 'synthetic-session' })) })) })
+    const third = await groupedPage([running(5, 'alpha-demo', 0, 'Task two'), running(4, 'alpha-demo')].join('\n'))
+    await third.board.close()
+    const two = await pageDom(first.html, shared(first.model), { width: 800 })
+    typeIn(two, 'Task one', 'words for one')
+    typeIn(two, 'Sample run 4', 'words for four')
+    const after = shared(third.model)
+    const isNew = ref => ref.key === after.groups.flatMap(group => group.rows).find(item => item.title === 'Task two').key
+    await two.redraw({ ...after, view: { ...after.view, working: after.view.working.filter(isNew), all: { ...after.view.all, open: after.view.all.open.filter(isNew) } } })
+    assert.deepEqual(typingBoxes(two).map(box => box.value), [], 'no box shows the words of one of them')
+    await two.redraw(shared(first.model))
+    assert.deepEqual(typingBoxes(two).map(box => box.value).sort(), ['words for four', 'words for one'], 'both are still held')
+  } finally { await first.board.close(); await next.board.close() }
 })
 
 test('while a running row is open, a new session takes its project\'s place at once, not the top (#2722)', async () => {
@@ -15311,15 +15993,14 @@ test('Stopped opens with the newest three, the rest behind "N more", and Finishe
   } finally { await before.board.close(); await after.board.close() }
 })
 
-test('an agent filter that an earlier page saved hides no question, and a pick is not saved (#2722)', async () => {
+test('an agent filter that an earlier page saved hides no question, and a search is not saved (#2722)', async () => {
   const { board, model, html } = await groupedPage([asking(1, 3), running(1, 'alpha-demo')].join('\n'))
   try {
     const storage = new Map([['agent-board.filter', 'codex']])
     const dom = await pageDom(html, model, { width: 1280, storage })
     assert.deepEqual(questionsIn(dom), ['Ship sample 1?'])
-    // A pick narrows this page only: what an earlier page saved stays as it was, read by nobody.
-    dom.node('side-agents').querySelectorAll('[data-agent]').find(node => node.getAttribute('data-agent') !== 'codex').click()
-    assert.equal(dom.node('filter-clear').hidden, false)
+    // A search narrows this page only: what an earlier page saved stays as it was, read by nobody.
+    await seek(dom, 'gemini')
     assert.equal(storage.get('agent-board.filter'), 'codex')
   } finally { await board.close() }
 })
@@ -15383,55 +16064,47 @@ test('the quiet count at the top goes to the quiet sessions when no task has sto
   } finally { await board.close() }
 })
 
-test('with a project filter on, an empty Needs you says how many questions wait elsewhere, not that nothing needs you (#1144)', async () => {
+test('with a search on, an empty Needs you says how many questions wait outside it, not that nothing needs you (#1144)', async () => {
   const { board, model, html } = await projectBoard()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
     assert.equal(shownCount(dom, 'jump-needs'), '3')
-    sideProject(dom, 'other-fix-project').click()
+    await seek(dom, 'other-fix-project')
     const needs = shownWords(dom.node('needs'))
-    assert.ok(needs.includes(EN.pgNoQuestionsElsewhere('other-fix-project', 3)), needs)
+    assert.ok(needs.includes(EN.pgSearchElsewhere('other-fix-project', 3)), needs)
     assert.ok(!needs.includes(EN.pgNothing), needs)
-    assert.ok(needs.includes(EN.clearFilters), needs)
     // The project that holds the questions shows them, with no empty line at all.
-    sideProject(dom, 'other-fix-project').click()
-    sideProject(dom, 'shared-fix-project').click()
+    await seek(dom, 'shared-fix-project')
     const shared = shownWords(dom.node('needs'))
     assert.ok(shared.includes('Blue or green?'), shared)
-    assert.ok(!shared.includes(EN.pgNoQuestions('shared-fix-project')) && !shared.includes('more wait elsewhere'), shared)
+    assert.ok(!shared.includes(EN.pgSearchElsewhere('shared-fix-project', 0)) && !shared.includes('not matching'), shared)
   } finally { await board.close() }
 })
 
-test('a project and an agent filter combine', async () => {
+test('a project name and an AI name in one search both have to match', async () => {
   const { board, model, html } = await projectBoard()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
     const open = () => [shownCount(dom, 'jump-needs'), shownCount(dom, 'jump-run'), dom.node('jump-stop').textContent.replace(/^0$/, '')]
     assert.deepEqual(open(), ['3', '2', '2'])
-    // The project filter keeps that project's questions, tasks and other work.
-    sideProject(dom, 'shared-fix-project').click()
-    assert.equal(sideProject(dom, 'shared-fix-project').getAttribute('aria-pressed'), 'true')
+    // A project's name keeps that project's questions, tasks and other work.
+    await seek(dom, 'shared-fix-project')
     assert.deepEqual(open(), ['3', '1', '2'])
     assert.ok(!sectionWords(dom, 'working').includes('Continue the other plan'))
-    // An agent on top of it keeps what both allow, and the other projects' numbers follow the agent.
-    sideAgent(dom, 'cursor').click()
+    // An agent's name beside it keeps what matches both words.
+    await seek(dom, 'shared-fix-project cursor')
     assert.deepEqual(open(), ['1', '', ''])
     assert.ok(shownWords(dom.node('needs')).includes('Unblock the shared plan') && !shownWords(dom.node('needs')).includes('Blue or green?'))
-    assert.equal(projectCount(dom, 'shared-fix-project'), '1')
-    assert.equal(projectCount(dom, 'other-fix-project'), '')
-    // A project the pressed agent has nothing in says so; each filter clears on its own.
-    sideProject(dom, 'other-fix-project').click()
+    // Words that nothing waiting matches say so.
+    await seek(dom, 'other-fix-project cursor')
     assert.deepEqual(open(), ['', '', ''])
-    assert.ok(shownWords(dom.node('needs')).includes(EN.pgNoQuestionsElsewhere(EN.agentNames.cursor, 3)), shownWords(dom.node('needs')))
-    sideProject(dom, 'other-fix-project').click()
-    assert.equal(sideProject(dom, 'other-fix-project').getAttribute('aria-pressed'), 'false')
-    assert.deepEqual(open(), ['1', '', ''])
-    sideAgent(dom, 'cursor').click()
+    assert.ok(shownWords(dom.node('needs')).includes(EN.pgSearchElsewhere('other-fix-project cursor', 3)), shownWords(dom.node('needs')))
+    await seek(dom, '')
     assert.deepEqual(open(), ['3', '2', '2'])
   } finally { await board.close() }
 })
 
-test('filter bar keeps done-only and zero-count selected projects and leaves shared Cursor surface unclassified', async () => {
+test('the search for cli or app leaves a shared Cursor surface out', async () => {
   const runtime = await sourceBoard()
   const now = Date.now()
   const progress = [
@@ -15479,36 +16152,14 @@ test('filter bar keeps done-only and zero-count selected projects and leaves sha
     { now, repoOf: () => null, versions: { board: '1.2.3', package: null } },
   )
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  const projOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
-  const agentOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
-  const ifaceOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
-  const projChip = () => dom.node('filter-bar').childNodes.find(n => n.getAttribute('data-filter-kind') === 'project').childNodes[0]
-  // Done-only project stays selected in the Project menu (not cleared by drawSide).
-  projOpt('done-only-repo').click()
-  assert.equal(projOpt('done-only-repo').getAttribute('aria-checked'), 'true')
-  assert.equal(projChip().getAttribute('data-active'), '1')
-  // Choosing an AI with zero items in done-only-repo keeps done-only-repo visible and checked at count 0.
-  agentOpt('Claude Code').click()
-  const stillThere = projOpt('done-only-repo')
-  assert.ok(stillThere)
-  assert.equal(stillThere.getAttribute('aria-checked'), 'true')
-  assert.equal(stillThere.childNodes[1].textContent, '0')
-  stillThere.click()
-  assert.equal(projChip().getAttribute('data-active'), '0')
-  assert.equal(projOpt('done-only-repo'), undefined)
-  dom.node('filter-clear').click()
-  // Cursor IDE (Composer) is shared with cursor-agent CLI and stays out of App; explicit cursor-agent CLI counts under CLI (3 total).
-  assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '0')
-  assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '3')
-  ifaceOpt(EN.pgInterfaceApp).click()
-  assert.ok(!shownWords(dom.node('needs')).includes('Shared Cursor surface?'))
-  ifaceOpt(EN.pgInterfaceApp).click()
-  ifaceOpt(EN.pgInterfaceCli).click()
-  assert.ok(shownWords(dom.node('needs')).includes('Explicit CLI surface?'))
-  assert.ok(!shownWords(dom.node('needs')).includes('Shared Cursor surface?'))
+  // Cursor IDE (Composer) is shared with cursor-agent CLI and counts as neither; explicit cursor-agent CLI counts as cli.
+  await seek(dom, 'app')
+  assert.deepEqual(questionsIn(dom), [])
+  await seek(dom, 'cli')
+  assert.deepEqual(questionsIn(dom).sort(), ['Deploy now?', 'Explicit CLI surface?'])
 })
 
-test('stale saved agent filter clears cleanly and LAN models preserve interface classification', async () => {
+test('an agent an earlier page saved is not read, and a search for app works on the LAN model', async () => {
   const runtime = await sourceBoard()
   const now = Date.now()
   const progress = [
@@ -15540,12 +16191,11 @@ test('stale saved agent filter clears cleanly and LAN models preserve interface 
   const dom = await pageDom(await sourcePage(), lanModel, { width: 1280, storage: new Map([['agent-board.filter', 'gemini']]) })
   // A stored agent is not read, so Codex questions still show.
   assert.ok(shownWords(dom.node('needs')).includes('Approve desktop edit?'))
-  assert.equal(dom.node('filter-clear').hidden, true)
-  // On LAN, Codex desktop app session still counts under App (2 items: 1 question + 1 working row).
-  const ifaceOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
-  assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '2')
-  assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '0')
-  ifaceOpt(EN.pgInterfaceApp).click()
+  // On LAN, a Codex desktop app session is still found by app (1 question and 1 working row), and never by cli.
+  await seek(dom, 'cli')
+  assert.deepEqual([shownCount(dom, 'jump-needs'), shownCount(dom, 'jump-run')], ['', ''])
+  await seek(dom, 'app')
+  assert.deepEqual([shownCount(dom, 'jump-needs'), shownCount(dom, 'jump-run')], ['1', '1'])
   assert.ok(shownWords(dom.node('needs')).includes('Approve desktop edit?'))
 })
 
@@ -15591,16 +16241,15 @@ test('completed Codex desktop task keeps App classification in Done shelf', asyn
   }
   assert.equal('dir' in lanModel.finished[0], false)
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  const ifaceOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
-  assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '2')
-  assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '0')
-  ifaceOpt(EN.pgInterfaceApp).click()
+  await seek(dom, 'cli')
+  assert.equal(shownCount(dom, 'jump-done'), '')
+  await seek(dom, 'app')
   assert.equal(dom.node('jump-done').textContent, '1')
   dom.node('jump-done').click()
   assert.ok(sectionWords(dom, 'done').includes('Desktop refactor finished'))
 })
 
-test('Claude Desktop Code card classifies under App interface filter while Claude Code stays under CLI', async () => {
+test('a Claude Desktop Code card is found by app and a Claude Code one by cli', async () => {
   const runtime = await sourceBoard()
   const now = Date.now()
   const progress = [
@@ -15628,59 +16277,13 @@ test('Claude Desktop Code card classifies under App interface filter while Claud
   }
   const model = runtime.serveModel(view, [], EN, new Set(), false, messaging, false, { now, repoOf: () => null, versions: { board: '1.2.3', package: null } })
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  const ifaceOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
-  assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '1')
-  assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '1')
-  ifaceOpt(EN.pgInterfaceApp).click()
-  assert.ok(shownWords(dom.node('needs')).includes('Deploy desktop change?'))
-  assert.ok(!shownWords(dom.node('needs')).includes('Deploy CLI change?'))
-  ifaceOpt(EN.pgInterfaceApp).click()
-  ifaceOpt(EN.pgInterfaceCli).click()
-  assert.ok(shownWords(dom.node('needs')).includes('Deploy CLI change?'))
-  assert.ok(!shownWords(dom.node('needs')).includes('Deploy desktop change?'))
+  await seek(dom, 'app')
+  assert.deepEqual(questionsIn(dom), ['Deploy desktop change?'])
+  await seek(dom, 'cli')
+  assert.deepEqual(questionsIn(dom), ['Deploy CLI change?'])
 })
 
-test('a project in the sidebar counts its questions, working tasks and other work, and leaves its stopped and finished tasks out', async () => {
-  const { board, model, html } = await projectBoard()
-  try {
-    const dom = await pageDom(html, model, { width: 1280 })
-    // shared-fix-project: two questions and one stuck task wait on the person (3), one task is working, one is hand-kept
-    // (the stopped task is not open); other-fix-project has one working task.
-    assert.deepEqual(dom.node('side-projects').querySelectorAll('[data-project]').map(node => `${node.getAttribute('data-project')}:${projectCount(dom, node.getAttribute('data-project'))}`), ['other-fix-project:1', 'shared-fix-project:5'])
-    assert.equal(model.view.all.stopped.length, 1)
-    // The Other work view counts the stopped task apart from its open one.
-    assert.equal(dom.node('jump-stop').textContent, '2')
-    // A task's idle time is not the age of its undated question. Only the question counts.
-    const runtime = await sourceBoard()
-    const project = 'stopped-question-project'
-    const projects = runtime.parseProgress(`## ${project}\n### Review the idle hand-kept plan\n- [?] Blue or green?\n`)
-    const seen = { [runtime.taskFingerprint(project, projects[0].tasks[0])]: groupedNow - runtime.IDLE_MS - 1 }
-    const modelOf = (projects, seen) => runtime.serveModel(
-      runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen), [], EN, new Set(), false, undefined, false,
-      { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } },
-    )
-    const pageOf = model => pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { width: 1280 })
-    const idle = modelOf(projects, seen)
-    assert.equal(idle.view.all.stopped.length, 1)
-    assert.equal(idle.view.all.open.length, 0)
-    const undated = await pageOf(idle)
-    assert.equal(projectCount(undated, project), '1')
-    assert.equal(shownCount(undated, 'jump-needs'), '1')
-    assert.equal(shownCount(undated, 'jump-run'), '')
-
-    // An ended session's question stays in Earlier even when it was asked recently.
-    const ended = modelOf(runtime.parseProgress(groupedBlock('47700203', 'codex', 'ended', project, 'Review the ended plan', ['- [?] Blue or green?'], 2)), {})
-    assert.equal(ended.view.all.stopped.length, 1)
-    assert.equal(ended.view.all.open.length, 0)
-    const stopped = await pageOf(ended)
-    assert.equal(sideProject(stopped, project), undefined)
-    assert.equal(shownCount(stopped, 'jump-needs'), '')
-    assert.equal(ended.view.needs.older.length, 1)
-    assert.equal(shownCount(stopped, 'jump-run'), '')
-  } finally { await board.close() }
-})
-
-test('the tab title, the Needs you heading, the agent badges and the count at the top show the same count', async () => {
+test('the tab title, the Needs you heading and the count at the top show the same count', async () => {
   const { board, model, html } = await groupedPage()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
@@ -15689,11 +16292,7 @@ test('the tab title, the Needs you heading, the agent badges and the count at th
     assert.equal(shownCount(dom, 'jump-needs'), String(expected))
     const headings = dom.node('board').querySelectorAll('[data-needs-count]')
     assert.ok(headings.length > 0 && headings.every(heading => Number(heading.getAttribute('data-needs-count')) === expected))
-    const badges = ['codex', 'gemini', 'cursor'].map(id => Number(badgeOf(rowAgent(dom, id))?.textContent ?? 0))
-    assert.equal(badges.reduce((sum, one) => sum + one, 0), expected)
-    // Nothing waiting: the title goes back to the plain name, the top number and the badges leave, and the icons keep their order.
     const next = structuredClone(model)
-    const order = dom.node('chips').querySelectorAll('[data-agent]').map(node => node.getAttribute('data-agent'))
     next.view.n = next.view.needs.n = 0
     next.view.needs.questions = 0
     next.view.needs.stuck = 0
@@ -15703,8 +16302,6 @@ test('the tab title, the Needs you heading, the agent badges and the count at th
     await dom.settle()
     assert.equal(dom.title(), 'Agent Board')
     assert.equal(shownCount(dom, 'jump-needs'), '')
-    assert.deepEqual(dom.node('chips').querySelectorAll('[data-agent]').map(node => node.getAttribute('data-agent')), order)
-    assert.equal(descendants(dom.node('chips')).filter(node => String(node.className).startsWith('badge')).length, 0)
   } finally { await board.close() }
 })
 
@@ -15773,7 +16370,7 @@ test('with a search on, a project over 5 blocks shows its 5 newest matching bloc
   // The precondition, with no search: the two newest show and three blocks fold.
   assert.ok(shown().includes('Other 1') && shown().includes('Other 2') && shown().includes(EN.groupMore(3)), shown())
   assert.ok(!shown().includes('Match 4'), shown())
-  const search = dom.node('side-search')
+  const search = dom.node('search')
   search.value = 'Match'
   search.events.input()
   await dom.settle()
@@ -15840,7 +16437,7 @@ test('an empty Needs you says nothing needs you and when it last checked', async
   // A minute and a half later, before the next answer, the line says so.
   dom.setNow(now + 90_000)
   // A press repaints the page without asking the board.
-  sideProject(dom, 'Alpha').click()
+  await seek(dom, 'Alpha')
   assert.equal(sync.textContent, EN.minutesAgo(1))
   assert.equal(hasClassName(sync, 'is-stale'), false)
   // The next answer from the board makes it current again.
@@ -15886,7 +16483,7 @@ test('a page whose poll has failed for 10 s says its data may be stale', async (
   // A held request that never comes back is stale too, after two minutes with no answer at all.
   dom.setNow(now + 12_000 + 120_000)
   // A press repaints the page without asking the board.
-  sideProject(dom, 'Alpha').click()
+  await seek(dom, 'Alpha')
   assert.equal(isStale(), true)
   assert.equal(sync.textContent, EN.pgStaleShort('2m'))
 })
@@ -15933,9 +16530,9 @@ test('the summary line counts what waits, what runs and the folded shelves', asy
   assert.equal(dom.node('jump-stop').getAttribute('aria-label'), `${EN.pgOthers} 1`)
   assert.equal(pill('jump-done'), '1')
   assert.equal(dom.node('jump-done').getAttribute('aria-label'), EN.pgPulseDone(1))
-  // Under an agent filter the counts follow the same filter as the list.
+  // Under a search the counts follow the same search as the list.
   const filtered = await pageDom(await sourcePage(), model, { width: 1280 })
-  rowAgent(filtered, 'gemini').click()
+  await seek(filtered, 'gemini')
   assert.equal(filtered.node('jump-needs').textContent, '1')
   assert.equal(filtered.node('jump-run').textContent, '0')
   assert.equal(filtered.node('jump-done').textContent, '0')
@@ -16048,19 +16645,15 @@ test('a sent answer stops counting as waiting for you', async () => {
   model.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
   const html = await sourcePage()
   const dom = await pageDom(html, model, { width: 1280 })
-  const badge = id => badgeOf(rowAgent(dom, id))?.textContent ?? ''
   assert.equal(dom.title(), EN.pgTabTitle(2))
-  assert.deepEqual([badge('codex'), badge('gemini'), shownCount(dom, 'jump-needs')], ['1', '1', '2'])
-  assert.equal(projectCount(dom, 'Alpha'), '2')
+  assert.deepEqual(shownCount(dom, 'jump-needs'), '2')
   // Codex's answer is on its way: its card stays on the sheet with its line, but the person no longer waits for it.
   const sent = redesignModel()
   sent.asks = [{ ...model.asks[0], isSending: true }, model.asks[1]]
   await dom.redraw(sent)
   assert.equal(dom.title(), EN.pgTabTitle(1))
-  assert.deepEqual([badge('codex'), badge('gemini'), shownCount(dom, 'jump-needs')], ['', '1', '1'])
+  assert.deepEqual(shownCount(dom, 'jump-needs'), '1')
   assert.ok(shownWords(dom.node('needs')).includes('Alpha question'), 'the card stays')
-  assert.equal(projectCount(dom, 'Alpha'), '1', 'the sent card leaves its project count; the project\'s open task stays')
-  assert.equal(projectCount(dom, 'Beta'), '1')
   // Once every answer is sent nothing waits: the plain title, no number.
   const all = redesignModel()
   all.asks = model.asks.map(one => ({ ...one, isSending: true }))
@@ -16073,7 +16666,7 @@ test('a sent answer stops counting as waiting for you', async () => {
     failed.asks = [{ ...model.asks[0], isSending: true, receipt }, model.asks[1]]
     await dom.redraw(failed)
     assert.equal(dom.title(), EN.pgTabTitle(2), receipt.status)
-    assert.deepEqual([badge('codex'), badge('gemini'), shownCount(dom, 'jump-needs')], ['1', '1', '2'], receipt.status)
+    assert.deepEqual(shownCount(dom, 'jump-needs'), '2', receipt.status)
   }
 })
 
@@ -16124,15 +16717,13 @@ test('Undo after Archive now stays the time its notice takes to read and 8 s mor
   assert.equal(await offered('x'.repeat(5000)), 30000)
 })
 
-test("one press on an agent shows only that agent's work, and a refresh keeps its draft and open rows", async () => {
+test("a search for an AI shows only that AI's work, and a refresh keeps its draft and open rows", async () => {
   const { board, model, html } = await groupedPage()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
-    rowAgent(dom, 'codex').click()
-    await dom.flush()
+    await seek(dom, 'codex')
     const needs = shownWords(dom.node('needs'))
     assert.ok(needs.includes('Blue or green?') && !needs.includes('Short or detailed?'), needs)
-    assert.equal(sideAgent(dom, 'codex').getAttribute('aria-pressed'), 'true')
     const write = dom.allButtons().find(button => button.textContent === EN.pgWriteOwn)
     assert.ok(write)
     write.click()
@@ -16151,20 +16742,21 @@ test("one press on an agent shows only that agent's work, and a refresh keeps it
     await dom.redraw(quiet)
     await dom.settle()
     assert.equal(dom.node('board').textWrites, boardWrites, 'a poll that changes only the clock does not redraw the board')
-    // A real change redraws, and the filter, the draft and the open row stay.
+    // A real change redraws, and the search, the draft and the open row stay.
     const changed = structuredClone(model)
     changed.view.versions = { ...changed.view.versions, package: '99.0.0' }
     await dom.redraw(changed)
     await dom.settle()
     assert.ok(dom.node('versions').textContent.includes('99.0.0'))
     assert.ok(dom.node('board').textWrites > boardWrites, 'a real change redraws the board')
-    assert.equal(rowAgent(dom, 'codex').getAttribute('aria-pressed'), 'true')
+    assert.equal(dom.node('search').value, 'codex')
+    assert.ok(!shownWords(dom.node('needs')).includes('Short or detailed?'))
     assert.equal(dom.boxes()[0]?.value, 'Keep this draft across refresh')
     assert.equal(dom.node('board').querySelectorAll('[data-k]').find(one => one.getAttribute('data-k') === row.getAttribute('data-k'))?.querySelector('button').getAttribute('aria-expanded'), expanded)
   } finally { await board.close() }
 })
 
-test('the sidebar and the theme button keep working while the board is unreachable', async () => {
+test('the search and the theme keep working while the board is unreachable', async () => {
   const html = redesignPage()
   const model = redesignModel()
   let isOffline = false
@@ -16176,14 +16768,11 @@ test('the sidebar and the theme button keep working while the board is unreachab
   await dom.redraw(model)
   await dom.settle()
   assert.ok(dom.node('offline').textContent.includes("Can't reach the board"))
-  // Every agent and project button works on what is already drawn, and none sends anything.
-  const buttons = [...dom.node('side-agents').querySelectorAll('button'), ...dom.node('side-projects').querySelectorAll('button')]
-  assert.ok(buttons.length >= 3)
-  for (const node of buttons) assert.ok(!node.disabled && node.getAttribute('data-local') !== null, node.getAttribute('id') ?? node.getAttribute('data-agent') ?? node.getAttribute('data-project'))
-  sideProject(dom, 'Beta').click()
+  // The search works on what is already drawn.
+  await seek(dom, 'Beta')
   assert.ok(shownWords(dom.node('needs')).includes('Beta question'))
   assert.ok(!shownWords(dom.node('needs')).includes('Alpha question'))
-  assert.equal(dom.requests.length, 0)
+  assert.equal(dom.requests.length, 0, 'and sends nothing')
   const theme = themeDom(html)
   theme.pick('dark')
   assert.equal(theme.attributes['data-theme'], 'dark')
@@ -16199,7 +16788,7 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(primary.includes('var(--act)') && primary.includes('var(--on-act)'), primary)
   // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, a progress-bar cell for a step that waits on the person (#1085),
   // and on the first line the dot beside the Needs you count and the stale pill that asks for a refresh (#1023).
-  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting'].sort())
+  assert.deepEqual(using('waiting'), ['#needs .sec-head h2:not([data-needs-count="0"])+.count', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.s-waiting,.k-confirm,.k-choose,.n-waiting'].sort())
   // The blue accent is on the live page only when the person picks the Blue progress-bar style (#1085), and on its swatch in the look menu.
   assert.deepEqual(using('accent'), ['[data-bar="blue"] .pbar .c-x,[data-bar="blue"] .pbar .c-c,[data-bar="blue"] .pbar.cont b,[data-bar="blue"] .pbar.cont u.c-c,[data-sw="blue"] .sw .c-x,[data-sw="blue"] .sw .c-c'], 'the blue accent is only the Blue bar style')
   // The question card's send arrow is an action, so it is ink on the page colour, like a primary button (#1107).
@@ -16209,8 +16798,8 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(html.includes('--alive:var(--done)'))
   // A progress-bar cell for a step that runs (CI, handed over) is alive too (#1085). Rows and the Needs you and
   // In progress views carry the status marks instead, each in its own colour (#2270).
-  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running'].sort())
-  for (const selector of ['#offline', '.t-alert', '.badge.bad', '.s-blocked']) assert.ok(using('alert').includes(selector), selector)
+  assert.deepEqual(using('alive'), ['.pbar .c-r', '.pbar.cont u.c-r', '.s-running'])
+  for (const selector of ['#offline', '.t-alert', '.s-blocked']) assert.ok(using('alert').includes(selector), selector)
   assert.ok(rules.some(([selector, body]) => selector.includes('.s-done') && body.includes('var(--muted)')))
 })
 
@@ -16220,7 +16809,6 @@ test('buttons keep desktop size in a narrow window with a mouse', async () => {
   const touch = mediaBlocks(html, '(pointer:coarse)').join('\n')
   assert.match(touch, /\.answers button[^{]*\{[^}]*min-height:48px/)
   assert.match(touch, /\.icon-btn\{[^}]*(?:width|min-height):44px/)
-  assert.match(touch, /\.s-item[^{]*\{[^}]*min-height:44px|\.s-item\{min-height:44px/)
   for (const query of ['(max-width:640px)', '(max-width:600px)', '(max-width:559px)', '(min-width:560px)', '(min-width:800px)']) {
     // (The rail's icons are 44px for everyone, so the rail rules are left out of the check.)
     for (const block of mediaBlocks(html, query)) assert.doesNotMatch(block.split('\n').filter(line => !line.includes('[data-rail="1"]')).join('\n'), /min-height:(?:44|48)px|height:44px/, `${query} sets no touch target size`)
@@ -16287,231 +16875,6 @@ test('a row whose title is its current step shows the step once', async () => {
   const metaOf = title => pressWalk(rows.find(row => pressWalk(row).some(one => one.className === 'r-title' && one.textContent === title))).filter(one => one.className === 'r-meta').flatMap(pressWalk).map(one => one.textContent ?? '').join(' ')
   assert.doesNotMatch(metaOf('Run tests'), /Run tests/)
   assert.match(metaOf('Build the page'), /Run tests/)
-})
-
-test('the sidebar folds to a rail at the docked width', async () => {
-  const html = await sourcePage()
-  const { board, model } = await groupedPage()
-  try {
-    const storage = new Map()
-    const dom = await pageDom(html, model, { width: 1280, storage })
-    const shell = dom.node('shell')
-    const toggle = dom.node('side-toggle')
-    const foot = dom.node('pfoot')
-    // Wide: the full sidebar, with the footer at its foot.
-    assert.equal(shell.getAttribute('data-rail'), '')
-    assert.equal(toggle.getAttribute('aria-expanded'), 'true')
-    assert.equal(toggle.getAttribute('aria-label'), EN.pgSideFold)
-    assert.equal(foot.parentNode, dom.node('side-foot'))
-    // Docked (560 to 799px): a rail of icons, the footer under the work; the toggle offers to expand.
-    dom.resize(700)
-    assert.equal(shell.getAttribute('data-rail'), '1')
-    assert.equal(toggle.getAttribute('aria-expanded'), 'false')
-    assert.equal(toggle.getAttribute('aria-label'), EN.pgSideOpen)
-    assert.equal(foot.parentNode, dom.node('main'))
-    // The icons keep their names for a pointer and a screen reader.
-    assert.ok(sideAgent(dom, 'codex').getAttribute('title').startsWith(EN.agentNames.codex))
-    // Pressing the toggle unfolds it at that width and remembers it; again folds it.
-    toggle.click()
-    assert.equal(shell.getAttribute('data-rail'), '')
-    assert.equal(storage.get('agent-board.side'), 'full')
-    assert.equal(foot.parentNode, dom.node('side-foot'))
-    toggle.click()
-    assert.equal(shell.getAttribute('data-rail'), '1')
-    assert.equal(storage.get('agent-board.side'), 'rail')
-    // Under 560px there is no sidebar: the icon row and the footer under the work.
-    dom.resize(400)
-    assert.equal(shell.getAttribute('data-rail'), '')
-    assert.equal(foot.parentNode, dom.node('main'))
-    // A saved fold is used on the next visit, at any width from 560px.
-    const next = await pageDom(html, model, { width: 1280, storage })
-    assert.equal(next.node('shell').getAttribute('data-rail'), '1')
-    // The rail is a narrow column; the grid follows the fold.
-    assert.ok(html.includes('.shell[data-rail="1"]{grid-template-columns:64px minmax(0,1fr)}'))
-    assert.ok(html.includes('grid-template-columns:232px minmax(0,1fr)'))
-  } finally { await board.close() }
-})
-
-test('under 560 px the sidebar opens as a drawer from the button at the top left', async () => {
-  const { board, model, html } = await groupedPage()
-  try {
-    // The button sits at the top left of the header, before the heading, labelled with the sidebar's own words, and says whether the drawer is open.
-    assert.match(html, /<button[^>]*id="drawer-btn"[^>]*aria-expanded="false"[^>]*aria-controls="side"/)
-    const topbar = html.slice(html.indexOf('<header class="head"'), html.indexOf('</header>'))
-    assert.ok(topbar.indexOf('id="drawer-btn"') < topbar.indexOf('class="brand"'), 'the button is at the top left, before the heading')
-    assert.ok(topbar.includes(EN.sideTitle), 'the button is labelled with the sidebar title')
-    // The drawer is the same aside the wide page shows, with a backdrop behind it and a Close button at its top.
-    assert.ok(html.includes('<aside class="side" id="side"'), 'the drawer is the sidebar itself')
-    assert.ok(html.includes('id="drawer-backdrop"'), 'there is a backdrop')
-    assert.ok(html.includes('id="drawer-close"'), 'there is a Close button')
-    // Reduced motion removes transitions so the drawer opens and closes immediately.
-    const reduced = mediaBlocks(html, '(prefers-reduced-motion:reduce)').join('\n')
-    assert.ok(reduced.includes('transition:none!important'), 'reduced motion disables transitions')
-    const dom = await pageDom(html, model, { width: 400 })
-    const shell = dom.node('shell')
-    const btn = dom.node('drawer-btn')
-    const side = dom.node('side')
-    // Shut at first: the sidebar is off screen and out of the tab order, the footer under the work.
-    assert.equal(shell.getAttribute('data-drawer'), '')
-    assert.equal(btn.getAttribute('aria-expanded'), 'false')
-    assert.equal(side.inert, true)
-    assert.equal(dom.node('pfoot').parentNode, dom.node('main'))
-    // The button opens it: focus moves inside, and the footer moves to the foot of the drawer.
-    btn.click()
-    assert.equal(shell.getAttribute('data-drawer'), '1')
-    assert.equal(btn.getAttribute('aria-expanded'), 'true')
-    assert.equal(side.inert, false)
-    assert.equal(dom.active(), dom.node('drawer-close'))
-    assert.equal(dom.node('pfoot').parentNode, dom.node('side-foot'))
-    // The drawer shows the same agents and projects as the wide sidebar.
-    assert.equal(shownCount(dom, 'jump-needs'), String(model.view.needs.n))
-    assert.deepEqual(dom.node('side-agents').querySelectorAll('[data-agent]').map(node => node.getAttribute('data-agent')), ['codex', 'gemini', 'cursor'])
-    assert.deepEqual(dom.node('side-projects').querySelectorAll('[data-project]').map(node => node.getAttribute('data-project')), ['client-repo', 'deep-project', 'docs-repo', 'shared-repo'])
-    // The button again shuts it, and focus goes back to the button.
-    btn.click()
-    assert.equal(shell.getAttribute('data-drawer'), '')
-    assert.equal(btn.getAttribute('aria-expanded'), 'false')
-    assert.equal(side.inert, true)
-    assert.equal(dom.active(), btn)
-    assert.equal(dom.node('pfoot').parentNode, dom.node('main'))
-  } finally { await board.close() }
-})
-
-test('a pick in the drawer filters the board and closes the drawer', async () => {
-  const { board, model, html } = await groupedPage()
-  try {
-    // An agent pick applies and closes the drawer, focus goes back to the button, and the chips on the page show it.
-    const agents = await pageDom(html, model, { width: 400 })
-    agents.node('drawer-btn').click()
-    sideAgent(agents, 'codex').click()
-    assert.equal(sideAgent(agents, 'codex').getAttribute('aria-pressed'), 'true')
-    assert.equal(rowAgent(agents, 'codex').getAttribute('aria-pressed'), 'true')
-    assert.equal(agents.node('shell').getAttribute('data-drawer'), '')
-    assert.equal(agents.active(), agents.node('drawer-btn'))
-    // A project pick does the same.
-    const projects = await pageDom(html, model, { width: 400 })
-    projects.node('drawer-btn').click()
-    const docs = projects.node('side-projects').querySelectorAll('[data-project]').find(node => node.getAttribute('data-project') === 'docs-repo')
-    docs.click()
-    assert.equal(docs.getAttribute('aria-pressed'), 'true')
-    assert.equal(projects.node('shell').getAttribute('data-drawer'), '')
-    assert.equal(projects.active(), projects.node('drawer-btn'))
-  } finally { await board.close() }
-})
-
-test('Esc and the backdrop close the drawer and focus goes back to its button', async () => {
-  const { board, model, html } = await groupedPage()
-  try {
-    const dom = await pageDom(html, model, { width: 400 })
-    const shell = dom.node('shell')
-    const btn = dom.node('drawer-btn')
-    // Esc closes it and focus goes back to the button.
-    btn.click()
-    assert.equal(shell.getAttribute('data-drawer'), '1')
-    dom.key({ key: 'Escape' })
-    assert.equal(shell.getAttribute('data-drawer'), '')
-    assert.equal(dom.active(), btn)
-    // The backdrop does the same.
-    btn.click()
-    dom.node('drawer-backdrop').click()
-    assert.equal(shell.getAttribute('data-drawer'), '')
-    assert.equal(dom.active(), btn)
-    // The Close button does the same.
-    btn.click()
-    dom.node('drawer-close').click()
-    assert.equal(shell.getAttribute('data-drawer'), '')
-    assert.equal(dom.active(), btn)
-    // Tab stays inside: from the last control it wraps to the first, and back again; #side-search neither wraps nor traps Tab.
-    btn.click()
-    assert.equal(dom.active(), dom.node('drawer-close'))
-    const search = dom.node('side-search')
-    assert.ok(search)
-    search.focus()
-    let searchTabPrevented = false
-    dom.key({ key: 'Tab', preventDefault: () => { searchTabPrevented = true } })
-    assert.equal(searchTabPrevented, false)
-    assert.equal(dom.active(), search)
-    let searchShiftPrevented = false
-    dom.key({ key: 'Tab', shiftKey: true, preventDefault: () => { searchShiftPrevented = true } })
-    assert.equal(searchShiftPrevented, false)
-    assert.equal(dom.active(), search)
-    const last = dom.node('side-projects').querySelectorAll('[data-project]').at(-1)
-    last.focus()
-    dom.key({ key: 'Tab' })
-    assert.equal(dom.active(), dom.node('drawer-close'))
-    dom.key({ key: 'Tab', shiftKey: true })
-    assert.equal(dom.active(), last)
-    // Settings opened from inside the drawer owns Tab and Esc until it closes; the drawer stays open behind it.
-    dom.node('settings-toggle').click()
-    assert.equal(dom.node('settings').hidden, false)
-    assert.equal(shell.getAttribute('data-drawer'), '1')
-    assert.equal(dom.active(), dom.node('settings-close'))
-    let prevented = false
-    dom.key({ key: 'Tab', preventDefault: () => { prevented = true } })
-    assert.equal(prevented, false, 'Tab advances inside Settings instead of wrapping the inert drawer')
-    dom.key({ key: 'Escape', preventDefault() {} })
-    assert.equal(dom.node('settings').hidden, true)
-    assert.equal(shell.getAttribute('data-drawer'), '1')
-    assert.equal(dom.active(), dom.node('settings-toggle'))
-    dom.key({ key: 'Escape' })
-    assert.equal(shell.getAttribute('data-drawer'), '')
-    assert.equal(dom.active(), btn)
-    // Closing the board from inside the drawer clears the drawer, backdrop state and scroll lock.
-    const closer = await pageDom(html, model, { width: 400, post: () => ({ ok: true, json: async () => ({ ok: true }) }) })
-    closer.node('drawer-btn').click()
-    assert.equal(closer.node('shell').getAttribute('data-drawer'), '1')
-    assert.equal(closer.body.style.overflow, 'hidden')
-    closer.node('close').click()
-    await closer.settle()
-    assert.equal(closer.node('shell').getAttribute('data-drawer'), '')
-    assert.equal(closer.body.style.overflow, '')
-    assert.equal(closer.node('side').hidden, true)
-    // A newer page taking over clears an open drawer too.
-    let isMoved = false
-    const moved = await pageDom(html, model, { width: 400, currentBoard: () => isMoved ? { moved: true } : {} })
-    moved.node('drawer-btn').click()
-    assert.equal(moved.node('shell').getAttribute('data-drawer'), '1')
-    assert.equal(moved.body.style.overflow, 'hidden')
-    isMoved = true
-    await moved.redraw(model)
-    await moved.settle()
-    assert.equal(moved.node('shell').getAttribute('data-drawer'), '')
-    assert.equal(moved.body.style.overflow, '')
-    assert.equal(moved.node('side').hidden, true)
-  } finally { await board.close() }
-})
-
-test('from 560 px up the sidebar shows as before and there is no drawer button', async () => {
-  const html = await sourcePage()
-  const { board, model } = await groupedPage()
-  try {
-    // From 560px the sidebar shows (a rail of icons first, 232px from 800px) and the header, with its drawer button, gives way.
-    const wide = mediaBlocks(html, '(min-width:560px)').join('\n')
-    assert.ok(wide.includes('.side{display:flex'), 'the sidebar shows from 560px')
-    assert.ok(wide.includes('.head,.agents-in{display:none}'), 'the header and its drawer button give way to the sidebar')
-    // The drawer rules live below 560px only, hiding the offscreen sidebar from screen readers and pointer clicks when shut.
-    const narrow = mediaBlocks(html, '(max-width:559px)').join('\n')
-    assert.ok(narrow.includes('.shell[data-drawer="1"] .side{transform:none'), 'the drawer slides in below 560px')
-    assert.ok(narrow.includes('visibility:hidden'), 'the shut drawer stays hidden from screen readers and visible queries')
-    assert.ok(narrow.includes('.drawer-backdrop'), 'the backdrop is a narrow-window rule')
-    // At 560px and at 1280px the drawer never opens: the button does nothing and the sidebar stays live.
-    for (const width of [560, 1280]) {
-      const dom = await pageDom(html, model, { width })
-      const shell = dom.node('shell')
-      dom.node('drawer-btn').click()
-      assert.equal(shell.getAttribute('data-drawer'), '', `no drawer at ${width}px`)
-      assert.equal(dom.node('drawer-btn').getAttribute('aria-expanded'), 'false', `the button stays shut at ${width}px`)
-      assert.equal(dom.node('side').inert, false, `the sidebar stays live at ${width}px`)
-    }
-    // A resize from narrow to wide shuts a drawer left open.
-    const dom = await pageDom(html, model, { width: 400 })
-    dom.node('drawer-btn').click()
-    assert.equal(dom.node('shell').getAttribute('data-drawer'), '1')
-    dom.resize(700)
-    assert.equal(dom.node('shell').getAttribute('data-drawer'), '')
-    assert.equal(dom.node('side').inert, false)
-    assert.equal(dom.node('pfoot').parentNode, dom.node('main'))
-  } finally { await board.close() }
 })
 
 test('the footer links to the project', async () => {
@@ -17172,12 +17535,11 @@ test('the page of a grouped board draws each question once, copies an answer and
     assert.ok(rowsOf(lanModel).every(row => !('sessionId' in row)))
     const lanDom = await pageDom(runtime.servePage(EN, 'synthetic', true), lanModel)
     assert.ok(!lanDom.node('board').textContent.includes('Copy resume command'))
-    assert.ok(lanDom.node('agent-note').textContent.includes("Codex's progress file could not be read"))
+    assert.ok(lanDom.node('agent-note').textContent.includes("A report from Codex was cut off while it was being saved"))
 
     for (const words of [EN, ZH_TW, ZH_CN]) {
       const empty = runtime.serveModel(runtime.buildView([], [], null, groupedNow, 0, {}, words), [], words, new Set(), false, undefined, false, { ...options, unreadable: [] })
       const fresh = await pageDom(runtime.servePage(words, 'synthetic', false), empty)
-      assert.equal(fresh.node('chips').childNodes.length, 0)
       assert.ok(fresh.node('board').textContent.includes(words.pgStartSession))
       // With nothing connected and no AI found the empty board names no agent and tells how to start.
       assert.ok(fresh.node('board').textContent.includes(words.pgNoAgents))
@@ -17317,7 +17679,7 @@ test('the first screen of the synthetic big board shows nothing from the never-s
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, { now: bigBoardNow, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: view.unreadable ?? [] })
   const html = runtime.servePage(EN, 'synthetic', false, 0, true)
   const dom = await pageDom(html, model)
-  assert.deepEqual(neverShown(['board', 'chips', 'agent-note', 'versions'].map(id => firstScreenText(dom.node(id))).join('\n')), [])
+  assert.deepEqual(neverShown(['board', 'agent-note', 'versions'].map(id => firstScreenText(dom.node(id))).join('\n')), [])
   // Working now draws the tasks with activity in the last half hour, Stopped starts open, and every other shelf is closed.
   const working = pressWalk(dom.node('working-now')).filter(node => node.tag === 'li' && node.getAttribute('data-k') !== null)
   assert.ok(working.length >= 20)
@@ -17341,10 +17703,10 @@ test('an agent whose block was cut off is named unreadable in the board view, th
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, options)
   assert.deepEqual(model.view.agents.filter(agent => agent.isUnreadable).map(agent => agent.agent), ['codex'])
   const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model)
-  assert.ok(dom.node('agent-note').textContent.includes("Codex's progress file could not be read"), dom.node('agent-note').textContent)
+  assert.ok(dom.node('agent-note').textContent.includes("A report from Codex was cut off while it was being saved"), dom.node('agent-note').textContent)
 })
 
-test('an agent cut off before its first task still shows a warning on its icon and under the icon row', async () => {
+test('an agent cut off before its first task still shows a warning under the top bar', async () => {
   const runtime = await sourceBoard()
   const source = groupedBlock('49920001', 'codex', 'working', 'complete-project', 'Keep the complete task', ['- [~] Continue']) + '\n' +
     groupedBlock('49920002', 'CURSOR', 'working', 'cut-project', '', []).split('\n').slice(0, 2).join('\n')
@@ -17362,17 +17724,7 @@ test('an agent cut off before its first task still shows a warning on its icon a
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, options)
   assert.deepEqual(model.view.agents.filter(agent => agent.isUnreadable).map(agent => agent.agent), ['cursor'])
   const dom = await pageDom(runtime.servePage(EN, 'synthetic', false), model)
-  assert.ok(dom.node('agent-note').textContent.includes("Cursor's progress file could not be read"), dom.node('agent-note').textContent)
-  // The agent's icon carries the warning badge; the codex icon, which reads fine, does not.
-  const chipOf = id => dom.node('chips').childNodes.find(node => node.getAttribute('data-agent') === id)
-  const cursor = chipOf('cursor')
-  assert.ok(cursor.getAttribute('aria-label').startsWith('Cursor'), cursor.getAttribute('aria-label'))
-  assert.ok(cursor.childNodes.some(node => node.className === 'badge bad' && node.textContent === '!'), cursor.textContent)
-  assert.ok(!chipOf('codex').childNodes.some(node => node.className?.startsWith('badge')))
-  cursor.click()
-  assert.equal(cursor.getAttribute('aria-pressed'), 'true')
-  assert.ok(dom.node('agent-note').textContent.includes("Cursor's progress file could not be read"))
-
+  assert.ok(dom.node('agent-note').textContent.includes("A report from Cursor was cut off while it was being saved"), dom.node('agent-note').textContent)
   const defensive = new Set([...frozen, runtime.questionScope('another-project', 'cursor', '49920003'), runtime.questionScope('claude-project', '', '49920004'), 'invalid', '{}', '["short","cursor"]', '["project","cursor",1]', '["project","cursor","extra","field"]'])
   assert.deepEqual(runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], {}, undefined, undefined, [], defensive).unreadable, ['cursor', 'claude'])
   assert.equal('unreadable' in runtime.buildView([], [], null, groupedNow, 0, {}, EN, [], {}, undefined, undefined, [], new Set(['invalid', '{}'])), false)
@@ -17477,6 +17829,7 @@ const cutNotesPage = async () => {
   const asked = async request => {
     const how = answers.shift() ?? 'board'
     if (how === 'refuse') return { ok: false, json: async () => ({}) }
+    if (how === 'signed out') return { ok: false, status: 403, json: async () => ({}) }
     if (how === 'lose') throw new Error('Synthetic lost connection')
     const answer = await board.call('GET', request.path)
     if (how !== 'board') await how
@@ -17533,7 +17886,7 @@ test('a search finds a word past the line the list sends of a task\'s notes (#21
   const { board, dom, items } = await cutNotesPage()
   try {
     assert.ok(shownWords(dom.node('board')).includes('Other synthetic work'))
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
@@ -17547,7 +17900,7 @@ test('a search\'s notes that load under a held press draw the board only once th
   const { board, dom, items } = await cutNotesPage()
   try {
     dom.pointer('pointerdown', { pointerId: 1 })
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
@@ -17593,10 +17946,10 @@ test('a second box of the same notes, drawn before the first one loaded them, op
 test('a search whose notes are refused, or whose connection is lost, says so under the search box, and its press asks again (#2143)', async () => {
   const { board, dom, answers, items } = await cutNotesPage()
   try {
-    const retry = dom.node('side-search-retry')
+    const retry = dom.node('search-retry')
     assert.equal(retry.hidden, true)
     answers.push('refuse')
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
@@ -17622,7 +17975,7 @@ test('a search does not say nothing matches while the whole notes it reads are o
   try {
     let answer
     answers.push(new Promise(done => { answer = done }))
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     // Not settle: it waits for the held notes request.
@@ -17639,15 +17992,14 @@ test('a search whose notes failed says nothing matches once they have failed, an
   const { board, dom, answers } = await cutNotesPage()
   try {
     answers.push('refuse')
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
-    const retry = dom.node('side-search-retry')
+    const retry = dom.node('search-retry')
     assert.equal(retry.hidden, false, 'the failed notes say so under the search')
     assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'and the search no longer waits for them')
-    dom.node('filter-clear').click()
-    await dom.settle()
+    await seek(dom, '')
     assert.equal(retry.hidden, true, 'clearing the search takes the line about its notes away')
   } finally { await board.close() }
 })
@@ -17656,14 +18008,14 @@ test('a search whose notes failed does not say nothing matches while its retry l
   const { board, dom, answers, items } = await cutNotesPage()
   try {
     answers.push('refuse')
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
     assert.ok(shownWords(dom.node('board')).includes(EN.pgSearchEmpty('quokka')), 'the failed notes leave nothing that matches')
     let answer
     answers.push(new Promise(done => { answer = done }))
-    dom.node('side-search-retry').events.click()
+    dom.node('search-retry').events.click()
     // Not settle: it waits for the held notes request.
     for (let n = 0; n < 5; n++) await dom.flush()
     assert.equal(items().length, 2, 'the retry asks for the notes again')
@@ -17712,7 +18064,7 @@ test('notes that changed under one item while another with the same notes waits 
     assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
     const boxes = boxesOf(rows[0].contextLine)
     assert.equal(boxes.length, 2)
-    const first = boxes.find(box => String(box.getAttribute?.('data-k') ?? '').includes('First twin')) ?? boxes[0]
+    const [first] = boxes
     const second = boxes.find(box => box !== first)
     // The first twin's notes change before the page hears of it; its request is held while the second box opens.
     writeFileSync(board.path, blocks(changed))
@@ -17736,31 +18088,44 @@ test('notes that changed under one item while another with the same notes waits 
   } finally { await board.close() }
 })
 
+// Hand-kept tasks go by their title, so the key of a removed one names its twin; an AI's task goes by its session (#1418).
 test('a card opened after its task left, whose key now names a twin, does not show the twin\'s notes (#2143)', async () => {
   const first = `${'Background for the first synthetic twin '.repeat(8).trim()} walrus-index`
   const second = `${'Background for the second synthetic twin '.repeat(8).trim()} heron-index`
-  const one = groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan'])
-  const two = groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan'])
-  const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
-  try {
-    const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
-    assert.equal(rows.length, 2)
-    const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
-    assert.notEqual(gone.key, rows.find(row => row !== gone).key)
-    // The first task leaves the file; its key now names the twin before the page redraws.
-    writeFileSync(board.path, two)
-    // The server now answers the old key with the twin's notes.
-    const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
-    assert.equal(answer.status, 200, answer.body.slice(0, 200))
-    assert.equal(answer.json().item.context, second)
-    const boardsBefore = asked('/api/board').length
-    const [box] = boxesOf(gone.contextLine)
-    openBox(box)
-    await dom.settle()
-    assert.notEqual(wholeOf(box), second)
-    assert.equal(asked('/api/item').length, 1)
-    assert.ok(asked('/api/board').length > boardsBefore)
-  } finally { await board.close() }
+  const byHand = (notes, step) => `## clip-repo\n### Same title\n> Context: ${notes}\n- [~] ${step}`
+  for (const [one, two, isSameKey] of [
+    [byHand(first, 'Read the synthetic plan'), byHand(second, 'Read the other plan'), true],
+    [groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan']),
+      groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan']), false],
+  ]) {
+    const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
+    try {
+      const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
+      assert.equal(rows.length, 2)
+      const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
+      assert.notEqual(gone.key, rows.find(row => row !== gone).key)
+      if (isSameKey) {
+        // Hand-kept work is folded under Other work.
+        pressWalk(dom.node('board')).find(node => node.getAttribute?.('data-shelf') === 'others').click()
+        await dom.settle()
+      }
+      // The first task leaves the file before the page redraws. A hand-kept one's key now names the twin, and the server
+      // answers it with the twin's notes; an AI's names no task.
+      writeFileSync(board.path, two)
+      const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
+      assert.equal(answer.status, isSameKey ? 200 : 404, answer.body.slice(0, 200))
+      if (isSameKey) assert.equal(answer.json().item.context, second)
+      const boardsBefore = asked('/api/board').length
+      const [box] = boxesOf(gone.contextLine)
+      openBox(box)
+      await dom.settle()
+      assert.notEqual(wholeOf(box), second)
+      assert.equal(asked('/api/item').length, 1)
+      // The box keeps its own line with a press that asks again; the twin's notes also have the board read again at once.
+      assert.equal(box.childNodes.find(child => child.tag === 'button')?.hidden, false)
+      if (isSameKey) assert.ok(asked('/api/board').length > boardsBefore)
+    } finally { await board.close() }
+  }
 })
 
 test('a notes request that does not answer says the notes are loading, then offers a press that asks again (#2143)', async () => {
@@ -17812,8 +18177,8 @@ test('a search whose notes do not answer times out to the retry under the search
     let release
     answers.push(new Promise(done => { release = done }))
     const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
-    const retry = dom.node('side-search-retry')
-    const search = dom.node('side-search')
+    const retry = dom.node('search-retry')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await turns()
@@ -17837,6 +18202,23 @@ test('a search whose notes do not answer times out to the retry under the search
   } finally { await board.close() }
 })
 
+test('a page that is signed out while a search loads its notes offers no press to search again (#2722)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    answers.push('signed out')
+    const search = dom.node('search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    assert.equal(dom.node('search-wrap').hidden, true, 'the page has stopped')
+    // The time limit of the load that never ended runs out after that.
+    dom.timeNotes()
+    await dom.settle()
+    assert.equal(dom.node('search-retry').hidden, true)
+  } finally { await board.close() }
+})
+
 test('notes the person opened are searched at once, with no second request (#2143)', async () => {
   const { board, dom, clipOf, items } = await cutNotesPage()
   try {
@@ -17845,7 +18227,7 @@ test('notes the person opened are searched at once, with no second request (#214
     clip.events.toggle()
     await dom.settle()
     assert.equal(items().length, 1)
-    const search = dom.node('side-search')
+    const search = dom.node('search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
@@ -18400,6 +18782,10 @@ test('Settings notifications start off, ask permission once, notify each new wai
   dom.node('settings-notify').click()
   await dom.flush()
   assert.equal(prompts, 1)
+  assert.equal(notices.length, 0, 'the question on the page at that moment is not new')
+  await dom.redraw({ ...model, asks: [] })
+  model.asks = [{ ...model.asks[0], key: 'settings-ask-again', questionId: 'settings-question-again' }]
+  await dom.redraw(model)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].title, 'Review this change?')
   assert.equal(notices[0].options.body, 'Codex')
@@ -18418,6 +18804,177 @@ test('Settings notifications start off, ask permission once, notify each new wai
   assert.equal(notices.length, 2)
   reloaded.node('settings-notify').click()
   assert.equal(storage.get('agent-board.notifications'), 'off')
+})
+
+// A page whose notices are on, with these questions waiting when the switch was pressed.
+const noticePage = async (asks, options = {}) => {
+  const notices = [], bodies = []
+  class Notification {
+    static permission = 'default'
+    static async requestPermission() { this.permission = 'granted'; return 'granted' }
+    constructor(title, { body }) {
+      if (options.isRefused?.()) throw new TypeError('Illegal constructor')
+      notices.push(title)
+      bodies.push(body)
+    }
+    close() {}
+  }
+  const model = redesignModel()
+  const questions = list => ({ ...model, asks: list.map(one => ({ ...model.asks[0], agent: 'codex', isSending: false, key: `ask:${one.questionId}`, ...one })) })
+  const storage = new Map()
+  const open = async list => pageDom(await sourcePage(), questions(list), { storage, notification: Notification, ...options })
+  let dom = await open(asks)
+  dom.node('settings-notify').click()
+  await dom.flush()
+  assert.equal(dom.node('settings-notify').getAttribute('aria-checked'), 'true')
+  return { notices, bodies, show: list => dom.redraw(questions(list)), hide: () => dom.hideTab(), reload: async list => { dom = await open(list) } }
+}
+
+test('turning notifications on gives no notice for the questions already waiting, and one for each that comes after (#1014)', async () => {
+  const waiting = Array.from({ length: 12 }, (_, i) => ({ questionId: `waiting-${i}`, session: `s${i}`, text: `Question ${i}?` }))
+  const { notices, show, reload } = await noticePage(waiting)
+  assert.deepEqual(notices, [])
+  await reload(waiting)
+  assert.deepEqual(notices, [], 'a reloaded page remembers them')
+  const later = [{ questionId: 'later-1', session: 's1', text: 'Merge it?' }, { questionId: 'later-2', session: 's2', text: 'Publish it?' }]
+  await show([...waiting, later[0]])
+  assert.deepEqual(notices, ['Merge it?'])
+  await show([...waiting, ...later])
+  assert.deepEqual(notices, ['Merge it?', 'Publish it?'])
+})
+
+test('a question that comes while the person looks at the board gives no notice, then or later (#1014)', async () => {
+  let isLookedAt = false
+  const { notices, show, hide } = await noticePage([], { isLookedAt: () => isLookedAt })
+  const seen = { questionId: 'seen', session: 's1', text: 'Merge it?' }
+  isLookedAt = true
+  await show([seen])
+  isLookedAt = false
+  await show([seen])
+  assert.deepEqual(notices, [])
+  const missed = { questionId: 'missed', session: 's2', text: 'Publish it?' }
+  await show([seen, missed])
+  assert.deepEqual(notices, ['Publish it?'])
+  // A hidden tab is not looked at, whatever the browser says about its window.
+  isLookedAt = true
+  hide()
+  await show([seen, missed, { questionId: 'hidden', session: 's3', text: 'Tag it?' }])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a question that gets a new id while it waits is notified once, and again when it is asked again later (#1014)', async () => {
+  const { notices, show } = await noticePage([])
+  const asked = { questionId: 'question:reported:1', session: 'c3df31c1', text: 'Publish the gateway?' }
+  await show([asked])
+  // The end of a Codex turn gives the question it closes with a new id; the session and the words stay.
+  const closing = { ...asked, questionId: 'question:closing:2' }
+  await show([closing])
+  await show([closing])
+  assert.deepEqual(notices, ['Publish the gateway?'])
+  // The same words from another session are another question.
+  const other = { ...asked, questionId: 'question:other:1', session: 'a1b2c3d4' }
+  await show([closing, other])
+  assert.equal(notices.length, 2)
+  // Answered, and asked again after that.
+  await show([other])
+  await show([other, { ...asked, questionId: 'question:again:1' }])
+  assert.equal(notices.length, 3)
+})
+
+test('a request that waits for approval gives one notice, with the AI and its task but not the command (#1014)', async () => {
+  const request = (id, fields) => ({ id, agent: 'claude', session: id, title: 'Move the store', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'asking', canPress: false, canMessage: false, ...fields })
+  let cards = [request('waited')], isLookedAt = false, isRefused = false
+  const { notices, bodies, show, hide } = await noticePage([], { currentBoard: () => ({ approvals: { cards } }), isLookedAt: () => isLookedAt, isRefused: () => isRefused })
+  const after = async next => { cards = next; await show([]); return notices.length }
+  assert.equal(await after([request('waited')]), 0, 'it waited when the switch was turned on')
+  assert.equal(await after([request('new')]), 1)
+  assert.deepEqual([notices, bodies], [[EN.approvalHead], ['Claude Code · Move the store']])
+  assert.equal(await after([request('new', { state: 'shown', canPress: true })]), 1, 'told of once')
+  assert.equal(await after([request('new', { state: 'window', note: EN.approvalAskedInWindow })]), 1, 'told of once, also when its time here is over')
+  isLookedAt = true
+  assert.equal(await after([request('seen')]), 1, 'the person looks at the board')
+  isLookedAt = false
+  assert.equal(await after([request('seen')]), 1)
+  isRefused = true
+  assert.equal(await after([request('refused')]), 1)
+  isRefused = false
+  assert.equal(await after([request('refused')]), 2, 'the browser refused it once')
+  assert.equal(await after([request('unnamed', { title: 'Claude Code' })]), 3)
+  assert.equal(bodies.at(-1), 'Claude Code')
+  hide()
+  assert.equal(await after([request('window', { state: 'window', note: EN.approvalAskedInWindow })]), 4, 'no page is in view, so the AI asks in its own window')
+  assert.equal(bodies.at(-1), 'Claude Code · Move the store\nAsked in its window: answer it there.')
+})
+
+test('a request that Claude also lists as a question gives one notice, also after its card is gone (#1014)', async () => {
+  const resume = '47980000-0000-4000-8000-000000000000'
+  const steps = ['- [?] Claude asks to run Bash', '<!-- native=claude options=[] -->']
+  const { board, model } = await groupedPage(groupedBlock('47980000', 'claude', 'waiting', 'repo-1', 'Move the store', steps, 1, undefined, resume))
+  await board.close()
+  const step = model.asks.find(ask => ask.text === 'Claude asks to run Bash')
+  const card = session => ({ id: `for-${session}`, agent: 'claude', session, title: 'Move the store', tool: 'Bash', command: 'npm test', turn: 't1', state: 'window', note: EN.approvalAskedInWindow, canPress: false, canMessage: true })
+  const after = async (first, ...rest) => {
+    let cards = first
+    const { notices, show } = await noticePage([], { currentBoard: () => ({ approvals: { cards } }) })
+    for (const [next, asks] of rest) { cards = next; await show(asks) }
+    return notices
+  }
+  assert.deepEqual(await after([], [[card(resume)], []], [[card(resume)], [step]], [[], [step]]), [EN.approvalHead])
+  assert.deepEqual(await after([], [[], [step]]), ['Claude asks to run Bash'], 'approvals are off on the board: only the question says so')
+  assert.deepEqual(await after([], [[card('another')], []], [[card('another')], [step]]), [EN.approvalHead, 'Claude asks to run Bash'], 'the request of another session')
+  const choice = { ...step, native: { ...step.native, options: ['Now', 'Later'] } }
+  assert.deepEqual(await after([], [[card(resume)], []], [[card(resume)], [choice]]), [EN.approvalHead, 'Claude asks to run Bash'], 'a question with choices is not the request')
+})
+
+test('the same words asked by two sessions give two notices, as the board really sends them (#1014)', async () => {
+  const resumes = { claude: ['47980000-0000-4000-8000-000000000000', '47980001-0000-4000-8000-000000000001'], codex: ['codexsample0', 'codexsample1'], gemini: [] }
+  const blocks = Object.keys(resumes).flatMap((agent, kind) => [0, 1].map(i =>
+    groupedBlock(`479800${kind}${i}`, agent, 'waiting', `repo-${i}`, `${agent} ${i}`, [`- [?] Continue the ${agent} sample?`], 5 - i, undefined, resumes[agent][i])))
+  const { board, model } = await groupedPage(blocks.join('\n'))
+  await board.close()
+  for (const agent of Object.keys(resumes)) {
+    const asks = model.asks.filter(ask => ask.text === `Continue the ${agent} sample?`)
+    assert.equal(asks.length, 2, agent)
+    const { notices, show } = await noticePage([])
+    await show(asks.slice(0, 1))
+    assert.equal(notices.length, 1, agent)
+    await show(asks)
+    assert.equal(notices.length, 2, `${agent}: the second session's question`)
+  }
+  const { notices, show } = await noticePage([])
+  const nameless = questionId => ({ questionId, text: 'Continue?', session: '', sessionId: null })
+  await show([nameless('one')])
+  await show([nameless('one'), nameless('two')])
+  assert.equal(notices.length, 2, 'cards without a session are told apart by their ids')
+})
+
+test('a question with a message on its way to its session is told of once, before or after the message (#1014)', async () => {
+  const waiting = { questionId: 'waiting', session: 's1', text: 'Merge it?', isSending: true }
+  const { notices, show } = await noticePage([waiting])
+  await show([{ ...waiting, isSending: false }])
+  assert.deepEqual(notices, [], 'it waited when the switch was turned on')
+  const asked = { questionId: 'question:reported:1', session: 's2', text: 'Publish it?' }
+  await show([asked])
+  await show([{ ...asked, isSending: true }])
+  await show([{ ...asked, questionId: 'question:closing:2' }])
+  assert.deepEqual(notices, ['Publish it?'], 'a new id behind the message is not a new question')
+  const late = { questionId: 'late', session: 's3', text: 'Tag it?' }
+  await show([{ ...late, isSending: true }])
+  assert.equal(notices.length, 1, 'an answer may be on its way')
+  await show([late])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a notice the browser refuses is tried again at the next answer of the board (#1014)', async () => {
+  let isRefused = true
+  const { notices, show } = await noticePage([], { isRefused: () => isRefused })
+  const asked = { questionId: 'asked', session: 's1', text: 'Merge it?' }
+  await show([asked])
+  assert.deepEqual(notices, [])
+  isRefused = false
+  await show([asked])
+  await show([asked])
+  assert.deepEqual(notices, ['Merge it?'])
 })
 
 test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
@@ -19189,5 +19746,103 @@ test('stop says it stopped when the page exits by itself before the close reques
     fake.closeAllConnections()
     await new Promise(done => fake.close(done))
     await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+// #521: a folded question card is a short label; the person who opens it to answer reads the question as the AI asked it.
+const WHOLE_QUESTION = `May I delete D:/exports/2025-old and go back to commit 3f9c2ab71 for #123? ${'Every report that reads the folder has to be started again. '.repeat(4)}Only when nobody works on the reports before Friday.`
+const wholeQuestionBlock = groupedBlock('52100001', 'codex', 'waiting', 'alpha-demo', 'Tidy the exports', [`- [?] ${WHOLE_QUESTION}`, '<!-- options=["Delete D:/exports/2025-old","Keep both"] -->'], 3)
+const toggleOf = card => pressWalk(card).find(node => node.tag === 'button' && node.className === 'q-toggle')
+const questionOf = card => pressWalk(card).find(node => node.className === 'q')
+
+for (const width of [1000, 1600, 390]) {
+  test(`at ${width} px a question card opens to the whole question, and stays whole when the board is drawn again (#521)`, async () => {
+    const { board, model, html } = await groupedPage(wholeQuestionBlock)
+    try {
+      const dom = await pageDom(html, model, { width })
+      const card = () => dom.node('needs').querySelectorAll('[data-ref-key]')[0]
+      // Folded: no path, no commit, and no word of it cut without a sign (the style draws the two lines' ellipsis).
+      const label = questionOf(card()).textContent
+      assert.ok(!label.includes('exports/2025-old') && !label.includes('3f9c2ab71') && label.includes('#123') && label.endsWith('before Friday.'), label)
+      assert.equal(questionOf(card()).getAttribute('title'), WHOLE_QUESTION)
+      // Opened: in its place, in the panel of a wide window, in the sheet of a phone.
+      const opened = () => (width === 1000 ? questionOf(card()) : dom.node('detail-title')).textContent
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(opened(), WHOLE_QUESTION)
+      await dom.redraw({ ...model, version: 'drawn again' })
+      assert.equal(opened(), WHOLE_QUESTION)
+      if (width !== 1000) return
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(questionOf(card()).textContent, label, 'folded again, it is the short label')
+      toggleOf(card()).click()
+      assert.equal(opened(), WHOLE_QUESTION)
+      dom.active()?.blur()
+      dom.key({ key: 'Escape' })
+      assert.equal(toggleOf(card()).getAttribute('aria-expanded'), 'false')
+      assert.equal(questionOf(card()).textContent, label, 'folded with Escape, it is the short label too')
+    } finally { await board.close() }
+  })
+}
+
+test('an opened card says its task and why it is stuck as written, and so does a question kept for review (#521)', async () => {
+  const words = 'Cannot write D:/exports/2025-old at 3f9c2ab71'
+  const lines = (part, className) => pressWalk(part).filter(node => node.className === className).map(node => node.textContent)
+  const base = cardsModel()
+  const model = { ...base, asks: [{ ...base.asks[0], task: words }], older: [{ ...base.older[0], text: words }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgOthers, EN.groupOlderCount(2))
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'ask')), 'c-task'), [words])
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'retained')), 'q'), [words])
+  const { board, model: stuck, html } = await groupedPage(groupedBlock('52100002', 'codex', 'waiting', 'alpha-demo', 'Write the exports', [`- [!] Save the folder — ${words}`], 4))
+  try {
+    const page = await pageDom(html, stuck, { width: 1000 })
+    const card = page.node('needs').querySelectorAll('[data-ref-key]')[0]
+    assert.equal(questionOf(card).textContent, 'Write the exports')
+    assert.deepEqual(lines(card, 'note'), [words])
+  } finally { await board.close() }
+})
+
+test('a Done row lists the questions it asked as written (#521)', async () => {
+  const asked = 'Delete D:/exports/2025-old at 3f9c2ab71?'
+  const base = cardsModel()
+  const model = { ...base, recent: [{ key: 'finished', project: 'Demo', agent: 'codex', title: 'Finished plan', when: 'Today', questions: [asked] }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgDone)
+  const shown = pressWalk(dom.node('board')).filter(node => node.className === 'context').map(node => node.textContent)
+  assert.ok(shown.includes(asked), JSON.stringify(shown))
+})
+
+// #562: the note said the file could not be read, which was not true, and its advice did nothing for a session that is gone.
+test('the note of a cut-off report says what happened and how to clear it, and each of the two ways clears it (#562)', async () => {
+  const runtime = await sourceBoard()
+  const whole = groupedBlock('56200001', 'cursor', 'working', 'cut-project', 'Move the login page', ['- [x] Read', '- [~] Write', '- [ ] Test'])
+  const after = '\n## Other\n### By hand\n- [ ] Keep me\n'
+  const cut = whole.slice(0, whole.indexOf('- [ ] Test'))
+  const end = /<!-- \/auto session=\S+ -->/.exec(whole)[0]
+  const again = groupedBlock('56200001', 'cursor', 'working', 'cut-project', 'Move the login page', ['- [x] Read', '- [x] Write', '- [~] Test'])
+  const steps = cut.slice(cut.indexOf('###'))
+  for (const words of [EN, ZH_TW, ZH_CN]) {
+    const modelOf = source => {
+      const projects = runtime.parseProgress(source)
+      const frozen = runtime.cutOffScopes(projects, runtime.cutOffSpans(source, true))
+      const view = runtime.buildView(projects, [], null, groupedNow, 0, {}, words, [], {}, undefined, undefined, [], frozen)
+      return runtime.serveModel(view, [], words, new Set(), false, undefined, false, { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: view.unreadable ?? [] })
+    }
+    const dom = await pageDom(runtime.servePage(words, 'synthetic', false), modelOf(cut + after))
+    const note = () => dom.node('agent-note').textContent
+    assert.equal(note(), words.pgUnreadable('Cursor') + words.pgHowFix + words.pgFixAdvice)
+    for (const [way, source] of [['the agent reports again', again + steps + after], ['the end line is added by hand', cut + end + '\n' + after]]) {
+      await dom.redraw({ ...modelOf(source), version: way })
+      assert.equal(note(), '', way)
+      await dom.redraw({ ...modelOf(cut + after), version: 'cut ' + way })
+      assert.notEqual(note(), '')
+    }
+  }
+  // The advice names a part of the guide: it stands there under that name in each language.
+  for (const [words, guide] of [[EN, 'GUIDE.md'], [ZH_TW, 'GUIDE.zh-TW.md'], [ZH_CN, 'GUIDE.zh-CN.md']]) {
+    const [, name] = /["「“]([^"」”]+)["」”]/.exec(words.pgFixAdvice)
+    assert.ok(readFileSync(new URL(`../docs/${guide}`, import.meta.url), 'utf8').includes(`**${name}`), `${guide}: ${name}`)
   }
 })

@@ -447,7 +447,8 @@ test('terminal board retains unconfirmed done rows past 7 days and executes d a 
   assert.equal(view.recent.map(item => item.title).includes('Recent waiting done'), true)
   assert.deepEqual((view.doneRows ?? []).map(row => row.title).sort(), ['Eight day ended done', 'Recent waiting done'])
   assert.deepEqual(view.finished.map(item => item.title).sort(), ['Eight day ended done', 'Recent waiting done'])
-  assert.ok(model.view.all.done.some(ref => ref.key.includes('Eight day ended done')))
+  const oldKey = model.finished.find(row => row.title === 'Eight day ended done').key
+  assert.ok(model.view.all.done.some(ref => ref.key === oldKey))
   const dom = await pageDom(servePage(EN, 'synthetic'), model)
   openBoardView(dom, 'all', EN.pgDone)
   assert.ok(dom.node('board').readText.includes('Eight day ended done'))
@@ -654,6 +655,24 @@ test('a Done row of an idle Claude session with no connection has no send route 
   const [card] = doneModelWith(idleClaudeDone, { connected: false }).finished
   assert.equal(card.send, undefined)
   assert.equal(card.canSend, undefined)
+})
+
+test('a Done row that can be sent to names an earlier message that keeps Send off, with the button that ends it (#2678)', async () => {
+  const to = 'claude:c1000001'
+  const unconfirmed = doneMessage({ id: 'first', to, status: 'uncertain', error: 'DISCONNECTED', created: NOW - 60_000 })
+  const waiting = doneMessage({ id: 'second', to, status: 'queued', created: NOW - 1000 })
+  const modelWith = messages => serveModel(buildView(parseProgress(idleClaudeDone), [], null, NOW, 0, {}, EN), [], EN, new Set(), false, { connections: [claudeConnection], messages }, false, GROUP)
+  const [card] = modelWith([unconfirmed, waiting]).finished
+  assert.deepEqual([card.isSending, card.receipt.id, card.receipt.ends, card.held], [true, 'second', 'takeBack', { id: 'first', ends: 'dismiss', isMany: true }])
+  assert.equal(modelWith([waiting]).finished[0].held, undefined, 'the message it shows is no other one')
+  assert.equal(modelWith([{ ...unconfirmed, to: 'claude:c1000002' }, waiting]).finished[0].held, undefined, 'nor is one to another session')
+  const dom = await pageDom(servePage(EN, 'synthetic'), modelWith([unconfirmed, waiting]), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(dom, 'all', EN.pgDone)
+  const board = dom.node('board')
+  assert.ok(board.readText.includes(EN.serveSendHeldMany), board.readText)
+  dom.buttons(board).find(one => one.textContent === EN.messageDismiss).click()
+  await dom.flush()
+  assert.deepEqual(dom.requests.at(-1).body, { id: 'first' })
 })
 
 test('the network page never gets a send route on a Done row (#2504)', () => {

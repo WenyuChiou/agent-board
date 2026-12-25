@@ -1,8 +1,9 @@
 import { parseQuestions, questionsJson, questionsPath } from '../hooks/questions'
 import type { QuestionRecord } from '../hooks/questions'
+import { queueMessage, SURFACE_IDS } from '../hooks/messaging'
 import { addressFileName, addressKey } from '../hooks/receiver'
 import { sha256 } from '../hooks/sha256'
-import { engineBeneath, expect, FILE, outside, SESSION, start, test } from './pane-helpers'
+import { engineBeneath, expect, FILE, outside, PANE, PROPS, SESSION, start, test } from './pane-helpers'
 import type { World } from './pane-helpers'
 import type { ProgressMirror } from '../types'
 
@@ -144,6 +145,46 @@ test('a board answer Claude acknowledges settles the question it answers, as a t
   expect(board).not.toContain('- [?] Blue or green?')
   expect(board).toContain('- [x] Blue or green?')
   for (const leak of ['Blue it is', SECOND, 'ACK']) expect(board).not.toContain(leak)
+})
+
+// #2302: the board's message store says which question an answer was sent for, and the pane reads it every 5 s. Claude
+// takes the answer within 2 s, so for a while the pane still offered a question that was being worked on.
+const STORE = `/home/me/.cache/agent-board/agent-board-${sha256(FILE).slice(0, 16)}-messages/messages.json`
+const storeWith = (question: string, change: { status: 'accepted' | 'uncertain'; error?: string }): string => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const to = { id: 'c1', agent: 'claude', session: SESSION, surface: SURFACE_IDS.claude, turn: 'session' as const, scope: 'session' as const, expires: at + 24 * 3_600_000 }
+  const { state } = queueMessage({ messages: [] }, { id: 'AB-2', text: 'Blue', target: to.id, turn: 'session', answers: question }, 'board', to, at)
+  return JSON.stringify({ version: 2, ...state, messages: state.messages.map(one => ({ ...one, claimed: 1, hasAccepted: true, ...change })) })
+}
+const offered = async ($: Engine): Promise<string[]> => {
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    return [...await ui.findAll({ type: 'Button' }), ...await ui.findAll({ type: 'Input' })].map(one => String(one.key ?? '')).filter(key => key.startsWith('mine::'))
+  } finally { await ui.unmount() }
+}
+const ANSWERS = ['mine::auto-question::Blue', 'mine::auto-question::green', 'mine::auto-question::hide', 'mine::auto-question::reply']
+
+test('the pane stops offering a question as soon as Claude works on its board answer, and offers it again when that turn does not settle it', async ($, on) => {
+  let before: string[] = []
+  let asked = ''
+  const { world, clock } = await askedOnTheBoard($, on, question => {
+    asked = question
+    return answering(question)()
+  }, async (held, time) => {
+    // A look at the store is just over (one each 5 s, the last at 5.0 s), so the next one is almost 5 s away.
+    await time.advance(1000)
+    before = await offered($)
+    const waiting = parseQuestions(held.files.get(questionsPath(FILE)) ?? '')?.records.find(one => one.isUnresolved === true)
+    held.files.set(STORE, storeWith(waiting?.id ?? '', { status: 'accepted' }))
+  })
+  expect(before).toEqual(ANSWERS)
+  await clock.advance(10)
+  expect(await offered($)).toEqual([])
+  world.files.set(STORE, storeWith(asked, { status: 'uncertain', error: 'ACK_MISSING' }))
+  world.mtime += 1
+  await $.turn.complete({ answer: 'Blue it is.', durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(5100)
+  expect(await offered($)).toEqual(ANSWERS)
 })
 
 // #2015 review (codex_894): a board answer can name another session's ledger record whose question token matches this

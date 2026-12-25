@@ -58,11 +58,6 @@ test('the default page scopes empty Waiting wording and preserves older-question
           const empty = page.locator('#needs .empty').first()
           await empty.waitFor({ state: 'visible' })
           assert.ok((await empty.innerText()).includes(expected), lang)
-          const agent = page.locator('[data-agent="codex"]:visible').first()
-          await agent.click()
-          assert.ok((await empty.innerText()).includes(s.pgNoQuestions('Codex')))
-          await agent.click()
-          assert.ok((await empty.innerText()).includes(expected))
           const older = page.locator('#needs .older-line')
           await older.waitFor({ state: 'visible' })
           assert.match(await older.innerText(), /1/)
@@ -156,7 +151,7 @@ test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all 
   assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
 })
 
-test('a Needs you row with answer buttons shows its Paste needed pill and its age whole, inside the card, from 320 to 1600 px (#2452)', { timeout: 90_000 }, async () => {
+test('a Needs you row with answer buttons shows its age whole, inside the card, and its Paste needed pill once opened, from 320 to 1600 px (#2452)', { timeout: 90_000 }, async () => {
   const source = ['## Synthetic rainfall forecast and validation', [
     '<!-- auto session=abcd1234 agent=codex state=waiting updated=2026-10-30T11:54:00Z -->',
     '### Review the forecast',
@@ -185,13 +180,19 @@ test('a Needs you row with answer buttons shows its Paste needed pill and its ag
           const row = page.locator('#needs article.card:not(.open)').first()
           await row.locator('.c-line2 .answers button:visible').first().waitFor()
           await page.evaluate(() => document.fonts.ready)
-          const measured = await row.evaluate(card => [...card.querySelectorAll('.c-line2 .c-meta > .route-pill, .c-line2 .c-meta > span:not(.surf-pill, .ag, .c-project, .route-pill)')]
-            .filter(node => node.textContent.trim() !== '')
-            .map(node => ({ text: node.textContent.trim(), isPill: node.classList.contains('route-pill'), scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, past: Math.round(node.getBoundingClientRect().right - card.getBoundingClientRect().right) })))
-          seen.push({ lang, width, measured })
-          if (!measured.some(one => one.isPill)) clipped.push({ lang, width, missing: 'pill' })
-          if (measured.length < 2) clipped.push({ lang, width, missing: 'age' })
-          for (const one of measured) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth || one.past > 0) clipped.push({ lang, width, ...one })
+          const measure = (card, selector) => card.evaluate((node, selector) => [...node.querySelectorAll(selector)]
+            .filter(one => one.textContent.trim() !== '')
+            .map(one => ({ text: one.textContent.trim(), scrollWidth: one.scrollWidth, clientWidth: one.clientWidth, past: Math.round(one.getBoundingClientRect().right - node.getBoundingClientRect().right) })), selector)
+          const age = await measure(row, '.c-head .c-age')
+          // How the answer gets there is the first line of the opened card (#2722), in the side rail on a phone and from 1440 px up.
+          await page.locator('#needs article.card button.q-toggle').first().click()
+          const opened = width < 640 || width >= 1440 ? page.locator('#detail-rail') : page.locator('#needs article.card').first()
+          await opened.locator('.open-top .route-pill').waitFor()
+          const pill = await measure(opened, '.open-top .route-pill')
+          seen.push({ lang, width, age, pill })
+          if (age.length !== 1) clipped.push({ lang, width, missing: 'age' })
+          if (pill.length !== 1) clipped.push({ lang, width, missing: 'pill' })
+          for (const one of [...age, ...pill]) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth || one.past > 0) clipped.push({ lang, width, ...one })
         }
       } finally { await page.close() }
     }
@@ -304,7 +305,8 @@ test('opened Needs you cards show every choice and send the same answer as the r
       await page.setViewportSize({ width, height: 800 })
       await open()
       const detail = await board.openQuestion(historyQuestion)
-      const contents = width === 1280 ? detail.locator('.card-fold') : detail
+      // On the page the choices stay under the question (#2686); in the rail beside it they are in the detail.
+      const contents = width === 1280 ? detail.locator('.c-line2') : detail
       const labels = await contents.locator('button.choice:visible').allTextContents()
       if (labels.join('|') === historyChoices.join('|')) assert.deepEqual(await sendChoice(contents), rowRequest)
       else missing.push({ width, labels })
@@ -313,7 +315,7 @@ test('opened Needs you cards show every choice and send the same answer as the r
   })
 })
 
-test('each agent row in the sidebar carries the agent name as a tooltip and accessible name at 1280 px in all three languages (#2454)', { timeout: 60_000 }, async () => {
+test('each running row names its agent at 1280 px in all three languages (#2454)', { timeout: 60_000 }, async () => {
   const agents = [['codex', 'Codex'], ['antigravity', 'Antigravity'], ['opencode', 'OpenCode'], ['claude', 'Claude Code'], ['cursor', 'Cursor']]
   const source = ['## Synthetic rainfall forecast and validation', ...agents.map(([agent], index) => [
     `<!-- auto session=abcd123${index} agent=${agent} state=working updated=2026-10-30T11:59:00Z -->`,
@@ -337,18 +339,13 @@ test('each agent row in the sidebar carries the agent name as a tooltip and acce
         })
         await page.setViewportSize({ width: 1280, height: 800 })
         await page.goto('https://agent-board.example.test/?t=synthetic')
-        await page.locator('#side-agents .s-agent').first().waitFor()
-        const rows = await page.locator('#side-agents .s-agent').evaluateAll(nodes => nodes.map(node => ({
-          id: node.getAttribute('data-agent'), title: node.getAttribute('title') ?? '', label: node.getAttribute('aria-label') ?? '', text: node.textContent ?? '',
-        })))
-        for (const [id, name] of agents) {
-          const row = rows.find(one => one.id === id)
-          if (!row || !row.title.startsWith(name) || !row.label.startsWith(name) || !row.text.includes(name)) missing.push({ lang, id, name, row })
-        }
+        await page.locator('#working-now li.row').first().waitFor()
+        const rows = await page.locator('#working-now li.row .r-ai').allInnerTexts()
+        for (const [id, name] of agents) if (!rows.includes(name)) missing.push({ lang, id, name, rows })
       } finally { await page.close() }
     }
   } finally { await browser.close() }
-  assert.deepEqual(missing, [], 'every agent row names its agent in its tooltip and its accessible name')
+  assert.deepEqual(missing, [], 'every running row names its agent')
 })
 
 test('a pick on a copy-only Needs you card shows a labeled Copy choice step, and the question wraps to two lines before it cuts (#2564)', { timeout: 90_000 }, async () => {

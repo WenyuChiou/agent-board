@@ -1683,7 +1683,7 @@ const openRunningBoard = async ($: EngineInterface, path: string, s: Strings, is
   const sshConnection = await $.env.get('SSH_CONNECTION')
   const isRemote = Boolean(sshConnection) || Boolean(await $.env.get('SSH_TTY'))
   // Over SSH the bare link opens the person's own loopback, so the line that forwards the port goes with it (#2154).
-  if (isRemote) return shown(s.serveSshHint(pagePortOf(url), sshTargetOf({ SSH_CONNECTION: sshConnection, HOSTNAME: await $.env.get('HOSTNAME') }), url))
+  if (isRemote) return shown(s.serveSshHint(pagePortOf(url), sshTargetOf({ SSH_CONNECTION: sshConnection, HOSTNAME: await $.env.get('HOSTNAME') }, s.serveSshYours), url))
   if (!isInteractive) return shown()
   // A page already open, as the board command reads it (openPageState).
   const { pageHeardAgo, pageAgo, wantsKeyedPage } = ping
@@ -2973,6 +2973,8 @@ const autoConnect = async ($: EngineInterface, options: PluginOptions): Promise<
   if (reply.result === null) return
   const { lines, done, problems } = reply.result
   const known = new Set(reply.state.notified)
+  // Codex runs changed hooks only after a new approval, so an approval already told is due again when this pass wrote them.
+  if (done.includes('Codex')) known.delete('codex:approval')
   const fresh = problems.filter(problem => !known.has(problem.key))
   if (done.length === 0 && fresh.length === 0) {
     await connectAgents($, 'ack', options, { acknowledgement: { revision: reply.state.revision, keys: problems.map(problem => problem.key) } }, reply.request)
@@ -4986,6 +4988,8 @@ export const register: Register = (on, options) => {
     // A board message's turn: neither what it said nor what Claude answered joins the board's
     // own records. Only its ACK goes back, as the message's receipt.
     const isDelivery = (await receiver?.turnStarted(e.text, e.turnId).catch(() => false)) === true
+    // The question it answers leaves the pane now, not at the next look at the store up to 5 s later (#2302).
+    if (isDelivery) progressPath($).then(path => pollQueuedStore($, path)).catch(() => undefined)
     turnPrompt = isDelivery ? '' : e.text.trim()
     const isNotification = nextTurnNotification
     nextTurnNotification = undefined

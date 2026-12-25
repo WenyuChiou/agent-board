@@ -1194,7 +1194,7 @@ test('a file written in English reads back: Context, due, and an English quick a
   const file = '## Job search\n### Google internship\n> Context: the recruiter asked for a portfolio link\n> due 10-18\n- [x] Update résumé\n- [?] Reference — waiting for Prof. Wang\n'
   const [task] = parseProgress(file)[0]?.tasks ?? []
   expect(task?.due).toBe('10-18')
-  const [row] = buildView(parseProgress(file), [], null, NOW, 0, {}, STRINGS.en).due
+  const [row] = buildView(parseProgress(file), [], null, new Date(2026, 9, 16, 12).getTime(), 0, {}, STRINGS.en).due
   expect(row).toMatchObject({ context: 'the recruiter asked for a portfolio link', due: { left: '2 days left' } })
   // `overdue 3-4` is not a due date; a year may use /.
   expect(parseProgress('### a\n> overdue 3-4\n- [ ] x\n')[0]?.tasks[0]?.due).toBe(null)
@@ -1340,11 +1340,44 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['10：30 還是 11：00？', ['10：30', '11：00']],
     ['Run it at 10:59:15 or 11:30:15?', ['10:59:15', '11:30:15']],
     ['Use 16:9 or 4:3?', ['16:9', '4:3']],
+    // Every item of such a list keeps its colon, not only the two around the choice word.
+    ['10：30、11：00 還是 12：00？', ['10：30', '11：00', '12：00']],
+    ['1:2, 3:4 or 5:6?', ['1:2', '3:4', '5:6']],
+    ['1:2, 3:4, or 5:6?', ['1:2', '3:4', '5:6']],
+    // `What about` opens a question here and bounds nothing.
+    ['What about 10:30 or 11:00?', ['10:30', '11:00']],
+    ['How about 10:30 or 11:00?', ['10:30', '11:00']],
+    ['How about 10:30 AM or 2:30 PM?', ['10:30 AM', '2:30 PM']],
+    ['What about 10:30, 11:00 or 12:00?', ['10:30', '11:00', '12:00']],
+    ['What about 10：30, 11：00, 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
+    // A word that starts like a unit is no unit.
+    ['10:30 分享還是 11:00？', ['10:30 分享', '11:00']],
+    ['10:30 天氣好還是 11:00？', ['10:30 天氣好', '11:00']],
+    ['10:30 週會還是下午？', ['10:30 週會', '下午']],
+    ['10:30 分享還是 11 點？', ['10:30 分享', '11 點']],
+    ['10:30 個人會議還是 11:00？', ['10:30 個人會議', '11:00']],
+    ['10:30 個人會議還是下午？', ['10:30 個人會議', '下午']],
+    ['明天 10:30 年度會議還是下午？', ['明天 10:30 年度會議', '下午']],
+    ['明天 10:30 日期確認還是下午？', ['明天 10:30 日期確認', '下午']],
+    ['明天 10:30 個人會議還是 11:00 週會？', ['明天 10:30 個人會議', '11:00 週會']],
+    // A number with nothing before it carries no label, whatever unit follows it.
+    ['2:30s or 3:30s?', ['2:30s', '3:30s']],
+    ['2:30 h or 3:30 h?', ['2:30 h', '3:30 h']],
+    ['Use 2:30s or 60s?', ['Use 2:30s', '60s']],
+    // A second choice word between two times gives each its own button.
+    ['10:30, 11:00 or 12:00 or 13:00?', ['10:30', '11:00', '12:00', '13:00']],
+    ['What about 10：30, 11：00 or 12：00 or 13：00?', ['10：30', '11：00', '12：00', '13：00']],
+    ['10:30 還是 11:00 還是 12:00？', ['10:30', '11:00', '12:00']],
+    ['10:30 or 11:00 or later?', ['10:30', '11:00 or later']],
     // One time alone is not cut either.
     ['10:30 or later?', ['10:30', 'later']],
     // A range or a bound gives no buttons, so a button never drops it (#1640).
     ['Meet from 9:00 to 10:30 or 11:00?', []],
     ['Slots 10:30, 11:00 or 12:00?', []],
+    ['Meet about 10:30 or 11:00?', []],
+    // What `What about` names before the list is no choice.
+    ['What about the logs, delete or keep?', ['delete', 'keep']],
+    ['What about 10:30, keep or move it?', ['keep', 'move it']],
   ] as const) expect([question, read(question)]).toEqual([question, [...options]])
   // A colon that closes a label still starts the options, with or without a space after it.
   for (const [question, options] of [
@@ -1353,11 +1386,36 @@ test('a choice between times never offers a time cut in two at its colon (#2690)
     ['選項1：3 天還是 5 天？', ['3 天', '5 天']],
     ['選項1：30 天還是 60 天？', ['30 天', '60 天']],
     ['Plan 2:30 days or 60 days?', ['30 days', '60 days']],
+    ['選項 2:30 次要還是 60 次要？', ['30 次要', '60 次要']],
+    ['方案 1:12 月底還是 6 月底？', ['12 月底', '6 月底']],
+    ['方案 2:30 天還是 60 天？10:30 或 11:00 開始', ['30 天', '60 天']],
+    ['選項 2:30 天還是 3:30 天？', ['30 天', '3:30 天']],
+    ['Plan 2:30 days or 3:30 days?', ['30 days', '3:30 days']],
+    ['Plan 2:30 days or 3:30 weeks?', ['30 days', '3:30 weeks']],
+    ['Plan (B) 2:30 days or 60 days?', ['30 days', '60 days']],
+    ['選項 2:30 天還是 3:30 週？', ['30 天', '3:30 週']],
+    ['選項 2:30 天試用還是 60 天試用？', ['30 天試用', '60 天試用']],
+    ['選項 2:30 天內還是 60 天內？', ['30 天內', '60 天內']],
     // Another number with a colon elsewhere in the words changes nothing.
     ['Step 2:5 passed. Step 3:7 or 9?', ['7', '9']],
     ['Since 10:30 it fails. Step 3:5 or 7?', ['5', '7']],
     ['10:30 部署失敗了。選項1：30 還是 60？', ['30', '60']],
   ] as const) expect([question, read(question)]).toEqual([question, [...options]])
+})
+
+test('a choice that is a Windows path or a link keeps its drive letter and its https (#521)', () => {
+  for (const [question, options] of [
+    ['Do you want C:/a, C:/b or C:/c?', ['C:/a', 'C:/b', 'C:/c']],
+    ['Should I use C:\\data\\a.txt or b.txt?', ['C:\\data\\a.txt', 'b.txt']],
+    ['Folder: C:/data or D:/data?', ['C:/data', 'D:/data']],
+    ['寫到C:/data還是D:/data？', ['寫到C:/data', 'D:/data']],
+    ['請選資料夾：C:/a、C:/b 還是 C:/c？', ['C:/a', 'C:/b', 'C:/c']],
+    ['要用 https://a.example.com 還是 http://localhost:3000？', ['https://a.example.com', 'http://localhost:3000']],
+    // A colon after the path or the link still opens the choices.
+    ['Log is at C:/logs/a.txt: delete or keep?', ['delete', 'keep']],
+    ['See https://a.example.com: ship or hold?', ['ship', 'hold']],
+    ['Folder://server/share or //backup/share?', ['//server/share', '//backup/share']],
+  ] as const) expect([question, askOf(question, '', { guessed: guessBinding('', question, '') }).options]).toEqual([question, [...options]])
 })
 
 test('an English question with a relative clause keeps its words and does not strip to the clause\'s verb', () => {
@@ -1464,14 +1522,14 @@ test('the away line sits above the can\'t-read line in the same block, and its w
   expect(STRINGS.en.awayAskedGeneric(2, 3)).toBe('2 agents asked 3 questions')
   expect(STRINGS.en.awayFinishedOne(1)).toBe('1 task done')
   expect(STRINGS.en.awayOfflineNamed('Codex')).toBe('Codex is offline')
-  expect(STRINGS.en.awayUnreadableNamed('Codex')).toBe('Codex still can\'t be read')
+  expect(STRINGS.en.awayUnreadableNamed('Codex')).toBe('Codex has a cut-off report')
   expect(STRINGS.en.awayDismiss).toBe('Dismiss')
   expect(STRINGS.en.awayOfflineOne(1)).toBe('1 agent is offline')
   expect(STRINGS['zh-TW'].awayForMinutes(42)).toBe('你離開 42 分鐘')
   expect(STRINGS['zh-TW'].awayAskedNamedOne('Codex')).toBe('Codex 問了 1 個問題')
   expect(STRINGS['zh-TW'].awayFinishedOne(1)).toBe('做完 1 件')
   expect(STRINGS['zh-TW'].awayOfflineNamed('Codex')).toBe('Codex 離線中')
-  expect(STRINGS['zh-TW'].awayUnreadableNamed('Codex')).toBe('Codex 還是讀不到')
+  expect(STRINGS['zh-TW'].awayUnreadableNamed('Codex')).toBe('Codex 有一份回報斷了')
   expect(STRINGS['zh-TW'].awayDismiss).toBe('收起這行')
   expect(STRINGS['zh-CN'].awayFinishedOne(1)).toBe('完成了 1 件')
   expect(STRINGS['zh-CN'].awayDismiss).toBe('收起这行')
@@ -1716,7 +1774,7 @@ test('reminders: another session’s question once, and work due today or late o
 
 ## 求職
 ### Google 暑期實習
-> 截止 10-16
+> 截止 ${localDay(NOW).slice(5)}
 - [ ] 投遞
 
 ### 自己的事
@@ -2851,8 +2909,14 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(worded)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', worded)!)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', `Progress  ${worded}`)!)).toBe(false)
-  // The line the board prints, its queued count included, is still the board.
+  // The line the board prints, its count of sent answers included, is still the board.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 sent  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('進度  ⚠ 1 等你  ◌ 2 項已送出  ◐ 0 進行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项已送出  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 sent to staging  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
+  // A board from before #2505 calls the same answers queued.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('進度  ⚠ 1 等你  ◌ 2 項排隊中  ◐ 0 進行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   // Extra words in one middle field are a report too, not only after the last count.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◐ 0 in progress on staging  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
@@ -2930,7 +2994,7 @@ test('a list beside the board is work, whichever mark it has and whichever marks
     const told = s.lang === 'en' ? ['Fixed the retry handler', 'Added regression tests'] : s.lang === 'zh-TW' ? ['修好重試', '加上回歸測試'] : ['修好重试', '加上回归测试']
     for (const [marks, line] of [['today’s marks', count], ['the old marks', count.replace('◐', '▸').replace('⚠', '●')]] as const) {
       if (!isBoardAnswer(line)) wrong.push(`${s.lang} ${marks} alone`)
-      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '1. ', '1、']) {
+      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '1. ', '1、', '•', '◦', '‣']) {
         if (isBoardAnswer(`${line}\n\n${told.map(words => `${mark}${words}`).join('\n')}`)) wrong.push(`${s.lang} ${marks}: ${mark}`)
       }
       // The board's own lines stay the board's, the tasks done today with their `✓` among them.
@@ -4854,8 +4918,8 @@ test('a key does nothing to a line that took the chosen one’s place before the
   const docs = before.findIndex(item => item.type === 'row' && item.row.title === 'Fix the broken links')
   let state = pinned(emptyBoardState, before)
   for (let index = 0; index < docs; index += 1) state = pinned(boardKey(state, 'down', before, STRINGS.en).state, before)
-  // Another session archives the block under the cursor; another line now sits where it was.
-  const after = boardItems(buildView(parseProgress(WORK_FILE.replace('Fix the broken links', 'Wire the money')), [], null, now, 0, {}, STRINGS.en), [])
+  // Another session archives the block under the cursor; another session's line now sits where it was.
+  const after = boardItems(buildView(parseProgress(WORK_FILE.replaceAll('b2c3d4e5', 'c3d4e5f6').replace('Fix the broken links', 'Wire the money')), [], null, now, 0, {}, STRINGS.en), [])
   const pressed = boardKey(pinned(state, after), 'a', after, STRINGS.en)
   expect(pressed.action).toBeNull()
   expect(pressed.state.note).toBe(STRINGS.en.boardLineChanged)
@@ -4911,6 +4975,25 @@ test('on the board you work in, c copies the command only of the block the last 
   expect([pressed.action, pressed.state.note]).toEqual([null, STRINGS.en.boardLineChanged])
   // Once the screen shows that block, c copies its command.
   expect(boardKey(pinned(pressed.state, taken), 'c', taken, STRINGS.en).action).toEqual({ type: 'copy', text: `cd '/w/api' && codex resume ${second}` })
+})
+
+test('on the terminal board a row that takes the title of a removed one is not open, and one that stays is (#1418)', () => {
+  const now = Date.parse('2026-10-17T08:45:00Z')
+  const block = (session: string, minute: number): string =>
+    `<!-- auto session=${session} agent=codex state=working updated=2026-10-17T08:${minute}:00Z -->\n### Shared title\n- [~] Now ${session}\n- [ ] Later ${session}\n<!-- /auto session=${session} -->\n`
+  const itemsOf = (...blocks: string[]) => boardItems(buildView(parseProgress(`## api\n${blocks.join('')}`), [], null, now, 0, {}, STRINGS.en), [])
+  const both = itemsOf(block('a1000000', 44), block('a2000000', 43))
+  const left = [itemsOf(block('a1000000', 44)), itemsOf(block('a2000000', 43))]
+  for (const at of [0, 1]) {
+    const mine = left.find(items => items[0]!.key === both[at]!.key)!, other = left.find(items => items !== mine)!
+    expect(both.length).toBe(2)
+    const opened = pinned(boardKey(pinned({ ...emptyBoardState, selected: at, key: both[at]!.key }, both), 'enter', both, STRINGS.en).state, both)
+    // `boardLayout` opens the line whose key `open` holds.
+    expect(opened.open).toBe(both[at]!.key)
+    expect(other[0]!.key).toBe(both[1 - at]!.key)
+    expect(pinned(opened, mine).open).toBe(mine[0]!.key)
+    expect(pinned(opened, other).open === other[0]!.key).toBe(false)
+  }
 })
 
 test('two hand-kept tasks with the same title and next step are told apart by how many share them: a press meant for the first is refused once it has gone, on the page and on the board', () => {
@@ -5150,7 +5233,7 @@ test('a reply on the line of a task whose question was marked answered goes as i
   const stale = { key: grok, type: 'send', text: 'Use Redis', session: 'b2c3d4e5', asked: 'Redis or Memcached?' }
   expect(resumeAction(items, stale, STRINGS.en)).toEqual({ type: 'refuse', note: STRINGS.en.boardLineChanged })
   // A row's message box is drawn with the question the row names, which the reply carries back.
-  expect(servePage(STRINGS.en, 'n')).toContain("replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line }))")
+  expect(servePage(STRINGS.en, 'n')).toContain("replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends, held: row.held }))")
   // Still asked, it opens by itself and a reply goes as its answer.
   expect([row(resumeModel(serveView(), [], STRINGS.en))?.isAsking, row(resumeModel(serveView(), [], STRINGS.en))?.question]).toEqual([true, 'Redis or Memcached?'])
   const asking = boardItems(serveView(), [])
@@ -5427,7 +5510,7 @@ test('quoted connection paths after equals and opening parentheses decode their 
 
 test("the redesigned pages speak the page's language in every new word", () => {
   // The words the page script fills in; the words the server writes into the page itself are checked below.
-  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'pgAgents', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgSideFold', 'pgSideOpen', 'showAllQuestions'] as const
+  const keys = ['pgNeeds', 'pgWorking', 'pgOthers', 'pgStopped', 'pgDone', 'groupOlderCount', 'pgOverflow', 'pgStartSession', 'showAllQuestions'] as const
   for (const s of Object.values(STRINGS)) {
     const live = servePage(s, 'synthetic')
     // Settings holds the look (#1163), in the page's language.
@@ -5435,7 +5518,7 @@ test("the redesigned pages speak the page's language in every new word", () => {
     expect(live).toContain('data-settings-toggle')
     expect(live).not.toContain('data-theme-toggle')
     expect(live).not.toContain('data-theme-pick')
-    for (const label of [s.pgNeeds, s.pgWorking, s.pgOthers, s.pgDone, s.pgProjects, s.pgAgents, s.pgSideFold]) expect(live).toContain(label)
+    for (const label of [s.pgNeeds, s.pgWorking, s.pgOthers, s.pgDone, s.pgSearchLabel]) expect(live).toContain(label)
     expect(live).toContain(s.serveLiveHint)
     expect(live).toContain(s.sideClose)
     const words = pageWords(s)

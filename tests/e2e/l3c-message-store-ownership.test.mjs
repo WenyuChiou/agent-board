@@ -449,8 +449,12 @@ test('a page still starting is waited for, not ended', { timeout: 120_000 }, () 
 const foreignHolder = async h => {
   const first = await h.board(['--serve', '--no-open'])
   assert.ok(h.linkOf(first), JSON.stringify(first))
-  await h.board(['stop'])
   const folder = storeOf(h.world)
+  const page = Number(readFileSync(join(folder, 'server.lock'), 'utf8'))
+  await h.board(['stop'])
+  // `stop` ends once the page agreed to close. The page takes its own lock away a moment later, and between its look at the
+  // lock and the removal it would take away the one written below instead (#2785).
+  assert.equal(await untilGone(page), true, 'the first page still runs')
   const other = spawnIsolated(process.execPath, ['-e', 'setInterval(() => {}, 1e8)'], { cwd: h.world.root, env: h.env, windowsHide: true, stdio: 'ignore', detached: true })
   other.unref()
   h.kids.push(other.pid)
