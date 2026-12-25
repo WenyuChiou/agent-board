@@ -19748,3 +19748,68 @@ test('stop says it stopped when the page exits by itself before the close reques
     await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
+
+// #521: a folded question card is a short label; the person who opens it to answer reads the question as the AI asked it.
+const WHOLE_QUESTION = `May I delete D:/exports/2025-old and go back to commit 3f9c2ab71 for #123? ${'Every report that reads the folder has to be started again. '.repeat(4)}Only when nobody works on the reports before Friday.`
+const wholeQuestionBlock = groupedBlock('52100001', 'codex', 'waiting', 'alpha-demo', 'Tidy the exports', [`- [?] ${WHOLE_QUESTION}`, '<!-- options=["Delete D:/exports/2025-old","Keep both"] -->'], 3)
+const toggleOf = card => pressWalk(card).find(node => node.tag === 'button' && node.className === 'q-toggle')
+const questionOf = card => pressWalk(card).find(node => node.className === 'q')
+
+for (const width of [1000, 1600, 390]) {
+  test(`at ${width} px a question card opens to the whole question, and stays whole when the board is drawn again (#521)`, async () => {
+    const { board, model, html } = await groupedPage(wholeQuestionBlock)
+    try {
+      const dom = await pageDom(html, model, { width })
+      const card = () => dom.node('needs').querySelectorAll('[data-ref-key]')[0]
+      // Folded: no path, no commit, and no word of it cut without a sign (the style draws the two lines' ellipsis).
+      const label = questionOf(card()).textContent
+      assert.ok(!label.includes('exports/2025-old') && !label.includes('3f9c2ab71') && label.includes('#123') && label.endsWith('before Friday.'), label)
+      assert.equal(questionOf(card()).getAttribute('title'), WHOLE_QUESTION)
+      // Opened: in its place, in the panel of a wide window, in the sheet of a phone.
+      const opened = () => (width === 1000 ? questionOf(card()) : dom.node('detail-title')).textContent
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(opened(), WHOLE_QUESTION)
+      await dom.redraw({ ...model, version: 'drawn again' })
+      assert.equal(opened(), WHOLE_QUESTION)
+      if (width !== 1000) return
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(questionOf(card()).textContent, label, 'folded again, it is the short label')
+      toggleOf(card()).click()
+      assert.equal(opened(), WHOLE_QUESTION)
+      dom.active()?.blur()
+      dom.key({ key: 'Escape' })
+      assert.equal(toggleOf(card()).getAttribute('aria-expanded'), 'false')
+      assert.equal(questionOf(card()).textContent, label, 'folded with Escape, it is the short label too')
+    } finally { await board.close() }
+  })
+}
+
+test('an opened card says its task and why it is stuck as written, and so does a question kept for review (#521)', async () => {
+  const words = 'Cannot write D:/exports/2025-old at 3f9c2ab71'
+  const lines = (part, className) => pressWalk(part).filter(node => node.className === className).map(node => node.textContent)
+  const base = cardsModel()
+  const model = { ...base, asks: [{ ...base.asks[0], task: words }], older: [{ ...base.older[0], text: words }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgOthers, EN.groupOlderCount(2))
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'ask')), 'c-task'), [words])
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'retained')), 'q'), [words])
+  const { board, model: stuck, html } = await groupedPage(groupedBlock('52100002', 'codex', 'waiting', 'alpha-demo', 'Write the exports', [`- [!] Save the folder — ${words}`], 4))
+  try {
+    const page = await pageDom(html, stuck, { width: 1000 })
+    const card = page.node('needs').querySelectorAll('[data-ref-key]')[0]
+    assert.equal(questionOf(card).textContent, 'Write the exports')
+    assert.deepEqual(lines(card, 'note'), [words])
+  } finally { await board.close() }
+})
+
+test('a Done row lists the questions it asked as written (#521)', async () => {
+  const asked = 'Delete D:/exports/2025-old at 3f9c2ab71?'
+  const base = cardsModel()
+  const model = { ...base, recent: [{ key: 'finished', project: 'Demo', agent: 'codex', title: 'Finished plan', when: 'Today', questions: [asked] }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgDone)
+  const shown = pressWalk(dom.node('board')).filter(node => node.className === 'context').map(node => node.textContent)
+  assert.ok(shown.includes(asked), JSON.stringify(shown))
+})

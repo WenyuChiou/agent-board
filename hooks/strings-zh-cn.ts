@@ -377,7 +377,7 @@ export const ZH_CN: Strings = {
   suffixBlocked: '（卡住）',
   foldedDone: (n: number): string => `已完成 ${n} 步`,
   foldedRest: (n: number): string => `还有 ${n} 步`,
-  waitingReply: '等你回复',
+  waitingNext: '等你的下一条消息',
   backgroundRunning: '后台任务运行中',
   answeredNote: '你已回复，等 Claude 处理',
   answeredWaiting: '已在对话回答，等它继续',
