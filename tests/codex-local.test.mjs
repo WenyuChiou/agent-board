@@ -19545,8 +19545,21 @@ const planPlugin = async (f, agent, build, exercise) => {
   try { await exercise(load(createRequire, spawn, tool), saved) } finally { dropExitReports(exitListeners) }
   return {
     saved,
-    // Runs a kept call the way the host would: the worker, with the plugin's own arguments and input.
-    deliver: call => spawnSync(process.execPath, [worker, ...call.args.slice(1)], { env: f.env, input: call.input, encoding: 'utf8', windowsHide: true, timeout: 15000 }),
+    // Runs a kept call the way the host would: the worker, with the plugin's own arguments and input. A plan that is late is
+    // dropped on purpose, as the agent's next one takes its place. These tests ask what a plan becomes, so the run leaves out
+    // both limits that drop it, the plugin's deadline and the worker's own: a slow computer only makes it slower.
+    deliver: call => {
+      const args = call.args.slice(1), at = args.indexOf('--hook-deadline')
+      assert.ok(at >= 0, 'the plugin gives the worker a deadline')
+      args.splice(at, 2)
+      const limit = `"${agent}":{"timeout":3000}`, parts = readFileSync(worker, 'utf8').split(limit)
+      assert.equal(parts.length, 2, `the worker's own limit for ${agent}`)
+      const patient = join(f.root, 'agent-board-hook-without-limit.mjs'), logged = hookLog(f)
+      f.save(patient, parts.join(`"${agent}":{"timeout":16000}`))
+      const ran = spawnSync(process.execPath, [patient, ...args], { env: f.env, input: call.input, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+      assert.equal(hookLog(f), logged, 'the worker logged an error')
+      return ran
+    },
   }
 }
 
