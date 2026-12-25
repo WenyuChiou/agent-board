@@ -698,7 +698,7 @@ export const chatText = (
   const isNext = (step: ViewStep): boolean => step.number !== null && step.isReplyPending !== true && !['done', 'cancelled', 'waiting'].includes(step.status)
   rows.forEach(({ row, mark }, index) => {
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
-    const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
+    const status = row.isChatReplied === true && (row.status === s.answeredWorking || row.status === s.answeredWaiting) ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
     const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
     const formattedMessage = rowMessage === undefined ? null : rowMessageLine(rowMessage, row, now ?? view.now, s)
