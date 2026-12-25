@@ -4109,7 +4109,7 @@ const viewed = model => {
 // The stub now reads every static button with its attributes (#1163). The bulk tidy's confirm and
 // cancel start disabled and wait for a preview, online or not, so the offline checks leave them out.
 const WAITS_FOR_PREVIEW = ['tidy-confirm', 'tidy-cancel']
-const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, onReload, onFocus, hash = '' } = {}) => {
+const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, isLookedAt = () => false, onReload, onFocus, hash = '' } = {}) => {
   const nodes = new Map()
   class Element {
     constructor(tag) {
@@ -4259,6 +4259,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     activeElement: null,
     title: '',
     hidden: isHidden,
+    hasFocus: () => isLookedAt(),
     events: {},
     addEventListener(name, run) {
       const previous = this.events[name]
@@ -18860,6 +18861,10 @@ test('Settings notifications start off, ask permission once, notify each new wai
   dom.node('settings-notify').click()
   await dom.flush()
   assert.equal(prompts, 1)
+  assert.equal(notices.length, 0, 'the question on the page at that moment is not new')
+  await dom.redraw({ ...model, asks: [] })
+  model.asks = [{ ...model.asks[0], key: 'settings-ask-again', questionId: 'settings-question-again' }]
+  await dom.redraw(model)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].title, 'Review this change?')
   assert.equal(notices[0].options.body, 'Codex')
@@ -18878,6 +18883,131 @@ test('Settings notifications start off, ask permission once, notify each new wai
   assert.equal(notices.length, 2)
   reloaded.node('settings-notify').click()
   assert.equal(storage.get('agent-board.notifications'), 'off')
+})
+
+// A page whose notices are on, with these questions waiting when the switch was pressed.
+const noticePage = async (asks, options = {}) => {
+  const notices = []
+  class Notification {
+    static permission = 'default'
+    static async requestPermission() { this.permission = 'granted'; return 'granted' }
+    constructor(title) {
+      if (options.isRefused?.()) throw new TypeError('Illegal constructor')
+      notices.push(title)
+    }
+    close() {}
+  }
+  const model = redesignModel()
+  const questions = list => ({ ...model, asks: list.map(one => ({ ...model.asks[0], agent: 'codex', isSending: false, key: `ask:${one.questionId}`, ...one })) })
+  const storage = new Map()
+  const open = async list => pageDom(await sourcePage(), questions(list), { storage, notification: Notification, ...options })
+  let dom = await open(asks)
+  dom.node('settings-notify').click()
+  await dom.flush()
+  assert.equal(dom.node('settings-notify').getAttribute('aria-checked'), 'true')
+  return { notices, show: list => dom.redraw(questions(list)), hide: () => dom.hideTab(), reload: async list => { dom = await open(list) } }
+}
+
+test('turning notifications on gives no notice for the questions already waiting, and one for each that comes after (#1014)', async () => {
+  const waiting = Array.from({ length: 12 }, (_, i) => ({ questionId: `waiting-${i}`, session: `s${i}`, text: `Question ${i}?` }))
+  const { notices, show, reload } = await noticePage(waiting)
+  assert.deepEqual(notices, [])
+  await reload(waiting)
+  assert.deepEqual(notices, [], 'a reloaded page remembers them')
+  const later = [{ questionId: 'later-1', session: 's1', text: 'Merge it?' }, { questionId: 'later-2', session: 's2', text: 'Publish it?' }]
+  await show([...waiting, later[0]])
+  assert.deepEqual(notices, ['Merge it?'])
+  await show([...waiting, ...later])
+  assert.deepEqual(notices, ['Merge it?', 'Publish it?'])
+})
+
+test('a question that comes while the person looks at the board gives no notice, then or later (#1014)', async () => {
+  let isLookedAt = false
+  const { notices, show, hide } = await noticePage([], { isLookedAt: () => isLookedAt })
+  const seen = { questionId: 'seen', session: 's1', text: 'Merge it?' }
+  isLookedAt = true
+  await show([seen])
+  isLookedAt = false
+  await show([seen])
+  assert.deepEqual(notices, [])
+  const missed = { questionId: 'missed', session: 's2', text: 'Publish it?' }
+  await show([seen, missed])
+  assert.deepEqual(notices, ['Publish it?'])
+  // A hidden tab is not looked at, whatever the browser says about its window.
+  isLookedAt = true
+  hide()
+  await show([seen, missed, { questionId: 'hidden', session: 's3', text: 'Tag it?' }])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a question that gets a new id while it waits is notified once, and again when it is asked again later (#1014)', async () => {
+  const { notices, show } = await noticePage([])
+  const asked = { questionId: 'question:reported:1', session: 'c3df31c1', text: 'Publish the gateway?' }
+  await show([asked])
+  // The end of a Codex turn gives the question it closes with a new id; the session and the words stay.
+  const closing = { ...asked, questionId: 'question:closing:2' }
+  await show([closing])
+  await show([closing])
+  assert.deepEqual(notices, ['Publish the gateway?'])
+  // The same words from another session are another question.
+  const other = { ...asked, questionId: 'question:other:1', session: 'a1b2c3d4' }
+  await show([closing, other])
+  assert.equal(notices.length, 2)
+  // Answered, and asked again after that.
+  await show([other])
+  await show([other, { ...asked, questionId: 'question:again:1' }])
+  assert.equal(notices.length, 3)
+})
+
+test('the same words asked by two sessions give two notices, as the board really sends them (#1014)', async () => {
+  const resumes = { claude: ['47980000-0000-4000-8000-000000000000', '47980001-0000-4000-8000-000000000001'], codex: ['codexsample0', 'codexsample1'], gemini: [] }
+  const blocks = Object.keys(resumes).flatMap((agent, kind) => [0, 1].map(i =>
+    groupedBlock(`479800${kind}${i}`, agent, 'waiting', `repo-${i}`, `${agent} ${i}`, [`- [?] Continue the ${agent} sample?`], 5 - i, undefined, resumes[agent][i])))
+  const { board, model } = await groupedPage(blocks.join('\n'))
+  await board.close()
+  for (const agent of Object.keys(resumes)) {
+    const asks = model.asks.filter(ask => ask.text === `Continue the ${agent} sample?`)
+    assert.equal(asks.length, 2, agent)
+    const { notices, show } = await noticePage([])
+    await show(asks.slice(0, 1))
+    assert.equal(notices.length, 1, agent)
+    await show(asks)
+    assert.equal(notices.length, 2, `${agent}: the second session's question`)
+  }
+  const { notices, show } = await noticePage([])
+  const nameless = questionId => ({ questionId, text: 'Continue?', session: '', sessionId: null })
+  await show([nameless('one')])
+  await show([nameless('one'), nameless('two')])
+  assert.equal(notices.length, 2, 'cards without a session are told apart by their ids')
+})
+
+test('a question with a message on its way to its session is told of once, before or after the message (#1014)', async () => {
+  const waiting = { questionId: 'waiting', session: 's1', text: 'Merge it?', isSending: true }
+  const { notices, show } = await noticePage([waiting])
+  await show([{ ...waiting, isSending: false }])
+  assert.deepEqual(notices, [], 'it waited when the switch was turned on')
+  const asked = { questionId: 'question:reported:1', session: 's2', text: 'Publish it?' }
+  await show([asked])
+  await show([{ ...asked, isSending: true }])
+  await show([{ ...asked, questionId: 'question:closing:2' }])
+  assert.deepEqual(notices, ['Publish it?'], 'a new id behind the message is not a new question')
+  const late = { questionId: 'late', session: 's3', text: 'Tag it?' }
+  await show([{ ...late, isSending: true }])
+  assert.equal(notices.length, 1, 'an answer may be on its way')
+  await show([late])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a notice the browser refuses is tried again at the next answer of the board (#1014)', async () => {
+  let isRefused = true
+  const { notices, show } = await noticePage([], { isRefused: () => isRefused })
+  const asked = { questionId: 'asked', session: 's1', text: 'Merge it?' }
+  await show([asked])
+  assert.deepEqual(notices, [])
+  isRefused = false
+  await show([asked])
+  await show([asked])
+  assert.deepEqual(notices, ['Merge it?'])
 })
 
 test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
