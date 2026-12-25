@@ -4,7 +4,7 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -30,7 +30,7 @@ import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resum
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
 import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
-import { watchBoard } from './board-watch'
+import { folderAt, watchBoard } from './board-watch'
 import { IDLE_RETRY_MS, idleStep } from './board-idle'
 import type { IdleWatch } from './board-idle'
 import type { BoardWatch, WatchFn } from './board-watch'
@@ -2194,18 +2194,19 @@ export const startServer = (o: ServeOptions): void => {
       }
       keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
-      if (o.addressFile !== undefined) {
+      const watchAddressFolder = (addressFolder: string): void => {
         try {
           const watchFn = fs ?? fsWatch
-          const addressFolder = dirname(o.addressFile)
+          const watched = folderAt(addressFolder)
           const watcher = watchFn(addressFolder, () => {
-            // Windows goes on reporting a removed folder until its watcher is closed (#2675).
-            if (!existsSync(addressFolder)) {
+            const now = folderAt(addressFolder)
+            if (now === null || now !== watched) {
               isApprovalWatchLive = false
               isApprovalFilesDirty = true
               try { watcher.close() } catch {}
               if (approvalWatcher === watcher) approvalWatcher = null
-              return
+              if (now === null) return
+              watchAddressFolder(addressFolder)
             }
             isApprovalFilesDirty = true
             // The version record lives here too: another server's answer shows at the next read.
@@ -2224,6 +2225,7 @@ export const startServer = (o: ServeOptions): void => {
           isApprovalWatchLive = false
         }
       }
+      if (o.addressFile !== undefined) watchAddressFolder(dirname(o.addressFile))
     }
     // Preparing a private address can block; inactivity starts once that address is ready.
     lastSeen = Date.now()
