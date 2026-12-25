@@ -18791,7 +18791,10 @@ const noticePage = async (asks, options = {}) => {
   class Notification {
     static permission = 'default'
     static async requestPermission() { this.permission = 'granted'; return 'granted' }
-    constructor(title) { notices.push(title) }
+    constructor(title) {
+      if (options.isRefused?.()) throw new TypeError('Illegal constructor')
+      notices.push(title)
+    }
     close() {}
   }
   const model = redesignModel()
@@ -18854,6 +18857,35 @@ test('a question that gets a new id while it waits is notified once, and again w
   await show([other])
   await show([other, { ...asked, questionId: 'question:again:1' }])
   assert.equal(notices.length, 3)
+})
+
+test('a question with a message on its way to its session is told of once, before or after the message (#1014)', async () => {
+  const waiting = { questionId: 'waiting', session: 's1', text: 'Merge it?', isSending: true }
+  const { notices, show } = await noticePage([waiting])
+  await show([{ ...waiting, isSending: false }])
+  assert.deepEqual(notices, [], 'it waited when the switch was turned on')
+  const asked = { questionId: 'question:reported:1', session: 's2', text: 'Publish it?' }
+  await show([asked])
+  await show([{ ...asked, isSending: true }])
+  await show([{ ...asked, questionId: 'question:closing:2' }])
+  assert.deepEqual(notices, ['Publish it?'], 'a new id behind the message is not a new question')
+  const late = { questionId: 'late', session: 's3', text: 'Tag it?' }
+  await show([{ ...late, isSending: true }])
+  assert.equal(notices.length, 1, 'an answer may be on its way')
+  await show([late])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a notice the browser refuses is tried again at the next answer of the board (#1014)', async () => {
+  let isRefused = true
+  const { notices, show } = await noticePage([], { isRefused: () => isRefused })
+  const asked = { questionId: 'asked', session: 's1', text: 'Merge it?' }
+  await show([asked])
+  assert.deepEqual(notices, [])
+  isRefused = false
+  await show([asked])
+  await show([asked])
+  assert.deepEqual(notices, ['Merge it?'])
 })
 
 test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
