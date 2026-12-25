@@ -303,6 +303,22 @@ export const settingsScript = String.raw`
     notifyButton.textContent = w(notificationsOn ? 'settingsOn' : 'settingsOff');
     try { localStorage.setItem('agent-board.notifications', notificationsOn ? 'on' : 'off'); } catch (error) {}
   }
+  // One notice for each key. False when the browser refuses it: the next answer of the board tries again.
+  function tell(key, title, body, isQuiet) {
+    if (notified.has(key)) return true;
+    try {
+      if (!isQuiet) {
+        var notice = new notificationType(title, { body: body, tag: key });
+        notice.onclick = function () { window.focus(); notice.close(); };
+      }
+      notified.add(key);
+      try { localStorage.setItem('agent-board.notified', JSON.stringify(Array.from(notified))); } catch (error) {}
+      return true;
+    } catch (error) {
+      settingsSay(w('settingsUnavailable'), true);
+      return false;
+    }
+  }
   // A question that waits when the switch is turned on, or that comes while the person looks at the board, is told of
   // without a notice. One that waited at the last answer too keeps its session and words when the end of its turn gives
   // it a new id, so it is not new either, also when a message to its session is on its way at that moment.
@@ -311,6 +327,7 @@ export const settingsScript = String.raw`
     if (!notificationsOn || !notificationType || notificationType.permission !== 'granted') return;
     var isSeen = isTurnedOn || !document.hidden && document.hasFocus();
     var before = waitingWords;
+    var requests = (latestApprovals && latestApprovals.cards) || [];
     waitingWords = new Set();
     (model.asks || []).forEach(function (ask) {
       if (ask.isOwn || ask.receipt && ask.receipt.canHide) return;
@@ -321,20 +338,18 @@ export const settingsScript = String.raw`
         if (before.has(words)) waitingWords.add(words);
         return;
       }
-      waitingWords.add(words);
-      if (notified.has(key)) return;
-      try {
-        if (!isSeen && !before.has(words)) {
-          var notice = new notificationType(ask.text, { body: agentName(ask.agent), tag: key });
-          notice.onclick = function () { window.focus(); notice.close(); };
-        }
-        notified.add(key);
-        try { localStorage.setItem('agent-board.notified', JSON.stringify(Array.from(notified))); } catch (error) {}
-      } catch (error) {
-        // Not told: the next answer of the board tries again.
-        waitingWords.delete(words);
-        settingsSay(w('settingsUnavailable'), true);
-      }
+      // Claude's plugin also lists a request that waits a few seconds as a question; the request's own notice is enough.
+      var isRequest = ask.native && !ask.native.options.length && requests.some(function (card) {
+        return card.agent === (ask.agent || 'claude') && card.session === ask.sessionId;
+      });
+      if (tell(key, ask.text, agentName(ask.agent), isSeen || isRequest || before.has(words))) waitingWords.add(words);
+    });
+    // A request to run something waits here for a short time, or at once in the AI's own window when this page is hidden;
+    // its note then says so. The notice never holds the command, since the computer may keep notices.
+    requests.forEach(function (card) {
+      var name = agentName(card.agent);
+      var about = card.title === name ? name : name + ' · ' + card.title;
+      tell(JSON.stringify(['approval', card.id]), w('approvalHead'), card.state === 'window' ? about + '\n' + card.note : about, isSeen);
     });
   }
   notificationState();
