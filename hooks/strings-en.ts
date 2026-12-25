@@ -1333,7 +1333,7 @@ export const EN: Strings = {
   serveOlderScriptPlugin: (board: string, pkg: string): string => `The board script is from ${board}; the package is ${pkg}. The Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`,
   pgUnreadable: (agent: string): string => `A report from ${agent} was cut off while it was being saved, so some of its steps may be missing here.`,
   pgHowFix: 'How to fix',
-  pgFixAdvice: 'Ask the agent to report its progress again, and this note goes away. If its session has ended, you can close the task by hand: see "A task cut off mid-write" in the guide.',
+  pgFixAdvice: 'In the same session, ask the agent to report its progress again, and this note goes away. If that session has ended, you can close the task by hand: see "A task cut off mid-write" in the guide.',
   pgReady: 'Your board is ready',
   pgUnreadableReply: 'Could not read this response',
   pgUnknownAge: 'Unknown time',

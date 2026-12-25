@@ -1325,7 +1325,7 @@ export const ZH_CN: Strings = {
   serveOlderScriptPlugin: (board: string, pkg: string): string => `看板程序是 ${board} 版，软件包是 ${pkg}，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`,
   pgUnreadable: (agent: string): string => `${agent} 有一份报告存到一半就断了，部分步骤可能没显示。`,
   pgHowFix: '如何修复',
-  pgFixAdvice: '让代理再报告一次进度，这条提示就会消失。如果它的 session 已经结束，可以自己补上结尾：做法见使用指南的“写到一半被截断的工作”。',
+  pgFixAdvice: '在同一个 session 里让代理再报告一次进度，这条提示就会消失。如果那个 session 已经结束，可以自己补上结尾：做法见使用指南的“写到一半被截断的工作”。',
   pgReady: '你的看板准备好了',
   pgUnreadableReply: '无法读取这段回应',
   pgUnknownAge: '时间不明',
