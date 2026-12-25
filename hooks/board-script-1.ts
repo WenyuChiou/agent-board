@@ -5637,7 +5637,7 @@ export const LINES = [
 "    return lastUnit !== undefined && !UNIT_WORD.test(after);",
 "  return !UNIT_WORD.test(after) || lastUnit?.toLowerCase() === unit.toLowerCase();",
 "};",
-"var PATH_COLON = /(?<![A-Za-z\\d])(?:[a-z]:(?=[\\\\/])|[a-z][a-z\\d+.-]{0,20}:(?=\\/\\/))/gi;",
+"var PATH_COLON = /(?<![A-Za-z\\d])(?:[A-Za-z]:(?=[\\\\/])|[a-z][a-z\\d+.-]{0,20}:(?=\\/\\/))/g;",
 "var hideColons = (text) => {",
 "  const hidden = (part) => part.replaceAll(\":\", \"﷐\").replaceAll(\"：\", \"﷑\");",
 "  return text.replace(PATH_COLON, hidden).replace(COLONED_PAIR, hidden).replace(TIME, (time, at) => isLabelled(text.slice(Math.max(0, at - 9), at), text.slice(at + time.length, at + time.length + 200)) ? time : hidden(time));",

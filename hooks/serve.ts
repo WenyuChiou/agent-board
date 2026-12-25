@@ -4087,7 +4087,7 @@ const PAGE_SCRIPT = String.raw`
       cardFold.inert = !isCardOpen;
       if (!isCardRailSelected) add(cardFold, detailIn);
       add(body, cardFold);
-      if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
+      if (qToggle) pg.mores.push({ box: card, toggle: qToggle, setOpen: setCardOpen });
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
     if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
@@ -6207,10 +6207,14 @@ const PAGE_SCRIPT = String.raw`
       var isInside = false;
       for (var node = active; node; node = node.parentNode) if (node === one.box || node === one.toggle) isInside = true;
       if (!isInside && !isIdle) return;
-      toggleClass(one.box, 'open', false);
-      one.fold.inert = true;
-      one.toggle.setAttribute('aria-expanded', 'false');
-      opened[one.openKey || ('more:' + one.key)] = false;
+      // A question card folds by its own rule: its words change with it (#521).
+      if (one.setOpen) one.setOpen(false);
+      else {
+        toggleClass(one.box, 'open', false);
+        one.fold.inert = true;
+        one.toggle.setAttribute('aria-expanded', 'false');
+        opened[one.openKey || ('more:' + one.key)] = false;
+      }
       if (isInside && active !== one.toggle) one.toggle.focus();
     });
   });

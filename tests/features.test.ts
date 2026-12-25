@@ -1414,6 +1414,7 @@ test('a choice that is a Windows path or a link keeps its drive letter and its h
     // A colon after the path or the link still opens the choices.
     ['Log is at C:/logs/a.txt: delete or keep?', ['delete', 'keep']],
     ['See https://a.example.com: ship or hold?', ['ship', 'hold']],
+    ['Folder://server/share or //backup/share?', ['//server/share', '//backup/share']],
   ] as const) expect([question, askOf(question, '', { guessed: guessBinding('', question, '') }).options]).toEqual([question, [...options]])
 })
 

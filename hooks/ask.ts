@@ -214,7 +214,8 @@ const isLabelled = (before: string, after: string): boolean => {
   return !UNIT_WORD.test(after) || lastUnit?.toLowerCase() === unit.toLowerCase()
 }
 // The colon of a drive (`C:/data`, `C:\data`) or of a link (`https://`) belongs to a choice and never opens a list (#521).
-const PATH_COLON = /(?<![A-Za-z\d])(?:[a-z]:(?=[\\/])|[a-z][a-z\d+.-]{0,20}:(?=\/\/))/gi
+// A link starts with a small letter: `Folder://server/share` is a label and a network path.
+const PATH_COLON = /(?<![A-Za-z\d])(?:[A-Za-z]:(?=[\\/])|[a-z][a-z\d+.-]{0,20}:(?=\/\/))/g
 const hideColons = (text: string): string => {
   const hidden = (part: string): string => part.replaceAll(':', '\uFDD0').replaceAll('：', '\uFDD1')
   return text.replace(PATH_COLON, hidden).replace(COLONED_PAIR, hidden)

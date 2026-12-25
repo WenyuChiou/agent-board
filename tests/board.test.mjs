@@ -19776,6 +19776,12 @@ for (const width of [1000, 1600, 390]) {
       toggleOf(card()).click()
       await dom.settle()
       assert.equal(questionOf(card()).textContent, label, 'folded again, it is the short label')
+      toggleOf(card()).click()
+      assert.equal(opened(), WHOLE_QUESTION)
+      dom.active()?.blur()
+      dom.key({ key: 'Escape' })
+      assert.equal(toggleOf(card()).getAttribute('aria-expanded'), 'false')
+      assert.equal(questionOf(card()).textContent, label, 'folded with Escape, it is the short label too')
     } finally { await board.close() }
   })
 }
