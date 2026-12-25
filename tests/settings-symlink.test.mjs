@@ -733,9 +733,14 @@ try { ${body} } catch (error) { console.error(error.message); process.exitCode =
 // Each lock child writes how long it ran, on its own clock, as it exits. This process's clock can stop for seconds while a
 // child that already finished waits to be read: on a loaded Windows runner, the 5 s guard below then ran before the close it
 // was waiting for and killed a child that had exited on time (#2187). The child's own time and its own exit decide instead.
+// Both count from the moment the child's own code runs, which it says on its fourth stream: on a loaded Windows runner the
+// start of a process can take seconds, and that is not time the save took (#2187).
 const childClock = mkdtempSync(join(tmpdir(), 'settings-lock-clock-'))
 const exitClock = join(childClock, 'exit-clock.cjs')
-writeFileSync(exitClock, "process.on('exit', () => { require('node:fs').writeFileSync(process.env.AGENT_BOARD_TEST_EXIT_CLOCK, String(performance.now())) })\n")
+writeFileSync(exitClock, `const began = performance.now()
+process.on('exit', () => { require('node:fs').writeFileSync(process.env.AGENT_BOARD_TEST_EXIT_CLOCK, String(performance.now() - began)) })
+require('node:fs').writeSync(3, 'running')
+`)
 after(() => rmSync(childClock, { recursive: true, force: true }))
 let lockChildren = 0
 const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => new Promise((resolve, reject) => {
@@ -747,10 +752,17 @@ const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => ne
   const args = ['--require', exitClock, ...(preload ? ['--require', preload] : []), ...(writer === 'cli' ? ['--input-type=module'] : []), '-e', source, '--', file, 'ok']
   const clock = join(childClock, `exit-${++lockChildren}`)
   const started = performance.now()
-  const child = spawn(process.execPath, args, { env: { ...process.env, AGENT_BOARD_TEST_EXIT_CLOCK: clock }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  const child = spawn(process.execPath, args, { env: { ...process.env, AGENT_BOARD_TEST_EXIT_CLOCK: clock }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], windowsHide: true })
   let stdout = '', stderr = '', timedOut = false, waiting = false
   // A child that wrote its exit time has ended by itself, however late this process looks.
-  const timer = setTimeout(() => { if (!existsSync(clock)) { timedOut = true; child.kill('SIGKILL') } }, 5000)
+  const endAfter = (ms, said) => setTimeout(() => {
+    if (existsSync(clock)) return
+    timedOut = true
+    stderr += `\nended by the test: ${said}`
+    child.kill('SIGKILL')
+  }, ms)
+  let timer = endAfter(30_000, 'its code did not run within 30 s')
+  child.stdio[3].once('data', () => { clearTimeout(timer); timer = endAfter(5000, 'it still ran 5 s after its code started') })
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
   child.stdout.on('data', chunk => {
@@ -761,7 +773,7 @@ const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => ne
   child.once('error', error => { clearTimeout(timer); reject(error) })
   child.once('close', status => {
     clearTimeout(timer)
-    // From the child's own start to its exit, as the child timed it; a killed child wrote none.
+    // From the child's first own line to its exit, as the child timed it; a killed child wrote none.
     const elapsed = existsSync(clock) ? Number(readFileSync(clock, 'utf8')) : performance.now() - started
     resolve({ status, stdout, stderr, timedOut, waiting, elapsed })
   })
@@ -817,7 +829,7 @@ require('node:module').syncBuiltinESMExports()
 for (const writer of ['cli', 'plugin']) {
   // Each of these writers waits out the whole 2 s lock wait before it gives up. Run one after another they took about
   // 29 s of the file's 48.6 s on Windows (#2009), so they run three at a time: each has its own folder and its own child,
-  // and three children starting together still leave each one's start inside the 3 s it is given (codex review on #2095).
+  // whose start is not counted in the 3 s it is given (#2187).
   describe(`${writer} with a 60-second-old lock`, { concurrency: 3 }, () => {
     for (const [shape, skip] of [
       ['dead pid', false], ['live pid', false], ['empty', false], ['garbage', false],
@@ -893,7 +905,7 @@ require('node:module').syncBuiltinESMExports()
     try {
       const file = join(dir, 'progress-settings.json')
       const ran = await runLockChild(writer, file, { callback: "throw new Error('synthetic callback failure')" })
-      assert.equal(ran.timedOut, false)
+      assert.equal(ran.timedOut, false, ran.stderr)
       assert.equal(ran.status, 1)
       assert.match(ran.stderr, /synthetic callback failure/)
       assert.equal(existsSync(`${file}.agent-board.lock`), false)

@@ -1972,7 +1972,7 @@ test('the pane names doctor --fix for a busy lock', async ($, on) => {
   world.files.set(lock, '{"version":1')
   world.mtimes = { ...world.mtimes, [lock]: at - 60_000 }
   await ui.press({ key: 'demo-1::Demo task::0::done' })
-  expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'A crash left a lock that blocks saving. Run npx @wenyuchiou/agent-board doctor --fix.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
   expect(world.files.get(JOURNAL)).toBeUndefined()
   world.files.delete(lock)
