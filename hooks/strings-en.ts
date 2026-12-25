@@ -377,7 +377,7 @@ export const EN: Strings = {
   suffixBlocked: ' (stuck)',
   foldedDone: (n: number): string => `${n} ${n === 1 ? 'step' : 'steps'} done`,
   foldedRest: (n: number): string => `${n} ${n === 1 ? 'step' : 'steps'} left`,
-  waitingReply: 'waiting on your reply',
+  waitingNext: 'waiting for your next message',
   backgroundRunning: 'background job running',
   answeredNote: 'answered, waiting on Claude',
   answeredWaiting: 'answered in the chat, waiting for it to carry on',

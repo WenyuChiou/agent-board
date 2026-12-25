@@ -483,19 +483,19 @@ const currentOf = (mirror: ProgressMirror, s: Strings): CurrentView | null => {
   const waitingYou = mirror.tasks.find(task => waitsOnYou(mirror, task) && !hasChatReply(task))
   const blocked = mirror.tasks.find(task => task.status !== 'completed' && task.blocked !== null)
   const done = mirror.tasks.filter(task => task.status === 'completed' && !task.handoffTo).length
-  let status = s.waitingReply
-  let tone: Tone = 'warn'
+  // A session that only stopped asked nothing, so its line is quiet; a question has a line of its own below (#221).
+  let status = s.waitingNext
+  let tone: Tone = 'quiet'
   if (mirror.state === 'done') {
     status = s.allDone
-    tone = 'quiet'
   } else if (waitingYou !== undefined) {
     status = s.waitsOnYou(waitingYou.subject)
+    tone = 'warn'
   } else if (blocked !== undefined) {
     status = s.stuck(blocked.blocked || blocked.subject)
     tone = 'alert'
   } else if (isReplied) {
     status = s.answeredWaiting
-    tone = 'quiet'
   } else if (mirror.state === 'working') {
     status = doing === undefined ? ((mirror.backgroundJobs ?? 0) > 0 && !mirror.isTurnRunning ? s.backgroundRunning : s.claudeWorking) : s.doingStep(doing.activeForm || doing.subject)
     tone = 'accent'
