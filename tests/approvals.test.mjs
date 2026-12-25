@@ -986,6 +986,8 @@ test('the card shows every field of the tool input but its description, after th
   // Claude Code asks for Bash in sandbox mode because of this field: the person must see it.
   const bash = cardOf('Bash', { command: 'npm run synthetic-build', description: 'Synthetic build', dangerouslyDisableSandbox: true })
   assert.match(bash.command, /dangerouslyDisableSandbox: true/)
+  // The page tells the question Claude lists for the same request by its session (#1014).
+  assert.equal(bash.session, 'synthetic-session-1')
   assert.match(bash.command, /^npm run synthetic-build\n/)
   assert.doesNotMatch(bash.command, /Synthetic build/)
   const tool = cardOf('mcp__synthetic__run', { command: 'git', args: ['push', '--force'] })
