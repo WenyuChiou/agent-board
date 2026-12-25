@@ -19,7 +19,7 @@ import { openBoardView, pageDom } from './e2e/lib/surfaces.mjs'
 
 const banner = 'Saving is blocked by a lock a crash left behind. Repair moves it aside, deleting nothing.'
 const busy = 'Another Agent Board program is saving right now, so nothing was moved. Press again soon.'
-const failed = 'Repair did not work. Run agent-board doctor --fix in a terminal to see why.'
+const failed = 'Repair failed. Run npx @wenyuchiou/agent-board doctor --fix in a terminal to see why.'
 const progressText = '## Synthetic\n### Check the board\n- [ ] Finish the step\n'
 const dead = 2 ** 31 - 1
 const owner = pid => JSON.stringify({ version: 1, pid, token: 'a'.repeat(32) })

@@ -1,4 +1,5 @@
 import type { ProgressMirror, ProgressProject } from '../types'
+import { ownNoteWords } from './board-note'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { waitsOnYou } from './mirror'
@@ -283,7 +284,8 @@ export const progressReport = (
     for (const task of project.tasks) {
       if (task.auto?.session === ownId || task.auto?.state === 'done' || isTaskComplete(task)) continue
       const { done: finished, total } = countSteps(task)
-      const next = task.steps[currentStepIndex(task)]?.text ?? ''
+      const nextStep = task.steps[currentStepIndex(task)]
+      const next = nextStep === undefined ? '' : ownNoteWords(task, nextStep, s)
       open.push(`- ${project.name} · ${task.title}${next === '' ? '' : `${s.pairSep}${s.reportNext(next)}`} (${finished}/${total})`)
       for (const step of task.steps) if (step.status === 'waiting') waiting.push(`- ${project.name} · ${step.text}`)
     }

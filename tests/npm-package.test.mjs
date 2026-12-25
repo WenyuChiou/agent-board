@@ -1808,8 +1808,10 @@ test('a later launcher that reuses a server without its address record still ref
       exited.then(code => fail(new Error(`the server exited with ${code}: ${stderr}`)))
     })
     const token = firstUrl.searchParams.get('t')
+    // Each read has a connection of its own: the launcher below stops this process, and the server closes a quiet connection
+    // after six seconds, which a fetch of Node 24 finds out only by using it (#2157).
     const board = async () => {
-      const response = await fetch(new URL('/api/board', firstUrl), { headers: { 'x-board-token': token, 'x-board-page': 'p-test', 'x-board-visible': '1' } })
+      const response = await fetch(new URL('/api/board', firstUrl), { headers: { connection: 'close', 'x-board-token': token, 'x-board-page': 'p-test', 'x-board-visible': '1' } })
       return JSON.parse(await response.text()).model
     }
     try {

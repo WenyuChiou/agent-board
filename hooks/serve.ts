@@ -1513,7 +1513,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'codexWaitCountdown', 'codexWaitRelease',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
-  'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
+  'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'answeredWorking', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
@@ -2067,6 +2067,7 @@ const PAGE_SCRIPT = String.raw`
     if (isHeld()) return;
     if (searchStale) { searchStale = false; if (pg.model) keepCopyFocus(function () { draw(pg.model); }); }
     if (lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); }
+    drawSettled();
   }
   function pointerReleased(event) {
     var id = String(event && event.pointerId);
@@ -2208,6 +2209,10 @@ const PAGE_SCRIPT = String.raw`
   // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
   var sentIds = {};
   var storedIds = {};
+  // Of the messages in sentIds, the ones the board no longer holds, as its newest answer said. A redraw of the board the
+  // page already had cannot tell: a message sent after that board was read is not in it (#2348).
+  var settledIds = {};
+  var isSettledUndrawn = false;
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
@@ -2778,9 +2783,10 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   // isAnswer marks a picked answer: only a message that is not an answer is remembered for the card's reset (#1579),
-  // so a picked answer stays answered while the session works on it.
+  // so a picked answer stays answered while the session works on it, also after own words that were taken back.
   function nativeAct(key, text, delivery, session, asked, fp, go, line, isAnswer) {
     if (isUnreachable) return Promise.resolve(false);
+    if (isAnswer) delete sentIds[key];
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
     var slot = JSON.stringify([key, session, asked]);
@@ -3498,8 +3504,8 @@ const PAGE_SCRIPT = String.raw`
     if (entry.node) toggleClass(entry.node, 'selected', true);
     if (entry.trigger) entry.trigger.setAttribute('aria-expanded', 'true');
   }
-  // The first screen describes work, so diagnostic identifiers and logs stay out of its labels.
-  function clean(value, maxLen) {
+  // The words as the AI wrote them, or the text inside a reply that came as data.
+  function wholeWords(value) {
     var text = String(value || '').trim();
     if (/^[{[]/.test(text)) {
       try {
@@ -3507,6 +3513,11 @@ const PAGE_SCRIPT = String.raw`
         text = typeof data === 'string' ? data : ['text', 'message', 'summary', 'content', 'reply'].map(function (key) { return data && data[key]; }).find(function (one) { return typeof one === 'string'; }) || w('pgUnreadableReply');
       } catch (e) {}
     }
+    return text;
+  }
+  // The first screen describes work, so diagnostic identifiers and logs stay out of its labels.
+  function clean(value, maxLen) {
+    var text = wholeWords(value);
     var limit = typeof maxLen === 'number' && maxLen > 0 ? maxLen : 220;
     return Array.from(text.replace(/\{\s*"[^"\n]*"\s*:[\s\S]*/g, '…')
       .replace(/\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{0,12}/gi, '…')
@@ -3788,9 +3799,12 @@ const PAGE_SCRIPT = String.raw`
     var project = clean(ref.repo || ask.project, Infinity);
     var projectName = project ? el('span', 'c-project', project) : null;
     if (projectName) projectName.title = project;
-    var text = clean(isStuck ? ask.title : ask.text);
-    var question = el('p', 'q', text);
-    question.setAttribute('title', text);
+    // Folded, a card says its question in two lines without paths and ids. Once it is opened, here, in the panel or in the
+    // phone's sheet, the whole question stands there: a path or its last condition may be what the answer depends on (#521).
+    var text = clean(isStuck ? ask.title : ask.text, Infinity);
+    var whole = wholeWords(isStuck ? ask.title : ask.text);
+    var question = el('p', 'q', isOlder || isCardOpen ? whole : text);
+    question.setAttribute('title', whole);
     var qToggle = null;
     var cardFold = null;
     var detailBtn = null;
@@ -3802,7 +3816,7 @@ const PAGE_SCRIPT = String.raw`
       detailBtn.className = 'card-detail-btn';
       detailBtn.hidden = !isWideDetail();
       detailBtn.setAttribute('aria-expanded', String(isWideDetail() && selectedKey === ref.key));
-      detailBtn.setAttribute('aria-label', w('pgDetailRail') + ': ' + text);
+      detailBtn.setAttribute('aria-label', w('pgDetailRail') + ': ' + clipShort(text, 220));
       detailBtn.setAttribute('title', w('pgDetailRail'));
       var peekSvg = cloneIcon('rail-peek-icon');
       if (peekSvg) detailBtn.appendChild(peekSvg);
@@ -3811,6 +3825,7 @@ const PAGE_SCRIPT = String.raw`
     var setCardOpen = function (next) {
       if (isOlder) return;
       toggleClass(card, 'open', next);
+      if (whole !== text) question.textContent = next ? whole : text;
       if (cardFold) cardFold.inert = !next;
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
@@ -3858,14 +3873,13 @@ const PAGE_SCRIPT = String.raw`
     var openTop = isOlder ? null : add(el('div', 'open-top'), cardSurf, routePill);
     if (openTop && openTop.firstChild) add(detailIn, openTop);
     if (!isOlder) {
-      var rawAskTask = String(ask.task || '');
-      var askTitle = clean(rawAskTask, Infinity);
-      if (askTitle && askTitle !== text) {
+      var askTitle = wholeWords(ask.task);
+      if (askTitle && askTitle !== whole) {
         if (Array.from(askTitle).length > 90) add(detailHost, clipped(clipShort(askTitle, 90), askTitle, 'c-task', 'ctask:' + key));
         else add(detailHost, el('p', 'c-task', askTitle));
       }
     }
-    if (isStuck) add(detailHost, el('p', 'note', clean(ask.stuck && ask.stuck.reason)));
+    if (isStuck) add(detailHost, el('p', 'note', wholeWords(ask.stuck && ask.stuck.reason)));
     else {
       if (ask.note) add(detailHost, clipped(clean(ask.noteLine || ask.note), ask.note, 'note', 'note:' + key));
       var askTask = clean(String(ask.task || ''));
@@ -4075,13 +4089,13 @@ const PAGE_SCRIPT = String.raw`
       cardFold.inert = !isCardOpen;
       if (!isCardRailSelected) add(cardFold, detailIn);
       add(body, cardFold);
-      if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
+      if (qToggle) pg.mores.push({ box: card, toggle: qToggle, setOpen: setCardOpen });
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
     if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
     // Once the session takes a free-text message, its still-open question offers answers again (#1579).
     // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
-    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || storedIds[sentIds[key]] && Array.isArray(pg.model && pg.model.holdingIds) && pg.model.holdingIds.indexOf(sentIds[key]) === -1);
+    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || settledIds[sentIds[key]]);
     if (isOwnSentSettled && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
@@ -4118,7 +4132,7 @@ const PAGE_SCRIPT = String.raw`
         ref: ref,
         node: card,
         trigger: railTriggerKind === 'q' ? qToggle : detailBtn,
-        title: text,
+        title: whole,
         meta: [project, ageOf(ref)].filter(Boolean).join(' · '),
         renderBody: function () { return detailIn; },
       };
@@ -4230,7 +4244,7 @@ const PAGE_SCRIPT = String.raw`
       if (row.sent) add(inner, sentShown(row.sent));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
-      (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', wholeWords(question))); });
       // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has, with the
       // same line on how it arrives (#2504).
       if (sends(row.send) && row.lineText) add(inner, el('p', 'context', row.lineText));
@@ -4259,14 +4273,15 @@ const PAGE_SCRIPT = String.raw`
     // A plan-tool block with no title takes its current step as the title; only omit the step line when that title says all of it.
     if (sameName(stepRaw, title)) { step = ''; stepRaw = ''; }
     var isAnsweredWaiting = row.status === w('answeredWaiting');
+    var isAnswered = isAnsweredWaiting || row.status === w('answeredWorking');
     // The section already says whether the step is the last finished one or where the work stopped.
-    var isStepShown = !isAnsweredWaiting && (section === 'working' || section === 'stopped');
-    var rawDetail = section === 'others' && !isAnsweredWaiting ? lastFinishedRaw : isStepShown ? stepRaw : '';
-    var detail = section === 'others' && !isAnsweredWaiting ? lastFinished : isStepShown ? step : '';
+    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped');
+    var rawDetail = section === 'others' && !isAnswered ? lastFinishedRaw : isStepShown ? stepRaw : '';
+    var detail = section === 'others' && !isAnswered ? lastFinished : isStepShown ? step : '';
     // The same guard the terminal uses: a row the collapse already reads as
     // ended keeps today's stopped wording, not the grey unsure label.
     var isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended';
-    var status = isAnsweredWaiting ? w('answeredWaiting') : isUnsureRow ? w('rowUnsure', row.when) : ref.kind === 'stuck' || row.stuck ? w('pgStuck') : row.isOwn && section !== 'done' && section !== 'stopped' ? w('pgTodo') : '';
+    var status = isAnswered ? row.status : isUnsureRow ? w('rowUnsure', row.when) : ref.kind === 'stuck' || row.stuck ? w('pgStuck') : row.isOwn && section !== 'done' && section !== 'stopped' ? w('pgTodo') : '';
     var sameTitle = (pg.titleCounts && pg.titleCounts[title] || 0) > 1 ? clean(row.contextLine || row.context) : '';
     var project = showProject ? clean(ref.repo || row.project) : '';
     if (sameName(project, title)) project = '';
@@ -5686,7 +5701,6 @@ const PAGE_SCRIPT = String.raw`
     if (pg.model && held.length) everyRef(pg.model.view).map(refFacts).forEach(function (one) { known[one.key + '\u0001' + one.same] = true; });
     pg.model = model;
     latest = model;
-    if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
@@ -5956,13 +5970,26 @@ const PAGE_SCRIPT = String.raw`
     });
     if (!Array.isArray(model.holdingIds)) return;
     model.holdingIds.forEach(function (id) { storedIds[id] = true; });
-    if (isChanged) Object.keys(sentIds).forEach(function (k) { if (sentIds[k]) storedIds[sentIds[k]] = true; });
+    Object.keys(sentIds).forEach(function (k) {
+      var id = sentIds[k];
+      if (isChanged) storedIds[id] = true;
+      var isSettled = !!storedIds[id] && model.holdingIds.indexOf(id) === -1;
+      if (isSettled && !settledIds[id]) isSettledUndrawn = true;
+      settledIds[id] = isSettled;
+    });
     Object.keys(messageAttempts).forEach(function (slot) {
       var one = messageAttempts[slot];
       if (model.holdingIds.indexOf(one.id) !== -1) { one.isStored = true; return; }
       if (isChanged && one.isAnsweredOk) one.isStored = true;
       if (one.isStored && !one.sending) delete messageAttempts[slot];
     });
+  }
+  // A send can be answered after the page drew its message as settled. Nothing on the board changes then, so its card is
+  // drawn again here and offers the answers (#2347).
+  function drawSettled() {
+    if (!isSettledUndrawn || !pg.model || isHeld()) return;
+    isSettledUndrawn = false;
+    render(pg.model);
   }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
@@ -5983,7 +6010,7 @@ const PAGE_SCRIPT = String.raw`
       if (isNextHere && !unsentWords().length) { isClosed = true; location.replace(data.next); return; }
       // A newer page took over: this one stops asking and says so, once (#265).
       if (data.moved) { showMoved(data.superseded === true); return; }
-      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
+      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); drawSettled(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.
         if (data.note) { reachable(); isReadFailing = true; paintFresh(); say(data.note, 'alert'); }
@@ -5994,9 +6021,9 @@ const PAGE_SCRIPT = String.raw`
       heardFromBoard();
       if (data.barStyle) barStyleShown(data.barStyle);
       if (data.lang && !settingsLanguage.disabled) { languageKept = data.lang; settingsLanguage.value = data.lang; }
-      notifyWaiting(data.model);
       connections = data.messaging && data.messaging.connections || [];
       latestApprovals = data.approvals || null;
+      notifyWaiting(data.model);
       approvalsSwitchShown(latestApprovals);
       versionSwitchShown(data.versionCheck);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });
@@ -6004,9 +6031,11 @@ const PAGE_SCRIPT = String.raw`
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).
       if (text !== last && isHeld()) {
         boardEtag = '';
+        isSettledUndrawn = false;
       }
       else if (text !== last) {
         last = text;
+        isSettledUndrawn = false;
         render(data.model);
         if (presence) { presence.remove(); presence = null; }
         // Show actionable progress delays, never transport inventory or native identifiers.
@@ -6021,6 +6050,7 @@ const PAGE_SCRIPT = String.raw`
           board.insertAdjacentElement('afterend', presence);
         }
       }
+      else drawSettled();
       // After any render, which sets the title.
       if (data.front) showFront(data.front);
       // The world on this refresh is the one the return is compared with.
@@ -6180,10 +6210,14 @@ const PAGE_SCRIPT = String.raw`
       var isInside = false;
       for (var node = active; node; node = node.parentNode) if (node === one.box || node === one.toggle) isInside = true;
       if (!isInside && !isIdle) return;
-      toggleClass(one.box, 'open', false);
-      one.fold.inert = true;
-      one.toggle.setAttribute('aria-expanded', 'false');
-      opened[one.openKey || ('more:' + one.key)] = false;
+      // A question card folds by its own rule: its words change with it (#521).
+      if (one.setOpen) one.setOpen(false);
+      else {
+        toggleClass(one.box, 'open', false);
+        one.fold.inert = true;
+        one.toggle.setAttribute('aria-expanded', 'false');
+        opened[one.openKey || ('more:' + one.key)] = false;
+      }
       if (isInside && active !== one.toggle) one.toggle.focus();
     });
   });
