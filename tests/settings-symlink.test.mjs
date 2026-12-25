@@ -905,7 +905,7 @@ require('node:module').syncBuiltinESMExports()
     try {
       const file = join(dir, 'progress-settings.json')
       const ran = await runLockChild(writer, file, { callback: "throw new Error('synthetic callback failure')" })
-      assert.equal(ran.timedOut, false)
+      assert.equal(ran.timedOut, false, ran.stderr)
       assert.equal(ran.status, 1)
       assert.match(ran.stderr, /synthetic callback failure/)
       assert.equal(existsSync(`${file}.agent-board.lock`), false)
