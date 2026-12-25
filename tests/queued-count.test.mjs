@@ -135,8 +135,8 @@ test('one file fed to the CLI gives the same count on --status, --json and the t
     assert.match(terminal, new RegExp(`⚠ 1 ${EN.countWaiting}`))
     assert.ok(terminal.includes(EN.boardQueuedCount(1)), terminal)
     // The three tables carry the new line in the same place.
-    assert.equal(ZH_TW.boardQueuedCount(2), '2 項排隊中')
-    assert.equal(STRINGS['zh-CN'].boardQueuedCount(2), '2 项排队中')
+    assert.equal(ZH_TW.boardQueuedCount(2), '2 項已送出')
+    assert.equal(STRINGS['zh-CN'].boardQueuedCount(2), '2 项已送出')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -176,6 +176,21 @@ test('one queued answer hands over its own question only: 1 needs you, 1 queued,
   assert.deepEqual([document.counts.needs, document.counts.queued, document.queued.length, document.needs.length], [1, 1, 1, 1])
   assert.equal(document.queued[0].text, 'Blue or green?')
   assert.equal(document.needs[0].text, 'Keep the draft?')
+})
+
+// #2505: the question stays handed over after its session took the answer, and the count line still called that answer queued.
+test('an answer the session already took is still counted, and no count line calls it queued', () => {
+  const taken = shown(storedFor('Q-1', mailbox(first)))
+  taken.messages = taken.messages.map(message => ({ ...message, status: 'accepted' }))
+  const card = serveModel(twoView(), [], EN, new Set(), false, taken, false, group).asks.find(ask => ask.text === 'Blue or green?')
+  assert.equal(card.receipt.status, 'accepted')
+  for (const s of Object.values(STRINGS)) {
+    const counts = boardCounts(twoView(), [], s, now, taken)
+    assert.deepEqual({ needs: counts.needs, queued: counts.queued }, { needs: 1, queued: 1 })
+    const terminal = boardText(twoView(), [], s, { width: 100, isColor: false, messaging: taken }).split('\n')[0]
+    assert.ok(terminal.includes(`◌ ${s.boardQueuedCount(1)}`), terminal)
+    assert.doesNotMatch(terminal, /queued|排隊|排队/)
+  }
 })
 
 test('an answer bound to another question hands over neither of these', () => {

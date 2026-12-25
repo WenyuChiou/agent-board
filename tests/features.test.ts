@@ -2909,8 +2909,14 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(worded)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', worded)!)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', `Progress  ${worded}`)!)).toBe(false)
-  // The line the board prints, its queued count included, is still the board.
+  // The line the board prints, its count of sent answers included, is still the board.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 sent  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('進度  ⚠ 1 等你  ◌ 2 項已送出  ◐ 0 進行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项已送出  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 sent to staging  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
+  // A board from before #2505 calls the same answers queued.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('進度  ⚠ 1 等你  ◌ 2 項排隊中  ◐ 0 進行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   // Extra words in one middle field are a report too, not only after the last count.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◐ 0 in progress on staging  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)

@@ -1515,7 +1515,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'codexWaitCountdown', 'codexWaitRelease',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
-  'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
+  'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'answeredWorking', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
@@ -4275,14 +4275,15 @@ const PAGE_SCRIPT = String.raw`
     // A plan-tool block with no title takes its current step as the title; only omit the step line when that title says all of it.
     if (sameName(stepRaw, title)) { step = ''; stepRaw = ''; }
     var isAnsweredWaiting = row.status === w('answeredWaiting');
+    var isAnswered = isAnsweredWaiting || row.status === w('answeredWorking');
     // The section already says whether the step is the last finished one or where the work stopped.
-    var isStepShown = !isAnsweredWaiting && (section === 'working' || section === 'stopped');
-    var rawDetail = section === 'others' && !isAnsweredWaiting ? lastFinishedRaw : isStepShown ? stepRaw : '';
-    var detail = section === 'others' && !isAnsweredWaiting ? lastFinished : isStepShown ? step : '';
+    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped');
+    var rawDetail = section === 'others' && !isAnswered ? lastFinishedRaw : isStepShown ? stepRaw : '';
+    var detail = section === 'others' && !isAnswered ? lastFinished : isStepShown ? step : '';
     // The same guard the terminal uses: a row the collapse already reads as
     // ended keeps today's stopped wording, not the grey unsure label.
     var isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended';
-    var status = isAnsweredWaiting ? w('answeredWaiting') : isUnsureRow ? w('rowUnsure', row.when) : ref.kind === 'stuck' || row.stuck ? w('pgStuck') : row.isOwn && section !== 'done' && section !== 'stopped' ? w('pgTodo') : '';
+    var status = isAnswered ? row.status : isUnsureRow ? w('rowUnsure', row.when) : ref.kind === 'stuck' || row.stuck ? w('pgStuck') : row.isOwn && section !== 'done' && section !== 'stopped' ? w('pgTodo') : '';
     var sameTitle = (pg.titleCounts && pg.titleCounts[title] || 0) > 1 ? clean(row.contextLine || row.context) : '';
     var project = showProject ? clean(ref.repo || row.project) : '';
     if (sameName(project, title)) project = '';

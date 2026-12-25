@@ -303,6 +303,8 @@ claude plugin marketplace remove agent-board
 
 ## 疑難排解
 
+先執行 `npx @wenyuchiou/agent-board doctor`：它不會改動任何東西；找到問題時，會說明影響什麼、接下來該執行什麼。
+
 截斷的報告標記即使把工作標題藏進註解，仍會顯示標記未寫完的警告；隱藏的工作與原始內容不會因此改寫。
 
 獨立本機 session 即使回報短 ID 相同，只要完整原生綁定與 owner 摘要能區分，仍可各自回報；寫入時保留另一個區塊。缺少歸屬、綁定矛盾或重複歸屬仍會拒絕寫入；重試前先檢查檔案，不要刪除另一個 session 的區塊。

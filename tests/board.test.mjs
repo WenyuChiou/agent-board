@@ -5811,9 +5811,9 @@ test('the terminal board prints one final result for repeated empty actions and 
 
 test('the phone page explains how to open a new address in every language without LAN access', async () => {
   const lines = {
-    en: "Can't reach the board. On the computer, run agent-board --lan again and open the new address.",
-    'zh-TW': '連不上看板。請在電腦上再執行一次 agent-board --lan，再開啟新的網址。',
-    'zh-CN': '连不上看板。请在电脑上再运行一次 agent-board --lan，再打开新地址。',
+    en: "Can't reach the board. On the computer, run npx @wenyuchiou/agent-board --lan again and open the new address.",
+    'zh-TW': '連不上看板。請在電腦上再執行一次 npx @wenyuchiou/agent-board --lan，再開啟新的網址。',
+    'zh-CN': '连不上看板。请在电脑上再运行一次 npx @wenyuchiou/agent-board --lan，再打开新地址。',
   }
   for (const [lang, line] of Object.entries(lines)) {
     const source = `${BOARD_SCRIPT}\nprocess.stdout.write(servePage(STRINGS[${JSON.stringify(lang)}], 'synthetic', true))\n`
@@ -6177,14 +6177,14 @@ test('the page helper flush leaves a pending press available to resolve', async 
 
 test('L5 restarted server: an old page tab disables its buttons and says how to reconnect', { timeout: 30_000 }, async () => {
   const lines = {
-    en: "Can't reach the board. Run agent-board again; it opens a new page, and you can close this one.",
-    'zh-TW': '連不上看板。請再執行一次 agent-board；新的頁面會自動開啟，這個分頁可以關閉。',
-    'zh-CN': '连不上看板。请再运行一次 agent-board；新页面会自动打开，这个标签页可以关闭。',
+    en: "Can't reach the board. Run npx @wenyuchiou/agent-board again; it opens a new page, and you can close this one.",
+    'zh-TW': '連不上看板。請再執行一次 npx @wenyuchiou/agent-board；新的頁面會自動開啟，這個分頁可以關閉。',
+    'zh-CN': '连不上看板。请再运行一次 npx @wenyuchiou/agent-board；新页面会自动打开，这个标签页可以关闭。',
   }
   const phoneLines = {
-    en: "Can't reach the board. On the computer, run agent-board --lan again and open the new address.",
-    'zh-TW': '連不上看板。請在電腦上再執行一次 agent-board --lan，再開啟新的網址。',
-    'zh-CN': '连不上看板。请在电脑上再运行一次 agent-board --lan，再打开新地址。',
+    en: "Can't reach the board. On the computer, run npx @wenyuchiou/agent-board --lan again and open the new address.",
+    'zh-TW': '連不上看板。請在電腦上再執行一次 npx @wenyuchiou/agent-board --lan，再開啟新的網址。',
+    'zh-CN': '连不上看板。请在电脑上再运行一次 npx @wenyuchiou/agent-board --lan，再打开新地址。',
   }
   for (const [lang, line] of Object.entries(lines)) {
     const board = await page('', {}, ['--lang', lang])
@@ -7084,7 +7084,7 @@ test('--serve --quiet-board prints only the page address lines', { timeout: 40_0
     assert.ok(againOpenUrl, again)
     assert.equal(new URL(againOpenUrl).origin, new URL(openUrl).origin)
     assert.deepEqual(again.trim().split('\n'), [
-      'This board is configured to close after 10 minutes unused. Reopen with agent-board.',
+      'This board is configured to close after 10 minutes unused. Reopen with npx @wenyuchiou/agent-board.',
       `The board you can click (tick, archive, answer): ${againOpenUrl}`,
     ])
     writeFileSync(board.path, FILE)

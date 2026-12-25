@@ -415,8 +415,15 @@ const plainAge = (s: Strings, ms: number): string => {
   return minutes < 1 ? ago.now : minutes < 60 ? ago.minutes(minutes) : minutes < 1440 ? ago.hours(Math.floor(minutes / 60)) : ago.days(Math.floor(minutes / 1440))
 }
 // Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
-const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
-const fixStep = 'agent-board doctor --fix'
+// Every command a person is told to run starts with npx: README's Quick start installs no `agent-board` command (#2133). A setup
+// step names this board's own version: npm's default may be an older release than a board installed with @next, and setup from
+// it would put the older board and hooks back.
+const setupCommand = (version: string | undefined): string => `npx @wenyuchiou/agent-board${version === undefined ? '' : `@${version}`} setup`
+const setupStep = (agent: string, version: string | undefined): string => {
+  const command = setupCommand(version)
+  return agent === 'unknown' ? command : `${retiredAgents.includes(agent) ? command.replace(/setup$/, 'remove') : command} --agent ${agent}`
+}
+const fixStep = 'npx @wenyuchiou/agent-board doctor --fix'
 type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard' | 'mailbox' | 'full'
 // What each code a hook writes to hook-errors.log means for the person. A test holds every code a hook can log to this
 // table, so a new code gets its own place; a code that is still missing reads as a failed report.
@@ -462,7 +469,7 @@ const setupUnknown = (s: Strings, check: Check): string[] => typeof check.agent 
   : [check.installed === null ? s.doctor.plain.notCheckedAgent(agentName(s, check.agent)) : check.trust === 'unknown' ? s.doctor.plain.approvalUnknown(agentName(s, check.agent)) : agentName(s, check.agent)]
 
 type Found = { problems: string[]; steps: string[]; breaks: string[] }
-const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
+const plainProblems = (problems: Check[], s: Strings, now: number, version: string | undefined): Found => {
   const p = s.doctor.plain
   const out: Found = { problems: [], steps: [], breaks: [] }
   let breaks: string | undefined
@@ -485,9 +492,9 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'LOCK_STUCK') add(p.lockStuck(plainAge(s, Number(check.ageMs))), fixStep)
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
     else if (code === 'LOCK_UNREADABLE') add(p.lockUnreadable, p.steps.waitFix)
-    else if (code === 'SETUP_RECORD_UNREADABLE') add((check.isFolder === true ? p.setupRecordFolder : p.setupRecord)(String(check.file)), p.steps.moveRecord(String(check.file), typeof check.folder === 'string' ? check.folder : undefined))
-    else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent))
-    else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
+    else if (code === 'SETUP_RECORD_UNREADABLE') add((check.isFolder === true ? p.setupRecordFolder : p.setupRecord)(String(check.file)), p.steps.moveRecord(String(check.file), setupCommand(version), typeof check.folder === 'string' ? check.folder : undefined))
+    else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent, version))
+    else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent, version))
     // The fix is the problem's own, so plain output, --json and the exit code name the same step.
     else if (code === 'PLUGIN_NOT_LOADED') add(p.pluginNotLoaded, String(check.fix))
     else if (code === 'PLUGIN_NOT_INSTALLED') add(p.pluginNotInstalled, String(check.fix))
@@ -509,7 +516,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     }
     else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
     else if (check.check === 'hooks' && hookKind(code) === 'older') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
-    else if (check.check === 'hooks' && hookKind(code) === 'setup') add(agent === 'unknown' ? p.unknownHook : p.setup(named(agent)), setupStep(agent))
+    else if (check.check === 'hooks' && hookKind(code) === 'setup') add(agent === 'unknown' ? p.unknownHook : p.setup(named(agent)), setupStep(agent, version))
     else if (check.check === 'hooks' || check.check === 'saves') {
       const found = hookKind(code, check.event)
       const kind = check.check === 'saves' ? 'saves' : found === 'older' || found === 'setup' ? 'report' : found
@@ -527,7 +534,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (kind === 'quiet') add(p.quiet(named(agent), p.times(count), when), p.steps.none, p.nothingLost)
     else if (kind === 'noBoard') add(p.noBoard(named(agent), p.times(count), when), p.steps.reopen, p.deliveryBreaks)
     // Setup writes the board script the receiver calls, so it mends a missing or older one; a slow answer passes by itself.
-    else if (kind === 'mailbox') add(p.mailbox(named(agent), p.times(count), when), setupStep(agent), p.deliveryBreaks)
+    else if (kind === 'mailbox') add(p.mailbox(named(agent), p.times(count), when), setupStep(agent, version), p.deliveryBreaks)
     // The queue drains once the board answers again; the events it refused are not coming back.
     else if (kind === 'full') add(p.queueFull(named(agent), p.times(count), when), p.steps.wait, p.reportsMissing)
     // Report failures have many causes and no one repair; --json names each one.
@@ -550,6 +557,7 @@ const plainDetails = (key: string, group: Check[], s: Strings): string => {
 
 export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now = Date.now()): { text: string; status: number } => {
   const status = checks.some(check => check.status === 'unavailable') ? 2 : checks.some(check => check.status === 'finding') ? 1 : 0
+  const version = versionOf(checks.find(check => check.check === 'versions')?.script)
   const text = isJson ? JSON.stringify({ checks }) : Object.entries(s.doctor.checks).map(([key, label]) => {
     const group = checks.filter(check => check.check === key)
     // Claude Code is not on this machine: no plugin line.
@@ -561,7 +569,7 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
       const isUnsure = group.length > 0 && group.every(check => check.status === 'not-checked') || key === 'setup' && group.some(check => setupUnknown(s, check).length > 0)
       return `${isUnsure ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
     }
-    const found = plainProblems(problems, s, now)
+    const found = plainProblems(problems, s, now, version)
     const unknown = key === 'setup' ? group.flatMap(check => setupUnknown(s, check)) : []
     return s.doctor.plain.line(label, [...found.problems, ...unknown].join(s.doctor.plain.and), found.breaks.join(s.doctor.plain.and), s.doctor.plain.next(found.steps.join(s.doctor.plain.and)))
   }).concat(checks.flatMap(check => check.check === 'ai' && check.isShown === true ? [`${agentName(s, String(check.agent))} — ${factsLine(check.facts as AgentFacts, s, String(check.agent), now)}`] : []))

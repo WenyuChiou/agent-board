@@ -303,6 +303,8 @@ The first line disconnects the other agents; finish any reported cleanup before 
 
 ## Troubleshooting
 
+Start with `npx @wenyuchiou/agent-board doctor`: it changes nothing, and for each problem it finds it says what breaks and what to run next.
+
 A cut report marker that hides task headings inside a comment still produces the cut-marker warning; the hidden tasks and original bytes remain intact.
 
 Independent local sessions with the same short report id can both keep reporting when their full native bindings and owner digests distinguish them. Each writer preserves the other block. An unowned, contradictory or duplicated binding still refuses the write; inspect the file before retrying rather than removing another session’s block.

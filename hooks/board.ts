@@ -256,7 +256,7 @@ const fitWords = (raw: string, width: number, isWide: boolean): string => {
 const MARK: Record<string, string> = { done: '✓', doing: '▸', todo: '○', waiting: '●', running: '◐', blocked: '!', cancelled: '–' }
 
 // A command to run stays on one line, so it can be copied.
-const NOTE_COMMAND = /agent-board doctor(?: --\w+)?/g
+const NOTE_COMMAND = /(?:npx @wenyuchiou\/)?agent-board doctor(?: --\w+)?/g
 // Recovery advice must stay readable even when it is longer than one terminal row.
 const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const columns = columnsOf(isWide)
@@ -698,7 +698,7 @@ export const chatText = (
   const isNext = (step: ViewStep): boolean => step.number !== null && step.isReplyPending !== true && !['done', 'cancelled', 'waiting'].includes(step.status)
   rows.forEach(({ row, mark }, index) => {
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
-    const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
+    const status = row.isChatReplied === true && (row.status === s.answeredWorking || row.status === s.answeredWaiting) ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
     const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
     const formattedMessage = rowMessage === undefined ? null : rowMessageLine(rowMessage, row, now ?? view.now, s)
