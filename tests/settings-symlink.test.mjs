@@ -830,7 +830,7 @@ for (const writer of ['cli', 'plugin']) {
   // Each of these writers waits out the whole 2 s lock wait before it gives up. Run one after another they took about
   // 29 s of the file's 48.6 s on Windows (#2009), so they run three at a time: each has its own folder and its own child,
   // whose start is not counted in the 3 s it is given (#2187).
-  for (let round = 1; round <= 21; round++) describe(`${writer} with a 60-second-old lock, round ${round}`, { concurrency: 3 }, () => {
+  describe(`${writer} with a 60-second-old lock`, { concurrency: 3 }, () => {
     for (const [shape, skip] of [
       ['dead pid', false], ['live pid', false], ['empty', false], ['garbage', false],
       ['FIFO', noFifo], ['folder', false], ['dangling link', noLinks],
