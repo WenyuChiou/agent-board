@@ -114,7 +114,7 @@ import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHa
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSameBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
-import { liveBoardArgv, liveBoardNote, liveBoardPage, liveBoardRefusal, liveBoardScript, pageDoneHash, pageDonePath, pageStatePath, readPageDone, readPageState } from './live-page'
+import { boardRead, boardReadArgv, boardToolInput, liveBoardArgv, liveBoardNote, liveBoardPage, liveBoardRefusal, liveBoardScript, pageDoneHash, pageDonePath, pageStatePath, readPageDone, readPageState } from './live-page'
 import {
   ANSWER_KEEP,
   answerKey,
@@ -1765,6 +1765,30 @@ const openBoard = async ($: EngineInterface): Promise<{ text: string }> => {
   const { path } = await read($, snapshot)
   const progress = path || (await progressPath($))
   return showBoardPage($, progress, s, s.boardPageOpened, true)
+}
+
+// What the agent reads when the person asks what needs them (#884): the installed board's own document. Nothing opens.
+const readBoard = async ($: EngineInterface, isWhole: boolean): Promise<{ result: string; isError?: true }> => {
+  const s = await wordsOf($)
+  const progress = (await read($, snapshot)).path || (await progressPath($))
+  const script = liveBoardScript(progress)
+  const isInstalled = async (): Promise<boolean> => isOwnBoard(await readText($, script).catch(() => ''), progress)
+  // A first read can race the existing upgrade, as a first open can.
+  if (!(await isInstalled())) {
+    if (backgroundConnect !== null) await isDoneWithin($, backgroundConnect, 5000)
+    if (!(await isInstalled())) return { result: s.boardReadNeedsInstall, isError: true }
+  }
+  let code: string
+  try {
+    const ran = await $.process.run(boardReadArgv(script, s.lang), { timeoutMs: 20000 })
+    const board = ran.isStdoutTruncated ? null : boardRead(ran.stdout, isWhole)
+    if (board !== null) return board.isError ? { result: board.text, isError: true } : { result: board.text }
+    code = ran.isStdoutTruncated ? 'TOO_LONG' : ran.exitCode === 0 ? 'NOT_JSON' : `EXIT_${ran.exitCode}`
+  } catch (error) {
+    const text = messageOf(error)
+    code = /timeout|timed out/i.test(text) ? 'ETIMEDOUT' : /\bE[A-Z]{3,}\b/.exec(text)?.[0] ?? 'NOT_RUN'
+  }
+  return { result: s.boardReadFailed(code), isError: true }
 }
 
 // A refused registration must not hide the entry (a name clash did, silently), nor stop the plugin
@@ -4716,7 +4740,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'progress', description: words.commandDescription, argumentHint: words.commandHint })
     await registerOrLog($, 'the /agent-board command', () => $.command.register({ name: 'agent-board', description: words.liveBoardCommandDescription }))
     // A refused repeat (a host that keeps the tool from an earlier start) keeps the name it gave then.
-    await isDoneWithin($, registerOrLog($, 'the agent-board tool', () => $.tool.register({ name: 'agent-board', description: words.liveBoardToolDescription })).then(registered => { boardToolName = registered?.tool ?? boardToolName }), HUNG_MS)
+    await isDoneWithin($, registerOrLog($, 'the agent-board tool', () => $.tool.register({ name: 'agent-board', description: words.liveBoardToolDescription, whenToUse: words.liveBoardToolWhen, inputSchema: boardToolInput(words) })).then(registered => { boardToolName = registered?.tool ?? boardToolName }), HUNG_MS)
     sendingOwn.clear()
     await detectHere($)
     await loadMine($, e.cwd)
@@ -5121,7 +5145,10 @@ export const register: Register = (on, options) => {
     // The agent's way to the same board (the Skill tool cannot run a command). The host names a
     // registered tool itself, so the call is matched against the name register answered; the
     // engine takes one hook without a matcher, so it is answered here.
-    if (boardToolName !== null && e.tool === boardToolName) return { result: (await openBoard($)).text }
+    if (boardToolName !== null && e.tool === boardToolName) {
+      const part = (e as { read?: unknown }).read
+      return part ? readBoard($, part === 'all') : { result: (await openBoard($)).text }
+    }
     if (e.agentId !== undefined) return next(e)
     const ran = await next(e)
     // Answered, declined or failed: the dialog this call waited on is over.

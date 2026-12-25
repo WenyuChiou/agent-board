@@ -22,6 +22,27 @@ export const liveBoardArgv = (script: string, lang: string, isInteractive = fals
   lang,
 ]
 
+// What the agent's board tool takes: nothing opens the page, `read` answers with the board itself (#884).
+export const boardToolInput = (s: Pick<Strings, 'liveBoardToolRead'>): Record<string, unknown> => ({
+  type: 'object',
+  properties: { read: { type: 'string', enum: ['now', 'all'], description: s.liveBoardToolRead } },
+  additionalProperties: false,
+})
+
+export const boardReadArgv = (script: string, lang: string): string[] => ['node', script, '--json', '--lang', lang]
+
+// The document --json prints, as the agent gets it, or the board's own sentence about why there is none; null is neither.
+// Without isWhole the long lists stay out and their counts stay in: on a heavy board they are nine tenths of the text.
+export const boardRead = (stdout: string, isWhole: boolean): { text: string; isError: boolean } | null => {
+  try {
+    const board = JSON.parse(stdout) as Record<string, unknown> | null
+    if (typeof board?.error === 'string' && board.error !== '') return { text: board.error, isError: true }
+    if (typeof board?.schemaVersion !== 'number' || !Array.isArray(board.needs)) return null
+    const { waiting, stopped, doneRecently, ...now } = board
+    return { text: JSON.stringify(isWhole ? board : now), isError: false }
+  } catch { return null }
+}
+
 // The plugin publishes only the counts and processed filenames its separate page process needs.
 export const pageStatePath = (progress: string): string => progress.replace(/[^\\/]*$/, 'progress-page-state.json')
 
