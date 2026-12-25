@@ -595,7 +595,7 @@
       "an open row and its half-typed words stay when the board shows the other of two blocks of one session (#1418)": 1277,
       "an open row stays open when its AI connects and the board knows its session by the whole id (#1418)": 1005,
       "an ordinary comment that starts with the word auto hides its lines as before and shows no warning": 2051,
-      "an own task with a finished step shows that step on its row, with no Last: before it": 11,
+      "an own task with a finished step names its next step after To do, and an agent row still names the finished one": 11,
       "an unchanged page poll does not read the question ledger again": 1527,
       "another session writing while the board ticks or archives loses neither the tick nor the archived block": 678,
       "archiving a block while its captures are still pending writes the archived copies first and takes the block": 2923,
