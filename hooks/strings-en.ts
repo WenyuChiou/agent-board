@@ -859,7 +859,7 @@ export const EN: Strings = {
   boardNoAgents: 'No agent has reported to this board yet. Connect one with: npx @wenyuchiou/agent-board setup',
   boardEmptyHow: 'When an agent starts working, its tasks show up here under its name, and anything it asks you goes to Waiting on you.',
   boardStatusLine: (needs: number, working: number): string => `${needs} need you · ${working} working`,
-  boardQueuedCount: (n: number): string => `${n} queued`,
+  boardQueuedCount: (n: number): string => `${n} sent`,
   boardUsage: 'Usage: agent-board | agent-board setup | agent-board stop | agent-board --json [--days N] · --help all for all options (--watch, --tidy [--stopped | --agent name | --older days], --all, ...)',
   boardUsageAll: 'Usage: agent-board [--print] [--status] [--watch] [--serve (old)] [--stop] [--json] [--days <days>] [--project <name>] [--tidy] [--all] [--no-open] [--lan] [--port <port>] [--lang en|zh-TW|zh-CN] [--no-color] [--theme light|dark] · --all lists idle and stopped tasks',
   boardUnknownFlag: (flag: string): string => `agent-board: unknown option "${flag}". Try npx @wenyuchiou/agent-board --version, or --help.`,
