@@ -4,6 +4,7 @@ import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFil
 import { hostname, tmpdir } from 'node:os'
 import { basename, join, sep } from 'node:path'
 import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
 import { createHash } from 'node:crypto'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
@@ -4646,6 +4647,71 @@ test('a board held 2 s that nobody polls still stops as idle (#1958)', async () 
   assert.equal(ended, 'exited 0')
 }, stallFault(), ['--idle-minutes', '0.03']))
 
+// #2492: a kept connection's idle limit, cut to about 2 s, that passes while the board is held. A request with `x-hold`
+// holds the whole board that many ms before it is answered, without using the CPU, as a slow synchronous call does.
+const keptFault = `const http = require('node:http')
+const { listen, emit } = http.Server.prototype
+http.Server.prototype.listen = function (...rest) {
+  this.keepAliveTimeout = 1000
+  return listen.apply(this, rest)
+}
+http.Server.prototype.emit = function (event, req, ...rest) {
+  if (event === 'request' && req.headers['x-hold']) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(req.headers['x-hold']))
+  return emit.call(this, event, req, ...rest)
+}
+`
+// One connection to the board, kept open between its requests. An answer is its status, or how the connection ended.
+const keptConnection = async address => {
+  const url = new URL(address)
+  const socket = connect({ host: url.hostname, port: Number(url.port) })
+  let text = ''
+  let answer = () => {}
+  let how = 'closed'
+  const ended = new Promise(done => socket.on('close', () => { answer(how); done(how) }))
+  socket.on('error', error => { how = error.code })
+  socket.on('data', data => {
+    text += data
+    const status = /^HTTP\/1\.1 (\d+) /.exec(text)
+    if (status !== null && /\r\n\r\n./.test(text)) answer(Number(status[1]))
+  })
+  await new Promise((done, fail) => { socket.once('connect', done); socket.once('error', fail) })
+  const ask = (hold = 0) => new Promise(done => {
+    text = ''
+    answer = done
+    if (socket.destroyed) return done(how)
+    socket.write(`GET /api/ping HTTP/1.1\r\nhost: ${url.host}\r\nx-board-token: ${url.searchParams.get('t')}\r\n${hold === 0 ? '' : `x-hold: ${hold}\r\n`}\r\n`)
+  })
+  return { ask, ended, close: () => socket.destroy() }
+}
+
+test('a request that waits on a kept connection while the board is held is answered, on the computer and on the phone (#2492)', { timeout: 60_000 }, async t => fixture(async board => {
+  // The phone's page has no ping: its answer is 404. A request that is cut off has no status at all.
+  const pages = [[board.address, 200]]
+  const phone = await board.call('/api/lan', {})
+  if (phone.status === 200) pages.push([phone.body.url, 404])
+  else t.diagnostic('No private network address: the phone page is not tried; the computer\'s page is.')
+  for (const [at, answer] of pages) {
+    const [holding, waiting] = [await keptConnection(at), await keptConnection(at)]
+    try {
+      assert.deepEqual(await Promise.all([holding.ask(), waiting.ask()]), [answer, answer])
+      // Held for longer than both connections may be idle; the second request arrives while the board is held.
+      const held = holding.ask(3500)
+      await pause(300)
+      assert.deepEqual([await waiting.ask(), await held], [answer, answer])
+      assert.equal(await waiting.ask(), answer)
+    } finally { holding.close(); waiting.close() }
+  }
+}, keptFault))
+
+test('a kept connection that brings nothing for its limit is still closed by the board (#2492)', { timeout: 60_000 }, async () => fixture(async board => {
+  const idle = await keptConnection(board.address)
+  try {
+    assert.equal(await idle.ask(), 200)
+    assert.equal(await Promise.race([idle.ended, pause(10_000).then(() => 'still open')]), 'closed')
+    assert.equal((await board.call('/api/ping')).status, 200)
+  } finally { idle.close() }
+}, keptFault))
+
 // The flag file holds an error code and how many renames of the claimed store fail with it.
 const failingRename = `const original = fs.renameSync
 fs.renameSync = (from, to) => {
@@ -9001,7 +9067,9 @@ test('a Codex receiver whose daemon connection is lost while its interrupt is on
     await waitFor(async () => daemon.calls().filter(one => one.argv).length === 2)
     // The turn still waits on its approval in the daemon. The next interrupt is answered.
     writeFileSync(interruptFlag, '')
-    await pause(1500)
+    await waitFor(async () => codexLastProxy(daemon).some(one => one.method === 'turn/interrupt'))
+    // Long enough for a second one, which must not come.
+    await pause(500)
     const methods = codexLastProxy(daemon).filter(one => one.method).map(one => one.method)
     assert.deepEqual([codexLastProxy(daemon).filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId), methods.includes('thread/read') && methods.indexOf('thread/read') < methods.indexOf('turn/interrupt'), codexStarts(daemon)], [['turn-delivery'], true, 1])
   } finally { await receiver.close() }
@@ -9012,14 +9080,20 @@ test('a Codex turn that waits on an approval when the daemon connection is lost 
   const daemon = codexDaemon(dir, { approval: 'hold', pidFile })
   const receiver = codexReceiver(board, daemon, { approvalMs: 3000 })
   try {
-    assert.equal(await codexSend(board, await codexConnection(board)), 200)
+    const connection = await codexConnection(board)
+    // Before the message is sent, so before its turn can have begun to wait.
+    const sent = Date.now()
+    assert.equal(await codexSend(board, connection), 200)
     await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'accepted')
     const began = Date.now()
     process.kill(Number(readFileSync(pidFile, 'utf8')))
     await waitFor(async () => daemon.calls().filter(one => one.argv).length === 2)
     assert.ok(Date.now() - began < 2500, 'the connection was lost before the approval limit')
     assert.equal(codexMethods(daemon).includes('turn/interrupt'), false)
-    await pause(Math.max(0, 3000 - (Date.now() - began)) + 1500)
+    await waitFor(async () => codexLastProxy(daemon).some(one => one.method === 'turn/interrupt'))
+    assert.ok(Date.now() - sent >= 3000, 'the turn was stopped at the limit, not before')
+    // Long enough for a second one, which must not come.
+    await pause(500)
     assert.deepEqual([codexLastProxy(daemon).filter(one => one.method === 'turn/interrupt').map(one => one.params.turnId), codexStarts(daemon)], [['turn-delivery'], 1])
   } finally { await receiver.close() }
 }))
@@ -14256,9 +14330,20 @@ test('a message an automatic receiver gave back stays queued with its text acros
   const dir = mkdtempSync(join(tmpdir(), 'board-idle-giveback-'))
   const args = ['--messages-dir', join(dir, 'messages'), '--idle-minutes', '0.01']
   const id = 'AB-2634-GIVEBACK'
+  // The board's idle check, the one timer of 600 ms (its limit here), does nothing until `idleGo` is there. So the board
+  // goes idle after the rounds below, however long they take: a receiver's calls do not count as use (#2662).
+  const idleGo = join(dir, 'idle-go'), idleHeld = join(dir, 'idle-held')
+  const holdIdle = `
+const every = global.setInterval
+global.setInterval = (check, ms, ...rest) => {
+  if (ms !== 600) return every(check, ms, ...rest)
+  fs.writeFileSync(${JSON.stringify(idleHeld)}, '')
+  return every(() => { if (fs.existsSync(${JSON.stringify(idleGo)})) check() }, ms, ...rest)
+}
+`
   let board
   try {
-    board = await start(dir, '', args)
+    board = await start(dir, holdIdle, args)
     transportRow(dir, 'fixture', 'giveback-session')
     const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'giveback-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
     assert.equal((await board.call('/api/messages/send', { id, target: receiver.id, turn: 'session', text: 'Check the build.' })).status, 200)
@@ -14267,7 +14352,11 @@ test('a message an automatic receiver gave back stays queued with its text acros
       const taken = (await board.call('/api/messages/poll', { connection: receiver.id, secret: receiver.secret, turn: 'session' })).body.messages
       assert.deepEqual(taken.map(one => one.id), [id], 'take ' + round)
       assert.equal((await board.call('/api/messages/receipt', { connection: receiver.id, secret: receiver.secret, id, nonce: taken[0].nonce, status: 'unsent' })).status, 200, 'give back ' + round)
+      // Over twice the idle limit: without the hold the board would be gone before the next round.
+      if (round === 1) await pause(1500)
     }
+    assert.ok(existsSync(idleHeld), 'the idle check was not the timer held here')
+    writeFileSync(idleGo, '')
     await board.exited
     board = await start(dir, '', args)
     const stored = JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === id)

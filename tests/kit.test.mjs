@@ -1,10 +1,10 @@
 // The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -15,6 +15,7 @@ import { seenWithin } from './e2e/lib/expect.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
 import { block } from './e2e/lib/writers.mjs'
+import { setupPrograms } from './helpers/setup-programs.mjs'
 import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
 import { companionMinimum, companionPlan, DAY, heavyCompanions, isCompanionName, PLAIN_BOARD, readCompanions, unchangedLook, writeCompanions } from './kit/heavy-companions.mjs'
 import { heavyProgress, KIT_NOW } from './kit/heavy-progress.mjs'
@@ -22,7 +23,7 @@ import { hidePage } from './kit/hidden-page.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
 import { companionsOf } from './kit/open-time.mjs'
-import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
+import { isReleaseScript, itemFault, itemRoute, scriptSettings, skipOrFail, updateText, workerText } from './kit/lifecycle-checks.mjs'
 import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, pageTimes, readInBrowser, settledDraw, withBarePage } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
@@ -306,6 +307,48 @@ describe('life-cycle kit', { concurrency: true }, () => {
     assert.ok(isReleaseScript('// header\nbody\n', 'body\n'))
     assert.ok(isReleaseScript('// header\nbody\n', 'globalThis.AGENT_BOARD = {}\nbody\n'))
     assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
+  })
+
+  test('a step the walk could not take fails on CI and is skipped by name elsewhere (#2475)', () => {
+    const step = { skip: reason => 'skipped: ' + reason }
+    assert.throws(() => skipOrFail(step, 'no window here', { CI: 'true' }), /skipped on CI.*no window here/)
+    assert.equal(skipOrFail(step, 'no window here', {}), 'skipped: no window here')
+  })
+
+  test('the text of an update is all it printed before its question, or before the board when it asks nothing (#2475)', () => {
+    const board = 'Progress  ⚠ 0 need you\n\nNothing needs you\n'
+    const said = (stdout, asked, stderr = '') => updateText({ stdout, stderr }, asked, 'Progress')
+    assert.equal(said('Checking\nUpdate now? [y/N] \nUpdated\n' + board, 'Update now? [y/N] '), 'Checking\nUpdate now? [y/N] ')
+    assert.equal(said('Checking\nUpdated\n' + board), 'Checking\nUpdated\n')
+    const long = 'Progress of the update: one more line\n'.repeat(1000)
+    assert.equal(said(long + board), long)
+    assert.equal(said('Checking\nUpdated\n'), 'Checking\nUpdated\n')
+    assert.equal(said(board), '')
+    // What goes to the error stream counts too, with a question and without one.
+    assert.equal(said('Checking\n' + board, undefined, long), 'Checking\n' + long)
+    assert.equal(said('Update now? [y/N] \n' + board, 'Update now? [y/N] ', long), 'Update now? [y/N] ' + long)
+  })
+
+  test('the first line of an installed script gives its language and progress file, and a line without them is refused (#2475)', () => {
+    assert.deepEqual(scriptSettings('globalThis.AGENT_BOARD = {"hookVersion":1,"path":"C:\\\\home\\\\progress.md","lang":"zh-TW"}\nbody\n'), { lang: 'zh-TW', path: 'C:\\home\\progress.md' })
+    for (const bad of ['', '// header\nbody\n', 'body\nglobalThis.AGENT_BOARD = {"lang":"en"}\n']) assert.throws(() => scriptSettings(bad), /starts with its settings/)
+  })
+
+  test('a made-up computer finds no claude or codex but its own where the folder of Node holds one (#2475)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-board-kit-programs-'))
+    try {
+      const isWindows = process.platform === 'win32', node = basename(process.execPath), folder = join(root, 'node')
+      const real = isWindows ? ['claude.cmd', 'codex.exe'] : ['claude', 'codex']
+      mkdirSync(folder)
+      for (const name of [node, ...real]) writeFileSync(join(folder, name), 'never started')
+      const env = { PATH: 'elsewhere' }
+      setupPrograms(root, env, ['codex'], folder)
+      const [own, ...others] = env.PATH.split(delimiter)
+      assert.deepEqual(readdirSync(own).filter(name => /^codex(?:\.cmd)?$/.test(name)).length, 1)
+      for (const other of others.filter(existsSync)) assert.deepEqual(readdirSync(other).filter(name => /^(?:claude|codex)(?:\.\w+)?$/i.test(name)), [], other)
+      assert.ok(others.some(other => other.startsWith(root) && existsSync(join(other, node))), 'Node itself is still found')
+      assert.deepEqual(readdirSync(folder).sort(), [node, ...real].sort())
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 })
 

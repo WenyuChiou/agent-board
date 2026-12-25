@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import { confirmTask, takeTask, upsertAutoBlock } from '../hooks/blocks'
 import { boardAgents, boardItems, boardKey, boardLayout, boardScreen, boardText, chatText, displayColumns, emptyBoardState, fingerprint, frame, nearest256, peekInbox, pinned, routesOf, terminalLook } from '../hooks/board'
 import type { AnswerRoute } from '../hooks/board'
+import { boardCounts } from '../hooks/board-status'
 import { codexEvent, codexLifecycleStep, isLifecycleStep, LIFECYCLE_STEPS, localAgentLifecycleStep, putCodexBlock } from '../hooks/codex'
 import { applyDigest, noteChatReply, settleChatReply } from '../hooks/digest'
 import { mailboxId } from '../hooks/hook-messages'
@@ -265,6 +266,9 @@ test('a terminal board taller than the screen moves its window to show the selec
   expect(frame(null, 'a\nb\nc\nd\nkeys\n', 3, [3, 3])).toBe(`${ESC}[Hc${ESC}[K\nd${ESC}[K\nkeys${ESC}[K${ESC}[J`)
   expect(frame(null, 'a\nb\nc\nd\nkeys\n', 3, [1, 3])).toBe(`${ESC}[Hb${ESC}[K\nc${ESC}[K\nkeys${ESC}[K${ESC}[J`)
   expect(frame(null, 'a\nb\nc\nd\nkeys\n', 3, [0, 0])).toBe(`${ESC}[Ha${ESC}[K\nb${ESC}[K\nkeys${ESC}[K${ESC}[J`)
+  // What stands under the board takes its own rows, and the keys line stays right above it.
+  expect(frame(null, 'a\nb\nc\nd\nkeys\n', 6, [3, 3], ['', 'hint'], 3)).toBe(`${ESC}[Hc${ESC}[K\nd${ESC}[K\nkeys${ESC}[K\n${ESC}[K\nhint${ESC}[K${ESC}[J`)
+  expect(frame(null, 'a\nkeys\n', 0, null, ['', 'hint'])).toBe(`${ESC}[Ha${ESC}[K\nkeys${ESC}[K\n${ESC}[K\nhint${ESC}[K${ESC}[J`)
   const s = STRINGS.en
   const tasks = Array.from({ length: 12 }, (_, n) => `### Synthetic task ${n + 1}\n- [ ] Step of task ${n + 1}\n`).join('')
   const view = viewOf(`# Progress\n\n## notes\n${tasks}`)
@@ -619,6 +623,24 @@ test('a working Codex or local agent placeholder step matches its state in all l
   }
 })
 
+test('a session at work on your answer is counted as work for thirty minutes, and then as one that has yet to carry on', () => {
+  const s = STRINGS.en
+  for (const [minutes, working, status] of [[29, 1, s.answeredWorking], [31, 0, s.answeredWaiting]] as const) {
+    const start = codexEvent(null, { session_id: 's-402', hook_event_name: 'SessionStart' }, at(50), s)
+    const asked = codexEvent(codexEvent(start, { session_id: 's-402', hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' }, at(49), s),
+      { session_id: 's-402', hook_event_name: 'Stop', turn_id: 'turn-1', question: 'Deploy to production?' }, at(45), s)
+    const answered = codexEvent(asked, { session_id: 's-402', hook_event_name: 'UserPromptSubmit', turn_id: 'turn-2' }, at(minutes), s)
+    const file = `# Progress\n\n## backend\n${putCodexBlock('', answered, '0'.repeat(64))}\n`
+    const view = buildView(parseProgress(file), [], null, NOW, 0, {}, s)
+    expect(view.groups[0]?.rows[0]?.status).toBe(status)
+    expect(boardCounts(view, [], s, NOW)).toMatchObject({ needs: 0, working })
+    // The person stopped the turn: the session waits again, and nothing is at work.
+    const stopped = buildView(parseProgress(file.replace('state=working', 'state=waiting')), [], null, NOW, 0, {}, s)
+    expect(stopped.groups[0]?.rows[0]?.status).toBe(s.answeredWaiting)
+    expect(boardCounts(stopped, [], s, NOW)).toMatchObject({ needs: 0, working: 0 })
+  }
+})
+
 test('a reply typed in chat changes every board surface while its durable question stays open', () => {
   const OWNER = '0'.repeat(64)
   for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
@@ -626,15 +648,19 @@ test('a reply typed in chat changes every board surface while its durable questi
     const ledgerOf = (file: string, previous = emptyQuestions()) => observeQuestions(previous, parseProgress(file), null, [], NOW, true).ledger
     const unresolved = (ledger: QuestionLedger) => ledger.records.filter(record => record.isUnresolved).map(record => record.id)
     const viewOfFile = (file: string, ledger: QuestionLedger) => buildView(parseProgress(file), [], null, NOW, 0, {}, s, [], {}, ledger)
-    const checkWaitingForAgent = (view: ReturnType<typeof buildView>) => {
+    const pageOf = (view: ReturnType<typeof buildView>) => serveModel(view, [], s, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, unreadable: [], versions: { board: 'synthetic', package: null } })
+    const checkAtWork = (view: ReturnType<typeof buildView>) => {
       expect(view.overview.waiting).toBe(0)
       expect(view.waiting).toEqual([])
-      expect(view.groups[0]?.rows[0]?.status).toBe(s.answeredWaiting)
-      const page = serveModel(view, [], s)
+      expect(view.groups[0]?.rows[0]?.status).toBe(s.answeredWorking)
+      const page = pageOf(view)
       expect(page.counts.waiting).toBe(0)
-      expect(page.groups[0]?.rows[0]?.status).toBe(s.answeredWaiting)
-      expect(boardScreen(view, [], emptyBoardState, s, { width: 120, isColor: false })).toContain(s.answeredWaiting)
-      expect(chatText(view, [], [], s, '/synthetic/home')).toContain(s.answeredWaiting)
+      expect(page.groups[0]?.rows[0]?.status).toBe(s.answeredWorking)
+      expect(boardScreen(view, [], emptyBoardState, s, { width: 120, isColor: false })).toContain(s.answeredWorking)
+      expect(chatText(view, [], [], s, '/synthetic/home')).toContain(s.answeredWorking)
+      // The agent works on the answer, so the page and the one-line status count it as work.
+      expect(page.view!.working).toHaveLength(1)
+      expect(boardCounts(view, [], s, NOW).working).toBe(1)
     }
 
     // 1. Codex: Prompt submitted in agent chat
@@ -670,14 +696,14 @@ test('a reply typed in chat changes every board surface while its durable questi
     expect(reported.replied).toBeUndefined()
     expect(reported.steps[reported.asked!]).toBe('- [x] Deploy to production?')
 
-    // Newer prompt submitted in Codex session chat: question leaves Needs you, row says answeredWaiting
+    // Newer prompt submitted in Codex session chat: question leaves Needs you, row says answeredWorking
     const answered = codexEvent(askStop, typed, at(2), s)
     expect(answered.replied).toBe(at(2))
 
     const fileReplied = `# Progress\n\n## backend\n${putCodexBlock('', answered, OWNER)}\n`
     const pending = ledgerOf(fileReplied, original)
     expect(unresolved(pending)).toEqual(unresolved(original))
-    checkWaitingForAgent(viewOfFile(fileReplied, pending))
+    checkAtWork(viewOfFile(fileReplied, pending))
     expect(unresolved(resolveQuestion(pending, unresolved(original)[0]!, NOW))).toEqual([])
 
     // Agent's next report without question settles it
@@ -721,7 +747,7 @@ test('a reply typed in chat changes every board surface while its durable questi
     const olderPromptTurn = { agent: 'gemini', event: 'prompt' as const, session: 's-inbox', id: 's-inbox', cwd: '/workspace/frontend', project: 'frontend', prompt: '', answer: '', transcript: '', at: NOW - 120_000 }
     expect(answerAgentPrompt(geminiMirror, olderPromptTurn, NOW)).toBeNull()
 
-    // Newer prompt answers agent: sets replied, leaves Needs you, row says answeredWaiting
+    // Newer prompt answers agent: sets replied, leaves Needs you, row says answeredWorking
     const promptTurn = { agent: 'gemini', event: 'prompt' as const, session: 's-inbox', id: 's-inbox', cwd: '/workspace/frontend', project: 'frontend', prompt: '', answer: '', transcript: '', at: NOW - 50_000 }
     const answeredMirror = answerAgentPrompt(geminiMirror, promptTurn, NOW)!
     expect(answeredMirror).not.toBeNull()
@@ -731,7 +757,7 @@ test('a reply typed in chat changes every board surface while its durable questi
     const fileGeminiReplied = upsertAutoBlock(fileGeminiWaiting, answeredMirror, s)
     const inboxPending = ledgerOf(fileGeminiReplied, inboxOriginal)
     expect(unresolved(inboxPending)).toEqual(unresolved(inboxOriginal))
-    checkWaitingForAgent(viewOfFile(fileGeminiReplied, inboxPending))
+    checkAtWork(viewOfFile(fileGeminiReplied, inboxPending))
 
     // 3. Claude Mirror: Typing in chat sets replied and leaves Needs you
     const claudeMirror = applyTaskCreate(emptyMirror('claude-sess-1', 'core', inboxTime, '/workspace/core'),
@@ -749,9 +775,11 @@ test('a reply typed in chat changes every board surface while its durable questi
     const viewClaudeReplied = buildView([], [], claudeReplied, NOW, 0, {}, s, [], {}, ownPending)
     expect(viewClaudeReplied.overview.waiting).toBe(0)
     expect(viewClaudeReplied.waiting).toEqual([])
+    // The panel knows whether the turn runs: one stopped with Escape is waiting to carry on, not at work.
     expect(viewClaudeReplied.current?.status).toBe(s.answeredWaiting)
+    expect(buildView([], [], { ...claudeReplied, isTurnRunning: true }, NOW, 0, {}, s, [], {}, ownPending).current?.status).toBe(s.answeredWorking)
     const claudeFile = upsertAutoBlock('# Progress\n', claudeReplied, s)
-    checkWaitingForAgent(viewOfFile(claudeFile, ledgerOf(claudeFile)))
+    checkAtWork(viewOfFile(claudeFile, ledgerOf(claudeFile)))
 
     // Next Claude report with new question asks again
     const claudeAskAgain = applyTaskCreate(settleChatReply(claudeReplied),
@@ -788,6 +816,43 @@ const hugeBoard = () => {
   }
   return cachedHugeBoard
 }
+
+test('the printed waiting list says how long each question has waited, also after a title that is cut (#2071)', () => {
+  const file = [
+    ['ab207101', 'Ship the synthetic docs', 'Publish the first pages, OK?'],
+    ['ab207102', 'A synthetic title that is much longer than one line of the terminal board can hold at eighty columns', 'Publish the second pages, OK?'],
+  ].map(([session, title, ask]) => `## docs-site
+<!-- auto session=${session} agent=codex state=waiting updated=${at(1)} -->
+### ${title}
+- [?] ${ask}
+<!-- /auto session=${session} -->
+`).join('\n')
+  // The board cannot tell two hand-kept tasks with the same words apart, so it does not know when either was asked.
+  const undated = `## docs-site\n${'### Pick the synthetic colour\n- [?] Blue or green?\n'.repeat(2)}`
+  const stuck = `## docs-site
+<!-- auto session=ab207103 agent=codex state=working updated=${at(3)} -->
+### Build the synthetic pages
+- [!] The synthetic build stops at page two
+<!-- /auto session=ab207103 -->
+`
+  const ledgerOf = (text: string): QuestionLedger => observeQuestions(emptyQuestions(), parseProgress(text), null, [], NOW - 25 * 60_000, true).ledger
+  for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
+    const s = STRINGS[lang]
+    const headsOf = (text: string, isIdleOpen: boolean): string[] => {
+      const view = buildView(parseProgress(text), [], null, NOW, 0, {}, s, [], {}, ledgerOf(text))
+      return lineList(boardText(view, [], s, { width: 80, isColor: false, isIdleOpen })).filter(line => line.startsWith('  docs-site '))
+    }
+    for (const isIdleOpen of [false, true]) {
+      const heads = headsOf(file, isIdleOpen)
+      expect(heads.filter(line => line.endsWith(` · ${s.minutesAgo(25)}`)).length).toBe(2)
+      expect(heads.some(line => line.includes('…'))).toBe(true)
+      expect(Math.max(...heads.map(line => displayColumns(line, lang !== 'en'))) <= 80).toBe(true)
+      // An age the board does not know is left out rather than said on every line.
+      expect(headsOf(undated, isIdleOpen)).toEqual(['  docs-site › Pick the synthetic colour'])
+      expect(headsOf(stuck, isIdleOpen)).toContain('  docs-site · Codex › Build the synthetic pages')
+    }
+  }
+})
 
 test('--print on huge is 40 lines or less', { timeoutMs: 30_000 }, () => {
   const s = STRINGS['zh-TW']
@@ -901,7 +966,8 @@ test('the capped watch screen keeps a selected recent task visible before a key 
   for (let i = 0; i < 6; i++) {
     state = pinned(state, items)
     const layout = boardLayout(view, [], state, s, { width: 80, isColor: false })
-    if (items[state.selected]?.key === 'row:demo::Finished 1') {
+    const chosen = items[state.selected]
+    if (chosen?.type === 'row' && chosen.row.title === 'Finished 1') {
       const screenLines = lineList(layout.screen)
       expect(screenLines.length).toBeLessThanOrEqual(24)
       expect(layout.focus).not.toBeNull()

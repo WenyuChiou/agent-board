@@ -2,6 +2,7 @@ import type { On, RenderPropsOf } from 'claude-code'
 import { mock } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../../hooks/connect-worker'
+import { blockId } from '../../hooks/inbox'
 import { FLUSH_DONE, LEDGER_FLUSH, LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../../hooks/ledger-move'
 import { sha256 } from '../../hooks/sha256'
 import { SETTINGS_READ } from '../../hooks/settings-script'
@@ -18,6 +19,9 @@ export const visiblePaneText = (node: unknown): string => {
   const element = node as { type?: string; props?: { label?: string }; children?: unknown[] }
   return [element.type === 'Button' || element.type === 'Link' ? element.props?.label ?? '' : '', ...(element.children ?? []).map(visiblePaneText)].join(' ')
 }
+
+// The key the board gives an AI's task: its project and its session, not its title (#1418).
+export const taskKey = (project: string, agent: string, session: string): string => `${project}::~${blockId(agent, session)}`
 
 export const FILE = '/home/me/.claude/progress.md'
 export const INBOX = '/home/me/.claude/progress-inbox'

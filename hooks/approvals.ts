@@ -87,6 +87,7 @@ export type ApprovalCard = {
   turn: string
   state: ApprovalState
   agent: string
+  session: string
   title: string
   tool: string
   command: string
@@ -297,5 +298,5 @@ export const approvalCards = (items: readonly Approval[], view: View, isPaired: 
     const canPress = isPaired && item.turn !== '' && !item.isCut && item.state === 'shown'
     const note = item.turn === '' ? s.approvalAnswerInWindow : item.isCut ? s.approvalTooLong : item.state === 'window' ? s.approvalAskedInWindow : !isPaired ? s.approvalNoSecret : item.state === 'asking' ? s.approvalShowing : ''
 
-    return { id: item.id, turn: item.turn, state: item.state, agent: item.agent, title: approvalTitle(view, item.agent, item.session, s), tool: item.tool, command: item.command, isSubagent: item.isSubagent, canMessage: item.canMessage, canPress, note }
+    return { id: item.id, turn: item.turn, state: item.state, agent: item.agent, session: item.session, title: approvalTitle(view, item.agent, item.session, s), tool: item.tool, command: item.command, isSubagent: item.isSubagent, canMessage: item.canMessage, canPress, note }
   })

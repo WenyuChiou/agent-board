@@ -447,7 +447,8 @@ test('terminal board retains unconfirmed done rows past 7 days and executes d a 
   assert.equal(view.recent.map(item => item.title).includes('Recent waiting done'), true)
   assert.deepEqual((view.doneRows ?? []).map(row => row.title).sort(), ['Eight day ended done', 'Recent waiting done'])
   assert.deepEqual(view.finished.map(item => item.title).sort(), ['Eight day ended done', 'Recent waiting done'])
-  assert.ok(model.view.all.done.some(ref => ref.key.includes('Eight day ended done')))
+  const oldKey = model.finished.find(row => row.title === 'Eight day ended done').key
+  assert.ok(model.view.all.done.some(ref => ref.key === oldKey))
   const dom = await pageDom(servePage(EN, 'synthetic'), model)
   openBoardView(dom, 'all', EN.pgDone)
   assert.ok(dom.node('board').readText.includes('Eight day ended done'))

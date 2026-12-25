@@ -35,7 +35,8 @@ after(async () => {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
 
-const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=codex state=working updated=2026-11-16T12:00:00Z -->\n### ${title}\n- [~] Check the synthetic routes\n<!-- /auto session=abcd1234 -->\n`
+// The project carries the title too: a folded row's title is not in the board's first answer, its project is.
+const blockOf = title => `## ${title}\n<!-- auto session=abcd1234 agent=codex state=working updated=2026-11-16T12:00:00Z -->\n### ${title}\n- [~] Check the synthetic routes\n<!-- /auto session=abcd1234 -->\n`
 
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
@@ -1083,5 +1084,34 @@ test('serve: the watch on the address file folder is closed on its next event on
     } finally {
       await board.close()
     }
+  }
+})
+
+test('serve: an address file folder that was removed and made again at once is watched anew on the next event (#2694)', async () => {
+  for (const name of [null, 'board.json']) {
+    const watchers = []
+    const fs = (path, listener) => {
+      const watcher = Object.assign(new EventEmitter(), { path, listener, isClosed: false, close() { this.isClosed = true } })
+      watchers.push(watcher)
+      return watcher
+    }
+    let folder = ''
+    const board = await startBoard({ fs, holdMs: 60_000, addressFile: root => { folder = join(root, 'address'); mkdirSync(folder); return join(folder, 'board.json') } })
+    const opened = () => watchers.filter(one => one.path === folder && !one.isClosed)
+    try {
+      const [watcher] = opened()
+      watcher.listener('rename', name)
+      assert.deepEqual(opened(), [watcher], 'an event of the folder that is still the same one leaves its watch open')
+      renameSync(folder, `${folder}-old`)
+      mkdirSync(folder)
+      watcher.listener('rename', name)
+      assert.equal(watcher.isClosed, true, `after an event naming ${name}`)
+      assert.equal(opened().length, 1, 'the new folder is watched')
+      opened()[0].listener('rename', name)
+      assert.equal(opened().length, 1)
+    } finally {
+      await board.close()
+    }
+    assert.deepEqual(opened(), [], 'the server closes the new watch as it ends')
   }
 })

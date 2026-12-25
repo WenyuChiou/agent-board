@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync, watch } from 'node:fs'
+import { readFileSync, readdirSync, statSync, watch } from 'node:fs'
 import { join } from 'node:path'
 
 type FileWatcher = {
@@ -12,6 +12,9 @@ type InboxEntry = { name: string; at: number; body: string }
 const identityOf = (directory: string): string => {
   const found = statSync(directory, { bigint: true })
   return `${found.dev}:${found.ino}:${found.birthtimeNs}`
+}
+const isFolder = (directory: string, watched: string): boolean => {
+  try { return identityOf(directory) === watched } catch { return false }
 }
 
 // The inbox is mutable. A watcher can spare unchanged display reads, but actions read fresh,
@@ -47,10 +50,12 @@ export const recentInboxFiles = (options: {
   const watchDirectory = () => {
     if (!options.isPersistent || isClosed || hasFailed || watcher !== null) return
     try {
+      const watched = identityOf(options.directory)
       const current = (options.watchFiles ?? ((directory, listener) => watch(directory, listener)))(options.directory, (_event, name) => {
         const isAccepted = name !== null && options.accepts(String(name))
-        // Windows can keep reporting a removed folder until its own watcher is closed.
-        if (!isAccepted && !existsSync(options.directory)) {
+        // Windows can keep reporting a removed folder until its own watcher is closed, also when a new folder has taken
+        // its place (#2694). The next read watches that one.
+        if (!isAccepted && !isFolder(options.directory, watched)) {
           if (watcher === current) { watcher = null; isUncertain = true }
           current.close()
           return

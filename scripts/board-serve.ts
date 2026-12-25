@@ -4,11 +4,11 @@
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, statSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import type { GroupOptions } from '../hooks/serve'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -30,7 +30,7 @@ import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resum
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
 import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
-import { watchBoard } from './board-watch'
+import { folderAt, watchBoard } from './board-watch'
 import { IDLE_RETRY_MS, idleStep } from './board-idle'
 import type { IdleWatch } from './board-idle'
 import type { BoardWatch, WatchFn } from './board-watch'
@@ -165,7 +165,7 @@ const isWindows = process.platform === 'win32'
 const MAX_BODY = 64 * 1024
 // The most rows one press of a Done section's archive icon takes (#2499).
 const ARCHIVE_SHOWN_LIMIT = 500
-// That press sends each row's key, which holds its project heading and task title, and fingerprint: 500 rows of ordinary
+// That press sends each row's key, which holds its project heading, its title and its fingerprint: 500 rows of ordinary
 // titles pass 64 KB, and short titles under one long heading pass 1 MB, so its body from the computer has a budget of its
 // own, 500 rows of about 8,000 characters each (Greptile and Codex on #2534). The page on the network keeps 64 KB. The
 // request is checked for its token before the body is read.
@@ -434,6 +434,16 @@ const refreshPackageVersion = (version: string): boolean => {
   olderScript = olderScriptUpdate()
   return true
 }
+
+// Node closes a kept connection that brought nothing for a few seconds. After the event loop was held (a slow callback, a
+// busy machine), that limit is judged before the requests that came meanwhile are read, as in board-idle.ts, so a send or
+// a receipt that already waits would be cut off, and those are never tried again. One turn of the loop later it has been
+// read, and only a connection that still brought nothing is closed (#2492).
+const keepWaitingRequests = (server: Server): Server =>
+  server.on('timeout', (socket: Socket) => {
+    const seen = socket.bytesRead
+    setImmediate(() => { if (socket.bytesRead === seen) socket.destroy() })
+  })
 
 const json = (res: ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { ...HEADERS, 'content-type': 'application/json; charset=utf-8' })
@@ -1086,11 +1096,11 @@ export const startServer = (o: ServeOptions): void => {
   const listenLan = (address: string): Promise<{ url: string } | { note: string }> =>
     new Promise(done => {
       const token = randomBytes(16).toString('base64url')
-      const lanServer = createServer((req, res) => {
+      const lanServer = keepWaitingRequests(createServer((req, res) => {
         handle(req, res, true).catch(() => {
           if (!res.headersSent) json(res, 500, {})
         })
-      })
+      }))
       const attempt = (at: number): void => {
         const fail = (error: NodeJS.ErrnoException): void => {
           // The first try's callback would fire too once the second one listens.
@@ -1986,8 +1996,9 @@ export const startServer = (o: ServeOptions): void => {
           seen.add(key)
           const action = serveAction(items, { key, type: 'archive', text: '', session: '', asked: '', fp: text(one.fp), line: undefined, connection: '', turn: '' }, o.s, isLan, [], true, o.allowResume, o.routes, hidden)
           if (action.type === 'archive') { actions.push(action); continue }
-          const named = items.find(item => item.type === 'row' && item.row.key === key)
-          refusals.push({ title: named?.type === 'row' ? named.row.title : key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
+          // A row that left the board since the page drew it is named by the title the page showed.
+          const named = items.find(item => item.key === key)
+          refusals.push({ title: named?.type === 'row' ? named.row.title : text(one.title) || key, note: action.type === 'refuse' ? action.note : o.s.archiveGone })
         }
         if (actions.length === 0 && refusals.length === 0) return json(res, 409, { ok: false, note: o.s.archiveGone })
         const result = o.archiveMany(actions, refusals)
@@ -2094,11 +2105,11 @@ export const startServer = (o: ServeOptions): void => {
     return json(res, 404, {})
   }
 
-  const server = createServer((req, res) => {
+  const server = keepWaitingRequests(createServer((req, res) => {
     handle(req, res).catch(() => {
       if (!res.headersSent) json(res, 500, {})
     })
-  })
+  }))
   let isListening = false
   server.on('error', (error: NodeJS.ErrnoException) => {
     try { messaging.close() } catch {}
@@ -2178,18 +2189,19 @@ export const startServer = (o: ServeOptions): void => {
       }
       keepNext(o.boardTimes?.keepMs ?? BOARD_KEEP_MS)
       boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
-      if (o.addressFile !== undefined) {
+      const watchAddressFolder = (addressFolder: string): void => {
         try {
           const watchFn = fs ?? fsWatch
-          const addressFolder = dirname(o.addressFile)
+          const watched = folderAt(addressFolder)
           const watcher = watchFn(addressFolder, () => {
-            // Windows goes on reporting a removed folder until its watcher is closed (#2675).
-            if (!existsSync(addressFolder)) {
+            const now = folderAt(addressFolder)
+            if (now === null || now !== watched) {
               isApprovalWatchLive = false
               isApprovalFilesDirty = true
               try { watcher.close() } catch {}
               if (approvalWatcher === watcher) approvalWatcher = null
-              return
+              if (now === null) return
+              watchAddressFolder(addressFolder)
             }
             isApprovalFilesDirty = true
             // The version record lives here too: another server's answer shows at the next read.
@@ -2208,6 +2220,7 @@ export const startServer = (o: ServeOptions): void => {
           isApprovalWatchLive = false
         }
       }
+      if (o.addressFile !== undefined) watchAddressFolder(dirname(o.addressFile))
     }
     // Preparing a private address can block; inactivity starts once that address is ready.
     lastSeen = Date.now()

@@ -26,6 +26,8 @@ export const groupForTest = path => {
   return null
 }
 
+const isDocument = path => /^(?:README(?:\.[\w-]+)?\.md|CHANGELOG\.md|LICENSE|CODE_OF_CONDUCT\.md|SECURITY\.md|greptile\.json|docs\/.*\.(?:md|svg|png|jpg|webp|gif))$/.test(path)
+const readmeTest = 'tests/e2e/l0-readme.test.mjs'
 const matrixTest = 'tests/messaging-matrix.test.mjs'
 const isMatrixDocument = path => /^(?:README(?:\.[\w-]+)?\.md|docs\/MESSAGING\.md|docs\/validation\/.+\.md)$/.test(path)
 const hasRecord = (root, path) => {
@@ -92,7 +94,7 @@ export const makePlan = (files, options = {}) => {
       known = true
     }
     if (known) continue
-    if (/^(?:README(?:\.[\w-]+)?\.md|CHANGELOG\.md|LICENSE|CODE_OF_CONDUCT\.md|SECURITY\.md|greptile\.json)$/.test(path) || /^(?:docs|changelog\.d)\/.*\.(?:md|svg|png|jpg|webp|gif)$/.test(path)) continue
+    if (isDocument(path) || /^changelog\.d\/.*\.(?:md|svg|png|jpg|webp|gif)$/.test(path)) continue
     full = true
     reasons.push({ group: 'full', path, reason: 'unclassified path' })
   }
@@ -156,7 +158,8 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // times to re-derive it from by the same rule.
   'tests/legacy-connect.test.mjs': 275_000, // slowest 148.0 s
   'tests/page-regressions.test.mjs': 90_000,
-  'tests/codex-fallback.test.mjs': 115_000, // slowest 60.0 s
+  // Then 70.8 s in a Windows job of main (run 51675158224): 70.8 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/codex-fallback.test.mjs': 135_000, // slowest 70.8 s
   // Re-derived by the same rule (#1603): 49.3-67.9 s on Windows Node 24 on code that does not touch it; 67.9 s in run 43899299170.
   'tests/prompt-hooks.test.mjs': 130_000, // slowest 67.9 s
   // Grew past the floor with #1162's terminal setup tests (#1159); slowest 52.6 s after #1361.
@@ -185,7 +188,8 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // the 42 s line of the 60 s default. By the rule of #1715: 43.4 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2212's record tests: 89.7 s on a Linux cloud computer against 38.5 s for the file before them, so about
   // 101 s on Windows Node 24 by that ratio. An estimate until CI times it, by the rule of #1715: 101 x 1.3 / 0.7, rounded up.
-  'tests/setup-codex-path.test.mjs': 190_000, // estimate, about 100 s on CI
+  // Then 102.6 s in a Windows job of main (run 51675158224): 102.6 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-codex-path.test.mjs': 195_000, // slowest 102.6 s
   // Grew with #2146's terminal remove case table (rows that start a board or a stand-in and run remove): 47.6 s on Windows
   // Node 24 (run 47481885742), over the 42 s line of the 60 s default. By the rule of #1715: 47.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew again with #2311's terminal remove rows (each starts a board): 63.7 s on Windows Node 24 (run 47573871895), over
@@ -216,13 +220,15 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // on Windows Node 24 (run 46093905631), over the 70 s line of 100 s. By the rule of #1715: 79.7 x 1.3 / 0.7, rounded up to five seconds.
   // Cut in two for #2409: the whole file had grown to 105.8 s on Windows Node 24 (run 51470404217). By that run's times of each
   // test 61.5 s stay here and 45.2 s went to page-hand-over. By the rule of #1715, rounded up to five seconds, for both.
-  'tests/page-one-use-open.test.mjs': 115_000, // slowest 61.5 s
+  // Then 65.5 s in a Windows job of main (run 51675158224): 65.5 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/page-one-use-open.test.mjs': 125_000, // slowest 65.5 s
   'tests/page-hand-over.test.mjs': 85_000, // slowest 45.2 s
   // Grew with #1881's test of the 20 s clock (#1843), which waits the real 20 s: 56.6 s on Windows Node 24 (run
   // 45763999753), over the 42 s line of the 60 s default. By the rule of #1715: 56.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2532's keep timer tests (#2529), which wait out real stand-downs and settling reads: 79.0 s on Windows Node 24
   // (run 49694492441), over the 77 s line of 110 s. By the rule of #1715: 79.0 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/serve-watch.test.mjs': 150_000, // slowest 79.0 s
+  // Then 85.0 s in a Windows job of main (run 51675158224): 85.0 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/serve-watch.test.mjs': 160_000, // slowest 85.0 s
   // Grew with #2081's agy hold tests (#2045): 43.8 s on Windows Node 24 (run 46568697042), over the 42 s line of the 60 s
   // default. By the rule of #1715: 43.8 x 1.3 / 0.7, rounded up to five seconds.
   // Grew with #2045's long-hold tests (StopHold): 83.7 s on Windows Node 24 (run 46976103358), over the 59.5 s line of 85 s.
@@ -244,13 +250,27 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // 12/15 (run 51011716887, #2701), over the 59.5 s line of the 85 s before. By the rule of #1715: 60.3 x 1.3 / 0.7, rounded up.
   'tests/doctor.test.mjs': 115_000, // slowest 60.3 s
   // New with #1819: 24.0 s on Windows Node 24 locally; 36 s (1.5x) until main measures it. By the rule of #1715, rounded up.
-  'tests/version-check.test.mjs': 70_000, // slowest 36.0 s (estimated)
+  // Then 42.7 s in a Windows job of main (run 51675158224): 42.7 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/version-check.test.mjs': 80_000, // slowest 42.7 s
   // Grew with #2467's shelf-load tests (#2603) and #2412's two: 45.3 s on Windows Node 24 part 4/15 (run 50470211455,
   // #2604), over the 42 s line of the 60 s default. By the rule of #1715: 45.3 x 1.3 / 0.7, rounded up to five seconds.
   'tests/serve-model.test.mjs': 85_000, // slowest 45.3 s
   // Grew with #2684's tests of the two facts (six tests, 15.8 s): 44.6 s on Windows Node 24 part 11/15 (run 51421659174,
   // #2745), over the 42 s line of the 60 s default. By the rule of #1715: 44.6 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/settings-agents.test.mjs': 85_000, // slowest 44.6 s
+  // Then 60.0 s on a slow Windows Node 24 part 15/17 (run 51644612167, #2787, which does not touch it), over the 59.5 s line:
+  // 60.0 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/settings-agents.test.mjs': 115_000, // slowest 60.0 s
+  // Grew with #2693's companion-file tests: 27.6 s at most when timed before them, 42.4 s on Windows Node 24 part 4/17 (run
+  // 51607324247, #2777, which does not touch it), over the 42 s line of the 60 s default. By the rule of #1715:
+  // 42.4 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/kit.test.mjs': 80_000, // slowest 42.4 s
+  // Close to the 42 s line of the 60 s default on main (run 51675158224), so 1.3x that time is over it. By the rule of
+  // #1715: each time x 1.3 / 0.7, rounded up to five seconds (#1912).
+  'tests/antigravity-ack.test.mjs': 65_000, // slowest 33.4 s
+  'tests/codex-cli-ended-board.test.mjs': 65_000, // slowest 32.9 s
+  'tests/same-release-page-reuse.test.mjs': 65_000, // slowest 33.2 s
+  'tests/serve-opener-front.test.mjs': 70_000, // slowest 35.4 s
+  'tests/setup-guidance-followup.test.mjs': 70_000, // slowest 35.7 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 
@@ -440,8 +460,15 @@ export const buildPlan = async (files, { roots, forceFull = false, pairs }) => {
     plan.testFiles.board = [matrixTest]
   }
   if (!plan.full && files.length && files.every(path => /^README(?:\.[\w-]+)?\.md$/.test(path))) {
-    plan.testFiles.journeys = tests.journeys.filter(path => path === 'tests/e2e/l0-readme.test.mjs')
+    plan.testFiles.journeys = tests.journeys.filter(path => path === readmeTest)
     if (plan.checks.journeys && !plan.testFiles.journeys.length) throw new Error('README contract test is missing')
+  }
+  // A document that is removed or renamed breaks the README links to it (#1523), and nothing else here runs for one.
+  const removed = files.find(path => isDocument(path) && !existsSync(join(head, path)))
+  if (!plan.full && !plan.checks.journeys && removed !== undefined && tests.journeys.includes(readmeTest)) {
+    plan.checks.journeys = true
+    plan.testFiles.journeys = [readmeTest]
+    plan.reasons.push({ group: 'journeys', path: removed })
   }
   // Release fragments do not change which tests a test-only PR needs.
   const nonFragmentPaths = files.filter(path => !/^changelog\.d\/[^/]+\.md$/.test(path))
@@ -603,28 +630,33 @@ export const testArgs = (files, { isSerial = false, isWindows = false } = {}) =>
 // says a part would take over its budget on a runner 1.6 times slower (BOARD_PART_BUDGET_MS), so a pull request that adds
 // too much has to add a part or make tests faster.
 const PART_WEIGHTS_MS = Object.freeze({ 'tests/e2e/l3c-message-store-ownership.test.mjs': 295_000 })
-const partWeight = path => TIMES.files[path] ?? (BOARD_FILE_BUDGETS_MS[path] !== undefined ? Math.round(BOARD_FILE_BUDGETS_MS[path] * 0.7 / 1.3) : PART_WEIGHTS_MS[path] ?? 5_000)
+// Ubuntu runs a part's files side by side, and there a file of 10 s or more takes 0.07 to 1.7 times its Windows time. By the
+// Windows times part 1 of 4 held the setup files that start many processes at once, and ran 465 and 470 s of its 480 s while
+// the others ran 290-321 s (#1912, main run 51832267977). So an Ubuntu part weighs a file by its Ubuntu time where the table
+// has one.
+const partWeight = (path, isUbuntu) => (isUbuntu ? TIMES.ubuntu?.[path] : undefined) ?? TIMES.files[path] ?? (BOARD_FILE_BUDGETS_MS[path] !== undefined ? Math.round(BOARD_FILE_BUDGETS_MS[path] * 0.7 / 1.3) : PART_WEIGHTS_MS[path] ?? 5_000)
 
 // The split of a set of files into `total` parts: the files of each part, the time of its self-parted tests (its share), and
 // its expected time in all.
-const dealFiles = (files, total) => {
+const dealFiles = (files, total, isUbuntu) => {
   const rest = files.filter(path => !selfPartedTests.includes(path))
   const shares = Array(total).fill(0)
   const deal = dealTests(TIMES, total)
   for (const file of selfPartedTests) if (files.includes(file)) for (const [key, part] of deal.get(file)) shares[part] += TIMES.tests[file][key]
   const loads = [...shares]
   const parts = Array.from({ length: total }, () => new Set())
-  for (const path of [...rest].sort((a, b) => partWeight(b) - partWeight(a))) {
+  const weigh = path => partWeight(path, isUbuntu)
+  for (const path of [...rest].sort((a, b) => weigh(b) - weigh(a))) {
     const lightest = loads.indexOf(Math.min(...loads))
-    loads[lightest] += partWeight(path)
+    loads[lightest] += weigh(path)
     parts[lightest].add(path)
   }
   return { shares, loads, parts }
 }
 
 // What each part of `total` is expected to take, in ms, by the table: the self-parted tests, and in all.
-export const partLoads = (files, total) => {
-  const { shares, loads } = dealFiles(files, total)
+export const partLoads = (files, total, { isUbuntu = false } = {}) => {
+  const { shares, loads } = dealFiles(files, total, isUbuntu)
   return { shares, loads }
 }
 
@@ -640,11 +672,12 @@ export const PART_COUNTS = Object.freeze({
 // nothing, and each job is one more chance of a runner fault. The limit is the heaviest part of today's full run of the
 // group, `all`, which CI already runs, so no part gets longer than one CI runs today. A self-parted file deals its tests
 // into today's parts, and a file with no time of its own in the table weighs a guess, so either keeps today's count.
-export const partCount = (selected, all, total) => {
+export const partCount = (selected, all, total, { isUbuntu = false } = {}) => {
   if (total <= 1 || !selected.length) return total
   if (selected.some(path => selfPartedTests.includes(path) || TIMES.files[path] === undefined)) return total
-  const limit = Math.max(...partLoads(all, total).loads)
-  for (let count = 1; count < total; count++) if (Math.max(...partLoads(selected, count).loads) <= limit) return count
+  const heaviest = (files, count) => Math.max(...partLoads(files, count, { isUbuntu }).loads)
+  const limit = heaviest(all, total)
+  for (let count = 1; count < total; count++) if (heaviest(selected, count) <= limit) return count
   return total
 }
 
@@ -653,24 +686,24 @@ export const partCount = (selected, all, total) => {
 export const partMatrices = (plan, tests, pairs) => {
   if (!Array.isArray(pairs) || !pairs.length || pairs.some(pair => !systems.includes(pair?.os) || !Number.isInteger(pair?.node))) throw new Error('the Node pairs must be a list of {os, node}')
   return Object.fromEntries(Object.entries(PART_COUNTS).map(([group, counts]) => [group, pairs.flatMap(({ os, node }) => {
-    const total = plan.full ? counts[os] : partCount(plan.testFiles[group], tests[group], counts[os])
+    const total = plan.full ? counts[os] : partCount(plan.testFiles[group], tests[group], counts[os], { isUbuntu: os === 'ubuntu-latest' })
     return Array.from({ length: total }, (_, index) => ({ os, node, part: (index + 1) + '/' + total }))
   })]))
 }
 
 // The Node run of one part: its share of the other files, and every self-parted file, which keeps its own
 // share of tests. One run, so its files run side by side as they do without parts, or one at a time when serial.
-export const partFiles = (files, part = '') => {
+export const partFiles = (files, part = '', { isUbuntu = false } = {}) => {
   const { index, total } = parsePart(part)
   if (total === 1) return [...files]
-  const mine = dealFiles(files, total).parts[index - 1]
+  const mine = dealFiles(files, total, isUbuntu).parts[index - 1]
   return [...files.filter(path => !selfPartedTests.includes(path) && mine.has(path)), ...files.filter(path => selfPartedTests.includes(path))]
 }
 
-export const testRuns = (files, { isSerial = false, isWindows = false, part = '' } = {}) => {
+export const testRuns = (files, { isSerial = false, isWindows = false, isUbuntu = false, part = '' } = {}) => {
   const { total } = parsePart(part)
   if (total === 1) return [testArgs(files, { isSerial, isWindows })]
-  const share = partFiles(files, part)
+  const share = partFiles(files, part, { isUbuntu })
   return share.length ? [testArgs(share, { isSerial, isWindows })] : []
 }
 
@@ -707,13 +740,14 @@ export const runTestFiles = (files, part = process.env.CI_TEST_PART ?? '', spawn
   const env = { ...process.env, CI_TEST_PART: part }
   const isSerial = process.env.CI_TEST_SERIAL === '1'
   const isWindows = platform === 'win32'
+  const isUbuntu = platform === 'linux'
   const started = Date.now()
   // A serial run times one file at a time: the files already run one at a time there, so one Node run
   // per file costs one extra process start each and gives the time check a time per file. A parallel
   // run keeps its single run: timing one file at a time there would serialize the whole set.
   const runs = isSerial
-    ? partFiles(files, part).map(file => testArgs([file], { isSerial: true, isWindows }))
-    : testRuns(files, { isSerial, isWindows, part })
+    ? partFiles(files, part, { isUbuntu }).map(file => testArgs([file], { isSerial: true, isWindows }))
+    : testRuns(files, { isSerial, isWindows, isUbuntu, part })
   // Every run goes ahead even when an earlier one failed, so one job shows all of its failures.
   const timed = []
   const failures = []
@@ -729,7 +763,7 @@ export const runTestFiles = (files, part = process.env.CI_TEST_PART ?? '', spawn
   if (process.env.CI_TEST_TIMINGS || process.env.CI === 'true') {
     const target = timingsPath()
     try {
-      write(target, JSON.stringify({ version: 1, part, serial: isSerial, totalMs, files: isSerial ? timed : partFiles(files, part).map(path => ({ path, ms: null })) }, null, 2) + '\n')
+      write(target, JSON.stringify({ version: 1, part, serial: isSerial, totalMs, files: isSerial ? timed : partFiles(files, part, { isUbuntu }).map(path => ({ path, ms: null })) }, null, 2) + '\n')
     } catch (error) {
       console.error('agent-board: could not record test timings: ' + error.message)
       // Remove any stale regular timings file via lstat so check cannot pass on earlier data and symlinks/dirs stay intact (#1720).
