@@ -1205,6 +1205,23 @@ test('README-only changes run the README contract rather than every product jour
   })
 })
 
+test('a removed or renamed document runs the README contract, a changed one runs no journey (#1523)', async () => {
+  const { buildPlan } = await import('../scripts/ci-impact.mjs')
+  await withFixture(async root => {
+    await writeFixture(root, 'tests/e2e/l0-readme.test.mjs', 'export const contract = true')
+    await writeFixture(root, 'tests/e2e/l4-time.test.mjs', 'export const clock = true')
+    await writeFixture(root, 'docs/SETUP.md', '# Setup')
+    for (const removed of ['docs/GUIDE.md', 'docs/images/page-en-dark.png', 'LICENSE']) {
+      const plan = await buildPlan([removed, 'docs/SETUP.md'], { roots: [root] })
+      assert.deepEqual(plan.testFiles.journeys, ['tests/e2e/l0-readme.test.mjs'], removed)
+      assert.deepEqual(selected(plan), ['journeys'], removed)
+    }
+    assert.deepEqual(selected(await buildPlan(['docs/SETUP.md'], { roots: [root] })), [])
+    // A folded release note is removed with every release, and no README links to one.
+    assert.deepEqual(selected(await buildPlan(['changelog.d/1523.md'], { roots: [root] })), [])
+  })
+})
+
 const bothSystems = ['ubuntu-latest', 'windows-latest']
 
 test('a pull request that changes the plugin\'s hooks or bundle runs the plugin check on Windows too', () => {

@@ -1,5 +1,6 @@
 import type { NativeAsk, ProgressAuto, ProgressMirror, ProgressProject, ProgressStep, ProgressStepStatus, ProgressTask, QuestionRecord } from '../types'
 import { askOf, askRank, optionsGiven } from './ask'
+import { ownNoteWords } from './board-note'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { blockId } from './inbox'
@@ -425,23 +426,23 @@ export const mirrorMatchesTask = (mirror: ProgressMirror, project: string, task:
 // (`recordStepWords`), so the person reads its text field or a plain line, never the braces,
 // ids and paths inside. A hand-kept task's steps are the person's own words and stay as written,
 // which also keeps a press on one matching the line the file holds.
-const shownStep = (task: ProgressTask, text: string, s: Strings): { text: string; note: string } => {
-  const words = task.auto === null ? null : recordStepWords(text, s)
+const shownStep = (task: ProgressTask, step: ProgressStep, s: Strings): { text: string; note: string } => {
+  const words = task.auto === null ? null : recordStepWords(step.text, s)
 
-  return words === null ? splitNote(text) : { text: words, note: '' }
+  return words === null ? splitNote(ownNoteWords(task, step, s)) : { text: words, note: '' }
 }
 
 // `isAsked` leaves out a question the person marked answered.
 const stepPhrase = (task: ProgressTask, s: Strings, isAsked: (index: number) => boolean = () => true): { status: string; tone: Tone } => {
   const blocked = task.steps.find(step => step.status === 'blocked')
-  if (blocked !== undefined) return { status: s.stuck(shownStep(task, blocked.text, s).text), tone: 'alert' }
+  if (blocked !== undefined) return { status: s.stuck(shownStep(task, blocked, s).text), tone: 'alert' }
   const waiting = task.steps.find((step, index) => step.status === 'waiting' && isAsked(index))
-  if (waiting !== undefined) return { status: s.waitsOnYou(shownStep(task, waiting.text, s).text), tone: 'warn' }
+  if (waiting !== undefined) return { status: s.waitsOnYou(shownStep(task, waiting, s).text), tone: 'warn' }
   const running = task.steps.find(step => step.status === 'running')
-  if (running !== undefined) return { status: s.runningStep(shownStep(task, running.text, s).text), tone: 'running' }
+  if (running !== undefined) return { status: s.runningStep(shownStep(task, running, s).text), tone: 'running' }
   const current = task.steps[currentStepIndex(task)]
   if (current === undefined) return { status: s.noSteps, tone: 'quiet' }
-  const words = task.auto === null ? current.text : recordStepWords(current.text, s) ?? current.text
+  const words = task.auto === null ? current.text : recordStepWords(current.text, s) ?? ownNoteWords(task, current, s)
 
   return { status: current.status === 'doing' ? s.doingStep(words) : s.nextStep(words), tone: 'quiet' }
 }
@@ -666,7 +667,7 @@ const rowSteps = (task: ProgressTask, s: Strings, isReplied = false): ViewStep[]
     task.steps.map((step, index): ViewStep => {
       const isReplyPending = isRepliedStep(step, isReplied)
       return {
-        ...shownStep(task, step.text, s),
+        ...shownStep(task, step, s),
         status: isReplyPending ? 'todo' : step.status,
         ...(isReplyPending ? { isReplyPending: true as const } : {}),
         depth: step.depth,
