@@ -2910,6 +2910,43 @@ test('/progress waits for a pending upgrade connection before its first live-pag
   }
 })
 
+test('a read of the board waits for a pending upgrade connection, then runs the new board script (#884)', { options: { autoConnect: true } }, async ($, on) => {
+  const old = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: FILE, lang: 'en' })}\n${RELEASE_0_20_5.board}`
+  let reached!: () => void
+  let release!: () => void
+  const waiting = new Promise<void>(done => { reached = done })
+  const held = new Promise<void>(done => { release = done })
+  const world: World = { files: new Map([[FILE, JOBS], [LIVE_SCRIPT, old]]), mtime: 1, hasTasks: true, ran: [], liveCalls: [], jsonCalls: [], registeredTools: [], workerGate: { reached, release: held }, store: { inboxDone: {}, lang: 'en' }, boardJson: { stdout: '{"schemaVersion":1,"needs":[]}\n' } }
+  let isReading = false
+  // The worker goes on only once the read waits for it: its time limit is set.
+  const clockOn = ((...args: Parameters<On>) => {
+    const callback = args.at(-1)
+    if (args[0] !== 'clock.after' || typeof callback !== 'function') return Reflect.apply(on, undefined, args)
+    return on('clock.after', ($, event, next) => {
+      const result = Reflect.apply(callback, undefined, [$, event, next])
+      if (isReading && event.ms === 5000) release()
+      return result
+    })
+  }) as On
+  engineBeneath(clockOn, world)
+  outside(on, world)
+  try {
+    await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+    await waiting
+    expect(world.files.get(LIVE_SCRIPT)).toBe(old)
+    isReading = true
+    const answer = await $.tool.call({ tool: 'mcp__plugin_synthetic__agent-board', read: 'now' })
+    expect(answer).toMatchObject({ result: '{"schemaVersion":1,"needs":[]}' })
+    expect(answer.isError).toBe(undefined)
+    expect(world.files.get(LIVE_SCRIPT)).toBe(installedBoard())
+    expect(world.jsonCalls).toHaveLength(1)
+    expect(world.liveCalls).toEqual([])
+  } finally {
+    release()
+    await settledSetup($, world)
+  }
+})
+
 test('/progress bounds a pending upgrade connection and uses the read-only fallback', { options: { autoConnect: true } }, async ($, on) => {
   const old = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: FILE, lang: 'en' })}\n${RELEASE_0_20_5.board}`
   const url = `http://127.0.0.1:34567/?t=${'v'.repeat(32)}`
@@ -3418,10 +3455,15 @@ test('a board that could not be read is an error in plain words, never a page or
     world.boardJson = boardJson
     expect(await read()).toMatchObject({ result: told, isError: true })
   }
-  // No board script of this release beside the file: nothing is run.
+  world.node = null
+  expect(await read()).toMatchObject({ result: s.boardReadFailed('ENOENT'), isError: true })
+  // Another file in the board script's place, or none: nothing is run.
   const runs = world.jsonCalls?.length
-  world.files.delete(LIVE_SCRIPT)
-  expect(await read()).toMatchObject({ result: s.boardReadNeedsInstall, isError: true })
+  for (const other of [`${installedBoard()}\n// another version`, null]) {
+    if (other === null) world.files.delete(LIVE_SCRIPT)
+    else world.files.set(LIVE_SCRIPT, other)
+    expect(await read()).toMatchObject({ result: s.boardReadNeedsInstall, isError: true })
+  }
   expect(world.jsonCalls?.length).toBe(runs)
   expect(world.liveCalls).toEqual([])
 })
