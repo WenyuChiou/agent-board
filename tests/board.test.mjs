@@ -6437,6 +6437,140 @@ test('words sent from a card that a search then hides are not back in its box wh
   } finally { await board.close() }
 })
 
+// A page with one question of a Claude session, "Port 3000 or 8080?", and a board that keeps the messages sent to it. The
+// person opens "Write your own" and sends "Message C". `board.waits` holds the board's reads, `board.answers` the send's.
+const ownWordsPage = async width => {
+  const loader = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  const [{ serveModel }, { buildView }, { parseProgress }, { SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, queueMessage, shownMessage }] = await Promise.all([
+    import('../hooks/serve.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/messaging.ts')])
+    .finally(() => loader.deregister())
+  const now = Date.now()
+  const session = { id: 'c1', agent: 'claude', session: 'claude-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120_000 }
+  const file = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Synthetic port\n- [?] Port 3000 or 8080?\n<!-- /auto session=abcdef01 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const modelNow = () => serveModel(buildView(parseProgress(file), [], null, now, 0, {}, EN), [], EN, new Set(), false, { connections: [session], messages: board.store.messages }, false, group)
+  const board = { store: { messages: [] }, reads: null, answers: null, isUnchanged: false }
+  const handOver = (id, nonce, at) => {
+    board.store = claimMessages(board.store, session, at, nonce).state
+    board.store = messageReceipt(board.store, session, { id, nonce, status: 'accepted' }, at)
+    board.store = messageReceipt(board.store, session, { id, nonce, status: 'acknowledged', reply: `ACK ${nonce}` }, at)
+  }
+  // The session takes the person's message and then one of another agent, whose receipt the card shows from then on.
+  board.take = () => handOver(board.sentId, 'abcdef', now + 1)
+  board.settle = () => {
+    board.take()
+    board.store = queueMessage(board.store, { id: 'AB-PEER', target: session.id, turn: session.turn, text: 'Peer note' }, 'codex:peer', session, now + 2).state
+    handOver('AB-PEER', 'fedcba', now + 3)
+  }
+  const dom = await pageDom(await sourcePage(), modelNow(), {
+    width,
+    getBoard: async () => {
+      if (board.reads) await new Promise(done => board.reads.push(done))
+      if (board.isUnchanged) return { ok: false, status: 304 }
+      return { ok: true, status: 200, headers: { get: () => '"synthetic"' }, json: async () => ({ model: modelNow(), now: 1 }) }
+    },
+    post: async ({ path, body }) => {
+      if (path === '/api/messages/dismiss') {
+        board.store = dismissMessage(board.store, body.id, now)
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
+      board.sentId = body.id
+      board.store = queueMessage(board.store, { id: body.id, target: body.connection, turn: body.turn, text: body.text }, 'board', session, now).state
+      const receipt = shownMessage(board.store.messages.find(one => one.id === body.id))
+      if (board.answers) await new Promise(done => board.answers.push(done))
+      return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt }) }
+    },
+  })
+  const buttons = () => ['board', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).filter(node => node.tag === 'button' && node.hidden !== true && isPageVisible(node))
+  const rest = async () => { for (let i = 0; i < 8; i++) await dom.flush() }
+  return {
+    board, dom, rest,
+    press: async matches => {
+      buttons().find(matches).click()
+      await rest()
+    },
+    // The wide panel has the choices a second time.
+    offered: () => ['Port 3000', '8080'].filter(text => buttons().some(node => node.textContent === text)),
+    send: async () => {
+      buttons().find(node => node.className?.includes('q-toggle')).click()
+      await rest()
+      buttons().find(node => node.textContent === EN.pgWriteOwn).click()
+      const box = ['board', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).find(node => node.tag === 'textarea' && isPageVisible(node))
+      box.value = 'Message C'
+      buttons().find(node => node.textContent === EN.serveSend('Claude')).click()
+      await rest()
+    },
+  }
+}
+
+test('a question answered in own words stays answered when its panel is closed before the board is read again (#2348)', async () => {
+  const page = await ownWordsPage(1500)
+  page.board.reads = []
+  await page.send()
+  assert.deepEqual(page.offered(), [], 'the sent words took the place of the answers')
+  page.dom.key({ key: 'Escape', target: page.dom.body, preventDefault() {} })
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'closing the panel must not offer the answers again')
+  page.board.reads.splice(0).forEach(done => done())
+  page.board.reads = null
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'the board still holds the message')
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the session took the message and the question is still open')
+})
+
+for (const isUnchanged of [false, true]) {
+  test(`a send answered after its message was taken leaves the question open for an answer, ${isUnchanged ? 'with a board that says nothing changed' : 'with the same board read again'} (#2347)`, async () => {
+    const page = await ownWordsPage(900)
+    page.board.answers = []
+    await page.send()
+    page.board.settle()
+    await page.dom.redraw(null)
+    await page.rest()
+    page.board.isUnchanged = isUnchanged
+    page.board.answers.splice(0).forEach(done => done())
+    await page.rest()
+    assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+  })
+}
+
+test('a send answered while a button is held down draws its card when the button is let go (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  page.board.answers = []
+  await page.send()
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  page.dom.pointer('pointerdown', { pointerId: 1 })
+  page.board.answers.splice(0).forEach(done => done())
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'nothing is drawn under a press')
+  page.dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+})
+
+test('an answer picked after own words were taken back stays picked once the session took it (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  await page.send()
+  await page.press(node => node.textContent === EN.messageTakeBack)
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the words are taken back')
+  await page.press(node => node.textContent === '8080')
+  await page.press(node => String(node.className).includes('answer-send'))
+  assert.deepEqual(page.offered(), [], 'the answer is sent')
+  page.board.take()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'a picked answer keeps its place')
+})
+
 test('a reason typed for Deny stays in its box while the person searches the board (#2734)', async () => {
   const { servePage } = await sourceBoard()
   const model = redesignModel()
