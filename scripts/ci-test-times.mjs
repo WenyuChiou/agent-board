@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { codeTokens } from './ci-impact.mjs'
@@ -15,6 +15,9 @@ import { codeTokens } from './ci-impact.mjs'
 // own run once it is green. `--slowest` keeps the table's times and writes only its slowest ones (#1957), from the logs of
 // one or more runs: the time budgets' check reads those, and the parts keep their dealing. `--deal-from <module>` names another copy of scripts/ci-impact.mjs to read the files of each
 // part from, for logs of a run that used the earlier dealing of files to parts.
+//
+// `--ubuntu` keeps the table and writes only its Ubuntu times (#1912), from the logs of every Ubuntu board job of a main run or
+// two: the Ubuntu parts weigh the other files by them. Refresh them when an Ubuntu part runs far longer than the rest.
 
 export const TABLE_PATH = join(dirname(dirname(fileURLToPath(import.meta.url))), 'tests', 'ci-test-times.json')
 
@@ -134,7 +137,40 @@ export const readJob = (text, { name, partFiles, selfPartedTests, readSource }) 
   return items
 }
 
+// The Ubuntu time of each file of a log that is not self-parted: the sum of its top-level tests, and a second for the start of
+// Node and the loading of the file, which the log does not show. Ubuntu has one Node run for all the files of a part, and Node
+// prints the tests one file after another, in the order of the file names. So a test belongs to the file whose source holds
+// its title, and a test whose title no source holds belongs to the file of the test before it.
+const FILE_START_MS = 1_000
+export const readUbuntuFiles = (text, { name, partFiles, selfPartedTests, readSource }) => {
+  const job = parseJob(text, name)
+  const runs = parseRuns(text)
+  if (job.isSerial || runs.length !== 1) throw new Error(name + ': not the log of an Ubuntu board job that ran to its end')
+  const owners = partFiles(job.files, job.part, { isUbuntu: true }).sort().map(file => ({ file, titles: sourceTitles(readSource(file)) }))
+  const times = Object.fromEntries(owners.map(({ file }) => [file, FILE_START_MS]))
+  const seen = new Set()
+  let at = 0
+  for (const test of runs[0].tests) {
+    const next = owners.findIndex(({ titles }, index) => index >= at && titles.has(test.title))
+    if (next !== -1) seen.add(at = next)
+    times[owners[at].file] += test.ms
+  }
+  // The job dealt its files by the table of its own commit. By another table a file of another part is expected here.
+  const absent = owners.find((_, index) => !seen.has(index))
+  if (absent) throw new Error(name + ': holds no test of ' + absent.file + '; read the log with the ci-impact.mjs and the table of its own commit (--deal-from)')
+  for (const file of selfPartedTests) delete times[file]
+  return times
+}
+
 const sorted = object => Object.fromEntries(Object.keys(object).sort().map(key => [key, object[key]]))
+
+// The table's Ubuntu times after a refresh: the smallest new time of each file. A file that no log holds keeps the time it had,
+// so the logs of some parts lose nothing of the others; a file that is gone (`isKept` says no) leaves the table.
+export const ubuntuTimes = (before, jobs, isKept) => {
+  const fresh = {}
+  for (const job of jobs) for (const [file, ms] of Object.entries(job)) fresh[file] = Math.min(fresh[file] ?? Infinity, Math.round(ms))
+  return sorted({ ...Object.fromEntries(Object.entries(before ?? {}).filter(([file]) => isKept(file))), ...fresh })
+}
 
 // The table of the smallest time of every item over the jobs. A self-parted file's total is the sum of its tests.
 // `slowest` is the other end, for the time budgets (#1957): each file's largest time in one job over the jobs, which for a
@@ -163,14 +199,25 @@ const main = async () => {
   const args = process.argv.slice(2)
   const isSlowestOnly = args.includes('--slowest')
   if (isSlowestOnly) args.splice(args.indexOf('--slowest'), 1)
+  const isUbuntuOnly = args.includes('--ubuntu')
+  if (isUbuntuOnly) args.splice(args.indexOf('--ubuntu'), 1)
   const at = args.indexOf('--deal-from')
   const dealFrom = at === -1 ? join(dirname(fileURLToPath(import.meta.url)), 'ci-impact.mjs') : resolve(args.splice(at, 2)[1])
-  if (!args.length) throw new Error('usage: node scripts/ci-test-times.mjs [--slowest] [--deal-from <ci-impact.mjs>] <job log>...')
+  if (!args.length) throw new Error('usage: node scripts/ci-test-times.mjs [--slowest | --ubuntu] [--deal-from <ci-impact.mjs>] <job log>...')
   const { partFiles, selfPartedTests } = await import(pathToFileURL(dealFrom).href)
   const root = dirname(dirname(fileURLToPath(import.meta.url)))
   const readSource = file => readFileSync(join(root, file), 'utf8')
+  const before = JSON.parse(readFileSync(TABLE_PATH, 'utf8'))
+  if (isUbuntuOnly) {
+    const jobs = args.map(path => readUbuntuFiles(readFileSync(path, 'utf8'), { name: path, partFiles, selfPartedTests, readSource }))
+    const ubuntu = ubuntuTimes(before.ubuntu, jobs, file => existsSync(join(root, file)) && !selfPartedTests.includes(file))
+    writeFileSync(TABLE_PATH, JSON.stringify({ ...before, ubuntu }, null, 2) + '\n')
+    const read = new Set(jobs.flatMap(Object.keys)).size
+    console.log('wrote the Ubuntu times of ' + read + ' files to ' + TABLE_PATH + ', from ' + args.length + ' logs; ' + (Object.keys(ubuntu).length - read) + ' files that no log holds keep theirs')
+    return
+  }
   const built = buildTable(args.map(path => readJob(readFileSync(path, 'utf8'), { name: path, partFiles, selfPartedTests, readSource })))
-  const table = isSlowestOnly ? { ...JSON.parse(readFileSync(TABLE_PATH, 'utf8')), slowest: built.slowest } : built
+  const table = isSlowestOnly ? { ...before, slowest: built.slowest } : { ...built, ubuntu: before.ubuntu }
   writeFileSync(TABLE_PATH, JSON.stringify(table, null, 2) + '\n')
   const count = Object.values(table.tests).reduce((sum, own) => sum + Object.keys(own).length, 0)
   console.log('wrote ' + TABLE_PATH + ': ' + Object.keys(table.files).length + ' files, ' + count + ' tests of ' + Object.keys(table.tests).length + ' self-parted files, from ' + args.length + ' logs')
