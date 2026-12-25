@@ -377,7 +377,7 @@ const liveRows = (view: View): TaskRow[] => {
 const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; when: string; mayBeClosed?: true; source?: WaitingItem }> =>
   lines.map(line => {
     if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '', when: '' }
-    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title, when: line.row.when }
+    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title, when: '' }
     const item = line.ask
     return {
       source: item,

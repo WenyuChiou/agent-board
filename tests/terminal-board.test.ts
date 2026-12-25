@@ -802,20 +802,29 @@ test('the printed waiting list says how long each question has waited, also afte
 - [?] ${ask}
 <!-- /auto session=${session} -->
 `).join('\n')
-  const ledger = observeQuestions(emptyQuestions(), parseProgress(file), null, [], NOW - 25 * 60_000, true).ledger
+  // The board cannot tell two hand-kept tasks with the same words apart, so it does not know when either was asked.
+  const undated = `## docs-site\n${'### Pick the synthetic colour\n- [?] Blue or green?\n'.repeat(2)}`
+  const stuck = `## docs-site
+<!-- auto session=ab207103 agent=codex state=working updated=${at(3)} -->
+### Build the synthetic pages
+- [!] The synthetic build stops at page two
+<!-- /auto session=ab207103 -->
+`
+  const ledgerOf = (text: string): QuestionLedger => observeQuestions(emptyQuestions(), parseProgress(text), null, [], NOW - 25 * 60_000, true).ledger
   for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
     const s = STRINGS[lang]
-    const print = (questions: QuestionLedger, isIdleOpen: boolean): string[] => {
-      const view = buildView(parseProgress(file), [], null, NOW, 0, {}, s, [], {}, questions)
-      return lineList(boardText(view, [], s, { width: 80, isColor: false, isIdleOpen }))
+    const headsOf = (text: string, isIdleOpen: boolean): string[] => {
+      const view = buildView(parseProgress(text), [], null, NOW, 0, {}, s, [], {}, ledgerOf(text))
+      return lineList(boardText(view, [], s, { width: 80, isColor: false, isIdleOpen })).filter(line => line.startsWith('  docs-site '))
     }
     for (const isIdleOpen of [false, true]) {
-      const heads = print(ledger, isIdleOpen).filter(line => line.includes('docs-site · Codex › '))
+      const heads = headsOf(file, isIdleOpen)
       expect(heads.filter(line => line.endsWith(` · ${s.minutesAgo(25)}`)).length).toBe(2)
       expect(heads.some(line => line.includes('…'))).toBe(true)
       expect(Math.max(...heads.map(line => displayColumns(line, lang !== 'en'))) <= 80).toBe(true)
       // An age the board does not know is left out rather than said on every line.
-      expect(print(emptyQuestions(), isIdleOpen).some(line => line.includes(s.questionAgeUnknown))).toBe(false)
+      expect(headsOf(undated, isIdleOpen)).toEqual(['  docs-site › Pick the synthetic colour'])
+      expect(headsOf(stuck, isIdleOpen)).toContain('  docs-site · Codex › Build the synthetic pages')
     }
   }
 })

@@ -251,7 +251,7 @@ export const LINES = [
 "  if (line.type === \"turn\")",
 "    return { where: [named(line.turn.project), label(line.turn.agent)].filter((part) => part !== \"\").join(\" · \"), text: line.turn.text, task: \"\", when: \"\" };",
 "  if (line.type === \"row\")",
-"    return { where: [named(line.row.project), label(line.row.agent)].filter((part) => part !== \"\").join(\" · \"), text: s.pgNeedsWhy(rowNeedsYou(line.row).reason), task: line.row.title, when: line.row.when };",
+"    return { where: [named(line.row.project), label(line.row.agent)].filter((part) => part !== \"\").join(\" · \"), text: s.pgNeedsWhy(rowNeedsYou(line.row).reason), task: line.row.title, when: \"\" };",
 "  const item = line.ask;",
 "  return {",
 "    source: item,",
