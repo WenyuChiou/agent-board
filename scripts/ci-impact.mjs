@@ -630,9 +630,9 @@ export const testArgs = (files, { isSerial = false, isWindows = false } = {}) =>
 // says a part would take over its budget on a runner 1.6 times slower (BOARD_PART_BUDGET_MS), so a pull request that adds
 // too much has to add a part or make tests faster.
 const PART_WEIGHTS_MS = Object.freeze({ 'tests/e2e/l3c-message-store-ownership.test.mjs': 295_000 })
-// Ubuntu runs a part's files side by side, and there the same files take from a quarter to twice their Windows time: the setup
-// files start many processes at once, and part 1 of 4 held most of them, so it ran 440-490 s of its 480 s while the others
-// ran 290-320 s (#1912, main run 51840088481). So an Ubuntu part weighs a file by its Ubuntu time where the table has one.
+// Ubuntu runs a part's files side by side, and there a file takes from a tenth to 1.7 times its Windows time. By the Windows
+// times part 1 of 4 held the setup files that start many processes at once, and ran 465 and 470 s of its 480 s while the others
+// ran 290-321 s (#1912, main run 51832267977). So an Ubuntu part weighs a file by its Ubuntu time where the table has one.
 const partWeight = (path, isUbuntu) => (isUbuntu ? TIMES.ubuntu?.[path] : undefined) ?? TIMES.files[path] ?? (BOARD_FILE_BUDGETS_MS[path] !== undefined ? Math.round(BOARD_FILE_BUDGETS_MS[path] * 0.7 / 1.3) : PART_WEIGHTS_MS[path] ?? 5_000)
 
 // The split of a set of files into `total` parts: the files of each part, the time of its self-parted tests (its share), and
