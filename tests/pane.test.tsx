@@ -3342,8 +3342,12 @@ test('the plugin registers one agent-board tool for the agent, described from th
     const before = world.registeredTools?.length ?? 0
     const commands = world.registered?.length ?? 0
     await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
-    expect(world.registeredTools?.slice(before)).toEqual([{ name: 'agent-board', description: STRINGS[lang].liveBoardToolDescription }])
+    const registered = world.registeredTools?.slice(before) ?? []
+    expect(registered.map(({ name, description, whenToUse }) => ({ name, description, whenToUse }))).toEqual([{ name: 'agent-board', description: STRINGS[lang].liveBoardToolDescription, whenToUse: STRINGS[lang].liveBoardToolWhen }])
+    expect(registered[0]?.inputSchema).toEqual({ type: 'object', properties: { read: { type: 'string', enum: ['now', 'all'], description: STRINGS[lang].liveBoardToolRead } }, additionalProperties: false })
     expect(STRINGS[lang].liveBoardToolDescription.length).toBeGreaterThan(0)
+    // The host's limit for the line the agent sees before it loads the tool.
+    expect(STRINGS[lang].liveBoardToolWhen.length).toBeLessThanOrEqual(400)
     // One entry for the person (the command) and one for the agent (the tool); no skill, no second name.
     expect(world.registered?.slice(commands).filter(name => name === 'agent-board')).toHaveLength(1)
   }
@@ -3370,6 +3374,56 @@ test('the agent-board tool runs the /agent-board path and answers with the same 
     expect(world.liveCalls?.at(-1)).toEqual(world.liveCalls?.at(callsAfterCommand - 1))
   }
   expect(world.ran?.some(argv => ['xdg-open', 'open', 'cmd'].includes(argv[0] ?? ''))).toBe(false)
+})
+
+const BOARD_DOCUMENT = {
+  schemaVersion: 1, generatedAt: '2026-12-25T18:00:00.000Z', lang: 'en',
+  counts: { needs: 1, questions: 1, stuck: 0, queued: 0, working: 1, waiting: 1, stopped: 1, doneRecently: 1 },
+  needs: [{ project: 'demo', title: 'Ship it', agent: 'Codex', kind: 'question', text: 'Ship it now?' }], queued: [],
+  working: [{ project: 'demo', title: 'Write the guide', agent: 'Claude' }], waiting: [{ project: 'demo', title: 'WAITING_ROW' }],
+  stopped: [{ project: 'demo', title: 'STOPPED_ROW' }], doneRecently: [{ project: 'demo', title: 'DONE_ROW' }], doneToday: ['Fixed the login page'], notices: [],
+}
+
+test('the agent-board tool reads the board without opening it: what needs the person, or all of it (#884)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, JOBS], [LIVE_SCRIPT, installedBoard()]]), mtime: 1, hasTasks: true, ran: [], liveCalls: [], jsonCalls: [], registeredTools: [], store: { autoConnectOff: true, lang: 'en' }, boardJson: { stdout: `${JSON.stringify(BOARD_DOCUMENT)}\n` } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const now = await $.tool.call({ tool: 'mcp__plugin_synthetic__agent-board', read: 'now' })
+  const { waiting, stopped, doneRecently, ...asked } = BOARD_DOCUMENT
+  expect(now.isError).toBe(undefined)
+  expect(JSON.parse(String(now.result))).toEqual(asked)
+  const all = await $.tool.call({ tool: 'mcp__plugin_synthetic__agent-board', read: 'all' })
+  expect(JSON.parse(String(all.result))).toEqual(BOARD_DOCUMENT)
+  // Each read is one run of the installed board; no page is started.
+  expect(world.jsonCalls).toEqual([['node', LIVE_SCRIPT, '--json', '--lang', 'en'], ['node', LIVE_SCRIPT, '--json', '--lang', 'en']])
+  expect(world.liveCalls).toEqual([])
+})
+
+test('a board that could not be read is an error in plain words, never a page or half a document (#884)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, JOBS], [LIVE_SCRIPT, installedBoard()]]), mtime: 1, hasTasks: true, ran: [], liveCalls: [], jsonCalls: [], registeredTools: [], store: { autoConnectOff: true, lang: 'en' } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
+  const s = STRINGS.en
+  const read = async () => await $.tool.call({ tool: 'mcp__plugin_synthetic__agent-board', read: 'now' })
+  const text = JSON.stringify(BOARD_DOCUMENT)
+  for (const [boardJson, told] of [
+    // The board's own sentence, from its error document.
+    [{ stdout: '{"schemaVersion":1,"error":"The progress file is locked."}\n', exitCode: 1 }, 'The progress file is locked.'],
+    [{ stdout: 'Error: SYNTHETIC', exitCode: 1 }, s.boardReadFailed('EXIT_1')],
+    [{ stdout: text.slice(0, 200), isTruncated: true }, s.boardReadFailed('TOO_LONG')],
+    [{ stdout: text.slice(0, 200) }, s.boardReadFailed('NOT_JSON')],
+    [{ stdout: '[]' }, s.boardReadFailed('NOT_JSON')],
+    ['timeout', s.boardReadFailed('ETIMEDOUT')],
+  ] as const) {
+    world.boardJson = boardJson
+    expect(await read()).toMatchObject({ result: told, isError: true })
+  }
+  // No board script of this release beside the file: nothing is run.
+  const runs = world.jsonCalls?.length
+  world.files.delete(LIVE_SCRIPT)
+  expect(await read()).toMatchObject({ result: s.boardReadNeedsInstall, isError: true })
+  expect(world.jsonCalls?.length).toBe(runs)
+  expect(world.liveCalls).toEqual([])
 })
 
 test('a refused /agent-board command or agent-board tool registration is logged, and the plugin still starts', async ($, on) => {
