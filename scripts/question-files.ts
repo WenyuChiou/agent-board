@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync, watch } from 'node:fs'
+import { readFileSync, readdirSync, statSync, watch } from 'node:fs'
 import { join } from 'node:path'
 
 type FileWatcher = {
@@ -30,9 +30,13 @@ export const immutableQuestionFiles = <T>(options: {
   let hasFailed = false
   let isClosed = false
   let isUncertain = true
-  const lookFolder = (): { identity: string; names: string[] } => {
+  const identityNow = (): string => {
     const directory = statSync(options.directory, { bigint: true })
-    return { identity: `${directory.dev}:${directory.ino}:${directory.birthtimeNs}`, names: readdirSync(options.directory) }
+    return `${directory.dev}:${directory.ino}:${directory.birthtimeNs}`
+  }
+  const lookFolder = (): { identity: string; names: string[] } => ({ identity: identityNow(), names: readdirSync(options.directory) })
+  const isFolder = (watched: string): boolean => {
+    try { return identityNow() === watched } catch { return false }
   }
   const accepts = (name: string): boolean => {
     const previous = accepted.get(name)
@@ -61,10 +65,12 @@ export const immutableQuestionFiles = <T>(options: {
   const watchDirectory = () => {
     if (!options.isPersistent || isClosed || hasFailed || watcher !== null) return
     try {
+      const watched = identityNow()
       const current = (options.watchFiles ?? ((directory, listener) => watch(directory, listener)))(options.directory, (_event, name) => {
         const isAccepted = name !== null && accepts(String(name))
-        // Windows can keep reporting a removed folder until its own watcher is closed.
-        if (!isAccepted && !existsSync(options.directory)) {
+        // Windows can keep reporting a removed folder until its own watcher is closed, also when a new folder has taken
+        // its place (#2694). The next read watches that one.
+        if (!isAccepted && !isFolder(watched)) {
           if (watcher === current) { watcher = null; isUncertain = true }
           current.close()
           return
