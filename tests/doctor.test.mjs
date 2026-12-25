@@ -2121,7 +2121,7 @@ test('every command the board or the doctor tells a person to run can be typed a
   // README's Quick start runs the board through npx and installs no `agent-board` command, so a line that says to run
   // `agent-board …` gives most people "command not found". Usage lines and the message tool's description name the command as such.
   const namesIt = /^\s*(?:boardUsage|boardUsageAll|usage|cliSendMissingTarget|mcpToolStatus): /
-  const short = /(?:(?<![\w/@.$-])agent-board (?:doctor|setup|remove|stop|--)|(?:Run|run|with|then|in|or|執行|執行一次|运行|运行一次) agent-board(?=[ .,;。；，](?!plugin|skill|外掛|插件|技能)))/
+  const short = /(?:(?<![\w/@.$-])agent-board (?:doctor|setup|remove|stop|--)|[(（]agent-board[)）]|(?:Run|run|with|then|in|or|執行|執行一次|运行|运行一次) agent-board(?=[ .,;。；，](?!plugin|skill|外掛|插件|技能)))/
   const lines = ['hooks/i18n.ts', 'hooks/strings-en.ts', 'hooks/strings-zh-cn.ts', 'scripts/doctor.ts'].flatMap(file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').split('\n')
     .map((line, index) => ({ line, at: `${file}:${index + 1}` })).filter(({ line }) => !line.trimStart().startsWith('//') && !namesIt.test(line)))
   assert.deepEqual(lines.filter(({ line }) => short.test(line)).map(({ line, at }) => `${at} ${line.trim()}`), [])
