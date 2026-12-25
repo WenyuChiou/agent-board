@@ -2973,6 +2973,8 @@ const autoConnect = async ($: EngineInterface, options: PluginOptions): Promise<
   if (reply.result === null) return
   const { lines, done, problems } = reply.result
   const known = new Set(reply.state.notified)
+  // Codex runs changed hooks only after a new approval, so an approval already told is due again when this pass wrote them.
+  if (done.includes('Codex')) known.delete('codex:approval')
   const fresh = problems.filter(problem => !known.has(problem.key))
   if (done.length === 0 && fresh.length === 0) {
     await connectAgents($, 'ack', options, { acknowledgement: { revision: reply.state.revision, keys: problems.map(problem => problem.key) } }, reply.request)
