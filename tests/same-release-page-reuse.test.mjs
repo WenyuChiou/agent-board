@@ -163,6 +163,27 @@ const createBoardFixture = () => {
   return { dir, home, boardPath, served, writeCopy, serve, serveFailing, distinctPorts, tokens, recordOf, linkOf, pageOf, pingOf, boardPoll, end }
 }
 
+test('a page that was closed is gone even when Node never finishes its own exit (#1478)', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  let pid
+  try {
+    // Node's exit ends in process.reallyExit, where its main thread can wait for good (nodejs/node#54918). The page's never returns here.
+    const stuck = "if (process.argv.includes('--serve-child')) process.reallyExit = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0) }\n"
+    const script = board.writeCopy('stuck.mjs', { path: board.boardPath, lang: 'en' }, stuck + BOARD_SCRIPT, new Date('2026-11-26T01:00:00Z'))
+    await board.serve(script)
+    const record = board.recordOf()
+    pid = record.pid
+    assert.ok(isAlive(pid))
+    assert.equal((await requestJson(record.url, 'POST', '/api/close', { 'content-type': 'application/json' }, '{}')).status, 200)
+    for (let tries = 0; isAlive(pid) && tries < 50; tries++) await new Promise(done => setTimeout(done, 100))
+    assert.equal(existsSync(board.served), false, 'the page gave its address back')
+    assert.equal(isAlive(pid), false, 'the page is still running')
+  } finally {
+    if (isAlive(pid)) process.kill(pid, 'SIGKILL')
+    await board.end([])
+  }
+})
+
 test('two copies of the same release with different mtimes, preludes, and line endings reuse the running page (#1831)', { timeout: 60_000 }, async () => {
   const board = createBoardFixture()
   const urls = []
