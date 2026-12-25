@@ -18874,6 +18874,11 @@ test('the same words asked by two sessions give two notices, as the board really
     await show(asks)
     assert.equal(notices.length, 2, `${agent}: the second session's question`)
   }
+  const { notices, show } = await noticePage([])
+  const nameless = questionId => ({ questionId, text: 'Continue?', session: '', sessionId: null })
+  await show([nameless('one')])
+  await show([nameless('one'), nameless('two')])
+  assert.equal(notices.length, 2, 'cards without a session are told apart by their ids')
 })
 
 test('a question with a message on its way to its session is told of once, before or after the message (#1014)', async () => {
