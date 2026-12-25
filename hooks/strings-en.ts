@@ -1107,7 +1107,7 @@ export const EN: Strings = {
         wait: 'run npx @wenyuchiou/agent-board doctor again in 30 seconds',
         waitFix: 'wait 30 seconds, then run npx @wenyuchiou/agent-board doctor --fix',
         recheck: 'run npx @wenyuchiou/agent-board doctor again',
-        moveRecord: (file: string, folder?: string): string => `move ${file} out of the folder where setup keeps its data${folder === undefined ? '' : ` (${folder})`}, then run npx @wenyuchiou/agent-board setup again`,
+        moveRecord: (file: string, setup: string, folder?: string): string => `move ${file} out of the folder where setup keeps its data${folder === undefined ? '' : ` (${folder})`}, then run ${setup} again`,
         restart: 'restart the board: npx @wenyuchiou/agent-board --stop, then npx @wenyuchiou/agent-board',
         resend: 'send again any message the board shows as not delivered: npx @wenyuchiou/agent-board',
         details: 'see what failed: npx @wenyuchiou/agent-board doctor --json',

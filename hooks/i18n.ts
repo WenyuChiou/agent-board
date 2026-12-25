@@ -1147,7 +1147,7 @@ export const ZH_TW = {
         wait: '30 秒後再執行一次 npx @wenyuchiou/agent-board doctor',
         waitFix: '等 30 秒，再執行 npx @wenyuchiou/agent-board doctor --fix',
         recheck: '再執行一次 npx @wenyuchiou/agent-board doctor',
-        moveRecord: (file: string, folder?: string): string => `把 ${file} 從 setup 存放資料的資料夾${folder === undefined ? '' : `（${folder}）`}移到別處，再執行一次 npx @wenyuchiou/agent-board setup`,
+        moveRecord: (file: string, setup: string, folder?: string): string => `把 ${file} 從 setup 存放資料的資料夾${folder === undefined ? '' : `（${folder}）`}移到別處，再執行一次 ${setup}`,
         restart: '重開看板：先執行 npx @wenyuchiou/agent-board --stop，再執行 npx @wenyuchiou/agent-board',
         resend: '看板上顯示沒送到的訊息，就再送一次：npx @wenyuchiou/agent-board',
         details: '查看失敗原因：npx @wenyuchiou/agent-board doctor --json',

@@ -1752,7 +1752,7 @@ test('plain doctor names an agent whose hooks file is missing, with its setup co
   noInternals(result.stdout)
   assert.ok(result.stdout.trim().split(/\r?\n/).length <= 12)
   assert.match(result.stdout, /cursor/)
-  assert.match(result.stdout, /Next: npx @wenyuchiou\/agent-board setup --agent cursor/)
+  assert.match(result.stdout, /Next: npx @wenyuchiou\/agent-board@\d+\.\d+\.\d+ setup --agent cursor/)
 })
 
 test('plain doctor says how long ago a stuck lock was left and names doctor --fix (#2133)', t => {
@@ -1822,11 +1822,12 @@ test("doctor names setup's unreadable record, its folder from the home and setup
   const folder = `~${sep}.agent-board`
   const found = (f, code = 1) => readChecks(f.doctor('--json'), code).filter(check => check.check === 'setup' && check.status !== 'ok')
   const named = (f, file, isFolder = false) => {
+    const { script } = readChecks(f.doctor('--json'), 1).find(check => check.check === 'versions')
     assert.deepEqual(found(f).map(check => [check.code, check.file, check.folder, check.isFolder === true]), [['SETUP_RECORD_UNREADABLE', file, folder, isFolder]])
     const plain = f.doctor()
     assert.equal(plain.status, 1, plain.stderr)
     assert.ok(plain.stdout.includes((isFolder ? EN.doctor.plain.setupRecordFolder : EN.doctor.plain.setupRecord)(file)), plain.stdout)
-    assert.ok(plain.stdout.includes(EN.doctor.plain.steps.moveRecord(file, folder)), plain.stdout)
+    assert.ok(plain.stdout.includes(EN.doctor.plain.steps.moveRecord(file, `npx @wenyuchiou/agent-board@${script} setup`, folder)), plain.stdout)
     assert.ok(!plain.stdout.includes(EN.doctor.plain.unavailable) && !plain.stdout.includes(EN.doctor.plain.steps.recheck), plain.stdout)
   }
   // Records setup refuses, each in a home of its own: not JSON, a byte-order mark before JSON setup would read, bytes
@@ -1856,7 +1857,7 @@ test("doctor's line for setup's unreadable record reads the same in every langua
       const { text, status } = await plainDoctor({ 'install-codex.json': '{' }, refused(message), {}, lang)
       assert.equal(status, 1, `${lang} ${message}: ${text}`)
       assert.ok(text.includes(line('install-codex.json')), `${lang} ${message}: ${text}`)
-      assert.ok(text.includes(s.doctor.plain.steps.moveRecord('install-codex.json', '~/.agent-board')), `${lang} ${message}: ${text}`)
+      assert.ok(text.includes(s.doctor.plain.steps.moveRecord('install-codex.json', 'npx @wenyuchiou/agent-board@0.26.0 setup', '~/.agent-board')), `${lang} ${message}: ${text}`)
       assert.ok(!text.includes(s.doctor.plain.unavailable), `${lang} ${message}: ${text}`)
     }
   }
@@ -1886,7 +1887,7 @@ test('plain doctor offers remove, not setup, for a retired agent left half set u
   assert.equal(status, 1)
   noInternals(text)
   assert.match(text, /Gemini CLI is retired/)
-  assert.match(text, /Next: npx @wenyuchiou\/agent-board remove --agent gemini/)
+  assert.match(text, /Next: npx @wenyuchiou\/agent-board@0\.26\.0 remove --agent gemini/)
   assert.doesNotMatch(text, /setup --agent gemini/)
 })
 
@@ -1933,7 +1934,7 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
   noInternals(text)
   const line = text.split('\n').find(one => one.startsWith('Hook errors'))
   assert.match(line, /Codex setup is incomplete/)
-  assert.match(line, /npx @wenyuchiou\/agent-board setup --agent codex/)
+  assert.match(line, /npx @wenyuchiou\/agent-board@0\.26\.0 setup --agent codex/)
   assert.match(line, /Cursor's hooks hit a snag 2 times, last 20 minutes ago/)
   // The line also says a report did not reach the board, so it no longer says nothing was lost.
   assert.doesNotMatch(line, /Nothing was lost/)
@@ -1941,7 +1942,7 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
   assert.match(line, /Grok Build found no board running once, last 20 minutes ago/)
   assert.match(line, /run npx @wenyuchiou\/agent-board to open the board again/)
   assert.match(line, /a hook ran for an agent the board does not know/)
-  assert.match(line, /npx @wenyuchiou\/agent-board setup(?! --agent)/)
+  assert.match(line, /npx @wenyuchiou\/agent-board@0\.26\.0 setup(?! --agent)/)
   assert.doesNotMatch(line, /(?:Codex|Cursor|Grok Build) could not report/)
 })
 
@@ -1968,7 +1969,7 @@ test('plain doctor reads an OpenCode mailbox the board script could not open, re
   assert.ok(line, text)
   assert.match(line, /OpenCode could not open or read its mailbox through the board script 2 times, last 20 minutes ago/)
   assert.doesNotMatch(line, /OpenCode may not have received a message/)
-  assert.match(line, /npx @wenyuchiou\/agent-board setup --agent opencode/)
+  assert.match(line, /npx @wenyuchiou\/agent-board@0\.26\.0 setup --agent opencode/)
   assert.match(line, /DeepSeek may not have received a message once, last 20 minutes ago/)
   assert.match(line, /send again any message the board shows as not delivered: npx @wenyuchiou\/agent-board/)
   for (const lang of ['zh-TW', 'zh-CN']) {
@@ -1995,7 +1996,7 @@ test('plain doctor reads a timed-out wait, hold or hand-over hook as a message t
   assert.match(line, /Codex may not have received a message once, last 20 minutes ago/)
   assert.doesNotMatch(line, /(?:Grok Build|Codex) could not report/)
   assert.match(line, /send again any message the board shows as not delivered: npx @wenyuchiou\/agent-board/)
-  assert.match(text, /npx @wenyuchiou\/agent-board setup --agent cursor/)
+  assert.match(text, /npx @wenyuchiou\/agent-board@0\.26\.0 setup --agent cursor/)
 })
 
 // A board's events saved for replay are held to 300. Doctor counts them from the pending folder through its own reader, names the
@@ -2115,6 +2116,14 @@ test('doctor prints the two facts of an AI that is set up, and they change no ex
   const facts = readChecks(f.doctor('--json'), 0).filter(check => check.check === 'ai')
   assert.deepEqual(facts.find(check => check.agent === 'cursor').facts, { reports: { kind: 'notSetUp' }, receives: null })
   assert.equal(facts.find(check => check.agent === 'muse').facts.reports.kind, 'notSetUp')
+})
+
+test("a setup step of the doctor names the board's own version, so npm's default release cannot put an older board back (#2133)", async () => {
+  const log = { 'hook-errors.log': `${minutesAgo(20)} codex REPORTER_UPGRADE_REQUIRED\n` }
+  const step = async script => (await plainDoctor(log, async () => ({ installed: true }), { versions: { script } })).text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.match(await step('0.27.3'), /Next: npx @wenyuchiou\/agent-board@0\.27\.3 setup --agent codex$/)
+  // A board that cannot tell its own version names none.
+  assert.match(await step('unknown'), /Next: npx @wenyuchiou\/agent-board setup --agent codex$/)
 })
 
 test('every command the board or the doctor tells a person to run can be typed as printed (#2133)', () => {

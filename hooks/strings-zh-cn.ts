@@ -1099,7 +1099,7 @@ export const ZH_CN: Strings = {
         wait: '30 秒后再运行一次 npx @wenyuchiou/agent-board doctor',
         waitFix: '等 30 秒，再运行 npx @wenyuchiou/agent-board doctor --fix',
         recheck: '再运行一次 npx @wenyuchiou/agent-board doctor',
-        moveRecord: (file: string, folder?: string): string => `把 ${file} 从 setup 存放数据的文件夹${folder === undefined ? '' : `（${folder}）`}移到别处，再运行一次 npx @wenyuchiou/agent-board setup`,
+        moveRecord: (file: string, setup: string, folder?: string): string => `把 ${file} 从 setup 存放数据的文件夹${folder === undefined ? '' : `（${folder}）`}移到别处，再运行一次 ${setup}`,
         restart: '重启看板：先运行 npx @wenyuchiou/agent-board --stop，再运行 npx @wenyuchiou/agent-board',
         resend: '看板上显示没送到的消息，就再发一次：npx @wenyuchiou/agent-board',
         details: '查看失败原因：npx @wenyuchiou/agent-board doctor --json',
