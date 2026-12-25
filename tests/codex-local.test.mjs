@@ -19539,9 +19539,9 @@ const planPlugin = async (f, agent, build, exercise) => {
   const saved = []
   const source = agent === 'opencode' ? opencodePlugin(process.execPath, worker, f.progress, 'Progress', f.home) : openclawLocalPlugin(process.execPath, worker, f.progress, f.home)
   const load = new Function('createRequire', 'spawnSync', 'tool', `${source.replace(/^import .*\n/gm, '').replaceAll('import.meta.url', JSON.stringify(import.meta.url)).replace('export default', 'const plugin =').replace(/^export /gm, '')}\n${build}`)
-  const spawn = (_node, args, options) => { saved.push({ args: [...args], input: options.input }); return { status: 0, stdout: '' } }
+  const spawn = (_node, args, options) => { saved.push({ args: [...args], input: options.input, at: Date.now() }); return { status: 0, stdout: '' } }
   const tool = Object.assign(value => value, { schema: { string: () => ({ describe: () => ({}) }), enum: () => ({}), array: () => ({}) } })
-  const exitListeners = process.listeners('exit')
+  const exitListeners = process.listeners('exit'), started = Date.now()
   try { await exercise(load(createRequire, spawn, tool), saved) } finally { dropExitReports(exitListeners) }
   return {
     saved,
@@ -19551,7 +19551,8 @@ const planPlugin = async (f, agent, build, exercise) => {
     deliver: call => {
       const args = call.args.slice(1), at = args.indexOf('--hook-deadline')
       assert.ok(at >= 0, 'the plugin gives the worker a deadline')
-      args.splice(at, 2)
+      const [, deadline] = args.splice(at, 2).map(Number)
+      assert.ok(deadline >= started + 2000 && deadline <= call.at + 2000, 'the deadline is two seconds after the event')
       const limit = `"${agent}":{"timeout":3000}`, parts = readFileSync(worker, 'utf8').split(limit)
       assert.equal(parts.length, 2, `the worker's own limit for ${agent}`)
       const patient = join(f.root, 'agent-board-hook-without-limit.mjs'), logged = hookLog(f)
