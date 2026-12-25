@@ -5832,7 +5832,7 @@ export const LINES = [
 "var ownNoteWords = (task, { text, status }, s) => {",
 "  if (task.auto === null)",
 "    return text;",
-"  const isOpen = status === \"todo\" || status === \"doing\";",
+"  const isOpen = status === \"todo\" || status === \"doing\" || status === \"blocked\";",
 "  for (const wrote of Object.values(STRINGS)) {",
 "    const answered = ` — ${wrote.answeredNote}`;",
 "    if (isOpen && text.endsWith(answered))",

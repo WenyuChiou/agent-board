@@ -203,8 +203,11 @@ test('the notes the board writes after a step are read in the language of whoeve
     mirror = applyTaskCreate(mirror, { subject: 'Deploy — staging first', metadata: { waiting: 'you', why: 'Now?' } }, '2', NOW)
     mirror = markAnswered(applyTaskUpdate(applyTaskCreate(mirror, { subject: 'Finish export' }, '3', NOW), { taskId: '3', metadata: { handoffTo: 'Export session' } }, NOW))
     const source = { ...mirror, title: 'Source work', state: 'waiting' as const }
-    const file = '# Progress\n## demo\n' + renderAutoBlock(source, wrote).join('\n')
+    const blocked = applyTaskCreate(emptyMirror('source-b', 'demo', NOW), { subject: 'Ship it', metadata: { waiting: 'you', blocked: true, why: 'Today?' } }, '1', NOW)
+    const stuck = { ...markAnswered(blocked), title: 'Stuck work', state: 'waiting' as const }
+    const file = '# Progress\n## demo\n' + [...renderAutoBlock(source, wrote), ...renderAutoBlock(stuck, wrote)].join('\n')
     expect(file).toContain(`Deploy — staging first — ${wrote.answeredNote}`)
+    expect(file).toContain(`- [!] Ship it — ${wrote.answeredNote}`)
     for (const s of Object.values(STRINGS)) {
       const view = buildView(parseProgress(file), [], null, NOW, 0, {}, s)
       const row = view.active.find(one => one.title === 'Source work')
@@ -214,6 +217,7 @@ test('the notes the board writes after a step are read in the language of whoeve
         ['Finish export', s.transferredTo('Export session')],
       ])
       expect(row?.status).toBe(s.nextStep(`Send test — ${s.answeredNote}`))
+      expect(view.active.find(one => one.title === 'Stuck work')?.steps.map(step => [step.text, step.note])).toEqual([['Ship it', s.answeredNote]])
       for (const output of [boardText(view, [], s), JSON.stringify(serveModel(view, [], s)), progressReport([], parseProgress(file), null, NOW, 7, s)]) {
         expect(output).toContain(s.answeredNote)
         for (const other of Object.values(STRINGS)) if (other !== s) expect(output).not.toContain(other.answeredNote)

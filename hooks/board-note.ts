@@ -7,7 +7,7 @@ import { STRINGS } from './strings'
 export const ownNoteWords = (task: ProgressTask, { text, status }: ProgressStep, s: Strings): string => {
   if (task.auto === null) return text
   // Only on the marks the writer puts them on: an answered step is open again, a handed-over one is cancelled.
-  const isOpen = status === 'todo' || status === 'doing'
+  const isOpen = status === 'todo' || status === 'doing' || status === 'blocked'
   for (const wrote of Object.values(STRINGS)) {
     const answered = ` — ${wrote.answeredNote}`
     if (isOpen && text.endsWith(answered)) return `${text.slice(0, -answered.length)} — ${s.answeredNote}`
