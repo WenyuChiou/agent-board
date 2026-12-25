@@ -18887,13 +18887,14 @@ test('Settings notifications start off, ask permission once, notify each new wai
 
 // A page whose notices are on, with these questions waiting when the switch was pressed.
 const noticePage = async (asks, options = {}) => {
-  const notices = []
+  const notices = [], bodies = []
   class Notification {
     static permission = 'default'
     static async requestPermission() { this.permission = 'granted'; return 'granted' }
-    constructor(title) {
+    constructor(title, { body }) {
       if (options.isRefused?.()) throw new TypeError('Illegal constructor')
       notices.push(title)
+      bodies.push(body)
     }
     close() {}
   }
@@ -18905,7 +18906,7 @@ const noticePage = async (asks, options = {}) => {
   dom.node('settings-notify').click()
   await dom.flush()
   assert.equal(dom.node('settings-notify').getAttribute('aria-checked'), 'true')
-  return { notices, show: list => dom.redraw(questions(list)), hide: () => dom.hideTab(), reload: async list => { dom = await open(list) } }
+  return { notices, bodies, show: list => dom.redraw(questions(list)), hide: () => dom.hideTab(), reload: async list => { dom = await open(list) } }
 }
 
 test('turning notifications on gives no notice for the questions already waiting, and one for each that comes after (#1014)', async () => {
@@ -18957,6 +18958,51 @@ test('a question that gets a new id while it waits is notified once, and again w
   await show([other])
   await show([other, { ...asked, questionId: 'question:again:1' }])
   assert.equal(notices.length, 3)
+})
+
+test('a request that waits for approval gives one notice, with the AI and its task but not the command (#1014)', async () => {
+  const request = (id, fields) => ({ id, agent: 'claude', session: id, title: 'Move the store', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'asking', canPress: false, canMessage: false, ...fields })
+  let cards = [request('waited')], isLookedAt = false, isRefused = false
+  const { notices, bodies, show, hide } = await noticePage([], { currentBoard: () => ({ approvals: { cards } }), isLookedAt: () => isLookedAt, isRefused: () => isRefused })
+  const after = async next => { cards = next; await show([]); return notices.length }
+  assert.equal(await after([request('waited')]), 0, 'it waited when the switch was turned on')
+  assert.equal(await after([request('new')]), 1)
+  assert.deepEqual([notices, bodies], [[EN.approvalHead], ['Claude Code · Move the store']])
+  assert.equal(await after([request('new', { state: 'shown', canPress: true })]), 1, 'told of once')
+  assert.equal(await after([request('new', { state: 'window', note: EN.approvalAskedInWindow })]), 1, 'told of once, also when its time here is over')
+  isLookedAt = true
+  assert.equal(await after([request('seen')]), 1, 'the person looks at the board')
+  isLookedAt = false
+  assert.equal(await after([request('seen')]), 1)
+  isRefused = true
+  assert.equal(await after([request('refused')]), 1)
+  isRefused = false
+  assert.equal(await after([request('refused')]), 2, 'the browser refused it once')
+  assert.equal(await after([request('unnamed', { title: 'Claude Code' })]), 3)
+  assert.equal(bodies.at(-1), 'Claude Code')
+  hide()
+  assert.equal(await after([request('window', { state: 'window', note: EN.approvalAskedInWindow })]), 4, 'no page is in view, so the AI asks in its own window')
+  assert.equal(bodies.at(-1), 'Claude Code · Move the store\nAsked in its window: answer it there.')
+})
+
+test('a request that Claude also lists as a question gives one notice, also after its card is gone (#1014)', async () => {
+  const resume = '47980000-0000-4000-8000-000000000000'
+  const steps = ['- [?] Claude asks to run Bash', '<!-- native=claude options=[] -->']
+  const { board, model } = await groupedPage(groupedBlock('47980000', 'claude', 'waiting', 'repo-1', 'Move the store', steps, 1, undefined, resume))
+  await board.close()
+  const step = model.asks.find(ask => ask.text === 'Claude asks to run Bash')
+  const card = session => ({ id: `for-${session}`, agent: 'claude', session, title: 'Move the store', tool: 'Bash', command: 'npm test', turn: 't1', state: 'window', note: EN.approvalAskedInWindow, canPress: false, canMessage: true })
+  const after = async (first, ...rest) => {
+    let cards = first
+    const { notices, show } = await noticePage([], { currentBoard: () => ({ approvals: { cards } }) })
+    for (const [next, asks] of rest) { cards = next; await show(asks) }
+    return notices
+  }
+  assert.deepEqual(await after([], [[card(resume)], []], [[card(resume)], [step]], [[], [step]]), [EN.approvalHead])
+  assert.deepEqual(await after([], [[], [step]]), ['Claude asks to run Bash'], 'approvals are off on the board: only the question says so')
+  assert.deepEqual(await after([], [[card('another')], []], [[card('another')], [step]]), [EN.approvalHead, 'Claude asks to run Bash'], 'the request of another session')
+  const choice = { ...step, native: { ...step.native, options: ['Now', 'Later'] } }
+  assert.deepEqual(await after([], [[card(resume)], []], [[card(resume)], [choice]]), [EN.approvalHead, 'Claude asks to run Bash'], 'a question with choices is not the request')
 })
 
 test('the same words asked by two sessions give two notices, as the board really sends them (#1014)', async () => {
