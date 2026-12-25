@@ -964,6 +964,7 @@ export const ZH_TW = {
   serveStopped: '已停止看板網頁。',
   serveNotStopped: '看板網頁沒有停止，可能正在送出回覆。稍後再執行一次 stop。',
   serveNoneRunning: '這個檔案沒有正在執行的看板網頁。',
+  serveSshYours: '你的伺服器',
   serveSshHint: (port: number, host: string, url: string): string => `轉發埠號以開啟網頁：ssh -L ${port}:127.0.0.1:${port} ${host} 並打開 ${url}`,
   serveSshForwardKey: (port: number, host: string): string => `轉發埠號以開啟網頁：ssh -L ${port}:127.0.0.1:${port} ${host}，再按 o 取得一次性連結。`,
   serveBrowserNone: (url: string): string => `找不到瀏覽器。請在瀏覽器打開這個網址：${url}`,

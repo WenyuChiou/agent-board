@@ -924,6 +924,7 @@ export const EN: Strings = {
   serveStopped: 'Stopped the board page.',
   serveNotStopped: 'The board page did not stop; it may be sending a reply. Run stop again in a moment.',
   serveNoneRunning: 'No board page is running for this file.',
+  serveSshYours: 'YOUR-SERVER',
   serveSshHint: (port: number, host: string, url: string): string => `Forward port to open the page: ssh -L ${port}:127.0.0.1:${port} ${host} then open ${url}`,
   serveSshForwardKey: (port: number, host: string): string => `Forward port to open the page: ssh -L ${port}:127.0.0.1:${port} ${host}, then press o for a one-use link.`,
   serveBrowserNone: (url: string): string => `No browser found. Open this address in your browser: ${url}`,

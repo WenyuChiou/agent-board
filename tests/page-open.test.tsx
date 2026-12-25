@@ -134,6 +134,7 @@ for (const [code, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]] as cons
     ['no browser', s.serveBrowserNone],
     ['an SSH forward on a standard port', url => s.serveSshHint(34567, '203.0.113.9', url)],
     ['an SSH forward on another SSH port', url => s.serveSshHint(34567, '-p 2222 203.0.113.9', url)],
+    ['an SSH forward to a server whose address the board cannot tell (#1298)', url => s.serveSshHint(34567, `-p 2222 ${s.serveSshYours}`, url)],
   ]
 
   test(`/progress open shows the board's note exactly, ssh -L forwarding note included, beside its one-use link (${code})`, async ($, on) => {
