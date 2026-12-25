@@ -374,16 +374,18 @@ const liveRows = (view: View): TaskRow[] => {
 }
 
 // `named` describes the project as each reader sees it, including `~` in chat.
-const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> =>
+const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; when: string; mayBeClosed?: true; source?: WaitingItem }> =>
   lines.map(line => {
-    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '' }
-    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title }
+    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '', when: '' }
+    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title, when: line.row.when }
     const item = line.ask
     return {
       source: item,
       where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
       text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
       task: item.task,
+      // An age the board does not know is left out, as on the live screen.
+      when: item.when === s.questionAgeUnknown ? '' : item.when,
       ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
     }
   })
@@ -392,6 +394,11 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const c = paint(o)
   const isWide = isWideLang(s)
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
+  // Where a question comes from and how long it has waited; a long title is cut before the age is (#2071).
+  const askHead = (ask: { where: string; task: string; when: string }): string => {
+    const age = ask.when === '' ? '' : ` · ${ask.when}`
+    return `${c('project', cut(questionHead(ask.where, ask.task), o.width - 4 - displayColumns(age, isWide)))}${age === '' ? '' : c('quiet', age)}`
+  }
   const headerLines = (): string[] => {
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
     if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
@@ -424,7 +431,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     } else {
       lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
       for (const ask of capped.asks) {
-        lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+        lines.push(`  ${askHead(ask)}`, `    ${cut(ask.text, o.width - 6)}`)
         const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
         if (message !== null) lines.push(message)
         if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
@@ -510,7 +517,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   } else {
     lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
     for (const ask of asks) {
-      lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+      lines.push(`  ${askHead(ask)}`, `    ${cut(ask.text, o.width - 6)}`)
       const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
       if (message !== null) lines.push(message)
       // A Codex card with no process to check, quiet past two minutes (#1092): it may be closed, never closed.

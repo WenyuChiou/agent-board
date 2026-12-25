@@ -792,6 +792,34 @@ const hugeBoard = () => {
   return cachedHugeBoard
 }
 
+test('the printed waiting list says how long each question has waited, also after a title that is cut (#2071)', () => {
+  const file = [
+    ['ab207101', 'Ship the synthetic docs', 'Publish the first pages, OK?'],
+    ['ab207102', 'A synthetic title that is much longer than one line of the terminal board can hold at eighty columns', 'Publish the second pages, OK?'],
+  ].map(([session, title, ask]) => `## docs-site
+<!-- auto session=${session} agent=codex state=waiting updated=${at(1)} -->
+### ${title}
+- [?] ${ask}
+<!-- /auto session=${session} -->
+`).join('\n')
+  const ledger = observeQuestions(emptyQuestions(), parseProgress(file), null, [], NOW - 25 * 60_000, true).ledger
+  for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
+    const s = STRINGS[lang]
+    const print = (questions: QuestionLedger, isIdleOpen: boolean): string[] => {
+      const view = buildView(parseProgress(file), [], null, NOW, 0, {}, s, [], {}, questions)
+      return lineList(boardText(view, [], s, { width: 80, isColor: false, isIdleOpen }))
+    }
+    for (const isIdleOpen of [false, true]) {
+      const heads = print(ledger, isIdleOpen).filter(line => line.includes('docs-site · Codex › '))
+      expect(heads.filter(line => line.endsWith(` · ${s.minutesAgo(25)}`)).length).toBe(2)
+      expect(heads.some(line => line.includes('…'))).toBe(true)
+      expect(Math.max(...heads.map(line => displayColumns(line, lang !== 'en'))) <= 80).toBe(true)
+      // An age the board does not know is left out rather than said on every line.
+      expect(print(emptyQuestions(), isIdleOpen).some(line => line.includes(s.questionAgeUnknown))).toBe(false)
+    }
+  }
+})
+
 test('--print on huge is 40 lines or less', { timeoutMs: 30_000 }, () => {
   const s = STRINGS['zh-TW']
   const { view } = hugeBoard()

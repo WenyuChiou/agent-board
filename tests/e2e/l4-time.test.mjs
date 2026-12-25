@@ -14,7 +14,6 @@ import { spawnIsolated } from './lib/spawn.mjs'
 import { block, hook } from './lib/writers.mjs'
 import { json, print, run, serve, terminal } from './lib/surfaces.mjs'
 import { keptHookEvents } from './lib/faults.mjs'
-import { knownFailure } from './lib/known.mjs'
 import { BIG_FILE_HOOK_MS, BLOCKS, HOOK_TIMEOUT_MS, JOURNAL_LINES, LIVE_SESSIONS, PAGE_IDLE_POLL_FILE_OPS } from './lib/budget.mjs'
 
 // The page's words with their line breaks and runs of spaces folded to one space.
@@ -689,12 +688,10 @@ describe('L4 time and scale', () => {
       assert.equal(listed.length, needsYou)
       // The plain print, read before the holds: a missing "Waiting on you" fails plainly.
       const capped = section(shown)
-      // #2071 (the waiting list at scale) expects all of these; they share its marker until it is built.
-      await knownFailure(2071, () => {
+      // The waiting list at scale (#2071).
+      {
         const ages = everyone.join('\n').match(AGE) ?? []
         assert.ok(ages.length >= needsYou, `the waiting list shows ${ages.length} ages for ${needsYou} asks`)
-      })
-      {
         // Newest batch first: the batch number never goes up from one ask to the next.
         const rounds = listed.map(ask => ask.round)
         assert.ok(rounds.every((round, at) => at === 0 || rounds[at - 1] >= round), `asks are not newest first (batch numbers in print order: ${rounds.slice(0, 12).join(' ')} ...)`)
