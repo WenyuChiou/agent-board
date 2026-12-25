@@ -8142,6 +8142,10 @@ test('over SSH inside an agent session, plain agent-board opens the page and say
       const other = otherOut.trim().split('\n')
       assert.ok(otherOpenUrl && other.at(-1) === otherOpenUrl, otherOut)
       assert.equal(other.at(-2), EN.serveSshHint(port, '-p 2222 203.0.113.9', otherOpenUrl), `${name}: the SSH port is named`)
+      // A cloud server that knows only its inner address: the person puts its name there (#1298).
+      const cloudRun = await runAgain({ SSH_CONNECTION: '203.0.113.5 50000 172.31.4.7 22' })
+      const cloudOpenUrl = board.openUrlOf(cloudRun, sshRead(EN.serveSshYours))
+      assert.equal(cloudRun.stdout.trim().split('\n').at(-2), EN.serveSshHint(port, EN.serveSshYours, cloudOpenUrl), `${name}: no inner address in the command`)
       // A page already open somewhere on the remote computer: the person here still needs the forward.
       await fetch(openUrl)
       const openRun = await runAgain({})
