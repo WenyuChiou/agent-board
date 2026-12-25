@@ -55,7 +55,8 @@ test('TaskCreate, TaskUpdate and metadata build the mirror', () => {
 
   mirror = applyTaskUpdate(mirror, { taskId: '2', status: 'deleted' }, NOW)
   expect(mirror.tasks.map(t => t.id)).toEqual(['1', '3'])
-  expect(stateOf(mirror, true)).toBe('done')
+  expect(stateOf(mirror, true)).toBe('working')
+  expect(stateOf(mirror, false)).toBe('done')
 })
 
 test('background work uses the existing twelve hour stale rule and outlives a completed Task list', () => {

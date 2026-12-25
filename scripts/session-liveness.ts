@@ -81,7 +81,7 @@ export const probeAntigravityPresenceLock = (lockFile: string): AntigravityPrese
   }
 }
 
-// Keys (`blockKey(auto)`) of working/waiting session blocks whose agent process is gone on this machine (#1092, #1589).
+// Keys (`blockKey(auto)`) of working/waiting session blocks (and Claude state=done, #2667) whose agent process is gone on this machine (#1092, #1589).
 export const goneBlocksOf = (
   projects: readonly ProgressProject[],
   hostHash: string | null = readingHostHash(),

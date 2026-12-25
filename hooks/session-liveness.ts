@@ -91,7 +91,7 @@ export const antigravityQuestionWaitingKeys = (projects: readonly ProgressProjec
   return keys
 }
 
-// Every working/waiting session block of a claiming agent (excluding runs) that
+// Every working/waiting session block (and Claude state=done, #2667) of a claiming agent (excluding runs) that
 // carries a valid liveness claim for `hostHash`, with its blockKey and validated claim.
 export const claimedBlocksOf = (projects: readonly ProgressProject[], hostHash: string | null): Array<{ key: string; claim: AgentClaim }> => {
   if (hostHash === null) return []
@@ -100,7 +100,8 @@ export const claimedBlocksOf = (projects: readonly ProgressProject[], hostHash: 
   const out: Array<{ key: string; claim: AgentClaim }> = []
   for (const project of projects) for (const task of project.tasks) {
     const auto = task.auto
-    if (auto === null || (auto.state !== 'working' && auto.state !== 'waiting') || !CLAIMING_AGENTS.has(auto.agent) || auto.isRun === true) continue
+    const isProbedState = auto !== null && (auto.state === 'working' || auto.state === 'waiting' || (auto.state === 'done' && (auto.agent || 'claude') === 'claude'))
+    if (auto === null || !isProbedState || !CLAIMING_AGENTS.has(auto.agent) || auto.isRun === true) continue
     const claim = agentClaimOf(auto)
     if (claim === null || claim.host !== hostHash) continue
     const key = blockKey(auto)
