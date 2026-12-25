@@ -1,9 +1,10 @@
 import type { NativeAsk, ProgressAuto, ProgressMirror, ProgressProject, ProgressStep, ProgressStepStatus, ProgressTask, QuestionRecord } from '../types'
 import { askOf, askRank, optionsGiven } from './ask'
+import { ownNoteWords } from './board-note'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { blockId } from './inbox'
-import { agentLabel, STRINGS } from './strings'
+import { agentLabel } from './strings'
 import type { AskKind } from './ask'
 import { confirmKey, matchesSpan, shortId, stepWords, upsertAutoBlock } from './blocks'
 import type { ConfirmRef } from './blocks'
@@ -419,21 +420,6 @@ export const mirrorMatchesTask = (mirror: ProgressMirror, project: string, task:
   if (source === undefined || rendered?.name !== project || source.auto?.session !== task.auto?.session || source.auto?.agent !== task.auto?.agent) return false
   const steps = (one: ProgressTask): string => JSON.stringify(one.steps.filter(step => step.status !== 'cancelled').map(step => [step.text, step.status, step.depth]))
   return source.title === task.title && steps(source) === steps(task) && contextOf(source) === contextOf(task) && handoffOf(source) === handoffOf(task)
-}
-
-// A block's step with the note the board itself wrote after it (answered, handed over) in the language
-// of the reader: the file holds it in the language of the session that wrote the block (#1580).
-const ownNoteWords = (task: ProgressTask, { text, status }: ProgressStep, s: Strings): string => {
-  if (task.auto === null) return text
-  for (const wrote of Object.values(STRINGS)) {
-    const answered = ` — ${wrote.answeredNote}`
-    if (text.endsWith(answered)) return `${text.slice(0, -answered.length)} — ${s.answeredNote}`
-    const handed = ` — ${wrote.transferredTo('')}`
-    const at = status === 'cancelled' ? text.lastIndexOf(handed) : -1
-    if (at > 0) return `${text.slice(0, at)} — ${s.transferredTo(text.slice(at + handed.length))}`
-  }
-
-  return text
 }
 
 // The words a step shows. A step an agent wrote as a whole JSON record has none of its own

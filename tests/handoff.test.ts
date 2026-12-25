@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import { renderAutoBlock } from '../hooks/blocks'
 import { boardText } from '../hooks/board'
 import { applyDigest, parseDigest } from '../hooks/digest'
+import { progressReport } from '../hooks/journal'
 import { applyTaskCreate, applyTaskUpdate, completedSince, emptyMirror, fromTaskList, markAnswered, questionToken, resumeNote, stateOf, waitsOnYou } from '../hooks/mirror'
 import { parseProgress } from '../hooks/parse'
 import { serveModel } from '../hooks/serve'
@@ -213,7 +214,7 @@ test('the notes the board writes after a step are read in the language of whoeve
         ['Finish export', s.transferredTo('Export session')],
       ])
       expect(row?.status).toBe(s.nextStep(`Send test — ${s.answeredNote}`))
-      for (const output of [boardText(view, [], s), JSON.stringify(serveModel(view, [], s))]) {
+      for (const output of [boardText(view, [], s), JSON.stringify(serveModel(view, [], s)), progressReport([], parseProgress(file), null, NOW, 7, s)]) {
         expect(output).toContain(s.answeredNote)
         for (const other of Object.values(STRINGS)) if (other !== s) expect(output).not.toContain(other.answeredNote)
       }
