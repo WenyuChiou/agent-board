@@ -539,7 +539,7 @@ test('a lost board leaves the buttons of the list on, and Settings says what it 
 test('the list names the AIs that are connected already, and goes when none is left to set up (#2681)', { timeout: 60_000 }, async () => {
   await opened({}, async ({ s, start, rows }) => {
     await start.getByText(s.pgNoAgents).waitFor()
-    assert.ok(s.pgNoAgents.includes(COMMAND))
+    assert.match(s.pgNoAgents, /npx @wenyuchiou\/agent-board@\d+\.\d+\.\d+ setup/)
     assert.equal(await rows.count(), 0)
   })
   await opened({ found: ['cursor'], connected: ['cursor'] }, async ({ s, start, rows }) => {

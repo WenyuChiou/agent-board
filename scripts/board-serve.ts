@@ -25,7 +25,7 @@ import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName, sessionStates } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
-import { RELEASED } from '../hooks/released'
+import { boardVersion } from '../hooks/board-version'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
@@ -367,9 +367,6 @@ const isNewerVersion = (candidate: string, current: string): boolean => {
   }
   return false
 }
-export const boardVersion = RELEASED.reduce((highest, release) => {
-  return isNewerVersion(release.version, highest) ? release.version : highest
-}, '0.0.0')
 const packageVersionValue = process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''
 // A later launcher that reuses this server reports the package it runs from, so the page
 // notice follows the newest package (#1304). These change on that refresh, never on a request.
