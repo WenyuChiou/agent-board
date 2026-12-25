@@ -423,6 +423,8 @@ export const ZH_TW = {
   // A step of this session the person answered in chat, until Claude asks again.
   answeredNote: '你已回覆，等 Claude 處理',
   answeredWaiting: '已在對話回答，等它繼續',
+  // The person's reply started a turn, and the agent has not reported since.
+  answeredWorking: '你已回答，它正在做',
   allDone: '全部完成',
   claudeWorking: 'Claude 正在做',
   agentWorking: (agent: string): string => `${agent} 正在做`,

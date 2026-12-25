@@ -495,7 +495,7 @@ const currentOf = (mirror: ProgressMirror, s: Strings): CurrentView | null => {
     status = s.stuck(blocked.blocked || blocked.subject)
     tone = 'alert'
   } else if (isReplied) {
-    status = s.answeredWaiting
+    status = mirror.isTurnRunning ? s.answeredWorking : s.answeredWaiting
   } else if (mirror.state === 'working') {
     status = doing === undefined ? ((mirror.backgroundJobs ?? 0) > 0 && !mirror.isTurnRunning ? s.backgroundRunning : s.claudeWorking) : s.doingStep(doing.activeForm || doing.subject)
     tone = 'accent'
@@ -1486,6 +1486,9 @@ export const buildView = (
       const shown = auto === 'working' ? { ...task, steps: task.steps.filter(step => !isLifecycleStep(step.text)) } : task
       const { done, total } = countSteps(shown)
       const isAnsweredWaiting = !isBlocked && (auto === 'waiting' || isRepliedTask) && (task.steps.some((step, index) => step.status === 'waiting' && !isAsked(index)) || (carriedAsks.length > 0 && !carriedUnresolved) || isRepliedTask)
+      // A reply starts the agent's turn, and it works on the answer until its next report. Hiding a question starts nothing,
+      // and a turn the person stopped leaves the session waiting.
+      const isCarryingOn = isRepliedTask && auto === 'working' && isWorkingTask(task.steps, repliedAt, now)
       const phrase =
         // An unsure row keeps its shelf (Q3) and its lifecycle step text (Q4);
         // only its status line changes, to the unsure wording with its age.
@@ -1496,7 +1499,7 @@ export const buildView = (
           : auto === 'working' && isBlocked
           ? stepPhrase(task, s, isPrompt)
           : isAnsweredWaiting
-            ? { status: s.answeredWaiting, tone: 'quiet' as const }
+            ? isCarryingOn ? { status: s.answeredWorking, tone: 'accent' as const } : { status: s.answeredWaiting, tone: 'quiet' as const }
             : auto === 'working'
             ? { status: task.auto?.agent === 'claude' ? s.claudeWorking : s.agentWorking(agentLabel(task.auto?.agent ?? '', s)), tone: 'accent' as const }
             : auto === 'ended'
@@ -1900,7 +1903,7 @@ export const buildView = (
     current.status = reminder.some(item => item.where === 'here') ? s.sectionQuestionReminders : s.sectionOlderQuestions
     current.tone = 'quiet'
   } else if (current !== null && (own.some(isResolved) || isRepliedMine) && !all.some(item => item.where === 'here')) {
-    current.status = isRepliedMine ? s.answeredWaiting : s.answeredNote
+    current.status = !isRepliedMine ? s.answeredNote : mine?.isTurnRunning ? s.answeredWorking : s.answeredWaiting
     current.tone = 'quiet'
   }
   const replyActions = provisional.filter(item => {
