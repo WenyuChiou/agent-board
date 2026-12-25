@@ -8816,6 +8816,9 @@ test('a report refused for its own input says what is wrong in plain words, and 
       assert.equal(readFileSync(f.progress, 'utf8'), '', `${lang} ${reason} wrote nothing`)
     }
   }
+  // A refused step is quoted on the one line of its message, also when it holds a line break of its own.
+  const broken = typed(JSON.stringify({ ...good, steps: ['First\nSecond'] }), '--lang', 'en')
+  assert.equal(broken.stderr, `${STRINGS.en.reporterInvalidStep('First Second')}\n`)
   // The hook guard reads the code from the brackets, so a call with its deadline keeps it.
   const guarded = typed('plain words', '--lang', 'en', '--hook-deadline', String(Date.now() + 10_000))
   assert.equal(guarded.stderr, `${STRINGS.en.reporterFailed('INVALID_JSON')}\n`)
@@ -21821,6 +21824,26 @@ test('a turn after the record of its conversation became unreadable leaves the b
   assert.match(expected[4], /- \[x\] Red or blue\?/)
   assert.match(expected[5], /state=ended/)
   for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
+}))
+
+test('a finished task that waits for an approval is kept when the record of its conversation becomes unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    const ok = result => assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+    ok(f.event('UserPromptSubmit', 'turn-1'))
+    ok(f.report('done', ['- [x] First', '- [x] Second']))
+    ok(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: 'git push' } }))
+    assert.match(readFileSync(f.progress, 'utf8'), / state=done [^]*- \[\?\] .*git push/, name)
+    writeFileSync(record, broken(readFileSync(record)))
+    ok(f.event('Stop', 'turn-1', { last_assistant_message: 'It is pushed.' }))
+    return readFileSync(f.progress, 'utf8').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected, / state=done [^]*- \[x\] First\r?\n[^]*- \[x\] .*git push/)
+  for (const [name, broken] of brokenRecords) assert.equal(walk(name, broken), expected, name)
 }))
 
 test('a conversation that was only guessed to be a run keeps its row up to date after its record became unreadable', () => fixture(f => {

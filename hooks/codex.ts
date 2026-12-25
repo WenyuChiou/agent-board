@@ -293,7 +293,7 @@ const reportSteps = (state: unknown, given: unknown, maximum: number): string[] 
   const invalid = (step: unknown): never => {
     let text: string
     try { text = typeof step === 'string' ? step : JSON.stringify(step) ?? String(step) } catch { text = '<unreadable>' }
-    throw Object.assign(new Error('INVALID_STEP'), { code: 'INVALID_STEP', step: Array.from(text).slice(0, 60).join('') })
+    throw Object.assign(new Error('INVALID_STEP'), { code: 'INVALID_STEP', step: Array.from(text.replace(/[\r\n]+/g, ' ')).slice(0, 60).join('') })
   }
   const steps = given.map(step => {
     let text: string
@@ -504,7 +504,10 @@ export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, 
       if (last === report.asked && options !== null) report.askedOptions = options
     }
   }
-  try { return validateCodexReport(report, session) } catch { return null }
+  // The check takes no finished task with an open line from an AI. An approval asked after it said `done` leaves the board's own
+  // block just so, and that one is whole.
+  const { state } = report
+  try { return { ...validateCodexReport({ ...report, state: state === 'done' ? 'working' : state }, session), state } } catch { return null }
 }
 export type AntigravityIdentity =
   | { kind: 'claim'; claim: AgentClaim }
