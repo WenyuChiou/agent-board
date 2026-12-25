@@ -26,8 +26,7 @@ const ASK_LIST_CAP = 5
 const FIVE_MB = 5 * 1024 * 1024
 
 // The age words the board uses (hooks/view.ts relativeTime), as one pattern and as minutes. The
-// pattern is built from the string table, so a reworded age changes this check with it and a
-// known failure here can only keep failing for #2071.
+// pattern is built from the string table, so a reworded age changes this check with it.
 const countOf = (say, sample) => say(sample).replace(String(sample), '\\d+')
 const AGE = new RegExp(`\\b(?:${[EN.justNow, EN.yesterday, countOf(EN.minutesAgo, 0), countOf(EN.hoursAgo, 0), countOf(EN.daysAgo, 1), countOf(EN.daysAgo, 2)].join('|')})(?![\\w-])`, 'g')
 const minutesOf = phrase => {
