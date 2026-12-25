@@ -6446,7 +6446,7 @@ const ownWordsPage = async width => {
       return next(`${specifier}.ts`, context)
     }
   } })
-  const [{ serveModel }, { buildView }, { parseProgress }, { SURFACE_IDS, claimMessages, messageReceipt, queueMessage, shownMessage }] = await Promise.all([
+  const [{ serveModel }, { buildView }, { parseProgress }, { SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, queueMessage, shownMessage }] = await Promise.all([
     import('../hooks/serve.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/messaging.ts')])
     .finally(() => loader.deregister())
   const now = Date.now()
@@ -6461,8 +6461,9 @@ const ownWordsPage = async width => {
     board.store = messageReceipt(board.store, session, { id, nonce, status: 'acknowledged', reply: `ACK ${nonce}` }, at)
   }
   // The session takes the person's message and then one of another agent, whose receipt the card shows from then on.
+  board.take = () => handOver(board.sentId, 'abcdef', now + 1)
   board.settle = () => {
-    handOver(board.sentId, 'abcdef', now + 1)
+    board.take()
     board.store = queueMessage(board.store, { id: 'AB-PEER', target: session.id, turn: session.turn, text: 'Peer note' }, 'codex:peer', session, now + 2).state
     handOver('AB-PEER', 'fedcba', now + 3)
   }
@@ -6473,7 +6474,11 @@ const ownWordsPage = async width => {
       if (board.isUnchanged) return { ok: false, status: 304 }
       return { ok: true, status: 200, headers: { get: () => '"synthetic"' }, json: async () => ({ model: modelNow(), now: 1 }) }
     },
-    post: async ({ body }) => {
+    post: async ({ path, body }) => {
+      if (path === '/api/messages/dismiss') {
+        board.store = dismissMessage(board.store, body.id, now)
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
       board.sentId = body.id
       board.store = queueMessage(board.store, { id: body.id, target: body.connection, turn: body.turn, text: body.text }, 'board', session, now).state
       const receipt = shownMessage(board.store.messages.find(one => one.id === body.id))
@@ -6485,6 +6490,10 @@ const ownWordsPage = async width => {
   const rest = async () => { for (let i = 0; i < 8; i++) await dom.flush() }
   return {
     board, dom, rest,
+    press: async matches => {
+      buttons().find(matches).click()
+      await rest()
+    },
     // The wide panel has the choices a second time.
     offered: () => ['Port 3000', '8080'].filter(text => buttons().some(node => node.textContent === text)),
     send: async () => {
@@ -6531,6 +6540,36 @@ for (const isUnchanged of [false, true]) {
     assert.deepEqual(page.offered(), ['Port 3000', '8080'])
   })
 }
+
+test('a send answered while a button is held down draws its card when the button is let go (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  page.board.answers = []
+  await page.send()
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  page.dom.pointer('pointerdown', { pointerId: 1 })
+  page.board.answers.splice(0).forEach(done => done())
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'nothing is drawn under a press')
+  page.dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+})
+
+test('an answer picked after own words were taken back stays picked once the session took it (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  await page.send()
+  await page.press(node => node.textContent === EN.messageTakeBack)
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the words are taken back')
+  await page.press(node => node.textContent === '8080')
+  await page.press(node => String(node.className).includes('answer-send'))
+  assert.deepEqual(page.offered(), [], 'the answer is sent')
+  page.board.take()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'a picked answer keeps its place')
+})
 
 test('a reason typed for Deny stays in its box while the person searches the board (#2734)', async () => {
   const { servePage } = await sourceBoard()

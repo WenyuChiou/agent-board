@@ -2065,6 +2065,7 @@ const PAGE_SCRIPT = String.raw`
     if (isHeld()) return;
     if (searchStale) { searchStale = false; if (pg.model) keepCopyFocus(function () { draw(pg.model); }); }
     if (lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); }
+    drawSettled();
   }
   function pointerReleased(event) {
     var id = String(event && event.pointerId);
@@ -2780,9 +2781,10 @@ const PAGE_SCRIPT = String.raw`
     });
   }
   // isAnswer marks a picked answer: only a message that is not an answer is remembered for the card's reset (#1579),
-  // so a picked answer stays answered while the session works on it.
+  // so a picked answer stays answered while the session works on it, also after own words that were taken back.
   function nativeAct(key, text, delivery, session, asked, fp, go, line, isAnswer) {
     if (isUnreachable) return Promise.resolve(false);
+    if (isAnswer) delete sentIds[key];
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
     var slot = JSON.stringify([key, session, asked]);
@@ -6018,6 +6020,7 @@ const PAGE_SCRIPT = String.raw`
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).
       if (text !== last && isHeld()) {
         boardEtag = '';
+        isSettledUndrawn = false;
       }
       else if (text !== last) {
         last = text;
