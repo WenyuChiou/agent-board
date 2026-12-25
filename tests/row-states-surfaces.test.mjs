@@ -52,7 +52,7 @@ const surfaces = (file, { messaging, pending = [], staleMs = STALE_MS } = {}) =>
 // held for the next turn; the other three surfaces already leave those out.
 const pageNeeds = page => page.view.n - page.view.needs.handled.length
 const statusCounts = status => {
-  const match = /^(\d+) need you · (\d+) working(?: · (\d+) queued)?$/.exec(status.trim())
+  const match = /^(\d+) need you · (\d+) working(?: · (\d+) sent)?$/.exec(status.trim())
   assert.ok(match, `not a status line: ${status}`)
   return { needs: Number(match[1]), working: Number(match[2]), queued: Number(match[3] ?? 0) }
 }
@@ -60,7 +60,7 @@ const terminalCounts = terminal => {
   const line = terminal.split('\n')[0]
   const needs = /⚠ (\d+) waiting/.exec(line)?.[1]
   const working = /◐ (\d+) in progress/.exec(line)?.[1]
-  const queued = /◌ (\d+) queued/.exec(line)?.[1]
+  const queued = /◌ (\d+) sent/.exec(line)?.[1]
   assert.ok(needs !== undefined && working !== undefined, `not a count line: ${line}`)
   return { needs: Number(needs), working: Number(working), queued: Number(queued ?? 0) }
 }
@@ -114,8 +114,8 @@ test('one fixture, four surfaces: an answer queued for the next turn leaves Need
   assert.equal(statusCounts(out.status).queued, 1)
   assert.equal(out.page.view.n, 2, 'the page groups both cards before leaving the held one out')
   assert.equal(out.page.view.needs.handled.length, 1)
-  assert.ok(out.terminal.includes('◌ 1 queued'), `terminal must mark the queued answer:\n${out.terminal}`)
-  assert.ok(out.status.includes('· 1 queued'), `status must mark the queued answer: ${out.status}`)
+  assert.ok(out.terminal.includes('◌ 1 sent'), `terminal must mark the queued answer:\n${out.terminal}`)
+  assert.ok(out.status.includes('· 1 sent'), `status must mark the queued answer: ${out.status}`)
   assert.equal(out.json.counts.queued, 1)
   assert.equal(out.json.queued[0].text, 'First choice?')
   assert.equal(out.json.needs[0].text, 'Continue, OK?')

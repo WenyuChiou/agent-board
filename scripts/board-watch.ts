@@ -12,7 +12,7 @@
 // calls onRearm so the server takes a fresh read (#2153).
 // A watch can also set up fine and never report (WSL's /mnt/c, some network mounts): probe() stats the two paths,
 // and a change it sees with no event for it, still none WATCH_DEAF_MS later, counts as the watch stopping.
-import { existsSync, statSync, watch as fsWatch } from 'node:fs'
+import { statSync, watch as fsWatch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { basename, dirname, extname } from 'node:path'
 
@@ -24,6 +24,15 @@ export const WATCH_DEAF_MS = 500
 export const WATCH_REARM_MIN_MS = 2_000
 export const WATCH_REARM_MAX_MS = 5 * 60_000
 export const WATCH_REARM_RESET_MS = 60_000
+
+// Which folder is at a path, or null when none is. Windows goes on reporting a removed folder until its watcher is closed
+// (#2675), also when a new folder has taken its place, so an open watch compares this with the folder it was opened on (#2694).
+export const folderAt = (path: string): string | null => {
+  try {
+    const entry = statSync(path, { bigint: true })
+    return `${entry.dev}:${entry.ino}`
+  } catch { return null }
+}
 
 export const watchBoard = ({
   progress,
@@ -92,11 +101,13 @@ export const watchBoard = ({
     for (const one of watchers.splice(0)) { try { one.close() } catch {} }
     inboxWatcher = null
   }
-  // `onGone` runs when an event comes and the folder no longer exists: Windows goes on reporting a removed
-  // folder until its watcher is closed (#2675).
+  // `onGone` runs when an event comes and the watched folder is no longer the one at its path.
   const open = (path: string, listener: (name: string | null) => void, onGone: () => void): FSWatcher => {
+    // Read before the watch opens: a folder replaced in between is then seen at the next event.
+    const watched = folderAt(path)
     const one = watch(path, (_event, name) => {
-      if (!existsSync(path)) {
+      const now = folderAt(path)
+      if (now === null || now !== watched) {
         onGone()
         return
       }
@@ -113,11 +124,15 @@ export const watchBoard = ({
     if (inboxWatcher !== null || isFailed || isClosed) return true
     try {
       const opened: FSWatcher = open(inbox, () => onChange(), () => {
-        // A closed inbox watch is armed again by the next event of the home folder, once the inbox is back.
         try { opened.close() } catch {}
         const index = watchers.indexOf(opened)
         if (index >= 0) watchers.splice(index, 1)
         if (inboxWatcher === opened) inboxWatcher = null
+        // An inbox that is gone is watched again by the next event of the home folder, once it is back. One that is back
+        // already is watched now: the home folder may have told of it before.
+        if (folderAt(inbox) === null) return
+        onInboxError()
+        onChange()
       })
       inboxWatcher = opened
       return true

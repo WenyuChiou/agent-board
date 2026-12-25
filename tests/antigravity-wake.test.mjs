@@ -893,7 +893,7 @@ test('two hooks of one conversation with no lock get increasing turn numbers', a
 // The hook worker (hooks/hook-safety.ts) with a stand-in board script, which writes down the turn mark the worker handed
 // it in AGY_SEEN and, with AGY_SLOW set, never ends, like a board script the worker stops at its deadline.
 const standIn = version => `globalThis.AGENT_BOARD = {"hookVersion":${version},}
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 const mark = process.env.AGENT_BOARD_TURN_MARK
 // What the turn log holds while this board script runs.
 if (process.env.AGY_LOG_SEEN) writeFileSync(process.env.AGY_LOG_SEEN, readFileSync(JSON.parse(mark).file, 'latin1'))
@@ -906,7 +906,9 @@ if (process.env.AGY_HOLD) {
   const until = Date.now() + 15000
   setInterval(() => { if (existsSync(process.env.AGY_HOLD) || Date.now() > until) process.exit(0) }, 20)
 }
-writeFileSync(process.env.AGY_SEEN, JSON.stringify(mark ?? null))
+// Whole or not there: the worker can stop this script at its deadline in the middle of a write (#2243).
+writeFileSync(process.env.AGY_SEEN + '.part', JSON.stringify(mark ?? null))
+renameSync(process.env.AGY_SEEN + '.part', process.env.AGY_SEEN)
 if (process.env.AGY_SLOW) setInterval(() => {}, 1000)
 `
 

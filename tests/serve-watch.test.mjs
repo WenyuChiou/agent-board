@@ -1086,3 +1086,32 @@ test('serve: the watch on the address file folder is closed on its next event on
     }
   }
 })
+
+test('serve: an address file folder that was removed and made again at once is watched anew on the next event (#2694)', async () => {
+  for (const name of [null, 'board.json']) {
+    const watchers = []
+    const fs = (path, listener) => {
+      const watcher = Object.assign(new EventEmitter(), { path, listener, isClosed: false, close() { this.isClosed = true } })
+      watchers.push(watcher)
+      return watcher
+    }
+    let folder = ''
+    const board = await startBoard({ fs, holdMs: 60_000, addressFile: root => { folder = join(root, 'address'); mkdirSync(folder); return join(folder, 'board.json') } })
+    const opened = () => watchers.filter(one => one.path === folder && !one.isClosed)
+    try {
+      const [watcher] = opened()
+      watcher.listener('rename', name)
+      assert.deepEqual(opened(), [watcher], 'an event of the folder that is still the same one leaves its watch open')
+      renameSync(folder, `${folder}-old`)
+      mkdirSync(folder)
+      watcher.listener('rename', name)
+      assert.equal(watcher.isClosed, true, `after an event naming ${name}`)
+      assert.equal(opened().length, 1, 'the new folder is watched')
+      opened()[0].listener('rename', name)
+      assert.equal(opened().length, 1)
+    } finally {
+      await board.close()
+    }
+    assert.deepEqual(opened(), [], 'the server closes the new watch as it ends')
+  }
+})

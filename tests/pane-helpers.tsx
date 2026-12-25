@@ -3,6 +3,7 @@ import { expect, mock, test as pluginTest } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type { ProgressMirror, ProgressMirrorTask } from '../types'
 import { agentHooks, boardScript, isNodeSupported, isSetupState, NODE_MIN, openclawPlugin, RELEASE_PATHS } from '../hooks/connect'
+import { localDay } from '../hooks/journal'
 import { STRINGS } from '../hooks/strings'
 
 import { ZH_TW } from '../hooks/i18n'
@@ -1028,7 +1029,8 @@ const ASKED = (text: string): string => `# 專案進度
 <!-- /auto session=dddddddd -->
 `
 
-const DUE = '# 專案進度\n\n## 求職\n### Google 暑期實習\n> 截止 10-16\n- [ ] 投遞\n'
+// Due on the computer's own day at the mock clock's start.
+const DUE = `# 專案進度\n\n## 求職\n### Google 暑期實習\n> 截止 ${localDay(Date.parse('2026-10-16T12:00:00Z')).slice(5)}\n- [ ] 投遞\n`
 
 
 const EDITED = [

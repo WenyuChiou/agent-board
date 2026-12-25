@@ -979,6 +979,26 @@ test('an older answered digest step never closes a later same-word question that
   assert.equal(after.retained.some(one => one.ask.questionId === secondId), true)
 })
 
+test('an asking of a lower revision never closes a question of the same words that left its block unanswered (#2129)', () => {
+  const block = renderAutoBlock(digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW), ZH_TW).join('\n')
+  // The same waiting step under another question line: `step` stands for its step id, then its revision.
+  const seen = (ledger, step, revision) => {
+    const line = `<!-- question=${step.repeat(64)}:${revision} -->`
+    const text = `## demo\n${block.replace(/<!-- question=\S+ -->/, line)}`
+    assert.equal(text.includes(line), true)
+    return observeQuestions(ledger, parseProgress(text), null, [], NOW, true, 'preview').ledger
+  }
+  const openAfter = (first, second) => seen(seen(emptyQuestions(), 'a', first), 'b', second).records
+    .filter(one => one.isUnresolved).map(one => one.producer.slice(63))
+  // A later revision is the same question asked again: it replaces the first.
+  assert.deepEqual(openAfter(3, 4), ['b:4'])
+  assert.deepEqual(openAfter(9, 10), ['b:10'])
+  // A lower or equal one comes from a count that started again, so nothing says the first was replaced: both stay open.
+  assert.deepEqual(openAfter(3, 1), ['a:3', 'b:1'])
+  assert.deepEqual(openAfter(10, 9), ['a:10', 'b:9'])
+  assert.deepEqual(openAfter(3, 3), ['a:3', 'b:3'])
+})
+
 // #2502: a turn that only reports another session's question, quoted in 「」, must not put that
 // question on this session's own task, even when the summarizer drops the quote marks. The code
 // drops an ASK only in a plain case; any doubt keeps it (#2510 design call).

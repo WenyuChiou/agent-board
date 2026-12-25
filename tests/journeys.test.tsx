@@ -284,7 +284,7 @@ describe('L3 across agents and sessions', () => {
     expect(page.counts.waiting).toBe(0)
     expect(page.counts.active).toBe(1)
     expect(page.groups).toHaveLength(1)
-    expect(page.groups[0]).toMatchObject({ project: 'api-gateway', rows: [{ title: 'Set the retry limit', done: 0, isAsking: false, status: EN.answeredWaiting, steps: [{ text: 'Retry limit', status: 'todo' }, { text: 'Apply the retry limit', status: 'todo' }] }] })
+    expect(page.groups[0]).toMatchObject({ project: 'api-gateway', rows: [{ title: 'Set the retry limit', done: 0, isAsking: false, status: EN.answeredWorking, steps: [{ text: 'Retry limit', status: 'todo' }, { text: 'Apply the retry limit', status: 'todo' }] }] })
     for (const visible of Object.values(surfaces)) {
       noMachineIds(visible, world)
       expect(visible).not.toContain('1 waiting')

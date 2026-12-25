@@ -986,6 +986,8 @@ test('the card shows every field of the tool input but its description, after th
   // Claude Code asks for Bash in sandbox mode because of this field: the person must see it.
   const bash = cardOf('Bash', { command: 'npm run synthetic-build', description: 'Synthetic build', dangerouslyDisableSandbox: true })
   assert.match(bash.command, /dangerouslyDisableSandbox: true/)
+  // The page tells the question Claude lists for the same request by its session (#1014).
+  assert.equal(bash.session, 'synthetic-session-1')
   assert.match(bash.command, /^npm run synthetic-build\n/)
   assert.doesNotMatch(bash.command, /Synthetic build/)
   const tool = cardOf('mcp__synthetic__run', { command: 'git', args: ['push', '--force'] })
@@ -1268,7 +1270,9 @@ test('HTTP calls with the address file\'s token cannot pair, press or learn the 
       const seen = await go('/api/board')
       const card = JSON.parse(seen.text).approvals.cards[0]
       const opened = await go('/api/open', { asApp: false })
-      const keys = [...new Set((html.text + seen.text + opened.text).match(/[\\w-]{32}/g) ?? [])]
+      // A key is 32 characters with none of its kind beside it. Pieces of longer runs, such as the page's pictures, are no
+      // candidates; there are over a thousand, and the board takes them one by one while the request waits (#2237).
+      const keys = [...new Set((html.text + seen.text + opened.text).match(/(?<![\\w-])[\\w-]{32}(?![\\w-])/g) ?? [])]
       const pairs = []
       for (const key of keys) pairs.push((await go('/api/approvals/pair', { key }, { origin })).status)
       const press = { id: card.id, turn: card.turn, state: card.state, behavior: 'allow', confirmed: true }

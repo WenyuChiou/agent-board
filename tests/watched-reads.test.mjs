@@ -486,3 +486,27 @@ test('a watch whose folder is removed is closed on its next event, and the folde
     } finally { w.close() }
   }
 })
+
+test('a watch whose folder is removed and made again at once is closed on its next event, and the new folder is watched (#2694)', () => {
+  for (const name of [null, 'progress-seen.json']) {
+    const w = world()
+    try {
+      w.reads.check()
+      assert.equal(w.readSeen(), '{"a":1}')
+      // An event of the folder that is still the same one leaves its watch open.
+      w.watchers[0].listener('rename', name)
+      assert.equal(w.watchers[0].isClosed, false)
+      renameSync(w.folder, `${w.folder}-old`)
+      mkdirSync(w.folder)
+      writeFileSync(w.progress, '# Project\n')
+      w.watchers[0].listener('rename', name)
+      assert.equal(w.watchers[0].isClosed, true)
+      w.reads.check()
+      assert.equal(w.watchers.length, 2)
+      assert.equal(w.watchers[1].isClosed, false)
+    } finally {
+      w.close()
+      rmSync(`${w.folder}-old`, { recursive: true, force: true })
+    }
+  }
+})

@@ -184,7 +184,8 @@ export const assertWaiting = (text, id) => {
   const card = cards.find(one => text.indexOf(one, heading) > heading) ?? cards[0]
   const at = text.indexOf(card, heading)
   assert.ok(at > heading, `${id || 'Claude Code'}: waiting card ${card}\n${text}`)
-  const nextLine = text.slice(at + card.length).trimStart().split('\n')[0]
+  // The card's own line ends with how long its question has waited (#2071); the question stands on the line below.
+  const nextLine = text.slice(text.indexOf('\n', at)).trimStart().split('\n')[0]
   // Observed: the reporters label the question [Confirm] and the Claude Code plugin's card [Reply].
   assert.ok(nextLine.startsWith(`[${id ? 'Confirm' : 'Reply'}] ${questionOf(id)}`), `${id || 'Claude Code'}: the card carries its question\n${text}`)
 }

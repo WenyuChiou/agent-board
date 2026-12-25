@@ -54,6 +54,39 @@ for (const kind of kinds) {
     }
   })
 
+  test(`the ${kind.name} watcher of a folder that was removed and made again at once is closed on its next event, and the new folder is watched (#2694)`, () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-board-remade-watch-'))
+    const directory = join(root, 'files')
+    const watchers = []
+    mkdirSync(directory)
+    writeFileSync(join(directory, 'one.json'), 'before')
+    const reader = kind.create({
+      directory, isPersistent: true, accepts: name => name.endsWith('.json'),
+      watchFiles: (_folder, listener) => {
+        const current = Object.assign(new EventEmitter(), { listener, isClosed: false, close() { this.isClosed = true; this.emit('close') }, unref() {} })
+        watchers.push(current)
+        return current
+      },
+    })
+    try {
+      assert.equal(kind.value(reader.read(false)), 'before')
+      // An event of the folder that is still the same one leaves its watch open.
+      watchers[0].listener('rename', null)
+      assert.equal(watchers[0].isClosed, false)
+      renameSync(directory, join(root, 'old'))
+      mkdirSync(directory)
+      writeFileSync(join(directory, 'one.json'), 'after')
+      watchers[0].listener('rename', null)
+      assert.equal(watchers[0].isClosed, true)
+      assert.equal(kind.value(reader.read(false)), 'after')
+      assert.equal(watchers.length, 2)
+      assert.equal(watchers[1].isClosed, false)
+    } finally {
+      reader.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test(`an old ${kind.name} watcher cannot close its replacement`, () => {
     const root = mkdtempSync(join(tmpdir(), 'agent-board-old-watch-'))
     const directory = join(root, 'files')
@@ -225,6 +258,59 @@ test('the board watch closes the watch of a removed folder on its next event and
       writeFileSync(progress, '# Project\n')
       await until(() => boardWatch.isWatching(), 'the returned folder was watched again')
       assert.equal(watchers.at(-1).isClosed, false)
+    } finally {
+      boardWatch.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+})
+
+test('the board watch closes the watch of a folder that was removed and made again at once, and watches the new folder (#2694)', async () => {
+  for (const isNamed of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), 'agent-board-watch-remade-'))
+    const folder = join(root, 'home')
+    const progress = join(folder, 'progress.md')
+    const inbox = join(folder, 'progress-inbox')
+    mkdirSync(inbox, { recursive: true })
+    writeFileSync(progress, '# Project\n')
+    const watchers = []
+    let changes = 0
+    const boardWatch = watchBoard({
+      progress, inbox, deafMs: 25, rearmMinMs: 50, rearmMaxMs: 200, rearmResetMs: 140,
+      onChange: () => { changes += 1 }, onFail: () => {}, onRearm: () => {},
+      watch: (directory, listener) => {
+        if (!existsSync(directory)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+        const current = Object.assign(new EventEmitter(), { directory, listener, isClosed: false, close() { this.isClosed = true }, unref() {} })
+        watchers.push(current)
+        return current
+      },
+    })
+    const opened = directory => watchers.filter(one => one.directory === directory && !one.isClosed)
+    try {
+      const [home, inboxWatch] = watchers
+      const inboxName = isNamed ? 'codex-turn-1.json' : null
+      // Events of folders that are still the same ones leave both watches open.
+      home.listener('rename', isNamed ? 'progress.md' : null)
+      inboxWatch.listener('rename', inboxName)
+      assert.deepEqual([home.isClosed, inboxWatch.isClosed, watchers.length], [false, false, 2])
+      // The inbox folder made again: its new folder is watched at once, and what is in it is read.
+      renameSync(inbox, join(root, 'old-inbox'))
+      mkdirSync(inbox)
+      changes = 0
+      inboxWatch.listener('rename', inboxName)
+      assert.equal(inboxWatch.isClosed, true)
+      assert.deepEqual([opened(inbox).length, opened(folder).length, boardWatch.isWatching()], [1, 1, true])
+      assert.equal(changes, 1)
+      opened(inbox)[0].listener('rename', inboxName)
+      assert.equal(changes, 2)
+      // The whole folder made again: both watches close, and both new folders are watched after the wait.
+      renameSync(folder, join(root, 'old-home'))
+      mkdirSync(inbox, { recursive: true })
+      writeFileSync(progress, '# Project\n')
+      home.listener('rename', isNamed ? 'progress.md' : null)
+      assert.deepEqual([opened(inbox).length, opened(folder).length, boardWatch.isWatching()], [0, 0, false])
+      await until(() => boardWatch.isWatching(), 'the new folder was watched')
+      assert.deepEqual([opened(inbox).length, opened(folder).length], [1, 1])
     } finally {
       boardWatch.close()
       rmSync(root, { recursive: true, force: true })

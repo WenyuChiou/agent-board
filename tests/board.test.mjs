@@ -895,6 +895,19 @@ ${code}
 require('node:module').syncBuiltinESMExports()
 `
 
+test('a due date is counted from the day of the computer, also at New Year (#2793)', () => {
+  // An evening in New York is the next day in UTC, an early morning in Taipei the day before.
+  for (const [TZ, at, due, words] of [
+    ['America/New_York', '2026-12-25T00:30:00Z', '12-24', 'due today'],
+    ['Asia/Taipei', '2026-12-24T23:00:00Z', '12-25', 'due today'],
+    ['America/New_York', '2027-01-02T15:00:00Z', '12-28', '5 days overdue'],
+  ]) {
+    const ran = chatRun(['--print'], { file: () => `## Demo\n### Report\n> due ${due}\n- [ ] Write it\n`, env: { TZ }, preload: `Date.now = () => ${Date.parse(at)}` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.ok(ran.stdout.includes(words), `${TZ} ${at}: ${ran.stdout}`)
+  }
+})
+
 test('the terminal board quarantines torn ledgers and rebuilds captured identities so hiding works again', () => {
   const seed = chatRun(['--keys', ''], { inspect: questionFiles })
   assert.equal(seed.status, 0, seed.stderr)
@@ -4001,7 +4014,7 @@ const viewed = model => {
 // The stub now reads every static button with its attributes (#1163). The bulk tidy's confirm and
 // cancel start disabled and wait for a preview, online or not, so the offline checks leave them out.
 const WAITS_FOR_PREVIEW = ['tidy-confirm', 'tidy-cancel']
-const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, onReload, onFocus, hash = '' } = {}) => {
+const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = false, currentModel, currentBoard, getBoard, clipboard = false, readClipboard, width, storage, motion, now, notification, sessionStore, isHidden = false, isLookedAt = () => false, onReload, onFocus, hash = '' } = {}) => {
   const nodes = new Map()
   class Element {
     constructor(tag) {
@@ -4151,6 +4164,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     activeElement: null,
     title: '',
     hidden: isHidden,
+    hasFocus: () => isLookedAt(),
     events: {},
     addEventListener(name, run) {
       const previous = this.events[name]
@@ -5702,9 +5716,9 @@ test('the terminal board prints one final result for repeated empty actions and 
 
 test('the phone page explains how to open a new address in every language without LAN access', async () => {
   const lines = {
-    en: "Can't reach the board. On the computer, run agent-board --lan again and open the new address.",
-    'zh-TW': '連不上看板。請在電腦上再執行一次 agent-board --lan，再開啟新的網址。',
-    'zh-CN': '连不上看板。请在电脑上再运行一次 agent-board --lan，再打开新地址。',
+    en: "Can't reach the board. On the computer, run npx @wenyuchiou/agent-board --lan again and open the new address.",
+    'zh-TW': '連不上看板。請在電腦上再執行一次 npx @wenyuchiou/agent-board --lan，再開啟新的網址。',
+    'zh-CN': '连不上看板。请在电脑上再运行一次 npx @wenyuchiou/agent-board --lan，再打开新地址。',
   }
   for (const [lang, line] of Object.entries(lines)) {
     const source = `${BOARD_SCRIPT}\nprocess.stdout.write(servePage(STRINGS[${JSON.stringify(lang)}], 'synthetic', true))\n`
@@ -6068,14 +6082,14 @@ test('the page helper flush leaves a pending press available to resolve', async 
 
 test('L5 restarted server: an old page tab disables its buttons and says how to reconnect', { timeout: 30_000 }, async () => {
   const lines = {
-    en: "Can't reach the board. Run agent-board again; it opens a new page, and you can close this one.",
-    'zh-TW': '連不上看板。請再執行一次 agent-board；新的頁面會自動開啟，這個分頁可以關閉。',
-    'zh-CN': '连不上看板。请再运行一次 agent-board；新页面会自动打开，这个标签页可以关闭。',
+    en: "Can't reach the board. Run npx @wenyuchiou/agent-board again; it opens a new page, and you can close this one.",
+    'zh-TW': '連不上看板。請再執行一次 npx @wenyuchiou/agent-board；新的頁面會自動開啟，這個分頁可以關閉。',
+    'zh-CN': '连不上看板。请再运行一次 npx @wenyuchiou/agent-board；新页面会自动打开，这个标签页可以关闭。',
   }
   const phoneLines = {
-    en: "Can't reach the board. On the computer, run agent-board --lan again and open the new address.",
-    'zh-TW': '連不上看板。請在電腦上再執行一次 agent-board --lan，再開啟新的網址。',
-    'zh-CN': '连不上看板。请在电脑上再运行一次 agent-board --lan，再打开新地址。',
+    en: "Can't reach the board. On the computer, run npx @wenyuchiou/agent-board --lan again and open the new address.",
+    'zh-TW': '連不上看板。請在電腦上再執行一次 npx @wenyuchiou/agent-board --lan，再開啟新的網址。',
+    'zh-CN': '连不上看板。请在电脑上再运行一次 npx @wenyuchiou/agent-board --lan，再打开新地址。',
   }
   for (const [lang, line] of Object.entries(lines)) {
     const board = await page('', {}, ['--lang', lang])
@@ -6422,6 +6436,140 @@ test('words sent from a card that a search then hides are not back in its box wh
     await dom.settle()
     assert.equal(dom.boxes()[0].value, '')
   } finally { await board.close() }
+})
+
+// A page with one question of a Claude session, "Port 3000 or 8080?", and a board that keeps the messages sent to it. The
+// person opens "Write your own" and sends "Message C". `board.waits` holds the board's reads, `board.answers` the send's.
+const ownWordsPage = async width => {
+  const loader = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  const [{ serveModel }, { buildView }, { parseProgress }, { SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, queueMessage, shownMessage }] = await Promise.all([
+    import('../hooks/serve.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/messaging.ts')])
+    .finally(() => loader.deregister())
+  const now = Date.now()
+  const session = { id: 'c1', agent: 'claude', session: 'claude-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120_000 }
+  const file = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Synthetic port\n- [?] Port 3000 or 8080?\n<!-- /auto session=abcdef01 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const modelNow = () => serveModel(buildView(parseProgress(file), [], null, now, 0, {}, EN), [], EN, new Set(), false, { connections: [session], messages: board.store.messages }, false, group)
+  const board = { store: { messages: [] }, reads: null, answers: null, isUnchanged: false }
+  const handOver = (id, nonce, at) => {
+    board.store = claimMessages(board.store, session, at, nonce).state
+    board.store = messageReceipt(board.store, session, { id, nonce, status: 'accepted' }, at)
+    board.store = messageReceipt(board.store, session, { id, nonce, status: 'acknowledged', reply: `ACK ${nonce}` }, at)
+  }
+  // The session takes the person's message and then one of another agent, whose receipt the card shows from then on.
+  board.take = () => handOver(board.sentId, 'abcdef', now + 1)
+  board.settle = () => {
+    board.take()
+    board.store = queueMessage(board.store, { id: 'AB-PEER', target: session.id, turn: session.turn, text: 'Peer note' }, 'codex:peer', session, now + 2).state
+    handOver('AB-PEER', 'fedcba', now + 3)
+  }
+  const dom = await pageDom(await sourcePage(), modelNow(), {
+    width,
+    getBoard: async () => {
+      if (board.reads) await new Promise(done => board.reads.push(done))
+      if (board.isUnchanged) return { ok: false, status: 304 }
+      return { ok: true, status: 200, headers: { get: () => '"synthetic"' }, json: async () => ({ model: modelNow(), now: 1 }) }
+    },
+    post: async ({ path, body }) => {
+      if (path === '/api/messages/dismiss') {
+        board.store = dismissMessage(board.store, body.id, now)
+        return { ok: true, json: async () => ({ ok: true }) }
+      }
+      board.sentId = body.id
+      board.store = queueMessage(board.store, { id: body.id, target: body.connection, turn: body.turn, text: body.text }, 'board', session, now).state
+      const receipt = shownMessage(board.store.messages.find(one => one.id === body.id))
+      if (board.answers) await new Promise(done => board.answers.push(done))
+      return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt }) }
+    },
+  })
+  const buttons = () => ['board', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).filter(node => node.tag === 'button' && node.hidden !== true && isPageVisible(node))
+  const rest = async () => { for (let i = 0; i < 8; i++) await dom.flush() }
+  return {
+    board, dom, rest,
+    press: async matches => {
+      buttons().find(matches).click()
+      await rest()
+    },
+    // The wide panel has the choices a second time.
+    offered: () => ['Port 3000', '8080'].filter(text => buttons().some(node => node.textContent === text)),
+    send: async () => {
+      buttons().find(node => node.className?.includes('q-toggle')).click()
+      await rest()
+      buttons().find(node => node.textContent === EN.pgWriteOwn).click()
+      const box = ['board', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).find(node => node.tag === 'textarea' && isPageVisible(node))
+      box.value = 'Message C'
+      buttons().find(node => node.textContent === EN.serveSend('Claude')).click()
+      await rest()
+    },
+  }
+}
+
+test('a question answered in own words stays answered when its panel is closed before the board is read again (#2348)', async () => {
+  const page = await ownWordsPage(1500)
+  page.board.reads = []
+  await page.send()
+  assert.deepEqual(page.offered(), [], 'the sent words took the place of the answers')
+  page.dom.key({ key: 'Escape', target: page.dom.body, preventDefault() {} })
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'closing the panel must not offer the answers again')
+  page.board.reads.splice(0).forEach(done => done())
+  page.board.reads = null
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'the board still holds the message')
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the session took the message and the question is still open')
+})
+
+for (const isUnchanged of [false, true]) {
+  test(`a send answered after its message was taken leaves the question open for an answer, ${isUnchanged ? 'with a board that says nothing changed' : 'with the same board read again'} (#2347)`, async () => {
+    const page = await ownWordsPage(900)
+    page.board.answers = []
+    await page.send()
+    page.board.settle()
+    await page.dom.redraw(null)
+    await page.rest()
+    page.board.isUnchanged = isUnchanged
+    page.board.answers.splice(0).forEach(done => done())
+    await page.rest()
+    assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+  })
+}
+
+test('a send answered while a button is held down draws its card when the button is let go (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  page.board.answers = []
+  await page.send()
+  page.board.settle()
+  await page.dom.redraw(null)
+  await page.rest()
+  page.dom.pointer('pointerdown', { pointerId: 1 })
+  page.board.answers.splice(0).forEach(done => done())
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'nothing is drawn under a press')
+  page.dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+  await page.rest()
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'])
+})
+
+test('an answer picked after own words were taken back stays picked once the session took it (#2347)', async () => {
+  const page = await ownWordsPage(900)
+  await page.send()
+  await page.press(node => node.textContent === EN.messageTakeBack)
+  assert.deepEqual(page.offered(), ['Port 3000', '8080'], 'the words are taken back')
+  await page.press(node => node.textContent === '8080')
+  await page.press(node => String(node.className).includes('answer-send'))
+  assert.deepEqual(page.offered(), [], 'the answer is sent')
+  page.board.take()
+  await page.dom.redraw(null)
+  await page.rest()
+  assert.deepEqual(page.offered(), [], 'a picked answer keeps its place')
 })
 
 test('a reason typed for Deny stays in its box while the person searches the board (#2734)', async () => {
@@ -6841,7 +6989,7 @@ test('--serve --quiet-board prints only the page address lines', { timeout: 40_0
     assert.ok(againOpenUrl, again)
     assert.equal(new URL(againOpenUrl).origin, new URL(openUrl).origin)
     assert.deepEqual(again.trim().split('\n'), [
-      'This board is configured to close after 10 minutes unused. Reopen with agent-board.',
+      'This board is configured to close after 10 minutes unused. Reopen with npx @wenyuchiou/agent-board.',
       `The board you can click (tick, archive, answer): ${againOpenUrl}`,
     ])
     writeFileSync(board.path, FILE)
@@ -7994,6 +8142,10 @@ test('over SSH inside an agent session, plain agent-board opens the page and say
       const other = otherOut.trim().split('\n')
       assert.ok(otherOpenUrl && other.at(-1) === otherOpenUrl, otherOut)
       assert.equal(other.at(-2), EN.serveSshHint(port, '-p 2222 203.0.113.9', otherOpenUrl), `${name}: the SSH port is named`)
+      // A cloud server that knows only its inner address: the person puts its name there (#1298).
+      const cloudRun = await runAgain({ SSH_CONNECTION: '203.0.113.5 50000 172.31.4.7 22' })
+      const cloudOpenUrl = board.openUrlOf(cloudRun, sshRead(EN.serveSshYours))
+      assert.equal(cloudRun.stdout.trim().split('\n').at(-2), EN.serveSshHint(port, EN.serveSshYours, cloudOpenUrl), `${name}: no inner address in the command`)
       // A page already open somewhere on the remote computer: the person here still needs the forward.
       await fetch(openUrl)
       const openRun = await runAgain({})
@@ -8288,16 +8440,33 @@ test('the SSH hint links to the page with its token', () => {
 
 test('the SSH forwarding command names a valid non-22 SSH port and the page port a URL leaves out (#1283)', () => {
   const at = port => ({ SSH_CONNECTION: `203.0.113.5 50000 203.0.113.9 ${port}`, HOSTNAME: 'board.example' })
-  assert.equal(sshTargetOf(at(22)), '203.0.113.9')
-  assert.equal(sshTargetOf(at(2222)), '-p 2222 203.0.113.9')
-  assert.equal(sshTargetOf(at(1)), '-p 1 203.0.113.9')
-  assert.equal(sshTargetOf(at(65535)), '-p 65535 203.0.113.9')
-  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad)), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
-  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }), 'board.example')
-  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }), 'host')
+  assert.equal(sshTargetOf(at(22), EN.serveSshYours), '203.0.113.9')
+  assert.equal(sshTargetOf(at(2222), EN.serveSshYours), '-p 2222 203.0.113.9')
+  assert.equal(sshTargetOf(at(1), EN.serveSshYours), '-p 1 203.0.113.9')
+  assert.equal(sshTargetOf(at(65535), EN.serveSshYours), '-p 65535 203.0.113.9')
+  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad), EN.serveSshYours), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
+  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }, EN.serveSshYours), 'board.example')
+  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }, EN.serveSshYours), EN.serveSshYours, 'no address and no name')
   assert.equal(pagePortOf('http://127.0.0.1:43210/?t=synthetic'), 43210)
   assert.equal(pagePortOf('http://127.0.0.1:80/?t=synthetic'), 80, 'a URL drops :80, the command must not say 0')
   assert.equal(pagePortOf('http://127.0.0.1/?t=synthetic'), 80)
+})
+
+test('over SSH from outside, the forwarding command does not name a cloud server by an inner address that the person cannot reach (#1298)', () => {
+  const target = (client, server, port = 22) => sshTargetOf({ SSH_CONNECTION: `${client} 50000 ${server} ${port}`, HOSTNAME: 'ip-172-31-4-7' }, EN.serveSshYours)
+  for (const inner of ['10.0.0.5', '172.16.0.1', '172.31.4.7', '192.168.1.20', '100.64.0.1', '100.127.255.254', '169.254.10.1', '127.0.0.1', '::ffff:10.0.0.5', '::1', 'fc00::1', 'FD12:3456::7', 'fe80::1%eth0', 'febf::1']) {
+    assert.equal(target('203.0.113.5', inner), EN.serveSshYours, `${inner}, from outside`)
+    assert.equal(target('2001:db8::5', inner), EN.serveSshYours, `${inner}, from outside over IPv6`)
+    // On the same network, over a VPN or through another server of that network, the address may well work: it stays.
+    for (const client of ['192.168.1.4', '::ffff:192.168.1.4', 'fd12:3456::4']) assert.equal(target(client, inner), inner, `${inner}, from ${client}`)
+  }
+  // The last address before and the first one after each range.
+  for (const outer of ['203.0.113.9', '9.255.255.255', '11.0.0.0', '100.63.255.255', '100.128.0.0', '126.255.255.255', '128.0.0.0', '169.253.255.255', '169.255.0.0',
+    '172.15.255.255', '172.32.0.0', '192.167.255.255', '192.169.0.0', '2001:db8::9', 'fbff::1', 'fe00::1', 'fe7f::1', 'fec0::1']) assert.equal(target('203.0.113.5', outer), outer)
+  assert.equal(target('203.0.113.5', '10.0.0.5', 2222), `-p 2222 ${EN.serveSshYours}`, 'the SSH port is still named')
+  assert.equal(target('UNKNOWN', 'UNKNOWN', 65535), EN.serveSshYours, 'sshd does not know the address or the port')
+  // One word in every language: /progress takes one there (liveBoardNote), and Markdown keeps it as it is.
+  for (const words of [EN, ZH_TW, ZH_CN]) assert.match(words.serveSshYours, /^[^\s<>*_`]+$/)
 })
 
 test('an agent or a pipe running agent-board with no surface flag opens one page and prints one bare URL', async () => {
@@ -15151,7 +15320,7 @@ test('an agent that still can\'t be read while away is named on the line', async
   })
   later.view.agents.find(agent => agent.agent === 'codex').isUnreadable = true
   const dom = await awayAfter(base, later, 10)
-  assert.equal(awayLine(dom), 'Away for 10 min · Codex asked a question · Codex still can\'t be read')
+  assert.equal(awayLine(dom), 'Away for 10 min · Codex asked a question · Codex has a cut-off report')
 })
 
 test('the away line stays until you close it', async () => {
@@ -17366,7 +17535,7 @@ test('the page of a grouped board draws each question once, copies an answer and
     assert.ok(rowsOf(lanModel).every(row => !('sessionId' in row)))
     const lanDom = await pageDom(runtime.servePage(EN, 'synthetic', true), lanModel)
     assert.ok(!lanDom.node('board').textContent.includes('Copy resume command'))
-    assert.ok(lanDom.node('agent-note').textContent.includes("Codex's progress file could not be read"))
+    assert.ok(lanDom.node('agent-note').textContent.includes("A report from Codex was cut off while it was being saved"))
 
     for (const words of [EN, ZH_TW, ZH_CN]) {
       const empty = runtime.serveModel(runtime.buildView([], [], null, groupedNow, 0, {}, words), [], words, new Set(), false, undefined, false, { ...options, unreadable: [] })
@@ -17534,7 +17703,7 @@ test('an agent whose block was cut off is named unreadable in the board view, th
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, options)
   assert.deepEqual(model.view.agents.filter(agent => agent.isUnreadable).map(agent => agent.agent), ['codex'])
   const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model)
-  assert.ok(dom.node('agent-note').textContent.includes("Codex's progress file could not be read"), dom.node('agent-note').textContent)
+  assert.ok(dom.node('agent-note').textContent.includes("A report from Codex was cut off while it was being saved"), dom.node('agent-note').textContent)
 })
 
 test('an agent cut off before its first task still shows a warning under the top bar', async () => {
@@ -17555,7 +17724,7 @@ test('an agent cut off before its first task still shows a warning under the top
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, options)
   assert.deepEqual(model.view.agents.filter(agent => agent.isUnreadable).map(agent => agent.agent), ['cursor'])
   const dom = await pageDom(runtime.servePage(EN, 'synthetic', false), model)
-  assert.ok(dom.node('agent-note').textContent.includes("Cursor's progress file could not be read"), dom.node('agent-note').textContent)
+  assert.ok(dom.node('agent-note').textContent.includes("A report from Cursor was cut off while it was being saved"), dom.node('agent-note').textContent)
   const defensive = new Set([...frozen, runtime.questionScope('another-project', 'cursor', '49920003'), runtime.questionScope('claude-project', '', '49920004'), 'invalid', '{}', '["short","cursor"]', '["project","cursor",1]', '["project","cursor","extra","field"]'])
   assert.deepEqual(runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], {}, undefined, undefined, [], defensive).unreadable, ['cursor', 'claude'])
   assert.equal('unreadable' in runtime.buildView([], [], null, groupedNow, 0, {}, EN, [], {}, undefined, undefined, [], new Set(['invalid', '{}'])), false)
@@ -18613,6 +18782,10 @@ test('Settings notifications start off, ask permission once, notify each new wai
   dom.node('settings-notify').click()
   await dom.flush()
   assert.equal(prompts, 1)
+  assert.equal(notices.length, 0, 'the question on the page at that moment is not new')
+  await dom.redraw({ ...model, asks: [] })
+  model.asks = [{ ...model.asks[0], key: 'settings-ask-again', questionId: 'settings-question-again' }]
+  await dom.redraw(model)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].title, 'Review this change?')
   assert.equal(notices[0].options.body, 'Codex')
@@ -18631,6 +18804,177 @@ test('Settings notifications start off, ask permission once, notify each new wai
   assert.equal(notices.length, 2)
   reloaded.node('settings-notify').click()
   assert.equal(storage.get('agent-board.notifications'), 'off')
+})
+
+// A page whose notices are on, with these questions waiting when the switch was pressed.
+const noticePage = async (asks, options = {}) => {
+  const notices = [], bodies = []
+  class Notification {
+    static permission = 'default'
+    static async requestPermission() { this.permission = 'granted'; return 'granted' }
+    constructor(title, { body }) {
+      if (options.isRefused?.()) throw new TypeError('Illegal constructor')
+      notices.push(title)
+      bodies.push(body)
+    }
+    close() {}
+  }
+  const model = redesignModel()
+  const questions = list => ({ ...model, asks: list.map(one => ({ ...model.asks[0], agent: 'codex', isSending: false, key: `ask:${one.questionId}`, ...one })) })
+  const storage = new Map()
+  const open = async list => pageDom(await sourcePage(), questions(list), { storage, notification: Notification, ...options })
+  let dom = await open(asks)
+  dom.node('settings-notify').click()
+  await dom.flush()
+  assert.equal(dom.node('settings-notify').getAttribute('aria-checked'), 'true')
+  return { notices, bodies, show: list => dom.redraw(questions(list)), hide: () => dom.hideTab(), reload: async list => { dom = await open(list) } }
+}
+
+test('turning notifications on gives no notice for the questions already waiting, and one for each that comes after (#1014)', async () => {
+  const waiting = Array.from({ length: 12 }, (_, i) => ({ questionId: `waiting-${i}`, session: `s${i}`, text: `Question ${i}?` }))
+  const { notices, show, reload } = await noticePage(waiting)
+  assert.deepEqual(notices, [])
+  await reload(waiting)
+  assert.deepEqual(notices, [], 'a reloaded page remembers them')
+  const later = [{ questionId: 'later-1', session: 's1', text: 'Merge it?' }, { questionId: 'later-2', session: 's2', text: 'Publish it?' }]
+  await show([...waiting, later[0]])
+  assert.deepEqual(notices, ['Merge it?'])
+  await show([...waiting, ...later])
+  assert.deepEqual(notices, ['Merge it?', 'Publish it?'])
+})
+
+test('a question that comes while the person looks at the board gives no notice, then or later (#1014)', async () => {
+  let isLookedAt = false
+  const { notices, show, hide } = await noticePage([], { isLookedAt: () => isLookedAt })
+  const seen = { questionId: 'seen', session: 's1', text: 'Merge it?' }
+  isLookedAt = true
+  await show([seen])
+  isLookedAt = false
+  await show([seen])
+  assert.deepEqual(notices, [])
+  const missed = { questionId: 'missed', session: 's2', text: 'Publish it?' }
+  await show([seen, missed])
+  assert.deepEqual(notices, ['Publish it?'])
+  // A hidden tab is not looked at, whatever the browser says about its window.
+  isLookedAt = true
+  hide()
+  await show([seen, missed, { questionId: 'hidden', session: 's3', text: 'Tag it?' }])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a question that gets a new id while it waits is notified once, and again when it is asked again later (#1014)', async () => {
+  const { notices, show } = await noticePage([])
+  const asked = { questionId: 'question:reported:1', session: 'c3df31c1', text: 'Publish the gateway?' }
+  await show([asked])
+  // The end of a Codex turn gives the question it closes with a new id; the session and the words stay.
+  const closing = { ...asked, questionId: 'question:closing:2' }
+  await show([closing])
+  await show([closing])
+  assert.deepEqual(notices, ['Publish the gateway?'])
+  // The same words from another session are another question.
+  const other = { ...asked, questionId: 'question:other:1', session: 'a1b2c3d4' }
+  await show([closing, other])
+  assert.equal(notices.length, 2)
+  // Answered, and asked again after that.
+  await show([other])
+  await show([other, { ...asked, questionId: 'question:again:1' }])
+  assert.equal(notices.length, 3)
+})
+
+test('a request that waits for approval gives one notice, with the AI and its task but not the command (#1014)', async () => {
+  const request = (id, fields) => ({ id, agent: 'claude', session: id, title: 'Move the store', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'asking', canPress: false, canMessage: false, ...fields })
+  let cards = [request('waited')], isLookedAt = false, isRefused = false
+  const { notices, bodies, show, hide } = await noticePage([], { currentBoard: () => ({ approvals: { cards } }), isLookedAt: () => isLookedAt, isRefused: () => isRefused })
+  const after = async next => { cards = next; await show([]); return notices.length }
+  assert.equal(await after([request('waited')]), 0, 'it waited when the switch was turned on')
+  assert.equal(await after([request('new')]), 1)
+  assert.deepEqual([notices, bodies], [[EN.approvalHead], ['Claude Code · Move the store']])
+  assert.equal(await after([request('new', { state: 'shown', canPress: true })]), 1, 'told of once')
+  assert.equal(await after([request('new', { state: 'window', note: EN.approvalAskedInWindow })]), 1, 'told of once, also when its time here is over')
+  isLookedAt = true
+  assert.equal(await after([request('seen')]), 1, 'the person looks at the board')
+  isLookedAt = false
+  assert.equal(await after([request('seen')]), 1)
+  isRefused = true
+  assert.equal(await after([request('refused')]), 1)
+  isRefused = false
+  assert.equal(await after([request('refused')]), 2, 'the browser refused it once')
+  assert.equal(await after([request('unnamed', { title: 'Claude Code' })]), 3)
+  assert.equal(bodies.at(-1), 'Claude Code')
+  hide()
+  assert.equal(await after([request('window', { state: 'window', note: EN.approvalAskedInWindow })]), 4, 'no page is in view, so the AI asks in its own window')
+  assert.equal(bodies.at(-1), 'Claude Code · Move the store\nAsked in its window: answer it there.')
+})
+
+test('a request that Claude also lists as a question gives one notice, also after its card is gone (#1014)', async () => {
+  const resume = '47980000-0000-4000-8000-000000000000'
+  const steps = ['- [?] Claude asks to run Bash', '<!-- native=claude options=[] -->']
+  const { board, model } = await groupedPage(groupedBlock('47980000', 'claude', 'waiting', 'repo-1', 'Move the store', steps, 1, undefined, resume))
+  await board.close()
+  const step = model.asks.find(ask => ask.text === 'Claude asks to run Bash')
+  const card = session => ({ id: `for-${session}`, agent: 'claude', session, title: 'Move the store', tool: 'Bash', command: 'npm test', turn: 't1', state: 'window', note: EN.approvalAskedInWindow, canPress: false, canMessage: true })
+  const after = async (first, ...rest) => {
+    let cards = first
+    const { notices, show } = await noticePage([], { currentBoard: () => ({ approvals: { cards } }) })
+    for (const [next, asks] of rest) { cards = next; await show(asks) }
+    return notices
+  }
+  assert.deepEqual(await after([], [[card(resume)], []], [[card(resume)], [step]], [[], [step]]), [EN.approvalHead])
+  assert.deepEqual(await after([], [[], [step]]), ['Claude asks to run Bash'], 'approvals are off on the board: only the question says so')
+  assert.deepEqual(await after([], [[card('another')], []], [[card('another')], [step]]), [EN.approvalHead, 'Claude asks to run Bash'], 'the request of another session')
+  const choice = { ...step, native: { ...step.native, options: ['Now', 'Later'] } }
+  assert.deepEqual(await after([], [[card(resume)], []], [[card(resume)], [choice]]), [EN.approvalHead, 'Claude asks to run Bash'], 'a question with choices is not the request')
+})
+
+test('the same words asked by two sessions give two notices, as the board really sends them (#1014)', async () => {
+  const resumes = { claude: ['47980000-0000-4000-8000-000000000000', '47980001-0000-4000-8000-000000000001'], codex: ['codexsample0', 'codexsample1'], gemini: [] }
+  const blocks = Object.keys(resumes).flatMap((agent, kind) => [0, 1].map(i =>
+    groupedBlock(`479800${kind}${i}`, agent, 'waiting', `repo-${i}`, `${agent} ${i}`, [`- [?] Continue the ${agent} sample?`], 5 - i, undefined, resumes[agent][i])))
+  const { board, model } = await groupedPage(blocks.join('\n'))
+  await board.close()
+  for (const agent of Object.keys(resumes)) {
+    const asks = model.asks.filter(ask => ask.text === `Continue the ${agent} sample?`)
+    assert.equal(asks.length, 2, agent)
+    const { notices, show } = await noticePage([])
+    await show(asks.slice(0, 1))
+    assert.equal(notices.length, 1, agent)
+    await show(asks)
+    assert.equal(notices.length, 2, `${agent}: the second session's question`)
+  }
+  const { notices, show } = await noticePage([])
+  const nameless = questionId => ({ questionId, text: 'Continue?', session: '', sessionId: null })
+  await show([nameless('one')])
+  await show([nameless('one'), nameless('two')])
+  assert.equal(notices.length, 2, 'cards without a session are told apart by their ids')
+})
+
+test('a question with a message on its way to its session is told of once, before or after the message (#1014)', async () => {
+  const waiting = { questionId: 'waiting', session: 's1', text: 'Merge it?', isSending: true }
+  const { notices, show } = await noticePage([waiting])
+  await show([{ ...waiting, isSending: false }])
+  assert.deepEqual(notices, [], 'it waited when the switch was turned on')
+  const asked = { questionId: 'question:reported:1', session: 's2', text: 'Publish it?' }
+  await show([asked])
+  await show([{ ...asked, isSending: true }])
+  await show([{ ...asked, questionId: 'question:closing:2' }])
+  assert.deepEqual(notices, ['Publish it?'], 'a new id behind the message is not a new question')
+  const late = { questionId: 'late', session: 's3', text: 'Tag it?' }
+  await show([{ ...late, isSending: true }])
+  assert.equal(notices.length, 1, 'an answer may be on its way')
+  await show([late])
+  assert.deepEqual(notices, ['Publish it?', 'Tag it?'])
+})
+
+test('a notice the browser refuses is tried again at the next answer of the board (#1014)', async () => {
+  let isRefused = true
+  const { notices, show } = await noticePage([], { isRefused: () => isRefused })
+  const asked = { questionId: 'asked', session: 's1', text: 'Merge it?' }
+  await show([asked])
+  assert.deepEqual(notices, [])
+  isRefused = false
+  await show([asked])
+  await show([asked])
+  assert.deepEqual(notices, ['Merge it?'])
 })
 
 test('the notifications switch keeps the keyboard while the browser asks for permission, and asks once (#2683)', async () => {
@@ -19402,5 +19746,103 @@ test('stop says it stopped when the page exits by itself before the close reques
     fake.closeAllConnections()
     await new Promise(done => fake.close(done))
     await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+// #521: a folded question card is a short label; the person who opens it to answer reads the question as the AI asked it.
+const WHOLE_QUESTION = `May I delete D:/exports/2025-old and go back to commit 3f9c2ab71 for #123? ${'Every report that reads the folder has to be started again. '.repeat(4)}Only when nobody works on the reports before Friday.`
+const wholeQuestionBlock = groupedBlock('52100001', 'codex', 'waiting', 'alpha-demo', 'Tidy the exports', [`- [?] ${WHOLE_QUESTION}`, '<!-- options=["Delete D:/exports/2025-old","Keep both"] -->'], 3)
+const toggleOf = card => pressWalk(card).find(node => node.tag === 'button' && node.className === 'q-toggle')
+const questionOf = card => pressWalk(card).find(node => node.className === 'q')
+
+for (const width of [1000, 1600, 390]) {
+  test(`at ${width} px a question card opens to the whole question, and stays whole when the board is drawn again (#521)`, async () => {
+    const { board, model, html } = await groupedPage(wholeQuestionBlock)
+    try {
+      const dom = await pageDom(html, model, { width })
+      const card = () => dom.node('needs').querySelectorAll('[data-ref-key]')[0]
+      // Folded: no path, no commit, and no word of it cut without a sign (the style draws the two lines' ellipsis).
+      const label = questionOf(card()).textContent
+      assert.ok(!label.includes('exports/2025-old') && !label.includes('3f9c2ab71') && label.includes('#123') && label.endsWith('before Friday.'), label)
+      assert.equal(questionOf(card()).getAttribute('title'), WHOLE_QUESTION)
+      // Opened: in its place, in the panel of a wide window, in the sheet of a phone.
+      const opened = () => (width === 1000 ? questionOf(card()) : dom.node('detail-title')).textContent
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(opened(), WHOLE_QUESTION)
+      await dom.redraw({ ...model, version: 'drawn again' })
+      assert.equal(opened(), WHOLE_QUESTION)
+      if (width !== 1000) return
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(questionOf(card()).textContent, label, 'folded again, it is the short label')
+      toggleOf(card()).click()
+      assert.equal(opened(), WHOLE_QUESTION)
+      dom.active()?.blur()
+      dom.key({ key: 'Escape' })
+      assert.equal(toggleOf(card()).getAttribute('aria-expanded'), 'false')
+      assert.equal(questionOf(card()).textContent, label, 'folded with Escape, it is the short label too')
+    } finally { await board.close() }
+  })
+}
+
+test('an opened card says its task and why it is stuck as written, and so does a question kept for review (#521)', async () => {
+  const words = 'Cannot write D:/exports/2025-old at 3f9c2ab71'
+  const lines = (part, className) => pressWalk(part).filter(node => node.className === className).map(node => node.textContent)
+  const base = cardsModel()
+  const model = { ...base, asks: [{ ...base.asks[0], task: words }], older: [{ ...base.older[0], text: words }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgOthers, EN.groupOlderCount(2))
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'ask')), 'c-task'), [words])
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'retained')), 'q'), [words])
+  const { board, model: stuck, html } = await groupedPage(groupedBlock('52100002', 'codex', 'waiting', 'alpha-demo', 'Write the exports', [`- [!] Save the folder — ${words}`], 4))
+  try {
+    const page = await pageDom(html, stuck, { width: 1000 })
+    const card = page.node('needs').querySelectorAll('[data-ref-key]')[0]
+    assert.equal(questionOf(card).textContent, 'Write the exports')
+    assert.deepEqual(lines(card, 'note'), [words])
+  } finally { await board.close() }
+})
+
+test('a Done row lists the questions it asked as written (#521)', async () => {
+  const asked = 'Delete D:/exports/2025-old at 3f9c2ab71?'
+  const base = cardsModel()
+  const model = { ...base, recent: [{ key: 'finished', project: 'Demo', agent: 'codex', title: 'Finished plan', when: 'Today', questions: [asked] }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgDone)
+  const shown = pressWalk(dom.node('board')).filter(node => node.className === 'context').map(node => node.textContent)
+  assert.ok(shown.includes(asked), JSON.stringify(shown))
+})
+
+// #562: the note said the file could not be read, which was not true, and its advice did nothing for a session that is gone.
+test('the note of a cut-off report says what happened and how to clear it, and each of the two ways clears it (#562)', async () => {
+  const runtime = await sourceBoard()
+  const whole = groupedBlock('56200001', 'cursor', 'working', 'cut-project', 'Move the login page', ['- [x] Read', '- [~] Write', '- [ ] Test'])
+  const after = '\n## Other\n### By hand\n- [ ] Keep me\n'
+  const cut = whole.slice(0, whole.indexOf('- [ ] Test'))
+  const end = /<!-- \/auto session=\S+ -->/.exec(whole)[0]
+  const again = groupedBlock('56200001', 'cursor', 'working', 'cut-project', 'Move the login page', ['- [x] Read', '- [x] Write', '- [~] Test'])
+  const steps = cut.slice(cut.indexOf('###'))
+  for (const words of [EN, ZH_TW, ZH_CN]) {
+    const modelOf = source => {
+      const projects = runtime.parseProgress(source)
+      const frozen = runtime.cutOffScopes(projects, runtime.cutOffSpans(source, true))
+      const view = runtime.buildView(projects, [], null, groupedNow, 0, {}, words, [], {}, undefined, undefined, [], frozen)
+      return runtime.serveModel(view, [], words, new Set(), false, undefined, false, { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: view.unreadable ?? [] })
+    }
+    const dom = await pageDom(runtime.servePage(words, 'synthetic', false), modelOf(cut + after))
+    const note = () => dom.node('agent-note').textContent
+    assert.equal(note(), words.pgUnreadable('Cursor') + words.pgHowFix + words.pgFixAdvice)
+    for (const [way, source] of [['the agent reports again', again + steps + after], ['the end line is added by hand', cut + end + '\n' + after]]) {
+      await dom.redraw({ ...modelOf(source), version: way })
+      assert.equal(note(), '', way)
+      await dom.redraw({ ...modelOf(cut + after), version: 'cut ' + way })
+      assert.notEqual(note(), '')
+    }
+  }
+  // The advice names a part of the guide: it stands there under that name in each language.
+  for (const [words, guide] of [[EN, 'GUIDE.md'], [ZH_TW, 'GUIDE.zh-TW.md'], [ZH_CN, 'GUIDE.zh-CN.md']]) {
+    const [, name] = /["「“]([^"」”]+)["」”]/.exec(words.pgFixAdvice)
+    assert.ok(readFileSync(new URL(`../docs/${guide}`, import.meta.url), 'utf8').includes(`**${name}`), `${guide}: ${name}`)
   }
 })

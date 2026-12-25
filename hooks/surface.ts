@@ -56,13 +56,21 @@ export const pickSurface = ({
   return 'page'
 }
 
+// An address that only its own network can reach: private, shared (RFC 6598), link-local, loopback.
+const INNER_ADDRESS = /^(?:10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|f[cd][\da-f]{2}:|fe[89ab][\da-f]:)/i
+const isInnerAddress = (address: string): boolean => INNER_ADDRESS.test(address.replace(/^::ffff:/i, ''))
+const isAddress = (text: string): boolean => /^[\d.]+$|:/.test(text)
+
 // What `ssh` connects to in the forwarding hint: SSH_CONNECTION's server address (its third
 // field), else the host name, with `-p <port>` when its fourth field is a valid port other
-// than 22 (#1283).
-export const sshTargetOf = (env: Record<string, string | undefined> = process.env): string => {
+// than 22 (#1283). A cloud server knows only its own inner address, which a person who came in from
+// outside cannot reach: then the hint says `yours`, words that stand for the name they log in with (#1298).
+export const sshTargetOf = (env: Record<string, string | undefined>, yours: string): string => {
   const parts = (env.SSH_CONNECTION ?? '').trim().split(/\s+/)
-  const host = parts.length >= 3 && parts[2] ? parts[2] : env.HOSTNAME || 'host'
-  const port = /^\d{1,5}$/.test(parts[3] ?? '') ? Number(parts[3]) : 0
+  const [client = '', , server = ''] = parts
+  const isReachable = isAddress(server) && (!isInnerAddress(server) || isInnerAddress(client))
+  const host = isReachable ? server : server === '' ? env.HOSTNAME || yours : yours
+  const port = isAddress(server) && /^\d{1,5}$/.test(parts[3] ?? '') ? Number(parts[3]) : 0
   return port >= 1 && port <= 65535 && port !== 22 ? `-p ${port} ${host}` : host
 }
 

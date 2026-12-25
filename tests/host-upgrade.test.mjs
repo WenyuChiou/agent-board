@@ -1,7 +1,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -460,6 +460,22 @@ const copyNode = (f, folder) => {
   if (process.platform !== 'win32') chmodSync(node, 0o755)
   return node
 }
+// A copied Node that a test later puts another file in the place of. On Windows a scanner can hold a program for a while
+// after it has ended, and a held file takes no new name (#2282). There the Node stands behind a folder link, which is not
+// held: the test takes the link away and leaves the program alone.
+const replaceableNode = (f, folder) => {
+  if (process.platform !== 'win32') return copyNode(f, folder)
+  symlinkSync(dirname(copyNode(f, `${folder}-program`)), join(f.world.root, folder), 'junction')
+  return join(f.world.root, folder, 'node.exe')
+}
+const putInPlaceOf = (node, text) => {
+  if (process.platform === 'win32') {
+    unlinkSync(dirname(node))
+    mkdirSync(dirname(node))
+  } else renameSync(node, `${node}-moved-away`)
+  writeFileSync(node, text)
+  if (process.platform !== 'win32') chmodSync(node, 0o755)
+}
 const sharedSkill = f => join(f.home, '.agents', 'skills', 'agent-board', 'SKILL.md')
 
 test('setup for Codex and OpenCode from a Node in another folder keeps the shared skill and the hook commands (#1662)', async () => {
@@ -496,15 +512,14 @@ test('setup from another name for the Node it was set up from keeps the hook com
 
 test('setup does not keep a file that is not Node in the place of the Node it was set up from (#1662)', async () => {
   const f = fixture(['.codex'])
-  const firstNode = copyNode(f, 'first-node')
+  const firstNode = replaceableNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
-  // Windows may still hold the program's file open for a moment after it ends, but it lets the name move.
-  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-  writeFileSync(firstNode, 'not a program\n')
+  const config = join(f.home, '.codex', 'hooks.json')
+  assert.ok(hookCommands(config).every(command => command.includes(firstNode)), 'the hook commands name the first Node')
+  putInPlaceOf(firstNode, 'not a program\n')
   const movedNode = copyNode(f, 'moved-node')
   const plan = await setupFrom(f, movedNode, ['--apply', '--json'])
   assert.ok(plan.plans[0].changes.length > 0, 'the hooks and the skill are written again')
-  const config = join(f.home, '.codex', 'hooks.json')
   assert.ok(hookCommands(config).every(command => !command.includes(firstNode)), 'no hook command starts the file that is not Node')
   assert.ok(readFileSync(sharedSkill(f), 'utf8').includes(`"${movedNode}"`), 'the skill names the Node that ran setup')
 })
@@ -565,9 +580,7 @@ test('setup does not start or wait on a recorded non-Node script that ignores st
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const config = join(f.home, '.codex', 'hooks.json')
   // Where the Node was, a non-Node script that ignores SIGTERM and never answers: file inspection never starts it (#2215).
-  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-  writeFileSync(firstNode, "#!/bin/sh\ntrap '' TERM\nexec sleep 90\n")
-  chmodSync(firstNode, 0o755)
+  putInPlaceOf(firstNode, "#!/bin/sh\ntrap '' TERM\nexec sleep 90\n")
   const started = performance.now()
   const movedNode = copyNode(f, 'moved-node')
   const plan = await setupFrom(f, movedNode, ['--apply', '--json'])
@@ -620,7 +633,7 @@ const nodeStartSpy = (f, targetNode, marker) => {
 
 test('setup preview and interactive question start no recorded Node stand-in and reject a non-Node file in its place (#2215)', async () => {
   const f = fixture(['.codex'])
-  const firstNode = copyNode(f, 'first-node')
+  const firstNode = replaceableNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const config = join(f.home, '.codex', 'hooks.json')
   const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
@@ -660,16 +673,11 @@ test('setup preview and interactive question start no recorded Node stand-in and
   const marker = join(f.world.root, 'stand-in-ran')
   const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'stand-in.cmd') : firstNode
   if (process.platform === 'win32') {
+    putInPlaceOf(firstNode, 'not a program\n')
     writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
     writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
     writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-    writeFileSync(firstNode, 'not a program\n')
-  } else {
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
-    chmodSync(firstNode, 0o755)
-  }
+  } else putInPlaceOf(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
   const standInConfig = readFileSync(config, 'utf8')
   const standInManifest = readFileSync(manifestPath, 'utf8')
   const standInSkill = readFileSync(skillPath, 'utf8')
@@ -741,7 +749,7 @@ test('a Hermes setup stopped before its record was written keeps the trust step 
 
 test('doctor checks a recorded Node in another folder from its file and never starts that Node (#2215)', async () => {
   const f = fixture(['.codex'])
-  const firstNode = copyNode(f, 'first-node')
+  const firstNode = replaceableNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const movedNode = copyNode(f, 'moved-node')
   const runDoctor = async env => {
@@ -762,18 +770,13 @@ test('doctor checks a recorded Node in another folder from its file and never st
   const marker = join(f.world.root, 'doctor-stand-in-ran')
   const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'doctor-stand-in.cmd') : firstNode
   if (process.platform === 'win32') {
+    putInPlaceOf(firstNode, 'not a program\n')
     writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
     const config = join(f.home, '.codex', 'hooks.json')
     writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
     const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
     writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
-    writeFileSync(firstNode, 'not a program\n')
-  } else {
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
-    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
-    chmodSync(firstNode, 0o755)
-  }
+  } else putInPlaceOf(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
   const badCheck = await runDoctor()
   assert.equal(existsSync(marker), false, 'doctor must never execute the recorded Node stand-in')
   assert.equal(badCheck?.installed, false, `non-Node recorded path must report installed=false: ${JSON.stringify(badCheck)}`)

@@ -16,8 +16,7 @@ registerHooks({ resolve(specifier, context, next) {
 const { RECEIVER_ROUTES } = await import('../../hooks/receiver-routes.ts')
 const { SURFACE_IDS: S, isNote, routeLine, routeRecord } = await import('../../hooks/messaging.ts')
 
-// L0: what a newcomer meets first, before installing anything. Links and image files across the
-// three READMEs are #207's sync test; this journey keeps to the picture at the top.
+// L0: what a newcomer meets first, before installing anything: the three READMEs, their pictures and their links.
 const root = new URL('../../', import.meta.url)
 // A Windows checkout may hold CRLF line ends, and the README checks read lines.
 const read = name => readFileSync(fileURLToPath(new URL(name, root)), 'utf8').replace(/\r\n/g, '\n')
@@ -627,6 +626,22 @@ describe('L0 discover and install from the README', () => {
         assert.equal(problem, null, `${name}: ${problem}`)
       }
     }
+  })
+
+  // The path of every link that stays in the repository: Markdown links and the addresses in HTML tags, without `#…`.
+  const linkedPaths = text => [...text.matchAll(/\]\(([^)\s]+)[^)]*\)|\b(?:href|src|srcset)="([^"]+)"/g)]
+    .map(match => match[1] ?? match[2])
+    .filter(link => !/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(link))
+    .map(link => decodeURIComponent(link.split('#')[0]))
+
+  test('L0 README: every relative link in the three READMEs points to a file that exists (#1523)', () => {
+    const missingIn = text => linkedPaths(text).filter(path => !exists(path))
+    for (const [name] of READMES) {
+      const text = read(name)
+      assert.ok(linkedPaths(text).includes('docs/SETUP.md'), `${name}: its link to the setup guide is read`)
+      assert.deepEqual(missingIn(text), [], `${name}: links to a file that is not there`)
+    }
+    assert.deepEqual(missingIn('[a](docs/gone.md#part) [b](docs/SETUP.md#part) [c](#part) [d](https://example.com/gone.md) <a href="gone.txt">e</a>'), ['docs/gone.md', 'gone.txt'])
   })
 
   test('L0 README: the page screenshot is the one bitmap a README may show, and an SVG drawn in both themes shows its dark one', () => {
