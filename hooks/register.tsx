@@ -4986,6 +4986,8 @@ export const register: Register = (on, options) => {
     // A board message's turn: neither what it said nor what Claude answered joins the board's
     // own records. Only its ACK goes back, as the message's receipt.
     const isDelivery = (await receiver?.turnStarted(e.text, e.turnId).catch(() => false)) === true
+    // The question it answers leaves the pane now, not at the next look at the store up to 5 s later (#2302).
+    if (isDelivery) progressPath($).then(path => pollQueuedStore($, path)).catch(() => undefined)
     turnPrompt = isDelivery ? '' : e.text.trim()
     const isNotification = nextTurnNotification
     nextTurnNotification = undefined
