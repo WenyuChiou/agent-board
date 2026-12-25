@@ -315,7 +315,8 @@ export const settingsScript = String.raw`
     (model.asks || []).forEach(function (ask) {
       if (ask.isOwn || ask.receipt && ask.receipt.canHide) return;
       var key = JSON.stringify([ask.agent, ask.questionId || ask.key, ask.text]);
-      var words = JSON.stringify([ask.agent, ask.session, ask.text]);
+      // A card without a session is told apart by its id: a second notice is better than none.
+      var words = JSON.stringify([ask.agent, ask.sessionId || ask.session || key, ask.text]);
       if (ask.isSending && !isSeen) {
         if (before.has(words)) waitingWords.add(words);
         return;
