@@ -698,7 +698,7 @@ test('an Ubuntu board part weighs a file by its Ubuntu time, so the parts there 
   const others = files.filter(path => !selfPartedTests.includes(path))
   const parts = Array.from({ length: total }, (_, i) => partFiles(files, (i + 1) + '/' + total, { isUbuntu: true }))
   assert.deepEqual(parts.flat().filter(path => !selfPartedTests.includes(path)).sort(), others)
-  // By the Windows times part 1 of 4 held 434 s of Ubuntu work beside its self-parted tests, the others 281-352 s.
+  // By the Windows times part 1 of 4 held 422 s of the table's Ubuntu work beside its self-parted tests, the others 304-318 s.
   const seconds = parts.map(part => part.filter(path => !selfPartedTests.includes(path)).reduce((sum, path) => sum + (ubuntu[path] ?? windows[path] ?? 5_000), 0) / 1000)
   assert.ok(Math.max(...seconds) <= Math.min(...seconds) * 1.1, 'Ubuntu seconds of the other files in each part: ' + seconds.map(Math.round).join(' '))
   const { loads } = partLoads(files, total, { isUbuntu: true })
@@ -783,6 +783,8 @@ test('the Ubuntu times of a run of several files give each test to its file, als
   assert.deepEqual(read(jobLog(listed, { lines })), { 'tests/a.test.mjs': 1500, 'tests/c.test.mjs': 1090 })
   assert.throws(() => read(jobLog(listed, { lines: lines.slice(0, 3) })), /synthetic: not the log of an Ubuntu board job that ran to its end/)
   assert.throws(() => read(jobLog(listed, { isSerial: true, lines })), /synthetic: not the log of an Ubuntu board job/)
+  // A log of a job that dealt its files by another table: a file expected here ran in another part, so nothing is written.
+  assert.throws(() => read(jobLog(listed, { lines: lines.filter(line => !/one title|built elsewhere/.test(line)) })), /synthetic: holds no test of tests\/a\.test\.mjs; read the log with .*--deal-from/)
 })
 
 test('every Windows and Ubuntu board part runs a share of legacy-connect and host-upgrade, so no part holds either whole file beside its share of codex-local (#1741, #1912)', async () => {
@@ -1548,7 +1550,7 @@ test('several board files get the fewest parts whose heaviest is no longer than 
   const files = await measuredBoardFiles()
   const heaviest = (selected, total, os) => Math.max(...partLoads(selected, total, { isUbuntu: os === 'ubuntu-latest' }).loads)
   let isShrunkPastOne = false
-  for (const take of [2, 8, 20, files.length]) {
+  for (const take of [2, 8, 20, 28, files.length]) {
     const board = files.slice(0, take)
     const matrix = partMatrices(selection(board), tests, allPairs).board
     totalsOf(matrix, allPairs).forEach((total, index) => {

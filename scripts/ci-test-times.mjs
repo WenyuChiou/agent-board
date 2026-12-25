@@ -148,12 +148,16 @@ export const readUbuntuFiles = (text, { name, partFiles, selfPartedTests, readSo
   if (job.isSerial || runs.length !== 1) throw new Error(name + ': not the log of an Ubuntu board job that ran to its end')
   const owners = partFiles(job.files, job.part, { isUbuntu: true }).sort().map(file => ({ file, titles: sourceTitles(readSource(file)) }))
   const times = Object.fromEntries(owners.map(({ file }) => [file, FILE_START_MS]))
+  const seen = new Set()
   let at = 0
   for (const test of runs[0].tests) {
     const next = owners.findIndex(({ titles }, index) => index >= at && titles.has(test.title))
-    if (next !== -1) at = next
+    if (next !== -1) seen.add(at = next)
     times[owners[at].file] += test.ms
   }
+  // The job dealt its files by the table of its own commit. By another table a file of another part is expected here.
+  const absent = owners.find((_, index) => !seen.has(index))
+  if (absent) throw new Error(name + ': holds no test of ' + absent.file + '; read the log with the ci-impact.mjs and the table of its own commit (--deal-from)')
   for (const file of selfPartedTests) delete times[file]
   return times
 }
