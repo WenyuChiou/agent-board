@@ -1,4 +1,5 @@
 import type { AskKind } from './ask'
+import { SETUP_COMMAND } from './board-version.ts'
 import type { Lang, Strings } from './i18n'
 
 // Simplified Chinese strings for the pane. Same keys, same order as ZH_TW in i18n.ts.
@@ -850,7 +851,7 @@ export const ZH_CN: Strings = {
   boardAnswerIn: (agent: string): string => `要多说几句，到 ${agent} 回答。`,
   boardAnswerInCopy: (agent: string, command: string): string => `到 ${agent} 回答——c 复制：${command}`,
   boardAgentsHere: (names: string): string => `向这个看板汇报的 agent：${names}。`,
-  boardNoAgents: '还没有 agent 向这个看板汇报。用这行接上一个：npx @wenyuchiou/agent-board setup',
+  boardNoAgents: `还没有 agent 向这个看板汇报。用这行接上一个：${SETUP_COMMAND}`,
   boardEmptyHow: 'agent 开始工作后，它的任务会出现在这里、它的名字下；它问你的事会放进“等你处理”。',
   boardStatusLine: (needs: number, working: number): string => `${needs} 项等你 · ${working} 项进行中`,
   boardQueuedCount: (n: number): string => `${n} 项已送出`,
@@ -1365,9 +1366,9 @@ export const ZH_CN: Strings = {
   pgDoneWeek: (n: number): string => `本周 ${n} 个`,
   pgStartIn: (agent: string): string => `开一个新的 ${agent} 任务，它的进度就会出现在这里。`,
   pgConnectHere: '接上这台电脑里的 AI，它们的进度就会出现在这里。',
-  pgNoAgents: '这台电脑里没找到 AI。装好以后，用 npx @wenyuchiou/agent-board setup 接上。',
-  pgStartAny: '在你设置好的代理里开一个新任务，它的进度就会出现在这里。用 npx @wenyuchiou/agent-board setup 接上代理。',
-  pgConnect: '接上一个代理：npx @wenyuchiou/agent-board setup',
+  pgNoAgents: `这台电脑里没找到 AI。装好以后，用 ${SETUP_COMMAND} 接上。`,
+  pgStartAny: `在你设置好的代理里开一个新任务，它的进度就会出现在这里。用 ${SETUP_COMMAND} 接上代理。`,
+  pgConnect: `接上一个代理：${SETUP_COMMAND}`,
   pgConnected: '已连接',
   pgSearchPlaceholder: '找项目、AI 或内容',
   pgSearchLabel: '找项目、AI 或内容',

@@ -2136,3 +2136,16 @@ test('every command the board or the doctor tells a person to run can be typed a
   assert.deepEqual(lines.filter(({ line }) => short.test(line)).map(({ line, at }) => `${at} ${line.trim()}`), [])
   assert.ok(lines.filter(({ line }) => line.includes('npx @wenyuchiou/agent-board')).length > 60)
 })
+
+test('every line that tells a person to run setup names the version of this board (#2133)', async () => {
+  // Without a version npx takes npm's default release, which can be older than a board installed with @next, and setup from it
+  // writes the older board and hooks over this one. Tried on 2026-12-25: 0.25.1's setup took a 0.26.0 board back to 0.25.1.
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const [{ ZH_TW }, { EN }, { ZH_CN }] = await Promise.all(['i18n', 'strings-en', 'strings-zh-cn'].map(file => import(`../hooks/${file}.ts`)))
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    for (const key of ['boardNoAgents', 'pgNoAgents', 'pgStartAny', 'pgConnect']) assert.ok(s[key].includes(`npx @wenyuchiou/agent-board@${version} setup`), `${s.lang} ${key}: ${s[key]}`)
+  }
+  const bare = ['hooks/i18n.ts', 'hooks/strings-en.ts', 'hooks/strings-zh-cn.ts', 'scripts/board-serve.ts', 'scripts/board-cli.ts', 'scripts/doctor.ts'].flatMap(file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').split('\n')
+    .map((line, index) => ({ line, at: `${file}:${index + 1}` })).filter(({ line }) => !line.trimStart().startsWith('//') && /npx @wenyuchiou\/agent-board setup/.test(line)))
+  assert.deepEqual(bare.map(({ line, at }) => `${at} ${line.trim()}`), [])
+})

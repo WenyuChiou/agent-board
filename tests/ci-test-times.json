@@ -2718,7 +2718,7 @@
     "tests/codex-resume-guidance.test.mjs": 1429,
     "tests/codex-rollout-prompt.test.mjs": 564,
     "tests/connect-worker.test.mjs": 2127,
-    "tests/deepseek-receiver.test.mjs": 28867,
+    "tests/deepseek-receiver.test.mjs": 44100,
     "tests/delivery-states.test.mjs": 2386,
     "tests/doctor.test.mjs": 60300,
     "tests/done-row-actions.test.mjs": 8177,
