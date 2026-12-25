@@ -222,12 +222,13 @@ test('the notes the board writes after a step are read in the language of whoeve
   }
 })
 
-test('a step of the person or an open step keeps its own words, also when they read like a note of the board (#1580)', () => {
+test('a step of the person or a step with another mark keeps its own words, also when they read like a note of the board (#1580)', () => {
   const zh = STRINGS['zh-TW']
-  const mirror = { ...applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Ask', metadata: { waiting: 'run', why: zh.transferredTo('CI') } }, '1', NOW), title: 'Source work', state: 'waiting' as const }
+  const asked = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Ask', metadata: { waiting: 'run', why: zh.transferredTo('CI') } }, '1', NOW)
+  const mirror = { ...applyTaskCreate(asked, { subject: 'Check the banner', metadata: { waiting: 'run', why: zh.answeredNote } }, '2', NOW), title: 'Source work', state: 'waiting' as const }
   const file = `# Progress\n## demo\n### By hand\n- [ ] Send test — ${zh.answeredNote}\n\n` + renderAutoBlock(mirror, zh).join('\n')
   const view = buildView(parseProgress(file), [], null, NOW, 0, {}, STRINGS.en)
   expect(view.active.find(one => one.title === 'By hand')?.steps[0]?.note).toBe(zh.answeredNote)
   expect(view.active.find(one => one.title === 'By hand')?.next?.step).toBe(`Send test — ${zh.answeredNote}`)
-  expect(view.active.find(one => one.title === 'Source work')?.steps[0]?.note).toBe(zh.transferredTo('CI'))
+  expect(view.active.find(one => one.title === 'Source work')?.steps.map(step => step.note)).toEqual([zh.transferredTo('CI'), zh.answeredNote])
 })
