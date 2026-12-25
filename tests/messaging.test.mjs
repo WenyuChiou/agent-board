@@ -9909,7 +9909,11 @@ test('a Codex turn that ends without the ACK or fails after it never reads as ac
 
 test('a turn longer than the ACK window ends as uncertain with ACK_TIMEOUT, and nothing is sent again', async () => codexFixture(async (board, dir) => {
   const daemon = codexDaemon(dir, { start: 'silent' })
-  const receiver = codexReceiver(board, daemon, { ackMs: 400, ...codexWindow })
+  // One limit, two uses: the claim's time until turn/start, and the wait for the ACK after it. Only the second is tested, so the
+  // clock of the first stands still. Else a runner that needs 400 ms before turn/start ends the claim with no receipt, and the
+  // message never reads ACK_TIMEOUT (#2132). The slow process list makes that so on every computer.
+  const clients = async () => { await pause(500); return [codexClientRow()] }
+  const receiver = codexReceiver(board, daemon, { ackMs: 400, claimNow: () => 0, clients })
   try {
     const connection = await codexConnection(board)
     await codexSend(board, connection)
