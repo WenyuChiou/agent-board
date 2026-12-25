@@ -2527,7 +2527,7 @@ export const LINES = [
 "var approvalCards = (items, view, isPaired, s = ZH_TW) => [...items].sort((a, b) => Number(a.state === \"window\") - Number(b.state === \"window\") || b.at - a.at).map((item) => {",
 "  const canPress = isPaired && item.turn !== \"\" && !item.isCut && item.state === \"shown\";",
 "  const note = item.turn === \"\" ? s.approvalAnswerInWindow : item.isCut ? s.approvalTooLong : item.state === \"window\" ? s.approvalAskedInWindow : !isPaired ? s.approvalNoSecret : item.state === \"asking\" ? s.approvalShowing : \"\";",
-"  return { id: item.id, turn: item.turn, state: item.state, agent: item.agent, title: approvalTitle(view, item.agent, item.session, s), tool: item.tool, command: item.command, isSubagent: item.isSubagent, canMessage: item.canMessage, canPress, note };",
+"  return { id: item.id, turn: item.turn, state: item.state, agent: item.agent, session: item.session, title: approvalTitle(view, item.agent, item.session, s), tool: item.tool, command: item.command, isSubagent: item.isSubagent, canMessage: item.canMessage, canPress, note };",
 "});",
 "",
 "// scripts/board-serve.ts",
