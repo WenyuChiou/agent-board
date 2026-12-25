@@ -3943,7 +3943,7 @@ const bringForward = async (address: string): Promise<void> => {
   })
 }
 
-const sshHintOf = (url: string): string => s.serveSshHint(pagePortOf(url), sshTargetOf(process.env), url)
+const sshHintOf = (url: string): string => s.serveSshHint(pagePortOf(url), sshTargetOf(process.env, s.serveSshYours), url)
 
 // The note beside a link: over SSH how to forward the port, else what happened to the window.
 const linkNote = (url: string, hint: LinkHint): string =>
@@ -4227,7 +4227,7 @@ const runWatchTerminal = async (): Promise<void> => {
   if (isSshHere()) {
     const failure: ServeFailure = {}
     const server = await ensureServer(failure)
-    sshHint = plain(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env)) : serveFailureNote(failure))
+    sshHint = plain(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env, s.serveSshYours)) : serveFailureNote(failure))
   }
   let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: hasFlag('--all') }
   // What is on the screen now: a redraw that would show the same writes nothing.

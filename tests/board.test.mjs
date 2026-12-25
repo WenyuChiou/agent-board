@@ -8237,6 +8237,10 @@ test('over SSH inside an agent session, plain agent-board opens the page and say
       const other = otherOut.trim().split('\n')
       assert.ok(otherOpenUrl && other.at(-1) === otherOpenUrl, otherOut)
       assert.equal(other.at(-2), EN.serveSshHint(port, '-p 2222 203.0.113.9', otherOpenUrl), `${name}: the SSH port is named`)
+      // A cloud server that knows only its inner address: the person puts its name there (#1298).
+      const cloudRun = await runAgain({ SSH_CONNECTION: '203.0.113.5 50000 172.31.4.7 22' })
+      const cloudOpenUrl = board.openUrlOf(cloudRun, sshRead(EN.serveSshYours))
+      assert.equal(cloudRun.stdout.trim().split('\n').at(-2), EN.serveSshHint(port, EN.serveSshYours, cloudOpenUrl), `${name}: no inner address in the command`)
       // A page already open somewhere on the remote computer: the person here still needs the forward.
       await fetch(openUrl)
       const openRun = await runAgain({})
@@ -8531,16 +8535,33 @@ test('the SSH hint links to the page with its token', () => {
 
 test('the SSH forwarding command names a valid non-22 SSH port and the page port a URL leaves out (#1283)', () => {
   const at = port => ({ SSH_CONNECTION: `203.0.113.5 50000 203.0.113.9 ${port}`, HOSTNAME: 'board.example' })
-  assert.equal(sshTargetOf(at(22)), '203.0.113.9')
-  assert.equal(sshTargetOf(at(2222)), '-p 2222 203.0.113.9')
-  assert.equal(sshTargetOf(at(1)), '-p 1 203.0.113.9')
-  assert.equal(sshTargetOf(at(65535)), '-p 65535 203.0.113.9')
-  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad)), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
-  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }), 'board.example')
-  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }), 'host')
+  assert.equal(sshTargetOf(at(22), EN.serveSshYours), '203.0.113.9')
+  assert.equal(sshTargetOf(at(2222), EN.serveSshYours), '-p 2222 203.0.113.9')
+  assert.equal(sshTargetOf(at(1), EN.serveSshYours), '-p 1 203.0.113.9')
+  assert.equal(sshTargetOf(at(65535), EN.serveSshYours), '-p 65535 203.0.113.9')
+  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad), EN.serveSshYours), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
+  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }, EN.serveSshYours), 'board.example')
+  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }, EN.serveSshYours), EN.serveSshYours, 'no address and no name')
   assert.equal(pagePortOf('http://127.0.0.1:43210/?t=synthetic'), 43210)
   assert.equal(pagePortOf('http://127.0.0.1:80/?t=synthetic'), 80, 'a URL drops :80, the command must not say 0')
   assert.equal(pagePortOf('http://127.0.0.1/?t=synthetic'), 80)
+})
+
+test('over SSH from outside, the forwarding command does not name a cloud server by an inner address that the person cannot reach (#1298)', () => {
+  const target = (client, server, port = 22) => sshTargetOf({ SSH_CONNECTION: `${client} 50000 ${server} ${port}`, HOSTNAME: 'ip-172-31-4-7' }, EN.serveSshYours)
+  for (const inner of ['10.0.0.5', '172.16.0.1', '172.31.4.7', '192.168.1.20', '100.64.0.1', '100.127.255.254', '169.254.10.1', '127.0.0.1', '::ffff:10.0.0.5', '::1', 'fc00::1', 'FD12:3456::7', 'fe80::1%eth0', 'febf::1']) {
+    assert.equal(target('203.0.113.5', inner), EN.serveSshYours, `${inner}, from outside`)
+    assert.equal(target('2001:db8::5', inner), EN.serveSshYours, `${inner}, from outside over IPv6`)
+    // On the same network, over a VPN or through another server of that network, the address may well work: it stays.
+    for (const client of ['192.168.1.4', '::ffff:192.168.1.4', 'fd12:3456::4']) assert.equal(target(client, inner), inner, `${inner}, from ${client}`)
+  }
+  // The last address before and the first one after each range.
+  for (const outer of ['203.0.113.9', '9.255.255.255', '11.0.0.0', '100.63.255.255', '100.128.0.0', '126.255.255.255', '128.0.0.0', '169.253.255.255', '169.255.0.0',
+    '172.15.255.255', '172.32.0.0', '192.167.255.255', '192.169.0.0', '2001:db8::9', 'fbff::1', 'fe00::1', 'fe7f::1', 'fec0::1']) assert.equal(target('203.0.113.5', outer), outer)
+  assert.equal(target('203.0.113.5', '10.0.0.5', 2222), `-p 2222 ${EN.serveSshYours}`, 'the SSH port is still named')
+  assert.equal(target('UNKNOWN', 'UNKNOWN', 65535), EN.serveSshYours, 'sshd does not know the address or the port')
+  // One word in every language: /progress takes one there (liveBoardNote), and Markdown keeps it as it is.
+  for (const words of [EN, ZH_TW, ZH_CN]) assert.match(words.serveSshYours, /^[^\s<>*_`]+$/)
 })
 
 test('an agent or a pipe running agent-board with no surface flag opens one page and prints one bare URL', async () => {
@@ -15399,7 +15420,7 @@ test('an agent that still can\'t be read while away is named on the line', async
   })
   later.view.agents.find(agent => agent.agent === 'codex').isUnreadable = true
   const dom = await awayAfter(base, later, 10)
-  assert.equal(awayLine(dom), 'Away for 10 min · Codex asked a question · Codex still can\'t be read')
+  assert.equal(awayLine(dom), 'Away for 10 min · Codex asked a question · Codex has a cut-off report')
 })
 
 test('the away line stays until you close it', async () => {
@@ -17614,7 +17635,7 @@ test('the page of a grouped board draws each question once, copies an answer and
     assert.ok(rowsOf(lanModel).every(row => !('sessionId' in row)))
     const lanDom = await pageDom(runtime.servePage(EN, 'synthetic', true), lanModel)
     assert.ok(!lanDom.node('board').textContent.includes('Copy resume command'))
-    assert.ok(lanDom.node('agent-note').textContent.includes("Codex's progress file could not be read"))
+    assert.ok(lanDom.node('agent-note').textContent.includes("A report from Codex was cut off while it was being saved"))
 
     for (const words of [EN, ZH_TW, ZH_CN]) {
       const empty = runtime.serveModel(runtime.buildView([], [], null, groupedNow, 0, {}, words), [], words, new Set(), false, undefined, false, { ...options, unreadable: [] })
@@ -17782,7 +17803,7 @@ test('an agent whose block was cut off is named unreadable in the board view, th
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, options)
   assert.deepEqual(model.view.agents.filter(agent => agent.isUnreadable).map(agent => agent.agent), ['codex'])
   const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model)
-  assert.ok(dom.node('agent-note').textContent.includes("Codex's progress file could not be read"), dom.node('agent-note').textContent)
+  assert.ok(dom.node('agent-note').textContent.includes("A report from Codex was cut off while it was being saved"), dom.node('agent-note').textContent)
 })
 
 test('an agent cut off before its first task still shows a warning under the top bar', async () => {
@@ -17803,7 +17824,7 @@ test('an agent cut off before its first task still shows a warning under the top
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, options)
   assert.deepEqual(model.view.agents.filter(agent => agent.isUnreadable).map(agent => agent.agent), ['cursor'])
   const dom = await pageDom(runtime.servePage(EN, 'synthetic', false), model)
-  assert.ok(dom.node('agent-note').textContent.includes("Cursor's progress file could not be read"), dom.node('agent-note').textContent)
+  assert.ok(dom.node('agent-note').textContent.includes("A report from Cursor was cut off while it was being saved"), dom.node('agent-note').textContent)
   const defensive = new Set([...frozen, runtime.questionScope('another-project', 'cursor', '49920003'), runtime.questionScope('claude-project', '', '49920004'), 'invalid', '{}', '["short","cursor"]', '["project","cursor",1]', '["project","cursor","extra","field"]'])
   assert.deepEqual(runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], {}, undefined, undefined, [], defensive).unreadable, ['cursor', 'claude'])
   assert.equal('unreadable' in runtime.buildView([], [], null, groupedNow, 0, {}, EN, [], {}, undefined, undefined, [], new Set(['invalid', '{}'])), false)
@@ -19825,5 +19846,103 @@ test('stop says it stopped when the page exits by itself before the close reques
     fake.closeAllConnections()
     await new Promise(done => fake.close(done))
     await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+// #521: a folded question card is a short label; the person who opens it to answer reads the question as the AI asked it.
+const WHOLE_QUESTION = `May I delete D:/exports/2025-old and go back to commit 3f9c2ab71 for #123? ${'Every report that reads the folder has to be started again. '.repeat(4)}Only when nobody works on the reports before Friday.`
+const wholeQuestionBlock = groupedBlock('52100001', 'codex', 'waiting', 'alpha-demo', 'Tidy the exports', [`- [?] ${WHOLE_QUESTION}`, '<!-- options=["Delete D:/exports/2025-old","Keep both"] -->'], 3)
+const toggleOf = card => pressWalk(card).find(node => node.tag === 'button' && node.className === 'q-toggle')
+const questionOf = card => pressWalk(card).find(node => node.className === 'q')
+
+for (const width of [1000, 1600, 390]) {
+  test(`at ${width} px a question card opens to the whole question, and stays whole when the board is drawn again (#521)`, async () => {
+    const { board, model, html } = await groupedPage(wholeQuestionBlock)
+    try {
+      const dom = await pageDom(html, model, { width })
+      const card = () => dom.node('needs').querySelectorAll('[data-ref-key]')[0]
+      // Folded: no path, no commit, and no word of it cut without a sign (the style draws the two lines' ellipsis).
+      const label = questionOf(card()).textContent
+      assert.ok(!label.includes('exports/2025-old') && !label.includes('3f9c2ab71') && label.includes('#123') && label.endsWith('before Friday.'), label)
+      assert.equal(questionOf(card()).getAttribute('title'), WHOLE_QUESTION)
+      // Opened: in its place, in the panel of a wide window, in the sheet of a phone.
+      const opened = () => (width === 1000 ? questionOf(card()) : dom.node('detail-title')).textContent
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(opened(), WHOLE_QUESTION)
+      await dom.redraw({ ...model, version: 'drawn again' })
+      assert.equal(opened(), WHOLE_QUESTION)
+      if (width !== 1000) return
+      toggleOf(card()).click()
+      await dom.settle()
+      assert.equal(questionOf(card()).textContent, label, 'folded again, it is the short label')
+      toggleOf(card()).click()
+      assert.equal(opened(), WHOLE_QUESTION)
+      dom.active()?.blur()
+      dom.key({ key: 'Escape' })
+      assert.equal(toggleOf(card()).getAttribute('aria-expanded'), 'false')
+      assert.equal(questionOf(card()).textContent, label, 'folded with Escape, it is the short label too')
+    } finally { await board.close() }
+  })
+}
+
+test('an opened card says its task and why it is stuck as written, and so does a question kept for review (#521)', async () => {
+  const words = 'Cannot write D:/exports/2025-old at 3f9c2ab71'
+  const lines = (part, className) => pressWalk(part).filter(node => node.className === className).map(node => node.textContent)
+  const base = cardsModel()
+  const model = { ...base, asks: [{ ...base.asks[0], task: words }], older: [{ ...base.older[0], text: words }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgOthers, EN.groupOlderCount(2))
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'ask')), 'c-task'), [words])
+  assert.deepEqual(lines(cardRoot(cardWithKey(dom, 'retained')), 'q'), [words])
+  const { board, model: stuck, html } = await groupedPage(groupedBlock('52100002', 'codex', 'waiting', 'alpha-demo', 'Write the exports', [`- [!] Save the folder — ${words}`], 4))
+  try {
+    const page = await pageDom(html, stuck, { width: 1000 })
+    const card = page.node('needs').querySelectorAll('[data-ref-key]')[0]
+    assert.equal(questionOf(card).textContent, 'Write the exports')
+    assert.deepEqual(lines(card, 'note'), [words])
+  } finally { await board.close() }
+})
+
+test('a Done row lists the questions it asked as written (#521)', async () => {
+  const asked = 'Delete D:/exports/2025-old at 3f9c2ab71?'
+  const base = cardsModel()
+  const model = { ...base, recent: [{ key: 'finished', project: 'Demo', agent: 'codex', title: 'Finished plan', when: 'Today', questions: [asked] }] }
+  const dom = await pageDom(await sourcePage(), model, { width: 1000 })
+  openBoardView(dom, 'all', EN.pgDone)
+  const shown = pressWalk(dom.node('board')).filter(node => node.className === 'context').map(node => node.textContent)
+  assert.ok(shown.includes(asked), JSON.stringify(shown))
+})
+
+// #562: the note said the file could not be read, which was not true, and its advice did nothing for a session that is gone.
+test('the note of a cut-off report says what happened and how to clear it, and each of the two ways clears it (#562)', async () => {
+  const runtime = await sourceBoard()
+  const whole = groupedBlock('56200001', 'cursor', 'working', 'cut-project', 'Move the login page', ['- [x] Read', '- [~] Write', '- [ ] Test'])
+  const after = '\n## Other\n### By hand\n- [ ] Keep me\n'
+  const cut = whole.slice(0, whole.indexOf('- [ ] Test'))
+  const end = /<!-- \/auto session=\S+ -->/.exec(whole)[0]
+  const again = groupedBlock('56200001', 'cursor', 'working', 'cut-project', 'Move the login page', ['- [x] Read', '- [x] Write', '- [~] Test'])
+  const steps = cut.slice(cut.indexOf('###'))
+  for (const words of [EN, ZH_TW, ZH_CN]) {
+    const modelOf = source => {
+      const projects = runtime.parseProgress(source)
+      const frozen = runtime.cutOffScopes(projects, runtime.cutOffSpans(source, true))
+      const view = runtime.buildView(projects, [], null, groupedNow, 0, {}, words, [], {}, undefined, undefined, [], frozen)
+      return runtime.serveModel(view, [], words, new Set(), false, undefined, false, { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: view.unreadable ?? [] })
+    }
+    const dom = await pageDom(runtime.servePage(words, 'synthetic', false), modelOf(cut + after))
+    const note = () => dom.node('agent-note').textContent
+    assert.equal(note(), words.pgUnreadable('Cursor') + words.pgHowFix + words.pgFixAdvice)
+    for (const [way, source] of [['the agent reports again', again + steps + after], ['the end line is added by hand', cut + end + '\n' + after]]) {
+      await dom.redraw({ ...modelOf(source), version: way })
+      assert.equal(note(), '', way)
+      await dom.redraw({ ...modelOf(cut + after), version: 'cut ' + way })
+      assert.notEqual(note(), '')
+    }
+  }
+  // The advice names a part of the guide: it stands there under that name in each language.
+  for (const [words, guide] of [[EN, 'GUIDE.md'], [ZH_TW, 'GUIDE.zh-TW.md'], [ZH_CN, 'GUIDE.zh-CN.md']]) {
+    const [, name] = /["「“]([^"」”]+)["」”]/.exec(words.pgFixAdvice)
+    assert.ok(readFileSync(new URL(`../docs/${guide}`, import.meta.url), 'utf8').includes(`**${name}`), `${guide}: ${name}`)
   }
 })

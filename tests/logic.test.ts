@@ -162,6 +162,17 @@ test('the waiting line names no agent', () => {
   }
 })
 
+test('an idle session of the panel says it waits for your next message, quietly, and only a question stands out (#221)', () => {
+  const words = { en: 'waiting for your next message', 'zh-TW': '等你的下一則訊息', 'zh-CN': '等你的下一条消息' }
+  const idle: ProgressMirror = { ...sampleMirror(), state: 'waiting' }
+  const asking: ProgressMirror = { ...applyTaskUpdate(idle, { taskId: '2', metadata: { waiting: 'you', why: 'Review it?' } }, NOW), state: 'waiting' }
+  for (const s of Object.values(STRINGS)) {
+    const lineOf = (mirror: ProgressMirror) => { const current = buildView([], [], mirror, NOW, 0, {}, s).current; return [current?.status, current?.tone] }
+    expect(lineOf(idle)).toEqual([words[s.lang], 'quiet'])
+    expect(lineOf(asking)).toEqual([s.waitsOnYou(asking.tasks[1]?.subject ?? ''), 'warn'])
+  }
+})
+
 test('Windows line endings survive a rewrite, and the parser reads the block back', () => {
   const crlf = '# 專案進度\r\n\r\n## 求職\r\n- [ ] 投遞\r\n'
   const out = upsertAutoBlock(crlf, sampleMirror())

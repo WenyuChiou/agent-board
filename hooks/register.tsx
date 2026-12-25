@@ -1689,7 +1689,7 @@ const openRunningBoard = async ($: EngineInterface, path: string, s: Strings, is
   const sshConnection = await $.env.get('SSH_CONNECTION')
   const isRemote = Boolean(sshConnection) || Boolean(await $.env.get('SSH_TTY'))
   // Over SSH the bare link opens the person's own loopback, so the line that forwards the port goes with it (#2154).
-  if (isRemote) return shown(s.serveSshHint(pagePortOf(url), sshTargetOf({ SSH_CONNECTION: sshConnection, HOSTNAME: await $.env.get('HOSTNAME') }), url))
+  if (isRemote) return shown(s.serveSshHint(pagePortOf(url), sshTargetOf({ SSH_CONNECTION: sshConnection, HOSTNAME: await $.env.get('HOSTNAME') }, s.serveSshYours), url))
   if (!isInteractive) return shown()
   // A page already open, as the board command reads it (openPageState).
   const { pageHeardAgo, pageAgo, wantsKeyedPage } = ping
