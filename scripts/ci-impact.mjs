@@ -26,6 +26,8 @@ export const groupForTest = path => {
   return null
 }
 
+const isDocument = path => /^(?:README(?:\.[\w-]+)?\.md|CHANGELOG\.md|LICENSE|CODE_OF_CONDUCT\.md|SECURITY\.md|greptile\.json|docs\/.*\.(?:md|svg|png|jpg|webp|gif))$/.test(path)
+const readmeTest = 'tests/e2e/l0-readme.test.mjs'
 const matrixTest = 'tests/messaging-matrix.test.mjs'
 const isMatrixDocument = path => /^(?:README(?:\.[\w-]+)?\.md|docs\/MESSAGING\.md|docs\/validation\/.+\.md)$/.test(path)
 const hasRecord = (root, path) => {
@@ -92,7 +94,7 @@ export const makePlan = (files, options = {}) => {
       known = true
     }
     if (known) continue
-    if (/^(?:README(?:\.[\w-]+)?\.md|CHANGELOG\.md|LICENSE|CODE_OF_CONDUCT\.md|SECURITY\.md|greptile\.json)$/.test(path) || /^(?:docs|changelog\.d)\/.*\.(?:md|svg|png|jpg|webp|gif)$/.test(path)) continue
+    if (isDocument(path) || /^changelog\.d\/.*\.(?:md|svg|png|jpg|webp|gif)$/.test(path)) continue
     full = true
     reasons.push({ group: 'full', path, reason: 'unclassified path' })
   }
@@ -458,8 +460,15 @@ export const buildPlan = async (files, { roots, forceFull = false, pairs }) => {
     plan.testFiles.board = [matrixTest]
   }
   if (!plan.full && files.length && files.every(path => /^README(?:\.[\w-]+)?\.md$/.test(path))) {
-    plan.testFiles.journeys = tests.journeys.filter(path => path === 'tests/e2e/l0-readme.test.mjs')
+    plan.testFiles.journeys = tests.journeys.filter(path => path === readmeTest)
     if (plan.checks.journeys && !plan.testFiles.journeys.length) throw new Error('README contract test is missing')
+  }
+  // A document that is removed or renamed breaks the README links to it (#1523), and nothing else here runs for one.
+  const removed = files.find(path => isDocument(path) && !existsSync(join(head, path)))
+  if (!plan.full && !plan.checks.journeys && removed !== undefined && tests.journeys.includes(readmeTest)) {
+    plan.checks.journeys = true
+    plan.testFiles.journeys = [readmeTest]
+    plan.reasons.push({ group: 'journeys', path: removed })
   }
   // Release fragments do not change which tests a test-only PR needs.
   const nonFragmentPaths = files.filter(path => !/^changelog\.d\/[^/]+\.md$/.test(path))
