@@ -917,6 +917,7 @@ export const ZH_CN: Strings = {
   serveStopped: '已停止看板网页。',
   serveNotStopped: '看板网页没有停止，可能正在发送回复。稍后再运行一次 stop。',
   serveNoneRunning: '这个文件没有正在运行的看板网页。',
+  serveSshYours: '你的服务器',
   serveSshHint: (port: number, host: string, url: string): string => `转发端口以打开网页：ssh -L ${port}:127.0.0.1:${port} ${host} 并打开 ${url}`,
   serveSshForwardKey: (port: number, host: string): string => `转发端口以打开网页：ssh -L ${port}:127.0.0.1:${port} ${host}，再按 o 获取一次性链接。`,
   serveBrowserNone: (url: string): string => `找不到浏览器。请在浏览器打开这个网址：${url}`,

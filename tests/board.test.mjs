@@ -8142,6 +8142,10 @@ test('over SSH inside an agent session, plain agent-board opens the page and say
       const other = otherOut.trim().split('\n')
       assert.ok(otherOpenUrl && other.at(-1) === otherOpenUrl, otherOut)
       assert.equal(other.at(-2), EN.serveSshHint(port, '-p 2222 203.0.113.9', otherOpenUrl), `${name}: the SSH port is named`)
+      // A cloud server that knows only its inner address: the person puts its name there (#1298).
+      const cloudRun = await runAgain({ SSH_CONNECTION: '203.0.113.5 50000 172.31.4.7 22' })
+      const cloudOpenUrl = board.openUrlOf(cloudRun, sshRead(EN.serveSshYours))
+      assert.equal(cloudRun.stdout.trim().split('\n').at(-2), EN.serveSshHint(port, EN.serveSshYours, cloudOpenUrl), `${name}: no inner address in the command`)
       // A page already open somewhere on the remote computer: the person here still needs the forward.
       await fetch(openUrl)
       const openRun = await runAgain({})
@@ -8436,16 +8440,33 @@ test('the SSH hint links to the page with its token', () => {
 
 test('the SSH forwarding command names a valid non-22 SSH port and the page port a URL leaves out (#1283)', () => {
   const at = port => ({ SSH_CONNECTION: `203.0.113.5 50000 203.0.113.9 ${port}`, HOSTNAME: 'board.example' })
-  assert.equal(sshTargetOf(at(22)), '203.0.113.9')
-  assert.equal(sshTargetOf(at(2222)), '-p 2222 203.0.113.9')
-  assert.equal(sshTargetOf(at(1)), '-p 1 203.0.113.9')
-  assert.equal(sshTargetOf(at(65535)), '-p 65535 203.0.113.9')
-  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad)), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
-  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }), 'board.example')
-  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }), 'host')
+  assert.equal(sshTargetOf(at(22), EN.serveSshYours), '203.0.113.9')
+  assert.equal(sshTargetOf(at(2222), EN.serveSshYours), '-p 2222 203.0.113.9')
+  assert.equal(sshTargetOf(at(1), EN.serveSshYours), '-p 1 203.0.113.9')
+  assert.equal(sshTargetOf(at(65535), EN.serveSshYours), '-p 65535 203.0.113.9')
+  for (const bad of ['0', '65536', '99999', '-1', 'x22', '']) assert.equal(sshTargetOf(at(bad), EN.serveSshYours), '203.0.113.9', `port ${JSON.stringify(bad)} is not passed to ssh -p`)
+  assert.equal(sshTargetOf({ SSH_CONNECTION: '203.0.113.5 50000', HOSTNAME: 'board.example' }, EN.serveSshYours), 'board.example')
+  assert.equal(sshTargetOf({ SSH_TTY: '/dev/pts/0' }, EN.serveSshYours), EN.serveSshYours, 'no address and no name')
   assert.equal(pagePortOf('http://127.0.0.1:43210/?t=synthetic'), 43210)
   assert.equal(pagePortOf('http://127.0.0.1:80/?t=synthetic'), 80, 'a URL drops :80, the command must not say 0')
   assert.equal(pagePortOf('http://127.0.0.1/?t=synthetic'), 80)
+})
+
+test('over SSH from outside, the forwarding command does not name a cloud server by an inner address that the person cannot reach (#1298)', () => {
+  const target = (client, server, port = 22) => sshTargetOf({ SSH_CONNECTION: `${client} 50000 ${server} ${port}`, HOSTNAME: 'ip-172-31-4-7' }, EN.serveSshYours)
+  for (const inner of ['10.0.0.5', '172.16.0.1', '172.31.4.7', '192.168.1.20', '100.64.0.1', '100.127.255.254', '169.254.10.1', '127.0.0.1', '::ffff:10.0.0.5', '::1', 'fc00::1', 'FD12:3456::7', 'fe80::1%eth0', 'febf::1']) {
+    assert.equal(target('203.0.113.5', inner), EN.serveSshYours, `${inner}, from outside`)
+    assert.equal(target('2001:db8::5', inner), EN.serveSshYours, `${inner}, from outside over IPv6`)
+    // On the same network, over a VPN or through another server of that network, the address may well work: it stays.
+    for (const client of ['192.168.1.4', '::ffff:192.168.1.4', 'fd12:3456::4']) assert.equal(target(client, inner), inner, `${inner}, from ${client}`)
+  }
+  // The last address before and the first one after each range.
+  for (const outer of ['203.0.113.9', '9.255.255.255', '11.0.0.0', '100.63.255.255', '100.128.0.0', '126.255.255.255', '128.0.0.0', '169.253.255.255', '169.255.0.0',
+    '172.15.255.255', '172.32.0.0', '192.167.255.255', '192.169.0.0', '2001:db8::9', 'fbff::1', 'fe00::1', 'fe7f::1', 'fec0::1']) assert.equal(target('203.0.113.5', outer), outer)
+  assert.equal(target('203.0.113.5', '10.0.0.5', 2222), `-p 2222 ${EN.serveSshYours}`, 'the SSH port is still named')
+  assert.equal(target('UNKNOWN', 'UNKNOWN', 65535), EN.serveSshYours, 'sshd does not know the address or the port')
+  // One word in every language: /progress takes one there (liveBoardNote), and Markdown keeps it as it is.
+  for (const words of [EN, ZH_TW, ZH_CN]) assert.match(words.serveSshYours, /^[^\s<>*_`]+$/)
 })
 
 test('an agent or a pipe running agent-board with no surface flag opens one page and prints one bare URL', async () => {
