@@ -14309,9 +14309,16 @@ test('a message an automatic receiver gave back stays queued with its text acros
   const dir = mkdtempSync(join(tmpdir(), 'board-idle-giveback-'))
   const args = ['--messages-dir', join(dir, 'messages'), '--idle-minutes', '0.01']
   const id = 'AB-2634-GIVEBACK'
+  // The board's idle check, the one timer of 600 ms (its limit here), does nothing until this file is there. So the board
+  // goes idle after the rounds below, however long they take (#2662).
+  const idleGo = join(dir, 'idle-go')
+  const holdIdle = `
+const every = global.setInterval
+global.setInterval = (check, ms, ...rest) => every(ms === 600 ? () => { if (fs.existsSync(${JSON.stringify(idleGo)})) check() } : check, ms, ...rest)
+`
   let board
   try {
-    board = await start(dir, '', args)
+    board = await start(dir, holdIdle, args)
     transportRow(dir, 'fixture', 'giveback-session')
     const receiver = (await board.call('/api/messages/register', { agent: 'fixture', session: 'giveback-session', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', unclaimed: true })).body
     assert.equal((await board.call('/api/messages/send', { id, target: receiver.id, turn: 'session', text: 'Check the build.' })).status, 200)
@@ -14320,7 +14327,10 @@ test('a message an automatic receiver gave back stays queued with its text acros
       const taken = (await board.call('/api/messages/poll', { connection: receiver.id, secret: receiver.secret, turn: 'session' })).body.messages
       assert.deepEqual(taken.map(one => one.id), [id], 'take ' + round)
       assert.equal((await board.call('/api/messages/receipt', { connection: receiver.id, secret: receiver.secret, id, nonce: taken[0].nonce, status: 'unsent' })).status, 200, 'give back ' + round)
+      // One slow round, over twice the idle limit: without the hold the board would be gone before the next one.
+      if (round === 1) await pause(1500)
     }
+    writeFileSync(idleGo, '')
     await board.exited
     board = await start(dir, '', args)
     const stored = JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === id)
