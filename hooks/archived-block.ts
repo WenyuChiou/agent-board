@@ -38,8 +38,11 @@ export const noteFor = (who: { agent?: string | undefined; session: string; resu
   ({ agent: (who.agent || 'claude').toLowerCase(), session: who.session, resume: who.resume ?? null, hash: sha256(JSON.stringify(body.map(plain))) })
 
 // What the session would write now, and what the board read off the disk: the same function with the same fields.
-export const mirrorNote = (mirror: ProgressMirror, s: Strings = ZH_TW): NoteKey =>
-  noteFor({ agent: mirror.agent, session: shortId(mirror.sessionId), resume: writtenResume(mirror) }, blockBody(mirror, s))
+// A completed Task list keeps its 'done' body here even while a follow-up turn writes state=working (#2548, #2667).
+export const mirrorNote = (mirror: ProgressMirror, s: Strings = ZH_TW): NoteKey => {
+  const isDoneList = mirror.tasks.length > 0 && mirror.tasks.every(task => task.status === 'completed') && (mirror.backgroundJobs ?? 0) === 0
+  return noteFor({ agent: mirror.agent, session: shortId(mirror.sessionId), resume: writtenResume(mirror) }, blockBody(isDoneList ? { ...mirror, state: 'done' } : mirror, s))
+}
 export const spanNote = (lines: readonly string[], span: Pick<BlockSpan, 'session' | 'agent' | 'resume' | 'start' | 'end'>): NoteKey =>
   noteFor(span, lines.slice(span.start + 1, span.end))
 

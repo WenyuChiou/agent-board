@@ -5349,6 +5349,7 @@ const finishedTask = async ($: Engine, on: On, at?: number, store: Record<string
   await start($, 'Synthetic request')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Write the report', description: '' })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(1000)
   return { world, clock, title: /^### (.+)$/m.exec(world.files.get(FILE) ?? '')?.[1] ?? '' }
 }
@@ -5486,6 +5487,7 @@ test('#2548: an archived task shows on the board again when its session writes i
   const { world, clock, title } = await finishedTask($, on)
   await archiveRow($, world, title)
   await clock.advance(2000)
+  await $.turn.start({ text: 'Reopen report', turnId: 't2' })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' })
 
   expect(world.files.get(FILE)).toContain('- [~] Write the report')

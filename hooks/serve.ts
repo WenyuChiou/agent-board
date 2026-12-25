@@ -128,7 +128,7 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
     if (held === undefined) bySession.set(id, [one])
     else held.push(one)
   }
-  // A Done row names its session in `doneOf`, not as a live row, and says `doneState: 'idle'` only when its block waits, is alive and
+  // A Done row names its session in `doneOf`, not as a live row, and says `doneState: 'idle'` only when its block waits (or for Claude, finished its Task list as state=done, #2667), is alive and
   // is the only block that names the session (#2504). So a session with live rows reads only them, as before, and a session with
   // none reads idle only when every Done row of it says so; any other Done row leaves it with no state.
   const doneIdle = new Map<string, boolean>()
@@ -1010,7 +1010,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     const found = doneRow === undefined || doneOf === undefined ? undefined : reachable(item.agent, doneOf, doneRow.target, targets)
     const route = found === undefined ? undefined : decisionFor(found)
     const receiptOf = isLan || item.isOwn ? {} : rowReceipt(item.agent, sessionId, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, item.at)
-    const doneSend = found !== undefined && route?.canSend === true ? {
+    const doneSend = found !== undefined && found.reason !== 'busy' && route?.canSend === true ? {
       send: found.scope === 'mailbox' ? 'mailbox' as const : 'connected' as const,
       session: found.session,
       where: '',
@@ -1424,7 +1424,7 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (!isLan && !connected && connections.some(one => one.scope !== 'mailbox' && one.agent === (agent || 'claude') && one.session === native)) return { type: 'refuse', note: s.messagesContested }
   if (request.type === 'message') {
     const question = item.type === 'ask' ? item.ask.text : item.row.question ?? ''
-    if (isLan || !connected || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
+    if (isLan || !connected || (item.type === 'row' && item.row.nativeSession === undefined && connected.reason === 'busy') || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
     return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
