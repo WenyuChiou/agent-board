@@ -256,7 +256,7 @@ const fitWords = (raw: string, width: number, isWide: boolean): string => {
 const MARK: Record<string, string> = { done: '✓', doing: '▸', todo: '○', waiting: '●', running: '◐', blocked: '!', cancelled: '–' }
 
 // A command to run stays on one line, so it can be copied.
-const NOTE_COMMAND = /agent-board doctor(?: --\w+)?/g
+const NOTE_COMMAND = /(?:npx @wenyuchiou\/)?agent-board doctor(?: --\w+)?/g
 // Recovery advice must stay readable even when it is longer than one terminal row.
 const wrapNote = (raw: string, width: number, isWide = false): string[] => {
   const columns = columnsOf(isWide)

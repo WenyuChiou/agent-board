@@ -411,8 +411,9 @@ const plainAge = (s: Strings, ms: number): string => {
   return minutes < 1 ? ago.now : minutes < 60 ? ago.minutes(minutes) : minutes < 1440 ? ago.hours(Math.floor(minutes / 60)) : ago.days(Math.floor(minutes / 1440))
 }
 // Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
-const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
-const fixStep = 'agent-board doctor --fix'
+// Every command a person is told to run starts with npx: README's Quick start installs no `agent-board` command (#2133).
+const setupStep = (agent: string): string => 'npx @wenyuchiou/agent-board ' + (agent === 'unknown' ? 'setup' : `${retiredAgents.includes(agent) ? 'remove' : 'setup'} --agent ${agent}`)
+const fixStep = 'npx @wenyuchiou/agent-board doctor --fix'
 type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard' | 'mailbox' | 'full'
 // What each code a hook writes to hook-errors.log means for the person. A test holds every code a hook can log to this
 // table, so a new code gets its own place; a code that is still missing reads as a failed report.

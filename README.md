@@ -116,6 +116,7 @@ Your history stays beside `progress.md`; [Update and uninstall](docs/GUIDE.md#up
 
 | You see | Try |
 |---|---|
+| Something is wrong and you do not know what | Run `npx @wenyuchiou/agent-board@next doctor`. It changes nothing; for each problem it finds it says what breaks and what to run next. |
 | An agent is not on the board | Start a new session of it; one that was already open is not connected. For Codex, preview `npx @wenyuchiou/agent-board --codex-trust --codex-bin "<path-to-codex>" --json` with Codex's full path, review it, then add `--apply` only if you approve. Codex CLI also offers `/hooks`. |
 | Nothing changed after installing | Run `npx @wenyuchiou/agent-board@next setup` again without `--apply` (from a checkout: `node scripts/setup-agent.mjs`). Read the conflicts and Next steps; edited files are left alone and listed there. |
 | If the board looks old | A session that was already open may still run the version it loaded: start a new session of that agent. To update, see [the guide](docs/GUIDE.md#update-and-uninstall). |
