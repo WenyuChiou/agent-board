@@ -25,8 +25,11 @@ const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
 const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
 const { enrollMailbox } = await import('../hooks/hook-messages.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
+const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { buildView } = await import('../hooks/view.ts')
+const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { startServer } = await import('../scripts/board-serve.ts')
 
 const NOW = Date.parse('2026-10-20T12:00:00Z')
 const MIN = 60_000
@@ -933,4 +936,244 @@ test('a sole idle Done row of a Claude session that no live route reaches offers
   assert.equal(card.canSend, undefined)
   const action = serveAction(boardItems(view, [], true, false, true), { key: card.key, type: 'message', text: 'Next: use green', session, asked: '', fp: card.fp, connection: '', turn: '' }, EN, false, [], true)
   assert.equal(action.type, 'refuse')
+})
+
+test('a Done row of an idle Claude session whose Task list completed (state=done) offers Send under the same guards as waiting (#2667)', async () => {
+  const session = 'c2667001'
+  const source = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Task list complete', steps: doneSteps })
+  const connection = liveConnection(session)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(doneRowOf(view, 'Task list complete')?.doneState, 'idle')
+  assert.equal(sessionState(view, 'claude', session), 'idle')
+  const card = doneCardOf(model, 'Task list complete')
+  assert.equal(card.send, 'connected')
+  assert.equal(card.canSend, true)
+  assert.equal(card.canConfirm, undefined)
+  assert.ok(card.lineText)
+  assert.equal(typedOn(view, card, connection, session).type, 'message')
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
+  assert.ok(dom.node('board').readText.includes(card.lineText), 'the route line is on the page')
+
+  // No live connection.
+  const unreached = doneViewOf(source, [])
+  const unreachedCard = doneCardOf(unreached.model, 'Task list complete')
+  assert.equal(unreachedCard.send, undefined)
+  assert.equal(unreachedCard.canSend, undefined)
+  assert.equal(serveAction(boardItems(unreached.view, [], true, false, true), { key: unreachedCard.key, type: 'message', text: 'Next: use green', session, asked: '', fp: unreachedCard.fp, connection: '', turn: '' }, EN, false, [], true).type, 'refuse')
+
+  // Stale state=done block.
+  const stale = block({ agent: 'claude', session: 'c2667002', state: 'done', ageMin: STALE_MS / MIN + 5, title: 'Stale done', steps: doneSteps })
+  const staleConn = liveConnection('c2667002')
+  const staleResult = doneViewOf(stale, [staleConn])
+  assert.equal(doneRowOf(staleResult.view, 'Stale done')?.doneState, undefined)
+  assert.equal(sessionState(staleResult.view, 'claude', 'c2667002'), undefined)
+  const staleCard = doneCardOf(staleResult.model, 'Stale done')
+  assert.equal(staleCard.send, undefined)
+  assert.notEqual(typedOn(staleResult.view, staleCard, staleConn, 'c2667002').type, 'message')
+
+  // Process-gone state=done block.
+  const extraAttrs = `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}`
+  const gone = block({ agent: 'claude', session: 'c2667003', state: 'done', ageMin: 2, title: 'Gone done', steps: doneSteps, extraAttrs })
+  const goneConn = liveConnection('c2667003')
+  const goneResult = doneViewOf(gone, [goneConn], { gone: new Set([blockKey(parseProgress(gone)[0].tasks[0].auto)]) })
+  assert.equal(doneRowOf(goneResult.view, 'Gone done')?.doneState, undefined)
+  assert.equal(sessionState(goneResult.view, 'claude', 'c2667003'), undefined)
+  const goneCard = doneCardOf(goneResult.model, 'Gone done')
+  assert.equal(goneCard.send, undefined)
+  assert.notEqual(typedOn(goneResult.view, goneCard, goneConn, 'c2667003').type, 'message')
+
+  // Network page never gets Send.
+  const lanModel = serveModel(view, [], EN, new Set(), true, { connections: [connection], messages: [] }, false, GROUP)
+  const lanCard = doneCardOf(lanModel, 'Task list complete')
+  assert.equal(lanCard.send, undefined)
+  assert.equal(lanCard.canSend, undefined)
+
+  // Shared session with a working block.
+  const shared = block({ agent: 'claude', session: 'c2667004', state: 'done', ageMin: 2, title: 'Done twin', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c2667004', state: 'working', ageMin: 1, title: 'Live twin', steps: ['- [x] Read', '- [ ] Write'] })
+  const sharedResult = doneViewOf(shared, [liveConnection('c2667004')])
+  assert.equal(doneRowOf(sharedResult.view, 'Done twin')?.doneState, undefined)
+  assert.equal(doneCardOf(sharedResult.model, 'Done twin').send, undefined)
+
+  // Short-id match alongside a full-id state=done block.
+  const full = 'c2667005-0000-4000-8000-000000000005'
+  const shortMatch = block({ agent: 'claude', session: full, state: 'done', ageMin: 2, title: 'Full done', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c2667005', state: 'working', ageMin: 1, title: 'Short working', steps: ['- [x] Read', '- [ ] Write'] })
+  const shortMatchResult = doneViewOf(shortMatch, [liveConnection(full)])
+  assert.equal(doneRowOf(shortMatchResult.view, 'Full done')?.doneState, undefined)
+  assert.equal(doneCardOf(shortMatchResult.model, 'Full done').send, undefined)
+
+  // Non-Claude state=done row still offers no Send and reads no idle state.
+  const codexResume = '00000000-0000-0000-0000-000000000009'
+  const codexDone = block({ agent: 'codex', session: '00000000', state: 'done', ageMin: 2, resume: codexResume, dir: '/work/demo', title: 'Codex done', steps: doneSteps })
+  const codexConn = { id: 'x-done-2667', agent: 'codex', session: codexResume, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session', expires: NOW + 120_000 }
+  const codexResult = doneViewOf(codexDone, [codexConn])
+  assert.equal(doneRowOf(codexResult.view, 'Codex done')?.doneState, undefined)
+  assert.equal(sessionState(codexResult.view, 'codex', codexResume), undefined)
+  assert.equal(doneCardOf(codexResult.model, 'Codex done').send, undefined)
+})
+
+test('an idle Codex Done row reads idle, and takes a peer message, when another Codex session shares its eight-character prefix (#2668)', () => {
+  const first = '00000000-0000-0000-0000-000000000001'
+  const second = '00000000-0000-0000-0000-000000000002'
+  const source = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, resume: first, dir: '/work/demo', title: 'Codex finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, resume: second, dir: '/work/other', title: 'Codex working', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  let activeView = doneViewOf(source, []).view
+  assert.equal(sessionState(activeView, 'codex', first), 'idle')
+  assert.equal(sessionState(activeView, 'codex', second), 'working')
+
+  const dir = mkdtempSync(join(tmpdir(), 'board-2668-'))
+  const messaging = createMessaging(dir, false, { stateOfSession: (agent, one) => sessionState(activeView, agent, one), routes: RECEIVER_ROUTES })
+  try {
+    messaging.act('register', { agent: 'codex', session: first, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session' }, NOW)
+    messaging.act('register', { agent: 'codex', session: second, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session' }, NOW)
+
+    const queued = messaging.act('peer-send', { agent: 'codex', session: first, text: 'Next check', id: 'AB-2668-OK', from: 'claude:c2668001', crossProject: true }, NOW)
+    assert.equal(queued.status, 'queued')
+
+    assert.throws(
+      () => messaging.act('peer-send', { agent: 'codex', session: second, text: 'Busy check', id: 'AB-2668-BUSY', from: 'claude:c2668001', crossProject: true }, NOW),
+      error => error.message === 'NO_RECORDED_ROUTE',
+    )
+
+    // A block naming the session only by the eight-character short id still makes the Done row ambiguous.
+    const ambiguousSource = source + block({ project: 'short', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, title: 'Short id only', steps: ['- [x] Read', '- [ ] Count'] })
+    activeView = doneViewOf(ambiguousSource, []).view
+    assert.equal(sessionState(activeView, 'codex', first), undefined)
+    assert.throws(
+      () => messaging.act('peer-send', { agent: 'codex', session: first, text: 'Ambiguous check', id: 'AB-2668-SHORT', from: 'claude:c2668001', crossProject: true }, NOW),
+      error => error.message === 'NO_RECORDED_ROUTE' && error.decision?.reason === 'STATE_UNKNOWN',
+    )
+
+    // Two Done blocks sharing the exact same full resume id remain ambiguous.
+    const twinSource = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, resume: first, dir: '/work/demo', title: 'Twin one', steps: doneSteps })
+      + block({ project: 'twin', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, resume: first, dir: '/work/demo', title: 'Twin two', steps: doneSteps })
+    activeView = doneViewOf(twinSource, []).view
+    assert.equal(sessionState(activeView, 'codex', first), undefined)
+    assert.throws(
+      () => messaging.act('peer-send', { agent: 'codex', session: first, text: 'Twin check', id: 'AB-2668-TWIN', from: 'claude:c2668001', crossProject: true }, NOW),
+      error => error.message === 'NO_RECORDED_ROUTE' && error.decision?.reason === 'STATE_UNKNOWN',
+    )
+  } finally {
+    messaging.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('pressing Send on an eligible Done row through the page server delivers to the live connection and refuses an ineligible Done row (#2669)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-2669-'))
+  const messages = mkdtempSync(join(dir, 'messages-'))
+  const nowBlock = (options) => {
+    const stamp = new Date(Date.now() - 2 * MIN).toISOString()
+    return block(options).replace(/updated=[^\s]+/, `updated=${stamp}`)
+  }
+  const source = nowBlock({ agent: 'claude', session: 'c2669001', state: 'done', title: 'Task list done', steps: doneSteps })
+    + nowBlock({ project: 'unreached', agent: 'claude', session: 'c2669002', state: 'done', title: 'No live connection', steps: doneSteps })
+    + nowBlock({ project: 'busy', agent: 'claude', session: 'c2669003', state: 'done', title: 'Shared with live work', steps: doneSteps })
+    + nowBlock({ project: 'busy-live', agent: 'claude', session: 'c2669003', state: 'working', title: 'Still working', steps: ['- [x] Read', '- [ ] Write'] })
+  let stopped
+  const isStopped = new Promise(ok => { stopped = ok })
+  const address = await new Promise((resolve, reject) => startServer({
+    port: 0,
+    messagesDirectory: messages,
+    routes: RECEIVER_ROUTES,
+    s: EN,
+    ping: {},
+    addressFile: join(messages, 'address.json'),
+    view: () => buildView(parseProgress(source), [], null, Date.now(), 0, {}, EN),
+    pending: () => [],
+    act: () => '',
+    tidy: () => '',
+    clean: () => '',
+    sweep: () => {},
+    sweepMs: 60_000,
+    paste: () => ({ isAdded: false, note: '' }),
+    failure: () => null,
+    idleMs: 0,
+    open: async () => true,
+    journal: () => undefined,
+    onReady: url => { resolve(url); return true },
+    onListenError: reject,
+    onStop: () => stopped(),
+  }))
+  const url = new URL(address)
+  const call = async (path, body) => {
+    const response = await fetch(new URL(path, url.origin), {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        'x-board-token': url.searchParams.get('t'),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    return { status: response.status, body: await response.json() }
+  }
+  try {
+    const reg1 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669001', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    const reg3 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669003', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+
+    const board = (await call('/api/board?shelves=all')).body
+    const eligible = board.model.finished.find(card => card.title === 'Task list done')
+    const unconnected = board.model.finished.find(card => card.title === 'No live connection')
+    const shared = board.model.finished.find(card => card.title === 'Shared with live work')
+    assert.ok(eligible && unconnected && shared)
+    assert.equal(eligible.canConfirm, undefined, 'state=done is omitted from default baseItems')
+    assert.equal(eligible.send, 'connected')
+    assert.equal(eligible.canSend, true)
+    assert.equal(unconnected.send, undefined)
+    assert.equal(shared.send, undefined)
+
+    const sent = await call('/api/act', {
+      key: eligible.key,
+      type: 'message',
+      id: 'AB-2669-SEND',
+      text: 'Run the smoke check',
+      session: eligible.session,
+      asked: '',
+      fp: eligible.fp,
+      connection: eligible.delivery.id,
+      turn: eligible.delivery.turn,
+    })
+    assert.equal(sent.status, 200)
+
+    const polled = await call('/api/messages/poll', { connection: reg1.id, secret: reg1.secret, turn: 'session', receive: true })
+    assert.equal(polled.status, 200)
+    assert.equal(polled.body.messages.length, 1)
+    assert.equal(polled.body.messages[0].id, 'AB-2669-SEND')
+    assert.equal(polled.body.messages[0].text, 'Run the smoke check')
+
+    const refusedUnconnected = await call('/api/act', {
+      key: unconnected.key,
+      type: 'message',
+      id: 'AB-2669-NO-CONN',
+      text: 'Should be refused',
+      session: 'c2669002',
+      asked: '',
+      fp: unconnected.fp,
+      connection: '',
+      turn: '',
+    })
+    assert.equal(refusedUnconnected.status, 409)
+
+    const refusedShared = await call('/api/act', {
+      key: shared.key,
+      type: 'message',
+      id: 'AB-2669-SHARED',
+      text: 'Should also be refused',
+      session: 'c2669003',
+      asked: '',
+      fp: shared.fp,
+      connection: reg3.id,
+      turn: 'session',
+    })
+    assert.equal(refusedShared.status, 409)
+
+    const after = (await call('/api/board')).body
+    assert.deepEqual(after.messaging.messages.map(one => one.id), ['AB-2669-SEND'])
+  } finally {
+    const { status } = await call('/api/close', {}).catch(() => ({ status: 0 }))
+    if (status === 200) await isStopped
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
 })
