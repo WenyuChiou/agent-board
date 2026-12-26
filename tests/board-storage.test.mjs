@@ -793,7 +793,7 @@ fs.openSync = (file, ...rest) => { if (file === ${JSON.stringify(name)} && rest[
     writeFileSync(paths.board, `${HAND}${ZEROS}`)
     unread(session, title)
     assert.deepEqual([times(`### ${title}`), readFileSync(`${name}-2`, 'utf8')], [1, kept])
-    for (const file of [name, `${name}-2`]) renameSync(file, `${file}-first`)
+    for (const file of [name, `${name}-2`]) renameSync(file, `${file}-${session}`)
   }
 }))
 
