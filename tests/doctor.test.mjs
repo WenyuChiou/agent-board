@@ -787,6 +787,25 @@ test('a report that meets a just-ended program\'s lock says to wait, and doctor 
   assert.equal(readFileSync(f.lock, 'utf8'), record)
 })
 
+// The same lock met by --fix (#2360): it is not old enough to move, so the run repairs nothing, says so by name, and still exits 1.
+test('--fix leaves the young lock of a program that is gone, and reports it as not repaired (#2360)', t => {
+  const f = fixture(t)
+  const record = owner(DEAD_PID)
+  writeFileSync(f.lock, record)
+  const before = snapshot(f.home)
+  const result = fixJson(f.doctor('--fix', '--json'), 1)
+  const lock = result.checks.filter(check => check.check === 'lock')
+  assert.deepEqual(lock.map(check => [check.status, check.code, check.owner]), [['finding', 'LOCK_OWNER_GONE', 'dead']])
+  assert.ok(lock[0].ageMs < 30_000, `lock age ${lock[0].ageMs} ms`)
+  assert.deepEqual(result.repairs.planned, [])
+  assert.deepEqual(result.repairs.results, [])
+  assert.deepEqual(result.repairs.notRepaired.map(item => item.code), ['LOCK_OWNER_GONE'])
+  assert.equal(result.probe.status, 'notRun')
+  assert.deepEqual(readFileSync(f.lock), Buffer.from(record))
+  assert.deepEqual(asides(f.lock), [])
+  assert.deepEqual(snapshot(f.home), before)
+})
+
 // #2543: a lock whose owner line was only half written (its writer stopped between creating the file and filling it in) is refused
 // by every save for 30 seconds, as a just-ended program's lock is. Doctor said OK Shared lock (owner unreadable) meanwhile.
 test('doctor does not call a half-written lock OK while saves are refused, and the step it names clears it (#2543)', async t => {
@@ -1835,6 +1854,56 @@ const plainDoctor = async (files, setup, extra = {}, lang = 'en') => {
   return doctorOutput(checks, words, false, now)
 }
 const minutesAgo = minutes => new Date(Date.now() - minutes * 60_000).toISOString()
+
+// Each problem's own words and next step in plain output (#2397): --json keeps older words, so only this output shows them. Each
+// case is a board in that state, read by doctor itself; its whole line is held here in English and by its words in Chinese.
+test('plain doctor names the problem and the step that ends it for each of these states, in every language (#2397)', async () => {
+  const [{ EN }, { ZH_TW }, { ZH_CN }, { questionFilesLockPath }] = await loadSources('../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts', '../scripts/question-prune.ts')
+  const words = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }
+  const record = '{"files":{}}'
+  const block = `## synthetic\n<!-- auto session=${session} agent=claude state=working updated=${updated} origin=run -->\n### Synthetic task\n- [~] Synthetic step\n<!-- /auto session=${session} -->\n`
+  const fixStep = 'npx @wenyuchiou/agent-board doctor --fix'
+  const gone = { owner: () => 'dead' }
+  const states = [
+    { name: 'a page doctor cannot tell about', extra: { server: async () => ({ state: 'unknown' }) }, status: 2, label: 'versions', problem: p => p.unavailable, step: p => p.steps.recheck,
+      line: 'Versions: this check could not finish — A problem here would not be shown — Next: run npx @wenyuchiou/agent-board doctor again' },
+    { name: 'an agent whose files cannot be checked', files: { 'install-cursor.json': record }, setup: async () => { throw new Error('synthetic') }, status: 2, label: 'setup', problem: p => p.unavailable, step: p => p.steps.recheck,
+      line: 'Agent setup: this check could not finish — A problem here would not be shown — Next: run npx @wenyuchiou/agent-board doctor again' },
+    { name: 'Codex hooks not approved', files: { 'install-codex.json': record }, extra: { trust: async () => false }, label: 'setup', problem: p => p.untrusted('Codex'), step: p => p.steps.approveCodex,
+      line: "Agent setup: Codex has not approved the board's hooks — Hook approval may be missing — Next: approve the board's hooks in Codex with /hooks" },
+    { name: 'Hermes hooks not approved', files: { 'install-hermes.json': record }, setup: async () => ({ installed: true, hermesTrust: false }), label: 'setup', problem: p => p.untrusted('Hermes Agent'), step: p => p.steps.approveHermes,
+      line: "Agent setup: Hermes Agent has not approved the board's hooks — Hermes hook approval is missing — Next: approve the board's hooks in Hermes: npx @wenyuchiou/agent-board --agent hermes --hermes-trust" },
+    { name: 'a plugin that marks a desktop chat as a run', files: { 'installed_plugins.json': '{"plugins":{"agent-board@agent-board":[{"version":"0.25.0"}]}}', 'progress.md': block }, label: 'claude', problem: p => p.claudeRun(1), step: p => p.steps.updatePlugin,
+      line: 'Claude run markers: 1 Claude desktop record shows as background runs — A desktop Code tab can be hidden as a run — Next: update the plugin: claude plugin update agent-board@agent-board' },
+    { name: 'a ledger a crash cut short', files: { 'progress-questions.json': '{"version":1,' }, label: 'crash', problem: p => p.torn('<board>/progress-questions.json'), step: p => p.steps.restoreFile('<board>/progress-questions.json'),
+      line: 'Crash leftovers: <board>/progress-questions.json is damaged — The board may miss saved work — Next: restore <board>/progress-questions.json from a complete copy, then run npx @wenyuchiou/agent-board doctor' },
+    { name: 'a file a crash left full of zeros', files: { 'progress-answered.json': '\0\0' }, label: 'crash', problem: p => p.torn('<board>/progress-answered.json'), step: p => p.steps.restoreFile('<board>/progress-answered.json'),
+      line: 'Crash leftovers: <board>/progress-answered.json is damaged — The board may miss saved work — Next: restore <board>/progress-answered.json from a complete copy, then run npx @wenyuchiou/agent-board doctor' },
+    { name: 'old temporary files', files: { [`progress.md.${DEAD_PID}.aaa.board-tmp`]: 'synthetic', [`progress.md.${DEAD_PID}.bbb.board-tmp`]: 'synthetic' }, label: 'crash', problem: p => p.temps(2), step: () => fixStep,
+      line: `Crash leftovers: 2 temporary files left by an interrupted save — An interrupted write may have left unsaved work — Next: ${fixStep}` },
+    { name: "the shared lock's recovery gate", files: { 'progress.md.agent-board-lock.recover': owner(DEAD_PID) }, extra: gone, label: 'gate', problem: p => p.gate('shared'), step: () => fixStep,
+      line: `Recovery gate: a crashed recovery lock blocks automatic recovery — Automatic lock recovery is blocked — Next: ${fixStep}` },
+    { name: "the question files' recovery gate", files: { [`${basename(questionFilesLockPath('/synthetic/progress.md'))}.recover`]: owner(DEAD_PID) }, extra: gone, label: 'gate', problem: p => p.gate('questions'), step: () => fixStep,
+      line: `Recovery gate: a crashed recovery lock for the question files blocks their recovery — Saving questions and their copies may be blocked — Next: ${fixStep}` },
+    { name: 'an old settings lock', files: { 'progress-settings.json.agent-board.lock': `${DEAD_PID} 1` }, extra: gone, label: 'settings', problem: p => p.settingsLock, step: () => fixStep,
+      line: `Settings lock: an old lock blocks saving settings — Settings saves may be blocked — Next: ${fixStep}` },
+    { name: 'a saved address no page answers at', extra: { server: async () => ({ state: 'gone' }) }, label: 'versions', problem: p => p.address, step: p => p.steps.reopen,
+      line: 'Versions: the saved page address no longer works — The saved page address cannot be used — Next: run npx @wenyuchiou/agent-board to open the board again' },
+  ]
+  for (const { name, files = {}, setup = async () => ({ installed: true }), extra = {}, status = 1, label, problem, step, line } of states) {
+    const fs = { read: file => files[basename(file)] ?? null, mtime: file => files[basename(file)] === undefined ? null : Date.now() - 120_000,
+      list: dir => basename(dir) === 'synthetic' ? Object.keys(files) : [] }
+    for (const [lang, s] of Object.entries(words)) {
+      const { text, status: code } = await plainDoctor(files, setup, { fs, ...extra }, lang)
+      assert.equal(code, status, `${name}, ${lang}: ${text}`)
+      const said = text.split('\n').filter(one => one.startsWith(`${s.doctor.checks[label]}${lang === 'en' ? ':' : ''}`))
+      assert.equal(said.length, 1, `${name}, ${lang}: ${text}`)
+      const p = s.doctor.plain
+      assert.ok(said[0].includes(problem(p)) && said[0].endsWith(p.next(step(p))), `${name}, ${lang}: ${said[0]}`)
+      if (lang === 'en') assert.equal(said[0], line, name)
+    }
+  }
+})
 
 // Setup's own record that setup refuses stops setup, for every agent, until it is moved aside. Doctor names it and gives
 // setup's own step, as setup does, instead of saying its check could not finish and to run it again (#2594).
