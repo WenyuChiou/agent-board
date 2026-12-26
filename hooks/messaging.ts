@@ -418,6 +418,9 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
 const deliverySender = (message: Pick<Message, 'from' | 'framingNonce'>): string =>
   message.from === 'unverified' ? 'unverified' : message.framingNonce ? senderLabel(message.from) : agentOf(message.from)
 
+// Words that cannot close the quotation they stand in, in any of the three languages.
+const quotable = (words: string): string => words.replace(/「/g, '『').replace(/」/g, '』').replace(/["“”„‟＂]/g, "'")
+
 export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
   message.from === 'board'
     ? s.messagesDeliveryBoard
@@ -427,9 +430,12 @@ export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
   // A Codex thread has run one message twice (L2), so it is told what to do when it has answered already; a message
   // sent again says that in its own line.
   ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
+  // The question's words come from a file other programs can write, so they stay outside the markers, quoted: only what is
+  // between them is acted on. Before the ACK line, which stays next to the markers.
+  ...(message.question === undefined ? [] : [s.messagesDeliveryQuestion(quotable(message.question))]),
   message.from === 'board' ? s.messagesDeliveryAck(message.nonce) : s.messagesDeliveryAckAgent(message.nonce),
   `<<<AB-${message.framingNonce ?? message.nonce}`,
-  message.question === undefined ? message.text : `Question: ${message.question}\nAnswer: ${message.text}`,
+  message.text,
   `AB-${message.framingNonce ?? message.nonce}>>>`,
 ].join('\n')
 
@@ -459,7 +465,7 @@ const QUESTION_MAX = 300
 export const isQuestionWords = (value: unknown): value is string => typeof value === 'string' && value !== '' && value.length <= QUESTION_MAX * 2 && !/[\r\n\0]/.test(value)
 // A question's words for the frame: one line, cut when long, and none at all when they would read as the frame.
 const questionWords = (value: unknown): string | undefined => {
-  const { line } = clipLine(typeof value === 'string' ? value.replace(/[\0-\x1f\x7f-\x9f]/g, ' ') : '', QUESTION_MAX)
+  const { line } = clipLine(typeof value === 'string' ? value.replace(/[\0-\x1f\x7f-\x9f\u2028\u2029]/g, ' ') : '', QUESTION_MAX)
   return line === '' || readsAsFrame(line) ? undefined : line
 }
 export const isAnswersId = (value: unknown): value is string => typeof value === 'string' && value.length >= 1 && value.length <= 200 && !/[\r\n\0]/.test(value)

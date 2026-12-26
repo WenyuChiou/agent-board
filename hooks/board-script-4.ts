@@ -3574,6 +3574,8 @@ export const LINES = [
 "      if (![\"send\", \"dismiss\"].includes(action) && (!isClientToken || req.headers.origin !== undefined))",
 "        return json(res, 403, {});",
 "      try {",
+"        if (action === \"send\" && payload.question !== undefined)",
+"          throw new Error(\"UNKNOWN_FIELD\");",
 "        if (action === \"settle\") {",
 "          messaging.snapshot(Date.now(), o.reports?.(false), doneSettle(o.view()));",
 "          return json(res, 200, { ok: true });",

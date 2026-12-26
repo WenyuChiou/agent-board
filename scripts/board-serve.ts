@@ -1251,6 +1251,8 @@ export const startServer = (o: ServeOptions): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
+        // Only the board names the question an answer belongs to, from the card it drew (/api/act): a caller of this endpoint cannot.
+        if (action === 'send' && payload.question !== undefined) throw new Error('UNKNOWN_FIELD')
         // A read on this computer outside the page (the terminal board, --json) settles the answers a turn ended without
         // taking, with the board's own view and save, as the page's read does (#2431). The page on the network never gets here.
         if (action === 'settle') {
