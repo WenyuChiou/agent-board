@@ -12034,10 +12034,18 @@ test('OpenClaw progress_card derives omitted fields from steps and uses the host
 test('#2047 an OpenClaw turn that ends on a question shows that question, and nothing else of the reply reaches the board', () => fixture(async f => {
   assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
   // The installed plugin, with its report command wrapped by a recorder that logs every report the plugin
-  // sends (arguments and stdin) and then runs the real writer with the same input.
-  const installed = readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8')
-  const writer = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
-  assert.ok(writer, 'the report command in the installed plugin')
+  // sends (arguments and stdin) and then runs the real writer with the same input. A late report is queued or dropped on
+  // purpose. This test asks what a report says, not how fast it is, and the recorder starts one more process inside the
+  // plugin's two seconds: so its copies of the plugin and of the hook worker have a limit no computer reaches.
+  const patient = (text, limit, far) => {
+    assert.ok(text.includes(limit), limit)
+    return text.replaceAll(limit, far)
+  }
+  const installed = patient(patient(readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8'), 'Date.now() + 2000', 'Date.now() + 60000'), "Error('HOOK_TIMEOUT')), 2000)", "Error('HOOK_TIMEOUT')), 60000)")
+  const own = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
+  assert.ok(own, 'the report command in the installed plugin')
+  const patientWorker = join(f.root, 'agent-board-hook-without-limit.mjs'), writer = JSON.stringify(patientWorker)
+  writeFileSync(patientWorker, patient(readFileSync(JSON.parse(own), 'utf8'), '"openclaw":{"timeout":3000}', '"openclaw":{"timeout":61000}'))
   const sent = join(f.home, 'openclaw-reports.jsonl'), recorder = join(f.home, 'openclaw-recorder.mjs')
   writeFileSync(recorder, `import { appendFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -12049,7 +12057,7 @@ process.stderr.write(result.stderr ?? '')
 process.exit(result.status ?? 1)
 `)
   const wrapped = join(f.root, 'adapters', 'openclaw', 'agent-board-local-recorded.mjs')
-  writeFileSync(wrapped, installed.replace(`[${writer}`, `[${JSON.stringify(recorder)}`))
+  writeFileSync(wrapped, installed.replace(`[${own}`, `[${JSON.stringify(recorder)}`))
   const plugin = (await import(pathToFileURL(wrapped))).default
   const reports = () => existsSync(sent) ? readFileSync(sent, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
   const work = join(f.home, 'work')
@@ -12087,7 +12095,7 @@ process.exit(result.status ?? 1)
     for (const [index, text] of texts.entries()) await replies.handle({ stream: 'assistant', sessionId: id, runId: run, data: typeof text === 'string' ? { itemId: `${run}-item-${index}`, text, delta: text } : text })
     // While the run works, the assistant events send nothing and the card shows no question.
     assert.equal(reports().length, before, 'no report from an assistant event')
-    assert.equal(record(id).state, 'working')
+    assert.equal(record(id).state, 'working', `the start of ${run} reached its record\n${hookLog(f)}`)
     assert.equal(record(id).asked, undefined)
     await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase } })
     assert.equal(reports().length, before + 1, 'one report at the run end')

@@ -1,4 +1,5 @@
 import type { AskKind } from './ask'
+import { SETUP_COMMAND } from './board-version.ts'
 import type { Lang, Strings } from './i18n'
 
 // English strings for the pane. Same keys, same order as ZH_TW in i18n.ts.
@@ -858,7 +859,7 @@ export const EN: Strings = {
   boardAnswerIn: (agent: string): string => `Answer in ${agent} for a longer reply.`,
   boardAnswerInCopy: (agent: string, command: string): string => `Answer in ${agent} — c copies: ${command}`,
   boardAgentsHere: (names: string): string => `Agents on this board: ${names}.`,
-  boardNoAgents: 'No agent has reported to this board yet. Connect one with: npx @wenyuchiou/agent-board setup',
+  boardNoAgents: `No agent has reported to this board yet. Connect one with: ${SETUP_COMMAND}`,
   boardEmptyHow: 'When an agent starts working, its tasks show up here under its name, and anything it asks you goes to Waiting on you.',
   boardStatusLine: (needs: number, working: number): string => `${needs} need you · ${working} working`,
   boardQueuedCount: (n: number): string => `${n} sent`,
@@ -1374,9 +1375,9 @@ export const EN: Strings = {
   pgDoneWeek: (n: number): string => `${n} this week`,
   pgStartIn: (agent: string): string => `Start a new ${agent} session; its work shows here.`,
   pgConnectHere: 'Set up an AI on this computer; its work shows here.',
-  pgNoAgents: 'No AI found on this computer. Once you install one, connect it with npx @wenyuchiou/agent-board setup.',
-  pgStartAny: 'Start a new session in an agent you set up; its work shows here. Connect an agent with npx @wenyuchiou/agent-board setup.',
-  pgConnect: 'Connect an agent: npx @wenyuchiou/agent-board setup',
+  pgNoAgents: `No AI found on this computer. Once you install one, connect it with ${SETUP_COMMAND}.`,
+  pgStartAny: `Start a new session in an agent you set up; its work shows here. Connect an agent with ${SETUP_COMMAND}.`,
+  pgConnect: `Connect an agent: ${SETUP_COMMAND}`,
   pgConnected: 'connected',
   pgSearchPlaceholder: 'Project, AI or work',
   pgSearchLabel: 'Search by project, AI or work',
