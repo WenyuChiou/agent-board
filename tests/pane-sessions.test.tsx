@@ -3013,6 +3013,51 @@ test('two summaries that come after the end of their session do not open it agai
   expect(blockOf(world)).toContain('- [ ] Write the tests')
 })
 
+// A session without a Task list whose first turn left nothing open. The second turn's summary is still to come.
+const doneSoFar = async ($: Engine, on: On) => {
+  const session = await heldSaves($, on, () => false, { hasList: false })
+  const { world, clock, soon } = session
+  world.messages = BACKGROUND_MESSAGES
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  await clock.advance(10)
+  await session.letGo()
+  expect(session.mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests' }] })
+  expect(await soon($.turn.start({ text: 'Now the browser', turnId: 't2' }))).toBe(true)
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Opened the browser\nNEXT: Write the tests' : undefined
+  return session
+}
+
+test('a summary that starts only after the end of a session with nothing open is on the board, and does not open it (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests' }] })
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [x] Opened the browser')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a summary from before the end of a session does not end it once it goes on (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  expect(await soon($.turn.start({ text: 'Go on', turnId: 't3' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'working' })
+  expect(blockOf(world)).toContain('state=working')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
 test('a job whose end could not be saved is not left in a session without a list that ends (#2838)', async ($, on) => {
   const { mirror, soon, clock } = await heldSaves($, on, one => one.backgroundJobs === 0, { how: 'fail', hasList: false })
   await launchBackground($, 'job-1')
