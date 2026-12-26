@@ -252,13 +252,17 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
   const messages = mode === '--codex-report' ? '' : defaultMessagesDirectory(progress, home, process.env, process.platform)
   // A Codex Stop whose progress write was queued behind a busy lock (#2304) still sees this turn's `last_assistant_message`
   // in memory, so it settles `codex-acks` before the write deadline closes without claiming a new step-end message until
-  // the progress write lands (`report !== undefined || isDeliverOnly === true`). So does one whose write failed (#2465); the
-  // hook log keeps the first code of a failed run, which is the write's, so that run says nothing of the ACK.
+  // the progress write lands (`report !== undefined || isDeliverOnly === true`).
+  // One whose write failed settles only the claims its reply names (#2465). It may be a late Stop of an earlier turn, so it leaves
+  // every other claim as it is; it stops 300 ms before the hook's end, so the failure is still reported; and it says nothing
+  // here, since the hook log keeps the first code of a failed run.
   const say = (line: string): void => { if (isWriteFailed !== true) process.stderr.write(`${line}\n`) }
+  const ackDeadline = isWriteFailed === true ? hookDeadline - 300 : hookDeadline
+  const checkAckDeadline = (): void => { if (Date.now() >= ackDeadline) throw new Error('HOOK_TIMEOUT') }
   const codexAckFiles = mode !== '--codex-report' && agent === 'codex' && event === 'Stop'
     ? ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
     : []
-  if (codexAckFiles.length > 0 && Date.now() < hookDeadline) {
+  if (codexAckFiles.length > 0 && Date.now() < ackDeadline) {
     const claims = readAckClaims(codexAckFiles, readLocal)
     if (claims.length > 0) {
       const reply = raw.last_assistant_message
@@ -266,46 +270,43 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       const matched: AckClaim[] = claims
         .filter(claim => claim.matched === true || first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))
         .map(claim => ({ id: claim.id, nonce: claim.nonce, matched: true as const }))
+      const others = isWriteFailed === true ? claims.filter(claim => !matched.some(one => one.id === claim.id)) : []
+      const save = (left: AckClaim[]): boolean => saveAckClaims(codexAckFiles, [...others, ...left], atomic, checkAckDeadline)
       if (matched.length === 0) {
-        if (!saveAckClaims(codexAckFiles, [], atomic, checkDeadline)) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
+        if (others.length === 0 && !save([])) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
       } else {
         // Save matched claims before calling the store, so synchronous store contention past hookDeadline cannot drop the ACK.
-        const isAlreadySaved = claims.length === matched.length && claims.every(one => one.matched === true)
-        const isPreSaved = isAlreadySaved || saveAckClaims(codexAckFiles, matched, atomic, checkDeadline)
+        const isAlreadySaved = claims.length === matched.length + others.length && claims.filter(one => one.matched === true).length === matched.length
+        const isPreSaved = isAlreadySaved || save(matched)
         const kept: AckClaim[] = []
         let isAckFailed = false, isDeferred = false, ackError: string | null = null
-        if (hookDeadline - Date.now() < 300) {
-          kept.push(...matched)
-          isDeferred = true
-        } else {
-          for (const [index, claim] of matched.entries()) {
-            const ackBudget = hookDeadline - Date.now() - 100
-            if (ackBudget <= 0) {
-              kept.push(...matched.slice(index))
-              isDeferred = true
-              break
-            }
-            let ackBox: ReturnType<typeof hookMailbox> | undefined
-            try {
-              ackBox = hookMailbox(messages, ackBudget)
-              await ackBox.ack(agent, session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
-            } catch (error) {
-              kept.push(claim)
-              if (ackBox?.hasDeferred) isDeferred = true
-              else {
-                isAckFailed = true
-                ackError = ackBox?.error ?? (error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED')
-              }
+        for (const [index, claim] of matched.entries()) {
+          const left = ackDeadline - Date.now()
+          if (left < 300) {
+            kept.push(...matched.slice(index))
+            isDeferred = true
+            break
+          }
+          let ackBox: ReturnType<typeof hookMailbox> | undefined
+          try {
+            ackBox = hookMailbox(messages, left - 100)
+            await ackBox.ack(agent, session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
+          } catch (error) {
+            kept.push(claim)
+            if (ackBox?.hasDeferred) isDeferred = true
+            else {
+              isAckFailed = true
+              ackError = ackBox?.error ?? (error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED')
             }
           }
         }
         if (isAckFailed) say(s.localAgentMailboxFailed(ackError ?? 'MAILBOX_FAILED'))
         else if (isDeferred) say(s.localAgentMailboxDeferred)
         const isSaved = kept.length === 0
-          ? saveAckClaims(codexAckFiles, [], atomic, checkDeadline)
+          ? save([])
           : kept.length === matched.length
-            ? isPreSaved || saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)
-            : (Date.now() < hookDeadline && saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)) || isPreSaved
+            ? isPreSaved || save(kept)
+            : (Date.now() < ackDeadline && save(kept)) || isPreSaved
         if (!isSaved) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
       }
     }
