@@ -48,6 +48,7 @@ export const memoryConnect = (files: Map<string, string>, dirs: Set<string> | un
     real: (folder: string): string => folder,
     maybe: (file: string): string | null => { try { return read(file) } catch { return null } },
     previous: (file: string): string | undefined => { const text = read(file); return sha256(text) === state.owned[file] ? text : undefined },
+    replaceable: (file: string): string | undefined => { const text = read(file); return state.owned[file] !== undefined && (sha256(text) === state.owned[file] || /^\0+$/.test(text)) ? text : undefined },
     change,
     own: (file: string, text: string): void => { if (read(file) !== text) throw new Error('INSTALL_CHANGED'); state.owned[file] = sha256(text); save() },
     tidy: (file: string): boolean => {
