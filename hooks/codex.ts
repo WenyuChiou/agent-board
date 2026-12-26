@@ -157,7 +157,8 @@ export const givenOptions = (value: unknown): string[] | undefined =>
 
 // A later report keeps the same line as completion evidence, or reuses its slot
 // with a fresh revision when it asks again. `valueOptions` is only a list the agent itself gave:
-// nothing here reads choices out of the question's words.
+// nothing here reads choices out of the question's words. A new question needs room under a report's forty lines, and the
+// lines kept for questions the person has answered take none of it.
 export const questionSteps = (
   held: readonly string[],
   previousAsked: number | undefined,
@@ -169,6 +170,7 @@ export const questionSteps = (
   valueOptions?: unknown,
   previousOptions?: unknown,
   previousOwn?: boolean,
+  previousAnswered: readonly number[] = [],
 ): { steps: string[]; asked: number | undefined; askedRevision: string | undefined; askedOptions: string[] | undefined; isAskedOwn: true | undefined } => {
   const steps = [...held]
   let asked = previousAsked !== undefined && Number.isInteger(previousAsked) && previousAsked >= 0 && previousAsked < steps.length ? previousAsked : undefined
@@ -190,7 +192,7 @@ export const questionSteps = (
     askedRevision = nextRevision(askedRevision)
     askedOptions = givenOptions(valueOptions)
     isAskedOwn = undefined
-  } else if (question !== '' && (asked !== undefined || steps.length < 40)) {
+  } else if (question !== '' && (asked !== undefined || steps.length < 40 + previousAnswered.filter(index => index !== previousAsked).length)) {
     const nextOptions = givenOptions(valueOptions)
     // Hosts may deliver the same closing question again after Stop or an idle status.
     // A repeated question after a real reply is a new incarnation, even in the same words.
@@ -296,7 +298,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
       )
   const earlier = previous?.approval !== undefined && previous.approval < held.length ? previous.approval : undefined
   const approvalSteps = held.map((step, index) => event !== 'SessionStart' && index === earlier ? step.replace(/^- \[\?\] /, '- [x] ') : step)
-  const { steps, asked, askedRevision, askedOptions, isAskedOwn } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions, previous?.isAskedOwn)
+  const { steps, asked, askedRevision, askedOptions, isAskedOwn } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions, previous?.isAskedOwn, previous?.answered)
   // Cursor sends a Stop without text beside the reply of the same turn. Before that reply it only shows the question again.
   const isReplyDue = event === 'Stop' && !isWorkStop && previous?.agent === 'cursor'
   const end = isWorkStop && input.asks_nothing === true ? 'settled'
@@ -413,8 +415,9 @@ export const codexReport = (previous: CodexReport | null, session: string, input
     if (held === undefined || steps.some(step => cutLine(step.slice(6)).text === held.slice(6))) continue
     const isOpen = held.startsWith('- [?] ')
     if (!isOpen && title !== previous!.title) continue
-    // A done report holds no open line, and one that is no reply proves no answer: the line is left out.
-    if (isOpen && !isReply && input.state === 'done') continue
+    // A list that is no reply proves no answer: its line stays open while there is room for it among the forty steps. A done
+    // report holds no open line.
+    if (isOpen && !isReply && (input.state === 'done' || steps.length >= 40)) continue
     answered.push(steps.push(isOpen && !isReply ? held : closedStep(held)) - 1)
   }
   const isWaiting = previous?.replied !== undefined && isAwaitingEnd(steps, answered)

@@ -22128,13 +22128,14 @@ test('a full list of forty steps still takes a turn that ends on the reported qu
   status('working', typed)
   const plan = f.command(['--plan-event', '--agent', 'grok'], grokCall(id, Array.from({ length: 40 }, (_, i) => ({ content: `Part ${i + 1}`, priority: 'low', status: 'pending' }))))
   assert.equal(plan.status, 0, plan.stderr)
-  assert.equal(taskLines(f).length, 42)
+  // The list has no room for the reported question, so it goes with it, as on every list that leaves a step out.
+  assert.equal(taskLines(f).length, 41)
   status('waiting', ended(REPORTED))
-  assert.deepEqual(taskLines(f).slice(40), ['- [x] Which folder should I use?', `- [?] ${REPORTED}`])
+  assert.deepEqual(taskLines(f).slice(40), [`- [?] ${REPORTED}`])
   assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
   status('working', typed)
   status('waiting', ended('The guide is updated.'))
-  assert.equal(taskLines(f).length, 42)
+  assert.equal(taskLines(f).length, 41)
   assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
 }))
 
@@ -22320,4 +22321,45 @@ test('a prompt that shows its session is a run does not answer the reported ques
   assert.match(markerOf(f, execSession), / origin=run/)
   assert.equal(f.event('Stop', 'turn-2', { ...run, last_assistant_message: 'The guide is updated.' }).status, 0)
   assert.deepEqual(taskLines(f), [`- [?] ${REPORTED}`])
+}))
+
+test('a list of forty steps after the answer still takes a turn end that proves nothing (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'gemini', '--apply').status, 0)
+  const id = 'asked-gemini-session-1'
+  const hook = (state, event) => {
+    const sent = f.command(['--agent-status', '--agent', 'gemini', '--state', state, '--event', event], { session_id: id, hook_event_name: event })
+    assert.equal(sent.status, 0, `${event}: ${sent.stderr}`)
+  }
+  const report = (state, steps) => f.command(['--codex-report', '--agent', 'gemini', '--session', id], { title: 'Task', state, steps })
+  hook('working', 'BeforeAgent')
+  assert.equal(report('waiting', [`- [?] ${REPORTED}`]).status, 0)
+  hook('waiting', 'AfterAgent')
+  hook('working', 'BeforeAgent')
+  const todos = Array.from({ length: 40 }, (_, i) => ({ description: `Part ${i + 1}`, status: 'pending' }))
+  const plan = f.command(['--plan-event', '--agent', 'gemini'], { session_id: id, hook_event_name: 'AfterTool', tool_name: 'write_todos', tool_input: { todos }, tool_response: { llmContent: 'ok' } })
+  assert.equal(plan.status, 0, plan.stderr)
+  assert.equal(taskLines(f).length, 40)
+  hook('waiting', 'AfterAgent')
+  assert.equal(taskLines(f).length, 40)
+}))
+
+test('a turn that ends on a new question after a long list left the answered one out shows the new one (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 39 }, (_, i) => `- [~] Part ${i + 1}`)
+  askInReport(f, [...parts, `- [?] ${REPORTED}`])
+  endTurn(f, REPORTED, 'turn-1')
+  typeAnswer(f)
+  const plan = f.command(['--plan-event'], planCall(session, 'update_plan', parts.map(one => ({ step: one.slice(6), status: 'in_progress' }))))
+  assert.equal(plan.status, 0, plan.stderr)
+  endTurn(f, 'Which folder should I use?')
+  assert.equal(needsYou(f).includes('Which folder should I use?'), true)
+}))
+
+test('a turn that ends on a new question after a report of thirty-nine steps shows it (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 39 }, (_, i) => `- [~] Part ${i + 1}`)
+  askInReport(f)
+  typeAnswer(f)
+  reportOn(f, parts)
+  assert.deepEqual(taskLines(f).slice(39), [`- [x] ${REPORTED}`])
+  endTurn(f, 'Which folder should I use?')
+  assert.deepEqual(needsYou(f), ['Which folder should I use?'])
 }))

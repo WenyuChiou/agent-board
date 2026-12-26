@@ -1553,7 +1553,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
                   : placeholder
                 : step
             )
-        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn)
+        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn, previous?.answered)
         // This event's own proof of who started the session counts already for what it may answer (#2680).
         const known = previous === null ? null : { ...previous, origin: origin.origin }
         const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated))
