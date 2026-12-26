@@ -1738,6 +1738,57 @@ test("an update names the AIs whose files it changed on one line, in each langua
   }
 })
 
+test('an update of one AI also names the AI that uses the shared file it wrote (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  const older = sha256(readFileSync(olderSkill(f), 'utf8'))
+  const output = checked(await update(f, ['--agent', 'cursor']), 'setup --agent cursor --update')
+  assert.notEqual(sha256(readFileSync(sharedSkill(f), 'utf8')), older, 'the shared skill is new')
+  for (const agent of ['cursor', 'opencode']) assert.ok(Object.keys(readRecord(f, agent).files).some(file => resolve(file) === resolve(sharedSkill(f))), `${agent} uses the shared skill`)
+  assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor and OpenCode.\n")
+})
+
+test('an update whose approval fails still names the AI whose files it wrote (#2368)', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  // A Codex that answers the approval and does not keep it.
+  writeFileSync(mock.executable, readFileSync(mock.executable, 'utf8').replace('JSON.stringify({ trusted: true })', 'JSON.stringify({ trusted: false })'))
+  await apply(f, ['codex'])
+  olderScript(f)
+  const older = readFileSync(f.script, 'utf8')
+  const result = await update(f, ['--codex-bin', mock.executable], { input: 'y\n' })
+  assert.equal(result.status, 1, `${result.stdout}${result.stderr}`)
+  assert.notEqual(readFileSync(f.script, 'utf8'), older, 'the board script is new')
+  const lines = result.stdout.split('[y/N]')[1].trim().split('\n')
+  assert.equal(lines[0], "Updated the board's files for Codex.", result.stdout)
+  assert.match(lines[1], /: failed\. Run: /)
+  assert.doesNotMatch(result.stdout, /Agent Board updated to/)
+})
+
+test('an update that could not write the files of one AI names only the other (#2368)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  olderHook(f, 'cursor', '.cursor/hooks.json')
+  const preload = join(f.home, 'failing-write.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+for (const name of ['linkSync', 'renameSync']) {
+  const real = fs[name]
+  fs[name] = function (from, to, ...rest) {
+    if (/[\\\\/]\\.cursor[\\\\/]hooks\\.json$/.test(String(to))) throw new Error('disk full')
+    return real.call(this, from, to, ...rest)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, [], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.equal(result.status, 1, `${result.stdout}${result.stderr}`)
+  const lines = result.stdout.trim().split('\n')
+  assert.equal(lines[0], "Updated the board's files for OpenCode.", result.stdout)
+  assert.match(lines[1], /Cursor.*: failed\. Run: /)
+})
+
 test('an update that changed no AI\'s files prints no line naming AIs (#2317)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
