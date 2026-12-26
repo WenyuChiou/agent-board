@@ -229,6 +229,18 @@ Object.defineProperty(performance, 'now', { configurable: true, value: () => ${n
 `)
   return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
 }
+// The environment of a recovery pass whose own limit never comes: a slow runner can use up its 1.8 s before the pass has applied
+// its events, which then wait for the next pass, as they should (#2858). Both clocks the limit reads stand still, not one of the
+// two (#2653). For a board nothing else holds for long: a pass that finds the lock taken waits until it is free.
+const noPassLimit = f => {
+  const preload = join(f.home, 'no-pass-limit.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const at = Date.now(), now = performance.now()
+Date.now = () => at
+Object.defineProperty(performance, 'now', { configurable: true, value: () => now })
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
 const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
 
 const hookFailure = result => JSON.stringify({ status: result.status, signal: result.signal, error: result.error && { code: result.error.code, message: result.error.message }, termination: result.termination, stdout: result.stdout, stderr: result.stderr })
@@ -5080,7 +5092,7 @@ test('a late Codex worker queues an ISO event time and recovery preserves it', t
   assert.equal(queued.at, at)
   assert.equal(queued.now, now)
   assert.ok(Number.isFinite(Date.parse(queued.now)))
-  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
   const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
   const saved = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
   assert.equal(saved.turn, 'late-iso-turn')
@@ -5103,7 +5115,7 @@ test('recovery derives the original event time for legacy raw entries without no
     argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {},
     payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'legacy-raw-turn' },
   }))
-  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
   const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
   const saved = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
   assert.equal(saved.turn, 'legacy-raw-turn')
@@ -10230,7 +10242,7 @@ test('a future queued Codex prompt cannot move the clock past a real chat reply'
     at: original.appliedAt, now: new Date(future).toISOString(), isPrompt: false, isBoardPrompt: false,
     payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'future-display-turn' },
   }))
-  const recovered = f.command(['--recover-hooks'])
+  const recovered = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(recovered.status, 0, recovered.stderr)
   assert.deepEqual(JSON.parse(recovered.stdout), { recoveryVersion: 1, processed: 2, pending: 0 })
   assert.deepEqual(sessionRecord(f, session), original)
@@ -14101,7 +14113,7 @@ test('#2044 a Grok or Hermes event queued while the board was busy files under i
     assert.equal(raw.status, 0, raw.stderr)
   }
   assert.equal(pendingFiles(f).filter(name => name.endsWith('.raw.json')).length, 2)
-  const recovered = f.command(['--recover-hooks'])
+  const recovered = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(recovered.status, 0, recovered.stderr)
   assert.deepEqual(pendingFiles(f), [])
   const text = readFileSync(f.progress, 'utf8')
@@ -14837,7 +14849,7 @@ const r2622Record = (f, agent, id) => JSON.parse(readFileSync(join(f.root, 'sess
 const r2622Shape = record => ({ state: record.state, steps: record.steps, asked: record.asked, askedRevision: record.askedRevision, events: record.events })
 const r2622RawFiles = f => pendingFiles(f).filter(name => name.endsWith('.raw.json'))
 const r2622Drain = f => {
-  const result = f.command(['--recover-hooks'])
+  const result = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), [])
 }
@@ -15070,7 +15082,7 @@ test('a second board on the same data root still queues and applies while the fi
   assert.equal(viaWorker.status, 0, hookFailure(viaWorker))
   assert.deepEqual(r2622Counts(f), { [f.progress]: 300, [resolve(other)]: 2 })
   unlinkSync(locked.marker)
-  const drained = r2622Board(f, other, ['--recover-hooks'])
+  const drained = r2622Board(f, other, ['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(drained.status, 0, drained.stderr)
   assert.deepEqual(r2622Counts(f), { [f.progress]: 300 })
   assert.deepEqual(Object.fromEntries(pendingFiles(f).map(name => [name, readFileSync(join(f.root, 'pending', name), 'utf8')])), first, 'the first board\'s copies are untouched')
@@ -16281,6 +16293,17 @@ test('antigravity: setup-agent keeps the content and order of third-party hooks 
   assert.equal(readFileSync(config, 'utf8'), original)
 }))
 
+// An agy hook has three seconds. One that needs longer on a slow runner queues its event for the next hook, as it should (#2858): what
+// still waits is applied here, and the log may name such a hook, and a recovery helper that left the rest, but nothing else.
+const settleAgyHooks = (f, progress) => {
+  if (pendingFiles(f).length > 0) {
+    const pass = spawnSync(process.execPath, [join(dirname(progress), 'agent-board.mjs'), '--home', f.home, '--data-dir', f.root, '--progress-file', progress, '--recover-hooks'], { env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    assert.equal(pass.status, 0, hookFailure(pass))
+  }
+  assert.deepEqual(pendingFiles(f), [])
+  assert.deepEqual(hookLog(f).split(/\r?\n/).filter(line => line !== '' && !/ antigravity (?:REPORTER_QUEUED|HOOK_RECOVERY_NEEDED)$/.test(line)), [])
+}
+
 test('Antigravity reports its own waiting question with the command bound by native hooks', async () => {
   for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const connector of ['setup', 'connect']) await fixture(async f => {
     mkdirSync(join(f.home, '.gemini', 'antigravity-cli'), { recursive: true })
@@ -16322,6 +16345,7 @@ test('Antigravity reports its own waiting question with the command bound by nat
       assert.equal(result.status, 0, hookFailure(result))
       assert.deepEqual(JSON.parse(result.stdout), {})
     }
+    settleAgyHooks(f, progress)
     const text = readFileSync(progress, 'utf8')
     const own = text.match(new RegExp(`<!-- auto session=${block} [^\\n]*-->[\\s\\S]*?<!-- /auto session=${block} -->`))?.[0]
     assert.ok(own, text)
@@ -16330,7 +16354,6 @@ test('Antigravity reports its own waiting question with the command bound by nat
     for (const step of steps) assert.ok(own.includes(step), own)
     assert.ok(text.includes(foreign), 'another agent question must remain unchanged')
     assert.ok(!text.includes('PRIVATE_') && !text.includes('synthetic-foreign-session'))
-    assert.equal(hookLog(f), '')
   })
 })
 
@@ -16343,16 +16366,18 @@ test('antigravity: one synthetic agy turn reaches the board through the connecte
   for (const [event, [hook]] of Object.entries(hooks)) {
     const result = await fireCommand(f, hook.command, JSON.stringify({ conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' }))
     assert.equal(result.status, 0, `${event} ${hookFailure(result)}`)
-    if (event === 'SessionStart') assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
+    // A start hook that ran late answers nothing, and agy goes on without the board's words.
+    const isLate = / REPORTER_QUEUED\r?$/m.test(hookLog(f))
+    if (event === 'SessionStart' && !isLate) assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
     else assert.equal(result.stdout.trim(), '{}', event)
   }
+  settleAgyHooks(f, progress)
   const text = readFileSync(progress, 'utf8')
   const marker = text.split(/\r?\n/).find(line => line.includes('agent=antigravity'))
   assert.ok(marker, text)
   assert.match(marker, /state=waiting/)
   assert.match(marker, new RegExp(`resume=${conversationId}`))
   assert.ok(!text.includes('PRIVATE_'))
-  assert.equal(hookLog(f), '')
 }))
 
 test('antigravity: a payload the board refuses logs its reason and still answers Antigravity', async () => {
@@ -16416,7 +16441,7 @@ test('manual hook recovery drains a queued final Stop without waiting for stdin'
   assert.equal(source.payload.hook_event_name, 'Stop')
   unlinkSync(locked.marker)
   const isolated = ['--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes')]
-  const recovered = await nativeProcess(process.execPath, [f.script, ...isolated, '--recover-hooks'], f.env, '', callback => setTimeout(callback, 10000), stopNativeTree, { isInputOpen: true })
+  const recovered = await nativeProcess(process.execPath, [f.script, ...isolated, '--recover-hooks'], { ...f.env, ...noPassLimit(f) }, '', callback => setTimeout(callback, 10000), stopNativeTree, { isInputOpen: true })
   assert.equal(recovered.error, undefined, hookFailure(recovered))
   assert.equal(recovered.status, 0, hookFailure(recovered))
   assert.deepEqual(JSON.parse(recovered.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
@@ -16462,7 +16487,7 @@ test('manual hook recovery drops stale metadata and leaves other boards and mess
   const invoked = join(f.home, 'unexpected-model-send')
   const standIn = join(f.home, 'unexpected-model-send.cjs')
   f.save(standIn, `require('node:fs').writeFileSync(${JSON.stringify(invoked)}, 'invoked')\n`)
-  const result = f.command(['--recover-hooks', '--messages-dir', dirname(messages)], undefined, { AGENT_BOARD_CODEX: standIn })
+  const result = f.command(['--recover-hooks', '--messages-dir', dirname(messages)], undefined, { ...noPassLimit(f), AGENT_BOARD_CODEX: standIn })
   assert.equal(result.status, 0, result.stderr)
   // The result counts this selected board; a different board's queue remains below.
   assert.deepEqual(JSON.parse(result.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
@@ -16619,7 +16644,7 @@ const heldLockRecovery = async (f, slowStart) => {
     assert.equal(pendingFiles(f).length, 1)
     assert.equal(JSON.parse(readFileSync(recovery.record, 'utf8')).state, 'working')
     unlinkSync(locked.marker)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
     assert.deepEqual(pendingFiles(f), [])
@@ -16762,7 +16787,7 @@ test('automatic hook recovery keeps a young claim whose holder is alive, and a m
   // A pass that asks for the claim is told another holder has it.
   assert.equal(askRecoveryPass(f, { previous: 'a'.repeat(32), token: 'b'.repeat(32), created: Date.now() }).owned, false)
   assert.equal(readFileSync(recovery.lease, 'utf8'), claim)
-  const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+  const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
   assert.equal(manual.status, 0, manual.stderr)
   assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   assert.equal(readFileSync(recovery.lease, 'utf8'), claim, 'manual recovery does not take another live owner claim')
@@ -16861,7 +16886,7 @@ require('node:module').syncBuiltinESMExports()
     }
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED/)
     // Neither event was lost: a replay with a working helper applies both.
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 2, pending: 0 })
     assert.deepEqual(pendingFiles(f), [])
@@ -17366,7 +17391,7 @@ test('busy recovery passes wait longer before each retry, make at most three, an
     assert.equal(existsSync(recovery.lease), false)
     // Manual recovery stays possible.
     assert.equal(pendingFiles(f).length, 1)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   } finally { await stopRecoveryHelpers(probe) }
@@ -17399,7 +17424,7 @@ test('recovery passes that hold the board but replay nothing while an event is q
     assert.equal(existsSync(recovery.lease), false)
     assert.equal(pendingFiles(f).length, 1, 'the event stays queued')
     rmSync(locked.marker, { force: true })
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   } finally { await stopRecoveryHelpers(probe) }
@@ -17495,7 +17520,7 @@ test('a recovery job makes at most three passes, also when its third pass replay
     assert.equal(probe.starts().length, 1, 'its hook met the claim and started nothing')
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED\r?\n$/)
     assert.equal(existsSync(recovery.lease), false)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
     assert.ok(isRecoveryApplied(f, 'third-pass-late'))
