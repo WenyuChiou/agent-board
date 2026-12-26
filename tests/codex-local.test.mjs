@@ -22298,6 +22298,23 @@ test('a busy status that comes after the idle one leaves a repeated question ope
   assert.deepEqual(openQuestions(f), [REPORTED, REPORTED])
 }))
 
+test('an answer typed after a kept question was asked again closes it (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-session-5'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  status('working', { prompt_submitted: true })
+  assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  status('waiting', { last_assistant_message: 'Which branch should I use?' })
+  status('working', { prompt_submitted: true })
+  // The agent's own list holds neither question, and the turn ends on the reported one again.
+  assert.equal(f.command(['--plan-event', '--agent', 'opencode'], { session_id: id, tool_name: 'write_todos', tool_input: { todos: [{ description: 'Update the guide', status: 'in_progress' }] } }).status, 0)
+  status('waiting', { last_assistant_message: REPORTED })
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'The guide is updated.' })
+  assert.equal(taskLines(f).some(line => line.includes('[?]') && line.includes(REPORTED)), false, taskLines(f).join('\n'))
+}))
+
 test('a turn end whose reply the board did not read proves no answer (#2680)', () => fixture(f => {
   const agents = {
     gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],

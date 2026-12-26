@@ -1489,7 +1489,7 @@ export const LINES = [
 "        const state = isBoardPrompt && previous ? previous.state : status === \"working\" ? \"working\" : previous?.state === \"done\" && !(typeof payload.question === \"string\" && payload.question.trim() !== \"\") ? \"done\" : status;",
 "        const placeholder = localAgentLifecycleStep(state, s);",
 "        const held = !Array.isArray(previous?.steps) ? [placeholder] : previous.steps.map((step, index) => index === 0 && isLifecycleStep(step) ? state === \"done\" && /^- \\[[x\\-]\\]/.test(step) ? step : placeholder : step);",
-"        const isLateBusy = agent === \"opencode\" && status === \"working\" && payload.prompt_submitted !== true && previous?.isAskedOwn === false;",
+"        const isLateBusy = agent === \"opencode\" && status === \"working\" && !entry.isPrompt && previous?.isAskedOwn === false;",
 "        const question = questionSteps(held, previous?.asked, isLateBusy ? undefined : state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn, previous?.kept);",
 "        const known = previous === null ? null : { ...previous, origin: origin.origin };",
 "        const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated));",

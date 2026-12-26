@@ -1555,7 +1555,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             )
         // OpenCode's own busy status can come after a newer idle one (its lookup took longer), so it is no answer to a
         // reported question that the idle one had just joined (#2680). A typed message says that it is one.
-        const isLateBusy = agent === 'opencode' && status === 'working' && payload.prompt_submitted !== true && previous?.isAskedOwn === false
+        const isLateBusy = agent === 'opencode' && status === 'working' && !entry.isPrompt && previous?.isAskedOwn === false
         const question = questionSteps(held, previous?.asked, isLateBusy ? undefined : state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn, previous?.kept)
         // This event's own proof of who started the session counts already for what it may answer (#2680).
         const known = previous === null ? null : { ...previous, origin: origin.origin }
