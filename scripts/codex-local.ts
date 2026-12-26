@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { installCommand, installContext } from './setup-command.mjs'
+import { installCommand, installContext, stopCommand } from './setup-command.mjs'
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
@@ -2878,13 +2878,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     for (const file of before.keys()) if (!isAsPlanned(file)) throw new Error('INSTALL_CHANGED')
     const served = typeof loaded.progress === 'string' && loaded.progress !== '' ? loaded.progress : progress
     if (!await closePage(served)) {
-      const named = process.env.CLAUDE_PROGRESS_FILE
-      // The launcher finds a board in a data folder of the person's own only by --data-dir, and then reads no CLAUDE_PROGRESS_FILE.
-      const isOwnFolder = root !== join(homedir(), '.agent-board')
-      const isOther = isOwnFolder ? resolve(served) !== join(root, 'progress.md') : named !== undefined && named !== '' && resolve(named) !== resolve(served)
-      // quote refuses a path that a shell could read as something else; the command is then named without it.
-      const option = (name: string, value: string): string => /["`$%\r\n]/.test(value) ? '' : ` ${name} ${quote(value)}`
-      throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: `npx @wenyuchiou/agent-board stop${isOwnFolder ? option('--data-dir', root) : ''}${isOther ? option('--progress-file', served) : ''}` })
+      throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: stopCommand('npx @wenyuchiou/agent-board', root, served, quote) })
     }
   }
   withInstallLock(home, () => {

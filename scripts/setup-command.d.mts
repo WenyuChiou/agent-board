@@ -11,6 +11,7 @@ export type InstallStep = {
   apply?: boolean
   extra?: readonly string[]
 }
+export const stopCommand: (program: string, data: string, progress: string, quote: (word: string) => string) => string
 export const installContext: (args: readonly string[]) => Pick<InstallContext, 'flags'>
 export const installCommand: (
   context: InstallContext,

@@ -1203,17 +1203,23 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const place = ['--home', home, '--lang', 'en', '--data-dir', data]
       const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env })
       assert.equal(install.status, 0, install.stderr + install.stdout)
-      mkdirSync(dirname(recordOf(home, progress)), { recursive: true })
-      board = await pageStandIn(home, { file: recordOf(home, progress), path: progress, status: 409 })
-      const refused = await runNode(installer, [...place, '--remove', '--apply'], { cwd: home, env })
-      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
-      const said = (refused.stderr + refused.stdout).match(/`npx @wenyuchiou\/agent-board (stop --data-dir .+?)`/)
-      assert.ok(said, refused.stderr + refused.stdout)
-      // The words as a shell reads them, run through the package's own launcher.
-      const words = [...said[1].matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(one => one[1] ?? one[2] ?? one[3])
-      const asked = board.requests().length
-      await runNode(launcher, words, { cwd: home, env })
-      assert.ok(board.requests().length > asked, `the named command reaches this page: ${said[1]}`)
+      const record = recordOf(home, progress)
+      board = await pageStandIn(home, { file: record, path: progress, status: 409 })
+      const address = readFileSync(record, 'utf8')
+      const reaches = async (refused, command) => {
+        assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+        const said = (refused.stderr + refused.stdout).match(command)
+        assert.ok(said, refused.stderr + refused.stdout)
+        // The words as a shell reads them, run through the package's own launcher.
+        const words = [...said[1].matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(one => one[1] ?? one[2] ?? one[3])
+        const asked = board.requests().length
+        await runNode(launcher, words, { cwd: home, env })
+        assert.ok(board.requests().length > asked, `the named command reaches this page: ${said[1]}`)
+        // The stand-in answers only a close, so stop takes its record for an old one and removes it.
+        await writeRecord(record, address)
+      }
+      await reaches(await runNode(installer, [...place, '--remove', '--apply'], { cwd: home, env }), /`npx @wenyuchiou\/agent-board (stop --data-dir .+?)`/)
+      await reaches(await answered(installer, [...place, '--remove'], { cwd: home, env: { ...env, ...TTY }, input: 'y\n' }), /Stop it with npx @wenyuchiou\/agent-board (stop --data-dir .+?), then run remove again\./)
     } finally {
       board?.stop()
       rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
