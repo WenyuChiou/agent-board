@@ -2,7 +2,7 @@ import type { Strings } from './i18n'
 import { STRINGS } from './strings'
 import type { LocalAgent } from './local-agents'
 import { baseName, escapeOptionsJson, NO_OPTIONS, optionsOf, parseAttrs, parseProgress, QUESTION, RESUME, validOptions } from './parse'
-import { scanBlocks, sectionOfProject } from './blocks'
+import { scanBlocks, sectionOfProject, seenOf } from './blocks'
 import { cutLine } from './step-words'
 import { CONTROLS } from './redact'
 import type { BlockSpan } from './blocks'
@@ -474,12 +474,15 @@ export const blockHostOf = (text: string, owner: string, agent: string, session:
 // A record as this conversation's block tells it, for one the disk no longer holds: a computer that stops hard can leave a
 // file it had just replaced full of zeros, cut off or empty. Without it every later report and event of the conversation
 // failed for good. A fresh record in its place would put the hook's own line over the task's steps at the next event.
-// null when the conversation has no block of its own that can be read whole.
-export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, session: string): CodexReport | null => {
+// null when the conversation has no block of its own that can be read whole. 'unclear' when it has one that cannot be taken
+// over line for line: with a line in a code fence or a comment, or with more steps than a report may hold.
+export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, session: string): CodexReport | 'unclear' | null => {
   const lines = text.split(/\r?\n/)
   const found = localBlockSpans(lines, owner, agent, session)
   const span = found?.length === 1 ? found[0] : undefined
   if (span === undefined || !span.isClosed || !Number.isFinite(span.updated)) return null
+  const seen = seenOf(lines)
+  if (lines.slice(span.start, span.end).some((one, index) => one !== seen[span.start + index])) return 'unclear'
   const attrs = parseAttrs(lines[span.start] ?? '')
   const [heading = '', ...body] = lines.slice(span.start + 1, span.end)
   const report: CodexReport = {
@@ -508,7 +511,7 @@ export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, 
   // The check takes no finished task with an open line from an AI. An approval asked after it said `done` leaves the board's own
   // block just so, and that one is whole.
   const { state } = report
-  try { return { ...validateCodexReport({ ...report, state: state === 'done' ? 'working' : state }, session), state } } catch { return null }
+  try { return { ...validateCodexReport({ ...report, state: state === 'done' ? 'working' : state }, session), state } } catch { return 'unclear' }
 }
 export type AntigravityIdentity =
   | { kind: 'claim'; claim: AgentClaim }

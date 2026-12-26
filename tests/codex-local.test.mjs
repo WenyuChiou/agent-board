@@ -21824,6 +21824,34 @@ test('steps somebody wrote by hand stay when the record of their conversation ca
   assert.match(readFileSync(f.progress, 'utf8'), /\n- \[x\] First\n- \[ \] By hand\n- \[~\] Second\n/)
 }))
 
+test('a row that cannot be taken over line for line stays as it is after its record became unreadable, until the next report', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart(), event = eventLater(f, next)
+  const report = steps => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps }).status, 0)
+  const forty = Array.from({ length: 40 }, (_, index) => `- [ ] Step ${index + 1}`)
+  for (const [name, steps, change] of [
+    ['a step more than a report may hold', forty, text => text.replace('- [ ] Step 40', '- [ ] Step 40\n  * [ ] By hand')],
+    ['an example in a code fence', ['- [~] First'], text => text.replace(/(\n- \[\?\] [^\n]+)/, '$1\n```\n* [?] Example\n```')],
+    ['a step in a comment', ['- [~] First'], text => text.replace('- [~] First', '- [~] First\n<!--\n- [ ] Later\n-->')],
+  ]) {
+    assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
+    report(steps)
+    assert.equal(event('PermissionRequest', `${name} 1`, { tool_name: 'Bash', tool_input: { command: 'npm test' } }).status, 0, name)
+    const before = readFileSync(f.progress, 'utf8'), changed = change(before)
+    assert.notEqual(changed, before, name)
+    writeFileSync(f.progress, changed)
+    breakRecord(record, bytes => Buffer.alloc(bytes.length))
+    for (const hook of ['UserPromptSubmit', 'Stop']) {
+      assert.equal(event(hook, `${name} 2`).status, 1, `${name} ${hook}`)
+      assert.equal(readFileSync(f.progress, 'utf8'), changed, `${name} ${hook}`)
+    }
+    report(['- [~] Next'])
+    assert.equal(event('Stop', `${name} 2`).status, 0, name)
+    assert.match(readFileSync(f.progress, 'utf8'), /### Task\n- \[~\] Next\n/, name)
+  }
+}))
+
 test('a turn after the record of its conversation became unreadable leaves the board as a turn with the record does', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const next = secondsApart(), event = eventLater(f, next)

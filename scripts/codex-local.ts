@@ -1491,7 +1491,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // A rebuilt record knows the blocks of the boards it was rebuilt for. The first event for another board looks at the
       // block there once, and takes it when it is newer than what the record was made from.
       const isUnseen = kept?.rebuiltFor !== undefined && !kept.rebuiltFor.includes(board)
-      const block = isLost || isUnseen ? reportFromBlock(readLocal(progress) ?? '', owner, agent, session) : null
+      const found = isLost || isUnseen ? reportFromBlock(readLocal(progress) ?? '', owner, agent, session) : null
+      // An event leaves such a block as it stands, since a fresh row would take its place; the next report settles it.
+      if (found === 'unclear' && mode !== '--codex-report') throw new SyntaxError('unreadable session record')
+      const block = found === 'unclear' ? null : found
       const rebuilt = block !== null && Date.parse(block.updated) > (kept?.rebuiltFrom ?? 0) ? block : null
       const mark: Pick<Saved, 'rebuiltFor' | 'rebuiltFrom'> = !isLost && kept?.rebuiltFor === undefined ? {} : { rebuiltFor: [...new Set([...kept?.rebuiltFor ?? [], board])], rebuiltFrom: rebuilt === null ? kept?.rebuiltFrom ?? 0 : Date.parse(rebuilt.updated) }
       // The block says its time in whole seconds, and not what was last applied, here or on another board: what is not newer
