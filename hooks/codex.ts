@@ -184,9 +184,9 @@ export const questionSteps = (
   const question = state === 'waiting' && typeof value === 'string' ? cutLine(value.replace(/<!--|-->/g, ' ').replace(/\s+/g, ' ').trim()).text : ''
   // A model that already reported the question as its own [?] step keeps that one line, and the line an earlier question
   // used gives way to it: two lines of the same words would be two questions, and one answer closes only one (#2680).
-  // A new question needs room under a report's forty lines; the closed lines of answered questions take none of it.
+  // A new question needs room under a report's forty lines; the lines kept for answered questions take none of it.
   const isListed = steps.includes(`- [?] ${question}`)
-  const room = isListed ? 40 : 40 + previousAnswered.filter(index => index !== previousAsked && steps[index]?.startsWith('- [?] ') === false).length
+  const room = isListed ? 40 : 40 + previousAnswered.filter(index => index !== previousAsked).length
   const own = question === '' || asked === undefined || steps[asked] === `- [?] ${question}` ? -1 : steps.indexOf(`- [?] ${question}`)
   if (own >= 0) {
     steps[asked!] = closedStep(steps[asked!]!)

@@ -9358,7 +9358,7 @@ export const LINES = [
 "  }",
 "  const question = state === \"waiting\" && typeof value === \"string\" ? cutLine(value.replace(/<!--|-->/g, \" \").replace(/\\s+/g, \" \").trim()).text : \"\";",
 "  const isListed = steps.includes(`- [?] ${question}`);",
-"  const room = isListed ? 40 : 40 + previousAnswered.filter((index) => index !== previousAsked && steps[index]?.startsWith(\"- [?] \") === false).length;",
+"  const room = isListed ? 40 : 40 + previousAnswered.filter((index) => index !== previousAsked).length;",
 "  const own = question === \"\" || asked === undefined || steps[asked] === `- [?] ${question}` ? -1 : steps.indexOf(`- [?] ${question}`);",
 "  if (own >= 0) {",
 "    steps[asked] = closedStep(steps[asked]);",
