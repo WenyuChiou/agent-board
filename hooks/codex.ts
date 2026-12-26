@@ -492,7 +492,8 @@ export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, 
   }
   for (const one of body) {
     const last = report.steps.length - 1
-    if (/^- \[[ x~?>!\-]\] /.test(one)) report.steps.push(one)
+    // Also a step somebody wrote by hand, in any form the board reads; the check below gives it the reporter's own form.
+    if (/^[ \t]*[-*+]\s+\[[ xX~?>!-]\]\s/.test(one)) report.steps.push(one.replace(/^[ \t]+/, ''))
     else if (last < 0) {
       const context = Object.values(STRINGS).map(s => s.contextNote('')).find(start => one.startsWith(start))
       if (context !== undefined) report.context = one.slice(context.length)

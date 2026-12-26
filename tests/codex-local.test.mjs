@@ -21813,6 +21813,17 @@ test('a report is saved when the record of its conversation cannot be read', () 
   }
 }))
 
+test('steps somebody wrote by hand stay when the record of their conversation cannot be read', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart()
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [x] First', '- [~] Second'] }).status, 0)
+  writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('- [x] First', '- [X] First\n  * [ ] By hand'))
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  assert.equal(eventLater(f, next)('UserPromptSubmit', 'turn-2').status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /\n- \[x\] First\n- \[ \] By hand\n- \[~\] Second\n/)
+}))
+
 test('a turn after the record of its conversation became unreadable leaves the board as a turn with the record does', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const next = secondsApart(), event = eventLater(f, next)
@@ -22192,7 +22203,7 @@ test('of two boards with a block of the same second, the one a record was not re
   breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
   assert.equal(status('working').status, 0)
   for (const state of ['waiting', 'working']) {
-    status(state, '--progress-file', second)
+    assert.equal(status(state, '--progress-file', second).status, 1, state)
     assert.equal(readFileSync(second, 'utf8'), row, state)
   }
   report(['- [~] Third step'], ...next(), '--progress-file', second)
