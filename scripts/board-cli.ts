@@ -826,12 +826,15 @@ const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; dispos
 // A file that cannot be written stays queued and is named on stderr: the
 // record may no longer be in the ledger (a stale replay can drop it while its
 // capture is still pending), so dropping it here would lose the only remaining
-// evidence (#921 dot P1). The empty-copy cache is cleared so the next view
-// looks again instead of trusting the earlier empty decision.
+// evidence (#921 dot P1). It goes behind the others, so files that can never
+// be written do not use up every tick of those that can (#2642). The
+// empty-copy cache is cleared so the next view looks again instead of trusting
+// the earlier empty decision.
 const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let attempted = 0
   let landed = 0
   let hitLockBusy = false
+  const refused: [string, QuestionCapture][] = []
   const bounds = isBackground ? { waitMs: 0 } : {}
   // The queue is walked in place: a blocked tick reads its first entry and stops, so it never copies a queue of hundreds (#2625).
   for (const [key, capture] of pendingQuestionCaptures) {
@@ -850,10 +853,16 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
         hitLockBusy = true
         break
       }
+      refused.push([key, capture])
       continue
     }
     pendingQuestionCaptures.delete(key)
     landed += 1
+  }
+  // After the walk: an entry put back during it would be met again.
+  for (const [key, capture] of refused) {
+    pendingQuestionCaptures.delete(key)
+    pendingQuestionCaptures.set(key, capture)
   }
   if (landed > 0 || pendingQuestionCaptures.size === 0) questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
   if (pendingQuestionCaptures.size === 0) {

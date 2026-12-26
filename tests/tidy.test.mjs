@@ -913,6 +913,34 @@ test('one capture tick attempts exactly five in queue order and drops none (#262
   }
 })
 
+test('captures that can never be written do not keep the others from landing (#2642)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source7 = `# Progress\n\n## Synthetic\n${block('refuse01', 'codex', 'waiting', isoAgo(HOUR), `### Seven questions\n${Array.from({ length: 7 }, (_, i) => `- [?] Refused ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w = makeTempWorld('ab-capture-refused-')
+  try {
+    const worker = writeCliFlushWorker(w, source7)
+    runCliFlushScript(w, worker, questionFilesLockPath(w.path), `${HOLD_DELAYS}
+      runtime.view()
+      const keys = [...runtime.pendingQuestionCaptures.keys()]
+      assert.equal(keys.length, 7)
+      const isLanded = key => existsSync(captureFile(key))
+      const blocked = keys.slice(0, 5)
+      for (const key of blocked) mkdirSync(captureFile(key))
+      runtime.flushQuestionCaptures(5)
+      assert.deepEqual([...runtime.pendingQuestionCaptures.keys()], [...keys.slice(5), ...blocked], 'the refused ones wait behind the others, in order')
+      runtime.flushQuestionCaptures(5)
+      assert.ok(keys.slice(5).every(isLanded), 'the others landed on the next tick')
+      assert.deepEqual([...runtime.pendingQuestionCaptures.keys()].sort(), [...blocked].sort(), 'none of the refused ones is dropped')
+      for (const key of blocked) rmdirSync(captureFile(key))
+      runtime.flushQuestionCaptures(5)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.ok(keys.every(isLanded), 'the refused ones land once their files can be written')
+    `)
+  } finally {
+    w.cleanup()
+  }
+})
+
 test('the capture retry timer never keeps the process alive (#2625, guard)', async () => {
   const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
   const source6 = `# Progress\n\n## Synthetic\n${block('unref001', 'codex', 'waiting', isoAgo(HOUR), `### Six questions\n${Array.from({ length: 6 }, (_, i) => `- [?] Unref ask ${i + 1}, OK?`).join('\n')}`)}`
