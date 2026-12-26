@@ -12,7 +12,7 @@ const WORDS = 'the message text from the board'
 const PROMPT = `Agent Board message\nStart your reply with the line ACK ${NONCE}, then carry on.\n<<<AB-${NONCE}\n${WORDS}\nAB-${NONCE}>>>`
 const ADDRESS = `/home/me/.cache/agent-board/${addressFileName(addressKey(FILE) ?? '')}`
 
-const hub = (on: Parameters<Parameters<typeof test>[1]>[1], world: World, messages: unknown[] = [{ id: 'AB-1', nonce: NONCE, prompt: PROMPT }]) => {
+const hub = (on: Parameters<Parameters<typeof test>[1]>[1], world: World, messages: unknown[] = [{ id: 'AB-1', nonce: NONCE, prompt: PROMPT }], isSaved: (body: Record<string, unknown>) => boolean = () => true) => {
   world.files.set(ADDRESS, JSON.stringify({ pid: 1, port: 4100, url: 'http://127.0.0.1:4100/?t=token1', path: FILE, built: '' }))
   const sent: Array<{ action: string; body: Record<string, unknown>; token: unknown }> = []
   const queue: unknown[] = [...messages]
@@ -22,6 +22,7 @@ const hub = (on: Parameters<Parameters<typeof test>[1]>[1], world: World, messag
     const action = e.url.split('/').at(-1) ?? ''
     const body = JSON.parse(String(e.init?.body)) as Record<string, unknown>
     sent.push({ action, body, token: (e.init?.headers as Record<string, string> | undefined)?.['x-board-token'] })
+    if (action === 'receipt' && !isSaved(body)) return { value: { status: 503, ok: false, headers: {}, text: JSON.stringify({ error: 'MESSAGE_STORE_BUSY' }) } }
     const json = action === 'register' ? { id: 'c1', secret: 's1', leaseMs: 15000 }
       : action === 'poll' ? { messages: body.receive === true ? queue.splice(0, 1) : [], leaseMs: 15000 }
       : { ok: true }
@@ -852,4 +853,26 @@ test('a board message that reads the board keeps the reply the person typed (#88
   await $.turn.complete({ answer: 'Painted it blue.', durationMs: 1, isAborted: false, turnId: 't3', reason: 'answer' })
   await clock.advance(2100)
   expect(world.files.get(FILE) ?? '').not.toContain('- [?] Blue or green?')
+})
+
+test('a board message whose ACK the board could not save is acknowledged at the next poll (#2649)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  let lost = 1
+  const { sent, submitted } = hub(on, world, undefined, body => body.status !== 'acknowledged' || lost-- <= 0)
+  await start($, 'first task')
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(submitted.length).toBe(1)
+  await $.turn.start({ text: PROMPT, turnId: 'd1' })
+  await $.turn.complete({ answer: `ACK ${NONCE}\nDone.`, durationMs: 1, isAborted: false, turnId: 'd1', reason: 'answer' })
+  const statuses = () => sent.filter(one => one.action === 'receipt').map(one => one.body.status)
+  expect(statuses()).toEqual(['accepted', 'acknowledged'])
+  await clock.advance(2100)
+  expect(statuses()).toEqual(['accepted', 'acknowledged', 'acknowledged'])
+  await clock.advance(2100)
+  expect(statuses()).toHaveLength(3)
+  expect(sent.at(-1)?.body.receive).toBe(true)
+  expect(submitted.length).toBe(1)
 })
