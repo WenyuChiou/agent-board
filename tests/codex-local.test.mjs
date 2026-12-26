@@ -22368,6 +22368,23 @@ test('a turn that ends on a new question after a long list left the answered one
   assert.equal(needsYou(f).includes('Which folder should I use?'), true)
 }))
 
+test('a question that the turn asked again after a long list gives its line to the next one (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 40 }, (_, i) => `- [~] Part ${i + 1}`)
+  const plan = count => {
+    const sent = f.command(['--plan-event'], planCall(session, 'update_plan', parts.slice(0, count).map(one => ({ step: one.slice(6), status: 'in_progress' }))))
+    assert.equal(sent.status, 0, sent.stderr)
+  }
+  askInReport(f, [...parts.slice(0, 39), `- [?] ${REPORTED}`])
+  typeAnswer(f)
+  plan(39)
+  endTurn(f, REPORTED)
+  assert.deepEqual(needsYou(f), [REPORTED])
+  assert.equal(f.event('UserPromptSubmit', 'turn-3', { prompt: 'SYNTHETIC-ANSWER' }).status, 0)
+  plan(40)
+  endTurn(f, 'Which folder should I use?', 'turn-3')
+  assert.deepEqual(needsYou(f), ['Which folder should I use?'])
+}))
+
 test('a turn that ends on a new question after a report of thirty-nine steps shows it (#2680)', () => fixture(f => {
   const parts = Array.from({ length: 39 }, (_, i) => `- [~] Part ${i + 1}`)
   askInReport(f)
