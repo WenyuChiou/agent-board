@@ -1,4 +1,4 @@
-import { EN, FILE, SESSION, buildView, engineBeneath, expect, parseProgress, serveModel, start, test, type Engine, type On, type ProgressMirror, type World } from './pane-helpers'
+import { EN, FILE, LIVE_SCRIPT, SESSION, buildView, engineBeneath, expect, installedBoard, parseProgress, serveModel, start, test, TIDY, type Engine, type On, type ProgressMirror, type World } from './pane-helpers'
 import { boardText } from '../hooks/board'
 import { emptyQuestions, observeQuestions, parseQuestions, questionsJson } from '../hooks/questions'
 import { closeApproval, markApproval } from '../hooks/digest'
@@ -606,4 +606,242 @@ test('a restarted session retries a stored approval closure before a task refres
   const closed = parseQuestions(world.files.get(ledgerPath) ?? '')!
   expect(closed.records.some(record => record.isUnresolved)).toBe(false)
   expect(world.files.get(FILE) ?? '').not.toContain('Claude asks to run Bash')
+})
+
+// A conversation that ended its turn on a question, with a Task list or without one. `reads` holds what each read of the
+// board answered, and whether progress.md was the same before and after it.
+const READ = { tool: 'mcp__plugin_synthetic__agent-board', read: 'now' }
+const waitingOnColors = async ($: Engine, on: On, hasTasks: boolean) => {
+  const reads: Array<{ result: string; isError: boolean; isUntouched: boolean }> = []
+  const world: World = { ...worldOf(), hasTasks, jsonCalls: [], liveCalls: [], boardJson: { stdout: '{"schemaVersion":1,"counts":{},"needs":[]}' } }
+  world.files.set(LIVE_SCRIPT, installedBoard())
+  const clock = engineBeneath(on, world)
+  // As in the host, a prompt that starts a turn is let through while the hooks of that turn's start still run.
+  let enters: (() => Promise<{ drop: string } | void>) | null = null
+  on('prompt.submit', async ($, e) => {
+    const enter = enters
+    enters = null
+    return (await enter?.()) ?? { text: e.text }
+  })
+  const submits = async (text: string, enter: () => Promise<{ drop: string } | void>, turnId?: string): Promise<void> => {
+    enters = enter
+    await $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false, ...(turnId === undefined ? {} : { turnId }) } as never)
+  }
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  on('tool.call', { tool: 'ToolSearch' }, () => ({ result: 'found' }))
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { answers: { 'Which blue?': 'Light' } } }))
+  await start($, 'Update colors')
+  if (hasTasks) await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
+  else await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' })
+  await $.turn.complete({ answer: 'Checked the palette and updated colors. Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  visibleQuestion(world, 'Blue or green?')
+  const board = (): string => world.files.get(FILE) ?? ''
+  const says = async (text: string, turnId: string): Promise<void> => {
+    await clock.advance(1000)
+    let started: Promise<unknown> | null = null
+    await submits(text, async () => { started = $.turn.start({ text, turnId }) })
+    await started
+  }
+  const asksBoard = async (more: Record<string, unknown> = {}): Promise<void> => {
+    // A tool that the host lists by name only is looked up first.
+    if (more.agentId === undefined) await $.tool.call({ tool: 'ToolSearch', query: 'select:agent-board' })
+    const before = board()
+    const { result, isError } = await $.tool.call({ ...READ, ...more })
+    reads.push({ result: String(result), isError: isError === true, isUntouched: board() === before })
+  }
+  const edits = async (): Promise<void> => { await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' }) }
+  const ends = async (answer: string, turnId: string, isAborted = false): Promise<void> => {
+    await $.turn.complete({ answer, durationMs: 1, isAborted, turnId, reason: isAborted ? 'aborted' : 'answer' })
+    await clock.advance(10)
+  }
+  const waits = (): void => {
+    visibleQuestion(world, 'Blue or green?')
+    expect(board()).not.toContain('replied=')
+  }
+  return { world, clock, reads, board, submits, says, asksBoard, edits, ends, waits }
+}
+
+const asksOnly = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { reads, board, says, asksBoard, edits, ends, waits } = await waitingOnColors($, on, hasTasks)
+  for (const turn of ['t2', 't3']) {
+    await says('What needs me?', turn)
+    await asksBoard()
+    // The question is off the board for now, so the answer says that one was left out.
+    expect(reads.at(-1)).toMatchObject({ isError: false, isUntouched: true })
+    expect(reads.at(-1)?.result.split('\n')[0]).toBe(EN.boardReadOwnQuestion)
+    await ends('This conversation waits for a color.', turn)
+    waits()
+  }
+  // The answer, when it comes, settles it as before.
+  await says('Blue', 't4')
+  await edits()
+  await ends('Updated the palette.', 't4')
+  expect(board()).not.toContain('- [?]')
+}
+test('asking the board what needs you writes nothing and leaves the question of this conversation waiting, with a Task list (#884)', asksOnly(true))
+test('asking the board what needs you writes nothing and leaves the question of this conversation waiting, without a Task list (#884)', asksOnly(false))
+
+const startsFirst = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { clock, board, says, asksBoard, ends, waits } = await waitingOnColors($, on, hasTasks)
+  await says('What needs me?', 't2')
+  // The card is saved again after the message is noted, which gives the note a new time.
+  await clock.advance(1000)
+  expect(board()).toContain('replied=')
+  await $.command.run({ ...TIDY, args: 'sync' })
+  await asksBoard()
+  await ends('This conversation waits for a color.', 't2')
+  waits()
+}
+test('the question still waits when the turn starts before the message is noted, with a Task list (#884)', startsFirst(true))
+test('the question still waits when the turn starts before the message is noted, without a Task list (#884)', startsFirst(false))
+
+const quotes = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { world, clock, board, says, asksBoard, edits, ends } = await waitingOnColors($, on, hasTasks)
+  await says('Blue', 't2')
+  await edits()
+  await ends('Updated the palette.', 't2')
+  expect(board()).not.toContain('- [?]')
+  const steps = board().split('\n').filter(line => line.startsWith('- ['))
+  let asked = 0
+  world.reply = () => { asked += 1; return 'TITLE: Update colors\nCONTEXT: -\nDONE: Read the board\nNEXT: -\nASK: Ship the site now?' }
+  await says('What needs me?', 't3')
+  await asksBoard()
+  await ends('The site session needs a choice. Ship the site now?', 't3')
+  await clock.advance(1000)
+  expect(asked).toBe(0)
+  expect(board().split('\n').filter(line => line.startsWith('- ['))).toEqual(steps)
+  expect(world.files.get(FILE.replace('.md', '-questions.json')) ?? '').not.toContain('Ship the site now?')
+}
+test('a turn that only read the board records no question from its closing words, with a Task list (#884)', quotes(true))
+test('a turn that only read the board records no question from its closing words, without a Task list (#884)', quotes(false))
+
+const stopped = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { says, asksBoard, ends, waits } = await waitingOnColors($, on, hasTasks)
+  await says('What needs me?', 't2')
+  await asksBoard()
+  await ends('', 't2', true)
+  waits()
+}
+test('stopping a turn that only read the board leaves the question waiting, with a Task list (#884)', stopped(true))
+test('stopping a turn that only read the board leaves the question waiting, without a Task list (#884)', stopped(false))
+
+test('a failed board read writes nothing and leaves the question waiting (#884)', async ($, on) => {
+  const { world, reads, says, asksBoard, ends, waits } = await waitingOnColors($, on, true)
+  world.boardJson = { stdout: 'Error: SYNTHETIC', exitCode: 1 }
+  await says('What needs me?', 't2')
+  await asksBoard()
+  expect(reads).toEqual([{ result: EN.boardReadFailed('EXIT_1'), isError: true, isUntouched: true }])
+  await ends('The board could not be read.', 't2')
+  waits()
+})
+
+const answersToo = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { board, says, asksBoard, edits, ends } = await waitingOnColors($, on, hasTasks)
+  await says('Blue. And what else needs me?', 't2')
+  await asksBoard()
+  await edits()
+  await ends('Updated the palette. Nothing else needs you.', 't2')
+  expect(board()).not.toContain('- [?]')
+}
+test('an answer that also asks the board settles the question once the turn goes on to work, with a Task list (#884)', answersToo(true))
+test('an answer that also asks the board settles the question once the turn goes on to work, without a Task list (#884)', answersToo(false))
+
+const repliesLater = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { clock, board, says, asksBoard, ends } = await waitingOnColors($, on, hasTasks)
+  await says('What needs me?', 't2')
+  await asksBoard()
+  await clock.advance(1000)
+  await $.prompt.submit({ text: 'Blue', origin: { kind: 'composer' }, wait: false, turnId: 't2' } as never)
+  await ends('Blue it is. Nothing else needs you.', 't2')
+  expect(board()).not.toContain('- [?]')
+}
+test('a reply typed while the board is read still answers the question, with a Task list (#884)', repliesLater(true))
+test('a reply typed while the board is read still answers the question, without a Task list (#884)', repliesLater(false))
+
+const dropped = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { clock, submits, says, asksBoard, ends, waits } = await waitingOnColors($, on, hasTasks)
+  await says('What needs me?', 't2')
+  await asksBoard()
+  await clock.advance(1000)
+  await submits('Blue', async () => ({ drop: 'Stopped by a hook' }), 't2')
+  await ends('This conversation waits for a color.', 't2')
+  waits()
+}
+test('a message that a hook drops while the board is read answers nothing, with a Task list (#884)', dropped(true))
+test('a message that a hook drops while the board is read answers nothing, without a Task list (#884)', dropped(false))
+
+test('asking the board in a message that waited for the turn before it answers nothing (#884)', async ($, on) => {
+  const { clock, submits, asksBoard, ends, waits } = await waitingOnColors($, on, true)
+  await $.turn.start({ text: 'A task ended', turnId: 't2' })
+  await clock.advance(1000)
+  // Typed while t2 runs, it enters with a turn of its own.
+  await submits('What needs me?', async () => {
+    await ends('Nothing new.', 't2')
+    await $.turn.start({ text: 'What needs me?', turnId: 't3' })
+  }, 't2')
+  await asksBoard()
+  await ends('This conversation waits for a color.', 't3')
+  waits()
+})
+
+const dialogThenQuote = (hasTasks: boolean) => async ($: Engine, on: On): Promise<void> => {
+  const { world, clock, board, says, asksBoard, ends } = await waitingOnColors($, on, hasTasks)
+  let asked = 0
+  world.reply = () => { asked += 1; return 'TITLE: Update colors\nCONTEXT: -\nDONE: Read the board\nNEXT: -\nASK: Ship the site now?' }
+  await says('Blue. What else?', 't2')
+  await asksBoard()
+  await $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'synthetic-choice', questions: [{ question: 'Which blue?', header: 'Blue', options: [{ label: 'Light', description: 'Light blue' }, { label: 'Dark', description: 'Dark blue' }], multiSelect: false }] } as never)
+  await ends('Light blue it is. The site session needs a choice. Ship the site now?', 't2')
+  await clock.advance(1000)
+  expect(asked).toBe(0)
+  expect(board()).not.toContain('- [?]')
+  expect(board()).not.toContain('Ship the site now?')
+}
+test('a turn that read the board and asked in a dialog records no question from its closing words, with a Task list (#884)', dialogThenQuote(true))
+test('a turn that read the board and asked in a dialog records no question from its closing words, without a Task list (#884)', dialogThenQuote(false))
+
+test('a question answered in a dialog after a board read is settled (#884)', async ($, on) => {
+  const { board, says, asksBoard, ends } = await waitingOnColors($, on, true)
+  await says('Blue. What else?', 't2')
+  await asksBoard()
+  await $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'synthetic-choice', questions: [{ question: 'Which blue?', header: 'Blue', options: [{ label: 'Light', description: 'Light blue' }, { label: 'Dark', description: 'Dark blue' }], multiSelect: false }] })
+  await ends('Light blue it is.', 't2')
+  expect(board()).not.toContain('- [?]')
+})
+
+test('a subagent that reads the board does not hold back the reply (#884)', async ($, on) => {
+  const { board, says, asksBoard, ends } = await waitingOnColors($, on, true)
+  await says('Blue', 't2')
+  await asksBoard({ agentId: 'synthetic-subagent' })
+  await ends('Blue it is.', 't2')
+  expect(board()).not.toContain('- [?]')
+})
+
+test('the read mentions a left-out question only when one still waits (#884)', async ($, on) => {
+  const { reads, says, asksBoard, edits, ends } = await waitingOnColors($, on, true)
+  // No message since the question: the board itself lists it.
+  await $.turn.start({ text: 'A task ended', turnId: 't2' })
+  await asksBoard()
+  await ends('Nothing new.', 't2')
+  await says('Blue', 't3')
+  await edits()
+  await ends('Updated the palette.', 't3')
+  await says('What needs me?', 't4')
+  await asksBoard()
+  expect(reads.map(one => one.result.split('\n')[0])).toEqual([EN.dataNote, EN.dataNote])
+})
+
+test('a session that only asked the board gets no card (#884)', async ($, on) => {
+  const world: World = { ...worldOf(), jsonCalls: [], boardJson: { stdout: '{"schemaVersion":1,"counts":{},"needs":[]}' } }
+  world.files.set(LIVE_SCRIPT, installedBoard())
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'ToolSearch' }, () => ({ result: 'found' }))
+  await start($, 'What needs me?')
+  await $.tool.call({ tool: 'ToolSearch', query: 'select:agent-board' })
+  await $.tool.call(READ)
+  await $.turn.complete({ answer: 'One session asks: ship it now?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(1000)
+  expect(world.jsonCalls).toHaveLength(1)
+  expect(world.files.get(FILE) ?? '').not.toContain('auto session=')
 })
