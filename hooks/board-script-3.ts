@@ -1482,7 +1482,7 @@ export const LINES = [
 "`, checkDeadline, true);",
 "        return report;",
 "      }",
-"      const history = agent === \"codex\" && mode === \"--codex-report\" && read === null ? findSessionFile(dirname8(configs.codex), session) : null;",
+"      const history = agent === \"codex\" && mode === \"--codex-report\" && kept === null ? findSessionFile(dirname8(configs.codex), session) : null;",
 "      const meta = history === null ? null : readSessionMeta(history, session);",
 "      const origin = withSignal(original, cleanSignal(run) ?? (meta === null ? undefined : codexSignal(true, history, meta)));",
 "      const isRun = isStrongRun(origin) && origin.parent !== undefined;",

@@ -1532,7 +1532,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
-      const history = agent === 'codex' && mode === '--codex-report' && read === null ? findSessionFile(dirname(configs.codex!), session) : null
+      const history = agent === 'codex' && mode === '--codex-report' && kept === null ? findSessionFile(dirname(configs.codex!), session) : null
       const meta = history === null ? null : readSessionMeta(history, session)
       const origin = withSignal(original, cleanSignal(run) ?? (meta === null ? undefined : codexSignal(true, history, meta)))
       // A run another session started writes no block: its parent's row counts it. A run that names
