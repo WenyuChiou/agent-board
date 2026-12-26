@@ -1261,16 +1261,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     const reportSession = (targetAgent: LocalAgent = agent): string | undefined => {
       const identity = folderIdentity(process.cwd())
-      if (identity === undefined || !existsSync(join(root, 'sessions'))) return undefined
+      // With --json a report saved nothing before (#1274). It never goes to a conversation that only the folder names.
+      if (identity === undefined || args.includes('--json') || !existsSync(join(root, 'sessions'))) return undefined
       const candidates: string[] = []
       for (const file of readdirSync(join(root, 'sessions'))) {
         if (!/^[a-f0-9]{64}\.json$/.test(file)) continue
         try {
-          const path = join(root, 'sessions', file), saved = readLocal(path)
-          // A record that cannot be read may be the one that this report is for: with it nothing is guessed, until its
-          // conversation is seen again and has its record back.
-          if (saved !== null && recordOf(saved) === null && started - statSync(path).mtimeMs <= STALE_MS) return undefined
-          const record = object(JSON.parse(saved ?? '{}'))
+          const record = object(JSON.parse(readLocal(join(root, 'sessions', file)) ?? '{}'))
           const updated = Date.parse(String(record.updated))
           if (record.agent === targetAgent && matchesFolderIdentity(record, identity) && record.origin !== 'run' && (record.state === 'working' || record.state === 'waiting') && updated <= started && started - updated <= STALE_MS && typeof record.session === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{5,127}$/.test(record.session)) candidates.push(record.session)
         } catch {}
@@ -1488,12 +1485,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const owner = hash(`${agent}:${session}`)
       const recordFile = join(root, 'sessions', `${owner}.json`)
       const saved = readLocal(recordFile)
-      const read: (CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }) | null = saved === null ? null : recordOf(saved)
-      const rebuilt = saved === null || read !== null ? null : reportFromBlock(readLocal(progress) ?? '', owner, agent, session)
-      // The block says its time in whole seconds, and not what it last applied: an event or a marked report that is not newer
-      // than that whole second is an old one.
-      const rebuiltAt = rebuilt === null ? 0 : Math.floor(Date.parse(rebuilt.updated) / 1000) * 1000 + 999
-      const original: typeof read = rebuilt === null ? read : { ...rebuilt, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
+      type Saved = CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown; rebuiltFor?: string }
+      const kept: Saved | null = saved === null ? null : recordOf(saved), board = hash(progress)
+      // A record that was rebuilt knows the block of one board only: for another one, that board's own block tells more.
+      const read = kept?.rebuiltFor === undefined || kept.rebuiltFor === board ? kept : null
+      const isLost = saved !== null && read === null
+      const rebuilt = isLost ? reportFromBlock(readLocal(progress) ?? '', owner, agent, session) : null
+      // The block says its time in whole seconds, and not what was last applied, here or on another board: what is not newer
+      // than that second and than the last write of the record is an old event. A file time in the future tells nothing.
+      const writtenAt = isLost ? Math.ceil(kept?.appliedAt ?? statSync(recordFile).mtimeMs) : 0
+      const rebuiltAt = Math.max(rebuilt === null ? 0 : Math.floor(Date.parse(rebuilt.updated) / 1000) * 1000 + 1000, writtenAt <= observedAt ? writtenAt : 0)
+      const original: Saved | null = rebuilt === null ? kept : { ...rebuilt, rebuiltFor: board, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1508,7 +1510,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const reportedAt = typeof original?.reportedAt === 'number' && Number.isFinite(original.reportedAt) ? original.reportedAt : undefined
       if (isMarkedReport && entry === current && reportedAt !== undefined && sourceAt <= reportedAt) return original
       // A marked report over a day old by a clock read after the record is refused too, as the hook refuses an older line.
-      if (isMarkedReport && entry === current && Date.now() - sourceAt > MARK_MAX_AGE) throw new Error('MARK_TOO_OLD')
+      // So is one that is not newer than a record that was lost, when this board has no block that tells more.
+      if (isMarkedReport && entry === current && (Date.now() - sourceAt > MARK_MAX_AGE || original === null && sourceAt <= rebuiltAt)) throw new Error('MARK_TOO_OLD')
       // Direct events can arrive out of order too, before they ever enter the pending queue.
       if (mode !== '--codex-report' && original !== null && sourceAt < (original.appliedAt ?? Date.parse(original.updated))) {
         const signal = cleanSignal(run)
@@ -1610,11 +1613,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         } : base
         const priorActivity = previous?.activity ?? []
         // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none. A block does not say which of
-        // the two its run was, so nothing is guessed from it.
-        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || rebuilt !== null ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        // the two its run was, so a rebuilt record never guesses one, also not at a later event.
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || original?.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
-        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(isLost || original?.rebuiltFor !== undefined ? { rebuiltFor: board } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
         const { report, entries, cut } = limitReport(full)
         if (entry === current) {
           reportCut = cut
