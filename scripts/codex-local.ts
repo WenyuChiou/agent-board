@@ -21,7 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
-import { isLastGoodDue, isZeros, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
+import { isAllZeros, isLastGoodDue, isZeros, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -293,6 +293,10 @@ const readBytes = (file: string): Buffer | null => {
   }
 }
 const readLocal = (file: string): string | null => readBytes(file)?.toString('utf8') ?? null
+// Whether anything is at a path: a file, a folder or a link, also one that leads nowhere. It reads no bytes.
+const isTaken = (file: string): boolean => {
+  try { lstatSync(file); return true } catch (error) { return (error as { code?: string }).code !== 'ENOENT' }
+}
 // What setup saw at a path when it planned (#1488): the kind of the path itself (lstat follows no link), a link's
 // target, and the bytes read through it. Decoded text is not enough to compare later: bytes that decode alike
 // (EF BF BD and FF) would pass, and a dangling link would read as a missing file. lstat sees the last part of the
@@ -1104,9 +1108,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // The doctor, trust step and plain setup compare or keep the board's files in what an install in the
   // board's own language wrote, which its first line holds: asked in another language, or run on a system
   // whose locale differs from the installed board, only the printed words change (#807, #879).
+  // A script that a hard stop of the computer left full of zeros has lost that line; the shared skill was written in the same language (#2771).
+  const skill = join(home, '.agents', 'skills', 'agent-board', 'SKILL.md')
   const fileWords = ((): Strings => {
     if (mode === '--codex-setup' && flag('--lang') !== undefined) return s
-    const head = /^globalThis\.AGENT_BOARD = (.*)$/.exec(readLocal(script)?.split('\n', 1)[0] ?? '')
+    const installed = readLocal(script) ?? ''
+    if (isAllZeros(installed)) {
+      // Every wording of the skill's first line so far has begun with the same words in each language.
+      const shared = readLocal(skill)
+      return Object.values(STRINGS).find(words => shared?.includes(`description: "${words.localAgentSkillDescription.split(/，| and /)[0]}`)) ?? s
+    }
+    const head = /^globalThis\.AGENT_BOARD = (.*)$/.exec(installed.split('\n', 1)[0] ?? '')
     try {
       const lang = object(JSON.parse(head?.[1] ?? '')).lang
       return typeof lang === 'string' && Object.hasOwn(STRINGS, lang) ? STRINGS[lang as keyof typeof STRINGS] : s
@@ -1121,7 +1133,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     opencode: opencodeDir, openclaw: openclawDir, deepseek: deepseekDir,
   }
   const hostDir: string | undefined = Object.hasOwn(hostDirs, agent) ? hostDirs[agent] : undefined
-  const skill = join(home, '.agents', 'skills', 'agent-board', 'SKILL.md')
   // The sidecar's own record (see runSidecarOnly): where it exists, this install keeps and removes those files too.
   const sidecarRecord = join(root, 'install-antigravity-sidecar.json')
   const manifest: Manifest = { files: { ...(agent === 'antigravity' ? object(jsonInitial(sidecarRecord).files ?? {}) : {}), ...object(loaded.files ?? {}) } as Record<string, string>, groups: object(loaded.groups ?? {}), foreignGroups: object(loaded.foreignGroups ?? {}) }
@@ -2427,7 +2438,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     return !heads.some(line => boardRecords.includes(hash(`globalThis.AGENT_BOARD = ${line}\n${body}`)))
   }
   // A file that is not valid UTF-8 is never setup's, even when its decoded text reads as a released board or skill (#1607).
-  const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
+  // One that a record names and that holds only zeros was lost in a hard stop of the computer, and nobody edited it to that:
+  // setup writes it again (#2771). With anything at its .new path it is treated as an edit, as before, and so is every blank
+  // file while the board script or the hook worker stays as it is. So it is too when this setup's own source is a blank board
+  // script (a page that still runs sets up from the script on the disk).
+  const isBlank = (file: string): boolean => isAllZeros(initial(file) ?? '') && records.some(record => Object.hasOwn(record, file)) && !isTaken(`${file}.new`)
+  const isLost = (file: string): boolean => !remove && !files[script]?.includes('\0') && isBlank(file) && [script, worker].every(one => isBlank(one) || !isKeptRunner(one))
+  const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isLost(file) || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
   // Text a host only reads can take a new version beside it. Everything else is code a host loads or a manifest it trusts.
   const isTextFile = (file: string): boolean => /\.(?:toml|md)$/.test(file)
   const isKeptRunner = (file: string): boolean => {

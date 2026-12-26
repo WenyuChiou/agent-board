@@ -52,6 +52,9 @@ export const isLastGoodDue = (progress: string, now: number): boolean => {
 const isEmpty = (bytes: Buffer): boolean => bytes.toString('utf8').trim() === ''
 // A file with zeros and no text: what a hard stop leaves of a board, so nothing here may write one.
 export const isZeros = (text: string): boolean => text.includes('\0') && text.replaceAll('\0', '').trim() === ''
+// A file of zero bytes and nothing else, not even white space. A program that setup wrote is written anew only then, since
+// a person's text can hold zeros too, as UTF-16 does.
+export const isAllZeros = (text: string): boolean => /^\0+$/.test(text)
 
 export const keepCopy = (progress: string, bytes: Buffer): void => {
   try {

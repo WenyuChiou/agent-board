@@ -68,6 +68,12 @@ new script. To take the new version, move your copy aside and run setup again. A
 when an edited code file has no install record, or when a file or hook your kept program
 needs is missing.
 
+A hard stop of the computer can leave a file full of zero bytes. When that happens to the
+board script, the hook worker, the skill or a plugin that setup installed, run setup again:
+it writes the file anew. It leaves the blank file, as it does an edited one, when anything lies
+at `<file>.new` next to it, and while the board script or the hook worker stays because you
+edited it or because of such a `.new`.
+
 When several selected agents share files, apply also counts the files an earlier agent
 already updated as already current. The next steps name each host's actual action:
 start a new session for hooks already configured, or restart the named host to load its

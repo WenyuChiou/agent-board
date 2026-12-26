@@ -2687,6 +2687,44 @@ test('native connect preserves edited generated files and rejects drift without 
   assert.ok(!readFileSync(f.control, 'utf8').includes('NEVER_STAGE_SECRET'))
 }))
 
+// The programs that the connect put beside the board, and what a hard stop of the computer can make of them.
+const ownPrograms = f => ['agent-board.mjs', 'progress-hook.mjs', 'progress-inbox.ps1', 'progress-inbox.sh', 'progress-report.ps1', 'progress-report.sh'].map(name => join(f.home, 'data-a', name)).filter(file => existsSync(file))
+const fillWithZeros = files => { for (const file of files) writeFileSync(file, '\0'.repeat(readFileSync(file).length)) }
+const preservedOf = output => output.result.problems.filter(problem => problem.key.startsWith('preserved:')).map(problem => problem.key)
+
+test('the connect of the plugin writes a program of its own again that a computer crash left full of zeros (#2771)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const programs = ownPrograms(f), wanted = programs.map(file => readFileSync(file, 'utf8'))
+  assert.ok(programs.some(file => file.endsWith('agent-board.mjs')) && programs.some(file => file.includes('progress-report')), programs.join(', '))
+  fillWithZeros(programs)
+  assert.deepEqual(preservedOf(f.run(f.request('connect'))), [])
+  assert.deepEqual(programs.map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('a removal of the plugin takes its board program that a computer crash left full of zeros (#2771)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const board = join(f.home, 'data-a', 'agent-board.mjs')
+  fillWithZeros([board])
+  assert.deepEqual(preservedOf(f.run(f.request('remove'))), [])
+  assert.equal(existsSync(board), false)
+}))
+
+test('a program of the plugin that holds zeros between white space stays and is named (#2771)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const board = join(f.home, 'data-a', 'agent-board.mjs'), own = '\t\t \t\n\0'
+  writeFileSync(board, own)
+  assert.ok(preservedOf(f.run(f.request('connect'))).length > 0)
+  assert.equal(readFileSync(board, 'utf8'), own)
+}))
+
+test('a file of zeros that the connect never wrote stays and is named (#2771)', () => fixture(async f => {
+  const board = join(f.home, 'data-a', 'agent-board.mjs'), zeros = '\0'.repeat(400)
+  mkdirSync(dirname(board), { recursive: true })
+  writeFileSync(board, zeros)
+  assert.ok(preservedOf(f.run(f.request('connect'))).includes(`preserved:${board}`))
+  assert.equal(readFileSync(board, 'utf8'), zeros)
+}))
+
 test('missing and unsupported Node observations fail closed before creating transaction state', () => fixture(async f => {
   const original = readFileSync(f.config, 'utf8')
   for (const node of [null, 'v16.0.0']) {
