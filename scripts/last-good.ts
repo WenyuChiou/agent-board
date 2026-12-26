@@ -98,12 +98,13 @@ export const keepCopyLater = (progress: string, bytes: Buffer): void => {
   })
 }
 
-// `damaged` is the file as it was read: two damaged files can mend to the same text.
-export type MendedBoard = { bytes: Buffer; damaged: Buffer; copyAt: string | null; remains: Buffer | null }
+// `damaged` is the file as it was read: two damaged files can mend to the same text. `isLeft`: the file stays as it is, and all
+// of the copy is `remains`.
+export type MendedBoard = { bytes: Buffer; damaged: Buffer; copyAt: string | null; remains: Buffer | null; isLeft: boolean }
 
-// What a lost board becomes, or null for a board that is not lost or that stays as it is; nothing is written. Bytes pass through as latin1, so no
-// text is changed on the way. A copy that is there and cannot be read now (another program holds it) fails the call: writing
-// without it would lose it for good.
+// What a lost board becomes, or null for a board that is not lost, or that stays as it is and has no copy; nothing is written.
+// Bytes pass through as latin1, so no text is changed on the way. A copy that is there and cannot be read now (another program
+// holds it) fails the call: writing without it would lose it for good.
 export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null => {
   const lost = bytes.includes(0) ? lostBoard(bytes.toString('latin1')) : null
   if (lost === null) return null
@@ -118,13 +119,13 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
   const restored = restoredBoard(copy, lost)
-  if (restored === null) return null
+  if (restored === null) return copy === '' ? null : { bytes, damaged: bytes, copyAt, remains: Buffer.from(copy, 'latin1'), isLeft: true }
   const { board, unused } = restored
   // What is on the board needs no second file: the copy's other form of a task there, and a part with a line that is not on it.
   const kept = new Set(linesOf(board).map(trimmed))
   const isKept = (part: string): boolean => linesOf(part).every(line => kept.has(trimmed(line)) || board.includes(trimmed(line)))
   const remains = [lost.before, lost.after].filter(part => !isKept(part)).concat(unused.length === 0 ? [] : unused.join('\n'))
-  return { bytes: Buffer.from(board, 'latin1'), damaged: bytes, copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1') }
+  return { bytes: Buffer.from(board, 'latin1'), damaged: bytes, copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1'), isLeft: false }
 }
 
 // Called before the mended board takes the damaged one's place: what is left of the lost text is kept in a file of its own, as
@@ -136,7 +137,11 @@ export const saveRemains = (progress: string, mended: MendedBoard): void => {
   if (!existsSync(file)) place(progress, file, mended.remains)
 }
 
-// Called right after it: when, and how old the copy was.
+// Called right after it: when, and how old the copy was. A board that was not put together with its copy goes on without it,
+// since a later write could put another copy in its place, or bring back from it what this write took out.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
-  try { place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`)) } catch {}
+  try {
+    if (mended.isLeft) return unlinkSync(copyPath(progress))
+    place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`))
+  } catch {}
 }

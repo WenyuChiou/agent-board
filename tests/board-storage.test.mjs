@@ -991,6 +991,7 @@ test('a loss in a board that can be read in two ways is not mended, and a file o
     // A reader takes a wide space for a space, and a reporter does not.
     [`## Files\n\n### Old\n- [ ] File\n\u3000~~~\n## Example\n\u3000~~~\n${live}`, `${ZEROS}${live}`],
     [`## Files\n\n### Old\n- [ ] File\n\u00a0\`\`\`\nexample\n\`\`\`\n`, `## Files\n${ZEROS}`],
+    [`## Old\n### Before\n- [x]\u3000Ship\n${live}`, `${ZEROS}${live}`],
     [`## Work\n${asked}###\u3000Release\n- [ ] Build\n<!-- /auto session=aaaaaaaa -->\n`, `## Work\n${asked}###\u3000Release\n- [?] Deploy?\n${ZEROS}`],
     // A comment before other text, over two lines, or without an end.
     [`## Work\n${asked}<!-- note -->### Release\n- [ ] Build\n<!-- /auto session=aaaaaaaa -->\n`, `## Work\n${asked}<!-- note -->### Release\n- [?] Deploy?\n${ZEROS}`],
@@ -1006,14 +1007,31 @@ test('a loss in a board that can be read in two ways is not mended, and a file o
   assert.equal((await restored(`${noted}\n${TWO}`, `${noted}${ZEROS}`)).board, `${noted}\n## Work\n\n${TWO}\n`)
 })
 
-test('a damaged board with a code fence takes the next report as before, and its copy stays (#2771)', () => lostFixture(({ paths, copy, note, report, board }) => {
+test('a damaged board with a code fence takes the next report as before, and its whole copy goes to a file of its own (#2771)', () => lostFixture(({ paths, copy, note, report, board, torn }) => {
   writeFileSync(paths.board, `${HAND}\n~~~\nA note\n~~~\n`)
   report('synthetic-one', 'First task')
   const whole = readFileSync(copy, 'utf8'), damaged = `${whole.slice(0, whole.lastIndexOf('~~~') + 4)}${ZEROS}`
   writeFileSync(paths.board, damaged)
   report('synthetic-two', 'Second task')
   assert.ok(board().includes(ZEROS) && board().includes('### Second task'))
-  assert.deepEqual([readFileSync(copy, 'utf8'), existsSync(note)], [whole, false])
+  assert.deepEqual([torn(), existsSync(copy), existsSync(note)], [[whole], false, false])
+  // The write that takes out the last zeros makes no new copy in its place, and the next one makes the copy of its own board.
+  writeFileSync(copy, whole)
+  writeFileSync(paths.board, `${damaged.slice(0, damaged.indexOf('\0'))}<!-- auto session=aaaaaaaa${ZEROS}`)
+  report('synthetic-two', 'Third task')
+  assert.equal(board().includes('\0'), false)
+  assert.ok(torn().includes(whole) && !existsSync(copy))
+  report('synthetic-two', 'Fourth task')
+  assert.equal(readFileSync(copy, 'utf8'), board())
+}))
+
+test('an archived task does not come back when the archive takes out the code fence that kept a damaged board from its copy (#2771)', () => lostFixture(({ paths, copy, act, board, torn }) => {
+  const task = '### Pack\n- [ ] Ship\n'
+  writeFileSync(copy, `## Work\n${task}`)
+  writeFileSync(paths.board, `## Work\n${ZEROS}\n${task}~~~\nNote\n~~~\n`)
+  act(['--keys', 'a'])
+  assert.doesNotMatch(board(), /Pack/)
+  assert.deepEqual([torn(), existsSync(copy)], [[`## Work\n${task}`], false])
 }))
 
 test('a step after a hole can belong to a task that lost its title there, so that task goes to the file (#2771)', async () => {
@@ -1031,10 +1049,10 @@ test('a copy of many thousand lines adds them all to a damaged board (#2771)', a
 })
 
 test('free lines of the copy go to the file (#2771)', async () => {
-  const copy = `# Progress\n\n> How I use this board\n\n## Work\n\nA free line\nAnother one\n\n${ONE}`
+  const copy = `# Progress\n\n> How I use this board\n\n## <!-- Keep this note -->\n## Work\n\nA free line\nAnother one\n\n${ONE}`
   const { board, unused } = await restored(copy, `# Progress\n\n## Work\n\nA free line\n\n${TWO}${ZEROS}`)
   assert.equal(board, `# Progress\n\n## Work\n\nA free line\n\n${TWO}\n## Work\n\n${ONE}\n`)
-  for (const line of ['> How I use this board', 'Another one']) assert.ok(unused.includes(line))
+  for (const line of ['> How I use this board', '## <!-- Keep this note -->', 'Another one']) assert.ok(unused.includes(line))
 })
 
 test('the line ends of a damaged board stay, and a first line of a block that the zeros cut hides nothing (#2771)', async () => {

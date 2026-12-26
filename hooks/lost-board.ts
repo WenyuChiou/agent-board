@@ -63,7 +63,7 @@ const isOneConversation = (a: BlockSpan, b: BlockSpan): boolean => a.session ===
 // end of one, hides nothing else.
 const isPlain = (text: string): boolean => linesOf(text).map(asRead).every(line => {
   const rest = line.replace(/<!--(?!-?>)(?:(?!<!--|-->).)*-->\s*$/, '')
-  return !/^\s*(?:```|~~~)|<!--|-->/.test(rest) && !/[\r\u2028\u2029]|^[^\p{L}\p{N}]*[^\S \t]/u.test(line)
+  return !/^\s*(?:```|~~~)|<!--|-->/.test(rest) && !/[\r\u2028\u2029]|^(?:[^\p{L}\p{N}]*\[[xX]\])?[^\p{L}\p{N}]*[^\S \t]/u.test(line)
 })
 const isBlank = (line: string): boolean => line.trim() === ''
 // Each character here is one byte of the text, and a letter can end with a byte that reads as a space on its own.
@@ -93,7 +93,7 @@ const readOf = (lost: LostBoard, head: string, olds: Piece[]): string => {
 // line, and the copy only adds what that text says nothing of: whole blocks of other conversations, and whole tasks kept by
 // hand with a title that is not there. They come at the end, as sections of their own. Nothing is matched by likeness and
 // nothing is chosen by a time, since a wrong guess would open a question that is answered. All else that only the copy has is
-// `unused`: the caller keeps it in a file. Null: one of the two is not plain, so the damaged file stays for a person to see to.
+// `unused`: the caller keeps it in a file. Null: one of the two is not plain, so the damaged file stays for a person to see to, and the caller keeps all of the copy.
 export const restoredBoard = (copy: string, lost: LostBoard): { board: string; unused: string[] } | null => {
   const head = headOf(lost.before), unused: string[] = [], added: string[] = []
   if (isBlank(head + lost.after)) return { board: copy, unused }
@@ -113,7 +113,7 @@ export const restoredBoard = (copy: string, lost: LostBoard): { board: string; u
     for (const line of part) if (!isBlank(line)) unused.push(line)
     unused.push('')
   }
-  const keepFree = (from: number, to: number): void => keep(lines.slice(from, to).filter(line => !HEADING.test(line)))
+  const keepFree = (from: number, to: number): void => keep(lines.slice(from, to).filter(line => !HEADING.test(line) || line.includes('<!--')))
   let next = 0, heading = -1
   for (const old of olds) {
     keepFree(next, old.start)
