@@ -22347,3 +22347,27 @@ test('an event that puts a board back leaves a question that another board gave 
   event('ended', 'SessionEnd', next(), {})
   assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Ship today\?/)
 }))
+
+test('taking the block of a background run off a board that a crash damaged keeps the copy, and puts a zero-filled board back (#2771)', async () => {
+  for (const isTextLeft of [true, false]) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' }).status, 0)
+    const close = `<!-- /auto session=${createHash('sha256').update(`codex:${execSession}`).digest('hex').slice(0, 8)} -->`
+    const kept = '### Synthetic hand-kept follow-up\n- [ ] Synthetic kept step\n'
+    const whole = readFileSync(f.progress, 'utf8').replace(close, kept + close)
+    const copy = `${f.progress}.last-good`
+    f.save(copy, whole)
+    f.save(f.progress, isTextLeft ? whole.replace(kept, '\0'.repeat(512)) : '\0'.repeat(whole.length))
+    // The next event proves that this conversation is a run of another one, so its block goes.
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    const proven = f.event('UserPromptSubmit', 'turn-r2', { session_id: execSession, cwd, transcript_path: path })
+    assert.equal(proven.status, 0, proven.stderr)
+    assertNoBlock(f, execSession)
+    const torn = readdirSync(dirname(f.progress)).filter(name => name.includes('.torn-')).map(name => readFileSync(join(dirname(f.progress), name), 'utf8'))
+    assert.deepEqual([torn, existsSync(copy)], isTextLeft ? [[whole], false] : [[], true])
+    if (!isTextLeft) assert.ok(readFileSync(f.progress, 'utf8').includes(kept))
+  })
+})

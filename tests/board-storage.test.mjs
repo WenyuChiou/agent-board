@@ -717,6 +717,17 @@ refuse('openSync', 0)`
 fs.renameSync = (from, to) => { if (String(to) === ${JSON.stringify(paths.board)}) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return renameSync(from, to) }`))
     assert.deepEqual([board(), readFileSync(copy, 'utf8'), torn()], [damaged, kept, [kept]], String(tries))
   }
+  // Another program puts another file in the copy's place after it was read: both texts are kept.
+  const other = '## Work\n### Other\n- [ ] Check logs\n'
+  spawnSync(...boardRun(dir, ['--codex-report', '--session', 'synthetic-two'], reported('Second task'), `const { linkSync, renameSync } = fs
+let isPut = false
+fs.linkSync = (from, to) => {
+  if (!isPut) { isPut = true; fs.writeFileSync(from + '.other', ${JSON.stringify(other)}); renameSync(from + '.other', from) }
+  return linkSync(from, to)
+}`))
+  assert.deepEqual([torn().filter(text => text === kept).length, torn().includes(other), existsSync(copy)], [2, true, false])
+  writeFileSync(paths.board, damaged)
+  writeFileSync(copy, kept)
   // Another program writes between the save and the replace, once: the change is made again on what that program wrote.
   for (const file of readdirSync(dir).filter(one => one.includes('.torn-'))) rmSync(join(dir, file))
   report('synthetic-two', 'Second task', 'Next', `const original = fs.linkSync

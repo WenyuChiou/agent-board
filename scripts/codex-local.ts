@@ -1456,25 +1456,30 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       let hasRaced = false
       for (;;) {
         checkDeadline()
-        const before = readBytes(progress)
-        if (before === null) return
+        const bytes = readBytes(progress)
+        if (bytes === null) return
+        // The same rule as for a report on a board that a hard stop of the computer left full of zeros (#2771).
+        const mended = mendedBoard(progress, bytes)
+        const before = mended?.bytes ?? bytes
         const next = Buffer.from(change(before.toString('latin1')), 'latin1')
         if (next.equals(before)) return
         // Test-only seam: lands one line from another writer between this read and the replace.
         const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE
         if (racing !== undefined && !hasRaced) {
           hasRaced = true
-          writeFileSync(progress, Buffer.concat([before, Buffer.from(racing, 'latin1')]))
+          writeFileSync(progress, Buffer.concat([bytes, Buffer.from(racing, 'latin1')]))
         }
+        if (mended !== null) saveUnused(progress, mended)
         try {
           atomic(progress, next, () => {
             checkDeadline()
-            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
           }, false, false, true)
         } catch (error) {
           if (error === changed) continue
           throw error
         }
+        if (mended !== null) noteRestored(progress, mended, Date.now())
         if ((readBytes(progress) ?? Buffer.alloc(0)).equals(next)) return
       }
     }
