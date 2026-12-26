@@ -30,14 +30,16 @@ const targets = [
 // `closed` names the surfaces that answer after the window is gone; `isAfterQuit` is a program that takes an answer only once it is quit.
 // `failed` is the issue of a release's live run that a sent answer did not pass while the program was open: a cell promises nothing
 // there, whatever an older note showed. It goes when a live run of a later release passes, together with the README's words.
+// `isAtTurnEnd`: its hook at the end of a turn mostly hands over what was sent during the turn, before any next message.
+// `live`: a live run that no receiver names as its surface's own note.
 const people = [
   { opens: 'Claude Code in a terminal', host: 'Claude Code', surfaces: ['CLI'] },
   { opens: 'Claude desktop app, Code tab', host: 'Claude Code', surfaces: ['Desktop Code'], failed: { release: '0.26.0', issue: 1842 } },
   { opens: 'Claude desktop app, a chat', host: 'Claude Desktop', surfaces: ['Chat'] },
-  { opens: 'Codex in a terminal', host: 'Codex', surfaces: ['Daemon', 'CLI'], closed: ['CLI, window closed'], note: 'after a short wait when Codex\'s background service runs the session (seconds with a Codex window open, up to 10 minutes without), and with your next message when it does not. After you closed the window, only a session that this service ran takes an answer.' },
-  { opens: 'Codex desktop app', host: 'Codex', surfaces: ['Desktop App'], isAfterQuit: true, failed: { release: '0.26.0', issue: 1840 }, note: 'its card can say that your answer waits, for up to 30 minutes, until you quit the app. That is what failed in 0.26.0, so copy the answer. Closing the app\'s window does not quit it. After 0.26.0, on Windows, the question can wait for your answer while its card shows on the board page ([how](#codex-app-same-turn-answers)).' },
+  { opens: 'Codex in a terminal', host: 'Codex', surfaces: ['Daemon', 'CLI'], closed: ['CLI, window closed'], note: 'after a short wait when Codex\'s background service runs the session (seconds with a Codex window open, up to 10 minutes without), and with your next message when it does not. After you closed the window or left with `/exit`, only a session that this service ran takes an answer, about a minute later at the earliest.' },
+  { opens: 'Codex desktop app', host: 'Codex', surfaces: ['Desktop App'], isAfterQuit: true, failed: { release: '0.26.0', issue: 1840 }, note: 'its card can say that your answer waits, for up to 30 minutes, until you quit the app. That is what failed in 0.26.0, so copy the answer. Closing the app\'s window does not quit it. After you quit it, a conversation that the board shows as ended takes no answer. After 0.26.0, on Windows, the question can wait for your answer while its card shows on the board page ([how](#codex-app-same-turn-answers)).' },
   { opens: 'Antigravity desktop app', host: 'Antigravity', surfaces: ['2.0 Desktop App', 'IDE'], note: 'its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app.', failed: { release: '0.26.0', issue: 1838 } },
-  { opens: 'Antigravity in a terminal (`agy`)', host: 'Antigravity', surfaces: ['agy TUI'], note: 'at once while `agy` keeps the turn that asked open: up to four hours while the board runs, until you send a message of your own there. After that, with your next message.' },
+  { opens: 'Antigravity in a terminal (`agy`)', host: 'Antigravity', surfaces: ['agy TUI'], isAtTurnEnd: true, live: ['docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md'], note: 'at once while `agy` keeps the turn that asked open: up to four hours while the board runs, until you send a message of your own there. After that, with your next message. An answer sent while it works goes in as that turn ends, or with your next message when you stopped the turn.' },
   { opens: 'OpenCode in a terminal', host: 'OpenCode', surfaces: ['CLI TUI'] },
   { opens: 'OpenCode desktop app or web page', host: 'OpenCode', surfaces: ['Desktop App', 'Web UI'], note: 'its plugin reports it as the terminal, so the board treats it the same.' },
   { opens: 'Cursor', host: 'Cursor', surfaces: ['IDE (Composer)'] },
@@ -181,12 +183,13 @@ const routeCell = (route, file, directory, s, surface) => {
 }
 
 // When an answer reaches a person's row in one state: only the routes that the board offers, those with a live note.
-const arrival = (rows, state) => {
+const arrival = (rows, state, isAtTurnEnd = false) => {
   const lines = new Set(rows.flatMap(row => {
     const route = row.routes?.[state]
     return route && route.surfaces.includes(row.surfaceId) && isNote(routeRecord(route, row.surfaceId)) ? [routeLine(route, row.surfaceId)] : []
   }))
   const said = ROUTE_LINES.filter(line => line !== 'none' && lines.has(line)).map(line => state === 'idle' && line === 'stepEnd' ? 'As it ends the reply that asked you' : arrives[line])
+  if (isAtTurnEnd && said.length) said.unshift('As its turn ends')
   return said.length ? said.map((one, at) => at ? one[0].toLowerCase() + one.slice(1) : one).join(', or ') : arrives.none
 }
 
@@ -202,10 +205,10 @@ const peopleTable = (rows, file) => {
     '| --- | --- | --- | --- | --- |',
     ...shown.map(one => {
       const open = of(one.host, one.surfaces), closed = of(one.host, one.closed ?? [])
-      const live = [...new Set([...open, ...closed].flatMap(row => row.evidence ?? []))].sort()
+      const live = [...new Set([...[...open, ...closed].flatMap(row => row.evidence ?? []), ...one.live ?? []])].sort()
       const failed = one.failed && `${arrives.none}: [it failed in ${one.failed.release}](https://github.com/WenyuChiou/agent-board/issues/${one.failed.issue})`
       return '| ' + [
-        one.opens, failed ?? (one.isAfterQuit ? 'After you quit it' : arrival(open, 'idle')), failed ?? arrival(open, 'working'),
+        one.opens, failed ?? (one.isAfterQuit ? 'After you quit it' : arrival(open, 'idle')), failed ?? arrival(open, 'working', one.isAtTurnEnd),
         arrival(one.isAfterQuit ? open : [...open, ...closed], one.isAfterQuit ? 'idle' : 'ended'),
         live.map(path => link(path, file, /\d{4}-\d{2}-\d{2}/.exec(path)[0])).join(', ') || 'Not yet',
       ].join(' | ') + ' |'

@@ -122,7 +122,7 @@ test('the support table for a person has one row for each thing they open, in pl
     assert.doesNotMatch(row.join(' '), /\bTUI\b|xclusive|owner|proxy|Daemon|stdin|P\d|nextTurn|stepEnd|afterWait/, row[0])
   }
   const row = name => rows.find(one => one[0] === name)
-  assert.deepEqual(row('Antigravity in a terminal (`agy`)').slice(1, 4), ['At once, or with your next message to it', 'With your next message to it', 'Copy it yourself'])
+  assert.deepEqual(row('Antigravity in a terminal (`agy`)').slice(1, 4), ['At once, or with your next message to it', 'As its turn ends, or with your next message to it', 'Copy it yourself'])
   assert.deepEqual(row('Codex in a terminal').slice(1, 4), ['After a short wait, or with your next message to it', 'When the step it is on ends', 'The board continues the conversation in the background'])
   // Every surface of a receiver is named by some row: one with a new name would get a "Host: Surface" row of its own.
   assert.deepEqual(names.filter(name => name.includes(': ')), [])
