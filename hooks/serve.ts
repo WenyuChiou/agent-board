@@ -2771,7 +2771,7 @@ const PAGE_SCRIPT = String.raw`
         if (isSettled) return;
         if (attempt.isStopped || isClosed) { settle(true, null); return; }
         if (tries >= SEND_TRIES) { settle(false); return; }
-        if (tries === 1 && onRetry) onRetry();
+        if (tries === 1) { body.isAgain = true; if (onRetry) onRetry(); }
         tries++;
         call('/api/act', body, undefined, false, true).then(function (data) {
           // A body cut off on its way is no answer the page can trust; a refusal with one is an answer.
@@ -2790,8 +2790,8 @@ const PAGE_SCRIPT = String.raw`
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
     var slot = JSON.stringify([key, session, asked]);
-    var attempt = messageAttempts[slot];
-    if (!attempt || attempt.text !== text) {
+    var attempt = messageAttempts[slot], isAgain = !!attempt && attempt.text === text;
+    if (!isAgain) {
       // Other words are another message: a send of the earlier words still trying stops, and its answer says nothing.
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
@@ -2805,6 +2805,7 @@ const PAGE_SCRIPT = String.raw`
     if (results[key]) results[key].messageId = attempt.id;
     var body = { key: key, type: 'message', id: attempt.id, text: text, connection: delivery.id, turn: delivery.turn, session: session, asked: asked || '', fp: fp };
     if (delivery.hostTurn) body.hostTurn = delivery.hostTurn;
+    if (isAgain) body.isAgain = true;
     // A press made again while its send still tries joins that send: one send per message on this page (#1843, B3.1).
     if (!attempt.sending) attempt.sending = sendTries(attempt, body, function () {
       if (attempt.isStopped || isReceiptShown(key, attempt.id)) return;
@@ -2814,6 +2815,8 @@ const PAGE_SCRIPT = String.raw`
     var hasStoredReceipt = false;
     return attempt.sending.then(function (data) {
       if (attempt.isStopped || !data) { busyOff(go, false); return false; }
+      // The board no longer knows whether it had this message (#2771): the next press is a new one.
+      if (data.isForgotten) delete messageAttempts[slot];
       hasStoredReceipt = !!(data.ok && data.receipt && data.receipt.id === attempt.id);
       if (data.ok && data.receipt) releaseFinishedAttempt(data.receipt, isClaudeAgent(delivery && delivery.agent), delivery && delivery.agent);
       var receiptStatus = data.receipt && data.receipt.status;

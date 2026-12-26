@@ -2710,9 +2710,10 @@ const sendAnswer = async (action: Send): Promise<{ note: string; tone: 'done' | 
   const { route } = action
   const slot = JSON.stringify([action.key, route.session, route.asked])
   const kept = answerAttempts.get(slot)
-  const id = kept !== undefined && kept.text === action.text ? kept.id : `AB-${randomUUID()}`
+  const isAgain = kept !== undefined && kept.text === action.text
+  const id = isAgain ? kept.id : `AB-${randomUUID()}`
   const body = route.mode === 'connected' && route.delivery !== undefined
-    ? { key: action.key, type: 'message', id, text: action.text, connection: route.delivery.id, turn: route.delivery.turn, session: route.session, asked: route.asked, fp: route.fp }
+    ? { key: action.key, type: 'message', id, ...(isAgain ? { isAgain } : {}), text: action.text, connection: route.delivery.id, turn: route.delivery.turn, session: route.session, asked: route.asked, fp: route.fp }
     : { key: action.key, type: 'send', text: action.text, session: route.session, asked: route.asked, fp: route.fp }
   answerAttempts.set(slot, { id, text: action.text })
   try {

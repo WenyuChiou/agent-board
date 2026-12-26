@@ -4390,6 +4390,41 @@ test('a pause of the messages between AIs outlives a damaged message file, and o
   } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('an answer pressed again after a damaged message file is not sent a second time unasked (#2771)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-again-'))
+  let board
+  const press = more => board.call('/api/act', { key: 'none', type: 'message', id: 'AB-BEFORE-THE-CRASH', text: 'Yes', session: 'alpha', connection: 'gone', turn: 'session', ...more })
+  try {
+    const messages = join(dir, 'messages')
+    mkdirSync(messages, { mode: 0o700 })
+    acceptedMailboxFixture(messages)
+    board = await start(dir)
+    assert.notEqual((await press({ isAgain: true })).body.note, EN.messagesForgotten)
+    await board.close()
+    damageStore(messages)
+    board = await start(dir)
+    const refused = await press({ isAgain: true })
+    assert.equal(refused.status, 409)
+    assert.deepEqual(refused.body, { note: EN.messagesForgotten, isForgotten: true })
+    // A first press is a new message, and meets only the checks of its card.
+    assert.notEqual((await press({})).body.note, EN.messagesForgotten)
+  } finally { await board?.close().catch(() => undefined); await removeKilledPageFolder(dir) }
+})
+
+test('a pause of the messages between AIs stays on when the file that stands for it cannot go (#2771)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-unpause-')), now = Date.now()
+  let store
+  try {
+    store = createMessaging(dir)
+    store.act('peer-pause', { isPaused: true }, now)
+    // A folder in its place: no unlink takes it away.
+    unlinkSync(join(dir, 'peer-messages.paused'))
+    mkdirSync(join(dir, 'peer-messages.paused'))
+    assert.throws(() => store.act('peer-pause', { isPaused: false }, now))
+    assert.equal(JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).pausePeerMessages, true)
+  } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('the page speaks of a damaged message file for a day and the board keeps the file for a week (#2771)', () => {
   const at = age => Date.now() - age
   const opened = (...ages) => {
@@ -11072,6 +11107,30 @@ test('a send that gets no answer stops trying again after 30 s and says it canno
   const card = page.cards().find(one => page.inputs(one).length)
   assert.equal(page.inputs(card)[0].value, 'Continue')
   assert.deepEqual(await page.runTimers('retrySend'), [])
+})
+
+test('a send tried again says so, and the press after a board that lost its messages is a new message (#2771)', async () => {
+  let tries = 0
+  const { page, press } = await retryPage(async () => {
+    tries += 1
+    if (tries === 1) throw new Error('synthetic crash')
+    return tries === 2
+      ? { ok: false, json: async () => ({ note: EN.messagesForgotten, isForgotten: true }) }
+      : { ok: false, json: async () => ({ note: EN.messagesBusy }) }
+  }, claudeLive())
+  await press('Continue')
+  await page.runTimers('retrySend')
+  assert.deepEqual(page.requests.map(one => one.body.isAgain), [undefined, true])
+  assert.equal(page.requests[1].body.id, page.requests[0].body.id)
+  assert.ok(page.text().includes(EN.messagesForgotten), page.text())
+  await press('Continue')
+  assert.equal(page.requests.length, 3)
+  assert.notEqual(page.requests[2].body.id, page.requests[0].body.id)
+  assert.equal(page.requests[2].body.isAgain, undefined)
+  // Any other refusal keeps the id, so the next press of the same words says that it is one more try.
+  await press('Continue')
+  assert.equal(page.requests[3].body.id, page.requests[2].body.id)
+  assert.equal(page.requests[3].body.isAgain, true)
 })
 
 // The board stores each try's message (the same one, for one id); `answer` says what reaches the page.

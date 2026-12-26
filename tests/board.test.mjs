@@ -10442,7 +10442,7 @@ const terminalLostAnswer = async lose => {
 <!-- /auto session=e5f6a7b8 -->
 `, ROUTES_ENV, ['--messages-dir', messages])
   // A page in front of the real one: the first answer press reaches the board, and its answer is lost on the way back.
-  const ids = []
+  const ids = [], again = []
   const forward = (req, res, body, isLost) => {
     const back = request({ host: '127.0.0.1', port: board.port, method: req.method, path: req.url, headers: { ...req.headers, host: `127.0.0.1:${board.port}` }, agent: false }, answer => {
       if (isLost && lose === 'drop') return answer.resume().on('end', () => req.socket.destroy())
@@ -10463,7 +10463,11 @@ const terminalLostAnswer = async lose => {
     const chunks = []
     req.on('data', chunk => chunks.push(chunk)).on('end', () => {
       const body = Buffer.concat(chunks)
-      if (req.url === '/api/act') ids.push(JSON.parse(body.toString('utf8')).id)
+      if (req.url === '/api/act') {
+        const sent = JSON.parse(body.toString('utf8'))
+        ids.push(sent.id)
+        again.push(sent.isAgain)
+      }
       forward(req, res, body, req.url === '/api/act' && ids.length === 1)
     })
   })
@@ -10482,6 +10486,8 @@ const terminalLostAnswer = async lose => {
     const out = await play('y y')
     assert.equal(ids.length, 2, out)
     assert.equal(ids[1], ids[0])
+    // The second says so, for a board that lost its message file in between (#2771).
+    assert.deepEqual(again, [undefined, true])
     assert.ok(out.includes('You answered “Yes, go ahead”.'), out)
     const polled = (await board.call('POST', '/api/messages/poll', { body: { connection: registered.id, secret: registered.secret, turn: 'turn1', receive: true } })).json()
     assert.deepEqual(polled.messages.map(message => message.text), ['Yes, go ahead'])

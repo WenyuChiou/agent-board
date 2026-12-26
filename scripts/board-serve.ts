@@ -1943,6 +1943,8 @@ export const startServer = (o: ServeOptions): void => {
           if (tooLong !== '') return json(res, 409, { note: tooLong })
           return sendMessage({ id: known.id, target: known.target, turn: known.turn, text: again }, agentOf(known.to))
         }
+        // A press made again after a crash damaged the message file: its first send may have arrived, so the person looks first (#2771).
+        if (!isLan && text(body.type) === 'message' && body.isAgain === true && messaging.isForgotten(Date.now())) return json(res, 409, { note: o.s.messagesForgotten, isForgotten: true })
         if (!isLan && isStopping && text(body.type) === 'message') return json(res, 503, { error: 'BOARD_STOPPING', note: o.s.messagesStopping })
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
