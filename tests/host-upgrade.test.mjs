@@ -1748,6 +1748,20 @@ test('an update of one AI also names the AI that uses the shared file it wrote (
   assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor and OpenCode.\n")
 })
 
+test('an update does not name an AI whose shared file the person edited while the question waited (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderSkill(f)
+  beforeUses(f)
+  // The edit lands between the preview and the apply: right before the apply reads the files.
+  const preload = join(f.home, 'late-edit.cjs')
+  writeFileSync(preload, `if (process.argv.includes('--apply')) require('node:fs').appendFileSync(${JSON.stringify(sharedSkill(f))}, '\\nMy own line\\n')\n`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { input: 'y\n', env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.match(readFileSync(sharedSkill(f), 'utf8'), /My own line/)
+  assert.equal(existsSync(`${sharedSkill(f)}.new`), true)
+  assert.match(output, /Updated the board's files for Cursor\.\n/)
+})
+
 test('an update whose approval fails still names the AI whose files it wrote (#2368)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
