@@ -2179,7 +2179,7 @@ test('doctor prints the two facts of an AI that is set up, and they change no ex
   writeFileSync(f.progress, `## synthetic\n<!-- auto session=a1b2c3d4 agent=cursor state=working updated=${updated} -->\n### Work\n- [~] Step\n<!-- /auto session=a1b2c3d4 -->\n`)
   const plain = f.doctor()
   assert.equal(plain.status, 0, plain.stderr)
-  assert.match(plain.stdout, /^OpenCode — No report on the board, send a message in a new session to start · Answers: while a session is open$/m)
+  assert.match(plain.stdout, /^OpenCode — No report on the board, give it a task in a new session to start · Answers: while a session is open$/m)
   assert.doesNotMatch(plain.stdout, /^Cursor/m, 'an old block alone adds no line')
   assert.doesNotMatch(plain.stdout, /^Muse/m)
   const facts = readChecks(f.doctor('--json'), 0).filter(check => check.check === 'ai')
