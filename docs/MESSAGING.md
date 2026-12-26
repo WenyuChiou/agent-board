@@ -713,13 +713,13 @@ A receiver that registers with `marksStart` names on each poll, as `holds`, the 
 deliveries hold, each as `<message id> <ACK code>`: at most 8, anything else refused with
 `INVALID_RECEIVE`. Before it claims, the board puts back in the queue every claim of that connection
 that the list does not name and that nobody said `starting` for, so a claim whose poll answer the
-receiver never read is handed out again. Its next hand-out has the ACK code after the old one, so a
-late receipt for the old one is refused (an answer that a Codex app wait took and gave back in
-between gets a new random code instead). A claim past the 30-minute limit expires as before, and a
-contested connection puts nothing back. A claim handed out again while the receiver is still ending
-its first delivery is delivered at once: the board refuses what the first one still says, `starting`
-too, so only the new one can start the message. The register answer says `holds: true`, and the
-client sends the list only to a board that said so (#2751).
+receiver never read is handed out again. Its next hand-out has the ACK code after the old one. An
+answer that a Codex app wait took and gave back in between gets a new random code instead, which can
+be an earlier one again. A claim past the 30-minute limit expires as before, and a contested
+connection puts nothing back. A claim handed out again while the receiver is still ending its first
+delivery is delivered at once: when the two codes differ, the board refuses what the first one still
+says, `starting` too, so only the new one can start the message. The register answer says `holds:
+true`, and the client sends the list only to a board that said so (#2751).
 Upgrade the board and native connector together for this protocol addition. A disconnect
 still closes the binding; a native delivery failure after claiming is never auto-replayed.
 
