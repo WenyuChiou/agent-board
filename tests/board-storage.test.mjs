@@ -665,6 +665,9 @@ test('the line about a damaged board stands above the tasks, where a full termin
   const printed = act(['--print'])
   const said = printed.indexOf('The board file was damaged'), task = printed.indexOf('project-0')
   assert.ok(said > 0 && task > said, printed)
+  // Cut into rows of the terminal's width, so a board that fills the screen loses no row of it to a long line.
+  const rows = printed.slice(said, task).split('\n')
+  assert.ok(rows.every(row => row.length <= 80) && rows.length > 2, printed)
   assert.match(JSON.parse(act(['--json'])).notices[0], /^The board file was damaged/)
 }))
 

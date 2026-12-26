@@ -1676,7 +1676,7 @@ test('a progress.md that a computer crash filled with zeros is told apart from o
   const said = f.doctor()
   assert.equal(said.status, 1, said.stderr)
   assert.match(said.stdout, /progress\.md was damaged, probably when the computer stopped/)
-  assert.match(said.stdout, /let an AI report once, or tick a step or archive a task on the board \(npx @wenyuchiou\/agent-board\): any of these repairs the file/)
+  assert.match(said.stdout, /tick a step or archive a task on the board \(npx @wenyuchiou\/agent-board\), or wait until an AI writes its task there: any of these repairs the file/)
   const fixed = f.doctor('--fix')
   assert.match(fixed.stdout, /Not repaired here — BOARD_LOST <board>\/progress\.md/)
   assert.deepEqual(snapshot(f.home), before)

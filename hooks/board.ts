@@ -402,7 +402,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const headerLines = (): string[] => {
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
     if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
-    if (view.warning) head.push(c('alert', view.warning), '')
+    if (view.warning) head.push(...wrapNote(view.warning, o.width, isWideLang(s)).map(part => c('alert', part)), '')
     if (view.details) head.push(c('quiet', view.details), '')
     return head
   }
