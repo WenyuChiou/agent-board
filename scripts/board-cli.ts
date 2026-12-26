@@ -1370,6 +1370,9 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
     const before = isFreshRead ? readFresh(file) : read(file)
     const lost = file === path && isFreshRead ? lostRead : null
+    // The text alone does not show a change to a damaged board, since the copy stands in for what was lost.
+    const hasMoved = (): boolean => readFresh(file) !== before ||
+      (file === path && (lost === null ? lostRead !== null : lostRead === null || !lostRead.damaged.equals(lost.damaged)))
     const isLedger = file === questionsPath(path)
     if (isLedger && tornQuestions(before)) {
       if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
@@ -1427,7 +1430,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
         // `change` can take long (a sweep reads and writes question files for each block that
         // asks), and a rename over a file another agent wrote meanwhile would undo that write:
         // look at the file once more and make the change again from what it holds now.
-        if (readFresh(file) !== before) {
+        if (hasMoved()) {
           unlinkSync(temp)
           isOwned = false
           continue
@@ -1443,7 +1446,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
           patiently(() => {
             if (lastError !== undefined) {
               if (isLedger && !existsSync(file)) return
-              if (readFresh(file) !== before) {
+              if (hasMoved()) {
                 isChanged = true
                 return
               }

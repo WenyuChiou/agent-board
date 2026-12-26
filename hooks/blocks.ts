@@ -676,7 +676,7 @@ const hasExtraTask = (visible: readonly (string | null)[], span: BlockSpan): boo
   return false
 }
 
-const twinPeers = (spans: readonly BlockSpan[], target: BlockSpan, visible: readonly (string | null)[]) => {
+export const twinPeers = (spans: readonly BlockSpan[], target: BlockSpan, visible: readonly (string | null)[]) => {
   if (target.resume == null) return []
   const agent = (target.agent || 'claude').toLowerCase()
   return spans.filter(other => other.resume === target.resume && (other.agent || 'claude').toLowerCase() === agent).map(span => {

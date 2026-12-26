@@ -1,4 +1,6 @@
-import { closingLinesOf, eolOf, linesOf, manualTaskLast, scanBlocks, seenOf } from './blocks'
+import { closingLinesOf, eolOf, linesOf, manualTaskLast, scanBlocks, seenOf, twinPeers } from './blocks'
+import { readable } from './parse'
+import { pickTwinWinner } from './runs'
 
 // A hard stop of the computer can leave progress.md at its full length with zero bytes where its text was (#2771): the file
 // system kept the new name and size, and the text had not reached the disk. The zeros are one run. `before` and `after` are
@@ -66,40 +68,63 @@ const tailOf = (after: string): string[] => {
   return closes >= 0 && (opens < 0 || closes < opens) ? lines.slice(closes + 1) : lines
 }
 
+// Which of one conversation's blocks the board would show: of those with a time the newest, a finished or working one as
+// hooks/runs.ts weighs it, and on equal terms the one that stands last here.
+const shown = (blocks: readonly (readonly string[])[]): number => {
+  const lines = blocks.flat(), spans = scanBlocks(lines)
+  const timed = spans.filter(span => span.updated > 0)
+  const pool = timed.length > 0 ? timed : spans
+  const peers = twinPeers(pool, pool[0]!, readable(lines))
+  // A block without a `resume` has no peers there: the newest of them.
+  const best = peers.length > 0 ? pickTwinWinner(peers).span : pool.reduce((a, b) => (b.updated >= a.updated ? b : a))
+  return spans.indexOf(best)
+}
+
 // The board after a loss: the last good copy, with each task that the damaged file still holds whole in the place of the
-// copy's, then what was added after the zeros. Without a copy it is what the damaged file still holds. The caller keeps the
+// copy's (of one conversation's blocks the one the board would show), then what was added after the zeros. Without a copy it is what the damaged file still holds. The caller keeps the
 // lost text's own remains in a file, since lines that are in no whole task are not used beside a copy.
 export const restoredBoard = (copy: string, lost: LostBoard): string => {
   const { lines: head, isTaskCut } = headOf(lost.before), tail = lost.isAdded ? [] : tailOf(lost.after), late = lost.isAdded ? linesOf(lost.after) : []
   const lines = copy === '' ? [...head, ...tail] : linesOf(copy)
   const there = allPieces(lines).map(piece => piece.key)
-  const newer = new Map<string, { project: string; lines: string[] }>()
-  for (const part of [head, tail, late]) {
+  type Found = Piece & { from: string[] }
+  const textOf = (piece: Found): string[] => piece.from.slice(piece.start, piece.end + 1)
+  // Each task of the damaged file that can take a place. Without a copy its head and tail are the board already.
+  const found = new Map<string, Found[]>()
+  for (const part of copy === '' ? [late] : [head, tail, late]) {
     for (const piece of piecesOf(part)) {
       const isLast = isTaskCut && part === head && part.slice(piece.end + 1).every(line => line.trim() === '')
       // A task kept by hand is known by its project too, and the hole may have taken that heading. One that the board holds
       // already stays as it is there when the hole may have cut this one, or when its title is there twice.
       if (piece.isHand && (piece.project === '' || there.filter(key => key === piece.key).length > (isLast ? 0 : 1))) continue
-      newer.set(piece.key, { project: piece.project, lines: part.slice(piece.start, piece.end + 1) })
+      found.set(piece.key, [...(found.get(piece.key) ?? []), { ...piece, from: part }])
     }
   }
-  const placed = new Set<string>()
-  for (const { key, start, end } of piecesOf(lines).reverse()) {
-    const piece = newer.get(key)
-    if (piece === undefined) continue
-    lines.splice(start, end - start + 1, ...piece.lines)
-    newer.delete(key)
-    placed.add(key)
+  const base = piecesOf(lines).map(piece => ({ ...piece, from: lines }))
+  const edits: { in: string[]; start: number; end: number; put: string[] }[] = []
+  const drop = (piece: Found): void => { edits.push({ in: piece.from, start: piece.start, end: piece.from[piece.end + 1]?.trim() === '' ? piece.end + 1 : piece.end, put: [] }) }
+  const rest: { project: string; lines: string[] }[] = []
+  for (const [key, newer] of found) {
+    const old = base.filter(piece => piece.key === key), all = [...old, ...newer]
+    const best = newer[0]!.isHand ? all.at(-1)! : all[shown(all.map(textOf))]!
+    const isNew = newer.includes(best), isLate = best.from === late
+    const target = old.length === 0 ? undefined : old[newer[0]!.isHand ? 0 : shown(old.map(textOf))]
+    // A conversation that was reported under another project since the copy goes there.
+    const isPut = isNew && target !== undefined && (best.project === '' || best.project === target.project)
+    if (isPut) edits.push({ in: lines, start: target.start, end: target.end, put: textOf(best) })
+    else if (isNew) {
+      if (target !== undefined) drop(target)
+      if (!isLate) rest.push({ project: best.project, lines: textOf(best) })
+    }
+    // What was added after the zeros stays where it was added, unless it went into the copy's place or lost to another.
+    for (const piece of newer.filter(one => one.from === late && (one !== best || isPut))) drop(piece)
   }
+  // From the end of each, so the places of the others stay.
+  for (const edit of edits.sort((a, b) => b.start - a.start)) edit.in.splice(edit.start, edit.end - edit.start + 1, ...edit.put)
   // The rest of what was added keeps its order; a heading with nothing left under it goes.
-  for (const { key, start, end } of piecesOf(late).reverse()) {
-    if (placed.has(key)) late.splice(start, end - start + 1)
-    else newer.delete(key)
-  }
   const kept = late.filter((line, at) => !/^## /.test(line) || late.slice(at + 1).find(next => next.trim() !== '')?.startsWith('## ') === false)
   // A block whose heading the hole took comes first, so under the board's last project: better there than nowhere.
-  const rest = [...newer.values()].sort((a, b) => Number(a.project === '') - Number(b.project === ''))
-  for (const { project, lines: piece } of rest) kept.unshift(...(project === '' ? [] : [`## ${project}`, '']), ...piece, '')
+  for (const { project, lines: piece } of rest.sort((a, b) => Number(a.project === '') - Number(b.project === ''))) kept.unshift(...(project === '' ? [] : [`## ${project}`, '']), ...piece, '')
   while (kept[0]?.trim() === '') kept.shift()
   while (lines.at(-1)?.trim() === '') lines.pop()
   const all = kept.some(line => line.trim() !== '') ? [...lines, ...(lines.length > 0 ? [''] : []), ...kept] : lines

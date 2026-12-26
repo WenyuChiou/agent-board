@@ -943,7 +943,9 @@ const main = () => {
       const name = basename(file)
       // A lock file that doctor --fix moved aside (<progress>.agent-board-lock.doctor-<time>.aside) is named too (#2311): remove
       // keeps it, since deleting a file its plan never listed is not its call, and naming it says what is left in the folder.
-      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || doctorAsides(progress).some(aside => basename(aside) === name)
+      // The board's own copy, and what was left of a damaged or cut-off board, hold the tasks too (#2771).
+      const beside = name.startsWith(`${basename(progress)}.`) ? name.slice(basename(progress).length) : ''
+      return name === basename(progress) || /^\.(?:last-good|torn-[0-9a-f]{16})$/.test(beside) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || doctorAsides(progress).some(aside => basename(aside) === name)
     })
     try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
     const keptFiles = keptDataFiles.filter(isKept)
