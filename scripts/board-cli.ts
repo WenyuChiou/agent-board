@@ -3209,6 +3209,7 @@ const serveChild = (): void => {
         return result
       },
       idleMs: idleMs(),
+      isIdleDefault: !hasFlag('--idle-minutes'),
       // The page that can answer approvals is the one the board opens itself (D3, #1318).
       // A board that opens no window where it runs says it tried nothing, so the caller opens the page.
       open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : new Promise<LaunchResult>(done => openInBrowser(url, done, asApp))),

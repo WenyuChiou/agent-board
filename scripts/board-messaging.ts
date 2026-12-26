@@ -487,6 +487,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
     if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
   }
+  // In memory only. An automatic receiver polls whether or not anyone uses its session, so it does not count (#2624).
+  let sessionSeen = 0
+  const noteSession = (one: Live, now: number): void => { if (one.keepsQueued !== true) sessionSeen = now }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
     if (!one || typeof secret !== 'string' || !same(one.secret, secret) || one.expires <= now) throw new Error('CONNECTOR_NOT_CONNECTED')
@@ -543,6 +546,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const to = address(agent, session)
       return state.messages.some(one => one.to === to && !isFinished(one))
     },
+    // When an ordinary session last registered or polled, 0 before any did (the page server's idle exit, #2624).
+    sessionSeen: (): number => sessionSeen,
     close: (): void => {
       if (isClosed) return
       codexWait.end(Date.now())
@@ -679,6 +684,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // Its id goes on the list in this save, before the connection exists: a save that fails leaves no connection (#2634).
         if (one.keepsQueued === true) save(withReceiver(rebindMessages(state, one, id => connections.has(id)), one.id, true), now)
         connections.set(one.id, one)
+        noteSession(one, now)
         return { ...one, leaseMs: LEASE_MS }
       }
       if (action === 'send') {
@@ -813,6 +819,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
       connections.set(one.id, next)
+      noteSession(one, now)
       return { messages: claimed.messages.map(message => ({ ...message, prompt: deliveryText(message) })), leaseMs: LEASE_MS, contested: one.contested === true }
     },
   }

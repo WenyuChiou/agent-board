@@ -118,6 +118,8 @@ export type ServeOptions = {
   // The hub of the default folder could not publish its owner record: it has stopped and given its lock back (#1472 review).
   onStoreError?: (error: unknown) => void
   idleMs: number
+  // No --idle-minutes was given: idleMs is the default limit, and a connected session counts as use (#2624).
+  isIdleDefault?: boolean
   // Opens the page in the person's browser at this address (with its one-time approval key) and
   // says whether a window opened. Absent: the board script opens the page itself, and that page
   // cannot answer approvals. `null`: this board opens no window where it runs (over SSH, a test's
@@ -2286,12 +2288,15 @@ export const startServer = (o: ServeOptions): void => {
     // this check runs in, so it starts a chain of setImmediate hops over several poll phases, and only the last hop of a
     // chain no stall broke stops the board (#1958, board-idle.ts).
     let idlePending: { timer: ReturnType<typeof setTimeout> | null; immediate: ReturnType<typeof setImmediate> | null } | null = null
+    // With no limit of the person's own (#2624) the time runs from an ordinary session's last register or poll too, so the
+    // board a session is connected to does not go under it.
+    const lastUsed = (): number => o.isIdleDefault === true ? Math.max(lastSeen, messaging.sessionSeen()) : lastSeen
     const judgeIdle = (watch: IdleWatch | null): void => {
       idlePending = null
       if (isStopping) return
       const now = Date.now()
       touchWaiting(now)
-      const step = idleStep(watch, now, lastSeen, isBusySending(), o.idleMs)
+      const step = idleStep(watch, now, lastUsed(), isBusySending(), o.idleMs)
       if (step.kind === 'stop') stop()
       else if (step.kind === 'hop') idlePending = { timer: null, immediate: setImmediate(() => judgeIdle(step.watch)) }
       else if (step.kind === 'retry') idlePending = { timer: setTimeout(() => judgeIdle(null), IDLE_RETRY_MS), immediate: null }

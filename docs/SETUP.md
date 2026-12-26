@@ -130,7 +130,7 @@ missing file.
 
 On Windows use the exact Node and script paths printed by setup. Closing a browser tab
 leaves the local service running. Close the board (the red power button) stops it;
-`--idle-minutes 30` opts into idle shutdown. No startup service is installed.
+The page server closes itself after 60 minutes with no page asking and no session connected (a receiver the board runs itself does not count); `--idle-minutes 30` sets a time that counts page requests only, and `--idle-minutes 0` never closes it. No startup service is installed.
 
 To run the normal archive sweep without a Claude session:
 

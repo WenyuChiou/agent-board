@@ -4615,6 +4615,298 @@ test('receiver polls do not keep an idle page open', async () => fixture(async b
   try { await waitFor(() => isExited) } finally { clearInterval(timer) }
 }, '', ['--idle-minutes', '0.01']))
 
+// #2624: the idle exit's case table for a page started with no --idle-minutes: it closes 60 minutes after the last page request or
+// the last register or poll of an ordinary session, whichever is later. The board's clock moves forward by the milliseconds a request
+// names in `x-synthetic-jump`, once that request's body is read, so the request itself runs on the new time; the check that comes
+// every 30 s comes every 100 ms here, and so do the polls the board's own Codex receiver makes every 2 s. Receiver calls
+// (/api/messages/*) never count as a page asking.
+const connectionOf = one => ({ connection: one.id, secret: one.secret, turn: one.turn })
+const whoOf = one => ({ connection: one.id, secret: one.secret })
+const idleClock = `const http = require('node:http')
+const real = Date.now, every = global.setInterval
+let jump = 0
+Date.now = () => real() + jump
+global.setInterval = (run, ms, ...rest) => every(run, ms === 30000 || ms === 2000 ? 100 : ms, ...rest)
+const emit = http.Server.prototype.emit
+http.Server.prototype.emit = function (event, req, ...rest) {
+  const by = event === 'request' ? Number(req.headers['x-synthetic-jump'] ?? 0) : 0
+  if (by > 0) req.once('end', () => { jump += by })
+  return emit.call(this, event, req, ...rest)
+}
+`
+const jumpBy = ms => ({ 'x-synthetic-jump': String(ms) })
+const MINUTE = 60_000
+// A board on a store of its own: `open` starts it, or starts it again on the same store, with no idle option or the one given.
+const idleWorld = async (fn, routes = testUnitRoutes) => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-idle-')), messagesDir = join(dir, 'messages'), boards = []
+  const open = async (idle = null, extra = []) => {
+    const board = await start(dir, idleClock, ['--messages-dir', messagesDir, ...(idle === null ? [] : ['--idle-minutes', idle]), ...extra], routes)
+    board.isGone = false
+    board.exited.then(() => { board.isGone = true })
+    boards.push(board)
+    return board
+  }
+  const stored = id => JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).messages.find(one => one.id === id)
+  try { await fn({ dir, open, stored }) } finally {
+    for (const board of boards) await board.close().catch(() => undefined)
+    await removeKilledPageFolder(dir)
+  }
+}
+// A Claude Code session's connection, registered as hooks/receiver.ts registers it.
+const idleJoin = async (board, session, headers) => {
+  const answer = await board.call('/api/messages/register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, headers)
+  assert.equal(answer.status, 200)
+  return answer.body
+}
+const idleText = id => `Synthetic message ${id}: reply with the ACK line.`
+const idleSend = (board, one, id) => board.call('/api/messages/send', { id, target: one.id, turn: one.turn, text: idleText(id) })
+// `minutes` of polls that take nothing, as while a turn runs: each connection once every 14 s of the board's clock (a lease is 15 s).
+const idlePolls = async (board, minutes, ...connections) => {
+  for (let at = 0; at < minutes * MINUTE; at += 14_000) {
+    for (const [index, one] of connections.entries()) assert.equal((await board.call('/api/messages/poll', { ...connectionOf(one), receive: false }, index === 0 ? jumpBy(14_000) : {})).status, 200)
+  }
+}
+// Time in which no session comes back: the clock moves on a request that is neither a page's nor a session's.
+const idlePass = async (board, minutes) => assert.equal((await board.call('/api/messages/targets', {}, jumpBy(minutes * MINUTE))).status, 200)
+// Several idle checks later the board still runs.
+const idleStays = async board => { await pause(500); assert.equal(board.isGone, false, board.stderr()) }
+const idleExits = async (board, ms = 5000) => {
+  const since = Date.now()
+  while (!board.isGone && Date.now() - since < ms) await pause(50)
+  assert.equal(board.isGone, true, `still running ${ms} ms later; ${board.stderr()}`)
+}
+// Nothing uses the board from here on: 59 minutes later it still runs, and 61 minutes later it has gone.
+const idleCloses = async board => { await idlePass(board, 59); await idleStays(board); await idlePass(board, 2); await idleExits(board) }
+// The session's take at its turn end (receive true), and its accepted receipt.
+const idleTake = async (board, one, id) => {
+  const claimed = (await board.call('/api/messages/poll', connectionOf(one))).body.messages.find(message => message.id === id)
+  assert.ok(claimed, `${id} handed out`)
+  return claimed
+}
+const idleReceipt = async (board, one, claimed, status) => {
+  const reply = status === 'acknowledged' ? { reply: 'ACK ' + claimed.nonce } : {}
+  assert.equal((await board.call('/api/messages/receipt', { id: claimed.id, nonce: claimed.nonce, status, ...reply, ...whoOf(one) })).status, 200, status)
+}
+
+test('a session that works keeps a default page past its 60 minutes, its message is taken and the ACK saved, and the page closes 60 minutes after the last poll (#2624)', { timeout: 60_000 }, () => idleWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  transportRow(dir, 'claude', 'working-session', 'working')
+  const one = await idleJoin(board, 'working-session')
+  const sent = await idleSend(board, one, 'AB-2624-STEP')
+  assert.deepEqual([sent.status, sent.body.line], [200, 'stepEnd'])
+  await idlePolls(board, 90, one)
+  await idleStays(board)
+  assert.equal(stored('AB-2624-STEP').status, 'queued')
+  const claimed = await idleTake(board, one, 'AB-2624-STEP')
+  await idleReceipt(board, one, claimed, 'accepted')
+  assert.deepEqual([stored('AB-2624-STEP').status, stored('AB-2624-STEP').error], ['accepted', ''])
+  // The turn the message started runs on.
+  await idlePolls(board, 90, one)
+  await idleStays(board)
+  await idleReceipt(board, one, claimed, 'acknowledged')
+  assert.deepEqual([stored('AB-2624-STEP').status, stored('AB-2624-STEP').error], ['acknowledged', ''])
+  await idleCloses(board)
+}, RECEIVER_ROUTES))
+
+test('a default page is still there for a session that stopped polling for 20 minutes: it registers again, and its accepted and its claimed message are acknowledged on the new connection (#2624)', { timeout: 60_000 }, () => idleWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  for (const session of ['gap-session', 'claim-gap-session']) transportRow(dir, 'claude', session)
+  const first = [await idleJoin(board, 'gap-session'), await idleJoin(board, 'claim-gap-session')], ids = ['AB-2624-GAP', 'AB-2624-CLAIMGAP']
+  await idlePolls(board, 45, ...first)
+  for (const [index, one] of first.entries()) assert.equal((await idleSend(board, one, ids[index])).status, 200)
+  const claimed = [await idleTake(board, first[0], ids[0]), await idleTake(board, first[1], ids[1])]
+  await idleReceipt(board, first[0], claimed[0], 'accepted')
+  // The lease (15 s) ran out long ago: each session registers again as a new connection, as hooks/receiver.ts does once a poll is refused.
+  const again = [await idleJoin(board, 'gap-session', jumpBy(20 * MINUTE)), await idleJoin(board, 'claim-gap-session')]
+  assert.deepEqual(again.map((one, index) => [one.id !== first[index].id, one.contested]), [[true, false], [true, false]])
+  assert.deepEqual(ids.map(id => [stored(id).status, stored(id).error]), [['accepted', 'DISCONNECTED'], ['uncertain', 'DISCONNECTED']])
+  // 65 minutes after the last page request, 20 after the last poll.
+  await idleStays(board)
+  await idleReceipt(board, again[1], claimed[1], 'accepted')
+  assert.deepEqual([stored(ids[1]).status, stored(ids[1]).error], ['accepted', ''])
+  // Both turns run on, on the new connections, and the board looks whether it is idle all the while.
+  await idlePolls(board, 5, ...again)
+  await idleStays(board)
+  for (const [index, one] of again.entries()) await idleReceipt(board, one, claimed[index], 'acknowledged')
+  assert.deepEqual(ids.map(id => [stored(id).status, stored(id).error]), [['acknowledged', ''], ['acknowledged', '']])
+  await idleCloses(board)
+}))
+
+test('a turn that starts late, after its message was reported unsure, keeps a default page while its session polls, and its ACK is saved (#2624)', () => idleWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  transportRow(dir, 'claude', 'late-turn-session')
+  const one = await idleJoin(board, 'late-turn-session')
+  await idlePolls(board, 45, one)
+  assert.equal((await idleSend(board, one, 'AB-2624-LATE')).status, 200)
+  const claimed = await idleTake(board, one, 'AB-2624-LATE')
+  // hooks/receiver.ts says so 30 s after it handed the message over and no turn began; the turn may still come.
+  assert.equal((await board.call('/api/messages/receipt', { id: claimed.id, nonce: claimed.nonce, status: 'uncertain', error: 'DELIVERY_UNCERTAIN', ...whoOf(one) })).status, 200)
+  assert.deepEqual([stored('AB-2624-LATE').status, stored('AB-2624-LATE').error], ['uncertain', 'DELIVERY_UNCERTAIN'])
+  await idlePolls(board, 20, one)
+  await idleStays(board)
+  await idleReceipt(board, one, claimed, 'acknowledged')
+  assert.deepEqual([stored('AB-2624-LATE').status, stored('AB-2624-LATE').error], ['acknowledged', ''])
+  await idleCloses(board)
+}))
+
+test('a session that comes back only every 20 minutes keeps a default page (#2624)', () => idleWorld(async ({ open }) => {
+  const board = await open()
+  for (let turn = 0; turn < 5; turn++) { await idleJoin(board, 'seldom-session', jumpBy(20 * MINUTE)); await idleStays(board) }
+  await idleCloses(board)
+}))
+
+test('two connections that contest a session keep a default page while they poll (#2624)', () => idleWorld(async ({ open }) => {
+  const board = await open()
+  const first = await idleJoin(board, 'contested-session'), second = await idleJoin(board, 'contested-session')
+  assert.equal(second.contested, true)
+  await idlePolls(board, 90, first, second)
+  await idleStays(board)
+  await idleCloses(board)
+}))
+
+test('a default page closes 60 minutes after the last poll of its sessions; after a restart an accepted message reads not confirmed and keeps its text, and neither it nor a claimed one is handed out again (#2624)', { timeout: 60_000 }, () => idleWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  for (const session of ['absent-session', 'absent-claim-session']) transportRow(dir, 'claude', session)
+  const one = await idleJoin(board, 'absent-session'), other = await idleJoin(board, 'absent-claim-session')
+  assert.equal((await idleSend(board, one, 'AB-2624-ABSENT')).status, 200)
+  assert.equal((await idleSend(board, other, 'AB-2624-ABSENT-CLAIM')).status, 200)
+  const claimed = await idleTake(board, one, 'AB-2624-ABSENT')
+  await idleReceipt(board, one, claimed, 'accepted')
+  // The second session took its message and has not said accepted.
+  await idleTake(board, other, 'AB-2624-ABSENT-CLAIM')
+  await idleCloses(board)
+  const before = stored('AB-2624-ABSENT')
+  assert.deepEqual([before.status, before.error, before.text, before.nonce], ['accepted', 'DISCONNECTED', idleText('AB-2624-ABSENT'), claimed.nonce])
+  // One that was handed out and never accepted runs out after 30 minutes (OPEN_LIMIT_MS), as it does on a page that stays.
+  const claimBefore = stored('AB-2624-ABSENT-CLAIM')
+  assert.deepEqual([claimBefore.status, claimBefore.error], ['uncertain', 'EXPIRED'])
+  const restarted = await open('0')
+  const after = stored('AB-2624-ABSENT')
+  assert.deepEqual([after.status, after.error, after.text, after.nonce, after.claimed], ['accepted', 'DISCONNECTED', idleText('AB-2624-ABSENT'), claimed.nonce, before.claimed])
+  assert.deepEqual(stored('AB-2624-ABSENT-CLAIM'), claimBefore)
+  // The sessions come back later: nothing is handed out to either a second time.
+  const back = await idleJoin(restarted, 'absent-session')
+  assert.deepEqual((await restarted.call('/api/messages/poll', connectionOf(back))).body.messages, [])
+  assert.deepEqual(stored('AB-2624-ABSENT'), after)
+  const otherBack = await idleJoin(restarted, 'absent-claim-session')
+  assert.deepEqual((await restarted.call('/api/messages/poll', connectionOf(otherBack))).body.messages, [])
+}))
+
+// The board runs an automatic receiver itself (registered unclaimed, as the Codex daemon's and OpenClaw's are), so its polls say
+// nothing about a session in use.
+test("an automatic receiver's polls do not keep a default page, and after the exit its message is still queued with its text (#2624)", { timeout: 60_000 }, () => idleWorld(async ({ dir, open, stored }) => {
+  const board = await open()
+  transportRow(dir, 'codex', 'automatic-session')
+  const automatic = (await board.call('/api/messages/register', { agent: 'codex', session: 'automatic-session', surface: SURFACE_IDS.cli, turn: 'turn1', unclaimed: true, marksStart: true })).body
+  assert.equal((await idleSend(board, automatic, 'AB-2624-AUTO')).status, 200)
+  // Its host refuses the message each time it takes it.
+  for (let time = 0; time < 3; time++) await idleReceipt(board, automatic, await idleTake(board, automatic, 'AB-2624-AUTO'), 'unsent')
+  await idlePolls(board, 58, automatic)
+  await idleStays(board)
+  // It polls on while the 60 minutes run out; the board that goes cuts the last poll off.
+  await idlePolls(board, 4, automatic).catch(error => { if (!/ECONNREFUSED|ECONNRESET|socket hang up/.test(String(error?.message))) throw error })
+  await idleExits(board)
+  // #2634: what a live automatic receiver was owed stays queued, text and all, across the exit.
+  await open('0')
+  assert.deepEqual([stored('AB-2624-AUTO').status, stored('AB-2624-AUTO').text], ['queued', idleText('AB-2624-AUTO')])
+}))
+
+// The board's own Codex receiver starts a turn that waits on an approval (#1516) in the last two minutes before the limit: a wait
+// is no delivery under way, and an automatic receiver's polls do not count, so the page goes on time and stops the turn.
+test("a Codex turn that waits on an approval does not keep a default page: it closes at its 60 minutes, interrupts the turn and leaves the message unsure (#2624)", { timeout: 90_000 }, () => idleWorld(async ({ dir, open, stored }) => {
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
+  const pidFile = join(dir, 'proxy.pid')
+  const daemon = codexDaemon(dir, { approval: 'hold', pidFile })
+  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
+  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
+  codexShortWait()
+  const saved = () => { const one = stored(codexId('AB-CX-001')); return [one?.status, one?.error] }
+  try {
+    const board = await open(null, ['--codex-send'])
+    delete process.env.AGENT_BOARD_CODEX_BIN
+    const first = await codexConnection(board)
+    // From here on no page asks. The jump ends the receiver's 15 s lease, so it registers again.
+    await idlePass(board, 58)
+    const connection = await waitFor(async () => (await board.call('/api/messages/targets', {})).body.connections.find(one => one.session === codexCurrent && one.id !== first.id))
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(() => saved()[0] === 'accepted')
+    // The last two minutes in steps of 8 s, each once the receiver's own poll has renewed its 15 s lease after the one before.
+    const lease = async () => { try { return (await board.call('/api/messages/targets', {})).body.connections.find(one => one.id === connection.id)?.expires } catch { return undefined } }
+    for (let step = 0; step < 30 && !board.isGone; step++) {
+      const before = await lease()
+      await board.call('/api/messages/targets', {}, jumpBy(8000)).catch(() => undefined)
+      for (const until = Date.now() + 5000; !board.isGone && Date.now() < until && await lease() < before + 7000;) await pause(50)
+    }
+    await idleExits(board, 10_000)
+    const proxy = Number(readFileSync(pidFile, 'utf8'))
+    await waitFor(async () => { try { process.kill(proxy, 0); return false } catch { return true } })
+    assert.deepEqual(codexInterrupts(daemon), ['turn-delivery'])
+    assert.deepEqual(saved(), ['uncertain', 'APPROVAL_TIMEOUT'])
+  } finally { delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false) }
+}, codexRoutes))
+
+test('a limit the person set, 60 minutes too, runs from the last page request while a session polls (#2624)', { timeout: 60_000 }, () => idleWorld(async ({ open }) => {
+  const board = await open('60')
+  const one = await idleJoin(board, 'polling-session')
+  await idlePolls(board, 58, one)
+  await idleStays(board)
+  await idlePolls(board, 4, one).catch(error => { if (!/ECONNREFUSED|ECONNRESET|socket hang up/.test(String(error?.message))) throw error })
+  await idleExits(board)
+}))
+
+test("a turn-end hold's looks keep an idle page as any request does, and the page closes after they stop (#2624)", async () => fixture(async (board, dir) => {
+  const conversation = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef03 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now() - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef03 -->\n`)
+  await board.call('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: 'agy TUI' })
+  const hold = mailboxId('antigravity', conversation)
+  let isExited = false
+  board.exited.then(() => { isExited = true })
+  for (const until = Date.now() + 3000; Date.now() < until;) { assert.equal((await board.call('/api/ping', undefined, { 'x-board-hold': hold })).status, 200); await pause(80) }
+  assert.equal(isExited, false, board.stderr())
+  // The hold stays live for HOLD_ALIVE_MS (6 s) after its last look, but only looks keep the server: it goes within the limit's own checks.
+  const stoppedAt = Date.now()
+  await waitFor(() => isExited)
+  assert.ok(Date.now() - stoppedAt < 4500, `exited ${Date.now() - stoppedAt} ms after the last look`)
+}, '', ['--idle-minutes', '0.01'], RECEIVER_ROUTES))
+
+test('only a register or a poll that the store takes, of a session that is not an automatic receiver, counts as its use (#2624)', () => startHub(hub => {
+  const now = Date.now()
+  const join = (session, at, extra = {}) => hub().act('register', { agent: 'codex', session, surface: 'CLI', turn: 'turn1', ...extra }, at)
+  const as = one => ({ connection: one.id, secret: one.secret, turn: 'turn1' })
+  assert.equal(hub().sessionSeen(), 0)
+  const automatic = join('auto-session', now, { unclaimed: true })
+  hub().act('poll', as(automatic), now + 1)
+  assert.equal(hub().sessionSeen(), 0)
+  const one = join('own-session', now + 2)
+  assert.equal(hub().sessionSeen(), now + 2)
+  hub().act('poll', { ...as(one), receive: false }, now + 3)
+  assert.equal(hub().sessionSeen(), now + 3)
+  // A message, a take of a list, a refused poll and a goodbye are no use of a session.
+  hub().act('send', { id: 'AB-2624-USE', target: one.id, turn: 'turn1', text: 'wait' }, now + 4)
+  hub().act('targets', {}, now + 5)
+  hub().snapshot(now + 6)
+  assert.throws(() => hub().act('poll', { ...as(one), secret: 'not-the-secret' }, now + 7), /CONNECTOR_NOT_CONNECTED/)
+  hub().act('disconnect', as(one), now + 8)
+  assert.throws(() => hub().act('poll', as(one), now + 9), /CONNECTOR_NOT_CONNECTED/)
+  assert.equal(hub().sessionSeen(), now + 3)
+}))
+
+test('a receipt that arrives after the idle exit is refused, and the next start reads the message as not confirmed (#2624)', () => startHub((hub, reopen, saved) => {
+  const now = Date.now()
+  const one = hub().act('register', { agent: 'codex', session: 'late-session', surface: 'CLI', turn: 'turn1' }, now)
+  hub().act('send', { id: 'AB-2624-LATE', target: one.id, turn: 'turn1', text: 'wait' }, now + 1)
+  const as = { connection: one.id, secret: one.secret, turn: 'turn1' }, who = { connection: one.id, secret: one.secret }
+  const claimed = hub().act('poll', as, now + 2).messages[0]
+  hub().act('receipt', { ...who, id: 'AB-2624-LATE', nonce: claimed.nonce, status: 'accepted' }, now + 3)
+  const before = saved('AB-2624-LATE')
+  hub().close()
+  assert.throws(() => hub().act('receipt', { ...who, id: 'AB-2624-LATE', nonce: claimed.nonce, status: 'acknowledged', reply: 'ACK ' + claimed.nonce }, now + 4), /MESSAGE_STORE_CLOSED/)
+  assert.deepEqual(saved('AB-2624-LATE'), before)
+  reopen()
+  const after = saved('AB-2624-LATE')
+  assert.deepEqual([after.status, after.error], ['accepted', 'DISCONNECTED'])
+}))
+
 // #1958: a call to a board that went names how the child ended and what it last wrote to stderr.
 const endOnFlag = `const flag = path.join(directory, 'end-now')
 const check = setInterval(() => { if (!fs.existsSync(flag)) return; clearInterval(check); process.stderr.write('synthetic board end note\\n'); process.exit(7) }, 20)
