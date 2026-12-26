@@ -738,7 +738,7 @@ restored on restart. They never send, retry, approve or create a progress block.
 
 <!-- messaging-matrix:start -->
 
-When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means: copy your answer from the card and paste it there. Where a live run of the current release failed, the card can still offer **Send**: copy the answer all the same. The [README](../README.md#supported-agents) lists the same agents with how to open the board in each.
+When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means: copy your answer from the card and paste it there. Where a live run of the current release failed, the card can still offer **Send**: copy the answer all the same. The [README](../README.md#supported-agents) says how to open the board in the main agents.
 
 | You open | It waits for your answer | It is working | You closed it | Tried live |
 | --- | --- | --- | --- | --- |
@@ -764,9 +764,9 @@ When an answer that you give on the board reaches the agent, for each thing you 
 | dot, Claude.ai, ChatGPT, DeepSeek or Grok in a browser | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 
 - **Codex in a terminal**: after a short wait when Codex's background service runs the session (seconds with a Codex window open, up to 10 minutes without), and with your next message when it does not. After you closed the window, only a session that this service ran takes an answer.
-- **Codex desktop app**: an answer that you send while the app is open waits up to 30 minutes for you to quit it. Closing its window is not enough. After 0.26.0, on Windows, the question can also wait for your answer on an open board page ([how](#codex-app-same-turn-answers)).
+- **Codex desktop app**: its card can say that your answer waits, for up to 30 minutes, until you quit the app. That is what failed in 0.26.0, so copy the answer. Closing the app's window does not quit it. After 0.26.0, on Windows, the question can wait for your answer while its card shows on the board page ([how](#codex-app-same-turn-answers)).
 - **Antigravity desktop app**: its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app.
-- **Antigravity in a terminal (`agy`)**: at once for up to 28 seconds after it asks, and with your next message after that.
+- **Antigravity in a terminal (`agy`)**: at once while `agy` keeps the turn that asked open: up to four hours while the board runs, until you send a message of your own there. After that, with your next message.
 - **OpenCode desktop app or web page**: its plugin reports it as the terminal, so the board treats it the same.
 - A program can also start Codex or `agy` itself and pass messages to it. Nobody opens such a session, so it has no row here; the next table lists it.
 

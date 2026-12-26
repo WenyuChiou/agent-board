@@ -53,7 +53,7 @@ If you installed the Claude Code plugin, update the plugin in Claude Code and re
 |:-:|---|---|---|
 | <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board` | Sent when it is free |
 | <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | `$agent-board` | Held for the session when its card offers it; [when it is handed over](docs/MESSAGING.md#agent-and-surface-support) |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | Sent during a turn, it goes in no later than the next turn (often as the turn ends) unless it reads Unsure; after a question, it is held up to 28 s, and past that waits for the next turn; [when it is handed over](docs/MESSAGING.md#agent-and-surface-support) |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | Sent during a turn, it goes in no later than the next turn (often as the turn ends) unless it reads Unsure; after a question, the turn stays open for your answer while the board runs (up to four hours, until you send text there yourself), and past that it waits for the next turn; [when it is handed over](docs/MESSAGING.md#agent-and-surface-support) |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | The second Quick start command | You paste it |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | `/agent-board` | Sent when it is free |
 | <img src="docs/images/agents/grok-build.svg" width="28" alt="Grok Build"> | Grok Build | `/agent-board` | Held for the session when its card offers it; [when it is handed over](docs/MESSAGING.md#agent-and-surface-support) |
