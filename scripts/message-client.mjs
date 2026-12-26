@@ -163,7 +163,7 @@ export const boardClient = address => {
             // holds: the board puts back every claim this list does not name and nobody said `starting` for, so an answer this
             // client never read does not lose its message (#2751). A board that did not offer it refuses the field.
             // The board takes at most eight and has one open claim of a session at a time, so the newest eight always name it.
-            const holds = isNaming ? { holds: [...inFlight].slice(-8).map(one => one.nonce) } : {}
+            const holds = isNaming ? { holds: [...inFlight].slice(-8).map(one => `${one.id} ${one.nonce}`) } : {}
             const asked = { ...credentials, turn, ...(canReceive ? { receive } : {}), ...holds }
             let result
             if (reason === undefined || !saysReason) result = await call('poll', asked)

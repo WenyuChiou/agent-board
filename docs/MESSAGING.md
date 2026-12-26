@@ -709,10 +709,10 @@ those reasons; any other answer holds with no reason. A board from before this a
 `UNKNOWN_FIELD`, and the client asks that poll again without the reason and never says it to
 that board again (#1511).
 
-A receiver that registers with `marksStart` names on each poll, as `holds`, the ACK codes of the
-claims its deliveries hold: at most 8 codes, anything else refused with `INVALID_RECEIVE`. Before
-it claims, the board puts back in the queue every claim of that connection that the list does not
-name and that nobody said `starting` for, so a claim whose poll answer the receiver never read is
+A receiver that registers with `marksStart` names on each poll, as `holds`, the claims its deliveries
+hold, each as `<message id> <ACK code>`: at most 8, anything else refused with `INVALID_RECEIVE`.
+Before it claims, the board puts back in the queue every claim of that connection that the list does
+not name and that nobody said `starting` for, so a claim whose poll answer the receiver never read is
 handed out again. Its next hand-out has the ACK code after the old one, so no two share a code and a
 late receipt for the old one is refused. A claim past the 30-minute limit expires as before, and a
 contested connection puts nothing back. A claim handed out again while the receiver is still ending

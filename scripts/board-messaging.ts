@@ -804,9 +804,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // A reason says why this poll claims nothing, so it comes only beside receive false (#1511). Each poll says it again: a poll
       // without one, or with receive true, leaves none on the connection.
       if (body.reason !== undefined && (body.receive !== false || !(HOLD_REASONS as readonly unknown[]).includes(body.reason))) throw new Error('INVALID_RECEIVE')
-      // The ACK codes of the claims this receiver's deliveries hold (#2751).
+      // The claims this receiver's deliveries hold, each `<message id> <ACK code>` (#2751).
       const holds = body.holds as string[] | undefined
-      if (holds !== undefined && !(Array.isArray(holds) && holds.length <= 8 && holds.every(code => typeof code === 'string' && /^[0-9a-f]{6}$/.test(code)))) throw new Error('INVALID_RECEIVE')
+      if (holds !== undefined && !(Array.isArray(holds) && holds.length <= 8 && holds.every(one => typeof one === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127} [0-9a-f]{6}$/.test(one)))) throw new Error('INVALID_RECEIVE')
       const { reason: _said, ...rest } = one
       const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
       const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)

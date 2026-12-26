@@ -11469,6 +11469,7 @@ test('a Codex receiver closed while it holds an unstarted claim sends it back to
 // #2751: a claim whose poll answer the receiver never read. A receiver that marks its start names on every poll the claims it
 // holds (`holds`), and the board puts back every other claim nobody said starting for, with a new ACK code.
 const m5aPollHolding = (hub, one, now, holds, more = {}) => hub.act('poll', { connection: one.id, secret: one.secret, turn: 'session', ...(holds === undefined ? {} : { holds }), ...more }, now).messages
+const heldName = claim => `${claim.id} ${claim.nonce}`
 const m5aReceipt = (hub, one, claim, status, now, more = {}) => hub.act('receipt', { connection: one.id, secret: one.secret, id: claim.id, nonce: claim.nonce, status, ...more }, now)
 const m5aSend = (hub, one, now, id = 'AB-M5A-1') => hub.act('send', { id, target: one.id, turn: 'session', text: 'Check the build.' }, now)
 const statusOf = async (board, id) => (await board.call('/api/board')).body.messaging.messages.find(one => one.id === id)?.status
@@ -11527,9 +11528,12 @@ test('a poll that names the claim its receiver holds leaves it claimed (#2751)',
   m5aSend(hub(), one, now)
   const [claim] = m5aPoll(hub(), one, now + 1)
   const before = saved('AB-M5A-1')
-  assert.deepEqual(m5aPollHolding(hub(), one, now + 2, [claim.nonce]), [])
+  assert.deepEqual(m5aPollHolding(hub(), one, now + 2, [heldName(claim)]), [])
   assert.deepEqual(saved('AB-M5A-1'), before)
-  for (const holds of ['abcdef', [1], ['not-a-code'], Array(9).fill('abcdef')]) assert.throws(() => m5aPollHolding(hub(), one, now + 3, holds), /INVALID_RECEIVE/)
+  for (const holds of [heldName(claim), [1], ['not-a-code'], [claim.nonce], Array(9).fill(heldName(claim))]) assert.throws(() => m5aPollHolding(hub(), one, now + 3, holds), /INVALID_RECEIVE/)
+  // Another message's claim can have the same code. It does not stand for this one.
+  assert.deepEqual(m5aPollHolding(hub(), one, now + 3, [heldName({ ...claim, id: 'another-message' })], { receive: false }), [])
+  assert.equal(saved('AB-M5A-1').status, 'queued')
 }))
 
 test('a late poll that puts back a claim its receiver holds refuses that delivery\'s starting, and the message starts once (#2751)', () => startHub((hub, _reopen, saved) => {
@@ -11652,11 +11656,11 @@ test('a starting receipt that comes after its delivery gave the message back doe
   const [first] = m5aPoll(hub(), one, now + 1)
   m5aReceipt(hub(), one, first, 'unsent', now + 2)
   assert.deepEqual(['status', 'text'].map(key => saved(first.id)[key]), ['queued', 'Check the build.'])
-  const [second] = m5aPollHolding(hub(), one, now + 3, [first.nonce])
+  const [second] = m5aPollHolding(hub(), one, now + 3, [heldName(first)])
   assert.notEqual(second.nonce, first.nonce)
   for (const status of ['starting', 'unsent', 'uncertain']) assert.throws(() => m5aReceipt(hub(), one, first, status, now + 4), /TARGET_MISMATCH/)
   // Its receiver lost that answer, so the claim goes back with the next poll: nobody said starting for it.
-  const [third] = m5aPollHolding(hub(), one, now + 5, [first.nonce])
+  const [third] = m5aPollHolding(hub(), one, now + 5, [heldName(first)])
   assert.deepEqual([third.id, new Set([first.nonce, second.nonce, third.nonce]).size], [first.id, 3])
   // The Codex app's refusal, the other way to give a message back, changes the code as well.
   const app = appConnection('m5a-app', now)
@@ -11739,7 +11743,7 @@ test('a poll does not put back an unstarted claim past the open limit (#2751)', 
   const [claim] = m5aPoll(hub(), one, now + 1)
   // Polls that name the claim keep the connection's 15 s lease alive up to the limit.
   let at = now + 1
-  while (at < now + OPEN_LIMIT_MS) m5aPollHolding(hub(), one, at += 10_000, [claim.nonce])
+  while (at < now + OPEN_LIMIT_MS) m5aPollHolding(hub(), one, at += 10_000, [heldName(claim)])
   assert.deepEqual(m5aPollHolding(hub(), one, at + 5000, []), [])
   const late = m5aOf(hub(), at + 5001)
   assert.deepEqual([late.status, late.error, saved('AB-M5A-1').claimed], ['uncertain', 'EXPIRED', now + 1])
