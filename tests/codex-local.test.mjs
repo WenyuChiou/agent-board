@@ -8033,6 +8033,37 @@ test('removing Hermes leaves the shared skill Codex uses when Hermes\'s skills f
   assert.equal(removed.status, 0, removed.stderr + removed.stdout)
   assert.equal(readFileSync(f.skill, 'utf8'), wanted, "Codex's skill stays")
 }))
+test('removing one of two AIs whose skills folders are linked leaves the one skill for the other, in either order (#2849)', async () => {
+  for (const [first, second] of [['hermes', 'codex'], ['codex', 'hermes']]) await fixture(f => {
+    const alias = linkHermesSkills(f)
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const wanted = readFileSync(f.skill, 'utf8')
+    const removed = f.install('--remove', '--agent', first, '--json', '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.equal(existsSync(f.skill) && readFileSync(f.skill, 'utf8') === wanted, true, `${second} still has its skill after ${first} is removed`)
+    assert.deepEqual(JSON.parse(removed.stdout).keptShared.find(one => one.file === (first === 'hermes' ? alias : f.skill))?.usedBy, [second])
+    assert.equal(existsSync(join(f.root, `install-${first}.json`)), false)
+    assert.equal(f.install('--remove', '--agent', second, '--apply').status, 0)
+    assert.equal(existsSync(f.skill), false, 'the last removal takes it')
+  })
+})
+
+test('removing two AIs with linked skills folders in one run takes the one skill, and an own folder goes with its AI (#2849)', async () => {
+  await fixture(async f => {
+    linkHermesSkills(f)
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const removed = await startPublic(f, f.env, '--remove', '--agent', 'hermes,codex', '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.equal(existsSync(f.skill), false)
+  })
+  await fixture(f => {
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const own = join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
+    assert.equal(existsSync(own), true)
+    assert.equal(f.install('--remove', '--agent', 'hermes', '--apply').status, 0)
+    assert.deepEqual([own, f.skill].map(file => existsSync(file)), [false, true])
+  })
+})
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.
