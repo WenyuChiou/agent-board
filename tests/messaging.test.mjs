@@ -8899,31 +8899,38 @@ test('a wait for the Codex app is not passed on after a longer pause, by a messa
   assert.equal(messageIn(pruneMessages(held, limit), 'wait-two'), messageIn(held, 'wait-two'))
 })
 
-test('an answer the open Codex app takes in its own turn ends the wait for the other messages of that conversation', () => appWaitCase(async c => {
-  // The board's first message was refused by Codex and dismissed; another AI's message waits behind it. The answer goes to the
-  // turn that waits for it, so the conversation went on, and what Codex refuses next starts its own 30 minutes.
-  const poll = at => c.hub.act('poll', { connection: c.live.id, secret: c.live.secret, turn: c.live.turn }, at).messages
-  const refuse = (one, at) => {
-    c.hub.act('receipt', { connection: c.live.id, secret: c.live.secret, id: one.id, nonce: one.nonce, status: 'held' }, at)
-    return JSON.parse(readFileSync(join(c.dir, 'messages.json'), 'utf8')).messages.find(message => message.id === one.id)
-  }
-  c.close(c.now + 1)
-  c.hub.act('send', { id: 'AB-APP-FIRST', target: c.live.id, turn: c.live.turn, text: 'Check the build.' }, c.now + 2)
-  const [first] = poll(c.now + 3)
-  assert.equal(refuse(first, c.now + 4).heldSince, c.now + 4)
-  c.hub.act('peer-send', { agent: 'codex', session: c.session, text: 'Check the docs.', id: 'AB-APP-OTHER', from: 'unverified', folderDigest: '0'.repeat(64), crossProject: true }, c.now + 5)
-  c.hub.act('dismiss', { id: 'AB-APP-FIRST' }, c.now + 6)
-  assert.ok(c.open(c.now + 7))
-  c.press(c.now + 8)
-  c.page(true, c.now + 9)
-  await new Promise(done => setImmediate(done))
-  const [answer] = c.deliveries
-  c.mark(answer, c.now + 10)
-  c.hub.act('mailbox-ack', { agent: 'codex', session: c.session, id: answer.id, nonce: answer.nonce, reply: `ACK ${answer.nonce}` }, c.now + 11)
-  const [other] = poll(c.now + 12)
-  assert.equal(other.id, 'AB-APP-OTHER')
-  assert.equal(refuse(other, c.now + 13).heldSince, c.now + 13)
-}, { drawnInitially: false }))
+test('an answer the open Codex app takes in its own turn leaves the wait of the other messages as it is', async () => {
+  // Codex refused the first message, and the app's own turn takes an answer. So the app still has the conversation open: when the
+  // first one is given up, before that answer or after it, the other one that waits counts on from there.
+  for (const isGivenUpFirst of [true, false]) await appWaitCase(async c => {
+    const poll = at => c.hub.act('poll', { connection: c.live.id, secret: c.live.secret, turn: c.live.turn }, at).messages
+    const stored = id => JSON.parse(readFileSync(join(c.dir, 'messages.json'), 'utf8')).messages.find(message => message.id === id)
+    const refuse = (one, at) => c.hub.act('receipt', { connection: c.live.id, secret: c.live.secret, id: one.id, nonce: one.nonce, status: 'held' }, at)
+    // One sender may have one open message here, so the board sends one of the two and another AI the other.
+    const board = (id, at) => c.hub.act('send', { id, target: c.live.id, turn: c.live.turn, text: 'Check the build.' }, at)
+    const peer = (id, at) => c.hub.act('peer-send', { agent: 'codex', session: c.session, text: 'Check the docs.', id, from: 'unverified', folderDigest: '0'.repeat(64), crossProject: true }, at)
+    c.close(c.now + 1)
+    if (isGivenUpFirst) { board('AB-APP-FIRST', c.now + 2); peer('AB-APP-OTHER', c.now + 3) } else peer('AB-APP-FIRST', c.now + 2)
+    refuse(poll(c.now + 4)[0], c.now + 5)
+    if (isGivenUpFirst) c.hub.act('dismiss', { id: 'AB-APP-FIRST' }, c.now + 6)
+    assert.ok(c.open(c.now + 7))
+    c.press(c.now + 8)
+    c.page(true, c.now + 9)
+    await new Promise(done => setImmediate(done))
+    const [answer] = c.deliveries
+    c.mark(answer, c.now + 10)
+    c.hub.act('mailbox-ack', { agent: 'codex', session: c.session, id: answer.id, nonce: answer.nonce, reply: `ACK ${answer.nonce}` }, c.now + 11)
+    if (!isGivenUpFirst) {
+      assert.equal(stored('AB-APP-FIRST').heldSince, c.now + 5)
+      board('AB-APP-OTHER', c.now + 12)
+      c.hub.act('dismiss', { id: 'AB-APP-FIRST' }, c.now + 13)
+    }
+    const [other] = poll(c.now + 14)
+    assert.equal(other.id, 'AB-APP-OTHER')
+    refuse(other, c.now + 15)
+    assert.equal(stored('AB-APP-OTHER').heldSince, isGivenUpFirst ? c.now + 5 : c.now + 12)
+  }, { drawnInitially: false })
+})
 
 test('two messages that wait for one open Codex app are both refused when the first one\'s 30 minutes end', async () => {
   // As above, with two senders whose messages an earlier board left in its store. Codex refused the first 30 minutes ago; the

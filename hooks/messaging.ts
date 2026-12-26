@@ -87,7 +87,7 @@ export type Message = {
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
   // The time this message has waited for the open Codex desktop app behind another one, taken over from that one when it was
-  // handed out after it (#2517). Its own first `held` receipt makes it `heldSince`; anything else that puts it back drops it.
+  // handed out after it (#2517). Its own first `held` receipt makes it `heldSince`; no later hand-out reads it.
   waitSince?: number
   // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
@@ -288,7 +288,7 @@ export const isHeldTooLong = (one: Pick<Message, 'heldSince'>, now: number): boo
 // unsent (its limit, the person, or a conversation that moved on), the next one handed out takes its first refusal over, or the
 // time it was itself queued if that was later, and counts from there once Codex refuses it too (#2517). The time moves with the
 // hand-out and stays on no earlier message: when Codex runs the next one, the wait is over for all, whatever becomes of its
-// record. The app may have been closed in a pause of more than a few of the receiver's tries, which come every half minute, or
+// record. A message the app takes in its own turn changes none of this: the app has the conversation open. The app may have been closed in a pause of more than a few of the receiver's tries, which come every half minute, or
 // while the next one was given back without a refusal: then, or when the clock was set back, it counts from its own refusal.
 const HELD_PASS_MS = 5 * 60 * 1000
 const isSoonAfter = (before: number, now: number): boolean => now >= before && now - before <= HELD_PASS_MS
@@ -598,8 +598,9 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
     ...(waitSince === undefined ? {} : { waitSince }),
     ...(marksStart ? { awaitsStart: true as const } : !isMailboxTarget(target.id) && isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}),
   }))
+  const isAppsOwnTurn = HELD_CLOCK_SURFACES.includes(target.surface) && isMailboxTarget(target.id)
   const passedOn = (one: Message): Message => {
-    if (one.to !== to || one.heldSince === undefined || one.status === 'queued' && !isLimitOver(one, now)) return one
+    if (isAppsOwnTurn || one.to !== to || one.heldSince === undefined || one.status === 'queued' && !isLimitOver(one, now)) return one
     const { heldSince: _heldSince, ...rest } = isLimitOver(one, now) ? appStillOpen(one, now) : one
     return rest
   }

@@ -455,8 +455,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     const claimed = claimMessages({ ...state, messages: [candidate, ...state.messages.filter(message => message.id !== candidate.id)] }, box, now, randomBytes(3).toString('hex'), one.ref, true)
     const taken = claimed.messages[0]
     if (taken?.id !== candidate.id) return undefined
-    // Put first only so the claim picks it; the store keeps the answer where it was, and what the claim changed of the others (#2517).
-    save({ ...claimed.state, messages: state.messages.map(message => claimed.state.messages.find(one => one.id === message.id) ?? message) }, now)
+    // Put first only so the claim picks it; the store keeps the answer where it was.
+    save({ ...claimed.state, messages: state.messages.map(message => message.id === taken.id ? taken : message) }, now)
     return taken
   }, (one, now) => {
     // A busy computer can lose a prompt hook's take, so the mailbox may still name an earlier turn (#1840). Each take renews
