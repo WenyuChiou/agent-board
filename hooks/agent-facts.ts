@@ -18,7 +18,7 @@ export type FactsLink = { connections: readonly Connection[]; mailboxes: readonl
 export type SetupRefusal = 'INSTALL_CONFLICT' | 'SHARED_BOARD_PATH_CONFLICT'
 export type FactsInput = {
   agent: string; isSetUp: boolean; isManaged?: boolean; blocked?: SetupRefusal; isBroken: boolean; installed: boolean | null; trust: boolean | 'unknown' | undefined
-  blocks: readonly Pick<BlockSpan, 'agent' | 'updated'>[]; log: string; queued: readonly QueuedReport[]; routes: readonly ReceiverRoutes[] | null; link?: FactsLink; now: number
+  blocks: readonly Pick<BlockSpan, 'agent' | 'updated' | 'reported'>[]; log: string; queued: readonly QueuedReport[]; routes: readonly ReceiverRoutes[] | null; link?: FactsLink; now: number
 }
 
 // A line of hook-errors.log: the time, the agent, the run's event word if it wrote one, the code and its reason.
@@ -62,8 +62,8 @@ const reportsOf = (o: FactsInput): Reports => {
   if (o.installed === false) return { kind: 'setupAgain' }
   if (o.trust === false) return { kind: 'approval' }
   if (o.trust === 'unknown' || o.installed === null) return { kind: 'unchecked' }
-  // A block with no readable time (0) says nothing about when.
-  const updated = Math.max(-Infinity, ...o.blocks.flatMap(one => (one.agent || 'claude') === o.agent && one.updated > 0 ? [one.updated] : []))
+  // A block with no readable time (0) says nothing about when, and a person's Done press is no report.
+  const updated = Math.max(-Infinity, ...o.blocks.flatMap(one => (one.agent || 'claude') === o.agent && one.updated > 0 ? [one.reported ?? one.updated] : []))
   const unsavedAt = unsavedReportAt(o, updated)
   if (unsavedAt !== undefined) return { kind: 'stopped', at: unsavedAt }
   return Number.isFinite(updated) ? { kind: 'yes', at: updated } : { kind: 'notYet' }

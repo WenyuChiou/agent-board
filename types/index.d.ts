@@ -145,6 +145,8 @@ export type ProgressAuto = {
   replied?: number
   // `endedby=daemon`: the session ended as Codex's daemon unloaded its thread (#2037). A task marked done on the board keeps it.
   isDaemonEnd?: true
+  // The AI's last report, kept by a Done press, which sets `updated` to its own time (#2685).
+  reported?: number
   // Writer source attribute (`source=turns`, `source=codex-local`, etc.) when present on the start marker.
   source?: string
 }

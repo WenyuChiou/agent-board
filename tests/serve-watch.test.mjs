@@ -20,7 +20,8 @@ registerHooks({ resolve(specifier, context, next) {
     return next(`${specifier}.ts`, context)
   }
 } })
-const { startServer, boardVersion, quoteArg } = await import('../scripts/board-serve.ts')
+const { startServer, quoteArg } = await import('../scripts/board-serve.ts')
+const { boardVersion } = await import('../hooks/board-version.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { EN } = await import('../hooks/strings-en.ts')
