@@ -9,7 +9,7 @@ import type { Strings } from '../hooks/i18n'
 import { MCP_LEASE_MS, mcpRequest, rpcError, toolResult } from '../hooks/mcp-tools'
 import type { McpLevel } from '../hooks/mcp-tools'
 import { folderIdentity } from './folder-identity'
-import { isForgotten, mcpMailbox } from './board-messaging'
+import { mcpMailbox } from './board-messaging'
 
 // How long a tool call may wait on the lookup below, the budget roadmap invariant 5 names.
 export const MCP_VERIFY_WAIT_MS = 120
@@ -119,8 +119,7 @@ export const createMcpServer = (o: Options) => {
           // The caller's level is not the board's, so it stays outside the shared document.
           return reply({ ...toolResult(document, 'error' in document), _meta: { level } })
         }
-        if (name === 'board_send' && typeof args.id === 'string' && isForgotten(o.directory, args.id, now)) throw new Error('MESSAGE_HISTORY_LOST')
-        if (name === 'board_send') return reply(toolResult(await access('peer-send', { ...args, id: args.id ?? randomBytes(16).toString('hex'), from: level === 'leased' ? address(agent, session) : 'unverified', folderDigest }, now)))
+        if (name === 'board_send') return reply(toolResult(await access('peer-send', { ...args, id: args.id ?? randomBytes(16).toString('hex'), from: level === 'leased' ? address(agent, session) : 'unverified', folderDigest }, now, typeof args.id === 'string')))
         if (level === 'unbound') throw new Error('NO_SESSION')
         if (name === 'board_ack') {
           if (level !== 'leased') throw new Error('NO_LEASE')

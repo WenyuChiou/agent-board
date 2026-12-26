@@ -929,7 +929,8 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
   // stops waiting when the file appears, not after the wait, and sends a `before` the board never reads as passed, so a test
   // that never writes it shows what the hook does with the board's answer however slow the runner is (#2551).
   const takeGate = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_TAKE_GATE || undefined : undefined
-  const call = async (action: string, body: Record<string, unknown>, now: number): Promise<Record<string, unknown>> => {
+  // isNamed: the sender gave the message's id itself, as one that asks again does.
+  const call = async (action: string, body: Record<string, unknown>, now: number, isNamed = false): Promise<Record<string, unknown>> => {
     hasDeferred = false
     lastError = null
     isAbsent = false
@@ -968,6 +969,8 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         let owner: { pid?: unknown; url?: unknown }
         try { owner = JSON.parse(ownerRaw) as { pid?: unknown; url?: unknown } } catch { throw new Error('INVALID_SERVER_OWNER') }
         if (!owner || typeof owner !== 'object' || owner.pid !== pid || typeof owner.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(owner.url)) throw new Error('INVALID_SERVER_OWNER')
+        // Looked at once a board runs: its start has put a damaged file aside by then, so nothing changes before the send (#2771).
+        if (isNamed && isForgotten(root, String(body.id), now)) throw new Error('MESSAGE_HISTORY_LOST')
         return await new Promise<Record<string, unknown>>((done, fail) => {
           const url = new URL(owner.url as string)
           // This call ends the request itself when its time is up or the answer is too long to read. The error that ending
