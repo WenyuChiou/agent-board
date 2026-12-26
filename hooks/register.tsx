@@ -2659,21 +2659,21 @@ const summarySaved = async ($: EngineInterface, ms = SUMMARY_MS): Promise<void> 
 }
 
 const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
-// Done alone does not say so: a session that goes on can have every step done too.
-const hasEnded = (mirror: ProgressMirror): boolean => mirror.state === 'ended' || (mirror.state === 'done' && isSessionOver)
 
-// A turn of this session, which keeps no Task list.
+// A turn of this session, which keeps no Task list. One that is summed up only after the session has ended is put on its
+// card too, without opening it; the model may not answer any more, and then the card stays as it is.
 const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
   const mirror = await readMine($)
-  if (mirror === null || mirror.state === 'ended' || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
-  const summed = await summarize($, mirror, prompt, answer)
+  if (mirror === null || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
+  const summed = await summarize($, mirror, prompt, answer, mirror.state === 'ended' ? 'keep' : 'sum')
   if (summed === null) return
   await summarySaved($)
   const round = summaryRound
   // Fold the finished steps onto the current mirror so concurrent releases survive.
   let isEnded = false
   const save = saveMine($, current => {
-    isEnded = hasEnded(current)
+    // Done alone does not say so: a session that goes on can have every step done too.
+    isEnded = current.state === 'ended' || (current.state === 'done' && isSessionOver)
     if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
     const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
