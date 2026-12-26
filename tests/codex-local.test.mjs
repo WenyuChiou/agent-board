@@ -8064,6 +8064,33 @@ test('removing two AIs with linked skills folders in one run takes the one skill
     assert.deepEqual([own, f.skill].map(file => existsSync(file)), [false, true])
   })
 })
+
+test('a Hermes skill that is itself a link to the shared one goes with Hermes, and Codex keeps the shared one (#2849)', t => fixture(f => {
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  const own = join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
+  rmSync(own)
+  try { symlinkSync(f.skill, own, 'file') } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) { t.skip('this account cannot make file links'); return }
+    throw error
+  }
+  assert.equal(f.install('--remove', '--agent', 'hermes', '--apply').status, 0)
+  assert.throws(() => lstatSync(own), { code: 'ENOENT' })
+  assert.equal(existsSync(f.skill), true)
+}))
+
+test('a linked skill that only the removed AI has in its record as it is now goes with that AI (#2849)', () => fixture(f => {
+  const skills = join(f.home, '.gemini', 'config', 'skills')
+  mkdirSync(skills, { recursive: true })
+  mkdirSync(join(f.home, '.hermes'), { recursive: true })
+  symlinkSync(skills, join(f.home, '.hermes', 'skills'), process.platform === 'win32' ? 'junction' : 'dir')
+  for (const agent of ['hermes', 'antigravity']) assert.equal(f.install('--agent', agent, '--lang', 'en', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--lang', 'zh-TW', '--apply').status, 0)
+  for (const agent of ['hermes', 'antigravity']) {
+    const removed = f.install('--remove', '--agent', agent, '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+  }
+  assert.equal(existsSync(join(skills, 'agent-board', 'SKILL.md')), false, 'no skill is left without a record')
+}))
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.

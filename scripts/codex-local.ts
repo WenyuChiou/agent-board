@@ -2464,9 +2464,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // The same record that keeps a shared file out of this removal names the
       // agents still using it, so the preview says why the file stays (#816). One file can have a second name in another
       // agent's record, as through a Hermes skills folder linked to the shared one: it stays for that agent too (#2849).
-      const real = realOf(file)
+      // Only where that record holds the file as it is now, so that agent's own removal takes it; and a SKILL.md that is
+      // itself a link is this agent's own entry, not a second name.
+      const entry = existing === null ? null : entryReal(file)
       const usedBy = otherAgents.filter((one, index) => !removingAgents.includes(one) && otherManifests[index]?.files !== undefined
-        && (shared || real !== null && Object.keys(object(otherManifests[index]!.files)).some(name => realOf(name) === real)))
+        && (shared || entry !== null && Object.entries(object(otherManifests[index]!.files)).some(([name, value]) => entryReal(name) === entry && value === ownHash(file, existing!))))
       if (usedBy.length) { keptShared.push({ file, usedBy }); continue }
     }
     if (remove && existing === null && Object.hasOwn(manifest.files, file)) alreadyGone.push(file)
