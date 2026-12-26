@@ -23114,20 +23114,39 @@ test('a repeated question whose record a crash took is not closed by a busy stat
   assert.deepEqual(lines(), [`- [x] ${REPORTED}`, `- [?] ${other}`])
 }))
 
+test('a reported question that OpenCode repeats stays open at a late busy status, also after a crash took the record of a full list (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  for (const [id, count, isLost] of [['asked-opencode-joined-1', 1, false], ['asked-opencode-joined-2', 39, true]]) {
+    const next = secondsApart(), steps = [...Array.from({ length: count }, (_, i) => `- [x] Part ${i + 1}`), `- [?] ${REPORTED}`]
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state, ...next()], { session_id: id, ...payload }).status, 0)
+    assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id, ...next()], { title: 'Task', state: 'waiting', steps }).status, 0)
+    if (isLost) zeroRecord(f, 'opencode', id)
+    status('working', { prompt_submitted: true })
+    status('waiting', { last_assistant_message: `I looked again. ${REPORTED}` })
+    // Nobody typed again: a status whose lookup ended late comes after the idle one.
+    status('working', {})
+    assert.deepEqual([taskLines(f), needsYou(f)], [steps, [REPORTED]], id)
+    // The answer closes it.
+    status('working', { prompt_submitted: true })
+    assert.deepEqual(needsYou(f), [], id)
+    assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id, ...next()], { title: 'Task', state: 'done', steps: ['- [x] Part 1'] }).status, 0)
+    f.save(f.progress, '# Progress\n')
+  }
+}))
+
 test('a turn that ends on a new question shows it when a crash took the record of a long list with an answered one (#2680)', () => fixture(f => {
   const parts = Array.from({ length: 40 }, (_, i) => `- [~] Part ${i + 1}`)
   const next = secondsApart(), event = eventLater(f, next)
   const sent = (name, turn, extra) => { const ran = event(name, turn, extra); assert.equal(ran.status, 0, ran.stderr) }
   const report = steps => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps }).status, 0)
   assert.equal(f.install('--apply').status, 0)
-  for (const [round, count] of [[1, 39], [2, 40]]) {
+  for (const [round, count] of [[1, 40], [2, 39]]) {
     sent('UserPromptSubmit', `ask-${round}`)
     report(['- [x] Read the log', `- [?] ${REPORTED}`])
     sent('Stop', `ask-${round}`, { last_assistant_message: 'I need your answer.' })
     sent('UserPromptSubmit', `answer-${round}`, { prompt: 'SYNTHETIC-ANSWER' })
     report(parts.slice(0, count))
-    // The second round also has the closing question of the first one, answered.
-    const held = [...(round === 1 ? [] : ['- [x] Which folder should I use?']), `- [x] ${REPORTED}`]
+    const held = [`- [x] ${REPORTED}`]
     assert.deepEqual(taskLines(f).slice(count), held)
     zeroRecord(f)
     sent('UserPromptSubmit', `next-${round}`, { prompt: 'Go on' })
