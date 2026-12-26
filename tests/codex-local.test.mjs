@@ -23280,6 +23280,15 @@ test('a blank board script with a .new file next to it keeps the blank worker to
   assert.equal(readFileSync(`${f.skill}.new`, 'utf8'), skill)
 }))
 
+test('a skill of the person that holds zeros between white space stays, with the new one beside it (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const wanted = readFileSync(f.skill, 'utf8'), own = Buffer.from([0x09, 0x09, 0x20, 0x09, 0x0a, 0x00])
+  writeFileSync(f.skill, own)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual([readFileSync(f.skill), readFileSync(`${f.skill}.new`, 'utf8')], [own, wanted])
+}))
+
 test('a folder at the .new path of a blank plugin does not stop setup (#2771)', () => fixture(f => {
   assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
   const plugin = Object.keys(recordOf(f, 'opencode').files).find(file => /plugins?[\\/]/.test(file))

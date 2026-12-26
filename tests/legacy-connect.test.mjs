@@ -2709,6 +2709,14 @@ test('a removal of the plugin takes its board program that a computer crash left
   assert.equal(existsSync(board), false)
 }))
 
+test('a program of the plugin that holds zeros between white space stays and is named (#2771)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const board = join(f.home, 'data-a', 'agent-board.mjs'), own = '\t\t \t\n\0'
+  writeFileSync(board, own)
+  assert.ok(preservedOf(f.run(f.request('connect'))).length > 0)
+  assert.equal(readFileSync(board, 'utf8'), own)
+}))
+
 test('a file of zeros that the connect never wrote stays and is named (#2771)', () => fixture(async f => {
   const board = join(f.home, 'data-a', 'agent-board.mjs'), zeros = '\0'.repeat(400)
   mkdirSync(dirname(board), { recursive: true })

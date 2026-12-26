@@ -11,7 +11,7 @@ import type { CodexApproval, CodexCheck, CodexFound } from './codex-approval'
 import type { ConnectContext, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import { installControlRoot, withInstallLock } from './install-control'
-import { isZeros } from './last-good'
+import { isAllZeros } from './last-good'
 import { connectLegacy } from './legacy-connect'
 import { windowsHookNode } from './windows-hook-node'
 
@@ -170,7 +170,7 @@ export class ConnectTransaction {
   // text; nobody edited it to that (#2771). It is no program that can run, so `previous` does not take it for ours.
   replaceable(file: string): string | undefined {
     const text = this.read(file), owned = this.state.owned[file]
-    return owned !== undefined && (hash(text) === owned || isZeros(text)) ? text : undefined
+    return owned !== undefined && (hash(text) === owned || isAllZeros(text)) ? text : undefined
   }
 
   own(file: string, text: string): void {

@@ -21,7 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
-import { isLastGoodDue, isZeros, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
+import { isAllZeros, isLastGoodDue, isZeros, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -1113,7 +1113,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const fileWords = ((): Strings => {
     if (mode === '--codex-setup' && flag('--lang') !== undefined) return s
     const installed = readLocal(script) ?? ''
-    if (isZeros(installed)) {
+    if (isAllZeros(installed)) {
       // Every wording of the skill's first line so far has begun with the same words in each language.
       const shared = readLocal(skill)
       return Object.values(STRINGS).find(words => shared?.includes(`description: "${words.localAgentSkillDescription.split(/，| and /)[0]}`)) ?? s
@@ -2442,7 +2442,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // setup writes it again (#2771). With anything at its .new path it is treated as an edit, as before, and so is every blank
   // file while the board script or the hook worker stays as it is. So it is too when this setup's own source is a blank board
   // script (a page that still runs sets up from the script on the disk).
-  const isBlank = (file: string): boolean => isZeros(initial(file) ?? '') && records.some(record => Object.hasOwn(record, file)) && !isTaken(`${file}.new`)
+  const isBlank = (file: string): boolean => isAllZeros(initial(file) ?? '') && records.some(record => Object.hasOwn(record, file)) && !isTaken(`${file}.new`)
   const isLost = (file: string): boolean => !remove && !files[script]?.includes('\0') && isBlank(file) && [script, worker].every(one => isBlank(one) || !isKeptRunner(one))
   const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isLost(file) || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
   // Text a host only reads can take a new version beside it. Everything else is code a host loads or a manifest it trusts.
