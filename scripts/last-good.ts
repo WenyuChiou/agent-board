@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -150,9 +150,14 @@ export const saveUnused = (progress: string, mended: MendedBoard): void => {
     if (isHolding(file, mended.unused)) return
   }
 }
-// A link does not count: what it leads to may change.
+// A link does not count, since what it leads to may change. Opening a FIFO without O_NONBLOCK can wait for ever.
 const isHolding = (file: string, bytes: Buffer): boolean => {
-  try { return lstatSync(file).isFile() && readFileSync(file).equals(bytes) } catch { return false }
+  let fd: number | undefined
+  try {
+    if (!lstatSync(file).isFile()) return false
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    return fstatSync(fd).isFile() && readFileSync(fd).equals(bytes)
+  } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
 }
 
 // Called right after it: when the board was put back, and how old the copy was.

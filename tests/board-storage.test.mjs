@@ -778,6 +778,18 @@ test('a link or a folder where the copy of a damaged board would be saved does n
   assert.deepEqual([times('### Second task'), readFileSync(`${name}-2`, 'utf8')], [1, kept])
 }))
 
+test('a pipe that takes the place of the saved copy holds no report (#2771)', { skip: process.platform === 'win32' }, () => lostFixture(({ dir, paths, copy, report, times }) => {
+  report('synthetic-one', 'First task')
+  const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
+  writeFileSync(name, kept)
+  writeFileSync(paths.board, `${HAND}${ZEROS}`)
+  const pipe = join(dir, 'pipe')
+  assert.equal(spawnSync('mkfifo', [pipe]).status, 0)
+  report('synthetic-two', 'Second task', 'Next', `const { lstatSync } = fs
+fs.lstatSync = (file, ...rest) => { const found = lstatSync(file, ...rest); if (file === ${JSON.stringify(name)}) fs.renameSync(${JSON.stringify(pipe)}, file); return found }`)
+  assert.deepEqual([times('### Second task'), readFileSync(`${name}-2`, 'utf8')], [1, kept])
+}))
+
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {
   report('synthetic-one', 'First task')
   const whole = board()
@@ -806,12 +818,15 @@ test('a press on a damaged board is saved, its text stays, and what was archived
   assert.match(act(['--keys', 'i d']), /Confirmed “Task” done\./)
   assert.ok(/state=done/.test(board()) && board().includes(ZEROS), board())
   // The archived task was all that stood beside the zeros.
-  writeFileSync(copy, kept)
-  writeFileSync(paths.board, `## Work\n${ZEROS}\n### Pack\n- [ ] Ship\n`)
-  act(['--keys', 'a'])
-  assert.doesNotMatch(board(), /Pack/)
-  report('synthetic-one', 'First task')
-  assert.doesNotMatch(board(), /Pack|Send/)
+  for (const [before, left] of [[`## Work\n${ZEROS}\n`, true], [`${ZEROS}\n## Work\n\n`, false]]) {
+    writeFileSync(copy, kept)
+    writeFileSync(paths.board, `${before}### Pack\n- [ ] Ship\n`)
+    act(['--keys', 'a'])
+    // A board that this empties leaves the copy, which it did not take, until the next one is made.
+    assert.deepEqual([board() !== '', /Pack/.test(board()), readFileSync(copy, 'utf8')], [left, false, kept])
+    report('synthetic-one', 'First task')
+    assert.doesNotMatch(board(), /Pack|Send/)
+  }
   // The text of the copy is the same each time, so one file holds it.
   assert.deepEqual(torn(), [kept])
 }))

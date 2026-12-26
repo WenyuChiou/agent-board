@@ -1461,9 +1461,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         // The same rule as for a report on a board that a hard stop of the computer left full of zeros (#2771).
         const mended = mendedBoard(progress, bytes)
         const before = mended?.bytes ?? bytes
-        const after = change(before.toString('latin1'))
+        const after = Buffer.from(change(before.toString('latin1')), 'latin1')
         // Zeros alone would be put back to the copy, with the block in it.
-        const next = Buffer.from(isZeros(after) ? '' : after, 'latin1')
+        const next = isZeros(after.toString('utf8')) ? Buffer.alloc(0) : after
         if (next.equals(before)) return
         // Test-only seam: lands one line from another writer between this read and the replace.
         const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE

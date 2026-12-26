@@ -1488,8 +1488,9 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     const stamp = isViewQuestionRead && file !== path ? ownWriteStamp(file) : null
     if (readFresh(file) === after) {
       rememberOwnWrite(file, stamp)
-      // A press is not undone by a copy from before it (#2771).
-      if (file === path) (args.includes('--serve-child') ? keepCopyLater : keepCopy)(path, Buffer.from(after))
+      // A press is not undone by a copy from before it (#2771). A copy that the board did not take stays, for the write that
+      // takes the damage away: the next one makes it again.
+      if (file === path && !lost?.unused) (args.includes('--serve-child') ? keepCopyLater : keepCopy)(path, Buffer.from(after))
       return after
     }
     failure = { code: 'EAGAIN' }
