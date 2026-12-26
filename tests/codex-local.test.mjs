@@ -5485,7 +5485,8 @@ test('a raw entry with an unknown flag or environment variable is dropped, not a
   ].entries()) f.save(join(f.root, 'pending', `${index}.raw.json`), JSON.stringify(bad))
   const control = { ...entry, payload: { ...entry.payload, session_id: 'valid-raw-session' } }
   f.save(join(f.root, 'pending', 'valid.raw.json'), JSON.stringify(control))
-  assert.equal(f.event('UserPromptSubmit').status, 0)
+  // An explicit report goes through the whole queue; a hook stops at its own time limit and leaves the rest (#2852).
+  assert.equal(f.report().status, 0)
   assert.deepEqual(pendingFiles(f), [])
   const validOwner = createHash('sha256').update('codex:valid-raw-session').digest('hex')
   const record = JSON.parse(readFileSync(join(f.root, 'sessions', `${validOwner}.json`)))

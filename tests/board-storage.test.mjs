@@ -364,6 +364,7 @@ for (const key of ['x', 'd']) for (const first of ['reporter', 'board']) {
     const paused = join(dir, 'paused')
     const release = join(dir, 'release')
     const blocked = join(dir, 'blocked')
+    const holderEnded = join(dir, 'holder-ended')
     const progress = join(dir, 'progress.md')
     const journal = join(dir, `progress-journal-${month}.md`)
     const script = join(dir, 'agent-board.mjs')
@@ -384,6 +385,16 @@ for (const key of ['x', 'd']) for (const first of ['reporter', 'board']) {
 const { performance } = require('node:perf_hooks')
 const { syncBuiltinESMExports } = require('node:module')
 Date.now = () => ${NOW}
+// The contender's wait for the lock is counted from the end of the other program, however long that one works on a slow computer:
+// its clock stands still until then, and runs again when that program has ended, also after a crash (#2852).
+if (${JSON.stringify(role !== first)}) {
+  const real = performance.now.bind(performance), at = real()
+  let ended
+  performance.now = () => {
+    if (ended === undefined && fs.existsSync(${JSON.stringify(holderEnded)})) ended = real()
+    return ended === undefined ? at : at + real() - ended
+  }
+}
 const rename = fs.renameSync
 const open = fs.openSync
 let didPause = false
@@ -431,6 +442,7 @@ syncBuiltinESMExports()
       writeFileSync(journal, HISTORY)
       writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${BOARD_SCRIPT}`)
       const holder = launch(first)
+      holder.child.on('close', () => writeFileSync(holderEnded, ''))
       await waitFor(() => existsSync(paused), holder)
       const contender = launch(first === 'reporter' ? 'board' : 'reporter')
       await waitFor(() => contender.isClosed || existsSync(blocked), holder)
