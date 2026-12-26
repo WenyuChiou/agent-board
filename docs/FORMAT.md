@@ -333,7 +333,7 @@ The next report or hook event through the board's own script, or the next press 
 
 A file that still has text beside the zeros is not put back, since nothing says what stood where the zeros are: it stays as it is and takes the next report as before, and `doctor` names it. With 512 zero bytes or more in a row in it, the next write first saves the text of the copy as `progress.md.torn-<first 16 hex digits of the SHA-256 of the copy>` (with `-2`, `-3` and so on at the end when another file has that name), for you to take the lost text from; when that fails, `progress.md` is not written. An emptied or deleted `progress.md` is not put back either: a person may have done that.
 
-The page, the terminal board and `--json` (`notices`) say in one line that the file was damaged, how old the copy is that they show, or that there was none: while it is damaged, and for a day after it was put back. For a file that still has text the line names the copy, as long as 512 zero bytes or more in a row are in it. While the board also has something to act on to say, such as a cut-off last task, the terminal board shows that line in its place.
+The page, the terminal board and `--json` (`notices`) say in one line that the file was damaged, how old the copy is that they show, or that there was none: while it is damaged, and for a day after it was put back. For a file that still has text and a copy the line names the copy, as long as 512 zero bytes or more in a row are in it. While a line above the list names something to act on, such as a cut-off last task or a lock that stands too long, the terminal board leaves this one out.
 
 ### Inbox
 

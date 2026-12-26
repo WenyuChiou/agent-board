@@ -403,8 +403,8 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
     if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
     if (view.warning) head.push(c('alert', view.warning), '')
-    else if (view.told) head.push(...wrapNote(view.told, o.width, isWideLang(s)).map(part => c('alert', part)), '')
     if (view.details) head.push(c('quiet', view.details), '')
+    if (toldOf(view)) head.push(...wrapNote(toldOf(view), o.width, isWideLang(s)).map(part => c('alert', part)), '')
     return head
   }
 
@@ -1104,6 +1104,10 @@ export const frame = (previous: string | null, screen: string, height = 0, focus
   return `\u001b[H${[...shown, ...under].map(line => `${line}\u001b[K`).join('\n')}\u001b[J`
 }
 
+// A terminal has few rows and what follows its header is cut first, so what happened to a damaged file (#2771) is told
+// there only while no line above the list names something to act on.
+const toldOf = (view: View): string => view.warning || view.details || view.isSharedLockBlocked ? '' : view.told ?? ''
+
 export const boardScreen = (view: View, pending: readonly PendingTurn[], state: BoardState, s: Strings = ZH_TW, o: BoardOptions = { width: 80, isColor: false }): string =>
   boardLayout(view, pending, state, s, o).screen
 
@@ -1168,8 +1172,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       ? [
           counts,
           ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
-          ...(view.warning || view.told ? notice('alert', view.warning || view.told || '') : []),
+          ...(view.warning ? notice('alert', view.warning) : []),
           ...(view.details ? notice('quiet', view.details) : []),
+          ...(toldOf(view) ? notice('alert', toldOf(view)) : []),
           ...(() => {
             const stoppedAsking = view.stoppedAsking ?? 0
             // The counts stay visible longest, and the older questions share one key.
@@ -1198,8 +1203,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       : [
           counts,
           ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
-          ...(view.warning || view.told ? notice('alert', view.warning || view.told || '') : []),
+          ...(view.warning ? notice('alert', view.warning) : []),
           ...(view.details ? notice('quiet', view.details) : []),
+          ...(toldOf(view) ? notice('alert', toldOf(view)) : []),
           ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', cut(`${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`, o.width))] : []),
           ...(view.hidden.length === 0 ? [] : [c('quiet', cut(`${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`, o.width))]),
           ...shelfLabels.map(label => c('quiet', cut(`${label} · ${s.boardKeyOlder}`, o.width))),

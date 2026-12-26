@@ -994,7 +994,9 @@ test('a terminal board keeps the rows of a failure and explains a damaged file o
       const layout = boardLayout(one, [], state, s, o)
       return [boardText(one, [], s, o), layout.screen, frame(null, layout.screen, height, layout.focus) ?? '']
     }
-    expect(drawn({ ...view, warning: failure, told })).toEqual(drawn({ ...view, warning: failure }))
+    for (const other of [{ warning: failure }, { details: 'Synthetic details' }, { isSharedLockBlocked: true }] as const) {
+      expect(drawn({ ...view, ...other, told })).toEqual(drawn({ ...view, ...other }))
+    }
     const [printed, screen] = drawn({ ...view, told })
     for (const text of [printed, screen]) expect(words(text!)).toContain(told)
   }
