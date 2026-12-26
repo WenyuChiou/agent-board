@@ -8355,13 +8355,14 @@ test('a reply the app keeps refusing until the message\'s 30-minute limit is ref
   // Just inside the limit it is handed out, and a run begun then stands, even when its ACK comes after the limit.
   const late = claimMessages(twice, app, limit - 1, 'abcdef')
   assert.equal(late.messages.length, 1)
-  const begun = messageReceipt(late.state, app, { id: 'held-one', nonce: 'abcdef', status: 'starting' }, limit - 1)
-  assert.equal(held(messageReceipt(begun, app, { id: 'held-one', nonce: 'abcdef', status: 'acknowledged', reply: 'ACK abcdef' }, limit + 60_000)).status, 'acknowledged')
+  const [{ nonce }] = late.messages
+  const begun = messageReceipt(late.state, app, { id: 'held-one', nonce, status: 'starting' }, limit - 1)
+  assert.equal(held(messageReceipt(begun, app, { id: 'held-one', nonce, status: 'acknowledged', reply: `ACK ${nonce}` }, limit + 60_000)).status, 'acknowledged')
   assert.equal(held(pruneMessages(twice, limit - 1)).status, 'queued')
   // From the limit on, it is never handed out, a claim taken before is never begun, and the board refuses it as not sent by
   // itself, with no receiver to ask.
   assert.equal(claimMessages(twice, app, limit, 'abcdef').messages.length, 0)
-  assert.throws(() => messageReceipt(late.state, app, { id: 'held-one', nonce: 'abcdef', status: 'starting' }, limit), /APP_STILL_OPEN/)
+  assert.throws(() => messageReceipt(late.state, app, { id: 'held-one', nonce, status: 'starting' }, limit), /APP_STILL_OPEN/)
   const refused = held(pruneMessages(twice, limit))
   assert.deepEqual([refused.status, refused.error, refused.text], ['rejected', 'APP_STILL_OPEN', ''])
   // Another message starts its own time.
