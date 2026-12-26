@@ -110,7 +110,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, endBackgroundJob, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSameBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -351,6 +351,14 @@ const SUMMARY_MS = 5000
 const SUMMARY_END_MS = 500
 let summarySave: Promise<unknown> | null = null
 let summaryRound = 0
+// The background subagents that count, by name, each with its job's id. In auto mode no notice names the job when a
+// subagent has finished: only the end of its own run is told, and that carries its name alone (#2840).
+const subagentJobs = new Map<string, string>()
+// The jobs taken off at such an end. A notice of one can still come.
+const endedJobs = new Set<string>()
+// The starts not answered yet. The answer is what tells a subagent's name, so each holds the names whose runs have
+// ended since it was asked for: its own can be among them.
+const openStarts = new Set<Set<string>>()
 let isDraining = false
 // Other agents' turns are summed up one session's files at a time, after the drain that took
 // them has let go of the inbox.
@@ -2379,6 +2387,24 @@ const jobStarted = ($: EngineInterface, id: string | undefined, session: number)
   if (id) turnBackgroundJobIds.add(id)
   else turnBackgroundLaunchesWithoutId += 1
   changeJobs($, jobs => startBackgroundJob(jobs, id || undefined))
+}
+const subagentEnded = ($: EngineInterface, name: string): void => {
+  const id = subagentJobs.get(name)
+  if (id === undefined) {
+    for (const ended of openStarts) ended.add(name)
+    return
+  }
+  subagentJobs.delete(name)
+  endedJobs.add(id)
+  changeJobs($, jobs => endBackgroundJob(jobs, id))
+}
+const subagentStarted = ($: EngineInterface, name: string, id: string, session: number, ended: ReadonlySet<string>): void => {
+  if (session !== endedSessions) return
+  // One that is started again is still one job, now under its newest call.
+  if (subagentJobs.has(name)) subagentEnded($, name)
+  jobStarted($, id, session)
+  subagentJobs.set(name, id)
+  if (ended.has(name)) subagentEnded($, name)
 }
 
 // The project this session writes under: the remote's repo name, else the folder's.
@@ -5032,7 +5058,7 @@ export const register: Register = (on, options) => {
     // A queued prompt can arrive inside another turn and still be the person's reply.
     else if (at !== undefined) await replyHere($, at)
     else if (e.turnId !== undefined && e.origin.kind === 'task-notification')
-      changeJobs($, jobs => finishBackgroundJob(jobs, e.text, true, isTurnRunning))
+      changeJobs($, jobs => finishBackgroundJob(jobs, e.text, true, isTurnRunning, endedJobs))
 
     return entered
   })
@@ -5055,7 +5081,7 @@ export const register: Register = (on, options) => {
     turnPrompt = isDelivery ? '' : e.text.trim()
     const isNotification = nextTurnNotification
     nextTurnNotification = undefined
-    if (isNotification !== false) changeJobs($, jobs => finishBackgroundJob(jobs, e.text, isNotification === true))
+    if (isNotification !== false) changeJobs($, jobs => finishBackgroundJob(jobs, e.text, isNotification === true, false, endedJobs))
     await summarySaved($)
     if (!isInteractiveSession) await checkDesktopSurface($)
     let mirror = await readMine($)
@@ -5110,7 +5136,10 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e)
+    if (e.agentId !== undefined) {
+      subagentEnded($, e.agentId)
+      return next(e)
+    }
     await summarySaved($)
     isTurnRunning = false
     await dropApproval($)
@@ -5167,9 +5196,18 @@ export const register: Register = (on, options) => {
   on('agent.spawn', async ($, e, next) => {
     if (e.parentAgentId !== undefined || !e.background || e.isTeammate === true || e.workflow !== undefined) return next(e)
     const session = endedSessions
-    const ran = await next(e)
-    if (ran.deny === undefined) jobStarted($, e.tool_use_id, session)
-    return ran
+    const ended = new Set<string>()
+    openStarts.add(ended)
+    try {
+      const ran = await next(e)
+      if (ran.deny === undefined) {
+        if (e.tool_use_id && ran.agentId !== undefined) subagentStarted($, ran.agentId, e.tool_use_id, session, ended)
+        else jobStarted($, e.tool_use_id, session)
+      }
+      return ran
+    } finally {
+      openStarts.delete(ended)
+    }
   })
 
   on('tool.call', async ($, e, next) => {
@@ -5305,11 +5343,14 @@ export const register: Register = (on, options) => {
     background = noJobs()
     endedSessions += 1
     isSessionOver = true
+    subagentJobs.clear()
+    endedJobs.clear()
+    openStarts.clear()
     await dropApproval($)
     await journal($)
     const mirror = await read($, mine)
-    // The mirror can still name a job whose end could not be saved.
-    if (mirror !== null && (mirror.tasks.length > 0 || hadJobs || (mirror.backgroundJobs ?? 0) > 0)) {
+    // The mirror can still name a job whose end could not be saved, and the board one that ended after the last turn.
+    if (mirror !== null && (mirror.tasks.length > 0 || hadJobs || (mirror.backgroundJobs ?? 0) > 0 || mirror.source === 'turns')) {
       const at = await $.clock.now()
       await saveMine($, one => ({ ...one, state: endedState(one), isTurnRunning: false, updated: at }))
       await queueWrite($)

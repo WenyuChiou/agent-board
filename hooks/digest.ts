@@ -704,16 +704,25 @@ export const startBackgroundJob = (mirror: ProgressMirror, id?: string): Progres
   return { ...mirror, backgroundJobs: (mirror.backgroundJobs ?? 0) + 1, backgroundJobIds: id === undefined ? ids : [...ids, id] }
 }
 
-// The structured origin establishes that a task ended, regardless of its status word.
-// Text establishes it only on hosts/events without an origin; callers enforce that boundary.
-export const finishBackgroundJob = (mirror: ProgressMirror, prompt: string, isNotification = false, isDuringTurn = false): ProgressMirror => {
-  const notifications = taskNotifications(prompt, isNotification)
-  if (mirror.state === 'ended' || (!isNotification && notifications.length === 0)) return mirror
-  return (notifications.length === 0 ? [''] : notifications).reduce((current, notification) => releaseBackgroundJob(current, notification, isDuringTurn), mirror)
+// Takes this one job off, and no other in its place when it is not listed.
+export const endBackgroundJob = (mirror: ProgressMirror, id: string): ProgressMirror => {
+  const ids = mirror.backgroundJobIds ?? []
+  if (!ids.includes(id)) return mirror
+  return { ...mirror, backgroundJobs: (mirror.backgroundJobs ?? 0) - 1, backgroundJobIds: ids.filter(one => one !== id) }
 }
 
-const releaseBackgroundJob = (mirror: ProgressMirror, notification: string, isDuringTurn: boolean): ProgressMirror => {
+// The structured origin establishes that a task ended, regardless of its status word.
+// Text establishes it only on hosts/events without an origin; callers enforce that boundary.
+// A notice of a job in `ended` came after the job was taken off, and changes nothing more.
+export const finishBackgroundJob = (mirror: ProgressMirror, prompt: string, isNotification = false, isDuringTurn = false, ended: ReadonlySet<string> = new Set()): ProgressMirror => {
+  const notifications = taskNotifications(prompt, isNotification)
+  if (mirror.state === 'ended' || (!isNotification && notifications.length === 0)) return mirror
+  return (notifications.length === 0 ? [''] : notifications).reduce((current, notification) => releaseBackgroundJob(current, notification, isDuringTurn, ended), mirror)
+}
+
+const releaseBackgroundJob = (mirror: ProgressMirror, notification: string, isDuringTurn: boolean, ended: ReadonlySet<string>): ProgressMirror => {
   const id = /<tool-use-id>\s*([^<>\s]+)\s*<\/tool-use-id>/.exec(notification)?.[1]
+  if (id !== undefined && ended.has(id)) return mirror
   const ids = mirror.backgroundJobIds ?? []
   const count = mirror.backgroundJobs ?? 0
   if (id === undefined && ids.length > 0) return mirror
