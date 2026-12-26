@@ -1489,7 +1489,7 @@ export const LINES = [
 "        const state = isBoardPrompt && previous ? previous.state : status === \"working\" ? \"working\" : previous?.state === \"done\" && !(typeof payload.question === \"string\" && payload.question.trim() !== \"\") ? \"done\" : status;",
 "        const placeholder = localAgentLifecycleStep(state, s);",
 "        const held = !Array.isArray(previous?.steps) ? [placeholder] : previous.steps.map((step, index) => index === 0 && isLifecycleStep(step) ? state === \"done\" && /^- \\[[x\\-]\\]/.test(step) ? step : placeholder : step);",
-"        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn, previous?.answered);",
+"        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn, previous?.kept);",
 "        const known = previous === null ? null : { ...previous, origin: origin.origin };",
 "        const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated));",
 "        const end = isBoardPrompt ? \"unknown\" : status === \"working\" ? undefined : entry.isTurnEnd === true ? \"settled\" : \"unknown\";",

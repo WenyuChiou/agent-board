@@ -44,6 +44,8 @@ export type CodexReport = Origin & {
   // newer report leaves the question out or that turn ends on a reply that asks nothing, then `[x]`, kept through later
   // reports as the asked line is. Any other end gives an open one back to the person, as if nobody had typed.
   answered?: number[]
+  // How many of those lines a newer report left out and the board keeps beside the report's own forty (#2680).
+  kept?: number
   updated: string
   // The session ended as Codex's daemon unloaded its thread (#2037): the board may resume it in the background. Only on an
   // ended row; the next event of the session drops it.
@@ -169,7 +171,7 @@ export const questionSteps = (
   valueOptions?: unknown,
   previousOptions?: unknown,
   previousOwn?: boolean,
-  previousAnswered: readonly number[] = [],
+  previousKept = 0,
 ): { steps: string[]; asked: number | undefined; askedRevision: string | undefined; askedOptions: string[] | undefined; isAskedOwn: true | undefined } => {
   const steps = [...held]
   let asked = previousAsked !== undefined && Number.isInteger(previousAsked) && previousAsked >= 0 && previousAsked < steps.length ? previousAsked : undefined
@@ -184,9 +186,7 @@ export const questionSteps = (
   const question = state === 'waiting' && typeof value === 'string' ? cutLine(value.replace(/<!--|-->/g, ' ').replace(/\s+/g, ' ').trim()).text : ''
   // A model that already reported the question as its own [?] step keeps that one line, and the line an earlier question
   // used gives way to it: two lines of the same words would be two questions, and one answer closes only one (#2680).
-  // A new question needs room under a report's forty lines; the lines kept for answered questions take none of it.
   const isListed = steps.includes(`- [?] ${question}`)
-  const room = isListed ? 40 : 40 + previousAnswered.filter(index => index !== previousAsked).length
   const own = question === '' || asked === undefined || steps[asked] === `- [?] ${question}` ? -1 : steps.indexOf(`- [?] ${question}`)
   if (own >= 0) {
     steps[asked!] = closedStep(steps[asked!]!)
@@ -194,7 +194,7 @@ export const questionSteps = (
     askedRevision = nextRevision(askedRevision)
     askedOptions = givenOptions(valueOptions)
     isAskedOwn = undefined
-  } else if (question !== '' && (asked !== undefined || steps.length < room)) {
+  } else if (question !== '' && (asked !== undefined || steps.length < 40 + previousKept)) {
     const nextOptions = givenOptions(valueOptions)
     // Hosts may deliver the same closing question again after Stop or an idle status.
     // A repeated question after a real reply is a new incarnation, even in the same words.
@@ -300,7 +300,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
       )
   const earlier = previous?.approval !== undefined && previous.approval < held.length ? previous.approval : undefined
   const approvalSteps = held.map((step, index) => event !== 'SessionStart' && index === earlier ? step.replace(/^- \[\?\] /, '- [x] ') : step)
-  const { steps, asked, askedRevision, askedOptions, isAskedOwn } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions, previous?.isAskedOwn, previous?.answered)
+  const { steps, asked, askedRevision, askedOptions, isAskedOwn } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions, previous?.isAskedOwn, previous?.kept)
   // Cursor sends a Stop without text beside the reply of the same turn. Before that reply it only shows the question again.
   const isReplyDue = event === 'Stop' && !isWorkStop && previous?.agent === 'cursor'
   const end = isWorkStop && input.asks_nothing === true ? 'settled'
@@ -340,6 +340,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
     ...(askedOptions === undefined ? {} : { askedOptions }),
     ...(isAskedOwn === undefined ? {} : { isAskedOwn }),
     ...(answered.length === 0 ? {} : { answered }),
+    ...(previous?.kept === undefined ? {} : { kept: previous.kept }),
     updated: now,
     ...(event === 'SessionEnd' && state === 'ended' && input.daemon_end === true ? { isDaemonEnd: true as const } : {}),
     ...(replied === undefined ? {} : { replied }),
@@ -436,7 +437,7 @@ export const codexReport = (previous: CodexReport | null, session: string, input
     ...(previous?.approvalRevision === undefined ? {} : { approvalRevision: previous.approvalRevision }),
     ...(previous?.askedRevision === undefined ? {} : { askedRevision: previous.askedRevision }),
     ...(asked !== undefined && previous?.isAskedOwn === true ? { isAskedOwn: true } : {}),
-    ...(answered.length === 0 ? {} : { answered }),
+    ...(answered.length === 0 ? {} : { answered, kept: answered.length }),
     ...(isWaiting ? { replied: now } : {}),
     ...(previous?.isBoardTurn === true ? { isBoardTurn: true } : {}),
     events: previous?.events ?? [], retiredTurns: previous?.retiredTurns ?? [],
