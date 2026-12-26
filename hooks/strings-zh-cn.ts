@@ -1050,7 +1050,7 @@ export const ZH_CN: Strings = {
   settingsAgentApprovalUnknown: '看不出 hook 是否已批准，可以在 Codex 输入 /hooks 查看',
   settingsAgentNotSetUp: '还没接入',
   settingsAgentNotInstalled: '没有安装',
-  factNotYet: '板上没有它的上报，在新的会话里让它改一个文件就会有',
+  factNotYet: '板上没有它的上报，可以在新的会话里让它自己改一个文件试试',
   factYes: (ago: string): string => `上次上报：${ago}`,
   factStopped: (ago: string): string => `有一次上报没存成：${ago}`,
   factStoppedStep: '再发一条消息给它：下一次上报会把它的卡片更新。',
