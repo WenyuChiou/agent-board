@@ -530,11 +530,14 @@ test('text written after the zeros is kept (#2771)', () => lostFixture(({ report
   assert.ok(newer.includes('### First task') && !newer.includes('Second task'), newer)
   zero(`\n## Synthetic\n${newer}\n## Elsewhere\n\n### Written by hand later\n- [ ] Call back\n`)
   report('synthetic-two', 'Second task', 'Another step')
-  for (const word of ['### First task', '### Second task', '### Kept by hand', '### Written by hand later', 'Newer step', '## Synthetic', '## Elsewhere']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  for (const word of ['### First task', '### Second task', '### Kept by hand', '### Written by hand later', 'Newer step', '## Elsewhere', '# Progress']) assert.equal(times(word), 1, `${word}: ${board()}`)
   assert.equal(times('Old step'), 0)
+  // The copy's part comes first, as a section of its own.
+  assert.equal(times('## Synthetic'), 2)
+  assert.ok(board().indexOf('### Kept by hand') < board().indexOf('Newer step'), board())
 }))
 
-test('a board whose end is zeros keeps the newer tasks before them, and its cut-off text in a file of its own (#2771)', () => lostFixture(({ report, board, zero, times, torn }) => {
+test('a board whose end is zeros keeps the newer tasks before them, and what the copy says otherwise goes to a file of its own (#2771)', () => lostFixture(({ report, board, zero, times, torn }) => {
   report('synthetic-one', 'First task', 'Old step')
   const whole = board()
   zero('', whole.replace('Old step', 'Newer step').replace('- [ ] Water the plants', '- [x] Water the plants'))
@@ -544,7 +547,7 @@ test('a board whose end is zeros keeps the newer tasks before them, and its cut-
   assert.equal(times('- [x] Water the plants'), 1)
   assert.equal(times('- [ ] Water the plants'), 0)
   assert.equal(torn().length, 1)
-  assert.ok(torn()[0].includes('- [x] Water the plants'))
+  for (const word of ['Old step', '- [ ] Water the plants']) assert.ok(torn()[0].includes(word), torn()[0])
 }))
 
 test('without a copy the tasks before the zeros stay (#2771)', () => lostFixture(({ copy, report, board, zero, times, torn }) => {
@@ -554,7 +557,7 @@ test('without a copy the tasks before the zeros stay (#2771)', () => lostFixture
   report('synthetic-two', 'Second task')
   for (const word of ['### Kept by hand', '- [ ] Water the plants', '### First task', '### Second task']) assert.equal(times(word), 1, `${word}: ${board()}`)
   assert.equal(board().includes('\0'), false)
-  assert.equal(torn().length, 1)
+  assert.equal(torn().length, 0, 'all of it is on the board')
 }))
 
 test('a hand-kept title that the board holds twice does not come a third time, and a new task before the zeros stays (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
@@ -605,25 +608,28 @@ let isDone = false
 fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
   assert.equal(times('### Second task'), 1)
   assert.equal(torn().length, 1)
-  assert.ok(torn()[0].includes('Buy more soil'))
+  assert.ok(torn()[0].includes('Buy soil'))
 }))
 
-test('a board with a hole of zeros keeps the newer blocks on both sides, and no task comes twice (#2771)', () => lostFixture(({ paths, report, board, times, age, torn }) => {
+test('a board with a hole of zeros stays as it is around the hole, and the copy adds what the hole took (#2771)', () => lostFixture(({ paths, report, board, times, age, torn }) => {
   for (const [session, title] of [['synthetic-one', 'First task'], ['synthetic-two', 'Second task'], ['synthetic-three', 'Third task']]) {
     report(session, title, `Old step of ${title}`)
     age(6)
   }
   report('synthetic-three', 'Third task', 'Old step of Third task')
   const newer = board().replaceAll('Old step', 'Newer step')
-  // The hole goes from inside the second block to inside the third one's first line, over the end of the hand-kept part.
+  // The hole goes from inside the second block to the end of the third one's first line, over the end of the hand-kept part.
   const from = newer.indexOf('Newer step of Second task') + 5, to = newer.indexOf('### Third task') - 20
   assert.ok(from > newer.indexOf('Newer step of First task') && to > from, newer)
-  writeFileSync(paths.board, `${newer.slice(0, from)}${'\0'.repeat(4096)}${newer.slice(to)}\n### Kept by hand\n- [x] Water the plants\n`)
+  const head = newer.slice(0, from), rest = `${newer.slice(to)}\n### Kept by hand\n- [x] Water the plants\n`
+  writeFileSync(paths.board, `${head}${'\0'.repeat(4096)}${rest}`)
   report('synthetic-four', 'Fourth task')
-  for (const word of ['### Kept by hand', '### First task', '### Second task', '### Third task', '### Fourth task', 'Newer step of First task', 'Old step of Second task', 'Old step of Third task']) assert.equal(times(word), 1, `${word}: ${board()}`)
-  assert.equal(times('<!-- auto '), times('<!-- /auto '))
+  assert.ok(board().startsWith(`${head}\n[...]${rest.trimEnd()}`), board())
+  for (const word of ['### First task', '### Second task', '### Fourth task', 'Newer step of First task']) assert.equal(times(word), 1, `${word}: ${board()}`)
+  // The third block lost its first line, so it is nobody's here: the copy's whole one comes too.
+  assert.deepEqual([times('Newer step of Third task'), times('Old step of Third task')], [1, 1], board())
   assert.equal(torn().length, 1)
-  for (const word of ['Newer step of Third task', '- [x] Water the plants']) assert.ok(torn()[0].includes(word), word)
+  for (const word of ['Old step of First task', 'Old step of Second task']) assert.ok(torn()[0].includes(word), word)
 }))
 
 test('two reports that find the zeros restore the board once (#2771)', async () => {
@@ -631,7 +637,7 @@ test('two reports that find the zeros restore the board once (#2771)', async () 
     // fixture() removes the folder when its callback returns, so the two runs are waited for by the callback's own loop.
     lostFixture(({ dir, report, board, zero, times, torn }) => {
       report('synthetic-one', 'First task')
-      zero('', board())
+      zero('', board().replace('Buy soil', 'Buy more soil'))
       const runs = ['synthetic-two', 'synthetic-three'].map(session => boardRun(dir, ['--codex-report', '--session', session], reported(session)))
       const { env, cwd } = runs[0][2]
       // Both reports get their environment from this process: written into the command, it passed the length Windows allows on a CI runner.
@@ -763,16 +769,16 @@ test('a press on the board makes the copy again at once, so a restore does not u
 
 test('a board edited before the zeros while a press mends it is mended again from the new text (#2771)', () => lostFixture(({ paths, report, act, board, times, torn }) => {
   report('synthetic-one', 'First task')
-  const damaged = `${HAND}${'\0'.repeat(4096)}`
+  const damaged = `${HAND}\n<!-- auto session=first${'\0'.repeat(4096)}`
   writeFileSync(paths.board, damaged)
-  // Another program ticks the last task by hand before the zeros, once, after the press has saved the rest. The copy
-  // stands in for that task, so both reads mend to the same text.
+  // Another program writes other text before the zeros, once, after the press has saved the rest. That text is the cut-off
+  // first line of a block, which no board shows, so both reads mend to the same text.
   act(['--keys', 'down x'], undefined, `const original = fs.renameSync
 let isDone = false
-fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(damaged.replace('Buy soil', 'Buy more soil'))}) } }`)
+fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(damaged.replace('session=first', 'session=again'))}) } }`)
   assert.equal(times('### First task'), 1, board())
   assert.equal(board().includes('\0'), false)
-  assert.ok(torn().some(text => text.includes('Buy more soil')), torn().join('\n---\n'))
+  assert.ok(torn().some(text => text.includes('session=again')), torn().join('\n---\n'))
 }))
 
 // The block of one conversation as the board holds it, with another step and time.
@@ -831,15 +837,14 @@ test('a block that the zeros took stays from the copy when the rest of its conve
   assert.deepEqual([times('- [?] Which port?'), times('- [ ] Next')], [1, 2], board())
 }))
 
-test('a block in a damaged board that is older than the one in the copy does not replace it (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
+test('what a damaged board still says of a conversation stays, whatever its time, and the older or newer copy of it goes to the file (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
   report('synthetic-one', 'First task')
   const whole = board(), block = blockOf(whole)
   writeFileSync(copy, whole.replace(block, () => versionOf(block, 'Copied step', '2099-01-02T00:00:00.000Z')))
   writeFileSync(paths.board, `${whole.replace(block, () => versionOf(block, 'Stale step', '2099-01-01T00:00:00.000Z'))}${'\0'.repeat(4096)}`)
   report('synthetic-two', 'Second task')
-  assert.equal(times('Copied step'), 1, board())
-  assert.equal(times('Stale step'), 0, board())
-  assert.ok(torn().some(text => text.includes('Stale step')))
+  assert.deepEqual([times('Copied step'), times('Stale step')], [0, 1], board())
+  assert.ok(torn().some(text => text.includes('Copied step')))
 }))
 
 test('a conversation that moved to another project after the copy stays under it after a restore (#2771)', () => lostFixture(({ paths, copy, act, report, board, zero, times }) => {
@@ -860,6 +865,77 @@ test('a conversation that moved to another project after the copy stays under it
   report('synthetic-two', 'Second task')
   isUnder('Third place')
 }))
+
+// The rule itself, without a disk: the damaged text stays, and the copy adds what it holds nothing of.
+const restored = async (copy, damaged) => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  const { lostBoard, restoredBoard } = await import('../hooks/lost-board.ts').finally(() => resolver.deregister())
+  return restoredBoard(copy, lostBoard(damaged))
+}
+const ZEROS = '\0'.repeat(4096)
+const autoBlock = (tag, step, minute, resume = tag) => `<!-- auto session=${tag} agent=codex state=working resume=${resume} updated=2026-01-01T10:0${minute}:00.000Z -->\n### Task ${tag}\n- [ ] ${step}\n<!-- /auto session=${tag} -->\n`
+const ONE = autoBlock('aaaaaaaa', 'One', 1), TWO = autoBlock('bbbbbbbb', 'Two', 2)
+
+test('two blocks with one time keep the order that they have in a damaged board (#2771)', async () => {
+  const pair = [autoBlock('aaaaaaaa', 'One', 1, 'same-conversation'), autoBlock('bbbbbbbb', 'Two', 1, 'same-conversation')]
+  const damaged = `# Progress\n\n## Work\n\n${pair[1]}\n${pair[0]}`
+  assert.deepEqual(await restored(`# Progress\n\n## Work\n\n${pair.join('\n')}`, `${damaged}${ZEROS}`), { board: damaged, unused: [] })
+})
+
+test('a project heading that was renamed since the copy stays renamed, and its tasks do not come twice (#2771)', async () => {
+  const text = name => `# Progress\n\n## ${name}\n\n### By hand\n- [ ] Step\n\n${ONE}`
+  const { board } = await restored(`${text('Old name')}\n${TWO}`, `${text('New name')}${ZEROS}`)
+  assert.equal(board, `${text('New name')}\n## Old name\n\n${TWO}\n`)
+})
+
+test('a block after a hole stays under the heading before it (#2771)', async () => {
+  const { board } = await restored(`## First\n\n${ONE}\n## Second\n\n${TWO}`, `## First\n\nA line${ZEROS} cut off\n\n${TWO}`)
+  assert.equal(board, `## First\n\nA line\n[...] cut off\n\n${TWO}\n## First\n\n${ONE}\n`)
+})
+
+test('a hand-kept task that the zeros cut gets its rest from the copy when it is the same task, and stays as it is otherwise (#2771)', async () => {
+  const copy = '## Work\n\n### By hand\n- [ ] Water the plants\n- [ ] Buy soil\n'
+  assert.deepEqual(await restored(copy, `## Work\n\n### By hand\n- [ ] Water the plants\n- [ ] Bu${ZEROS}`), { board: copy, unused: [] })
+  const other = '## Work\n\n### By hand\n- [x] Water the plants\n- [ ] Bu'
+  assert.deepEqual(await restored(copy, `${other}${ZEROS}`), { board: `${other}\n`, unused: ['### By hand', '- [ ] Water the plants', '- [ ] Buy soil', ''] })
+})
+
+test('a block that the zeros cut gets its rest from the copy when it is the same report, and one cut before its title goes (#2771)', async () => {
+  const copy = `## Work\n\n${ONE}\n${TWO}`
+  for (const length of [TWO.indexOf('Two') + 1, TWO.lastIndexOf('session'), TWO.length - 1]) {
+    assert.deepEqual(await restored(copy, `## Work\n\n${ONE}\n${TWO.slice(0, length)}${ZEROS}`), { board: copy, unused: [] }, String(length))
+  }
+  const newer = autoBlock('bbbbbbbb', 'Newer', 5)
+  const { board, unused } = await restored(copy, `## Work\n\n${ONE}\n${newer.slice(0, newer.indexOf('Newer') + 5)}${ZEROS}`)
+  assert.equal(board, `## Work\n\n${ONE}\n${newer.slice(0, newer.indexOf('Newer') + 5)}\n`)
+  assert.ok(unused.includes('- [ ] Two'))
+  assert.equal((await restored(copy, `## Work\n\n${ONE}\n${newer.slice(0, newer.indexOf('###'))}${ZEROS}`)).board, `## Work\n\n${ONE}\n## Work\n\n${TWO}\n`)
+})
+
+test('of two hand-kept tasks with one title the one that the zeros took comes back (#2771)', async () => {
+  const call = step => `### Call\n- [ ] ${step}\n`
+  const { board, unused } = await restored(`## Work\n\n${call('First')}\n${call('Second')}`, `## Work\n\n${call('Second')}\n${ONE}${ZEROS}`)
+  assert.equal(board, `## Work\n\n${call('Second')}\n${ONE}\n## Work\n\n${call('First')}\n`)
+  assert.deepEqual(unused, [])
+})
+
+test('free lines that the damaged board has come once, and a fence that nothing closes hides no task (#2771)', async () => {
+  const copy = `# Progress\n\n> How I use this board\n\n## Work\n\nA free line\nAnother one\n\n${ONE}\n\`\`\`\n## Not a heading\n`
+  const { board, unused } = await restored(copy, `# Progress\n\n## Work\n\nA free line\n\n${TWO}${ZEROS}`)
+  assert.equal(board, `# Progress\n\n## Work\n\nA free line\n\n${TWO}\n## Work\n\nAnother one\n\n${ONE}\n`)
+  assert.deepEqual(unused, ['```', '## Not a heading', '', '> How I use this board', ''])
+})
+
+test('the line ends of a damaged board stay, and a first line of a block that the zeros cut hides nothing (#2771)', async () => {
+  const kept = `## Work\n\n${TWO}\n`.replaceAll('\n', '\r\n')
+  const { board } = await restored(`## Work\n\n${ONE}`, `${kept}<!-- auto session=cccc${ZEROS}`)
+  assert.equal(board, `${kept}${`## Work\n\n${ONE}\n`.replaceAll('\n', '\r\n')}`)
+})
 
 const lastGood = async () => {
   const resolver = registerHooks({ resolve(specifier, context, next) {
