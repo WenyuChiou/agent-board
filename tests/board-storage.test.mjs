@@ -787,9 +787,24 @@ test('a pipe that takes the place of the saved copy holds no report (#2771)', { 
   writeFileSync(paths.board, `${HAND}${ZEROS}`)
   const pipe = join(dir, 'pipe')
   assert.equal(spawnSync('mkfifo', [pipe]).status, 0)
-  report('synthetic-two', 'Second task', 'Next', `const { lstatSync } = fs
-fs.lstatSync = (file, ...rest) => { const found = lstatSync(file, ...rest); if (file === ${JSON.stringify(name)}) fs.renameSync(${JSON.stringify(pipe)}, file); return found }`)
+  report('synthetic-two', 'Second task', 'Next', `const { openSync } = fs
+fs.openSync = (file, ...rest) => { if (file === ${JSON.stringify(name)} && rest[0] !== 'wx') fs.renameSync(${JSON.stringify(pipe)}, file); return openSync(file, ...rest) }`)
   assert.deepEqual([times('### Second task'), readFileSync(`${name}-2`, 'utf8')], [1, kept])
+}))
+
+test('a file that takes the name of the saved copy while it is read back does not count as saved (#2771)', () => lostFixture(({ paths, copy, report, times }) => {
+  report('synthetic-one', 'First task')
+  const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
+  writeFileSync(paths.board, `${HAND}${ZEROS}`)
+  report('synthetic-two', 'Second task', 'Next', `const { openSync, readFileSync, renameSync } = fs
+let reading = null
+fs.openSync = (file, ...rest) => { const fd = openSync(file, ...rest); if (file === ${JSON.stringify(name)} && rest[0] !== 'wx') reading = fd; return fd }
+fs.readFileSync = (from, ...rest) => {
+  const found = readFileSync(from, ...rest)
+  if (from === reading) { reading = null; renameSync(${JSON.stringify(name)}, ${JSON.stringify(`${name}-elsewhere`)}); fs.writeFileSync(${JSON.stringify(name)}, 'other') }
+  return found
+}`)
+  assert.deepEqual([times('### Second task'), readFileSync(name, 'utf8'), readFileSync(`${name}-2`, 'utf8')], [1, 'other', kept])
 }))
 
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {

@@ -156,13 +156,16 @@ export const saveUnused = (progress: string, mended: MendedBoard): void => {
     if (isHolding(file, mended.unused)) return
   }
 }
-// A link does not count, since what it leads to may change. Opening a FIFO without O_NONBLOCK can wait for ever.
+// The name is looked at last, so a file that took it meanwhile does not count, nor does a link, since what it leads to may
+// change. Opening a FIFO without O_NONBLOCK can wait for ever.
 const isHolding = (file: string, bytes: Buffer): boolean => {
   let fd: number | undefined
   try {
-    if (!lstatSync(file).isFile()) return false
     fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
-    return fstatSync(fd).isFile() && readFileSync(fd).equals(bytes)
+    const opened = fstatSync(fd, { bigint: true })
+    if (!opened.isFile() || !readFileSync(fd).equals(bytes)) return false
+    const named = lstatSync(file, { bigint: true })
+    return named.isFile() && named.ino === opened.ino
   } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
 }
 
