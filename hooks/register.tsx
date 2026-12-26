@@ -2672,8 +2672,8 @@ const digestTurn = async ($: EngineInterface, prompt: string, answer: string, ha
   // Fold the finished steps onto the current mirror so concurrent releases survive.
   let isEnded = false
   const save = saveMine($, current => {
-    // Done alone does not say so: a session that goes on can have every step done too.
-    isEnded = current.state === 'ended' || (current.state === 'done' && isSessionOver)
+    // The state alone does not say so: it can still be the one from before the end, or done in a session that goes on.
+    isEnded = isSessionOver || current.state === 'ended'
     if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
     const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)

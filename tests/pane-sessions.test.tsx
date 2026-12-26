@@ -3040,6 +3040,25 @@ test('a summary that starts only after the end of a session with nothing open is
   expect(blockOf(world)).toContain('- [ ] Write the tests')
 })
 
+test('the first summary of a session without a job does not open the card when it comes after the end of the session (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await heldSaves($, on, () => false, { hasList: false })
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  world.messages = [{ role: 'user', text: 'Run the tests', toolUses: [] }, { role: 'assistant', text: 'Ran them.', toolUses: [{ tool: 'Bash', input: { command: 'npm test' }, tool_use_id: 'command-1' }] }]
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran them\nNEXT: Write the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Ran them.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  for (const line of ['- [x] Ran them', '- [ ] Write the tests']) expect(blockOf(world)).toContain(line)
+})
+
 test('a last summary is on the board also when the one before it came after the end of the session (#2838)', async ($, on) => {
   const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
   let answer!: () => void
