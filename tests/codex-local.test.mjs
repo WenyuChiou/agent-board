@@ -22257,6 +22257,25 @@ test('a question of a forty step report that OpenCode repeats is not closed by a
   assert.deepEqual([taskLines(f), openQuestions(f)], [steps, [REPORTED]])
 }))
 
+test('a question that an idle status repeats keeps its line for the question after it (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-session-2'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  const report = (state, steps) => assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state, steps }).status, 0)
+  report('waiting', [`- [?] ${REPORTED}`])
+  status('working', { prompt_submitted: true })
+  const plan = f.command(['--plan-event', '--agent', 'opencode'], { session_id: id, tool_name: 'write_todos', tool_input: { todos: [{ description: 'Part 1', status: 'in_progress' }] } })
+  assert.equal(plan.status, 0, plan.stderr)
+  // The message lookup of the first idle status timed out; the next one brings the reply, and changes no line.
+  status('waiting', {})
+  status('waiting', { last_assistant_message: REPORTED })
+  status('working', { prompt_submitted: true })
+  report('waiting', [...Array.from({ length: 39 }, (_, i) => `- [x] Part ${i + 1}`), '- [?] Which branch?'])
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'Which folder should I use?' })
+  assert.equal(needsYou(f).includes('Which folder should I use?'), true, taskLines(f).join('\n'))
+}))
+
 test('a turn end whose reply the board did not read proves no answer (#2680)', () => fixture(f => {
   const agents = {
     gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],
