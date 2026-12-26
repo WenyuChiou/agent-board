@@ -2657,11 +2657,14 @@ const summarySaved = async ($: EngineInterface, ms = SUMMARY_MS): Promise<void> 
 }
 
 const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
+// Done alone does not say so: a session that goes on can have every step done too. `session` is what endedSessions was then.
+const hasEnded = (mirror: ProgressMirror, session: number): boolean =>
+  mirror.state === 'ended' || (mirror.state === 'done' && session !== endedSessions)
 
-// A turn of this session, which keeps no Task list.
-const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
+// A turn of this session, which keeps no Task list. `session` is what endedSessions was when the turn ended.
+const digestTurn = async ($: EngineInterface, session: number, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
   const mirror = await readMine($)
-  if (mirror === null || mirror.state === 'ended' || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
+  if (mirror === null || hasEnded(mirror, session) || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
   const summed = await summarize($, mirror, prompt, answer)
   if (summed === null) return
   await summarySaved($)
@@ -2669,7 +2672,7 @@ const digestTurn = async ($: EngineInterface, prompt: string, answer: string, ha
   // Fold the finished steps onto the current mirror so concurrent releases survive.
   let isEnded = false
   const save = saveMine($, current => {
-    isEnded = current.state === 'ended'
+    isEnded = hasEnded(current, session)
     if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
     const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
@@ -5105,6 +5108,7 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
+    const session = endedSessions
     await summarySaved($)
     isTurnRunning = false
     await dropApproval($)
@@ -5147,7 +5151,7 @@ export const register: Register = (on, options) => {
       if (hasWork) {
         const prompt = turnPrompt
         $.clock.after(1, () => {
-          digestTurn($, prompt, e.answer, hasRunningTurnBackgroundJob).catch(() => undefined)
+          digestTurn($, session, prompt, e.answer, hasRunningTurnBackgroundJob).catch(() => undefined)
         })
       }
     }
