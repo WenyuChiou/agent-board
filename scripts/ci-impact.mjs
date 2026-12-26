@@ -264,6 +264,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // 51607324247, #2777, which does not touch it), over the 42 s line of the 60 s default. By the rule of #1715:
   // 42.4 x 1.3 / 0.7, rounded up to five seconds.
   'tests/kit.test.mjs': 80_000, // slowest 42.4 s
+  // 28.9 s at most when last timed, then 44.1 s on a slow Windows Node 24 part 8/17 (run 51853408720, #2823, which does not
+  // touch it), over the 42 s line of the 60 s default. By the rule of #1715: 44.1 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/deepseek-receiver.test.mjs': 85_000, // slowest 44.1 s
   // Close to the 42 s line of the 60 s default on main (run 51675158224), so 1.3x that time is over it. By the rule of
   // #1715: each time x 1.3 / 0.7, rounded up to five seconds (#1912).
   'tests/antigravity-ack.test.mjs': 65_000, // slowest 33.4 s

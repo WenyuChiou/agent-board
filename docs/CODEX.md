@@ -58,8 +58,11 @@ The command accepts 1–40 steps and retains the existing 500-character input va
 Titles and step text on the board are limited to 120 Unicode characters, including a final
 `…` when shortened; the Markdown step marker is not part of that limit. Full shortened
 titles and steps go to this month's journal before the board changes, as quoted entries
-that do not count as finished work. JSON output includes `cut`, the number of titles and
-steps shortened. A journal write failure leaves the board unchanged and returns a failure.
+that do not count as finished work. A saved report is always answered in JSON, so it needs no
+`--json`; one with `--json` must name its conversation (`--session <id>`, or the id its host sets).
+The answer includes `cut`, the number of titles and steps shortened.
+A refused report exits 1 and says why in one sentence on stderr. A journal write failure
+leaves the board unchanged and returns a failure.
 Keep each step short, link to detail, and add a new step for new work instead of extending
 a finished one. Agents must use the command; hand edits are allowed only when it is missing.
 

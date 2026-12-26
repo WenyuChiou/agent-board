@@ -319,7 +319,8 @@ Without installing: npx ${spec} <the same options>`,
 const message = (en, tw, cn) => [en, tw, cn][['en', 'zh-TW', 'zh-CN'].indexOf(language)]
 const isChat = args.includes('--chat')
 // Management commands return their own JSON (doctor, removal, setup, trust, recovery):
-// the older-script guard ends JSON board reads only, as scripts/board-cli.ts isJsonBoard does (#1304).
+// the older-script guard ends JSON board reads only, as scripts/board-cli.ts isJsonBoard does (#1304). A report is left out
+// here: beside --json an older script answers with the board and drops the report, so the guard must stop it there.
 const managing = ['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust']
 const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includes(arg))
 // A path in any message: with --chat only one under this home, by its exact bytes, as ~...; anything else is not shown (#1790).

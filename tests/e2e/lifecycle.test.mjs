@@ -332,7 +332,10 @@ const steps = [
       const id = await sendFromPage(server, question, answer)
       await waitForReceipt(server, id, 'accepted')
       assert.ok((await server.page()).includes('已送達'), 'The page shows 已送達')
-      assert.equal(actor.received.filter(message => message.text === answer).length, 1, 'Answer deliveries')
+      // The answer alone between the markers, and the question it answers quoted before them.
+      const delivered = actor.received.filter(message => message.text === answer)
+      assert.equal(delivered.length, 1, 'Answer deliveries')
+      assert.ok(delivered[0].prompt.split('<<<AB-')[0].includes(`"${question}"`), 'The question is quoted with the answer')
       // The stand-in agent's next report resolves the question it just took.
       block(world, { agent: 'codex', resume: agentSession, dir: world.root, title, steps: ['- [~] Ship the synthetic gateway'] })
       await seenWithin(async () => { await server.page(); return server.dom.section('needs').includes(question) }, value => !value, 5000)
