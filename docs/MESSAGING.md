@@ -19,11 +19,14 @@ uncertain until reconciled; a later heartbeat cannot turn it into an ACK. A rece
 marks its start (`marksStart`) is the exception, since its claim says nothing was asked of
 the host yet (`holds`, below).
 Temporary store locks (`EPERM`, `EBUSY`, `EAGAIN`) report HTTP 503 so polling can
-recover within that deadline. Idle polls do not rewrite the message file. Sending
-and receipts are never automatically retried, including after a store lock. The exceptions are the Codex daemon receiver's
-`unsent` give-back after a busy store (#1625), and the Codex desktop app receiver's `unsent` and `held` give-backs after one,
-asked at most five times a quarter-second apart (#557): the store saved nothing, so asking again cannot repeat it. After
+recover within that deadline. Idle polls do not rewrite the message file. A refused
+send is not retried automatically, including after a store lock. (The page repeats a send that got no answer, under the same id.)
+Which receipts are sent again is up to each receiver. After a busy store, among others, the Codex daemon receiver repeats its
+`unsent` give-back (#1625), and the Codex desktop app receiver its `unsent` and `held` give-backs, asked at most five times a quarter-second apart (#557): the store saved nothing, so asking again cannot repeat it. After
 that, the next poll puts back a claim nobody said `starting` for (#2751); any other is left to the board's limit.
+The Claude Code receiver sends the last receipt of a delivery (`acknowledged`, `uncertain` or `rejected`) again after each good
+poll until the board takes it or refuses it for good, and takes no message before that (#2649): the board takes the same receipt
+twice (a repeated `uncertain` counts its 30 minutes from the repeat), and the message itself is never handed to Claude again. A `/clear` or the end of the session drops it.
 
 Use the existing reply box on the session's card. A matching receiver enables Send or
 Queue only when the route for its session state and the surface it registered or enrolled as has a live

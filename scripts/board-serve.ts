@@ -435,7 +435,7 @@ const refreshPackageVersion = (version: string): boolean => {
 
 // Node closes a kept connection that brought nothing for a few seconds. After the event loop was held (a slow callback, a
 // busy machine), that limit is judged before the requests that came meanwhile are read, as in board-idle.ts, so a send or
-// a receipt that already waits would be cut off, and those are never tried again. One turn of the loop later it has been
+// a receipt that already waits would be cut off, and not every sender asks again. One turn of the loop later it has been
 // read, and only a connection that still brought nothing is closed (#2492).
 const keepWaitingRequests = (server: Server): Server =>
   server.on('timeout', (socket: Socket) => {
@@ -1267,7 +1267,7 @@ export const startServer = (o: ServeOptions): void => {
       catch (error) {
         if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING' })
         // A temporary file lock is storage unavailability, not a stale binding.
-        // Only the owner's lease-bounded poller retries; sends and receipts do not.
+        // The owner's lease-bounded poller retries, and the Claude receiver its last receipt (#2649); a send does not.
         const code = (error as { code?: unknown } | null)?.code
         if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })

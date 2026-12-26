@@ -17,6 +17,15 @@ export type ReceiverPending = {
   ack?: string
 }
 
+// The last receipt of a delivery, which the board has not taken yet (#2649). It holds no prompt, so it can start nothing.
+export type ReceiverReceipt = {
+  id: string
+  nonce: string
+  status: string
+  reply?: string
+  error?: string
+}
+
 // Kept in $.state, so a reload of the mod finds its connection and presents it as `replaces`
 // instead of contesting itself.
 export type ReceiverState = {
@@ -27,6 +36,8 @@ export type ReceiverState = {
   pending: ReceiverPending | null
   // A delivery already reported uncertain whose turn may yet start; it stays out of the board too.
   late?: ReceiverPending | null
+  // Sent again after each good poll until the board takes them; no message is taken before that.
+  owed?: ReceiverReceipt[]
   // The engine refused a prompt because the person stopped the session; nothing is taken until
   // they start a turn themselves.
   isStopped: boolean
