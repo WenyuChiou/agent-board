@@ -2678,7 +2678,7 @@ export const LINES = [
 "  }",
 "  let raw;",
 "  try {",
-"    const fst = fstatSync12(fd, { bigint: true });",
+"    const fst = fstatSync13(fd, { bigint: true });",
 "    if (!fst.isFile() || fst.size > BigInt(REFUSAL_MAX_BYTES) || lst.ino !== 0n && (fst.dev !== lst.dev || fst.ino !== lst.ino))",
 "      return \"unreadable\";",
 "    const buf = Buffer.allocUnsafe(REFUSAL_MAX_BYTES + 1);",

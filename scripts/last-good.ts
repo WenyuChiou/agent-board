@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -144,6 +144,19 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   return copy === null ? null : { bytes, copyAt, unused: copy }
 }
 
+// Whether `file` is a file of its own, no link, with these bytes: its name is looked at again after the read and must still
+// stand for the file that was read.
+const isSaved = (file: string, bytes: Buffer): boolean => {
+  try {
+    if (!lstatSync(file).isFile()) return false
+    const fd = openSync(file, 'r')
+    try {
+      const isSame = readFileSync(fd).equals(bytes), opened = fstatSync(fd, { bigint: true }), named = lstatSync(file, { bigint: true })
+      return isSame && named.isFile() && named.dev === opened.dev && named.ino === opened.ino
+    } finally { closeSync(fd) }
+  } catch { return false }
+}
+
 // Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
 // some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
 // second try, or a second program, keeps one file. Whatever else has that name (a file that a hard stop cut or a person wrote
@@ -156,7 +169,7 @@ export const saveUnused = (progress: string, mended: MendedBoard): void => {
     try { return placeFresh(progress, file, mended.unused) } catch (error) {
       if ((error as { code?: string }).code !== 'EEXIST') throw error
     }
-    try { if (lstatSync(file).isFile() && readFileSync(file).equals(mended.unused)) return } catch {}
+    if (isSaved(file, mended.unused)) return
   }
 }
 

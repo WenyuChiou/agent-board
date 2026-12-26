@@ -756,6 +756,18 @@ test('a link or a folder where the copy of a damaged board would be saved does n
   writeFileSync(paths.board, `${HAND}${ZEROS}`)
   report('synthetic-two', 'Second task')
   assert.deepEqual([times('### Second task'), existsSync(copy), readFileSync(`${name}-2`, 'utf8')], [1, false, kept])
+  // The copy's own file, replaced by a link to it while the board looks at it.
+  rmSync(name, { recursive: true })
+  rmSync(`${name}-2`)
+  writeFileSync(copy, kept)
+  try { symlinkSync(copy, name) } catch { return }
+  rmSync(name)
+  writeFileSync(name, kept)
+  writeFileSync(paths.board, `${HAND}${ZEROS}`)
+  report('synthetic-two', 'Second task', 'Next', `const { lstatSync } = fs
+let isDone = false
+fs.lstatSync = (file, ...rest) => { const found = lstatSync(file, ...rest); if (!isDone && String(file) === ${JSON.stringify(name)}) { isDone = true; fs.unlinkSync(file); fs.symlinkSync(${JSON.stringify(copy)}, file) } return found }`)
+  assert.deepEqual([existsSync(copy), readFileSync(`${name}-2`, 'utf8')], [false, kept])
 }))
 
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {
