@@ -22001,12 +22001,17 @@ test('a typed prompt and a turn end close a reported question only when the boar
     status('working', typed)
     assert.deepEqual(needsYou(f), [], agent)
     status('working', {})
-    if (opened !== null) status('waiting', opened)
     assert.deepEqual([mine(), needsYou(f)], [[`- [?] ${question}`], []], agent)
+    // A session that opens again in the middle of that turn tells nothing about the answer.
+    if (opened !== null) {
+      status('waiting', opened)
+      assert.deepEqual([mine(), needsYou(f)], [[`- [?] ${question}`], [question]], `${agent}: a session that opens`)
+      status('working', typed)
+    }
     status('waiting', ended)
-    // The adapter does not read the reply of Gemini, so the end of its turn leaves the question as it was.
+    // The adapter does not read the reply of Gemini, so the end of its turn gives the question back to the person.
     const isRead = agent !== 'gemini'
-    assert.deepEqual([mine(), needsYou(f), openQuestions(f)], [[`- [${isRead ? 'x' : '?'}] ${question}`], [], isRead ? [] : [question]], agent)
+    assert.deepEqual([mine(), needsYou(f), openQuestions(f)], [[`- [${isRead ? 'x' : '?'}] ${question}`], isRead ? [] : [question], isRead ? [] : [question]], agent)
     report('waiting', [`- [?] ${question}`])
     assert.deepEqual(needsYou(f), [question], agent)
     status('working', typed)
@@ -22089,7 +22094,8 @@ test('a Grok session that is closed or cancelled in the middle of the answered t
   status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' })
   for (const reason of ['cancelled', 'shutdown', 'channel_closed']) {
     status('waiting', { hook_event_name: 'Stop', hookEventName: 'stop', reason })
-    assert.deepEqual([taskLines(f), openQuestions(f)], [[`- [?] ${REPORTED}`], [REPORTED]], reason)
+    assert.deepEqual([taskLines(f), needsYou(f), openQuestions(f)], [[`- [?] ${REPORTED}`], [REPORTED], [REPORTED]], reason)
+    status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' })
   }
 }))
 
@@ -22146,7 +22152,8 @@ test('a Grok turn end that the queue holds in short form proves no answer, and o
   assert.equal(raw.status, 0, raw.stderr)
   assert.equal(pendingFiles(f).length, 1)
   assert.equal(status('working', {}).status, 0)
-  assert.deepEqual([pendingFiles(f), taskLines(f)], [[], [`- [?] ${REPORTED}`]])
+  assert.deepEqual([pendingFiles(f), taskLines(f), needsYou(f)], [[], [`- [?] ${REPORTED}`], [REPORTED]])
+  assert.equal(status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }).status, 0)
   const locked = lockedProgress(f)
   assert.equal(status('waiting', ended, locked.env).status, 0)
   assert.equal(pendingFiles(f).length, 1)
@@ -22240,6 +22247,7 @@ test('a turn end whose reply the board did not read proves no answer (#2680)', (
     gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],
     // The message lookup of OpenCode timed out, so its idle event came without the reply.
     opencode: [{ prompt_submitted: true }, {}],
+    muse: [{ hook_event_name: 'UserPromptSubmit' }, { hook_event_name: 'Stop', last_assistant_message: `I looked again. ${REPORTED}` }],
   }
   for (const [agent, [typed, ended]] of Object.entries(agents)) {
     assert.equal(f.install('--agent', agent, '--apply').status, 0)
@@ -22250,7 +22258,45 @@ test('a turn end whose reply the board did not read proves no answer (#2680)', (
     status('working', typed)
     status('waiting', ended)
     assert.deepEqual(mine(), [`- [?] ${REPORTED}`], agent)
+    assert.deepEqual(needsYou(f), [REPORTED], agent)
+    assert.equal(f.command(['--codex-report', '--agent', agent, '--session', id], { title: `Task ${agent}`, state: 'done', steps: ['- [x] Update the guide'] }).status, 0)
   }
+}))
+
+test('an answered reported question is back in Needs you when the turn does not show that the answer was used (#2680)', () => fixture(f => {
+  askInReport(f)
+  const isBack = (why, more = []) => assert.deepEqual([taskLines(f)[1], needsYou(f), openQuestions(f)], [`- [?] ${REPORTED}`, [REPORTED, ...more], [REPORTED, ...more]], why)
+  const again = turn => {
+    assert.equal(f.event('UserPromptSubmit', turn, { prompt: 'SYNTHETIC-ANSWER' }).status, 0)
+    assert.deepEqual(needsYou(f), [], turn)
+  }
+  openQuestions(f)
+  typeAnswer(f)
+  endTurn(f, 'The guide is updated: https://example.com/guide?page=2 has it.')
+  isBack('a reply with a question mark that the board cannot place')
+  again('turn-3')
+  assert.equal(f.event('Interrupt', 'turn-3').status, 0)
+  isBack('a turn that was stopped')
+  again('turn-4')
+  assert.equal(f.event('UserPromptSubmit', 'turn-5', { prompt: 'SYNTHETIC-TURN', delivery_request: true }).status, 0)
+  isBack('a next turn that nobody typed')
+  again('turn-6')
+  endTurn(f, 'Which folder should I use?', 'turn-6')
+  isBack('a turn that ends on another question', ['Which folder should I use?'])
+}))
+
+test('a Cursor stop before the reply of the same turn shows the question again, and the reply closes it (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'cursor', '--apply').status, 0)
+  const id = 'asked-cursor-session-2'
+  const send = (hook_event_name, generation_id, extra = {}) => assert.equal(f.command(['--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id, hook_event_name, ...extra }).status, 0)
+  send('beforeSubmitPrompt', 'gen-1', { prompt: 'SYNTHETIC-START' })
+  assert.equal(f.command(['--codex-report', '--agent', 'cursor', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  send('beforeSubmitPrompt', 'gen-2', { prompt: 'SYNTHETIC-ANSWER' })
+  send('stop', 'gen-2', { status: 'completed' })
+  assert.deepEqual([taskLines(f), needsYou(f)], [[`- [?] ${REPORTED}`], [REPORTED]])
+  send('afterAgentResponse', 'gen-2', { text: 'The guide is updated.' })
+  assert.deepEqual([taskLines(f), needsYou(f), openQuestions(f)], [[`- [x] ${REPORTED}`], [], []])
 }))
 
 test('a done report that started before the typed answer does not close the question as answered (#2680)', () => fixture(f => {
