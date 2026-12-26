@@ -37,7 +37,7 @@ import type { ProgressProject, ProgressTask } from '../types'
 import { boardVersion } from '../hooks/board-version'
 import { sealLink, startServer, updateLineFor } from './board-serve'
 import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
-import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
+import { flushFile, isForgotten, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
@@ -4644,6 +4644,11 @@ const runCliSend = async (): Promise<void> => {
       if (hasLiveStoreLock(root)) throw new Error('MESSAGE_STORE_IN_USE')
       queueMessage(state, { id, target: saved.target, turn: saved.turn, text }, 'unverified', undefined, now)
       process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
+      return
+    }
+    if (rawId !== undefined && isForgotten(root, id, now)) {
+      process.stderr.write(`${s.cliSendForgotten}\n`)
+      process.exitCode = 1
       return
     }
     const resolution = resolveSendTarget(targetQuery, targetCandidates(pool, meta, now), now, s)

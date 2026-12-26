@@ -1019,6 +1019,43 @@ test('--send retried with the same --id delivers once', async () => {
   }
 })
 
+test('--send with the id of a message that went with a damaged message file sends nothing twice (#2771)', async () => {
+  const root = tempRoot()
+  let hub
+  try {
+    const ws = join(root, 'workspace'), now = Date.now(), progressPath = join(root, 'progress.md'), session = 'sess-torn-910'
+    mkdirSync(ws, { recursive: true })
+    writeFileSync(progressPath, autoBlock({ agent: 'claude', session, project: 'TornRepo', title: 'Target task', dir: ws, updatedIso: isoAgo(now) }))
+    const reports = [{ agent: 'claude', session, updated: now - 30_000, dir: ws, title: 'Target task' }]
+    const send = (...more) => runCli(root, ['--lang', 'en', '--progress-file', progressPath, '--messages-dir', join(root, 'messages'), '--send', 'claude', 'Only once', ...more], { cwd: ws })
+    const count = () => hub.store.snapshot(Date.now(), reports).messages.length
+    hub = await startHub(root, { progressPath, reportsOf: () => reports })
+    const receiver = await registerReceiver(hub, { agent: 'claude', session, dir: ws })
+    assert.equal((await send('--id', 'torn-retry-001')).status, 0)
+    await pollAndAck(hub, receiver, 'Got it')
+    await hub.close()
+    const file = join(root, 'messages', 'messages.json')
+    writeFileSync(file, Buffer.alloc(readFileSync(file).length))
+    rmSync(join(addressFolderFor(getSharedRuntimeDir()), addressFileName(resolve(progressPath))), { force: true })
+    hub = await startHub(root, { progressPath, reportsOf: () => reports })
+    await registerReceiver(hub, { agent: 'claude', session, dir: ws })
+    const retry = await send('--id', 'torn-retry-001')
+    assert.equal(retry.status, 1)
+    assert.equal(retry.stderr.trim(), EN.cliSendForgotten)
+    assert.equal(count(), 0)
+    // Without the id it is a new message, and its own id is known from then on.
+    const fresh = await send()
+    assert.equal(fresh.status, 0, fresh.stderr)
+    assert.equal(count(), 1)
+    const again = await send('--id', hub.store.snapshot(Date.now(), reports).messages[0].id)
+    assert.equal(again.status, 0, again.stderr)
+    assert.equal(count(), 1)
+  } finally {
+    if (hub) await hub.close()
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+})
+
 // Case 10
 test('--send refuses --id without a value', async () => {
   const root = tempRoot()
