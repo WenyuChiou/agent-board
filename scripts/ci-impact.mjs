@@ -194,7 +194,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Node 24 (run 47481885742), over the 42 s line of the 60 s default. By the rule of #1715: 47.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew again with #2311's terminal remove rows (each starts a board): 63.7 s on Windows Node 24 (run 47573871895), over
   // the 63 s line of 90 s. By the rule of #1715: 63.7 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/setup-remove.test.mjs': 120_000, // slowest 63.7 s
+  // Grew with #2834's rows for a board page that is open during a removal (each starts a page or a stand-in): 103.5 s on
+  // Windows Node 24 (run 51912025083), over the 84 s line of 120 s. By the rule of #1715: 103.5 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-remove.test.mjs': 195_000, // slowest 103.5 s
   // Over the 42 s line (70%) of the 60 s default: up to 47.1 s on Windows Node 24 on #1709, which does not touch it, and
   // 42.5 s on main (run 44464805292); main's Node 22 runs report up to 46.0 s (#1715).
   'tests/approvals.test.mjs': 90_000, // slowest 46.6 s after #1957 (run 46104497226)
