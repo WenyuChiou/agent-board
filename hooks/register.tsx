@@ -343,6 +343,8 @@ let saves = 0
 let lastStored = 0
 // Counts the sessions this process has ended: a job started in one of them is not one of the next.
 let endedSessions = 0
+// From the end of a session to its next turn, or the first one of the session that goes on after it.
+let isSessionOver = false
 // The save of a turn's summary. The next turn's start and end and the end of the session wait for it, since a summary stored
 // after them would stand over what they record; but only so long. One that takes longer is left out: `summaryRound` moves on.
 const SUMMARY_MS = 5000
@@ -2657,14 +2659,13 @@ const summarySaved = async ($: EngineInterface, ms = SUMMARY_MS): Promise<void> 
 }
 
 const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
-// Done alone does not say so: a session that goes on can have every step done too. `session` is what endedSessions was then.
-const hasEnded = (mirror: ProgressMirror, session: number): boolean =>
-  mirror.state === 'ended' || (mirror.state === 'done' && session !== endedSessions)
+// Done alone does not say so: a session that goes on can have every step done too.
+const hasEnded = (mirror: ProgressMirror): boolean => mirror.state === 'ended' || (mirror.state === 'done' && isSessionOver)
 
-// A turn of this session, which keeps no Task list. `session` is what endedSessions was when the turn ended.
-const digestTurn = async ($: EngineInterface, session: number, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
+// A turn of this session, which keeps no Task list.
+const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
   const mirror = await readMine($)
-  if (mirror === null || hasEnded(mirror, session) || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
+  if (mirror === null || mirror.state === 'ended' || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
   const summed = await summarize($, mirror, prompt, answer)
   if (summed === null) return
   await summarySaved($)
@@ -2672,7 +2673,7 @@ const digestTurn = async ($: EngineInterface, session: number, prompt: string, a
   // Fold the finished steps onto the current mirror so concurrent releases survive.
   let isEnded = false
   const save = saveMine($, current => {
-    isEnded = hasEnded(current, session)
+    isEnded = hasEnded(current)
     if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
     const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
@@ -5039,6 +5040,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     journal($).catch(() => undefined)
     isTurnRunning = true
+    isSessionOver = false
     await dropApproval($)
     hasTurnBackgroundLaunch = false
     observedTurnTools = []
@@ -5108,7 +5110,6 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    const session = endedSessions
     await summarySaved($)
     isTurnRunning = false
     await dropApproval($)
@@ -5151,7 +5152,7 @@ export const register: Register = (on, options) => {
       if (hasWork) {
         const prompt = turnPrompt
         $.clock.after(1, () => {
-          digestTurn($, session, prompt, e.answer, hasRunningTurnBackgroundJob).catch(() => undefined)
+          digestTurn($, prompt, e.answer, hasRunningTurnBackgroundJob).catch(() => undefined)
         })
       }
     }
@@ -5302,6 +5303,7 @@ export const register: Register = (on, options) => {
     const hadJobs = (background?.backgroundJobs ?? 0) > 0
     background = noJobs()
     endedSessions += 1
+    isSessionOver = true
     await dropApproval($)
     await journal($)
     const mirror = await read($, mine)
