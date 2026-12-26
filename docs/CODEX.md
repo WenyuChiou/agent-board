@@ -183,7 +183,7 @@ Doctor checks generated file hashes and hook definitions, querying Codex trust w
 Reinstall repairs missing generated files; edited files or hooks require review. Removal
 takes unchanged owned files, exact owned hook groups, their Codex trust entries,
 an empty hooks config setup created, and empty folders setup made. Foreign hooks stay.
-Your history stays: `progress.md`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`).
+Your history stays: `progress.md`, `progress.md.last-good`, `progress-restored.json`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`).
 You can delete these by hand. Non-empty runtime `*-messages/` folders stay too.
 Progress-based filenames follow your selected progress filename.
 Older installations keep an inert `{"hooks": {}}` file and empty parent folders such as

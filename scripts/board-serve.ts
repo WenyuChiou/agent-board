@@ -48,6 +48,7 @@ import { isSettingsLang } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
 import { checkVersion, pendingUpdate } from './version-check'
+import { isMendedByMessage } from '../hooks/agent-facts'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress, reasonTooLongNote } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
@@ -1242,7 +1243,7 @@ export const startServer = (o: ServeOptions): void => {
     if (problem !== null) return json(res, problem, {})
     if (req.method === 'POST' && url.pathname === '/api/moved-to' && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
     // A press, a send, a message or a tidy can change the board: an open board request looks again once it is answered.
-    // A connector's poll comes every 2 s per connector; only one that hands out a message, or changes its hold reason, wakes it (replyMessage).
+    // A connector's poll comes every 2 s per connector; only one that hands out a message, puts one back or changes its hold reason wakes it (replyMessage).
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
     const replyMessage = (action: string, payload: Record<string, unknown>): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
@@ -1259,7 +1260,8 @@ export const startServer = (o: ServeOptions): void => {
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
         const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined, isStopping)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
-        if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
+        const polled = result as { messages?: unknown[]; putBack?: boolean }
+        if (action === 'poll' && ((polled.messages?.length ?? 0) > 0 || polled.putBack === true || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {
@@ -1406,7 +1408,8 @@ export const startServer = (o: ServeOptions): void => {
             link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
           } catch {}
           const rows = await o.agents.rows(link, isLan ? null : o.routes)
-          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null })) : rows })
+          // A note may name a folder or a command of this computer; only the one that says to send a message leaves it.
+          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null, ...(isMendedByMessage(row.facts?.reports) ? { note: row.note } : {}) })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })
         }
@@ -1761,11 +1764,14 @@ export const startServer = (o: ServeOptions): void => {
         if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
         if (typeof body.enabled !== 'boolean') return json(res, 400, {})
         let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
-        // A settings file that cannot be read or written throws: the press says it could not save.
-        try { saved = o.setVersionCheck?.(body.enabled) } catch {}
+        // A settings file that cannot be read or written throws: the press says it could not save, and names a held lock (#2632).
+        let heldLock: string | null = null
+        try { saved = o.setVersionCheck?.(body.enabled) } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === 'SETTINGS_LOCKED') heldLock = o.failure(error, isLan)
+        }
         // Read again whatever the save said: a failure after the new file was in place still changed it.
         forgetPending()
-        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        if (saved?.result !== 'ok') return json(res, 409, { note: heldLock ?? o.s.versionSwitchFailed })
         // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
         if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
         const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`

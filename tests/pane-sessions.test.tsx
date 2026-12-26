@@ -1956,14 +1956,14 @@ test('the live page model preserves a full pending question as data', () => {
   expect(model.counts.waiting).toBe(1)
 })
 
-test('on the phone (no input box) the pane still draws, focus first, with its buttons', async ($, on) => {
+test('on the phone, with or without an input box, the pane draws its sections and its buttons work (#1135)', async ($, on) => {
   const world: World = { files: new Map([[FILE, JOBS]]), mtime: 1, hasTasks: true }
   engineBeneath(on, world)
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
   const ui = await $.ui.mount({ ...PANE, surface: 'mobile', props: PROPS })
   expect(await ui.find({ type: 'Button', key: 'section::waitingOthers' })).toBeDefined()
-  expect(await ui.find({ type: 'Input' })).toBeUndefined()
+  // Claude Code has an input box on the phone since 2.1.319. The pane draws the one the host offers, and needs none.
   await ui.press({ key: '求職::Google 暑期實習::1::done' })
   expect(world.files.get(FILE)).toContain('- [x] 推薦信 — 等教授回覆')
   await ui.unmount()

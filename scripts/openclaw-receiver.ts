@@ -115,8 +115,9 @@ export const startOpenclawReceiver = ({
   }
   const isKept = (id: string): boolean => !isClosed && (running.has(id) || isSending(id)) || isWanted(id)
   const isFree = (id: string): boolean => !running.has(id) && stateOf(id) === 'idle' && isWanted(id)
-  // Gives a claim back: a busy store is asked again; whatever else goes wrong is reported, and the claim is left to the
-  // board's limit, as any claim with no receipt. Never a refusal, which would drop an answer nothing was sent for.
+  // Gives a claim back: a busy store is asked again; whatever else goes wrong is reported. Then the next poll puts back a claim
+  // nobody said `starting` for (#2751), and any other is left to the board's limit. Never a refusal, which would drop an answer
+  // nothing was sent for.
   const giveBack = async (send: () => Promise<unknown>): Promise<undefined> => {
     for (let ask = 1; ; ask += 1) {
       try { await send(); return undefined } catch (error) {
