@@ -34,7 +34,8 @@ import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, und
 import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
-import { boardVersion, sealLink, startServer, updateLineFor } from './board-serve'
+import { boardVersion } from '../hooks/board-version'
+import { sealLink, startServer, updateLineFor } from './board-serve'
 import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
 import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
@@ -205,7 +206,8 @@ const parsedCli = parseCliArgs(args)
 const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
 const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
 const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
-const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
+// A report prints JSON of its own, so --json beside it asks for nothing else: read as a board, the report was dropped with exit 0.
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--report', '--codex-report'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
   if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
@@ -3258,6 +3260,9 @@ const serveChild = (): void => {
       onStop: () => {
         // The file goes only while it is still this server's: a newer one may have taken it over.
         unlinkIf(file, () => readRunning(file)?.pid === process.pid)
+        // Node can wait for good inside its own exit, for a compile thread that waits for it (nodejs/node#54918, #1478). Nobody reads
+        // the exit code of a page the launcher started, so that one ends itself outright, after every other exit listener.
+        if (hasFlag('--version-check')) process.once('exit', () => { process.kill(process.pid, 'SIGKILL') })
         process.exit(0)
       },
       onListenError: (error) => {
@@ -4848,7 +4853,7 @@ const run = async (): Promise<void> => {
     process.exitCode = 1
     return
   }
-  // Setup keeps its own --json protocol; a board read wins over every action flag.
+  // Setup and a report keep their own JSON; a board read wins over every other action flag.
   if (isJsonBoard) {
     await settleOnRead()
     json()
@@ -5052,10 +5057,14 @@ try {
     process.exitCode = hasFlag('--plan-event') ? 0 : 1
     const raw = String((error as { code?: string })?.code ?? (error instanceof Error ? error.message : 'UNKNOWN'))
     const reason = /^[A-Z][A-Z0-9_]{0,63}$/.test(raw) ? raw : 'UNKNOWN'
-    // A plan mirror's stderr only feeds the hook log, so it always names its code (#962 review).
-    process.stderr.write(`${hasFlag('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
+    const isReport = hasAnyFlag(['--codex-report', '--report'])
     const step = (error as { step?: unknown })?.step
-    if (reason === 'INVALID_STEP' && typeof step === 'string' && hasAnyFlag(['--codex-report', '--report'])) {
+    // Whoever runs the report command reads why it was refused in plain words (#1274). The hook guard, which always gives
+    // a deadline, reads the code from the brackets, so there it stays.
+    const plain = !isReport || flag('--hook-deadline') !== undefined ? '' : reason === 'INVALID_STEP' && typeof step === 'string' ? s.reporterInvalidStep(step) : s.reporterBadInput(reason)
+    // A plan mirror's stderr only feeds the hook log, so it always names its code (#962 review).
+    process.stderr.write(`${plain !== '' ? plain : hasFlag('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
+    if (isReport && reason === 'INVALID_STEP' && typeof step === 'string' && plain === '') {
       process.stderr.write(`AGENT_BOARD_DETAIL ${JSON.stringify(s.reporterInvalidStep(step))}\n`)
     }
   } else if (hasAnyFlag(['--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])) {

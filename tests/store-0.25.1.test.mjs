@@ -83,13 +83,13 @@ const routes = [{
 }]
 const session = i => `11111111-2222-4333-8444-5555555555${String(i).padStart(2, '0')}`
 
-const sentStore = () => {
+const sentStore = (answered = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'store-0251-'))
   const board = createMessaging(dir, false, { routes, stateOfSession: () => 'idle' })
   try {
     lineSurfaces.forEach(({ surface }, i) => {
       const one = board.act('register', { agent: 'codex', session: session(i), surface, turn: 'session', scope: 'session' }, now)
-      board.act('send', { id: `SYNTHETIC-LINE-${i}`, target: one.id, turn: one.turn, text: `Synthetic answer ${i}` }, now)
+      board.act('send', { id: `SYNTHETIC-LINE-${i}`, target: one.id, turn: one.turn, text: `Synthetic answer ${i}`, ...answered }, now)
     })
     return { text: readFileSync(join(dir, 'messages.json'), 'utf8'), snapshot: board.snapshot(now) }
   } finally { board.close(); rmSync(dir, { recursive: true, force: true }) }
@@ -104,6 +104,12 @@ test('0.25.1 reads the message store after a board answer on every route line ma
   for (const one of old.messages) assert.ok(ROUTE_LINES_0_25_1.includes(one.line), `0.25.1 reads line ${one.line}`)
   // main reads back the line each message was sent on.
   assert.deepEqual(parseMessageStore(text, now).messages.map(one => one.line), sendable)
+})
+
+test('0.25.1 reads a store whose answer names its question, and keeps its text (#2792)', () => {
+  const { text } = sentStore({ answers: 'synthetic-question', question: 'Ship on Friday?' })
+  assert.ok(JSON.parse(text).messages.every(one => one.question === 'Ship on Friday?'), 'main stores the question')
+  assert.deepEqual(parseMessageStore0251(text, now).messages.map(one => one.text), sendable.map((_line, i) => `Synthetic answer ${i}`))
 })
 
 test('a stored message keeps every route line main knows through 0.25.1\'s parser and back, and a route line that does not match its stored line is refused (#1860)', () => {
