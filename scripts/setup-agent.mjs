@@ -6,7 +6,7 @@ import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findProgram, permitStarts, selectCodex, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
-import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
+import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges, setupRecords } from './setup-discovery.mjs'
 import { installCommand, installContext, stopCommand } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
@@ -1144,18 +1144,18 @@ const main = () => {
     waiting = []
     ;({ approvals, revoked, unread } = decide())
     const changed = own.filter(agent => planOf(agent).changes.length)
-    const written = [], holders = []
+    const written = [], wrote = new Set()
+    // Who uses which file, before anything is written: what the plan of each AI changes, and what its install record names (#2363).
+    const users = [...changed.map(agent => ({ agent, files: planOf(agent).changes.map(change => change.file) })), ...(changed.length ? setupRecords(planOf(changed[0]).data) : [])]
     for (const agent of changed) {
       let isDone = false
       try {
-        // An AI set up only after this apply did not use the files as they were: it is not named.
-        const users = setupRecordChanges(planOf(agent), [])
         const applied = run(agent, true, facts(agent).trust === true ? ['--hooks-approved'] : [])
         isDone = applied.applied === true && !applied.conflicts.length
         // By what the apply wrote, not by the preview: the person can edit a file, or another setup can finish, while the question waits.
         if (isDone && applied.changes.length) {
           written.push(agent)
-          holders.push(...setupRecordChanges(applied, []).filter(file => users.includes(file)).map(file => basename(file, '.json').slice('install-'.length)))
+          for (const change of applied.changes) wrote.add(change.file)
         }
       } catch {}
       if (!isDone) part(agent, words('filesPart', { host: names[agent] }), false, setupCommand(['--agent', agent, '--update']))
@@ -1175,7 +1175,7 @@ const main = () => {
     // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
     // It stands beside a part that failed too (#2368), and an AI that uses a shared file this update wrote counts as well (#2363),
     // unless its own line below says it failed or was skipped.
-    const changedNames = [...new Set([...written, ...holders])].filter(agent => written.includes(agent) || !failed.has(agent) && !skipped.includes(agent)).map(agent => names[agent])
+    const changedNames = [...new Set([...written, ...users.filter(one => one.files.some(file => wrote.has(file))).map(one => one.agent)])].filter(agent => written.includes(agent) || !failed.has(agent) && !skipped.includes(agent)).map(agent => names[agent])
     const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
     const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...(changedNames.length ? [words('updatedFiles', { agents: changedList })] : []), ...out, ...revokedLines, ...(asks.length || !kept.length || failed.size ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))

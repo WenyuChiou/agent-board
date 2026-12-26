@@ -1775,6 +1775,17 @@ test('an update names no AI when another setup wrote the files while the questio
   assert.equal(output.includes("Updated the board's files"), false, output)
 })
 
+test('an update that makes a deleted progress file again names each AI that uses it (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  // Cursor's part makes the file, so OpenCode's part finds nothing left to write.
+  const progress = readRecord(f, 'cursor').progress
+  rmSync(progress)
+  const output = checked(await update(f, []), 'setup --update')
+  assert.equal(existsSync(progress), true)
+  assert.match(output, /Updated the board's files for Cursor and OpenCode\.\n/)
+})
+
 test('an update does not name an AI that was set up only after it wrote the files (#2363)', async () => {
   const f = fixture(['.cursor'])
   await apply(f, ['cursor'])

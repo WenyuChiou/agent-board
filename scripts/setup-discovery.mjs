@@ -79,9 +79,9 @@ export const isBoardPluginDisabled = directory => {
   try { return JSON.parse(readFileSync(join(directory, 'settings.json'), 'utf8').replace(/^﻿/, ''))?.enabledPlugins?.['agent-board@agent-board'] === false } catch { return false }
 }
 
-export const setupRecordChanges = (plan, selected) => [...setupAgents, ...retiredAgents].filter(other => !selected.includes(other)).map(other => join(plan.data, `install-${other}.json`)).filter(file => {
-  try {
-    const held = JSON.parse(readFileSync(file, 'utf8')).files ?? {}
-    return plan.changes.some(change => Object.hasOwn(held, change.file))
-  } catch { return false }
+// The install records in a data folder: whose, where, and the files each names. One that cannot be read names none.
+export const setupRecords = data => [...setupAgents, ...retiredAgents].map(agent => {
+  const file = join(data, `install-${agent}.json`)
+  try { return { agent, file, files: Object.keys(JSON.parse(readFileSync(file, 'utf8')).files ?? {}) } } catch { return { agent, file, files: [] } }
 })
+export const setupRecordChanges = (plan, selected) => setupRecords(plan.data).filter(one => !selected.includes(one.agent) && plan.changes.some(change => one.files.includes(change.file))).map(one => one.file)
