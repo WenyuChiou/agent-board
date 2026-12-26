@@ -1313,18 +1313,20 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // Hermes carries the turn's reply under extra, on post_llm_call only (#1115).
       const hermesReply = agent === 'hermes' && raw.hook_event_name === 'post_llm_call' && typeof raw.extra === 'object' && raw.extra !== null && !Array.isArray(raw.extra) ? (raw.extra as Json).assistant_response : undefined
       const message = typeof raw.last_assistant_message === 'string' ? raw.last_assistant_message : typeof raw.lastAssistantMessage === 'string' ? raw.lastAssistantMessage : typeof hermesReply === 'string' ? hermesReply : ''
-      // The end of a turn proves an answer only with that turn's reply in hand: not the reply Gemini sends under another
-      // name, nor an idle event whose message could not be read (#2680). A session that opens waits too, and ends no turn.
-      // Grok also sends Stop for a cancelled turn and as it closes: its `reason` tells, and a queued event no longer has it.
-      const isTurnEnd = mode === '--agent-status' && status === 'waiting' && message.trim() !== ''
-        && !/^(?:SessionStart|on_session_start)$/.test(String(payload.hook_event_name ?? payload.hookEventName))
-        && (agent !== 'grok' || payload.reason === 'end_turn')
       const hasResponse = agent === 'codex' && raw.hook_event_name === 'Stop' && message.trim() !== ''
         || agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' && typeof raw.text === 'string' && raw.text.trim() !== ''
       const question = mode === '--codex-event' && (agent === 'codex' || agent === 'openclaw') && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
         : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
           : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
             : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
+      // A typed answer closes a reported question only when the turn ends on a reply that is in hand and asks nothing
+      // (#2680): not a reply the board does not read (Gemini's, Muse's, an idle event that came without it), nor one with a
+      // question mark in it, which may repeat the question. Read here, since a queued event keeps no reply.
+      const asksNothing = question === null && !/[?？]/.test(agent === 'cursor' ? String(raw.text ?? '') : message)
+      // A session that opens waits too, and ends no turn. Grok also sends Stop for a cancelled turn and as it closes: its
+      // `reason` tells.
+      const isTurnEnd = mode === '--agent-status' && status === 'waiting' && message.trim() !== '' && asksNothing
+        && (agent === 'opencode' || agent === 'grok' && payload.reason === 'end_turn')
       // The one tool input a Codex approval keeps (#1798): the command and its description, with secrets and the home folder
       // masked before they are queued or written. Any other field of the tool input is dropped, as before.
       const toolInput = typeof raw.tool_input === 'object' && raw.tool_input !== null && !Array.isArray(raw.tool_input) ? raw.tool_input as Json : {}
@@ -1345,7 +1347,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         payload: mode === '--codex-report' ? payload : mode === '--codex-event' ? {
           session_id: payload.session_id, hook_event_name: payload.hook_event_name,
           turn_id: payload.turn_id, prompt_submitted: payload.prompt_submitted,
-          ...(hasResponse ? { has_response: true } : {}),
+          ...(hasResponse ? { has_response: true, ...(asksNothing ? { asks_nothing: true } : {}) } : {}),
           // The end of a `codex exec` run the board started for a Codex app conversation (#557), told by the board's mark.
           ...(agent === 'codex' && payload.hook_event_name === 'SessionEnd' && env[BACKGROUND_TURN_ENV] === '1' ? { background_turn: true } : {}),
           // The daemon's unload of a thread (#2037), told from an in-process end by what is in the hook's environment.
@@ -1555,8 +1557,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         // This event's own proof of who started the session counts already for what it may answer (#2680).
         const known = previous === null ? null : { ...previous, origin: origin.origin }
         const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated))
+        const end = isBoardPrompt ? 'unknown' : status === 'working' ? undefined : entry.isTurnEnd === true ? 'settled' : 'unknown'
         const settled = mode !== '--agent-status' || previous === null ? { answered: [], isWaiting: false }
-          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(known!) : previous.answered ?? [], previous.asked, question.asked, entry.isTurnEnd === true && !isBoardPrompt)
+          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(known!) : previous.answered ?? [], previous.asked, question.asked, end)
         // Keep the recovery format. Causality uses the host event's milliseconds,
         // which the display clock can round or carry forward.
         const base = mode === '--codex-event' ? codexEvent(known, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })

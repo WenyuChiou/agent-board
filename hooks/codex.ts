@@ -40,8 +40,9 @@ export type CodexReport = Origin & {
   // Set when the hook added the `asked` line itself. Unset, the line is read as one the agent's report asked: the
   // closing question joined it, or an older record does not tell (#2680).
   isAskedOwn?: boolean
-  // Lines of questions the agent's own report asked and the person has since typed an answer to (#2680): `[?]` until that
-  // turn ends or a newer report leaves the question out, then `[x]`, kept through later reports as the asked line is.
+  // Lines of questions the agent's own report asked and the person has since typed an answer to (#2680): `[?]` until a
+  // newer report leaves the question out or that turn ends on a reply that asks nothing, then `[x]`, kept through later
+  // reports as the asked line is. Any other end gives an open one back to the person, as if nobody had typed.
   answered?: number[]
   updated: string
   // The session ended as Codex's daemon unloaded its thread (#2037): the board may resume it in the background. Only on an
@@ -189,8 +190,7 @@ export const questionSteps = (
     askedRevision = nextRevision(askedRevision)
     askedOptions = givenOptions(valueOptions)
     isAskedOwn = undefined
-    // The limit of forty is about adding a line; a question whose line is already there needs none.
-  } else if (question !== '' && (asked !== undefined || steps.includes(`- [?] ${question}`) || steps.length < 40)) {
+  } else if (question !== '' && (asked !== undefined || steps.length < 40)) {
     const nextOptions = givenOptions(valueOptions)
     // Hosts may deliver the same closing question again after Stop or an idle status.
     // A repeated question after a real reply is a new incarnation, even in the same words.
@@ -221,11 +221,14 @@ const isAwaitingEnd = (steps: readonly string[], answered: readonly number[]): b
   return open.length > 0 && open.every(index => answered.includes(index))
 }
 
-// Those questions after an event, in place: the end of the turn after the answer closes them. A line the closing question
-// has left stays among them, so it is still the board's own and does not count as one of the report's steps.
-export const settleAnswered = (steps: string[], answered: readonly number[], before: number | undefined, asked: number | undefined, isTurnEnd: boolean): { answered: number[]; isWaiting: boolean } => {
-  const kept = [...new Set([...answered, ...(before === undefined ? [] : [before])])].filter(index => index !== asked && steps[index] !== undefined)
-  if (isTurnEnd) for (const index of kept) steps[index] = closedStep(steps[index]!)
+// Those questions after an event, in place. `settled`: the turn ended on a reply that asks nothing, which closes them.
+// `unknown`: nothing shows what became of the answer (a reply that asks something or that the board cannot read, a turn that
+// was stopped, a session that opened or closed, a next turn nobody typed), so an open one is the person's again. A line the
+// closing question has left stays among them, so it is still the board's own and does not count as one of the report's steps.
+export const settleAnswered = (steps: string[], answered: readonly number[], before: number | undefined, asked: number | undefined, end: 'settled' | 'unknown' | undefined): { answered: number[]; isWaiting: boolean } => {
+  const all = [...new Set([...answered, ...(before === undefined ? [] : [before])])].filter(index => index !== asked && steps[index] !== undefined)
+  if (end === 'settled') for (const index of all) steps[index] = closedStep(steps[index]!)
+  const kept = end === 'unknown' ? all.filter(index => !steps[index]!.startsWith('- [?] ')) : all
   return { answered: kept, isWaiting: isAwaitingEnd(steps, kept) }
 }
 
@@ -270,8 +273,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
     // Equal or unknown clocks cannot prove this prompt came after the question.
     if (!isAfter(Math.max(questionAt, timing.lastAppliedAt ?? questionAt))) return previous!
   }
-  const typed = previous === null ? []
-    : isHumanPrompt && isAfter(Math.max(Date.parse(previous.updated), timing.lastAppliedAt ?? Date.parse(previous.updated))) ? typedAnswer(previous) : previous.answered ?? []
+  const isTyped = previous !== null && isHumanPrompt && isAfter(Math.max(Date.parse(previous.updated), timing.lastAppliedAt ?? Date.parse(previous.updated)))
   const isReport = isWorkStop || event === 'PermissionRequest'
   if (isReport && previous?.replied !== undefined && !isAfter(Date.parse(previous.replied))) return previous
   const isSettlingReply = hasOpenQuestion && previous?.replied !== undefined && isReport
@@ -295,7 +297,13 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
   const earlier = previous?.approval !== undefined && previous.approval < held.length ? previous.approval : undefined
   const approvalSteps = held.map((step, index) => event !== 'SessionStart' && index === earlier ? step.replace(/^- \[\?\] /, '- [x] ') : step)
   const { steps, asked, askedRevision, askedOptions, isAskedOwn } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions, previous?.isAskedOwn)
-  const { answered, isWaiting } = settleAnswered(steps, typed, previous?.asked, asked, isWorkStop)
+  // Cursor sends a Stop without text beside the reply of the same turn. Before that reply it only shows the question again.
+  const isReplyDue = event === 'Stop' && !isWorkStop && previous?.agent === 'cursor'
+  const end = isWorkStop && input.asks_nothing === true ? 'settled'
+    : event === 'PermissionRequest' || isReplyDue || isHumanPrompt ? undefined : 'unknown'
+  const settled = settleAnswered(steps, isTyped ? typedAnswer(previous!) : previous?.answered ?? [], previous?.asked, asked, end)
+  const { answered } = settled
+  const isWaiting = settled.isWaiting && !isReplyDue && (isTyped || previous?.replied !== undefined)
   const acceptedAt = isHumanPrompt ? sourceAt : Date.parse(previous?.replied ?? '')
   const replied = isWaiting || hasOpenQuestion && !isSettlingReply && (isHumanPrompt || previous?.replied !== undefined)
     ? acceptedAt > displayAt ? new Date(acceptedAt).toISOString() : now : undefined
@@ -409,7 +417,7 @@ export const codexReport = (previous: CodexReport | null, session: string, input
     if (isOpen && !isReply && input.state === 'done') continue
     answered.push(steps.push(isOpen && !isReply ? held : closedStep(held)) - 1)
   }
-  const isWaiting = isAwaitingEnd(steps, answered)
+  const isWaiting = previous?.replied !== undefined && isAwaitingEnd(steps, answered)
   const context = typeof input.context === 'string' && input.context.trim() !== '' ? line(input.context) : previous?.context
   return {
     session: line(session), turn: previous?.turn ?? null,
