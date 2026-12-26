@@ -1501,8 +1501,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const original: Saved | null = rebuilt === null ? kept : { ...rebuilt, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
       // Two boards can hold a block of the same second, and nothing says which one is newer. A status leaves the board that
       // it was not rebuilt from as it stands, and the next report there settles it.
-      const told = (one: CodexReport | null): string => JSON.stringify([one?.title, one?.steps.filter(step => !isLifecycleStep(step))])
-      if (isUnseen && mode !== '--codex-report' && block !== null && Date.parse(block.updated) === kept?.rebuiltFrom && told(block) !== told(kept)) throw new SyntaxError('unreadable session record')
+      if (isUnseen && mode !== '--codex-report' && block !== null && Date.parse(block.updated) === kept?.rebuiltFrom) throw new SyntaxError('unreadable session record')
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
