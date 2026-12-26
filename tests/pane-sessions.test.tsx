@@ -2951,7 +2951,7 @@ test('a turn that only asks something is on the board after a first summary that
   const { world, clock, letGo, soon, steps } = await heldSummary($, on, 'stop')
   const text = 'What is left?'
   Object.assign(world, { messages: [...BACKGROUND_MESSAGES, { role: 'user', text, toolUses: [] }], reply: undefined })
-  await $.prompt.submit({ text, origin: { kind: 'person' }, wait: false } as never)
+  await $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false })
   expect(await soon($.turn.start({ text, turnId: 't2' }), 6_000)).toBe(true)
   await letGo()
   expect(await soon(endTurn($, 't2', 'Should I also test Windows?'))).toBe(true)
@@ -2979,6 +2979,38 @@ test('a session whose last summary comes after its end and leaves nothing open i
   await letGo()
   expect(mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests', status: 'completed' }] })
   expect(blockOf(world)).toContain('state=done')
+})
+
+test('two summaries that come after the end of their session do not open it again (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon, clock } = await heldSaves($, on, () => false, { hasList: false })
+  // Each turn's summary waits for the model's answer.
+  const answers: ((text: string) => void)[] = []
+  const turn = async (id: string): Promise<void> => {
+    await launchBackground($, `job-${id}`)
+    const reached = new Promise<void>(resolve => {
+      world.holdComplete = { reached: resolve, release: new Promise(release => {
+        answers.push(text => {
+          world.reply = prompt => prompt.includes('TITLE:') ? `TITLE: Run the tests\n${text}` : undefined
+          release()
+        })
+      }) }
+    })
+    expect(await soon(endTurn($, id, 'Started.'))).toBe(true)
+    await clock.advance(10)
+    await reached
+  }
+  await turn('t1')
+  expect(await soon($.turn.start({ text: 'Now the browser', turnId: 't2' }))).toBe(true)
+  await turn('t2')
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answers[0]?.('DONE: Ran the tests')
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests' }] })
+  answers[1]?.('DONE: Opened the browser\nNEXT: Write the tests')
+  await letGo()
+  expect(mirror().state).toBe('ended')
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
 })
 
 test('a job whose end could not be saved is not left in a session without a list that ends (#2838)', async ($, on) => {
