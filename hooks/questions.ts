@@ -964,7 +964,10 @@ export const observeQuestions = (
           // (a summed-up turn asks under a new step id each time): it closes, so its card cannot answer this one (#2106).
           // Only a waiting row of a later revision replaces it: an answered step kept from before is no new asking.
           const isReplaced = row.isWaiting && old.producer !== undefined && old.producer !== '' && old.producer !== row.producer && old.words === words && !askedNow.has(partsKey2(row.scope, old.producer)) && revisionOf(row.producer) > revisionOf(old.producer)
-          if (old.scope === row.scope && (isReplaced || old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words))) {
+          // A closing question takes over the line the agent's own report asked in the same words, and marks it: that is one
+          // question, so the record of the unmarked line closes while the marked one waits (#2680).
+          const isTaken = row.isWaiting && row.source.kind === 'block' && !old.producer && old.words === words && !copies.some(copy => copy.producer === '' && copy.isWaiting)
+          if (old.scope === row.scope && (isReplaced || isTaken || old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words))) {
             old.isPresent = false
             old.isWaiting = false
             old.isUnresolved = false
@@ -982,6 +985,15 @@ export const observeQuestions = (
       if (row.isWaiting && (record === undefined || !record.isWaiting)) {
         if (record !== undefined) record.isPresent = false
         const binding = sha256(JSON.stringify([row.scope, words, occurrence, copies.length, incarnation]))
+        // Asked again by the same session after its line was gone, it is the question this one replaces, as for a marked step
+        // above: one answer closes it, not one for each time the AI asked (#2680).
+        const owner = row.producer === '' && row.source.kind === 'block' ? sourceOwner(row.source) : null
+        const asker = owner === null ? null : canonicalOf(owner)
+        if (asker !== null) for (const old of byScopeWords.get(partsKey2(row.scope, words)) ?? []) {
+          if (!old.isUnresolved || old.isPresent || old.producer || old.occurrence !== occurrence || old.source?.kind !== 'block' || isFrozenQuestion(old, frozen)) continue
+          const before = sourceOwner(old.source)
+          if (before !== null && canonicalOf(before) === asker) old.isUnresolved = false
+        }
         record = { id: `question:${binding}:${next++}`, scope: row.scope, words, occurrence, copies: copies.length, isWaiting: true, isPresent: true, firstObserved: Number.isFinite(now) && now > 0 ? now : 0, incarnation, producer: row.producer }
         // A token-marked block keeps its own record, so the inbox turn that stays after that block is gone gets a new one.
         // It takes the list or refusal of the open records of the same words in this scope only when they all agree: two

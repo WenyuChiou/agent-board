@@ -37,6 +37,15 @@ export type CodexReport = Origin & {
   approvalRevision?: string
   askedRevision?: string
   askedOptions?: string[]
+  // Whether the hook added the `asked` line itself (#2680). False: the closing question joined a line that the agent's
+  // report asked. Unset, an older record or a newer report does not tell, and the line is read as the report's.
+  isAskedOwn?: boolean
+  // Lines of questions the agent's own report asked and the person has since typed an answer to (#2680): `[?]` until a
+  // newer report leaves the question out or that turn ends on a reply that asks nothing, then `[x]`, kept through later
+  // reports as the asked line is. Any other end gives an open one back to the person, as if nobody had typed.
+  answered?: number[]
+  // Which of those lines a newer report left out and the board keeps beside the report's own forty (#2680).
+  kept?: number[]
   updated: string
   // The session ended as Codex's daemon unloaded its thread (#2037): the board may resume it in the background. Only on an
   // ended row; the next event of the session drops it.
@@ -140,6 +149,8 @@ export const codexLifecycleStep = (state: string, s: Strings): string =>
 export const localAgentLifecycleStep = (state: string, s: Strings): string =>
   state === 'working' ? `- [ ] ${s.localAgentLifecycleWorking}` : state === 'done' ? `- [x] ${s.localAgentLifecycle}` : `- [ ] ${s.localAgentLifecycle}`
 
+const closedStep = (step: string): string => step.replace(/^- \[\?\] /, '- [x] ')
+
 // The choices an agent listed with its question (#1277): the whole list, or an empty one when the
 // board refuses it (an entry that is not a string or not valid, fewer than 2 or more than 9). Never
 // a part of a list; undefined when the agent listed nothing.
@@ -159,29 +170,74 @@ export const questionSteps = (
   isSettlingReply = false,
   valueOptions?: unknown,
   previousOptions?: unknown,
-): { steps: string[]; asked: number | undefined; askedRevision: string | undefined; askedOptions: string[] | undefined } => {
+  previousOwn?: boolean,
+  previousKept: readonly number[] = [],
+): { steps: string[]; asked: number | undefined; askedRevision: string | undefined; askedOptions: string[] | undefined; isAskedOwn: boolean | undefined } => {
   const steps = [...held]
   let asked = previousAsked !== undefined && Number.isInteger(previousAsked) && previousAsked >= 0 && previousAsked < steps.length ? previousAsked : undefined
   let askedRevision = previousRevision
   let askedOptions: string[] | undefined = asked !== undefined && steps[asked]?.startsWith('- [?] ') ? givenOptions(previousOptions) : undefined
-  if (isBoardPrompt) return { steps, asked, askedRevision, askedOptions }
+  let isAskedOwn = asked === undefined ? undefined : previousOwn
+  if (isBoardPrompt) return { steps, asked, askedRevision, askedOptions, isAskedOwn }
   if ((state === 'working' || isSettlingReply) && asked !== undefined) {
-    steps[asked] = steps[asked]!.replace(/^- \[\?\] /, '- [x] ')
+    steps[asked] = closedStep(steps[asked]!)
     askedOptions = undefined
   }
   const question = state === 'waiting' && typeof value === 'string' ? cutLine(value.replace(/<!--|-->/g, ' ').replace(/\s+/g, ' ').trim()).text : ''
-  if (question !== '' && (asked !== undefined || steps.length < 40)) {
+  // A model that already reported the question as its own [?] step keeps that one line, and the line an earlier question
+  // used gives way to it: two lines of the same words would be two questions, and one answer closes only one (#2680).
+  const isListed = steps.includes(`- [?] ${question}`)
+  const own = question === '' || asked === undefined || steps[asked] === `- [?] ${question}` ? -1 : steps.indexOf(`- [?] ${question}`)
+  if (own >= 0) {
+    steps[asked!] = closedStep(steps[asked!]!)
+    asked = own
+    askedRevision = nextRevision(askedRevision)
+    askedOptions = givenOptions(valueOptions)
+    isAskedOwn = false
+  } else if (question !== '' && (asked !== undefined || steps.length < 40 + previousKept.length)) {
     const nextOptions = givenOptions(valueOptions)
     // Hosts may deliver the same closing question again after Stop or an idle status.
     // A repeated question after a real reply is a new incarnation, even in the same words.
     if (asked === undefined || steps[asked] !== `- [?] ${question}` || JSON.stringify(askedOptions ?? null) !== JSON.stringify(nextOptions ?? null)) askedRevision = nextRevision(askedRevision)
-    // A model that already reported the question as its own [?] step keeps that one line.
-    if (asked === undefined) asked = steps.includes(`- [?] ${question}`) ? steps.indexOf(`- [?] ${question}`) : steps.length
+    // A line written over with other words, or a new one, is the hook's own; a line joined is the report's.
+    if (asked === undefined) isAskedOwn = !isListed
+    else if (steps[asked]?.slice(6) !== question) isAskedOwn = true
+    if (asked === undefined) asked = isListed ? steps.indexOf(`- [?] ${question}`) : steps.length
     steps[asked] = `- [?] ${question}`
     askedOptions = nextOptions
   }
-  return { steps, asked, askedRevision, askedOptions }
+  return { steps, asked, askedRevision, askedOptions, isAskedOwn }
 }
+
+// The reported questions the person has answered once a typed message is in: one message answers the one question a report
+// left open. With two of them it says nothing about either, and a run's prompt is not a person's. A closing question that
+// joined a reported line is one of them.
+export const typedAnswer = (report: CodexReport): number[] => {
+  const open = report.steps.flatMap((step, index) => step.startsWith('- [?] ') && index !== report.approval && index !== report.asked ? [index] : [])
+  const held = report.answered ?? []
+  const isJoinedOpen = report.asked !== undefined && report.isAskedOwn !== true && report.steps[report.asked]?.startsWith('- [?] ') === true
+  return report.origin === 'run' || isJoinedOpen || open.length !== 1 || held.includes(open[0]!) ? held : [...held, open[0]!]
+}
+
+// While an answered question is still open, `replied` keeps the row's questions out of Needs you: only when the row asks
+// nothing else, so a question nobody has answered yet always shows.
+const isAwaitingEnd = (steps: readonly string[], answered: readonly number[]): boolean => {
+  const open = steps.flatMap((step, index) => step.startsWith('- [?] ') ? [index] : [])
+  return open.length > 0 && open.every(index => answered.includes(index))
+}
+
+// Those questions after an event, in place. `settled`: the turn ended on a reply that asks nothing, which closes them.
+// `unknown`: nothing shows what became of the answer (a reply that asks something or that the board cannot read, a turn that
+// was stopped, a session that opened or closed, a next turn nobody typed), so an open one is the person's again. A line the
+// closing question has left stays among them, so it is still the board's own and does not count as one of the report's steps.
+export const settleAnswered = (steps: string[], answered: readonly number[], before: number | undefined, asked: number | undefined, end: 'settled' | 'unknown' | undefined): { answered: number[]; isWaiting: boolean } => {
+  const all = [...new Set([...answered, ...(before === undefined ? [] : [before])])].filter(index => index !== asked && steps[index] !== undefined)
+  if (end === 'settled') for (const index of all) steps[index] = closedStep(steps[index]!)
+  const kept = end === 'unknown' ? all.filter(index => !steps[index]!.startsWith('- [?] ')) : all
+  return { answered: kept, isWaiting: isAwaitingEnd(steps, kept) }
+}
+
+export const withoutAnswered = ({ answered: _answered, replied: _replied, ...kept }: CodexReport): CodexReport => kept
 
 // One line of an approval's command or description: no comment markers, one space between words, cut to `max` characters.
 const cleanWords = (value: unknown, max: number): string => {
@@ -222,12 +278,10 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
     // Equal or unknown clocks cannot prove this prompt came after the question.
     if (!isAfter(Math.max(questionAt, timing.lastAppliedAt ?? questionAt))) return previous!
   }
+  const isTyped = previous !== null && isHumanPrompt && isAfter(Math.max(Date.parse(previous.updated), timing.lastAppliedAt ?? Date.parse(previous.updated)))
   const isReport = isWorkStop || event === 'PermissionRequest'
   if (isReport && previous?.replied !== undefined && !isAfter(Date.parse(previous.replied))) return previous
   const isSettlingReply = hasOpenQuestion && previous?.replied !== undefined && isReport
-  const acceptedAt = isHumanPrompt ? sourceAt : Date.parse(previous?.replied ?? '')
-  const replied = hasOpenQuestion && !isSettlingReply && (isHumanPrompt || previous?.replied !== undefined)
-    ? acceptedAt > displayAt ? new Date(acceptedAt).toISOString() : now : undefined
   // A reply that ends on a question waits for the person, even after the model reported its own steps done.
   // The SessionEnd of the board's own background turn (#557) ends that `codex exec` run, not the conversation: it waits for
   // the person again, so the board can send the next message the same way.
@@ -247,7 +301,17 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
       )
   const earlier = previous?.approval !== undefined && previous.approval < held.length ? previous.approval : undefined
   const approvalSteps = held.map((step, index) => event !== 'SessionStart' && index === earlier ? step.replace(/^- \[\?\] /, '- [x] ') : step)
-  const { steps, asked, askedRevision, askedOptions } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions)
+  const { steps, asked, askedRevision, askedOptions, isAskedOwn } = questionSteps(approvalSteps, previous?.asked, isWorkStop ? state : 'ended', isWorkStop ? input.question : undefined, false, previous?.askedRevision, isSettlingReply, isWorkStop ? input.options : undefined, previous?.askedOptions, previous?.isAskedOwn, previous?.kept)
+  // Cursor sends a Stop without text beside the reply of the same turn. Before that reply it only shows the question again.
+  const isReplyDue = event === 'Stop' && !isWorkStop && previous?.agent === 'cursor'
+  const end = isWorkStop && input.asks_nothing === true ? 'settled'
+    : event === 'PermissionRequest' || isReplyDue || isHumanPrompt ? undefined : 'unknown'
+  const settled = settleAnswered(steps, isTyped ? typedAnswer(previous!) : previous?.answered ?? [], previous?.asked, asked, end)
+  const { answered } = settled
+  const isWaiting = settled.isWaiting && !isReplyDue && (isTyped || previous?.replied !== undefined)
+  const acceptedAt = isHumanPrompt ? sourceAt : Date.parse(previous?.replied ?? '')
+  const replied = isWaiting || hasOpenQuestion && !isSettlingReply && (isHumanPrompt || previous?.replied !== undefined)
+    ? acceptedAt > displayAt ? new Date(acceptedAt).toISOString() : now : undefined
   let approval = earlier
   let approvalRevision = previous?.approvalRevision
   if (event === 'PermissionRequest') {
@@ -275,6 +339,9 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
     ...(approvalRevision === undefined ? {} : { approvalRevision }),
     ...(askedRevision === undefined ? {} : { askedRevision }),
     ...(askedOptions === undefined ? {} : { askedOptions }),
+    ...(isAskedOwn === undefined ? {} : { isAskedOwn }),
+    ...(answered.length === 0 ? {} : { answered }),
+    ...(previous?.kept === undefined ? {} : { kept: previous.kept }),
     updated: now,
     ...(event === 'SessionEnd' && state === 'ended' && input.daemon_end === true ? { isDaemonEnd: true as const } : {}),
     ...(replied === undefined ? {} : { replied }),
@@ -314,7 +381,7 @@ const reportSteps = (state: unknown, given: unknown, maximum: number): string[] 
 
 export const validateCodexReport = (report: CodexReport, session: string): CodexReport => {
   if (report.session !== session) throw new Error('SESSION_CONFLICT')
-  const owned = new Set([report.approval, report.asked].filter((index): index is number =>
+  const owned = new Set([report.approval, report.asked, ...(report.answered ?? [])].filter((index): index is number =>
     index !== undefined && Number.isInteger(index) && index >= 0 && Array.isArray(report.steps) && index < report.steps.length))
   if (Array.isArray(report.steps) && report.steps.length > 40 + owned.size) throw new Error('INVALID_STEPS')
   const steps = reportSteps(report.state, report.steps, 40 + owned.size)
@@ -330,7 +397,9 @@ export const validateCodexReport = (report: CodexReport, session: string): Codex
     ...(askedOptions === undefined ? {} : { askedOptions }) }
 }
 
-export const codexReport = (previous: CodexReport | null, session: string, input: Record<string, unknown>, now: string, s: Strings): CodexReport => {
+// `isReply`: a report of the agent's own, newer than all the board holds of the session. A plan list, or a report that
+// started before the person's message, does not tell that a question it leaves out was answered (#2680).
+export const codexReport = (previous: CodexReport | null, session: string, input: Record<string, unknown>, now: string, s: Strings, isReply = false): CodexReport => {
   if (previous !== null && previous.session !== session) throw new Error('SESSION_CONFLICT')
   const steps = reportSteps(input.state, input.steps, 40)
   let approval: number | undefined
@@ -343,11 +412,24 @@ export const codexReport = (previous: CodexReport | null, session: string, input
     if (kind === 'approval') approval = carried
     else asked = carried
   }
+  const title = line(input.title)
+  const answered: number[] = []
+  for (const index of (previous?.answered ?? []).slice(-5)) {
+    const held = previous!.steps[index]
+    if (held === undefined || steps.some(step => cutLine(step.slice(6)).text === held.slice(6))) continue
+    const isOpen = held.startsWith('- [?] ')
+    if (!isOpen && title !== previous!.title) continue
+    // A list that is no reply proves no answer: its line stays open while there is room for it among the forty steps. A done
+    // report holds no open line.
+    if (isOpen && !isReply && (input.state === 'done' || steps.length >= 40)) continue
+    answered.push(steps.push(isOpen && !isReply ? held : closedStep(held)) - 1)
+  }
+  const isWaiting = previous?.replied !== undefined && isAwaitingEnd(steps, answered)
   const context = typeof input.context === 'string' && input.context.trim() !== '' ? line(input.context) : previous?.context
   return {
     session: line(session), turn: previous?.turn ?? null,
     state: input.state as CodexReport['state'],
-    title: line(input.title), project: input.project === undefined ? previous?.project ?? s.codexProject : line(input.project),
+    title, project: input.project === undefined ? previous?.project ?? s.codexProject : line(input.project),
     ...(context === undefined ? {} : { context }),
     ...(previous?.startedAt === undefined ? {} : { startedAt: previous.startedAt }),
     steps, updated: now,
@@ -355,6 +437,9 @@ export const codexReport = (previous: CodexReport | null, session: string, input
     ...(asked === undefined ? {} : { asked }),
     ...(previous?.approvalRevision === undefined ? {} : { approvalRevision: previous.approvalRevision }),
     ...(previous?.askedRevision === undefined ? {} : { askedRevision: previous.askedRevision }),
+    ...(asked !== undefined && previous?.isAskedOwn === true ? { isAskedOwn: true } : {}),
+    ...(answered.length === 0 ? {} : { answered, kept: answered }),
+    ...(isWaiting ? { replied: now } : {}),
     ...(previous?.isBoardTurn === true ? { isBoardTurn: true } : {}),
     events: previous?.events ?? [], retiredTurns: previous?.retiredTurns ?? [],
     ...(previous?.activity === undefined ? {} : { activity: previous.activity }),
@@ -502,12 +587,18 @@ export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, 
       if (context !== undefined) report.context = one.slice(context.length)
     } else {
       const [kind, revision] = (QUESTION.exec(one)?.[1] ?? '').split(':')
-      if (kind === sha256(`${owner}:asked`)) Object.assign(report, { asked: last, askedRevision: revision })
+      if (kind === sha256(`${owner}:asked`)) Object.assign(report, { asked: last, askedRevision: revision, isAskedOwn: false })
       else if (kind === sha256(`${owner}:approval`)) Object.assign(report, { approval: last, approvalRevision: revision })
       const options = one === NO_OPTIONS ? [] : optionsOf(one)
       if (last === report.asked && options !== null) report.askedOptions = options
     }
   }
+  // The block does not say which lines the board holds itself (#2680). A closing question may be a reported line, so it counts
+  // as one. A report has at most forty steps and comes first: a done line after them is an answered question, and the fortieth
+  // line may be one, which leaves its place to the next question.
+  const held = report.steps.flatMap((step, index) => index >= 39 && index !== report.asked && index !== report.approval && /^- \[[x?]\] /.test(step) ? [index] : [])
+  const answered = held.filter(index => index >= 40 && report.steps[index]!.startsWith('- [x] '))
+  Object.assign(report, held.length === 0 ? {} : { kept: held }, answered.length === 0 ? {} : { answered })
   // The check takes no finished task with an open line from an AI. An approval asked after it said `done` leaves the board's own
   // block just so, and that one is whole.
   const { state } = report

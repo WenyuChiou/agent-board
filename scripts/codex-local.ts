@@ -12,7 +12,7 @@ import { installCommand, installContext, stopCommand } from './setup-command.mjs
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, reportFromBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, reportFromBlock, settleAnswered, typedAnswer, withoutAnswered, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -1259,7 +1259,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     checkDeadline()
     type Pending = {
       version: number; progress: string; mode: string; agent: LocalAgent; session: string; now: string; at?: number
-      status: unknown; event?: string; folder?: string; folderDigest?: string; folderCanonicalDigest?: string; isBoardPrompt: boolean; isDelivery?: boolean; isPrompt: boolean; payload: Json
+      status: unknown; event?: string; folder?: string; folderDigest?: string; folderCanonicalDigest?: string; isBoardPrompt: boolean; isDelivery?: boolean; isPrompt: boolean; isTurnEnd?: boolean; payload: Json
       // Who started the session, as far as the host's own words say (#399); absent when they say nothing.
       run?: RunSignal
       antigravityIdentity?: AntigravityIdentity
@@ -1336,6 +1336,14 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
           : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
             : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
+      // A typed answer closes a reported question only when the turn ends on a reply that is in hand and asks nothing
+      // (#2680): not a reply the board does not read (Gemini's, Muse's, an idle event that came without it), nor one with a
+      // question mark in it, which may repeat the question. Read here, since a queued event keeps no reply.
+      const asksNothing = question === null && !/[?？]/.test(agent === 'cursor' ? String(raw.text ?? '') : message)
+      // A session that opens waits too, and ends no turn. Grok also sends Stop for a cancelled turn and as it closes: its
+      // `reason` tells.
+      const isTurnEnd = mode === '--agent-status' && status === 'waiting' && message.trim() !== '' && asksNothing
+        && (agent === 'opencode' || agent === 'grok' && payload.reason === 'end_turn')
       // The one tool input a Codex approval keeps (#1798): the command and its description, with secrets and the home folder
       // masked before they are queued or written. Any other field of the tool input is dropped, as before.
       const toolInput = typeof raw.tool_input === 'object' && raw.tool_input !== null && !Array.isArray(raw.tool_input) ? raw.tool_input as Json : {}
@@ -1349,14 +1357,14 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         ? resolveAntigravityTitle(session, raw.transcriptPath, raw.artifactDirectoryPath, home)
         : null
       return {
-        version: 1, progress, mode, agent, session, now, at, status: mode === '--agent-status' ? status : undefined, event, isBoardPrompt, ...(isDelivery ? { isDelivery } : {}), isPrompt,
+        version: 1, progress, mode, agent, session, now, at, status: mode === '--agent-status' ? status : undefined, event, isBoardPrompt, ...(isDelivery ? { isDelivery } : {}), isPrompt, ...(isTurnEnd ? { isTurnEnd } : {}),
         ...(filesByFolder(mode, agent) ? { folder } : {}),
         ...(identity !== undefined && (agent !== 'codex' || folderProject(rawCwd) !== '') ? identity : {}),
         ...(run === undefined ? {} : { run }),
         payload: mode === '--codex-report' ? payload : mode === '--codex-event' ? {
           session_id: payload.session_id, hook_event_name: payload.hook_event_name,
           turn_id: payload.turn_id, prompt_submitted: payload.prompt_submitted,
-          ...(hasResponse ? { has_response: true } : {}),
+          ...(hasResponse ? { has_response: true, ...(asksNothing ? { asks_nothing: true } : {}) } : {}),
           // The end of a `codex exec` run the board started for a Codex app conversation (#557), told by the board's mark.
           ...(agent === 'codex' && payload.hook_event_name === 'SessionEnd' && env[BACKGROUND_TURN_ENV] === '1' ? { background_turn: true } : {}),
           // The daemon's unload of a thread (#2037), told from an in-process end by what is in the hook's environment.
@@ -1598,18 +1606,30 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
                   : placeholder
                 : step
             )
-        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
+        // OpenCode's own busy status can come after a newer idle one (its lookup took longer), so it is no answer to a
+        // reported question that the idle one had just joined (#2680). A typed message says that it is one.
+        const isLateBusy = agent === 'opencode' && status === 'working' && !entry.isPrompt && previous?.isAskedOwn === false
+        const question = questionSteps(held, previous?.asked, isLateBusy ? undefined : state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn, previous?.kept)
+        // This event's own proof of who started the session counts already for what it may answer (#2680).
+        const known = previous === null ? null : { ...previous, origin: origin.origin }
+        const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated))
+        const end = isBoardPrompt ? 'unknown' : status === 'working' ? undefined : entry.isTurnEnd === true ? 'settled' : 'unknown'
+        const settled = mode !== '--agent-status' || previous === null ? { answered: [], isWaiting: false }
+          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(known!) : previous.answered ?? [], previous.asked, question.asked, end)
         // Keep the recovery format. Causality uses the host event's milliseconds,
         // which the display clock can round or carry forward.
-        const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
+        const base = mode === '--codex-event' ? codexEvent(known, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
           : mode === '--agent-status' ? validateCodexReport({
             // These are already validated stored steps, including up to two owned lines beyond
             // the explicit report's forty user steps. A status is not a fresh task report.
-            ...(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
+            ...withoutAnswered(previous ?? codexReport(null, session, { title: s.localAgentTask(agent), project: agent, state, steps: question.steps }, clock, s)),
             state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
             ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
             askedOptions: question.askedOptions,
-          }, session) : codexReport(previous, session, given, clock, s)
+            isAskedOwn: question.isAskedOwn,
+            ...(settled.answered.length === 0 ? {} : { answered: settled.answered }),
+            ...(settled.isWaiting ? { replied: clock } : {}),
+          }, session) : codexReport(previous, session, given, clock, s, typeof payload.planTitle !== 'string' && isAfterRecord)
         // Antigravity hooks carry no folder or title (#814, #1401): name each row by the client's
         // conversation summary title, else the clipped first line of its first prompt, else the
         // fallback name, and keep its millisecond start time as secondary context text.
@@ -1650,7 +1670,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || mark.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
-        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...mark, ...(mark.rebuiltFor !== undefined && mode === '--codex-report' ? { rebuiltFrom: sourceAt } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...mark, ...(mark.rebuiltFor !== undefined && mode === '--codex-report' ? { rebuiltFrom: sourceAt } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }), ...(previous.isAskedOwn === undefined ? {} : { isAskedOwn: previous.isAskedOwn }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
         const { report, entries, cut } = limitReport(full)
         if (entry === current) {
           reportCut = cut
@@ -1717,7 +1737,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
             : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
         const namedHostOnly = named === null ? namedHost : null
-        const isReplay = repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)
+        const isReplay = repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.answered ?? null) === JSON.stringify(report.answered ?? null) && (previous.asked === report.asked || !report.kept?.includes(report.asked!)) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)
         const replayed = isReplay ? { ...original, ...mark, appliedAt: Math.max(report.appliedAt, original.appliedAt ?? Date.parse(original.updated)) } : null
         isRecordKept = replayed !== null && original !== null && report.appliedAt <= (original.appliedAt ?? Date.parse(original.updated))
         // On a board that comes back from its copy it writes the copy as it is, with what a person added to the block (#2771).

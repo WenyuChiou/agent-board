@@ -11,7 +11,7 @@ import { readPrintedLink } from '../helpers/printed-link.mjs'
 const seedAsk = (world, agent, extra = {}) => block(world, { agent, state: 'waiting', title: `Publish ${agent} report`, steps: ['- [?] Publish the synthetic report, OK?'], ...extra })
 
 describe('L3 across agents and sessions', () => {
-  test('L3 Codex: a new prompt leaves the open ask as [?] until it is answered', async () => {
+  test('L3 Codex: a new prompt leaves the open ask as [?], and the next report that still asks it shows it again', async () => {
     const world = makeWorld()
     try {
       const session = 'synthetic-open-ask-owner'
@@ -25,11 +25,20 @@ describe('L3 across agents and sessions', () => {
       assert.match(world.read('progress.md'), /Check monitoring/)
       assert.match(world.read('progress.md'), /- \[\?\] Publish the gateway, OK\?/)
       const server = await serve.start(world)
-      for (const [surface, text] of Object.entries({ terminal: await terminal.screen(world), page: await server.page() })) {
-        noMachineIds(text, world)
-        // The page counts what waits on the flag of its Needs you section.
-        assert.match(text, surface === 'page' ? /Needs you\s*1\b/ : /1\s+waiting/i, surface)
+      const isAsking = async wants => {
+        for (const [surface, text] of Object.entries({ terminal: await terminal.screen(world), page: await server.page() })) {
+          noMachineIds(text, world)
+          // The page counts what waits on the flag of its Needs you section.
+          const isShown = surface === 'page' ? /Needs you\s*1\b/.test(text) : /1\s+waiting/i.test(text)
+          assert.equal(isShown, wants, surface)
+        }
       }
+      // The board cannot tell whether the new prompt answers it: the ask steps aside while the turn runs, and is back
+      // when the next report still asks it (#2680).
+      await isAsking(false)
+      const again = await run(world, ['--codex-report'], { input: JSON.stringify({ project: 'api-gateway', title: 'Review routes', state: 'waiting', steps: ['- [?] Publish the gateway, OK?', '- [ ] Check monitoring'] }) })
+      assert.equal(again.status, 0, again.stderr)
+      await isAsking(true)
     } finally { await world.close() }
   })
 
