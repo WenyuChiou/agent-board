@@ -10090,6 +10090,27 @@ test('a delivery prompt does not answer the person\'s question', () => {
   assert.equal(readTurn('codex-prompt-1-6.json', JSON.stringify({ session_id: 's1', cwd: '/w', hook_event_name: 'UserPromptSubmit', prompt: 'Use the second plan.' }))?.isBoardRequest, undefined)
 })
 
+test('a Codex conversation on a board that a computer crash filled with zeros is connected before the board is put back (#2771)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-codex-lost-'))
+  const progress = join(dir, 'progress.md'), lost = '\0'.repeat(4096)
+  writeFileSync(progress, lost)
+  writeFileSync(`${progress}.last-good`, `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
+  const daemon = codexDaemon(dir, {})
+  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
+  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
+  codexShortWait()
+  let board
+  try {
+    board = await start(dir, '', ['--messages-dir', join(dir, 'messages')], codexRoutes)
+    assert.equal((await codexConnection(board)).surface, SURFACE_IDS.codexDaemon)
+    assert.equal(readFileSync(progress, 'utf8'), lost)
+  } finally {
+    delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
+    await board?.close().catch(() => undefined)
+    await removeKilledPageFolder(dir)
+  }
+})
+
 test('the board runs the Codex receiver by default for a Codex session it knows, not with --no-codex-send, and ends it with the page', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-codex-receiver-'))
   const progress = join(dir, 'progress.md')

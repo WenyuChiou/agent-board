@@ -1096,23 +1096,87 @@ test('a ledger another writer replaced during the flush is not overwritten (#262
   assert.deepEqual(ran.temps, [])
 })
 
-// Guard (#2628): only the question ledger is flushed. Progress.md, its journal, and the answered and hidden files
-// keep their rewrite as it was: no flush, so a press does not wait for the disk more than once.
-test('a rewrite of progress.md or of the answered file calls no flush (#2628)', () => {
-  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
-  assert.equal(seed.status, 0, seed.stderr)
-  const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync
-const names = new Map()
+// #2771: a hard stop of the computer left progress.md at its full length with only zeros in it, and every task on it was gone.
+// The same order holds for it: the whole new text reaches the disk before the temp file takes the board's name.
+const boardFlushFault = (onFlush = '') => ledgerFlushFault(onFlush)
+  .replace("const ledger = path.join(__dirname, 'progress-questions.json')", "const ledger = path.join(__dirname, 'progress.md')")
+  .replace("String(name).endsWith('.board-tmp')", "/\\.(?:board-)?tmp$/.test(String(name))")
+const boardDir = dir => ({ board: readFileSync(join(dir, 'progress.md'), 'utf8'), temps: readdirSync(dir).filter(name => /^progress\.md\..*tmp$/.test(name)) })
+// Names every file the run flushes, whatever it is, and for each rename whether the flushed file was the one that landed.
+const everyFlush = questionFault(`const originalOpen = fs.openSync, originalFsync = fs.fsyncSync, originalRename = fs.renameSync
+const names = new Map(), flushed = new Map()
 fs.openSync = (name, ...rest) => {
   const fd = originalOpen(name, ...rest)
   names.set(fd, path.basename(String(name)))
   return fd
 }
 fs.fsyncSync = fd => {
-  process.stderr.write('FLUSHED ' + (names.get(fd) ?? '?') + '\\n')
+  const name = names.get(fd) ?? '?'
+  process.stderr.write('FLUSHED ' + name + '\\n')
+  if (name !== '?') flushed.set(name, fs.readFileSync(path.join(__dirname, name), 'utf8'))
   return originalFsync(fd)
+}
+fs.renameSync = (from, to) => {
+  const name = path.basename(String(from))
+  if (path.dirname(path.resolve(String(to))) === __dirname) process.stderr.write('LANDED ' + JSON.stringify({ file: path.basename(String(to)), isFlushed: flushed.has(name) && flushed.get(name) === fs.readFileSync(from, 'utf8') }) + '\\n')
+  return originalRename(from, to)
 }`)
-  const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
+const landed = (ran, pattern) => ran.stderr.split('\n').filter(line => line.startsWith('LANDED ')).map(line => JSON.parse(line.slice(7))).filter(one => pattern.test(one.file))
+const flushedNames = ran => ran.stderr.split('\n').filter(line => line.startsWith('FLUSHED ')).map(line => line.slice(8))
+const boardWrites = [
+  ['a press on the board', ['--keys', 'x'], undefined, '- [x] Ship it, OK?'],
+  ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], { project: 'Flushed', title: 'Reported task', state: 'working', steps: ['- [ ] Next'] }, '### Reported task'],
+  ['a hook event', ['--codex-event'], { session_id: 'synthetic-flush-2771', hook_event_name: 'SessionStart' }, 'source=codex-local'],
+]
+
+test('progress.md is flushed to the disk before a press, a report or a hook event replaces it (#2771)', () => {
+  for (const [name, args, payload, landed] of boardWrites) {
+    const ran = chatRun(args, { file: () => HAND_FILE, input: payload && JSON.stringify(payload), inspect: boardDir, preload: boardFlushFault() })
+    assert.equal(ran.status, 0, `${name}: ${ran.stderr}`)
+    assert.ok(ran.board.includes(landed), `${name}: ${ran.board}`)
+    const landings = flushTrace(ran).filter(entry => entry.step === 'rename')
+    assert.ok(landings.length > 0, `${name}: progress.md was renamed into place`)
+    for (const landing of landings) assert.deepEqual([landing.isFlushed, landing.isWhole, landing.isClosed], [true, true, true], name)
+    assert.deepEqual(ran.temps, [], name)
+  }
+})
+
+test('a flush of progress.md that fails keeps the old board and says the write failed (#2771)', () => {
+  for (const [name, args, payload] of boardWrites) {
+    const ran = chatRun(args, { file: () => HAND_FILE, input: payload && JSON.stringify(payload), inspect: boardDir, preload: boardFlushFault(`throw Object.assign(new Error('synthetic flush failure'), { code: 'EIO' })`) })
+    assert.equal(ran.status, 1, `${name}: ${ran.stdout}${ran.stderr}`)
+    assert.match(ran.stderr.replace(/^TRACE .*$/gm, ''), /\S/, `${name} says it failed`)
+    assert.equal(ran.board, HAND_FILE, name)
+    assert.deepEqual(ran.temps, [], name)
+  }
+})
+
+// The journal keeps finished work and the whole text of a step too long for the board, and the archive holds the tasks
+// that left the board. No later report brings a lost line of either back.
+test('the journal and the archive are flushed to the disk before a new text replaces them (#2771)', () => {
+  const long = `Read every page of the plan ${'and check its numbers '.repeat(8)}to the end`
+  const report = { project: 'Flushed', title: 'Reported task', state: 'working', steps: [`- [ ] ${long}`] }
+  const old = '# Progress\n\n## Flushed\n\n<!-- auto session=aaaa1111 agent=codex state=done updated=2020-01-01T00:00:00.000Z -->\n### Old task\n- [x] Long gone\n<!-- /auto session=aaaa1111 -->\n'
+  for (const [name, args, payload, file, target, text] of [
+    ['a press on the board', ['--keys', 'x'], undefined, HAND_FILE, /^progress-journal-\d{4}-\d{2}\.md$/, 'Ship it, OK?'],
+    ['a report', ['--codex-report', '--session', 'synthetic-flush-2771'], report, HAND_FILE, /^progress-journal-\d{4}-\d{2}\.md$/, long],
+    ['a sweep of old tasks', ['--tidy'], undefined, old, /^progress-archive-\d{4}-\d{2}\.md$/, 'Old task'],
+  ]) {
+    const inspect = dir => ({ kept: readdirSync(dir).filter(one => target.test(one)).map(one => readFileSync(join(dir, one), 'utf8')).join('') })
+    const ran = chatRun(args, { file: () => file, input: payload && JSON.stringify(payload), inspect, preload: everyFlush })
+    assert.equal(ran.status, 0, `${name}: ${ran.stderr}`)
+    assert.ok(ran.kept.includes(text), `${name}: ${ran.kept}`)
+    const landings = landed(ran, target)
+    assert.ok(landings.length > 0, `${name}: ${ran.stderr}`)
+    for (const landing of landings) assert.equal(landing.isFlushed, true, `${name}: ${landing.file}`)
+  }
+})
+
+// Guard (#2628, #2771): the question ledger, progress.md, its journal and its archive are flushed. The answered and hidden
+// files keep their rewrite as it was: they hold nothing the board cannot do without.
+test('a rewrite of the answered file calls no flush (#2628)', () => {
+  const seed = chatRun(['--keys', ''], { file: () => HAND_FILE, inspect: questionFiles })
+  assert.equal(seed.status, 0, seed.stderr)
   const inspect = dir => ({ progress: readFileSync(join(dir, 'progress.md'), 'utf8') })
   const ticked = chatRun(['--keys', 'x'], { file: () => HAND_FILE, beside: seed.files, inspect, preload: everyFlush })
   assert.equal(ticked.status, 0, ticked.stderr)
@@ -1121,8 +1185,36 @@ fs.fsyncSync = fd => {
   assert.equal(hidden.status, 0, hidden.stderr)
   assert.ok(hidden.answered, 'the answered file was rewritten')
   for (const ran of [ticked, hidden]) {
-    for (const name of flushedNames(ran)) assert.ok(name.startsWith('progress-questions.json.'), `${name} was flushed, and only the ledger's temp file is`)
+    for (const name of flushedNames(ran)) assert.ok(/^progress(?:-questions\.json|-journal-\d{4}-\d{2}\.md|\.md)\./.test(name), `${name} was flushed, and only the temp files of the ledger, the board and its journal are`)
   }
+})
+
+test('an open page shows the tasks of a zero-filled board, and the next press puts it back with the press made before (#2771)', async () => {
+  const board = await page()
+  try {
+    const rows = async () => servedModel(await board.call('GET', '/api/board')).groups.flatMap(group => group.rows)
+    const row = (await rows()).find(one => one.title === 'Fabrikam fellowship')
+    const reply = await board.call('POST', '/api/act', { body: { key: row.key, type: 'done', fp: row.fp } })
+    assert.equal(reply.status, 200, reply.body)
+    const whole = readFileSync(board.path, 'utf8')
+    assert.ok(whole.includes('- [x] Ask two referees'), whole)
+    // The page server writes the copy beside its other work, so the press answers before the copy is there.
+    const copy = `${board.path}.last-good`
+    for (let tries = 0; tries < 400 && !(existsSync(copy) && readFileSync(copy, 'utf8') === whole); tries += 1) await delay(25)
+    assert.equal(readFileSync(copy, 'utf8'), whole)
+    const lost = '\0'.repeat(Buffer.byteLength(whole)), note = board.path.replace(/\.md$/, '-restored.json')
+    writeFileSync(board.path, lost)
+    const shown = JSON.stringify((await board.call('GET', '/api/board')).json().model)
+    for (const title of ['Fabrikam fellowship', 'Pick the cache', 'Fix the broken links']) assert.ok(shown.includes(title), title)
+    assert.equal(readFileSync(board.path, 'utf8'), lost)
+    assert.equal(existsSync(note), false)
+    const next = servedModel(await board.call('GET', '/api/board')).finished.find(one => one.title === 'Fix the broken links')
+    const pressed = await board.call('POST', '/api/act', { body: { key: next.key, type: 'archive', fp: next.fp } })
+    assert.equal(pressed.status, 200, pressed.body)
+    const back = readFileSync(board.path, 'utf8')
+    assert.ok(back.includes('- [x] Ask two referees') && back.includes('Pick the cache') && !back.includes('\0'), back)
+    assert.equal(JSON.parse(readFileSync(note, 'utf8')).version, 1)
+  } finally { await board.close() }
 })
 
 // Guard (#2628): the page server answers polls, claims and releases on one event loop, so it writes the ledger as main
@@ -13126,7 +13218,12 @@ test('Clean up archives the finished hand-kept tasks it counted and nothing open
       // Nothing finished is left, so the offer goes; a second clean from an older page still moves nothing.
       assert.equal(model.details, undefined)
       assert.equal(cleanButtons().length, 0)
-      const snapshot = () => Object.fromEntries(readdirSync(board.dir).filter(name => statSync(join(board.dir, name)).isFile()).map(name => [name, readFileSync(join(board.dir, name))]))
+      // The page makes its last good copy after it has answered (#2771), so the folder is still only once that copy is there.
+      const isCopied = () => existsSync(`${board.path}.last-good`) && readFileSync(`${board.path}.last-good`, 'utf8') === readFileSync(board.path, 'utf8') && !readdirSync(board.dir).some(name => name.endsWith('.tmp'))
+      for (let tries = 0; tries < 200 && !isCopied(); tries += 1) await delay(25)
+      assert.ok(isCopied(), 'the page made its last good copy of the cleaned board')
+      // Digests, since a difference between two boards of this size would be printed whole: that took all the memory of a runner.
+      const snapshot = () => Object.fromEntries(readdirSync(board.dir).filter(name => statSync(join(board.dir, name)).isFile()).map(name => [name, createHash('sha256').update(readFileSync(join(board.dir, name))).digest('hex')]))
       const before = snapshot()
       const again = await board.call('POST', '/api/clean', { body: {} })
       assert.equal(again.json().note, s.tidyScheduledNothing)

@@ -222,7 +222,7 @@ node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex --apply
 
 `--remove`（及相容保留之 `--codex-remove`）會以短路徑預覽所有碰過的 agent 移除內容，並清楚列出保留在 `progress.md` 旁邊的個人資料檔案。要刪除看板程式時，`--apply` 會先關閉開著的看板網頁；網頁正在把回答送給 AI 時不會移除任何檔案，訊息會寫出停止看板的指令。移除會刪除未修改的看板檔案、自有 hook 定義、對應的 Codex 信任項、setup 建立且已空的 hooks 設定，以及 setup 建立的空目錄。其他目標還需要的共用檔案保留。使用者修改保留。
 
-這些是你的歷史，會保留：`progress.md`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`)。可手動刪除。執行目錄中非空的 `*-messages/` 目錄也保留。以 `progress.md` 為基礎的檔名會隨所選進度檔名變化。
+這些是你的歷史，會保留：`progress.md`, `progress.md.last-good`, `progress-restored.json`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`)。可手動刪除。執行目錄中非空的 `*-messages/` 目錄也保留。以 `progress.md` 為基礎的檔名會隨所選進度檔名變化。
 
 舊安裝會保留不起作用的 `{"hooks": {}}` 檔案和 `.agents/skills` 這類空的上層目錄，因為 setup 沒有記錄它們是自己建立的。帶額外行的信任表保留。Codex 自己的 `config.toml` 始終保留。
 
