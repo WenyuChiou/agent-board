@@ -1058,7 +1058,7 @@ export const EN: Strings = {
   settingsAgentApprovalUnknown: 'Hook approval unknown. To check it, type /hooks in Codex',
   settingsAgentNotSetUp: 'Not set up',
   settingsAgentNotInstalled: 'Not installed',
-  factNotYet: 'No report on the board, give it a task in a new session to start',
+  factNotYet: 'No report on the board, have it edit a file in a new session to start',
   factYes: (ago: string): string => `Last report ${ago}`,
   factStopped: (ago: string): string => `A report was not saved, ${ago}`,
   factStoppedStep: 'Send it a message: its next report brings its card up to date.',
