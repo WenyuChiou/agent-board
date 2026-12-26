@@ -460,8 +460,10 @@ that message may have arrived; without the id it is a new message and goes. Othe
 not stopped this way: when an older version of these commands (`npx` runs the one that the
 Claude Code plugin wrote, where it is there) or a program made with the adapter API below
 repeats a send by its id, it goes in again, as it does with a whole file a day after the
-message ended. The page and the terminal board repeat a send only while they stay open, and a
-computer that stops ends them. A pause of the messages between AIs
+message ended. The page and the terminal board keep the id of a waiting answer in memory only.
+A hard stop of the computer that runs the board ends the terminal board and the page's
+session, also when the page stays open in a browser on another computer, so neither repeats
+that send. A pause of the messages between AIs
 stays on: an empty file, `peer-messages.paused`, stands for it from the first start of this
 version on. A hook that runs while no page is open leaves the file alone and reports
 `INVALID_MESSAGE_STORE`. A file that is whole JSON but breaks a rule of the store stays where
