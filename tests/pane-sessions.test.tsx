@@ -3094,6 +3094,22 @@ test('a last turn whose summary cannot be read after the end of its session leav
   expect(blockOf(world)).toContain('- [ ] Write the tests')
 })
 
+test('a last turn whose only news is a question beside a new background job leaves the open steps of an ended session as they are (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  world.reply = () => 'ASK: Which browser is next?'
+  await launchBackground($, 'job-2')
+  expect(await soon(endTurn($, 't3', 'Which browser is next?'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
 test('a summary from before the end of a session does not end it once it goes on (#2838)', async ($, on) => {
   const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
   let answer!: () => void
