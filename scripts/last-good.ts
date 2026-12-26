@@ -1,8 +1,11 @@
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { sharedLock } from '../hooks/history'
+import { localStamp } from '../hooks/journal'
+import type { Strings } from '../hooks/i18n'
 import { progressTail } from '../hooks/parse'
 import { withLocalLock } from './local-lock'
 
@@ -182,4 +185,26 @@ export const noteRestored = (progress: string, mended: MendedBoard, now: number)
   try {
     place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`))
   } catch {}
+}
+
+// What the board says about it: while the file is damaged, and for a day after it was put back, since only the person can
+// see that a task kept by hand has lost its last change. `read` gives '' for a file that is not there; the page server's
+// poll keeps what it read until the folder changes (#254).
+const TOLD_MS = 24 * 60 * 60_000
+export const lostLines = (progress: string, read: (file: string) => string, lost: MendedBoard | null, now: number, s: Strings): string[] => {
+  let copyAt = lost?.copyAt
+  if (copyAt === undefined) {
+    try {
+      const note = JSON.parse(read(restoredPath(progress))) as { version?: unknown; at?: unknown; copyAt?: unknown }
+      const age = now - Date.parse(String(note.at))
+      if (note.version !== 1 || !(age >= 0 && age < TOLD_MS)) return []
+      copyAt = note.copyAt === null ? null : String(note.copyAt)
+    } catch { return [] }
+  }
+  if (copyAt === null) return [s.boardGone]
+  const at = Date.parse(copyAt)
+  if (Number.isNaN(at)) return []
+  // No whole board is written while the zeros stand, so the copy stays the one from before them.
+  if (lost !== null && lost.unused !== null) return [s.boardDamaged(basename(progress), localStamp(at), basename(copyPath(progress)))]
+  return [s.boardRestored(localStamp(at))]
 }
