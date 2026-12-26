@@ -4,6 +4,8 @@ Run `agent-board --json` to read the board as one JSON document followed by a ne
 
 MCP's `board_status` returns this same document, built by the same code, and on each call first marks an answer a finished turn did not take as not delivered, as `--json` does ([MESSAGING.md](MESSAGING.md#stdio-mcp)).
 
+In Claude Code, the plugin's `agent-board` tool reads it too, so Claude can answer "What needs me?" without opening the page: `read: "all"` returns this document, and `read: "now"` the same without `waiting`, `stopped` and `doneRecently`, whose counts stay in `counts`. With no input the tool opens the page.
+
 The pure `boardDocument` function in `hooks/board-json.ts` builds the document from the page's `serveModel`. The CLI supplies the page's group options: the read time, read-only worktree repository lookup, board/package versions and unreadable agent list. Needs-you cards have the page's order and count. Working, waiting, stopped and done rows follow its unfiltered groups; `waiting` means the page's other open work, including hand-kept tasks. A task represented by a Needs-you card is not repeated among those open rows. Done recently follows the page's Done shelf, which covers the last seven days, including finished tasks no longer in its short recent list.
 
 Keys are English camelCase; values use the board's selected language. Every string is stripped of control characters, clipped at a word boundary using the board's 600-character input limit, and passed through its `redact` function. No terminal column fitting or whole-document size cap is applied. Home paths and known credential forms are hidden; a project named after the home folder appears as `~`. This covers the credential forms the redactor recognizes, not every possible secret.

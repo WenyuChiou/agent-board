@@ -623,6 +623,9 @@ export const noteChatReply = (mirror: ProgressMirror, at: number): ProgressMirro
   Number.isFinite(at) && at > (mirror.updated ?? 0) && mirror.tasks.some(one => isChatQuestion(mirror, one))
     ? { ...mirror, replied: at } : mirror
 
+// Whether a question of this conversation is off the board only because the person has written since (`isRepliedTask`, view.ts).
+export const isReplyNoted = (mirror: ProgressMirror): boolean => mirror.replied !== undefined && mirror.replied >= (mirror.updated ?? 0) && mirror.tasks.some(one => isChatQuestion(mirror, one))
+
 // A board answer Claude acknowledged settles only the question it answers, as a typed reply settles the chat's
 // questions; a reply typed meanwhile still waits for the agent's next report (#2015).
 export const settleBoardAnswer = (mirror: ProgressMirror, isAnswered: (task: ProgressMirrorTask) => boolean): ProgressMirror => {
