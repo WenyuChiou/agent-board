@@ -192,6 +192,7 @@ const summaries = [
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
     "removeAsides": "Lock files that doctor moved aside stay too: {files}",
     "removeDoneAsides": "Removed from: {agents}. {progress}, its history and the lock files doctor moved aside ({files}) stay.",
+    "removeCloses": "If the board page is open, this removal closes it first.",
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
@@ -309,6 +310,7 @@ const summaries = [
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
     "removeAsides": "doctor 移開的鎖檔也會保留：{files}",
     "removeDoneAsides": "已從這些 AI 移除：{agents}。{progress}、歷史紀錄與 doctor 移開的鎖檔（{files}）都保留。",
+    "removeCloses": "看板網頁若開著，這次移除會先關閉它。",
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -426,6 +428,7 @@ const summaries = [
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
     "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeDoneAsides": "已从这些 AI 移除：{agents}。{progress}、历史记录与 doctor 移开的锁文件（{files}）都保留。",
+    "removeCloses": "看板网页若开着，这次移除会先关闭它。",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -924,6 +927,7 @@ const main = () => {
   // person does not run the trust command for nothing.
   for (const untrusted of trustAfterApply.values()) if (untrusted.length === 0) lines.push(words('codexTrustHeld'))
   lines.push(...versionAfterApply)
+  if (isRemove && !apply && results.some(plan => plan.closesPage && !plan.conflicts.length)) lines.push(words('removeCloses'))
   if (isRemove && results.length) {
     const progress = results[0]?.progress || join(data, 'progress.md')
     const progressDir = dirname(progress)
