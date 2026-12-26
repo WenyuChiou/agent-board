@@ -3,7 +3,7 @@ import type { QuestionRecord } from '../hooks/questions'
 import { queueMessage, SURFACE_IDS } from '../hooks/messaging'
 import { addressFileName, addressKey } from '../hooks/receiver'
 import { sha256 } from '../hooks/sha256'
-import { engineBeneath, expect, FILE, outside, PANE, PROPS, SESSION, start, test } from './pane-helpers'
+import { engineBeneath, expect, FILE, installedBoard, LIVE_SCRIPT, outside, PANE, PROPS, SESSION, start, test } from './pane-helpers'
 import type { World } from './pane-helpers'
 import type { ProgressMirror } from '../types'
 
@@ -819,4 +819,37 @@ test('a mirror save that fails once after a late desktop promotion still registe
   await clock.advance(2100)
   expect(sent.filter(one => one.action === 'register').map(one => one.body.surface)).toEqual(['Claude Desktop Code'])
   expect(world.files.get(FILE) ?? '').toContain('- [?] Next step?')
+})
+
+// A board message whose turn asks the board what needs the person (#884).
+const readsTheBoard = async ($: Engine, on: On, second: (question: string) => Record<string, unknown>) => {
+  const asked = await askedOnTheBoard($, on, second, async world => {
+    world.files.set(LIVE_SCRIPT, installedBoard())
+    world.boardJson = { stdout: '{"schemaVersion":1,"counts":{},"needs":[]}' }
+  })
+  await $.tool.call({ tool: 'mcp__plugin_synthetic__agent-board', read: 'now' })
+  return asked
+}
+
+test('a board message that reads the board does not record a quoted question as its own (#884)', async ($, on) => {
+  const { world, clock } = await readsTheBoard($, on, question => answering(question)())
+  await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is. The site session asks: ship it now?`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  const board = world.files.get(FILE) ?? ''
+  expect(board).toContain('- [x] Blue or green?')
+  expect(board).not.toContain('ship it now?')
+})
+
+test('a board message that reads the board keeps the reply the person typed (#884)', async ($, on) => {
+  const { world, clock } = await readsTheBoard($, on, () => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER }))
+  await clock.advance(1000)
+  await $.prompt.submit({ text: 'blue, please', origin: { kind: 'composer' }, wait: false })
+  await $.turn.complete({ answer: `ACK ${SECOND}\nOne session waits for you.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('replied=')
+  await $.turn.start({ text: 'blue, please', turnId: 't3' })
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'b', new_string: 'c' })
+  await $.turn.complete({ answer: 'Painted it blue.', durationMs: 1, isAborted: false, turnId: 't3', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').not.toContain('- [?] Blue or green?')
 })
