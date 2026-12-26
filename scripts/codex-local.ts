@@ -1812,7 +1812,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const board = boardOf(progress, loaded.progress)
       if (board === undefined) return false
       let original: CodexReport | null = null
-      try { original = JSON.parse(readLocal(join(root, 'sessions', `${hash(`antigravity:${current.session}`)}.json`)) ?? 'null') as CodexReport | null } catch {}
+      try { original = recordOf(readLocal(join(root, 'sessions', `${hash(`antigravity:${current.session}`)}.json`)) ?? 'null') } catch {}
       if (original?.agent && original.agent !== agent) throw new Error('SESSION_CONFLICT')
       codexReport(original, current.session, reportPlan(current.payload, original, agent), new Date(started).toISOString(), s)
       const line = markLine(current.session, board, started, raw)

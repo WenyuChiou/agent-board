@@ -21776,6 +21776,13 @@ const brokenRecords = [
   ['empty', () => Buffer.alloc(0)],
   ['JSON of another form', () => Buffer.from('{}\n')],
 ]
+// Start times two seconds apart, all in the past. A computer that crashed takes longer than a second to be back, and a
+// block says its time in whole seconds.
+const secondsApart = () => {
+  let at = Date.now() - 300_000
+  return () => ['--hook-started', String(at += 2000)]
+}
+const eventLater = (f, next) => (name, turn = 'turn-1', extra = {}) => f.command(['--codex-event', ...next()], { session_id: session, hook_event_name: name, turn_id: turn, ...extra })
 
 test('a report is saved when the record of its conversation cannot be read', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -21794,6 +21801,7 @@ test('a report is saved when the record of its conversation cannot be read', () 
 
 test('a turn after the record of its conversation became unreadable leaves the board as a turn with the record does', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
   const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
   const plain = text => text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
   // A task with a closing question, its reply, an approval and the end of the turn: what the board says after each.
@@ -21807,14 +21815,14 @@ test('a turn after the record of its conversation became unreadable leaves the b
       writeFileSync(record, broken(readFileSync(record)))
       return plain(text)
     }
-    ok(f.event('UserPromptSubmit', 'turn-1'))
+    ok(event('UserPromptSubmit', 'turn-1'))
     return [
-      after(f.command(['--codex-report'], { title: 'The task', project: 'Project of the test', context: 'Why it is done', state: 'working', steps: ['- [x] First', '- [~] Second <b>', '- [>] Third', '- [!] Fourth', '- [-] Fifth', '- [ ] Sixth: é 中文'] })),
-      after(f.event('Stop', 'turn-1', { last_assistant_message: 'Red or blue?' })),
-      after(f.event('UserPromptSubmit', 'turn-2')),
-      after(f.event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'npm test' } })),
-      after(f.event('Stop', 'turn-2', { last_assistant_message: 'All of it is in place.' })),
-      after(f.event('SessionEnd', null)),
+      after(f.command(['--codex-report', ...next()], { title: 'The task', project: 'Project of the test', context: 'Why it is done', state: 'working', steps: ['- [x] First', '- [~] Second <b>', '- [>] Third', '- [!] Fourth', '- [-] Fifth', '- [ ] Sixth: é 中文'] })),
+      after(event('Stop', 'turn-1', { last_assistant_message: 'Red or blue?' })),
+      after(event('UserPromptSubmit', 'turn-2')),
+      after(event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'npm test' } })),
+      after(event('Stop', 'turn-2', { last_assistant_message: 'All of it is in place.' })),
+      after(event('SessionEnd', null)),
     ]
   }
   const expected = walk('intact', bytes => bytes)
@@ -21828,17 +21836,18 @@ test('a turn after the record of its conversation became unreadable leaves the b
 
 test('a finished task that waits for an approval is kept when the record of its conversation becomes unreadable', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
   const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
   const walk = (name, broken) => {
     writeFileSync(f.progress, '')
     if (existsSync(record)) rmSync(record)
     const ok = result => assert.equal(result.status, 0, `${name}: ${result.stderr}`)
-    ok(f.event('UserPromptSubmit', 'turn-1'))
-    ok(f.report('done', ['- [x] First', '- [x] Second']))
-    ok(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: 'git push' } }))
+    ok(event('UserPromptSubmit', 'turn-1'))
+    ok(f.command(['--codex-report', ...next()], { title: 'Task', state: 'done', steps: ['- [x] First', '- [x] Second'] }))
+    ok(event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: 'git push' } }))
     assert.match(readFileSync(f.progress, 'utf8'), / state=done [^]*- \[\?\] .*git push/, name)
     writeFileSync(record, broken(readFileSync(record)))
-    ok(f.event('Stop', 'turn-1', { last_assistant_message: 'It is pushed.' }))
+    ok(event('Stop', 'turn-1', { last_assistant_message: 'It is pushed.' }))
     return readFileSync(f.progress, 'utf8').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
   }
   const expected = walk('intact', bytes => bytes)
@@ -21849,15 +21858,16 @@ test('a finished task that waits for an approval is kept when the record of its 
 test('a conversation that was only guessed to be a run keeps its row up to date after its record became unreadable', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const cwd = join(f.home, 'demo')
+  const next = secondsApart(), event = eventLater(f, next)
   const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
   const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
   const own = rollout(f, execSession, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
-  const walk = (name, broken) => {
+  const walk = (shape, broken) => {
     writeFileSync(f.progress, '')
     rmSync(join(f.root, 'sessions'), { recursive: true, force: true })
-    const after = (event, turn, extra) => {
-      const result = f.event(event, turn, extra)
-      assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+    const after = (name, turn, extra) => {
+      const result = event(name, turn, extra)
+      assert.equal(result.status, 0, `${shape}: ${result.stderr}`)
       if (extra.session_id !== execSession) return
       writeFileSync(record, broken(readFileSync(record)))
       return markerOf(f, execSession).replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME')
@@ -21879,19 +21889,20 @@ test('a conversation that was only guessed to be a run keeps its row up to date 
 test('another AI keeps its task and its question when the record of its conversation cannot be read', () => fixture(f => {
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
   const id = 'test-grok-session-123'
+  const next = secondsApart()
   const record = join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`)
   const walk = (name, broken) => {
     writeFileSync(f.progress, '')
     if (existsSync(record)) rmSync(record)
     const status = (state, extra = {}) => {
-      const result = f.command(['--agent-status', '--agent', 'grok', '--state', state], { sessionId: id, ...extra })
+      const result = f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next()], { sessionId: id, ...extra })
       assert.equal(result.status, 0, `${name}: ${result.stderr}`)
       const text = readFileSync(f.progress, 'utf8')
       writeFileSync(record, broken(readFileSync(record)))
       return text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
     }
     status('working')
-    const reported = f.command(['--report', '--agent', 'grok', '--session', id], { title: 'Its task', project: 'Its project', state: 'working', steps: ['- [x] One', '- [~] Two'] })
+    const reported = f.command(['--report', '--agent', 'grok', '--session', id, ...next()], { title: 'Its task', project: 'Its project', state: 'working', steps: ['- [x] One', '- [~] Two'] })
     assert.equal(reported.status, 0, reported.stderr)
     writeFileSync(record, broken(readFileSync(record)))
     return [status('waiting', { lastAssistantMessage: 'All is ready.\n\nWhich one?' }), status('working'), status('ended')]
@@ -21906,7 +21917,7 @@ test('a queued event of a conversation whose record cannot be read is applied, a
   const recordOf = id => join(f.root, 'sessions', `${createHash('sha256').update(`codex:${id}`).digest('hex')}.json`)
   const other = 'test-codex-session-456'
   assert.equal(f.command(['--codex-event'], { session_id: other, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' }).status, 0)
-  assert.equal(f.report('working', ['- [~] Mine']).status, 0)
+  assert.equal(f.command(['--codex-report', '--hook-started', String(Date.now() - 5000)], { title: 'Task', state: 'working', steps: ['- [~] Mine'] }).status, 0)
   writeFileSync(recordOf(session), Buffer.alloc(readFileSync(recordOf(session)).length))
   mkdirSync(join(f.root, 'pending'), { recursive: true })
   const at = Date.now()
@@ -21982,7 +21993,8 @@ test('an old marked Antigravity report does not replace a newer report after the
     assert.equal(hooked.status, 0, hooked.stderr)
     assert.match(a.text(), /Synthetic direct step/, name)
     assert.doesNotMatch(a.text(), /Synthetic older step/, name)
-    // A marked report made after that is still brought in.
+    // A marked report made after that is still kept and brought in, also while the record is broken.
+    writeFileSync(a.recordFile, broken(readFileSync(a.recordFile)))
     await new Promise(resolve => setTimeout(resolve, 1100))
     a.output((await a.refused(a.plan('Synthetic later'))).stdout)
     assert.equal(a.hook().status, 0)

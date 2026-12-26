@@ -1712,7 +1712,7 @@ export const LINES = [
 "        return false;",
 "      let original = null;",
 "      try {",
-"        original = JSON.parse(readLocal2(join18(root, \"sessions\", `${hash2(`antigravity:${current.session}`)}.json`)) ?? \"null\");",
+"        original = recordOf(readLocal2(join18(root, \"sessions\", `${hash2(`antigravity:${current.session}`)}.json`)) ?? \"null\");",
 "      } catch {}",
 "      if (original?.agent && original.agent !== agent)",
 "        throw new Error(\"SESSION_CONFLICT\");",
