@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { SOCKET_LIMIT, parseDynamicPorts, recordSocketState, summarizeNetstat } from './socket-state.mjs'
+import { MEMORY, SOCKET_LIMIT, parseDynamicPorts, parseExcludedPorts, parseMemory, recordSocketState, summarizeNetstat } from './socket-state.mjs'
 
 // Synthetic netstat rows only.
 const netstat = `
@@ -42,6 +43,20 @@ test('the dynamic port range is read whatever language Windows prints it in (#24
   assert.equal(parseDynamicPorts('啟始連接埠         : 49152\r\n'), null)
 })
 
+test('the port ranges Windows keeps for itself are read whatever language it prints them in (#1810)', () => {
+  assert.deepEqual(parseExcludedPorts('\r\nProtocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port      \r\n----------    --------      \r\n      5357        5357      \r\n     50000       50059     *\r\n\r\n* - Administered port exclusions.\r\n'), [[5357, 5357], [50000, 50059]])
+  assert.deepEqual(parseExcludedPorts('\r\n通訊協定 tcp 連接埠排除範圍\r\n\r\n開始連接埠    結束連接埠      \r\n----------    ----------      \r\n     54888       54987      \r\n'), [[54888, 54987]])
+  assert.deepEqual(parseExcludedPorts('nothing here'), [])
+  assert.equal(parseMemory('not json'), null)
+})
+
+test('a memory query that fails is a failure and no memory of 0 (#1810)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const failed = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', MEMORY.replace('Win32_PerfFormattedData_PerfOS_Memory', 'Win32_NoSuchClass')], { encoding: 'utf8', timeout: 60_000, windowsHide: true })
+  assert.equal(failed.status, 1, failed.error?.message ?? failed.stderr)
+  assert.equal(parseMemory(failed.stdout), null)
+})
+
 test('socket state is recorded only for a socket-limit failure on Windows (#1810)', () => {
   const evidence = mkdtempSync(join(tmpdir(), 'agent-board-socket-state-'))
   try {
@@ -62,6 +77,9 @@ test('socket state is recorded only for a socket-limit failure on Windows (#1810
     const isTimedOut = program => record.errors.some(one => one.includes(program) && one.includes('ETIMEDOUT'))
     assert.ok(record.sockets?.total > 0 || isTimedOut('netstat.exe'), JSON.stringify(record))
     assert.ok(record.dynamicPorts?.count > 0 || isTimedOut('netsh.exe'), JSON.stringify(record))
+    assert.ok(Array.isArray(record.excludedPorts) || isTimedOut('netsh.exe'), JSON.stringify(record))
+    const memory = record.memoryMb
+    assert.ok(memory?.available > 0 && memory.committed > 0 && memory.commitLimit >= memory.committed && memory.nonpagedPool > 0 || isTimedOut('powershell.exe'), JSON.stringify(record))
     assert.deepEqual(readdirSync(evidence), ['socket-state.json'])
     assert.deepEqual(lines, [`socket state (#1810): ${JSON.stringify(record)}`])
   } finally {
