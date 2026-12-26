@@ -3079,6 +3079,21 @@ test('a last turn that nothing sums up after the end of its session leaves the o
   expect(blockOf(world)).toContain('- [ ] Write the tests')
 })
 
+test('a last turn whose summary cannot be read after the end of its session leaves the open steps as they are (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  world.reply = () => 'sorry, I cannot help'
+  expect(await soon(endTurn($, 't3', 'Wrote them.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
 test('a summary from before the end of a session does not end it once it goes on (#2838)', async ($, on) => {
   const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
   let answer!: () => void
