@@ -673,7 +673,7 @@ export const partLoads = (files, total, { isUbuntu = false } = {}) => {
 // when the planner names no matrices, and the most a pull request's selection ever gets.
 export const PART_COUNTS = Object.freeze({
   board: Object.freeze({ 'ubuntu-latest': 5, 'windows-latest': 17 }),
-  messaging: Object.freeze({ 'ubuntu-latest': 2, 'windows-latest': 3 }),
+  messaging: Object.freeze({ 'ubuntu-latest': 3, 'windows-latest': 3 }),
   journeys: Object.freeze({ 'ubuntu-latest': 1, 'windows-latest': 3 }),
 })
 

@@ -71,7 +71,7 @@ step 1 of #902 (each file's share of the Windows board logs, x 1.5); the part bu
 from recent main runs, since a 420 s job wall already fails on main. A parallel run records no
 per-file times, so the file check only applies to serial parts.
 
-How many parts a job starts (#1917). The counts above (board 5 on Ubuntu and 17 on Windows, local exchange 2
+How many parts a job starts (#1917). The counts above (board 5 on Ubuntu and 17 on Windows, local exchange 3
 and 3, journeys 1 and 3) are the most a run starts, on every Node line. The planner writes the board, local
 exchange and journeys matrices itself (`partMatrices` in `scripts/ci-impact.mjs`), for the (system, Node)
 pairs the workflow gives it, so a part with no test file is never started. A full plan keeps every count: test.yml
