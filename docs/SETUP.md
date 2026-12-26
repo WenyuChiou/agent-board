@@ -70,10 +70,9 @@ needs is missing.
 
 A hard stop of the computer can leave a file full of zero bytes. When that happens to the
 board script, the hook worker, the skill or a plugin that setup installed, run setup again:
-it writes the file anew, in the language of the shared skill when the board script is lost.
-A removal still stops on such a file, so run setup before it. Setup also leaves the file
-alone, and names it, while a board script or hook worker you edited stays, and when the
-file is a `<file>.new` copy or a sidecar that `/progress connect` wrote.
+it writes the file anew. Beside an edit of yours it does not: while a board script or hook
+worker you edited stays, or a `<file>.new` copy lies next to the file, setup treats the
+blank file as an edited one.
 
 When several selected agents share files, apply also counts the files an earlier agent
 already updated as already current. The next steps name each host's actual action:

@@ -23209,6 +23209,30 @@ test('a removal stops as before on an installed file full of zeros and removes n
   assert.equal(existsSync(f.skill), true, 'Codex still uses it')
 }))
 
+test('setup reads the language of an older skill too when a computer crash left the board script full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--lang', 'zh-TW', '--apply').status, 0)
+  const wanted = readFileSync(f.script, 'utf8')
+  const older = readFileSync(f.skill, 'utf8').replace(/^description: .*$/m, 'description: "開啟本機互動看板，追蹤 Codex、Cursor 或 OpenCode 目前 session 的實際任務進度。"')
+  const record = recordOf(f, 'codex')
+  record.files[f.skill] = digest(older)
+  saveRecord(f, 'codex', record)
+  f.save(f.skill, older)
+  zeroed(f, f.script)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(f.script, 'utf8'), wanted)
+}))
+
+test('setup writes a plugin of its own again that a computer crash left full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const plugin = Object.keys(recordOf(f, 'opencode').files).find(file => /plugins?[\\/]/.test(file)), wanted = readFileSync(plugin, 'utf8')
+  zeroed(f, plugin)
+  const applied = f.install('--agent', 'opencode', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(plugin, 'utf8'), wanted)
+  assert.deepEqual(JSON.parse(applied.stdout).keptCode ?? [], [])
+}))
+
 test('a blank file beside a board script the person edited stays, and so does its .new copy (#2771)', () => fixture(f => {
   assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
   const worker = join(f.root, 'agent-board-hook.mjs'), beside = `${f.skill}.new`
@@ -23221,6 +23245,28 @@ test('a blank file beside a board script the person edited stays, and so does it
   assert.equal(applied.status, 0, applied.stderr + applied.stdout)
   assert.equal(readFileSync(beside, 'utf8'), copy)
   assert.deepEqual([plan.keptCode, plan.keptHeld ?? []], [[f.script, worker], []], 'the blank worker is not said to work with the edited script')
+}))
+
+test('a blank board script beside a hook worker the person edited stays (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  f.save(worker, `${readFileSync(worker, 'utf8')}// synthetic edit\n`)
+  zeroed(f, f.script)
+  const files = [f.script, worker, f.skill], wanted = files.map(file => readFileSync(file, 'utf8'))
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.deepEqual(JSON.parse(applied.stdout).keptCode, [f.script, worker], applied.stderr + applied.stdout)
+  assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('a blank skill with a blank .new copy next to it stays, and setup names the copy (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const beside = `${f.skill}.new`
+  f.save(f.skill, 'Synthetic edited skill\n')
+  assert.equal(f.install('--agent', 'codex', '--lang', 'zh-TW', '--apply').status, 0)
+  zeroed(f, f.skill, beside)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.notEqual(applied.status, 0, applied.stdout)
+  assert.deepEqual(JSON.parse(applied.stdout).conflicts, [beside], applied.stdout)
 }))
 
 test('a setup that a page still runs does not write a blank board script as a new one (#2771)', () => fixture(f => {

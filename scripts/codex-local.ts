@@ -1110,8 +1110,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (mode === '--codex-setup' && flag('--lang') !== undefined) return s
     const installed = readLocal(script) ?? ''
     if (isZeros(installed)) {
+      // Every wording of the skill's first line so far has begun with the same words in each language.
       const shared = readLocal(skill)
-      return Object.values(STRINGS).find(words => shared?.includes(JSON.stringify(words.localAgentSkillDescription))) ?? s
+      return Object.values(STRINGS).find(words => shared?.includes(`description: "${words.localAgentSkillDescription.split(/，| and /)[0]}`)) ?? s
     }
     const head = /^globalThis\.AGENT_BOARD = (.*)$/.exec(installed.split('\n', 1)[0] ?? '')
     try {
@@ -2434,10 +2435,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   // A file that is not valid UTF-8 is never setup's, even when its decoded text reads as a released board or skill (#1607).
   // One that a record names and that holds only zeros was lost in a hard stop of the computer, and nobody edited it to that:
-  // setup writes it again (#2771). Not with the text of a board script that is itself blank (a page that still runs sets up
-  // from the script on the disk), and not beside a board script or hook worker of the person's, which its files wait with.
-  const isLost = (file: string, existing: string): boolean => !remove && isZeros(existing) && !files[file]?.includes('\0') && records.some(record => Object.hasOwn(record, file))
-    && (file === script || !isKeptRunner(script) && (file === worker || !isKeptRunner(worker)))
+  // setup writes it again (#2771). It is treated as an edit, as before, where the person had one: beside a board script or
+  // hook worker of theirs, and with a .new copy next to it. So it is when this setup's own source is a blank board script (a
+  // page that still runs sets up from the script on the disk).
+  const isLost = (file: string, existing: string): boolean => !remove && isZeros(existing) && records.some(record => Object.hasOwn(record, file))
+    && !files[script]?.includes('\0') && initial(`${file}.new`) === null && before.get(`${file}.new`)?.kind === 'none'
+    && ![script, worker].some(one => one !== file && !isZeros(initial(one) ?? '') && isKeptRunner(one))
   const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isLost(file, existing) || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
   // Text a host only reads can take a new version beside it. Everything else is code a host loads or a manifest it trusts.
   const isTextFile = (file: string): boolean => /\.(?:toml|md)$/.test(file)
