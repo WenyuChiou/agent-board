@@ -226,7 +226,10 @@ test('a first setup that finds only a project\'s codex says so once, in every la
     assert.ok(lines[0].length < 160, `${name}: ${lines[0].length} characters`)
     if (kind === 'preview') assert.match(lines[0], /^\s*\d+\. /, `${name}: a numbered step\n${said.stdout}`)
     assert.ok(!said.stdout.includes(bootstrap[index].codexMissing), `${name}: not the words for no Codex at all\n${said.stdout}`)
-    assert.ok(!said.stdout.includes(bootstrap[index].trustPart.replace('{host}', 'Codex')) && !said.stdout.includes('--codex-trust'), `${name}: no approval is promised\n${said.stdout}`)
+    // The question about an approval names the Codex it would ask; what stands around that name is enough to know it by.
+    const asked = bootstrap[index].trustPartAt.replace('{host}', 'Codex').split('{codex}')[1]
+    for (const promise of [bootstrap[index].trustPart.replace('{host}', 'Codex'), asked, '--codex-trust'])
+      assert.ok(!said.stdout.includes(promise), `${name}: no approval is promised (${promise})\n${said.stdout}`)
     assert.equal(existsSync(join(data, 'agent-board.mjs')), kind === 'yes', `${name}: only a yes writes the board script`)
     assert.equal(s.ran(), '', name)
   }
