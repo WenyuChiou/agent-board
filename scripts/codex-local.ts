@@ -2427,7 +2427,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     return !heads.some(line => boardRecords.includes(hash(`globalThis.AGENT_BOARD = ${line}\n${body}`)))
   }
   // A file that is not valid UTF-8 is never setup's, even when its decoded text reads as a released board or skill (#1607).
-  const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
+  // One that a record names and that holds only zeros was lost in a hard stop of the computer: nobody edited it to that (#2771).
+  const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isZeros(existing) && [manifest, ...(remove ? [] : otherManifests)].some(one => Object.hasOwn(object(one.files ?? {}), file)) || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
   // Text a host only reads can take a new version beside it. Everything else is code a host loads or a manifest it trusts.
   const isTextFile = (file: string): boolean => /\.(?:toml|md)$/.test(file)
   const isKeptRunner = (file: string): boolean => {

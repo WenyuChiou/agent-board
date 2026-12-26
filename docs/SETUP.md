@@ -68,6 +68,9 @@ new script. To take the new version, move your copy aside and run setup again. A
 when an edited code file has no install record, or when a file or hook your kept program
 needs is missing.
 
+A generated file that holds nothing but zero bytes, as a hard stop of the computer can
+leave it, is no edit: setup writes it again, and a removal deletes it.
+
 When several selected agents share files, apply also counts the files an earlier agent
 already updated as already current. The next steps name each host's actual action:
 start a new session for hooks already configured, or restart the named host to load its

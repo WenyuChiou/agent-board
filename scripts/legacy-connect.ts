@@ -103,7 +103,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // or none on removal.
   let hasHermesLanded = false
   let canRemoveBoard = true
-  const previousOutput = (file: string): string | undefined => transaction.previous(file)
+  const previousOutput = (file: string): string | undefined => transaction.replaceable(file)
   const removeFile = (file: string): void => transaction.change(file, null)
   const writeFile = (file: string, content: string, generated = false): void => transaction.change(file, content, generated)
   const preserve = (file: string): void => warn(`preserved:${file}`, { message: 'connectPreserved', args: [file] })

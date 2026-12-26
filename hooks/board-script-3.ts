@@ -2445,7 +2445,7 @@ export const LINES = [
 "    return !heads.some((line) => boardRecords.includes(hash2(`globalThis.AGENT_BOARD = ${line}",
 "${body}`)));",
 "  };",
-"  const isOwnedFile = (file, existing) => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || !remove && (otherManifests.some((one) => object2(one.files ?? {})[file] === ownHash(file, existing)) || file === script && isReleasedBoard(existing) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)));",
+"  const isOwnedFile = (file, existing) => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isZeros(existing) && [manifest, ...remove ? [] : otherManifests].some((one) => Object.hasOwn(object2(one.files ?? {}), file)) || !remove && (otherManifests.some((one) => object2(one.files ?? {})[file] === ownHash(file, existing)) || file === script && isReleasedBoard(existing) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)));",
 "  const isTextFile = (file) => /\\.(?:toml|md)$/.test(file);",
 "  const isKeptRunner = (file) => {",
 "    const existing = initial(file);",
