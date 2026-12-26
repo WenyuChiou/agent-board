@@ -631,7 +631,7 @@ test('a board with a hole of zeros stays as it is around the hole, and the copy 
   report('synthetic-three', 'Third task', 'Old step of Third task')
   const newer = board().replaceAll('Old step', 'Newer step')
   // The hole goes from inside the second block to the end of the third one's first line, over the end of the hand-kept part.
-  const from = newer.indexOf('Newer step of Second task') + 5, to = newer.indexOf('### Third task') - 20
+  const from = newer.indexOf('Newer step of Second task') + 5, to = newer.indexOf('### Third task') - 1
   assert.ok(from > newer.indexOf('Newer step of First task') && to > from, newer)
   const head = newer.slice(0, from), rest = `${newer.slice(to)}\n### Kept by hand\n- [x] Water the plants\n`
   writeFileSync(paths.board, `${head}${'\0'.repeat(4096)}${rest}`)
@@ -907,8 +907,15 @@ test('a project heading that was renamed since the copy stays renamed, and its t
 })
 
 test('a block after a hole stays under the heading before it (#2771)', async () => {
-  const { board } = await restored(`## First\n\n${ONE}\n## Second\n\n${TWO}`, `## First\n\nA line${ZEROS} cut off\n\n${TWO}`)
-  assert.equal(board, `## First\n\nA line\n[...] cut off\n\n${TWO}\n## First\n\n${ONE}\n`)
+  const { board } = await restored(`## First\n\n${ONE}\n## Second\n\n${TWO}`, `## First\n\nA line${ZEROS}\n\n${TWO}`)
+  assert.equal(board, `## First\n\nA line\n[...]\n\n${TWO}\n## First\n\n${ONE}\n`)
+})
+
+test('a board whose hole begins and ends in one line is not mended, so that line stays as it was read (#2771)', async () => {
+  const copy = '## Work\n### Release\n- [ ] Ship\n- [?] Ship today?\n'
+  for (const damaged of [`## Work\n- [?] Ship<!--${ZEROS}--> today?\n`, `## Work\n- [?] Ship${ZEROS} today?\n`, `## Work\n- [?] Ship${ZEROS}-->\n`]) {
+    assert.equal(await restored(copy, damaged), null, damaged)
+  }
 })
 
 test('a hand-kept task that the zeros cut stays as far as it is there, and a title without a step gives way to the task of the copy (#2771)', async () => {

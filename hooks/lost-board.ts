@@ -94,13 +94,13 @@ const readOf = (lost: LostBoard, head: string, olds: Piece[]): string => {
 // line, and the copy only adds what that text says nothing of: whole blocks of other conversations, and whole tasks kept by
 // hand with a title that is not there. They come at the end, as sections of their own. Nothing is matched by likeness and
 // nothing is chosen by a time, since a wrong guess would open a question that is answered. All else that only the copy has is
-// `unused`: the caller keeps it in a file. Null: there is no copy (it is empty then), or one of the two is not plain. The
-// damaged file stays for a person to see to, and the caller keeps all of the copy.
+// `unused`: the caller keeps it in a file. Null: there is no copy (it is empty then), one of the two is not plain, or the line
+// that a hole begins in goes on after it, so that no part of it says what the line was. The damaged file stays for a person to
+// see to, and the caller keeps all of the copy.
 export const restoredBoard = (copy: string, lost: LostBoard): { board: string; unused: string[] } | null => {
   const head = headOf(lost.before), unused: string[] = [], added: string[] = []
   if (isBlank((copy === '' ? lost.before : head) + lost.after)) return { board: copy, unused }
-  // The first line after a hole can be the rest of a marker.
-  if (copy === '' || ![copy, head, lost.isAdded ? lost.after : lost.after.replace(/^[^\n]*?-->/, '')].every(isPlain)) return null
+  if (copy === '' || !lost.isAdded && !isBlank(lost.after.split('\n', 1)[0]!) || ![copy, head, lost.after].every(isPlain)) return null
   const lines = linesOf(copy), olds = piecesOf(lines), own = readOf(lost, head, olds)
   if (isBlank(own)) return { board: copy, unused }
   const ownLines = own.split(/\r?\n/), mine = piecesOf(ownLines), here = new Set(ownLines.map(trimmed))
