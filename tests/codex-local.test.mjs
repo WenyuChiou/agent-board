@@ -22117,3 +22117,38 @@ test('a refused step is quoted without the control characters in it', () => fixt
   assert.match(refused.stderr, /^Cannot read the step .*Synthetic title.*word/)
   assert.doesNotMatch(refused.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/)
 }))
+
+test('an event that waited in the queue since before the crash starts no row on a board that holds nothing of its conversation', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo'), next = secondsApart(), event = eventLater(f, next), second = join(f.home, 'boards', 'second-board', 'progress.md')
+  const own = rollout(f, execSession, { originator: 'codex_exec', source: 'exec' })
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  f.save(second, '## Synthetic second board\n')
+  // The run's first event waits for the second board, whose file is busy; a later one reaches the first board.
+  const lock = `${second}.agent-board-lock`
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'synthetic', at: Date.now() }))
+  f.command(['--codex-event', ...next(), '--progress-file', second], { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1', cwd, transcript_path: null })
+  rmSync(lock, { force: true })
+  assert.equal(pendingFiles(f).length, 1)
+  assert.equal(event('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: own }).status, 0)
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  // Another conversation's event brings the queue in.
+  const other = f.command(['--codex-event', ...next(), '--progress-file', second], { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-person', cwd })
+  assert.equal(other.status, 0, other.stderr)
+  assert.equal(pendingFiles(f).length, 0)
+  assert.doesNotMatch(readFileSync(second, 'utf8'), new RegExp(`session=${createHash('sha256').update(`codex:${execSession}`).digest('hex').slice(0, 8)}`))
+}))
+
+test('a conversation that goes on with another board takes its task there, with a whole record and with a rebuilt one', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  for (const isBroken of [false, true]) {
+    const id = `synthetic-two-boards-${isBroken}`, next = secondsApart(), second = join(f.home, 'boards', `second-${isBroken}`, 'progress.md')
+    f.save(second, '## Synthetic second board\n')
+    const status = (state, ...more) => f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next(), ...more], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' })
+    assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...next()], { title: 'Synthetic task', state: 'waiting', steps: ['- [?] Which folder?'] }).status, 0)
+    if (isBroken) breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+    assert.equal(status('working').status, 0)
+    assert.equal(status('waiting', '--progress-file', second).status, 0)
+    assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[\?\] Which folder\?/, String(isBroken))
+  }
+}))

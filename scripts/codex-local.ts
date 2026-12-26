@@ -1512,6 +1512,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // A marked report over a day old by a clock read after the record is refused too, as the hook refuses an older line.
       // So is one that is not newer than a record that was lost, when this board has no block that tells more.
       if (isMarkedReport && entry === current && (Date.now() - sourceAt > MARK_MAX_AGE || original === null && sourceAt <= rebuiltAt)) throw new Error('MARK_TOO_OLD')
+      // An event from before the crash that waited in the queue starts no new row either: nothing here says what came after it.
+      if (isLost && original === null && mode !== '--codex-report' && sourceAt <= rebuiltAt) throw new SyntaxError('unreadable session record')
       // Direct events can arrive out of order too, before they ever enter the pending queue.
       if (mode !== '--codex-report' && original !== null && sourceAt < (original.appliedAt ?? Date.parse(original.updated))) {
         const signal = cleanSignal(run)
@@ -1614,7 +1616,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const priorActivity = previous?.activity ?? []
         // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none. A block does not say which of
         // the two its run was, so a rebuilt record never guesses one, also not at a later event.
-        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || original?.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || isLost || original?.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
         const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(isLost || original?.rebuiltFor !== undefined ? { rebuiltFor: board } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
