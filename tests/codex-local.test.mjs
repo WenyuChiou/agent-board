@@ -23269,6 +23269,27 @@ test('a blank skill with a blank .new copy next to it stays, and setup names the
   assert.deepEqual(JSON.parse(applied.stdout).conflicts, [beside], applied.stdout)
 }))
 
+test('a blank board script with a .new file next to it keeps the blank worker too, and the skill gets its .new copy (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs'), skill = readFileSync(f.skill, 'utf8')
+  f.save(`${f.script}.new`, 'Synthetic file\n')
+  zeroed(f, f.script, worker, f.skill)
+  const applied = f.install('--agent', 'codex', '--apply'), plan = JSON.parse(applied.stdout)
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual([plan.keptCode, plan.keptHeld ?? []], [[f.script, worker], []])
+  assert.equal(readFileSync(`${f.skill}.new`, 'utf8'), skill)
+}))
+
+test('a folder at the .new path of a blank plugin does not stop setup (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const plugin = Object.keys(recordOf(f, 'opencode').files).find(file => /plugins?[\\/]/.test(file))
+  mkdirSync(`${plugin}.new`)
+  zeroed(f, plugin)
+  const applied = f.install('--agent', 'opencode', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual(JSON.parse(applied.stdout).keptCode, [plugin])
+}))
+
 test('a setup that a page still runs does not write a blank board script as a new one (#2771)', () => fixture(f => {
   assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
   const running = join(f.home, 'running.mjs'), start = join(f.home, 'start.mjs')

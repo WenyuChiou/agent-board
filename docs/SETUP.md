@@ -70,9 +70,9 @@ needs is missing.
 
 A hard stop of the computer can leave a file full of zero bytes. When that happens to the
 board script, the hook worker, the skill or a plugin that setup installed, run setup again:
-it writes the file anew. Beside an edit of yours it does not: while a board script or hook
-worker you edited stays, or a `<file>.new` copy lies next to the file, setup treats the
-blank file as an edited one.
+it writes the file anew. It leaves the blank file, as it does an edited one, when anything lies
+at `<file>.new` next to it, and while the board script or the hook worker stays because you
+edited it or because of such a `.new`.
 
 When several selected agents share files, apply also counts the files an earlier agent
 already updated as already current. The next steps name each host's actual action:

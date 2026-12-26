@@ -293,6 +293,10 @@ const readBytes = (file: string): Buffer | null => {
   }
 }
 const readLocal = (file: string): string | null => readBytes(file)?.toString('utf8') ?? null
+// Whether anything is at a path: a file, a folder or a link, also one that leads nowhere. It reads no bytes.
+const isTaken = (file: string): boolean => {
+  try { lstatSync(file); return true } catch (error) { return (error as { code?: string }).code !== 'ENOENT' }
+}
 // What setup saw at a path when it planned (#1488): the kind of the path itself (lstat follows no link), a link's
 // target, and the bytes read through it. Decoded text is not enough to compare later: bytes that decode alike
 // (EF BF BD and FF) would pass, and a dangling link would read as a missing file. lstat sees the last part of the
@@ -2435,13 +2439,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   // A file that is not valid UTF-8 is never setup's, even when its decoded text reads as a released board or skill (#1607).
   // One that a record names and that holds only zeros was lost in a hard stop of the computer, and nobody edited it to that:
-  // setup writes it again (#2771). It is treated as an edit, as before, where the person had one: beside a board script or
-  // hook worker of theirs, and with a .new copy next to it. So it is when this setup's own source is a blank board script (a
-  // page that still runs sets up from the script on the disk).
-  const isLost = (file: string, existing: string): boolean => !remove && isZeros(existing) && records.some(record => Object.hasOwn(record, file))
-    && !files[script]?.includes('\0') && initial(`${file}.new`) === null && before.get(`${file}.new`)?.kind === 'none'
-    && ![script, worker].some(one => one !== file && !isZeros(initial(one) ?? '') && isKeptRunner(one))
-  const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isLost(file, existing) || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
+  // setup writes it again (#2771). With anything at its .new path it is treated as an edit, as before, and so is every blank
+  // file while the board script or the hook worker stays as it is. So it is too when this setup's own source is a blank board
+  // script (a page that still runs sets up from the script on the disk).
+  const isBlank = (file: string): boolean => isZeros(initial(file) ?? '') && records.some(record => Object.hasOwn(record, file)) && !isTaken(`${file}.new`)
+  const isLost = (file: string): boolean => !remove && !files[script]?.includes('\0') && isBlank(file) && [script, worker].every(one => isBlank(one) || !isKeptRunner(one))
+  const isOwnedFile = (file: string, existing: string): boolean => !isUnreadable(file) && (ownHash(file, existing) === manifest.files[file] || isLost(file) || !remove && (otherManifests.some(one => object(one.files ?? {})[file] === ownHash(file, existing)) || (file === script && isReleasedBoard(existing)) || (file === skill || file === antigravitySkill) && legacySkills.includes(existing)))
   // Text a host only reads can take a new version beside it. Everything else is code a host loads or a manifest it trusts.
   const isTextFile = (file: string): boolean => /\.(?:toml|md)$/.test(file)
   const isKeptRunner = (file: string): boolean => {
