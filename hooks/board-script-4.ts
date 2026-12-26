@@ -3556,7 +3556,7 @@ export const LINES = [
 "    const authNow = clockNow();",
 "    const headerToken = isPage ? \"\" : text3(req.headers[\"x-board-token\"]);",
 "    const pageSession = !isLan && !isPage ? livePageSession(headerToken, authNow) : \"\";",
-"    const isClientToken = side === null && !isPage && pageSession === \"\" && isSame(headerToken, token);",
+"    const isClientToken = side === null && !isPage && pageSession === \"\" && isSame2(headerToken, token);",
 "    const problem = requestProblem({",
 "      method: req.method ?? \"\",",
 "      host: req.headers.host ?? \"\",",
