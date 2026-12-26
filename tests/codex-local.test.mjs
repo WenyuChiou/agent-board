@@ -22276,6 +22276,28 @@ test('a question that an idle status repeats keeps its line for the question aft
   assert.equal(needsYou(f).includes('Which folder should I use?'), true, taskLines(f).join('\n'))
 }))
 
+test('a busy status that comes after the idle one leaves a repeated question open (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const statusOf = id => (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  const report = id => assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  // Nobody typed an answer in either session: the busy status's own lookup only took longer than the idle one's.
+  const first = statusOf('asked-opencode-session-3')
+  first('working', { prompt_submitted: true })
+  report('asked-opencode-session-3')
+  first('waiting', { last_assistant_message: REPORTED })
+  first('working', {})
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  // The same after an earlier question that a typed message has answered.
+  const second = statusOf('asked-opencode-session-4')
+  second('working', { prompt_submitted: true })
+  second('waiting', { last_assistant_message: 'Which branch should I use?' })
+  second('working', { prompt_submitted: true })
+  report('asked-opencode-session-4')
+  second('waiting', { last_assistant_message: REPORTED })
+  second('working', {})
+  assert.deepEqual(openQuestions(f), [REPORTED, REPORTED])
+}))
+
 test('a turn end whose reply the board did not read proves no answer (#2680)', () => fixture(f => {
   const agents = {
     gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],
