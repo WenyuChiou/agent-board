@@ -4276,10 +4276,12 @@ const PAGE_SCRIPT = String.raw`
     if (sameName(stepRaw, title)) { step = ''; stepRaw = ''; }
     var isAnsweredWaiting = row.status === w('answeredWaiting');
     var isAnswered = isAnsweredWaiting || row.status === w('answeredWorking');
-    // The section already says whether the step is the last finished one or where the work stopped.
-    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped');
-    var rawDetail = section === 'others' && !isAnswered ? lastFinishedRaw : isStepShown ? stepRaw : '';
-    var detail = section === 'others' && !isAnswered ? lastFinished : isStepShown ? step : '';
+    // The section already says whether the step is the last finished one or where the work stopped. A task of the person's own
+    // says To do before its step, so there it is the next one: a finished step after To do read as still to do.
+    var isLastShown = !isAnswered && section === 'others' && !row.isOwn;
+    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped' || section === 'others' && row.isOwn);
+    var rawDetail = isLastShown ? lastFinishedRaw : isStepShown ? stepRaw : '';
+    var detail = isLastShown ? lastFinished : isStepShown ? step : '';
     // The same guard the terminal uses: a row the collapse already reads as
     // ended keeps today's stopped wording, not the grey unsure label.
     var isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended';
