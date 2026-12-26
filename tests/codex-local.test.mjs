@@ -14470,7 +14470,7 @@ test('L5 locked file: the hook retries, exits 0, and the Stop event lands on the
   assert.ok(Number.isFinite(entry.at))
   assert.ok(files[0].startsWith(`${String(entry.at).padStart(15, '0')}-`))
   assert.equal(entry.progress, f.progress)
-  assert.deepEqual(entry.payload, { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1', has_response: true })
+  assert.deepEqual(entry.payload, { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1', has_response: true, asks_nothing: true })
   unlinkSync(locked.marker)
   const nextSession = 'test-codex-session-456'
   const next = f.event('UserPromptSubmit', 'turn-2', { session_id: nextSession })
