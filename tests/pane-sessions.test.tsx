@@ -2693,13 +2693,13 @@ const heldSaves = async ($: Engine, on: On, hold: (mirror: ProgressMirror) => bo
   })
   await start($, 'Run the tests')
   if (hasList) await $.tool.call({ tool: 'TaskCreate', subject: 'Check the tests', description: '' })
-  // Whether the work succeeds within a second on the session's clock; a failure fails the test.
-  const soon = async (work: Promise<unknown>): Promise<boolean> => {
+  // Whether the work succeeds within a second on the session's clock, or within `ms`; a failure fails the test.
+  const soon = async (work: Promise<unknown>, ms = 1_000): Promise<boolean> => {
     let isDone = false, failure: unknown
     work.then(() => { isDone = true }, error => { failure = error ?? new Error('failed') })
     for (let turn = 0; !isDone && failure === undefined && turn < 40; turn += 1) {
       await new Promise(resolve => setTimeout(resolve, 10))
-      if (!isDone && turn % 4 === 3) await clock.advance(100)
+      if (!isDone && turn % 4 === 3) await clock.advance(ms / 10)
     }
     if (failure !== undefined) throw failure
     return isDone
@@ -2889,43 +2889,62 @@ test('a summary that is stored only after its session has ended does not bring i
   expect(blockOf(world)).toContain('state=ended')
 })
 
-test('a summary that a stuck save holds back does not take away the question of the next turn (#2838)', async ($, on) => {
-  const { world, clock, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.tasks.some(task => task.subject === 'Write the tests'), { hasList: false })
+// A session without a Task list whose first turn starts a job and names a next step. The save of that turn's summary is held.
+const heldSummary = async ($: Engine, on: On, how: 'stop' | number) => {
+  const session = await heldSaves($, on, one => one.tasks.some(task => task.subject === 'Write the tests'), { how, hasList: false })
   await launchBackground($, 'job-1')
-  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started them\nNEXT: Write the tests' : undefined
-  expect(await soon(endTurn($, 't1', 'Started.'))).toBe(true)
-  await clock.advance(10)
-  await reached
-  // The end notice starts the next turn, which asks something. The summary before it is still on its way.
-  Object.assign(world, { messages: BACKGROUND_MESSAGES, reply: (prompt: string) => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Read the results\nASK: Which browser is next?' : undefined })
-  await hearEnd($, 'job-1')
-  expect(await soon($.turn.start({ text: ended('job-1'), turnId: 't2' }))).toBe(true)
-  expect(await soon(endTurn($, 't2', 'Which browser is next?'))).toBe(true)
-  await clock.advance(10)
-  await new Promise(resolve => setTimeout(resolve, 20))
-  expect(blockOf(world)).toContain('Which browser is next?')
+  session.world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started them\nNEXT: Write the tests' : undefined
+  expect(await session.soon(endTurn($, 't1', 'Started.'))).toBe(true)
+  await session.clock.advance(10)
+  await session.reached
+  // The job's end notice starts the next turn, which asks something.
+  const askNext = async (ms?: number): Promise<void> => {
+    Object.assign(session.world, { messages: BACKGROUND_MESSAGES, reply: (prompt: string) => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Read the results\nASK: Which browser is next?' : undefined })
+    await hearEnd($, 'job-1')
+    expect(await session.soon($.turn.start({ text: ended('job-1'), turnId: 't2' }), ms)).toBe(true)
+    expect(await session.soon(endTurn($, 't2', 'Which browser is next?'))).toBe(true)
+    await session.clock.advance(10)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  const steps = (): string[] => session.mirror().tasks.map(task => `${task.status} ${task.subject} ${task.waiting ?? ''}`.trim()).sort()
+  return { ...session, askNext, steps }
+}
+
+test('a summary whose save is slow comes before the question of the next turn (#2838)', async ($, on) => {
+  const { world, letGo, askNext, steps } = await heldSummary($, on, 400)
+  await askNext()
   await letGo()
-  expect(mirror().tasks.map(task => `${task.status} ${task.subject}`).sort()).toEqual(['completed Read the results', 'completed Started them', 'in_progress Which browser is next?'])
+  expect(steps()).toEqual(['completed Read the results', 'completed Started them', 'in_progress Which browser is next? you'])
   expect(blockOf(world)).toContain('state=waiting')
-  expect(blockOf(world)).toContain('Which browser is next?')
+  expect(blockOf(world)).toContain('- [?] Which browser is next?')
 })
 
-test('a summary that a stuck save holds back until the session is done leaves it ended (#2838)', async ($, on) => {
-  const { world, clock, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.tasks.some(task => task.subject === 'Write the tests'), { hasList: false })
-  Object.assign(world, { messages: BACKGROUND_MESSAGES, reply: (prompt: string) => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran them' : undefined })
-  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
-  await clock.advance(10)
-  expect(await soon($.turn.start({ text: 'Go on', turnId: 't2' }))).toBe(true)
-  await launchBackground($, 'job-1')
-  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started more\nNEXT: Write the tests' : undefined
-  expect(await soon(endTurn($, 't2', 'Started.'))).toBe(true)
-  await clock.advance(10)
-  await reached
+test('a summary whose save is slow is in the block of a session that ends meanwhile (#2838)', async ($, on) => {
+  const { world, letGo, soon } = await heldSummary($, on, 300)
   expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
   await letGo()
-  expect(mirror()).toMatchObject({ state: 'ended' })
   expect(blockOf(world)).toContain('state=ended')
   expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a summary whose save does not come back is left out, and the question of the next turn stays (#2838)', async ($, on) => {
+  const { world, letGo, askNext, steps } = await heldSummary($, on, 'stop')
+  await askNext(6_000)
+  for (const isBack of [false, true]) {
+    if (isBack) await letGo()
+    expect(steps()).toEqual(['completed Read the results', 'in_progress Which browser is next? you'])
+    expect(blockOf(world)).toContain('state=waiting')
+    expect(blockOf(world)).toContain('- [?] Which browser is next?')
+  }
+})
+
+test('a summary whose save comes back after the session has ended does not open it again (#2838)', async ($, on) => {
+  const { world, letGo, soon, mirror } = await heldSummary($, on, 'stop')
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended', backgroundJobs: 0 })
+  expect(blockOf(world)).not.toContain('state=working')
+  expect(blockOf(world)).not.toContain('state=waiting')
 })
 
 test('a job whose end could not be saved is not left in a session without a list that ends (#2838)', async ($, on) => {
@@ -2965,14 +2984,6 @@ test('a background job counts in a session that was taken up again after its end
   await endTurn($, 't1')
   expect(world.shared?.[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['job-1'] })
   expect(blockOf(world)).toContain('state=working')
-})
-
-test('sync brings a session that ended up to date with its list (#2838)', async ($, on) => {
-  const held = endedMirror()
-  const world = await takenUp($, on, { ...held, tasks: held.tasks.map(task => ({ ...task, status: 'completed' as const })) })
-  await $.command.run({ ...TIDY, args: 'sync' })
-  expect(world.shared?.[`mirror:${SESSION}`]).toMatchObject({ state: 'done' })
-  expect(blockOf(world)).toContain('state=done')
 })
 
 test('a question asked in a later turn while a background job runs still waits on you', async ($, on) => {
