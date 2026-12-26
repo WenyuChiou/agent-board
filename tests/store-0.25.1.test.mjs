@@ -106,7 +106,7 @@ test('0.25.1 reads the message store after a board answer on every route line ma
   assert.deepEqual(parseMessageStore(text, now).messages.map(one => one.line), sendable)
 })
 
-test('0.25.1 reads a stored answer that names its question, and hands it over as before (#2792)', () => {
+test('0.25.1 reads a store whose answer names its question, and keeps its text (#2792)', () => {
   const { text } = sentStore({ answers: 'synthetic-question', question: 'Ship on Friday?' })
   assert.ok(JSON.parse(text).messages.every(one => one.question === 'Ship on Friday?'), 'main stores the question')
   assert.deepEqual(parseMessageStore0251(text, now).messages.map(one => one.text), sendable.map((_line, i) => `Synthetic answer ${i}`))
