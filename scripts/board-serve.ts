@@ -1243,7 +1243,7 @@ export const startServer = (o: ServeOptions): void => {
     if (problem !== null) return json(res, problem, {})
     if (req.method === 'POST' && url.pathname === '/api/moved-to' && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
     // A press, a send, a message or a tidy can change the board: an open board request looks again once it is answered.
-    // A connector's poll comes every 2 s per connector; only one that hands out a message, or changes its hold reason, wakes it (replyMessage).
+    // A connector's poll comes every 2 s per connector; only one that hands out a message, puts one back or changes its hold reason wakes it (replyMessage).
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
     const replyMessage = (action: string, payload: Record<string, unknown>): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
@@ -1260,7 +1260,8 @@ export const startServer = (o: ServeOptions): void => {
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
         const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined, isStopping)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
-        if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
+        const polled = result as { messages?: unknown[]; putBack?: boolean }
+        if (action === 'poll' && ((polled.messages?.length ?? 0) > 0 || polled.putBack === true || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {

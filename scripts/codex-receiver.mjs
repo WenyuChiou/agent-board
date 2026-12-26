@@ -1272,8 +1272,8 @@ export const startCodexReceiver = ({
           // turn still goes back before it runs out (#1625; the owner's choice, 2026-11-16, over "receipts are never retried": the store
           // saved nothing, so the give-back is asked for the first time again, not a second time). A give-back whose answer is not
           // known (none came, or any other error answer) may have put the message back in the queue, so this delivery ends with no
-          // turn/start and never asks again: the board hands the message out again if it took the give-back, and expires the claim if
-          // it did not.
+          // turn/start and never asks again: the board hands the message out again if it took the give-back. If it did not, the next
+          // poll puts back a claim nobody said starting for (#2751), and one already said starting for expires.
           let canGiveBack = typeof unsent === 'function', giveBackAt = 0, wasBusy = false
           const isShort = () => ackMs - (claimNow() - waitsSince) < (holdOf(thread) === null ? 0 : Math.max(unloadMs, (quiet.get(thread)?.delay ?? 0) + unloadMarginMs)) + 2 * tickMs
           // 'back': the board took it; 'held': the board saved nothing, so the claim is still this delivery's; 'unknown': either may be so.
@@ -1290,9 +1290,8 @@ export const startCodexReceiver = ({
           // Tells the board, right before turn/start, that this delivery is about to ask Codex for the message: until then a
           // connection that ends sends the claim back to the queue (#1507). 'said': the board took it; 'held': its store was busy
           // and saved nothing, so it is asked again after the next event, from inside the thread (below); 'end': any other answer,
-          // or none. The board may have taken it or not, so, as for a give-back whose answer is not known, this delivery ends with
-          // no turn/start and asks nothing again: a claim the board did not mark goes back when the connection ends, and one it
-          // marked expires.
+          // or none. The board may have taken it or not, so this delivery ends with no turn/start, and gives the claim back once:
+          // that takes back one the board marked, and the next poll puts back one it did not (#2751).
           let wasStartBusy = false
           const sayStarting = async () => {
             try { await starting(); return 'said' } catch (error) {
@@ -1322,8 +1321,7 @@ export const startCodexReceiver = ({
             return isKept
           }
           // The board's answer to `starting` holds for the whole claim: once it took the receipt, a busy read and a new join lead to
-          // a fresh idle read and turn/start, with no second `starting`, whose answer, if lost, would end a claim the board has
-          // already marked.
+          // a fresh idle read and turn/start, with no second `starting`, whose answer, if lost, would end this delivery for nothing.
           let said = null, startingSince = 0, ids = null, settledAck = null, acking = null, finishAck = null
           try {
           try {
@@ -1408,7 +1406,8 @@ export const startCodexReceiver = ({
                 if (status !== 'idle' || !isIdle() || isDone() || said === 'said') break
                 if (startingSince === 0) startingSince = Date.now()
                 said = await sayStarting()
-                if (said === 'end') return undefined
+                // Nothing was asked of Codex, and nothing is after this (#2751).
+                if (said === 'end') { await unsent().catch(onError); return undefined }
                 if (said === 'held') {
                   if (isDone() || isShort()) break
                   await nextEvent()
