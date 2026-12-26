@@ -22935,7 +22935,8 @@ test('an older block on one board does not come back over a newer report that an
     report('working', '- [x] Blue folder selected')
     status('waiting', '--progress-file', second)
     assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[x\] Blue folder selected\n/, String(isBroken))
-    assert.doesNotMatch(readFileSync(second, 'utf8'), /Which folder/, String(isBroken))
+    // The answered question may stay as a done line, never as an open one (#2680).
+    assert.doesNotMatch(readFileSync(second, 'utf8'), /- \[[^x]\] Which folder/, String(isBroken))
   }
 }))
 
@@ -23089,3 +23090,53 @@ test('taking the block of a background run off a board that a crash damaged keep
     assert.doesNotMatch(f.command(['--print', '--all']).stdout, /Synthetic scripted work/)
   })
 })
+
+// The block keeps the lines of a conversation, but not which of them the board itself holds. A record that a crash took is read
+// back from it (#2771), and must not close or lose a question for want of that (#2680).
+const recordFileOf = (f, agent, id) => join(f.root, 'sessions', `${createHash('sha256').update(`${agent}:${id}`).digest('hex')}.json`)
+const zeroRecord = (f, agent = 'codex', id = session) => breakRecord(recordFileOf(f, agent, id), bytes => Buffer.alloc(bytes.length))
+
+test('a repeated question whose record a crash took is not closed by a busy status, nor the other one by its answer (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-crash-1', next = secondsApart(), other = 'Who writes the release note?'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state, ...next()], { session_id: id, ...payload }).status, 0)
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'Which branch should I use?' })
+  status('working', { prompt_submitted: true })
+  assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id, ...next()], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`, `- [?] ${other}`] }).status, 0)
+  status('waiting', { last_assistant_message: REPORTED })
+  zeroRecord(f, 'opencode', id)
+  status('working', {})
+  const lines = () => taskLines(f).filter(one => one.includes(REPORTED) || one.includes(other))
+  assert.deepEqual(lines(), [`- [?] ${REPORTED}`, `- [?] ${other}`])
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'The guide is updated.' })
+  assert.deepEqual(lines(), [`- [x] ${REPORTED}`, `- [?] ${other}`])
+}))
+
+test('a turn that ends on a new question shows it when a crash took the record of a long list with an answered one (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 40 }, (_, i) => `- [~] Part ${i + 1}`)
+  const next = secondsApart(), event = eventLater(f, next)
+  const sent = (name, turn, extra) => { const ran = event(name, turn, extra); assert.equal(ran.status, 0, ran.stderr) }
+  const report = steps => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps }).status, 0)
+  assert.equal(f.install('--apply').status, 0)
+  for (const [round, count] of [[1, 39], [2, 40]]) {
+    sent('UserPromptSubmit', `ask-${round}`)
+    report(['- [x] Read the log', `- [?] ${REPORTED}`])
+    sent('Stop', `ask-${round}`, { last_assistant_message: 'I need your answer.' })
+    sent('UserPromptSubmit', `answer-${round}`, { prompt: 'SYNTHETIC-ANSWER' })
+    report(parts.slice(0, count))
+    // The second round also has the closing question of the first one, answered.
+    const held = [...(round === 1 ? [] : ['- [x] Which folder should I use?']), `- [x] ${REPORTED}`]
+    assert.deepEqual(taskLines(f).slice(count), held)
+    zeroRecord(f)
+    sent('UserPromptSubmit', `next-${round}`, { prompt: 'Go on' })
+    assert.deepEqual(taskLines(f).slice(count), held)
+    if (count === 40) continue
+    sent('Stop', `next-${round}`, { last_assistant_message: 'Which folder should I use?' })
+    assert.deepEqual(needsYou(f), ['Which folder should I use?'])
+    sent('UserPromptSubmit', `after-${round}`, { prompt: 'SYNTHETIC-ANSWER' })
+    sent('Stop', `after-${round}`, { last_assistant_message: 'The guide is updated.' })
+    assert.deepEqual(needsYou(f), [])
+  }
+}))
