@@ -8078,6 +8078,20 @@ test('a Hermes skill that is itself a link to the shared one goes with Hermes, a
   assert.equal(existsSync(f.skill), true)
 }))
 
+test('a shared skill that is itself a link leaves nothing behind once each AI is removed, also with linked skills folders (#2849)', t => fixture(f => {
+  linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex', 'antigravity']) assert.equal(f.install('--agent', agent, '--lang', 'en', '--apply').status, 0)
+  const target = join(f.home, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')
+  assert.equal(readFileSync(target, 'utf8'), readFileSync(f.skill, 'utf8'))
+  rmSync(f.skill)
+  try { symlinkSync(target, f.skill, 'file') } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) { t.skip('this account cannot make file links'); return }
+    throw error
+  }
+  for (const agent of ['hermes', 'antigravity', 'codex']) assert.equal(f.install('--remove', '--agent', agent, '--apply').status, 0)
+  for (const file of [f.skill, target]) assert.throws(() => lstatSync(file), { code: 'ENOENT' })
+}))
+
 test('a linked skill that only the removed AI has in its record as it is now goes with that AI (#2849)', () => fixture(f => {
   const skills = join(f.home, '.gemini', 'config', 'skills')
   mkdirSync(skills, { recursive: true })

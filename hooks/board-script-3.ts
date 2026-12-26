@@ -2469,7 +2469,7 @@ export const LINES = [
 "    const existing = initial(file);",
 "    const shared = file === script || file === worker || file === skill;",
 "    if (remove) {",
-"      const entry = existing === null ? null : entryReal(file);",
+"      const entry = before.get(file)?.kind === \"file\" ? entryReal(file) : null;",
 "      const usedBy = otherAgents.filter((one, index) => !removingAgents.includes(one) && otherManifests[index]?.files !== undefined && (shared || entry !== null && Object.entries(object2(otherManifests[index].files)).some(([name, value]) => entryReal(name) === entry && value === ownHash(file, existing))));",
 "      if (usedBy.length) {",
 "        keptShared.push({ file, usedBy });",
