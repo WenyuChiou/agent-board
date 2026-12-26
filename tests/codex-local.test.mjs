@@ -22152,3 +22152,42 @@ test('a conversation that goes on with another board takes its task there, with 
     assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[\?\] Which folder\?/, String(isBroken))
   }
 }))
+
+test('an older block on one board does not come back over a newer report that another board got after a record was rebuilt', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  for (const isBroken of [false, true]) {
+    const id = `synthetic-report-elsewhere-${isBroken}`, next = secondsApart(), second = join(f.home, 'boards', `report-${isBroken}`, 'progress.md')
+    f.save(second, '## Synthetic second board\n')
+    const send = (kind, payload, more) => {
+      const sent = f.command([...kind, '--agent', 'grok', ...next(), ...more], payload)
+      assert.equal(sent.status, 0, sent.stderr)
+    }
+    const report = (state, step, ...more) => send(['--codex-report', '--session', id], { title: 'Synthetic task', state, steps: [step] }, more)
+    const status = (state, ...more) => send(['--agent-status', '--state', state], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' }, more)
+    report('waiting', '- [?] Which folder?', '--progress-file', second)
+    if (isBroken) breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+    status('working', '--progress-file', second)
+    report('working', '- [x] Blue folder selected')
+    status('waiting', '--progress-file', second)
+    assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[x\] Blue folder selected\n/, String(isBroken))
+    assert.doesNotMatch(readFileSync(second, 'utf8'), /Which folder/, String(isBroken))
+  }
+}))
+
+test('a record rebuilt from the older of two boards takes the newer one from the other board, and keeps it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'synthetic-older-board', next = secondsApart(), second = join(f.home, 'boards', 'newer', 'progress.md')
+  f.save(second, '## Synthetic second board\n')
+  const report = (step, ...more) => assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...next(), ...more], { title: 'Synthetic task', state: 'working', steps: [step] }).status, 0)
+  const status = (state, ...more) => assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next(), ...more], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' }).status, 0)
+  report('- [~] Older step')
+  report('- [~] Newer step', '--progress-file', second)
+  breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+  status('working')
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[~\] Older step/)
+  status('working', '--progress-file', second)
+  assert.match(readFileSync(second, 'utf8'), /- \[~\] Newer step/)
+  status('waiting')
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[~\] Newer step/)
+  assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /Older step/)
+}))

@@ -1485,17 +1485,20 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const owner = hash(`${agent}:${session}`)
       const recordFile = join(root, 'sessions', `${owner}.json`)
       const saved = readLocal(recordFile)
-      type Saved = CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown; rebuiltFor?: string }
+      type Saved = CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown; rebuiltFor?: string[]; rebuiltFrom?: number }
       const kept: Saved | null = saved === null ? null : recordOf(saved), board = hash(progress)
-      // A record that was rebuilt knows the block of one board only: for another one, that board's own block tells more.
-      const read = kept?.rebuiltFor === undefined || kept.rebuiltFor === board ? kept : null
-      const isLost = saved !== null && read === null
-      const rebuilt = isLost ? reportFromBlock(readLocal(progress) ?? '', owner, agent, session) : null
+      const isLost = saved !== null && kept === null
+      // A rebuilt record knows the blocks of the boards it was rebuilt for. The first event for another board looks at the
+      // block there once, and takes it when it is newer than what the record was made from.
+      const isUnseen = kept?.rebuiltFor !== undefined && !kept.rebuiltFor.includes(board)
+      const block = isLost || isUnseen ? reportFromBlock(readLocal(progress) ?? '', owner, agent, session) : null
+      const rebuilt = block !== null && Date.parse(block.updated) > (kept?.rebuiltFrom ?? 0) ? block : null
+      const mark: Pick<Saved, 'rebuiltFor' | 'rebuiltFrom'> = !isLost && kept?.rebuiltFor === undefined ? {} : { rebuiltFor: [...new Set([...kept?.rebuiltFor ?? [], board])], rebuiltFrom: rebuilt === null ? kept?.rebuiltFrom ?? 0 : Date.parse(rebuilt.updated) }
       // The block says its time in whole seconds, and not what was last applied, here or on another board: what is not newer
       // than that second and than the last write of the record is an old event. A file time in the future tells nothing.
-      const writtenAt = isLost ? Math.ceil(kept?.appliedAt ?? statSync(recordFile).mtimeMs) : 0
+      const writtenAt = isLost || isUnseen ? Math.ceil(kept?.appliedAt ?? statSync(recordFile).mtimeMs) : 0
       const rebuiltAt = Math.max(rebuilt === null ? 0 : Math.floor(Date.parse(rebuilt.updated) / 1000) * 1000 + 1000, writtenAt <= observedAt ? writtenAt : 0)
-      const original: Saved | null = rebuilt === null ? kept : { ...rebuilt, rebuiltFor: board, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
+      const original: Saved | null = rebuilt === null ? kept : { ...rebuilt, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1616,10 +1619,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const priorActivity = previous?.activity ?? []
         // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none. A block does not say which of
         // the two its run was, so a rebuilt record never guesses one, also not at a later event.
-        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || isLost || original?.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || mark.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
-        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(isLost || original?.rebuiltFor !== undefined ? { rebuiltFor: board } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...mark, ...(mark.rebuiltFor !== undefined && mode === '--codex-report' ? { rebuiltFrom: sourceAt } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
         const { report, entries, cut } = limitReport(full)
         if (entry === current) {
           reportCut = cut
@@ -1687,7 +1690,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
         const namedHostOnly = named === null ? namedHost : null
         if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
-          if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
+          if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, ...mark, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
           return report
         }
         // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
