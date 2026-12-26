@@ -87,7 +87,7 @@ export type Message = {
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
   // The time this message has waited for the open Codex desktop app behind another one, taken over from that one when it was
-  // handed out after it (#2517). Only its own first `held` receipt makes it `heldSince`.
+  // handed out after it (#2517). Its own first `held` receipt makes it `heldSince`; anything else that puts it back drops it.
   waitSince?: number
   // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
@@ -288,8 +288,8 @@ export const isHeldTooLong = (one: Pick<Message, 'heldSince'>, now: number): boo
 // unsent (its limit, the person, or a conversation that moved on), the next one handed out takes its first refusal over, or the
 // time it was itself queued if that was later, and counts from there once Codex refuses it too (#2517). The time moves with the
 // hand-out and stays on no earlier message: when Codex runs the next one, the wait is over for all, whatever becomes of its
-// record. The app may have been closed in a pause of more than a few of the receiver's tries, which come every half minute:
-// then, or when the clock was set back, a message counts from its own refusal.
+// record. The app may have been closed in a pause of more than a few of the receiver's tries, which come every half minute, or
+// while the next one was given back without a refusal: then, or when the clock was set back, it counts from its own refusal.
 const HELD_PASS_MS = 5 * 60 * 1000
 const isSoonAfter = (before: number, now: number): boolean => now >= before && now - before <= HELD_PASS_MS
 const isLimitOver = (one: Message, now: number): boolean => one.status === 'queued' && isHeldTooLong(one, now)
@@ -298,7 +298,6 @@ const givenUpAt = (one: Message, now: number): number | undefined => one.heldSin
   : isLimitOver(one, now) || one.error === 'APP_STILL_OPEN' ? one.heldSince + OPEN_LIMIT_MS
   : one.status === 'rejected' && (one.error === 'DISMISSED' || one.error === MOVED_ON) || one.error === 'DISMISSED' && one.awaitsStart === true ? one.updated : undefined
 const takenWait = (state: MessageState, one: Message, now: number): number | undefined => {
-  if (one.waitSince !== undefined) return isSoonAfter(one.updated, now) ? one.waitSince : undefined
   const before = state.messages.filter(other => {
     const at = other.to === one.to ? givenUpAt(other, now) : undefined
     return at !== undefined && one.updated < at && isSoonAfter(at, now)
@@ -682,10 +681,9 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
       const holdUntil = isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}
       return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
-    const back = { ...rest, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now }
-    const { waitSince, ...held } = back
-    const heldSince = one.heldSince ?? (waitSince !== undefined && isSoonAfter(one.claimed, now) ? waitSince : now)
-    return { ...state, messages: state.messages.map(message => message !== one ? message : input.status === 'held' ? { ...held, heldSince } : back) }
+    const { waitSince, ...back } = rest
+    const heldSince = input.status === 'held' ? { heldSince: one.heldSince ?? (waitSince !== undefined && isSoonAfter(one.claimed, now) ? waitSince : now) } : {}
+    return { ...state, messages: state.messages.map(message => message === one ? { ...back, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now, ...heldSince } : message) }
   }
   if (!['uncertain', 'accepted', 'acknowledged', 'rejected'].includes(String(input.status))) throw new Error('INVALID_RECEIPT')
   const status = input.status as Message['status']
@@ -732,7 +730,7 @@ export const disconnectMessages = (state: MessageState, target: string, now: num
     if (keepQueued === 'lapsed' && one.status === 'queued') return one.lapsedAt === undefined ? { ...one, lapsedAt: now } : one
     // A claim its receiver never said `starting` for was never asked of the host: it ends as a queued message does (#1507).
     // One past the open limit is left to expire as before: its claim's time is up, whatever ended the connection.
-    const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
+    const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, waitSince: _waitSince, ...rest } = one
     const isUnstarted = awaitsStart === true && one.status === 'uncertain' && now - one.updated <= OPEN_LIMIT_MS
     if (keepQueued === true && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
     if (keepQueued === true && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
