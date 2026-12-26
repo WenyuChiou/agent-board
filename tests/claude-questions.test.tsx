@@ -383,11 +383,14 @@ test('AskUserQuestion writes its question once with the options on a native line
 })
 
 const approval = { tool: 'Bash', input: { command: 'synthetic' }, approver: 'person' } as never
+// The dialog of the call that a test names as the person's. A newer host also checks each call the test itself makes, with
+// nobody to ask, and an ask there would refuse the call (#1135).
+const asksPerson = (on: On): void => { on('tool.check', ($, e) => ({ decision: e.approver === 'person' ? 'ask' as const : 'allow' as const })) }
 
 test('a tool approval the person has waited on for 3 seconds shows a waiting step with a native line, and the tool finishing takes it back', async ($, on) => {
   const world: World = { ...worldOf(), hasTasks: true }
   const clock = engineBeneath(on, world)
-  on('tool.check', () => ({ decision: 'ask' as const }))
+  asksPerson(on)
   let release!: () => void
   const answered = new Promise<void>(resolve => { release = resolve })
   on('tool.call', { tool: 'Bash' }, async () => {
@@ -414,7 +417,7 @@ test('a tool approval the person has waited on for 3 seconds shows a waiting ste
 test('a tool approval that waits behind an open question goes up once that question is answered (#1106)', async ($, on) => {
   const world: World = { ...worldOf(), hasTasks: true }
   const clock = engineBeneath(on, world)
-  on('tool.check', () => ({ decision: 'ask' as const }))
+  asksPerson(on)
   let answer!: () => void
   const answered = new Promise<void>(resolve => { answer = resolve })
   let entered!: () => void
@@ -468,7 +471,7 @@ test('a tool approval that waits behind an open question goes up once that quest
 test('a tool approval answered within 3 seconds never reaches the board', async ($, on) => {
   const world: World = { ...worldOf(), hasTasks: true }
   const clock = engineBeneath(on, world)
-  on('tool.check', () => ({ decision: 'ask' as const }))
+  asksPerson(on)
   on('tool.call', { tool: 'Bash' }, () => ({ result: 'done' }))
   await start($, 'Update colors')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
@@ -481,7 +484,7 @@ test('a tool approval answered within 3 seconds never reaches the board', async 
 test('a tool approval in a subagent or for AskUserQuestion shows no approval step', async ($, on) => {
   const world: World = { ...worldOf(), hasTasks: true }
   const clock = engineBeneath(on, world)
-  on('tool.check', () => ({ decision: 'ask' as const }))
+  asksPerson(on)
   await start($, 'Update colors')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-sub', agentId: 'synthetic-agent' } as never)
@@ -494,7 +497,7 @@ for (const fault of ['capture', 'mirror'] as const) test(`a failed approval ${fa
   const world: World = { ...worldOf(), hasTasks: true }
   const clock = engineBeneath(on, world)
   on('tool.call', { tool: 'TodoWrite' }, () => ({ result: {} }))
-  on('tool.check', () => ({ decision: 'ask' as const }))
+  asksPerson(on)
   let release!: () => void
   const answered = new Promise<void>(resolve => { release = resolve })
   on('tool.call', { tool: 'Bash' }, async () => { await answered; return { result: 'done' } })
@@ -538,7 +541,7 @@ test('a delayed completion does not clear an approval opened during closure pers
   const world: World = { ...worldOf(), hasTasks: true }
   const clock = engineBeneath(on, world)
   on('tool.call', { tool: 'TodoWrite' }, () => ({ result: {} }))
-  on('tool.check', () => ({ decision: 'ask' as const }))
+  asksPerson(on)
   let releaseFirst!: () => void
   let releaseSecond!: () => void
   const firstAnswer = new Promise<void>(resolve => { releaseFirst = resolve })

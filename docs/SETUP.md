@@ -121,7 +121,7 @@ In a terminal, `remove` (`npx @wenyuchiou/agent-board remove`) says in two lines
 and its history stay, asks once (`Remove now? [y/N]`; Enter means no), and after a yes stops the board this data folder
 runs when the removal takes its script, removes the files, and says so in a line or two; `--verbose` lists each file
 first. The board is the one the install recorded, not one `CLAUDE_PROGRESS_FILE` names, and setup stops it with its own close request, the one `agent-board stop` sends; it runs no file from the data folder. If that board does not stop (it is sending a reply), or its address record cannot say which board runs (it does not read, is a link, or names another board while its process runs), nothing is removed, so its stop command still works: stop it, then remove again. A record whose process has ended counts as no board. The yes covers only the
-agents the question named. Without a terminal it previews, and `remove --apply` removes, as before.
+agents the question named. Without a terminal it previews, and `remove --apply` removes. It closes the recorded board's page first too, when it takes the board script. A page that is sending a reply, or that takes the request and does not end within five seconds, keeps every file in place, and the message names the stop command; a record that says nothing about a running page (it does not read, is a link, or names a process that has ended) holds nothing back there, and neither does another program at that address, the page of an installation in another data folder, or a page of 0.25.1 or older, which does not say which folder it runs from; those stay open.
 
 This direct path works only while its script is installed. If `remove --apply`
 removes it, use `npx @wenyuchiou/agent-board` instead: the package entry gives setup
@@ -206,7 +206,7 @@ trust. It can be used even when no further agent prompt is expected.
 
 For maintenance, the installed program retains the compatibility flags
 `--codex-doctor --agent <name>` and `--codex-remove --agent <name>`; removal previews
-before `--apply`. Both print plain lines; add `--json` for the full result. Close that board first. Progress/history/session records remain, and
+before `--apply`. Both print plain lines; add `--json` for the full result. The removal that takes the board script closes an open page first. Progress/history/session records remain, and
 shared files stay while another installed target needs them. Do not use the legacy
 Claude setup scripts as a prerequisite for this installer.
 

@@ -1,5 +1,5 @@
 import { expireMailboxes, heldWakes, MAILBOX_CAP, mailboxId, shownWake, type TurnsOfSession } from './hook-messages'
-import { FINISHED_KEEP_COUNT, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageId, messageText, OPEN_CAP, pruneMessages, ROUTE_LINES, shownMessage, STORED_LINE_OF, SURFACE_IDS, textHash } from './messaging'
+import { FINISHED_KEEP_COUNT, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, isQuestionWords, MAILBOX_REDELIVERIES, messageId, messageText, OPEN_CAP, pruneMessages, ROUTE_LINES, shownMessage, STORED_LINE_OF, SURFACE_IDS, textHash } from './messaging'
 import type { Connection, Message, MessageState, RouteLine } from './messaging'
 import { addressKey } from './receiver'
 import { sha256 } from './sha256'
@@ -41,7 +41,7 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
     if (one.framingNonce !== undefined && (typeof one.framingNonce !== 'string' || !/^[0-9a-f]{32}$/.test(one.framingNonce)) || one.awaitsAck !== undefined && typeof one.awaitsAck !== 'boolean') throw new Error('INVALID_MESSAGE_STORE')
     if (one.attempted !== undefined && !(Number.isFinite(one.attempted) && one.attempted > 0) || one.woke !== undefined && !(Number.isFinite(one.woke) && one.woke > 0) || one.wakeAfter !== undefined && !isWakeStop(one.wakeAfter)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.ref !== undefined && !isClaimRef(one.ref) || one.redelivered !== undefined && !(Number.isInteger(one.redelivered) && one.redelivered >= 1 && one.redelivered <= MAILBOX_REDELIVERIES)) throw new Error('INVALID_MESSAGE_STORE')
-    if (one.answers !== undefined && !isAnswersId(one.answers) || one.boundTurn !== undefined && !isHostTurn(one.boundTurn)) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.answers !== undefined && !isAnswersId(one.answers) || one.question !== undefined && !isQuestionWords(one.question) || one.boundTurn !== undefined && !isHostTurn(one.boundTurn)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.hasAccepted !== undefined && typeof one.hasAccepted !== 'boolean' || one.awaitsStart !== undefined && one.awaitsStart !== true) throw new Error('INVALID_MESSAGE_STORE')
     if (one.wordsUntil !== undefined && !(Number.isFinite(one.wordsUntil) && one.wordsUntil > 0)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.leftAt !== undefined && !Number.isFinite(one.leftAt) || one.lapsedAt !== undefined && !Number.isFinite(one.lapsedAt) || one.heldSince !== undefined && !Number.isFinite(one.heldSince) || one.holdUntil !== undefined && !(Number.isFinite(one.holdUntil) && one.holdUntil > 0)) throw new Error('INVALID_MESSAGE_STORE')

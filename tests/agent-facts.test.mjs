@@ -8,8 +8,9 @@ const loader = registerHooks({
     return nextResolve(specifier, context)
   },
 })
-const { agentFacts, factsLine } = await import('../hooks/agent-facts.ts')
-const { scanBlocks } = await import('../hooks/blocks.ts')
+const { agentFacts, factsLine, isMendedByMessage } = await import('../hooks/agent-facts.ts')
+const { confirmKey, confirmTask, scanBlocks } = await import('../hooks/blocks.ts')
+const { parseProgress } = await import('../hooks/parse.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { EN } = await import('../hooks/strings-en.ts')
@@ -62,6 +63,16 @@ test('only a failed save of a report, later than the newest block and recent, st
   assert.equal(facts({ log: failed(25 * 60) }).reports.kind, 'notYet', 'older than doctor calls recent')
 })
 
+test('a hook that cannot run its worker is told from a report that failed once: only the next report of the second is saved (#2685)', () => {
+  const lines = block('cursor', 30), broken = { kind: 'stopped', at: Date.parse(at(10)), isHookBroken: true }
+  for (const code of ['HOOK_WORKER_UNAVAILABLE', 'REPORTER_UPGRADE_REQUIRED']) assert.deepEqual(facts({ lines, log: failed(10, `cursor ${code}`) }).reports, broken, code)
+  // The newest failure tells: a later one of the other kind, in the log or the queue, had a hook that ran.
+  const log = `${failed(10, 'cursor HOOK_WORKER_UNAVAILABLE')}\n${failed(8)}`
+  assert.deepEqual(facts({ lines, log }).reports, { kind: 'stopped', at: Date.parse(at(8)) })
+  assert.deepEqual(facts({ lines, log: failed(10, 'cursor HOOK_WORKER_UNAVAILABLE'), queued: [{ agent: 'cursor', at: now - 5 * 60_000 }] }).reports, { kind: 'stopped', at: now - 5 * 60_000 })
+  assert.deepEqual([facts({ lines, log }).reports, broken, { kind: 'yes', at: now }, undefined].map(isMendedByMessage), [true, false, false, false])
+})
+
 test('an event still in the queue a minute later, after its last saved report, stops an AI; one that is out of it does not (#2684)', () => {
   const kind = (minutes, more = {}) => facts({ lines: block('cursor', 30), queued: [{ agent: 'cursor', at: now - minutes * 60_000 }], ...more }).reports.kind
   assert.deepEqual(facts({ lines: block('cursor', 30), queued: [{ agent: 'cursor', at: now - 10 * 60_000 }] }).reports, { kind: 'stopped', at: now - 10 * 60_000 })
@@ -90,6 +101,29 @@ test('a card with no readable time is no report (#2684)', () => {
   assert.equal(facts({ lines }).reports.kind, 'notYet')
   assert.equal(facts({ lines: block('cursor', 5).map(line => line.replace(/updated=\S+/, 'updated=soon')) }).reports.kind, 'notYet')
   assert.deepEqual(facts({ lines: [...lines, ...block('cursor', 7, 'b2c3d4e5')] }).reports, { kind: 'yes', at: Date.parse(at(7)) })
+})
+
+test('a person who presses Done on a stopped task is no report of its AI: the line keeps the time of the last one, and a report that was not saved is still named (#2685)', () => {
+  const text = ['# Progress', '', '## Synthetic', '', ...block('cursor', 90), ''].join('\n').replace('state=working', 'state=ended')
+  const task = parseProgress(text)[0].tasks[0]
+  const press = when => confirmTask(text, { project: 'Synthetic', title: task.title, line: task.line, session: task.auto.session, expected: confirmKey('Synthetic', task, 1) }, when, EN).text.split('\n')
+  const lines = press(now)
+  // The card's own time moves on: it says when the card last changed, and Finished and the archive count from it.
+  assert.deepEqual(scanBlocks(lines).map(one => [one.state, one.updated]), [['done', now]])
+  assert.deepEqual(facts({ lines }).reports, { kind: 'yes', at: Date.parse(at(90)) })
+  assert.deepEqual(facts({ lines, log: failed(30) }).reports, { kind: 'stopped', at: Date.parse(at(30)) })
+  // An agent that goes on by hand changes the state and the time and leaves the rest of the marker (AGENTS.md): its report counts.
+  for (const state of ['working', 'done']) {
+    const resumed = press(now - 30 * 60_000).map(line => line.replace('state=done', `state=${state}`).replace(/updated=\S+/, `updated=${at(5)}`))
+    assert.ok(resumed.some(line => line.includes('reported=')))
+    assert.deepEqual(facts({ lines: resumed, log: failed(20) }).reports, { kind: 'yes', at: Date.parse(at(5)) }, state)
+  }
+  // Not exactly two times, one that is no full timestamp, or one later than the press: the card's own time stands.
+  const end = `/${new Date(now).toISOString()}`
+  for (const wrong of ['soon', '1', at(90), `1${end}`, `soon${end}`, `${new Date(now + 60_000).toISOString()}${end}`, `${at(90)}${end}/extra`, `${at(90)}${end}${end}`]) assert.deepEqual(facts({ lines: lines.map(line => line.replace(/reported=\S+/, `reported=${wrong}`)) }).reports, { kind: 'yes', at: now }, wrong)
+  // A time written by hand in another form is no press of the board, though both places hold it.
+  const byHand = lines.map(line => line.replace(/updated=\S+/, 'updated=2026/12/22').replace(/reported=\S+/, `reported=${at(4 * 24 * 60)}/2026/12/22`))
+  assert.deepEqual(facts({ lines: byHand }).reports, { kind: 'yes', at: Date.parse('2026/12/22') })
 })
 
 test('an open connection reads right away, soon or once its app is quit, as its card does; else at the next turn where its mailbox waits for one; else while a session is open; else only by pasting (#2684)', () => {

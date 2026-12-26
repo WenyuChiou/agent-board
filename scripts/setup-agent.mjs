@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url'
 import { findProgram, permitStarts, selectCodex, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
 import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
-import { installCommand, installContext } from './setup-command.mjs'
+import { installCommand, installContext, stopCommand } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
 // A Codex named with --codex-bin is resolved once, here, before the question: the question shows this real file, and the
@@ -177,7 +177,7 @@ const summaries = [
     "updateHook": "{host}: the {event} hook runs another command.\n    Now: {before}\n    New: {after}",
     "updateLoaded": "Code your agents run changes: {files}",
     "updateUse": "New: {use} Off switch: {off}",
-    "updateUses": "New: {uses}",
+    "updateUses": "New: {uses} Off switch: Settings.",
     "updateDetails": "Details: {file}",
     "updateDetailsFailed": "Details could not be saved to {file}.",
     "updateKept": "Setup kept files you edited. Details: {file}",
@@ -192,6 +192,7 @@ const summaries = [
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
     "removeAsides": "Lock files that doctor moved aside stay too: {files}",
     "removeDoneAsides": "Removed from: {agents}. {progress}, its history and the lock files doctor moved aside ({files}) stay.",
+    "removeCloses": "If the board page is open, this removal closes it first.",
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
@@ -202,7 +203,7 @@ const summaries = [
     "updateLater": "Nothing changed. To update, run this in a terminal and answer y: {command}",
     "updatePlugin": "This board comes from the Claude Code plugin, so setup leaves it alone. Update the plugin with claude plugin update agent-board@agent-board, then start a new Claude Code session.",
     "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}",
-    "useVersionCheck": "Once a day, the board asks npm for the newest version number.",
+    "useVersionCheck": "The board checks npm daily for updates.",
     "useVersionCheckOff": "\"Check for new versions\" in the board's Settings."
   },
   {
@@ -294,7 +295,7 @@ const summaries = [
     "updateHook": "{host}：{event} hook 會改跑另一個命令。\n    現在：{before}\n    更新後：{after}",
     "updateLoaded": "agent 會執行的程式碼有變更：{files}",
     "updateUse": "新功能：{use}關閉方式：{off}",
-    "updateUses": "新功能：{uses}",
+    "updateUses": "新功能：{uses}可在設定關閉。",
     "updateDetails": "詳細資料：{file}",
     "updateDetailsFailed": "詳細資料無法存到 {file}。",
     "updateKept": "setup 保留了你改過的檔案。詳細資料：{file}",
@@ -309,6 +310,7 @@ const summaries = [
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
     "removeAsides": "doctor 移開的鎖檔也會保留：{files}",
     "removeDoneAsides": "已從這些 AI 移除：{agents}。{progress}、歷史紀錄與 doctor 移開的鎖檔（{files}）都保留。",
+    "removeCloses": "看板網頁若開著，這次移除會先關閉它。",
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -319,7 +321,7 @@ const summaries = [
     "updateLater": "沒有任何變更。要更新，請在終端機執行這個命令並回答 y：{command}",
     "updatePlugin": "這個看板來自 Claude Code 外掛，setup 不會動它。請用 claude plugin update agent-board@agent-board 更新外掛，再開一個新的 Claude Code 工作階段。",
     "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}",
-    "useVersionCheck": "看板每天向 npm 查一次最新的版本號。",
+    "useVersionCheck": "每天向 npm 查新版。",
     "useVersionCheckOff": "看板設定裡的「檢查新版本」。"
   },
   {
@@ -411,7 +413,7 @@ const summaries = [
     "updateHook": "{host}：{event} hook 会改为运行另一个命令。\n    现在：{before}\n    更新后：{after}",
     "updateLoaded": "agent 会运行的代码有变更：{files}",
     "updateUse": "新功能：{use}关闭方式：{off}",
-    "updateUses": "新功能：{uses}",
+    "updateUses": "新功能：{uses}可在设置里关闭。",
     "updateDetails": "详细信息：{file}",
     "updateDetailsFailed": "详细信息无法保存到 {file}。",
     "updateKept": "setup 保留了你改过的文件。详细信息：{file}",
@@ -426,6 +428,7 @@ const summaries = [
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
     "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeDoneAsides": "已从这些 AI 移除：{agents}。{progress}、历史记录与 doctor 移开的锁文件（{files}）都保留。",
+    "removeCloses": "看板网页若开着，这次移除会先关闭它。",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -436,7 +439,7 @@ const summaries = [
     "updateLater": "没有任何更改。要更新，请在终端运行这个命令并回答 y：{command}",
     "updatePlugin": "这个看板来自 Claude Code 插件，setup 不会动它。请用 claude plugin update agent-board@agent-board 更新插件，再开一个新的 Claude Code 会话。",
     "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}",
-    "useVersionCheck": "看板每天向 npm 查询一次最新的版本号。",
+    "useVersionCheck": "每天向 npm 查新版。",
     "useVersionCheckOff": "看板设置里的「检查新版本」。"
   }
 ]
@@ -761,14 +764,20 @@ const main = () => {
     available = selected.filter((agent, i) => !plans[i].conflicts.length)
   }
   if (selected.length && !available.length) process.exitCode = 1
-  const results = plans.map((plan, i) => {
-    if (!isShowingApplied || plan.conflicts.length) return plan
+  const results = [...plans]
+  const applyPlan = i => {
+    const plan = plans[i]
+    if (!isShowingApplied || plan.conflicts.length) return
     // An unchanged install still rewrites its manifest; keep a second run read-only.
-    if (!plan.changes.length) return { ...plan, applied: true }
-    const applied = run(selected[i], true)
+    if (!plan.changes.length) { results[i] = { ...plan, applied: true }; return }
+    results[i] = run(selected[i], true)
     if (isProgressing) say(words('applyAgentDone', { host: names[selected[i]] }))
-    return applied
-  })
+  }
+  // A removal that can close the board's page goes first: a page that stays stops it, and then no other agent has lost a file.
+  // One that keeps files other agents share can come to close it as well, when another remove has taken those agents since.
+  const isFirst = i => plans[i].closesPage === true || plans[i].keptShared?.length > 0
+  const order = plans.map((_, i) => i)
+  for (const i of [...order.filter(isFirst), ...order.filter(i => !isFirst(i))]) applyPlan(i)
   if (isJson && !isUpdate) {
     // Structured output carries the terms line too, whenever a plan writes the sidecar's files.
     process.stdout.write(`${JSON.stringify({ targets: selected, plans: results, applied: apply && available.length > 0, ...(!isRemove && hasSidecar(results) ? { sidecarNotice: words('sidecarTerms') } : {}) }, null, 2)}\n`)
@@ -924,6 +933,7 @@ const main = () => {
   // person does not run the trust command for nothing.
   for (const untrusted of trustAfterApply.values()) if (untrusted.length === 0) lines.push(words('codexTrustHeld'))
   lines.push(...versionAfterApply)
+  if (isRemove && !apply && results.some(plan => plan.closesPage && !plan.conflicts.length)) lines.push(words('removeCloses'))
   if (isRemove && results.length) {
     const progress = results[0]?.progress || join(data, 'progress.md')
     const progressDir = dirname(progress)
@@ -943,7 +953,9 @@ const main = () => {
       const name = basename(file)
       // A lock file that doctor --fix moved aside (<progress>.agent-board-lock.doctor-<time>.aside) is named too (#2311): remove
       // keeps it, since deleting a file its plan never listed is not its call, and naming it says what is left in the folder.
-      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || doctorAsides(progress).some(aside => basename(aside) === name)
+      // The board's own copy, and what was left of a damaged or cut-off board, hold the tasks too (#2771).
+      const beside = name.startsWith(`${basename(progress)}.`) ? name.slice(basename(progress).length) : ''
+      return name === basename(progress) || /^\.(?:last-good|torn-[0-9a-f]{16}(?:-\d+)?)$/.test(beside) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || doctorAsides(progress).some(aside => basename(aside) === name)
     })
     try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
     const keptFiles = keptDataFiles.filter(isKept)
@@ -1205,7 +1217,7 @@ const main = () => {
       // A board left running keeps its script, so the stop command named here can still run it.
       if (closing.error || (board !== 'none' && board !== 'stopped')) {
         process.exitCode = 1
-        process.stdout.write(`${words('removeStopFailed', { command: `${launcher} stop` })}\n`)
+        process.stdout.write(`${words('removeStopFailed', { command: stopCommand(launcher, first.data, boardProgress, quote) })}\n`)
         return
       }
     }

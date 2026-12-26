@@ -8,11 +8,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { installCommand, installContext } from './setup-command.mjs'
+import { installCommand, installContext, stopCommand } from './setup-command.mjs'
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, settleAnswered, typedAnswer, withoutAnswered, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, reportFromBlock, settleAnswered, typedAnswer, withoutAnswered, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -21,6 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
+import { isLastGoodDue, isZeros, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -207,6 +208,13 @@ const readMark = (line: string): { session: string; board: string; at: number; r
 // The plan a report applies. A mirrored plan keeps the block's own title, unless it is still the generic or fallback one
 // a lifecycle event wrote. A refused Antigravity report is checked with the same plan its replay applies (#1384).
 const isGenericTitleOf = (agent: string, title: string): boolean => Object.values(STRINGS).some(one => [one.codexTask, one.localAgentTask(agent)].includes(title) || title.startsWith(`${one.localAgentTask(agent)} · `))
+// null for a record that cannot be read, as a computer that stopped hard leaves one: full of zeros, cut off or empty.
+const recordOf = (saved: string): CodexReport & { appliedAt?: number } | null => {
+  try {
+    const record = JSON.parse(saved) as CodexReport | null
+    return typeof record?.session === 'string' ? record : null
+  } catch { return null }
+}
 const reportPlan = (payload: Json, previous: CodexReport | null, agent: string): Json => typeof payload.planTitle !== 'string' ? payload : {
   state: payload.state, steps: payload.steps,
   title: previous !== null && !isGenericTitleOf(agent, previous.title) && previous.titleSource !== 'fallback' ? previous.title : payload.planTitle,
@@ -423,13 +431,16 @@ const isYamlMapping = (text: string): boolean => {
 // and fails when the name is taken, and setup then stops as busy. Where a link is refused for any other reason, as on a
 // disk with no hard links, setup checks again before falling back to a rename. A file that lands between that check
 // and the rename can be written over, a stated limit.
-const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false): void => {
+// `isFlushed` is for progress.md and its journal, which nothing can make again: the text reaches the disk before it takes
+// the old file's place, so a hard stop of the computer leaves the old board or the new one, never a file of zeros (#2771).
+const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false, isFlushed = false): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
   let isOpen = true
   try {
     writeFileSync(fd, text)
+    if (isFlushed) fsyncSync(fd)
     closeSync(fd)
     isOpen = false
     let delay = 10, waited = 0, isFree = isFresh
@@ -549,6 +560,8 @@ export type LocalPlan = {
   // Shared files this removal leaves alone, and the other agents still using each one.
   // Only set on a removal preview/apply while another agent's install record remains.
   keptShared?: { file: string; usedBy: string[] }[]
+  // This removal takes the board script, so its apply closes the board's page first.
+  closesPage?: true
   // An old /board command file the person edited: setup leaves it and names it here (#868).
   keptEdited?: string[]
   // Generated files the person edited, which setup never overwrites (#1302). Text a host only reads gets the new
@@ -657,6 +670,7 @@ export const codexRemoveOutput = (result: LocalPlan, s: Strings, command: string
   for (const kept of result.keptShared ?? []) lines.push(words.keptShared(kept.file, kept.usedBy.map(one => s.agentNames[one] ?? one).join(s.listSep)))
   for (const file of result.alreadyGone) lines.push(s.setupAlreadyGone(file))
   for (const file of result.conflicts) lines.push(words.conflict(file))
+  if (result.closesPage && !result.applied && !result.conflicts.length) lines.push(words.closesPage)
   lines.push(words.kept(result.progress))
   lines.push(result.conflicts.length ? words.review(command)
     : isRemoved ? words.restart(host)
@@ -692,7 +706,7 @@ export const homeShown = (folder: string, home: string = resolve(homedir())): st
 
 // What a person reads when a setup mode fails (#465): one sentence with its next step, never the code name, a stack or a path.
 export const setupFailure = (error: unknown, agent: string, s: Strings): { code: string; message: string; reason?: string } => {
-  const detail = error as { code?: unknown; message?: unknown; record?: unknown; folder?: unknown } | null | undefined
+  const detail = error as { code?: unknown; message?: unknown; record?: unknown; folder?: unknown; command?: unknown } | null | undefined
   const isCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value)
   const code = isCode(detail?.code) ? detail.code : isCode(detail?.message) ? detail.message : 'UNKNOWN'
   const unknown = s.setupAgentUnknown.toLowerCase()
@@ -706,6 +720,7 @@ export const setupFailure = (error: unknown, agent: string, s: Strings): { code:
     : code === 'INSTALL_RECORD_IS_FOLDER' ? s.setupErrorRecordFolder(record, folder)
     : code === 'INVALID_CONNECT_RECORD' ? s.setupErrorConnectRecord
     : code === 'INSTALL_CONFLICT' ? s.setupErrorConflict(host)
+    : code === 'BOARD_PAGE_OPEN' ? s.setupErrorPageOpen(host, typeof detail?.command === 'string' ? detail.command : 'npx @wenyuchiou/agent-board stop')
     : code === 'UNSAFE_COMMAND_PATH' ? s.setupErrorUnsafePath
     : ['INVALID_JSON_OBJECT', 'INVALID_HOOK_GROUP', 'INVALID_PLUGIN_CONFIG'].includes(code) ? s.setupErrorConfig(host)
     : code === 'SHARED_BOARD_PATH_CONFLICT' ? s.setupErrorBoardPath
@@ -742,7 +757,7 @@ const filesByFolder = (mode: string, agent: string): boolean => mode === '--code
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
 // What doctor and Settings read of an agent's own install. blocked: why setup would refuse, so nothing can be set up again from here.
 export type SetupInspection = { installed: boolean | null; blocked?: SetupRefusal; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }
-export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
+export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }, closePage?: (progress: string, data: string) => Promise<boolean>): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
@@ -1239,7 +1254,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const hookDeadline = isRecovery ? Math.min(Date.now() + 1800, suppliedDeadline) : suppliedDeadline
     const checkDeadline = (): void => { if (Date.now() >= hookDeadline) throw new Error('HOOK_TIMEOUT') }
     checkDeadline()
-    const raw: Json = isRecovery ? {} : planInput ?? await input()
+    // A report that is not JSON says so (#1274). Only the input read here is renamed: a later failure keeps the words of a failed save.
+    const raw: Json = isRecovery ? {} : planInput ?? await input().catch((error: unknown) => { throw mode === '--codex-report' && error instanceof SyntaxError ? new Error('INVALID_JSON') : error })
     checkDeadline()
     type Pending = {
       version: number; progress: string; mode: string; agent: LocalAgent; session: string; now: string; at?: number
@@ -1253,7 +1269,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     const reportSession = (targetAgent: LocalAgent = agent): string | undefined => {
       const identity = folderIdentity(process.cwd())
-      if (identity === undefined || !existsSync(join(root, 'sessions'))) return undefined
+      // With --json a report saved nothing before (#1274). It never goes to a conversation that only the folder names.
+      if (identity === undefined || args.includes('--json') || !existsSync(join(root, 'sessions'))) return undefined
       const candidates: string[] = []
       for (const file of readdirSync(join(root, 'sessions'))) {
         if (!/^[a-f0-9]{64}\.json$/.test(file)) continue
@@ -1447,25 +1464,32 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       let hasRaced = false
       for (;;) {
         checkDeadline()
-        const before = readBytes(progress)
-        if (before === null) return
-        const next = Buffer.from(change(before.toString('latin1')), 'latin1')
+        const bytes = readBytes(progress)
+        if (bytes === null) return
+        // The same rule as for a report on a board that a hard stop of the computer left full of zeros (#2771).
+        const mended = mendedBoard(progress, bytes)
+        const before = mended?.bytes ?? bytes
+        const after = Buffer.from(change(before.toString('latin1')), 'latin1')
+        // Zeros alone would be put back to the copy, with the block in it.
+        const next = isZeros(after.toString('utf8')) ? Buffer.alloc(0) : after
         if (next.equals(before)) return
         // Test-only seam: lands one line from another writer between this read and the replace.
         const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE
         if (racing !== undefined && !hasRaced) {
           hasRaced = true
-          writeFileSync(progress, Buffer.concat([before, Buffer.from(racing, 'latin1')]))
+          writeFileSync(progress, Buffer.concat([bytes, Buffer.from(racing, 'latin1')]))
         }
+        if (mended !== null) saveUnused(progress, mended)
         try {
           atomic(progress, next, () => {
             checkDeadline()
-            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
-          })
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
+          }, false, false, true)
         } catch (error) {
           if (error === changed) continue
           throw error
         }
+        if (mended !== null) noteRestored(progress, mended, Date.now())
         if ((readBytes(progress) ?? Buffer.alloc(0)).equals(next)) return
       }
     }
@@ -1484,7 +1508,28 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const owner = hash(`${agent}:${session}`)
       const recordFile = join(root, 'sessions', `${owner}.json`)
       const saved = readLocal(recordFile)
-      const original = saved === null ? null : JSON.parse(saved) as CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }
+      type Saved = CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown; rebuiltFor?: string[]; rebuiltFrom?: number }
+      const kept: Saved | null = saved === null ? null : recordOf(saved), board = hash(progress)
+      const isLost = saved !== null && kept === null
+      // A rebuilt record knows the blocks of the boards it was rebuilt for. The first event for another board looks at the
+      // block there once, and takes it when it is newer than what the record was made from.
+      const isUnseen = kept?.rebuiltFor !== undefined && !kept.rebuiltFor.includes(board)
+      const onBoard = isLost || isUnseen ? readBytes(progress) ?? Buffer.alloc(0) : null
+      // One crash can take the board and the record: the block is read from the board as this write puts it back (#2771).
+      const found = onBoard === null ? null : reportFromBlock((mendedBoard(progress, onBoard)?.bytes ?? onBoard).toString('utf8'), owner, agent, session)
+      // An event leaves such a block as it stands, since a fresh row would take its place; the next report settles it.
+      if (found === 'unclear' && mode !== '--codex-report') throw new SyntaxError('unreadable session record')
+      const block = found === 'unclear' ? null : found
+      const rebuilt = block !== null && Date.parse(block.updated) > (kept?.rebuiltFrom ?? 0) ? block : null
+      const mark: Pick<Saved, 'rebuiltFor' | 'rebuiltFrom'> = !isLost && kept?.rebuiltFor === undefined ? {} : { rebuiltFor: [...new Set([...kept?.rebuiltFor ?? [], board])], rebuiltFrom: rebuilt === null ? kept?.rebuiltFrom ?? 0 : Date.parse(rebuilt.updated) }
+      // The block says its time in whole seconds, and not what was last applied, here or on another board: what is not newer
+      // than that second and than the last write of the record is an old event. A file time in the future tells nothing.
+      const writtenAt = isLost || isUnseen ? Math.ceil(kept?.appliedAt ?? statSync(recordFile).mtimeMs) : 0
+      const rebuiltAt = Math.max(rebuilt === null ? 0 : Math.floor(Date.parse(rebuilt.updated) / 1000) * 1000 + 1000, writtenAt <= observedAt ? writtenAt : 0)
+      const original: Saved | null = rebuilt === null ? kept : { ...rebuilt, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
+      // Two boards can hold a block of the same second, and nothing says which one is newer. A status leaves the board that
+      // it was not rebuilt from as it stands, and the next report there settles it.
+      if (isUnseen && mode !== '--codex-report' && block !== null && Date.parse(block.updated) === kept?.rebuiltFrom) throw new SyntaxError('unreadable session record')
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1499,7 +1544,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const reportedAt = typeof original?.reportedAt === 'number' && Number.isFinite(original.reportedAt) ? original.reportedAt : undefined
       if (isMarkedReport && entry === current && reportedAt !== undefined && sourceAt <= reportedAt) return original
       // A marked report over a day old by a clock read after the record is refused too, as the hook refuses an older line.
-      if (isMarkedReport && entry === current && Date.now() - sourceAt > MARK_MAX_AGE) throw new Error('MARK_TOO_OLD')
+      // So is one that is not newer than a record that was lost, when this board has no block that tells more.
+      if (isMarkedReport && entry === current && (Date.now() - sourceAt > MARK_MAX_AGE || original === null && sourceAt <= rebuiltAt)) throw new Error('MARK_TOO_OLD')
+      // An event from before the crash that waited in the queue starts no new row either: nothing here says what came after it.
+      if (isLost && original === null && mode !== '--codex-report' && sourceAt <= rebuiltAt) throw new SyntaxError('unreadable session record')
       // Direct events can arrive out of order too, before they ever enter the pending queue.
       if (mode !== '--codex-report' && original !== null && sourceAt < (original.appliedAt ?? Date.parse(original.updated))) {
         const signal = cleanSignal(run)
@@ -1515,7 +1563,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
-      const history = agent === 'codex' && mode === '--codex-report' && original === null ? findSessionFile(dirname(configs.codex!), session) : null
+      const history = agent === 'codex' && mode === '--codex-report' && kept === null ? findSessionFile(dirname(configs.codex!), session) : null
       const meta = history === null ? null : readSessionMeta(history, session)
       const origin = withSignal(original, cleanSignal(run) ?? (meta === null ? undefined : codexSignal(true, history, meta)))
       // A run another session started writes no block: its parent's row counts it. A run that names
@@ -1531,13 +1579,18 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const changed = new Error('PROGRESS_CHANGED')
       let savedTail: Buffer | null = null
       let finalReport: CodexReport
+      let savedBoard: Buffer | null = null
+      let isRecordKept = false
       // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock:
       // check the bytes read at the start right before the replace and verify the written snapshot right
       // after it, re-reading and reapplying over fresh bytes within checkDeadline when progress.md moved (#2627).
       for (;;) {
         checkDeadline()
         const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
-        const text = bytes.toString('utf8')
+        // A board that a hard stop of the computer left full of zeros is put back with this write (#2771).
+        const mended = mendedBoard(progress, bytes)
+        const board = mended?.bytes ?? bytes
+        const text = board.toString('utf8')
         const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
         const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
         const given = reportPlan(payload, previous, agent)
@@ -1612,11 +1665,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             : 'report' as const,
         } : base
         const priorActivity = previous?.activity ?? []
-        // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
-        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none. A block does not say which of
+        // the two its run was, so a rebuilt record never guesses one, also not at a later event.
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || mark.rebuiltFor !== undefined ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
-        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }), ...(previous.isAskedOwn === undefined ? {} : { isAskedOwn: previous.isAskedOwn }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...mark, ...(mark.rebuiltFor !== undefined && mode === '--codex-report' ? { rebuiltFrom: sourceAt } : {}), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }), ...(previous.isAskedOwn === undefined ? {} : { isAskedOwn: previous.isAskedOwn }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
         const { report, entries, cut } = limitReport(full)
         if (entry === current) {
           reportCut = cut
@@ -1656,7 +1710,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
               atomic(journal, next, () => {
                 checkDeadline()
                 if ((readLocal(journal) ?? '') !== past) throw changed
-              })
+              }, false, false, true)
             } catch (error) {
               if (error === changed) continue
               throw error
@@ -1674,7 +1728,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         }
         // A replay can skip writes only after a board completion reached the cache too.
         // A new hook event is not a replay even when the block reads the same: its record keeps the event.
-        const repaired = reporterTail(bytes)
+        const repaired = reporterTail(board)
         const named = blockClaimOf(text, owner, agent, session)
         const namedHost = agent === 'antigravity' ? blockHostOf(text, owner, agent, session) : null
         const { claim, hostOnly } = agent === 'antigravity'
@@ -1683,24 +1737,31 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
             : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
         const namedHostOnly = named === null ? namedHost : null
-        if (repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.answered ?? null) === JSON.stringify(report.answered ?? null) && (previous.asked === report.asked || !report.kept?.includes(report.asked!)) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
-          if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
+        const isReplay = repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.answered ?? null) === JSON.stringify(report.answered ?? null) && (previous.asked === report.asked || !report.kept?.includes(report.asked!)) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)
+        const replayed = isReplay ? { ...original, ...mark, appliedAt: Math.max(report.appliedAt, original.appliedAt ?? Date.parse(original.updated)) } : null
+        isRecordKept = replayed !== null && original !== null && report.appliedAt <= (original.appliedAt ?? Date.parse(original.updated))
+        // On a board that comes back from its copy it writes the copy as it is, with what a person added to the block (#2771).
+        if (replayed !== null && (mended === null || mended.unused !== null)) {
+          if (!isRecordKept) atomic(recordFile, `${JSON.stringify(replayed, null, 2)}\n`, checkDeadline, true)
           return report
         }
         // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
         const encoded = (value: string): string => Buffer.from(value, 'utf8').toString('latin1')
-        const next = Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
+        // With the record lost and the block not taken over, the project that the report names decides where the block goes.
+        const isProjectChanged = mode === '--codex-report' && (previous === null ? isLost && payload.project !== undefined : previous.project !== report.project)
+        const next = replayed !== null ? board : Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
           ...report, title: encoded(report.title), project: encoded(report.project), ...(report.context === undefined ? {} : { context: encoded(report.context) }), steps: report.steps.map(encoded),
-        }, owner, mode === '--codex-report' && previous !== null && previous.project !== report.project, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
+        }, owner, isProjectChanged, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
         saveFullText()
         const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
           ? saveReporterTail(progress, repaired.fragment)
           : null
+        if (mended !== null) saveUnused(progress, mended)
         try {
           atomic(progress, next, () => {
             checkDeadline()
             if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(bytes)) throw changed
-          })
+          }, false, false, true)
         } catch (error) {
           if (aside !== null) {
             try { unlinkSync(aside) } catch {}
@@ -1709,14 +1770,18 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           throw error
         }
         if (aside !== null) savedTail = repaired.fragment
+        if (mended !== null) noteRestored(progress, mended, Date.now())
         if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(next)) continue
-        finalReport = report
+        savedBoard = mended === null ? next : null
+        finalReport = replayed ?? report
         break
       }
       if (entry === current) isBoardWritten = true
       // Once progress.md holds the event the session record follows it even past the
       // deadline: a record left behind would make the next Stop fail as a stale turn.
-      atomic(recordFile, `${JSON.stringify(finalReport, null, 2)}\n`, undefined, true)
+      // A replay that is no newer than the record leaves it, since another board's event of that moment may be in it.
+      if (!isRecordKept) atomic(recordFile, `${JSON.stringify(finalReport, null, 2)}\n`, undefined, true)
+      if (savedBoard !== null && isLastGoodDue(progress, Date.now())) keepCopy(progress, savedBoard)
       return finalReport
     }
     const pending = join(root, 'pending')
@@ -1746,8 +1811,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // the same second; older records and pending entries retain their timestamp fallback.
     const isOverdue = (entry: Pending): boolean => {
       const saved = readLocal(join(root, 'sessions', `${hash(`${entry.agent}:${entry.session}`)}.json`))
-      if (saved === null) return false
-      const record = object(JSON.parse(saved))
+      const record = saved === null ? null : recordOf(saved)
+      if (record === null) return false
       return (entry.at ?? Date.parse(entry.now)) < (typeof record.appliedAt === 'number' ? record.appliedAt : Date.parse(String(record.updated)))
     }
     // Only hooks have the 2.4 s cap to stay within their 3 s timeout. A Codex Stop that may hold the app wait has 610 s, and
@@ -1814,7 +1879,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const board = boardOf(progress, loaded.progress)
       if (board === undefined) return false
       let original: CodexReport | null = null
-      try { original = JSON.parse(readLocal(join(root, 'sessions', `${hash(`antigravity:${current.session}`)}.json`)) ?? 'null') as CodexReport | null } catch {}
+      try { original = recordOf(readLocal(join(root, 'sessions', `${hash(`antigravity:${current.session}`)}.json`)) ?? 'null') } catch {}
       if (original?.agent && original.agent !== agent) throw new Error('SESSION_CONFLICT')
       codexReport(original, current.session, reportPlan(current.payload, original, agent), new Date(started).toISOString(), s)
       const line = markLine(current.session, board, started, raw)
@@ -2667,7 +2732,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const trustRecord = loaded.codexTrust !== null && typeof loaded.codexTrust === 'object' && !Array.isArray(loaded.codexTrust) ? loaded.codexTrust as Json : {}
   const codexRecorded = agent === 'codex' && !remove && typeof trustRecord.codex === 'string' && isAbsolute(trustRecord.codex) ? trustRecord.codex : undefined
   const plan = {
-    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
+    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(remove && changes.some(change => change.action === 'remove' && change.file === script) ? { closesPage: true as const } : {}), ...(update === undefined ? {} : { update }),
     ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
     // setup's Codex line names it against the version messages from the board need (#2038).
     ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon,
@@ -2885,6 +2950,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // The plain removal already explains the conflict and its single next step.
     if (isPlainPlan) { process.exitCode = 1; return true }
     throw new Error('INSTALL_CONFLICT')
+  }
+  // The page closes before the first file goes: it could not be stopped once its script is gone. A page that stays keeps every
+  // file, so the stop command still works. It is the page of the board the install recorded, as setup's question stops
+  // (#2311), so the stop command names that board where CLAUDE_PROGRESS_FILE names another. Settings runs inside the page and
+  // refuses to take its script (`local`).
+  if (plan.closesPage && closePage !== undefined) {
+    for (const file of before.keys()) if (!isAsPlanned(file)) throw new Error('INSTALL_CHANGED')
+    const served = typeof loaded.progress === 'string' && loaded.progress !== '' ? loaded.progress : progress
+    if (!await closePage(served, root)) {
+      throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: stopCommand('npx @wenyuchiou/agent-board', root, served, quote) })
+    }
   }
   withInstallLock(home, () => {
     // Compare what each path held when the plan was built (its kind, link and bytes), not a fresh

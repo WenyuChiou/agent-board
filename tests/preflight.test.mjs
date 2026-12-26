@@ -2244,6 +2244,8 @@ test('preflight\'s text scan reads the same keys as type stripping on the real s
 const realTableFixture = t => {
   const f = fixture(t)
   for (const { path, text } of realTables) f.write(path, text)
+  // The tables take the board's version from these two.
+  for (const path of ['hooks/board-version.ts', 'hooks/released.ts']) f.write(path, readFileSync(new URL(`../${path}`, import.meta.url), 'utf8'))
   f.commit()
   f.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
   return f

@@ -1,4 +1,5 @@
-import { resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 // Capture only explicit install locations. Environment-derived defaults belong to the running CLI,
 // not to a command a person might paste into another shell.
@@ -10,6 +11,16 @@ export const installContext = args => ({
     return at >= 0 && typeof args[at + 1] === 'string' ? [flag, args[at + 1]] : []
   }),
 })
+
+// The stop command that finds the board of one install, for a removal its open page holds back. The launcher finds a board in
+// a data folder of the person's own only by --data-dir, and then reads no CLAUDE_PROGRESS_FILE. A path that `quote` refuses,
+// since a shell could read it as something else, is left out.
+export const stopCommand = (program, data, progress, quote) => {
+  const isOwnFolder = resolve(data) !== resolve(homedir(), '.agent-board')
+  const usual = isOwnFolder ? join(data, 'progress.md') : process.env.CLAUDE_PROGRESS_FILE || progress
+  const option = (name, value) => { try { return ` ${name} ${quote(value)}` } catch { return '' } }
+  return `${program} stop${isOwnFolder ? option('--data-dir', resolve(data)) : ''}${resolve(usual) !== resolve(progress) ? option('--progress-file', progress) : ''}`
+}
 
 // argv contains the arguments after the program. Rendering never selects the executable used by
 // setup's subprocess: that remains Node plus the owned installed script, even with an npm display prefix.
