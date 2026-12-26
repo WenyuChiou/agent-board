@@ -117,11 +117,11 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
-  const board = restoredBoard(copy, lost)
-  // Added text needs no second file when every line of it is on the board; an older block of a conversation is not.
+  const { board, unused } = restoredBoard(copy, lost)
+  // What is on the board needs no second file: the copy's other form of a task there, and a part with a line that is not on it.
   const kept = new Set(linesOf(board).map(line => line.trimEnd()))
-  const isAllKept = lost.isAdded && linesOf(lost.after).every(line => line.startsWith('## ') || kept.has(line.trimEnd()))
-  const remains = [lost.before, ...(isAllKept ? [] : [lost.after])].filter(part => part.trim() !== '')
+  const isKept = (part: string): boolean => linesOf(part).every(line => kept.has(line.trimEnd()) || board.includes(line.trimEnd()))
+  const remains = [lost.before, lost.after].filter(part => !isKept(part)).concat(unused.length === 0 ? [] : unused.join('\n'))
   return { bytes: Buffer.from(board, 'latin1'), damaged: bytes, copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1') }
 }
 
