@@ -1150,11 +1150,13 @@ const main = () => {
       try {
         const applied = run(agent, true, facts(agent).trust === true ? ['--hooks-approved'] : [])
         isDone = applied.applied === true && !applied.conflicts.length
-        // By what the apply wrote, not by the preview: the person can edit a file while the question waits.
-        if (isDone) holders.push(...setupRecordChanges(applied, []).map(file => basename(file, '.json').slice('install-'.length)))
+        // By what the apply wrote, not by the preview: the person can edit a file, or another setup can finish, while the question waits.
+        if (isDone && applied.changes.length) {
+          written.push(agent)
+          holders.push(...setupRecordChanges(applied, []).map(file => basename(file, '.json').slice('install-'.length)))
+        }
       } catch {}
-      if (isDone) written.push(agent)
-      else part(agent, words('filesPart', { host: names[agent] }), false, setupCommand(['--agent', agent, '--update']))
+      if (!isDone) part(agent, words('filesPart', { host: names[agent] }), false, setupCommand(['--agent', agent, '--update']))
     }
     for (const agent of approvals) {
       const extra = [`--${agent}-trust`, ...(agent === 'codex' && updateCodex ? ['--codex-bin', updateCodex] : []), '--apply', '--json']

@@ -1762,6 +1762,19 @@ test('an update does not name an AI whose shared file the person edited while th
   assert.match(output, /Updated the board's files for Cursor\.\n/)
 })
 
+test('an update names no AI when another setup wrote the files while the question waited (#2363)', async () => {
+  const f = fixture(['.cursor'])
+  await apply(f, ['cursor'])
+  olderSkill(f)
+  beforeUses(f)
+  // The other setup finishes between the preview and the apply: the same apply runs whole before this one reads the files.
+  const preload = join(f.home, 'other-setup.cjs')
+  writeFileSync(preload, `if (process.argv.includes('--apply') && !process.env.OTHER_SETUP) require('node:child_process').spawnSync(process.execPath, process.argv.slice(1), { env: { ...process.env, OTHER_SETUP: '1' }, windowsHide: true })\n`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { input: 'y\n', env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.doesNotMatch(readFileSync(sharedSkill(f), 'utf8'), /an earlier build/, 'the other setup wrote the skill')
+  assert.equal(output.includes("Updated the board's files"), false, output)
+})
+
 test('an update whose approval fails still names the AI whose files it wrote (#2368)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
