@@ -1012,6 +1012,35 @@ test('a fence is found as a reader of the board finds it, whatever letter stands
   }
 })
 
+test('a fence that a reader of the board and a reporter read differently is not put on the board (#2771)', async () => {
+  const bytes = text => Buffer.from(text).toString('latin1')
+  const { board, unused } = await restored(bytes('## Work\n### Notes\n- [ ] Check\n\u3000~~~\nexample\n~~~\n'), `## Work\n${ZEROS}`)
+  assert.equal(board, '## Work\n')
+  for (const line of ['- [ ] Check', 'example']) assert.ok(unused.includes(line), line)
+})
+
+test('a block whose title begins with a wide space keeps its question (#2771)', async () => {
+  const bytes = text => Buffer.from(text).toString('latin1')
+  const start = '## Work\n<!-- auto session=aaaaaaaa agent=codex state=waiting updated=2026-12-20T10:00:00Z -->\n###\u3000Release\n', end = '<!-- /auto session=aaaaaaaa -->\n'
+  const { board } = await restored(bytes(`${start}- [ ] Build\n${end}`), `${bytes(`${start}- [?] Deploy?\n`)}${ZEROS}`)
+  assert.equal(board, bytes(`${start}- [?] Deploy?\n${end}`))
+})
+
+test('a step after a hole can belong to a task that lost its title there, so that task goes to the file (#2771)', async () => {
+  const own = '## Work\n### Prep\n- [x] Build\n'
+  const { board, unused } = await restored(`${own}### Release\n- [?] Ship?\n\n${ONE}`, `${own}${ZEROS}\n- [x] Ship?\n`)
+  assert.equal(board, `${own}[...]\n- [x] Ship?\n\n## Work\n\n${ONE}\n`)
+  for (const line of ['### Release', '- [?] Ship?']) assert.ok(unused.includes(line), line)
+})
+
+test('a line in a fence that looks like a project goes to the file with the rest of the note (#2771)', async () => {
+  const live = '### Live\n- [ ] File\n'
+  const { board, unused } = await restored(`## Work\n~~~\n## Keep this note\n~~~\n${live}`, `## Work\n${ZEROS}\n${live}`)
+  assert.equal(board, `## Work\n[...]\n${live}`)
+  assert.ok(unused.includes('## Keep this note'))
+  assert.ok(!unused.includes('## Work'))
+})
+
 test('a copy of many thousand lines adds them all to a damaged board (#2771)', async () => {
   const task = at => `### Task ${at}\n${'- [ ] x\n'.repeat(255)}\n`
   const { board } = await restored(`## Work\n\n${Array.from({ length: 800 }, (_, at) => task(at)).join('')}`, `${ZEROS}\n## Live\n### Release\n- [?] Deploy?\n`)

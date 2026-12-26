@@ -57,8 +57,9 @@ const piecesOf = (lines: string[]): Piece[] => {
 // Blocks of one conversation: two reporters of an AI name it differently, and one name has one block for its next report.
 const isOneConversation = (a: BlockSpan, b: BlockSpan): boolean => a.session === b.session ||
   a.resume != null && a.resume === b.resume && (a.agent || 'claude').toLowerCase() === (b.agent || 'claude').toLowerCase()
-// The end of a comment or a fence that begins in these lines is outside them.
-const isOpen = (lines: string[]): boolean => seenOf([...lines.map(asRead), '## End']).at(-1) === HIDDEN
+// The end of a comment or a fence that begins in these lines is outside them, for a reader of the board or for a reporter,
+// which reads one character for each byte.
+const isOpen = (lines: string[]): boolean => [lines, lines.map(asRead)].some(one => seenOf([...one, '## End']).at(-1) === HIDDEN)
 const isBlank = (line: string): boolean => line.trim() === ''
 // Each character here is one byte of the text, and a letter can end with a byte that reads as a space on its own.
 export const trimmed = (line: string): string => line.replace(/[ \t\r]+$/, '')
@@ -76,7 +77,7 @@ const readOf = (lost: LostBoard, olds: Piece[]): string => {
   const lines = head.split(/\r?\n/), cut = piecesOf(lines).at(-1)
   if (cut === undefined || cut.span?.isClosed === true || !lines.slice(cut.end + 1).every(isBlank)) return head
   if (cut.span === null) return cut.end === cut.start && cut.title !== '' && olds.some(old => old.span === null && old.lines[0]!.startsWith(cut.lines[0]!)) ? upTo(head, cut.start) : head
-  return cut.lines.some(line => TITLE.test(line)) ? `${upTo(head, cut.end)}${cut.lines.at(-1)!}${eol}<!-- /auto session=${cut.span.session} -->${eol}` : upTo(head, cut.start)
+  return cut.lines.some(line => TITLE.test(asRead(line))) ? `${upTo(head, cut.end)}${cut.lines.at(-1)!}${eol}<!-- /auto session=${cut.span.session} -->${eol}` : upTo(head, cut.start)
 }
 
 // The board after a loss is the damaged text itself, line for line. The last good copy only adds what that text says nothing
@@ -88,8 +89,8 @@ export const restoredBoard = (copy: string, lost: LostBoard): { board: string; u
   if (isBlank(own)) return { board: copy, unused }
   const ownLines = own.split(/\r?\n/), read = ownLines.map(asRead), seen = seenOf(read), mine = piecesOf(ownLines), here = new Set(ownLines.map(trimmed))
   const titles = new Set(mine.flatMap(one => one.span === null ? one.title : [])), spans = mine.flatMap(one => one.span ?? [])
-  // What a hole left of a task that lost its beginning: steps without a title, and the last line of a block.
-  const loose = new Set(mine.flatMap(one => one.span === null && one.title === '' ? one.steps : []))
+  // What a hole left of a task that lost its beginning: steps without a title of their own, and the last line of a block.
+  const loose = new Set([...mine, ...piecesOf(lost.after.split(/\r?\n/))].flatMap(one => one.span === null && one.title === '' ? one.steps : []))
   const ends = new Set(seen.flatMap(line => /<!--\s*\/auto\s+session=(\S+)/.exec(line)?.[1] ?? []))
   const isHere = (old: Piece): boolean => old.steps.some(step => loose.has(step)) ||
     (old.span === null ? old.title === '' || titles.has(old.title) : ends.has(old.span.session) || spans.some(one => isOneConversation(one, old.span!)))
@@ -100,9 +101,11 @@ export const restoredBoard = (copy: string, lost: LostBoard): { board: string; u
     for (const line of part) if (!isBlank(line)) unused.push(line)
     unused.push('')
   }
+  const told = lines.map(asRead), shown = seenOf(told)
+  const free = (from: number, to: number): string[] => lines.slice(from, to).filter((_, at) => !HEADING.test(told[from + at]!) || shown[from + at] !== told[from + at])
   let next = 0, heading = -1
   for (const old of olds) {
-    keep(lines.slice(next, old.start).filter(line => !HEADING.test(line)))
+    keep(free(next, old.start))
     next = old.end + 1
     const title = lines[old.heading]
     if (place < 0 || title === undefined || !HEADING.test(seenOf([asRead(title)])[0]!) || isOpen([title]) || old.span?.isClosed === false || isHere(old) || isOpen(old.lines)) { keep(old.lines); continue }
@@ -110,7 +113,7 @@ export const restoredBoard = (copy: string, lost: LostBoard): { board: string; u
     heading = old.heading
     added.push(old.lines.join('\n'), '')
   }
-  keep(lines.slice(next).filter(line => !HEADING.test(line)))
+  keep(free(next, lines.length))
   if (added.length === 0) return { board: own, unused }
   const eol = eolOf(own), text = `${added.join('\n').split('\n').join(eol)}${eol}`
   if (place < ownLines.length) return { board: `${upTo(own, place)}${text}${own.split('\n').slice(place).join('\n')}`, unused }
