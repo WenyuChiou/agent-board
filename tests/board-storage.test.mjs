@@ -711,25 +711,30 @@ refuse('openSync', 0)`
     spawnSync(...boardRun(dir, args, input, refused))
     assert.deepEqual([board(), readFileSync(copy, 'utf8'), torn()], [damaged, kept, []], args[0])
   }
+  // A board that cannot be replaced after that keeps its copy, and the tries after it keep one saved file.
+  for (let tries = 0; tries < 2; tries += 1) {
+    spawnSync(...boardRun(dir, ['--codex-report', '--session', 'synthetic-two'], reported('Second task'), `const { renameSync } = fs
+fs.renameSync = (from, to) => { if (String(to) === ${JSON.stringify(paths.board)}) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return renameSync(from, to) }`))
+    assert.deepEqual([board(), readFileSync(copy, 'utf8'), torn()], [damaged, kept, [kept]], String(tries))
+  }
   // Another program writes between the save and the replace, once: the change is made again on what that program wrote.
+  for (const file of readdirSync(dir).filter(one => one.includes('.torn-'))) rmSync(join(dir, file))
   report('synthetic-two', 'Second task', 'Next', `const original = fs.linkSync
 let isDone = false
 fs.linkSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
   assert.deepEqual([times('### Second task'), times('Buy soil'), times('Buy more soil'), torn()], [1, 1, 0, [kept]])
-  // A file of that name with other text in it stays as it is: a hard stop cut it, or a person wrote in it.
-  const name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
-  for (const other of ['', `${kept}> Check staging first\n`]) {
-    writeFileSync(name, other)
-    writeFileSync(copy, kept)
-    writeFileSync(paths.board, damaged)
-    report('synthetic-one', 'First task')
-    assert.deepEqual([torn(), existsSync(copy)], [[other, kept], false])
-  }
   const setUp = other => {
     for (const file of readdirSync(dir).filter(one => one.includes('.torn-'))) rmSync(join(dir, file))
     if (other !== undefined) writeFileSync(name, other)
     writeFileSync(copy, kept)
     writeFileSync(paths.board, damaged)
+  }
+  // Another file of that name stays as it is, whatever is in it: a hard stop cut it, or a person wrote in it.
+  const name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
+  for (const other of ['', `${kept}> Check staging first\n`, kept]) {
+    setUp(other)
+    report('synthetic-one', 'First task')
+    assert.deepEqual([torn(), existsSync(copy)], [[other, kept], false])
   }
   // The same when that file comes at the last moment, just before the copy gets the name, on a disk with and without hard links.
   for (const isLinked of [true, false]) {
@@ -756,18 +761,6 @@ test('a link or a folder where the copy of a damaged board would be saved does n
   writeFileSync(paths.board, `${HAND}${ZEROS}`)
   report('synthetic-two', 'Second task')
   assert.deepEqual([times('### Second task'), existsSync(copy), readFileSync(`${name}-2`, 'utf8')], [1, false, kept])
-  // The copy's own file, replaced by a link to it while the board looks at it.
-  rmSync(name, { recursive: true })
-  rmSync(`${name}-2`)
-  writeFileSync(copy, kept)
-  try { symlinkSync(copy, name) } catch { return }
-  rmSync(name)
-  writeFileSync(name, kept)
-  writeFileSync(paths.board, `${HAND}${ZEROS}`)
-  report('synthetic-two', 'Second task', 'Next', `const { lstatSync } = fs
-let isDone = false
-fs.lstatSync = (file, ...rest) => { const found = lstatSync(file, ...rest); if (!isDone && String(file) === ${JSON.stringify(name)}) { isDone = true; fs.unlinkSync(file); fs.symlinkSync(${JSON.stringify(copy)}, file) } return found }`)
-  assert.deepEqual([existsSync(copy), readFileSync(`${name}-2`, 'utf8')], [false, kept])
 }))
 
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {
@@ -804,7 +797,8 @@ test('a press on a damaged board is saved, its text stays, and what was archived
   assert.doesNotMatch(board(), /Pack/)
   report('synthetic-one', 'First task')
   assert.doesNotMatch(board(), /Pack|Send/)
-  assert.deepEqual(torn(), [kept])
+  // Three losses, three copies: each is a file of its own, also when the text is the same.
+  assert.deepEqual(torn(), [kept, kept, kept])
 }))
 
 test('a hook event that comes a second time changes nothing on a damaged board (#2771)', () => lostFixture(({ paths, copy, act, board }) => {

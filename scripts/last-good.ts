@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -37,18 +37,6 @@ const create = (file: string, bytes: Buffer, then: () => void = () => {}): void 
 const place = (progress: string, file: string, bytes: Buffer): void => {
   const temp = temporary(progress)
   create(temp, bytes, () => renameSync(temp, file))
-}
-// The same for a name that must be free, EEXIST when it is not: a hard link puts the finished text there in one step and
-// replaces nothing. A disk with no hard links gets a new file under that name.
-const placeFresh = (progress: string, file: string, bytes: Buffer): void => {
-  const temp = temporary(progress)
-  create(temp, bytes, () => {
-    try { linkSync(temp, file) } catch (error) {
-      if ((error as { code?: string }).code === 'EEXIST') throw error
-      create(file, bytes)
-    }
-  })
-  try { unlinkSync(temp) } catch {}
 }
 
 export const isLastGoodDue = (progress: string, now: number): boolean => {
@@ -144,32 +132,33 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   return copy === null ? null : { bytes, copyAt, unused: copy }
 }
 
-// Whether `file` is a file of its own, no link, with these bytes: its name is looked at again after the read and must still
-// stand for the file that was read.
-const isSaved = (file: string, bytes: Buffer): boolean => {
-  try {
-    if (!lstatSync(file).isFile()) return false
-    const fd = openSync(file, 'r')
-    try {
-      const isSame = readFileSync(fd).equals(bytes), opened = fstatSync(fd, { bigint: true }), named = lstatSync(file, { bigint: true })
-      return isSame && named.isFile() && named.dev === opened.dev && named.ino === opened.ino
-    } finally { closeSync(fd) }
-  } catch { return false }
-}
-
-// Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
-// some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
-// second try, or a second program, keeps one file. Whatever else has that name (a file that a hard stop cut or a person wrote
-// in, a link, one that cannot be read) is no copy and stays as it is: the copy gets the next free name.
+// Called before the board is written: a copy that is not used gets a second name, as a cut-off last task gets a file of its
+// own, since some of its lines may be nowhere else. When that fails the damaged board must stay. It is the same file under
+// both names (a hard link), so taking the first name away afterwards loses nothing, whatever happens to other files. The
+// second name comes from the text. A second try finds this very file there. Anything else with that name (a file that a hard
+// stop cut or a person wrote in, a link, one that cannot be read) stays as it is, and the copy gets the next free name.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
-  const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
+  const copy = copyPath(progress), name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
   for (let n = 1; ; n += 1) {
     const file = n === 1 ? name : `${name}-${n}`
-    try { return placeFresh(progress, file, mended.unused) } catch (error) {
+    try { return linkSync(copy, file) } catch (error) {
+      // A disk with no hard links gets a new file with the same text.
+      if ((error as { code?: string }).code !== 'EEXIST') return createUnused(name, mended.unused)
+    }
+    try {
+      const there = lstatSync(file, { bigint: true }), kept = lstatSync(copy, { bigint: true })
+      if (there.dev === kept.dev && there.ino === kept.ino) return
+    } catch {}
+  }
+}
+const createUnused = (name: string, bytes: Buffer): void => {
+  for (let n = 1; ; n += 1) {
+    const file = n === 1 ? name : `${name}-${n}`
+    try { return create(file, bytes) } catch (error) {
       if ((error as { code?: string }).code !== 'EEXIST') throw error
     }
-    if (isSaved(file, mended.unused)) return
+    try { if (lstatSync(file).isFile() && readFileSync(file).equals(bytes)) return } catch {}
   }
 }
 
