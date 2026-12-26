@@ -2651,9 +2651,12 @@ const summarySaved = async ($: EngineInterface, ms = SUMMARY_MS): Promise<void> 
   if (save === null || (await isDoneWithin($, save, ms)) || summarySave !== save) return
   summarySave = null
   summaryRound += 1
-  // After a newer save the held one no longer fits what is stored: its change is asked for again, and changes nothing.
-  await saveMine($, one => ({ ...one }), true)
+  // After a newer save the held one no longer fits what is stored: its change is asked for again, and changes nothing. The
+  // turn itself still counts, so the next one of a session without a Task list is summed up, its question included.
+  await isDoneWithin($, saveMine($, one => ({ ...one, ...(one.tasks.length === 0 ? { source: 'turns' as const } : {}) }), true), SUMMARY_END_MS)
 }
+
+const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
 
 // A turn of this session, which keeps no Task list.
 const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
@@ -2668,9 +2671,10 @@ const digestTurn = async ($: EngineInterface, prompt: string, answer: string, ha
   const save = saveMine($, current => {
     isEnded = current.state === 'ended'
     if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
-    return current.replied === undefined
+    const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
       : applyLateDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
+    return isEnded ? { ...folded, state: endedState(folded) } : folded
   })
   summarySave = save
   try {
@@ -5300,10 +5304,7 @@ export const register: Register = (on, options) => {
     // The mirror can still name a job whose end could not be saved.
     if (mirror !== null && (mirror.tasks.length > 0 || hadJobs || (mirror.backgroundJobs ?? 0) > 0)) {
       const at = await $.clock.now()
-      await saveMine($, one => {
-        const state = one.tasks.length > 0 && one.tasks.every(task => task.status === 'completed') ? 'done' : 'ended'
-        return { ...one, state, isTurnRunning: false, updated: at }
-      })
+      await saveMine($, one => ({ ...one, state: endedState(one), isTurnRunning: false, updated: at }))
       await queueWrite($)
     }
     // After a /clear or a resume the process goes on under another id, with no session.start: the
