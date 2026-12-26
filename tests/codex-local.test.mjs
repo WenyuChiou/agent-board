@@ -22243,6 +22243,20 @@ test('a turn that ends on the question of a forty step report keeps it open (#26
   assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
 }))
 
+test('a question of a forty step report that OpenCode repeats is not closed by a late busy status (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-session-1'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  const steps = [...Array.from({ length: 39 }, (_, i) => `- [x] Part ${i + 1}`), `- [?] ${REPORTED}`]
+  assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state: 'waiting', steps }).status, 0)
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: `I looked again. ${REPORTED}` })
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  // Nobody typed again: a status whose lookup ended late comes after the idle one.
+  status('working', {})
+  assert.deepEqual([taskLines(f), openQuestions(f)], [steps, [REPORTED]])
+}))
+
 test('a turn end whose reply the board did not read proves no answer (#2680)', () => fixture(f => {
   const agents = {
     gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],

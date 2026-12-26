@@ -157,8 +157,7 @@ export const givenOptions = (value: unknown): string[] | undefined =>
 
 // A later report keeps the same line as completion evidence, or reuses its slot
 // with a fresh revision when it asks again. `valueOptions` is only a list the agent itself gave:
-// nothing here reads choices out of the question's words. A new question needs room under a report's forty lines, and the
-// lines kept for questions the person has answered take none of it.
+// nothing here reads choices out of the question's words.
 export const questionSteps = (
   held: readonly string[],
   previousAsked: number | undefined,
@@ -185,6 +184,9 @@ export const questionSteps = (
   const question = state === 'waiting' && typeof value === 'string' ? cutLine(value.replace(/<!--|-->/g, ' ').replace(/\s+/g, ' ').trim()).text : ''
   // A model that already reported the question as its own [?] step keeps that one line, and the line an earlier question
   // used gives way to it: two lines of the same words would be two questions, and one answer closes only one (#2680).
+  // A new question needs room under a report's forty lines; the closed lines of answered questions take none of it.
+  const isListed = steps.includes(`- [?] ${question}`)
+  const room = isListed ? 40 : 40 + previousAnswered.filter(index => index !== previousAsked && steps[index]?.startsWith('- [?] ') === false).length
   const own = question === '' || asked === undefined || steps[asked] === `- [?] ${question}` ? -1 : steps.indexOf(`- [?] ${question}`)
   if (own >= 0) {
     steps[asked!] = closedStep(steps[asked!]!)
@@ -192,14 +194,14 @@ export const questionSteps = (
     askedRevision = nextRevision(askedRevision)
     askedOptions = givenOptions(valueOptions)
     isAskedOwn = undefined
-  } else if (question !== '' && (asked !== undefined || steps.length < 40 + previousAnswered.filter(index => index !== previousAsked).length)) {
+  } else if (question !== '' && (asked !== undefined || steps.length < room)) {
     const nextOptions = givenOptions(valueOptions)
     // Hosts may deliver the same closing question again after Stop or an idle status.
     // A repeated question after a real reply is a new incarnation, even in the same words.
     if (asked === undefined || steps[asked] !== `- [?] ${question}` || JSON.stringify(askedOptions ?? null) !== JSON.stringify(nextOptions ?? null)) askedRevision = nextRevision(askedRevision)
     // A line written over with other words, or a new one, is the hook's own; a line joined is the report's.
-    if (asked !== undefined ? steps[asked]?.slice(6) !== question : !steps.includes(`- [?] ${question}`)) isAskedOwn = true
-    if (asked === undefined) asked = steps.includes(`- [?] ${question}`) ? steps.indexOf(`- [?] ${question}`) : steps.length
+    if (asked !== undefined ? steps[asked]?.slice(6) !== question : !isListed) isAskedOwn = true
+    if (asked === undefined) asked = isListed ? steps.indexOf(`- [?] ${question}`) : steps.length
     steps[asked] = `- [?] ${question}`
     askedOptions = nextOptions
   }
