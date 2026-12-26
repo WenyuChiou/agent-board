@@ -384,6 +384,8 @@ for (const key of ['x', 'd']) for (const first of ['reporter', 'board']) {
 const { performance } = require('node:perf_hooks')
 const { syncBuiltinESMExports } = require('node:module')
 Date.now = () => ${NOW}
+// The contender's clock stands still, so its wait for the lock lasts as long as the holder needs, also on a slow computer.
+if (${JSON.stringify(role !== first)}) { const at = performance.now(); performance.now = () => at }
 const rename = fs.renameSync
 const open = fs.openSync
 let didPause = false
