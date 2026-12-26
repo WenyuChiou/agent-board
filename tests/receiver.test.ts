@@ -25,9 +25,12 @@ const world = () => {
     queue: [] as unknown[],
     hasAddress: true,
     answers: new Map<string, HubAnswer | null>(),
+    // What the board answers one receipt; undefined leaves it to `answers`.
+    says: null as null | ((body: Record<string, unknown>) => HubAnswer | null | undefined),
     kept: undefined as ReceiverState | undefined,
     engine: (): Promise<{ drop?: string }> => Promise.resolve({}),
     onReceipt: null as null | (() => Promise<void>),
+    onLoad: null as null | (() => Promise<void>),
   }
   const receiver = () => createReceiver({
     session: async () => box.session,
@@ -35,7 +38,8 @@ const world = () => {
     call: async (_, action, body) => {
       sent.push({ action, body })
       if (action === 'receipt' && box.onReceipt !== null) { const run = box.onReceipt; box.onReceipt = null; await run() }
-      const answer = box.answers.get(action)
+      const own = action === 'receipt' && box.says !== null ? box.says(body) : undefined
+      const answer = own === undefined ? box.answers.get(action) : own
       if (answer === null) throw new Error('unreachable')
       if (answer !== undefined) return answer
       if (action === 'register') return { status: 200, json: { id: `c${sent.length}`, secret: 's', leaseMs: 15000 } }
@@ -45,7 +49,11 @@ const world = () => {
     isBusy: () => box.busy,
     now: async () => box.at,
     submit: (...args: unknown[]) => { submitted.push(args); return box.engine() },
-    load: async () => box.kept,
+    load: async () => {
+      const { kept } = box
+      if (box.onLoad !== null) { const run = box.onLoad; box.onLoad = null; await run() }
+      return kept
+    },
     save: async state => { box.kept = state },
   })
   return { sent, submitted, get: () => box, receiver }
@@ -536,4 +544,322 @@ test('createReceiver re-reads surface dep on re-registration after disconnect or
   box.at += 11_000
   await r.tick()
   expect(of(w.sent, 'register').at(-1)?.body.surface).toBe('Claude Desktop Code')
+})
+
+// A final receipt the board could not save (#2649): its message stays "accepted" on the board and holds this session's next one,
+// so the receipt is sent again until the board has answered it. The prompt never is.
+const BUSY: HubAnswer = { status: 503, json: { error: 'MESSAGE_STORE_BUSY' } }
+const refusal = (error: string): HubAnswer => ({ status: 409, json: { error } })
+type W = ReturnType<typeof world>
+const isFinal = (one: Record<string, unknown>): boolean => one.status !== 'accepted'
+const finals = (w: W): Array<Record<string, unknown>> => receipts(w.sent).filter(isFinal)
+const lose = (w: W, answer: HubAnswer | null): void => { w.get().says = body => (isFinal(body) ? answer : undefined) }
+const save = (w: W): void => { w.get().says = null }
+const received = (w: W): unknown => of(w.sent, 'poll').at(-1)?.body.receive
+const delivering = async (w: W) => {
+  w.get().queue.push(MESSAGE)
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  return r
+}
+const running = async (w: W) => {
+  const r = await delivering(w)
+  expect(await r.turnStarted(MESSAGE.prompt, 't1')).toBe(true)
+  return r
+}
+
+test('an acknowledged receipt the board could not save is sent again at the next tick and then no more (#2649)', async () => {
+  // Busy, no answer, a write that failed, and a page that was started again and does not know this key.
+  for (const lost of [BUSY, null, refusal('ENOSPC: no space left on device, write'), { status: 403, json: {} }]) {
+    const w = world()
+    const r = await running(w)
+    lose(w, lost)
+    expect(await r.turnEnded('t1', `ACK ${NONCE}\nDone.`, false)).toEqual({ isDelivery: true, answers: null })
+    expect(finals(w)).toMatchObject([{ id: 'AB-1', nonce: NONCE, status: 'acknowledged', reply: `ACK ${NONCE}` }])
+    save(w)
+    await r.tick()
+    expect(w.sent.slice(-2).map(one => one.action)).toEqual(['poll', 'receipt'])
+    expect(finals(w)).toHaveLength(2)
+    expect(finals(w)[1]).toEqual(finals(w)[0])
+    await r.tick()
+    expect(finals(w)).toHaveLength(2)
+    expect(w.submitted.length).toBe(1)
+  }
+})
+
+test('an uncertain final receipt the board did not answer is sent again with the same error (#2649)', async () => {
+  for (const [isAborted, error] of [[false, 'ACK_MISSING'], [true, 'TURN_ABORTED']] as const) {
+    const w = world()
+    const r = await running(w)
+    lose(w, null)
+    await r.turnEnded('t1', 'No ack here.', isAborted)
+    save(w)
+    await r.tick()
+    expect(finals(w).map(one => [one.status, one.error])).toEqual([['uncertain', error], ['uncertain', error]])
+    expect(JSON.stringify(w.sent)).not.toContain('No ack here')
+  }
+})
+
+test('while a final receipt is owed no new message is taken, and the next one is taken once it is answered (#2649)', async () => {
+  const w = world()
+  const r = await running(w)
+  lose(w, BUSY)
+  await r.turnEnded('t1', `ACK ${NONCE}`, false)
+  w.get().queue.push({ ...MESSAGE, id: 'AB-2', nonce: 'd4e5f6', prompt: MESSAGE.prompt.replaceAll(NONCE, 'd4e5f6') })
+  await r.tick()
+  expect(received(w)).toBe(false)
+  // The person goes on typing meanwhile, and their turn is their own.
+  expect(await r.turnStarted('carry on', 't2')).toBe(false)
+  expect((await r.turnEnded('t2', 'Done.', false)).isDelivery).toBe(false)
+  save(w)
+  await r.tick()
+  expect(received(w)).toBe(false)
+  expect(w.submitted.length).toBe(1)
+  await r.tick()
+  expect(received(w)).toBe(true)
+  expect(w.submitted.length).toBe(2)
+  expect(receipts(w.sent).at(-1)).toMatchObject({ id: 'AB-2', status: 'accepted' })
+})
+
+test('a hand-over receipt the board did not save is sent again and a stopped session stays stopped (#2649)', async () => {
+  const w = world()
+  w.get().engine = async () => ({ drop: 'the session was stopped and nobody has sent input since' })
+  lose(w, BUSY)
+  const r = await delivering(w)
+  save(w)
+  await r.tick()
+  expect(finals(w).map(one => [one.status, one.error])).toEqual([['rejected', 'STOPPED'], ['rejected', 'STOPPED']])
+  await r.tick()
+  expect(received(w)).toBe(false)
+  await r.turnStarted('carry on', 't2')
+  await r.tick()
+  expect(received(w)).toBe(true)
+  const thrown = world()
+  thrown.get().engine = async () => { throw new Error('no') }
+  lose(thrown, null)
+  const again = await delivering(thrown)
+  save(thrown)
+  await again.tick()
+  expect(finals(thrown).map(one => [one.status, one.error])).toEqual([['uncertain', 'DELIVERY_UNCERTAIN'], ['uncertain', 'DELIVERY_UNCERTAIN']])
+  for (const one of [w, thrown]) expect(one.submitted.length).toBe(1)
+})
+
+test('a no-turn receipt the board did not save is sent again and the late ACK replaces it (#2649)', async () => {
+  const w = world()
+  const r = await delivering(w)
+  lose(w, null)
+  w.get().at += 30_000
+  await r.tick()
+  await r.tick()
+  expect(await r.turnStarted(MESSAGE.prompt, 't9')).toBe(true)
+  expect((await r.turnEnded('t9', `ACK ${NONCE}`, false)).isDelivery).toBe(true)
+  save(w)
+  await r.tick()
+  await r.tick()
+  expect(finals(w).map(one => one.status)).toEqual(['uncertain', 'uncertain', 'acknowledged', 'acknowledged'])
+  expect(finals(w).at(-1)).toMatchObject({ reply: `ACK ${NONCE}` })
+})
+
+test('a late ACK the board could not save is sent again (#2649)', async () => {
+  const w = world()
+  const r = await delivering(w)
+  w.get().at += 30_000
+  await r.tick()
+  await r.turnStarted(MESSAGE.prompt, 't9')
+  lose(w, BUSY)
+  await r.turnEnded('t9', `ACK ${NONCE}`, false)
+  save(w)
+  await r.tick()
+  await r.tick()
+  expect(finals(w).map(one => one.status)).toEqual(['uncertain', 'acknowledged', 'acknowledged'])
+})
+
+// AB-1 was handed over and no turn came for 30 seconds; its turn runs now, late. AB-2 was handed over after it.
+const NEXT = { id: 'AB-2', nonce: 'd4e5f6', prompt: MESSAGE.prompt.replaceAll(NONCE, 'd4e5f6') }
+const lateTurnRuns = async (w: W, next = NEXT) => {
+  const r = await delivering(w)
+  w.get().at += 30_000
+  await r.tick()
+  expect(await r.turnStarted(MESSAGE.prompt, 't9')).toBe(true)
+  w.get().queue.push(next)
+  return r
+}
+
+test('two receipts the board could not save are both sent again, whichever turn ended first (#2649)', async () => {
+  const ends = [['t9', `ACK ${NONCE}`, NONCE], ['t2', 'ACK d4e5f6', 'd4e5f6']] as const
+  // The board can give a pruned message's id again, with another nonce.
+  for (const id of ['AB-2', 'AB-1']) for (const [first, second] of [ends, [ends[1], ends[0]]] as const) {
+    const w = world()
+    const r = await lateTurnRuns(w, { ...NEXT, id })
+    await r.tick()
+    await settle()
+    expect(await r.turnStarted(NEXT.prompt, 't2')).toBe(true)
+    lose(w, BUSY)
+    await r.turnEnded(first[0], first[1], false)
+    await r.turnEnded(second[0], second[1], false)
+    // The earlier message was dismissed on the board meanwhile: that no settles its receipt and leaves the other's turn to come.
+    w.get().says = body => (isFinal(body) && body.nonce === NONCE ? refusal(id === 'AB-1' ? 'TARGET_MISMATCH' : 'MESSAGE_DISMISSED') : undefined)
+    const before = finals(w).length
+    await r.tick()
+    expect(finals(w).slice(before).map(one => [one.nonce, one.status])).toEqual([[first[2], 'acknowledged'], [second[2], 'acknowledged']])
+    await r.tick()
+    expect(finals(w)).toHaveLength(before + 2)
+    expect(received(w)).toBe(true)
+  }
+})
+
+test('a turn that ends while the board answers something else loses no receipt and hands nothing over twice (#2649)', async () => {
+  // The turn's end falls on every step of the tick that runs beside it, in turn.
+  for (let steps = 0; steps < 60; steps++) {
+    // The delivery's own turn ends beside a poll.
+    const w = world()
+    const r = await running(w)
+    const beside = r.tick()
+    for (let i = 0; i < steps; i++) await Promise.resolve()
+    await r.turnEnded('t1', `ACK ${NONCE}`, false)
+    await beside
+    await r.tick()
+    await r.tick()
+    expect([steps, finals(w).map(one => one.status)]).toEqual([steps, ['acknowledged']])
+    expect([steps, received(w)]).toEqual([steps, true])
+    // The late turn of an earlier message ends beside the hand-over of the next one.
+    const two = world()
+    const late = await lateTurnRuns(two)
+    const handing = late.tick()
+    for (let i = 0; i < steps; i++) await Promise.resolve()
+    await late.turnEnded('t9', `ACK ${NONCE}`, false)
+    await handing
+    await late.tick()
+    await late.tick()
+    await settle()
+    expect([steps, two.submitted.length]).toEqual([steps, 2])
+    expect(finals(two).map(one => [one.id, one.status])).toEqual([['AB-1', 'uncertain'], ['AB-1', 'acknowledged']])
+    expect(await late.turnStarted(NEXT.prompt, 't2')).toBe(true)
+  }
+})
+
+test('a reload of the plugin still sends the final receipt it owes and submits nothing (#2649)', async () => {
+  const w = world()
+  const r = await running(w)
+  const { connection } = w.get().kept ?? emptyReceiver()
+  // The page is closed when the turn ends, and the plugin is reloaded before it is back.
+  w.get().hasAddress = false
+  w.get().answers.set('poll', null)
+  w.get().at += 16_000
+  await r.tick()
+  await r.turnEnded('t1', `ACK ${NONCE}`, false)
+  expect(finals(w)).toHaveLength(0)
+  w.get().hasAddress = true
+  w.get().answers.delete('poll')
+  const next = w.receiver()
+  await next.tick()
+  expect(of(w.sent, 'register').at(-1)?.body.connection).toBe(connection)
+  expect(finals(w)).toMatchObject([{ id: 'AB-1', nonce: NONCE, status: 'acknowledged', reply: `ACK ${NONCE}` }])
+  await next.tick()
+  expect(finals(w)).toHaveLength(1)
+  expect(w.submitted.length).toBe(1)
+})
+
+test('a turn that ends while the reloaded plugin still reads its state keeps its receipt (#2649)', async () => {
+  const w = world()
+  await running(w)
+  const next = w.receiver()
+  // The poll's read of the stored state began before the turn ended and is answered after it.
+  let answered = (): void => undefined
+  w.get().onLoad = () => new Promise<void>(done => { answered = done })
+  const beside = next.tick()
+  await settle()
+  expect((await next.turnEnded('t1', `ACK ${NONCE}`, false)).isDelivery).toBe(true)
+  answered()
+  await beside
+  expect(finals(w)).toMatchObject([{ id: 'AB-1', nonce: NONCE, status: 'acknowledged', reply: `ACK ${NONCE}` }])
+  await next.tick()
+  expect(finals(w)).toHaveLength(1)
+  expect(received(w)).toBe(true)
+  expect(w.submitted.length).toBe(1)
+})
+
+test('an owed receipt is sent with the new connection after the board restarted (#2649)', async () => {
+  for (const lost of [BUSY, refusal('CONNECTOR_NOT_CONNECTED')]) {
+    const w = world()
+    const r = await running(w)
+    lose(w, lost)
+    await r.turnEnded('t1', `ACK ${NONCE}`, false)
+    save(w)
+    w.get().answers.set('poll', refusal('CONNECTOR_NOT_CONNECTED'))
+    await r.tick()
+    expect(finals(w)).toHaveLength(1)
+    w.get().answers.delete('poll')
+    await r.tick()
+    const fresh = w.get().kept?.connection
+    expect(finals(w)).toHaveLength(2)
+    expect(finals(w)[1]).toMatchObject({ connection: fresh, id: 'AB-1', nonce: NONCE, status: 'acknowledged' })
+    expect(finals(w)[0]?.connection).not.toBe(fresh)
+  }
+})
+
+test('an owed receipt the board refuses is dropped and the session receives again (#2649)', async () => {
+  for (const code of ['MESSAGE_DISMISSED', 'MESSAGE_EXPIRED', 'RECEIPT_CONFLICT', 'TARGET_MISMATCH']) {
+    const w = world()
+    const r = await running(w)
+    lose(w, BUSY)
+    await r.turnEnded('t1', `ACK ${NONCE}`, false)
+    lose(w, refusal(code))
+    await r.tick()
+    expect(finals(w)).toHaveLength(2)
+    await r.tick()
+    expect(finals(w)).toHaveLength(2)
+    expect(received(w)).toBe(true)
+  }
+})
+
+test('a receipt owed when the session is cleared or ends is not sent under the next session (#2649)', async () => {
+  const w = world()
+  const r = await running(w)
+  lose(w, BUSY)
+  await r.turnEnded('t1', `ACK ${NONCE}`, false)
+  save(w)
+  w.get().session = '66666666-2222-3333-4444-555555555555'
+  await r.tick()
+  await r.tick()
+  expect(finals(w)).toHaveLength(1)
+  expect(received(w)).toBe(true)
+  // The same while the board does not know this connection any more.
+  const away = world()
+  const gone = await running(away)
+  lose(away, BUSY)
+  await gone.turnEnded('t1', `ACK ${NONCE}`, false)
+  save(away)
+  away.get().answers.set('poll', refusal('CONNECTOR_NOT_CONNECTED'))
+  await gone.tick()
+  away.get().answers.delete('poll')
+  away.get().session = '88888888-2222-3333-4444-555555555555'
+  await gone.tick()
+  await gone.tick()
+  expect(finals(away)).toHaveLength(1)
+  expect(received(away)).toBe(true)
+  const ended = world()
+  const last = await running(ended)
+  lose(ended, BUSY)
+  await last.turnEnded('t1', `ACK ${NONCE}`, false)
+  save(ended)
+  await last.end()
+  ended.get().session = '77777777-2222-3333-4444-555555555555'
+  const next = ended.receiver()
+  await next.tick()
+  await next.tick()
+  expect(finals(ended)).toHaveLength(1)
+})
+
+test('an owed receipt is not sent while the connection is contested (#2649)', async () => {
+  const w = world()
+  const r = await running(w)
+  lose(w, BUSY)
+  await r.turnEnded('t1', `ACK ${NONCE}`, false)
+  save(w)
+  w.get().answers.set('poll', { status: 200, json: { messages: [], leaseMs: 15000, contested: true } })
+  await r.tick()
+  await r.tick()
+  expect(finals(w)).toHaveLength(1)
 })
