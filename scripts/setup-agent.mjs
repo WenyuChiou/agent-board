@@ -1144,13 +1144,15 @@ const main = () => {
     waiting = []
     ;({ approvals, revoked, unread } = decide())
     const changed = own.filter(agent => planOf(agent).changes.length)
+    const written = []
     for (const agent of changed) {
       let isDone = false
       try {
         const applied = run(agent, true, facts(agent).trust === true ? ['--hooks-approved'] : [])
         isDone = applied.applied === true && !applied.conflicts.length
       } catch {}
-      if (!isDone) part(agent, words('filesPart', { host: names[agent] }), false, setupCommand(['--agent', agent, '--update']))
+      if (isDone) written.push(agent)
+      else part(agent, words('filesPart', { host: names[agent] }), false, setupCommand(['--agent', agent, '--update']))
     }
     for (const agent of approvals) {
       const extra = [`--${agent}-trust`, ...(agent === 'codex' && updateCodex ? ['--codex-bin', updateCodex] : []), '--apply', '--json']
@@ -1165,9 +1167,12 @@ const main = () => {
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
     // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
-    const changedNames = changed.map(agent => names[agent])
+    // It stands beside a part that failed too (#2368), and an AI that uses a shared file this update wrote counts as well (#2363),
+    // unless its own line below says it failed or was skipped.
+    const holders = written.flatMap(agent => setupRecordChanges(planOf(agent), []).map(file => basename(file, '.json').slice('install-'.length)))
+    const changedNames = [...new Set([...written, ...holders])].filter(agent => written.includes(agent) || !failed.has(agent) && !skipped.includes(agent)).map(agent => names[agent])
     const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length || failed.size ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...(changedNames.length ? [words('updatedFiles', { agents: changedList })] : []), ...out, ...revokedLines, ...(asks.length || !kept.length || failed.size ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
