@@ -671,6 +671,19 @@ test('the line about a damaged board stands above the tasks, where a full termin
   assert.match(JSON.parse(act(['--json'])).notices[0], /^The board file was damaged/)
 }))
 
+test('a failure that a person can act on stands before the line about a damaged board (#2771)', () => lostFixture(({ paths, act, report, board, zero }) => {
+  report('synthetic-one', 'First task')
+  zero()
+  report('synthetic-one', 'Second task')
+  assert.equal(noticesOf(act).length, 1)
+  writeFileSync(paths.board, `${board()}\n<!-- auto session=`)
+  const [said] = noticesOf(act), printed = act(['--print']).replace(/\s+/g, ' ')
+  for (const text of [said, printed]) {
+    const cut = text.indexOf('progress.md'), damaged = text.indexOf('The board file was damaged')
+    assert.ok(cut >= 0 && damaged > cut, text)
+  }
+}))
+
 test('a zero-filled board without a copy says that its tasks are gone (#2771)', () => lostFixture(({ act, report, zero }) => {
   const line = "The board file was damaged, probably when the computer stopped, and there was no copy, so its tasks are gone. An AI's task returns with its next report; write the tasks you keep by hand again."
   zero()
