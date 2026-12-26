@@ -3186,6 +3186,244 @@ test('a background job counts in a session that was taken up again after its end
   expect(blockOf(world)).toContain('state=working')
 })
 
+// Background subagents, as the host tells of them: the start's answer names the subagent, and its own run ends with a turn.complete
+// that carries only that name. The prompt is the name here. A start in `held` is answered once its promise is.
+const subagents = (on: On) => {
+  const held = new Map<string, Promise<void>>()
+  on('agent.spawn', async ($, e) => {
+    await held.get(e.tool_use_id ?? '')
+    return { model: 'synthetic', agentId: e.prompt }
+  })
+  return held
+}
+const spawn = ($: Engine, agent: string, id: string, more: object = {}) => $.agent.spawn({ prompt: agent, background: true, tool_use_id: id, ...more } as never)
+const agentStarts = ($: Engine, agent: string) => $.turn.start({ text: 'Check the build', turnId: `${agent}-run`, agentId: agent })
+const agentEnds = ($: Engine, agent: string, reason: 'answer' | 'aborted' | 'error' = 'answer') =>
+  $.turn.complete({ answer: 'Checked.', durationMs: 1, isAborted: reason === 'aborted', turnId: `${agent}-run`, reason, agentId: agent })
+
+test('a background subagent that ends while a turn runs is taken off with no notice and the card waits on the person (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  await spawn($, 'agent-b', 'call-b')
+  await agentEnds($, 'agent-a')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-b'] })
+  expect(blockOf(world)).toContain('state=working')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await agentEnds($, 'agent-b')
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a background subagent that ends while the session is idle is taken off (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, soon, letGo } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(blockOf(world)).toContain('state=working')
+  await agentEnds($, 'agent-a')
+  await letGo()
+  expect(mirror()).toMatchObject(NO_JOBS)
+  // Its report starts a turn, and no notice names the call.
+  await $.prompt.submit({ text: '<agent-message from="agent-a">Checked.</agent-message>', origin: { kind: 'peer' }, wait: false } as never)
+  expect(await soon($.turn.start({ text: '<agent-message from="agent-a">Checked.</agent-message>', turnId: 't2' }))).toBe(true)
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a notice after a subagent has ended takes nothing more off and hides no later job (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  await launchBackground($, 'command-b')
+  await launchBackground($, '')
+  await agentEnds($, 'agent-a')
+  await hearEnd($, 'call-a', 't1')
+  await launchBackground($, '')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 3, backgroundJobIds: ['command-b'] })
+  // The same notice once more, now as the start of a turn.
+  await hearEnd($, 'call-a')
+  expect(await soon($.turn.start({ text: ended('call-a'), turnId: 't2' }))).toBe(true)
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 3, backgroundJobIds: ['command-b'] })
+})
+
+test('a stopped subagent and one whose run fails are taken off once (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  for (const one of ['a', 'b', 'c']) await spawn($, `agent-${one}`, `call-${one}`)
+  await agentEnds($, 'agent-a', 'aborted')
+  await agentEnds($, 'agent-b', 'error')
+  await agentEnds($, 'agent-b', 'error')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-c'] })
+  // The notice of the stopped one comes after that, and changes nothing.
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await hearEnd($, 'call-a', 't2')
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-c'] })
+})
+
+test('a subagent that ends before its start is answered is not left counted (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  let answer!: () => void
+  held.set('call-a', new Promise<void>(resolve => { answer = resolve }))
+  const starting = spawn($, 'agent-a', 'call-a')
+  await agentStarts($, 'agent-a')
+  await agentEnds($, 'agent-a')
+  answer()
+  await starting
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror().backgroundJobs ?? 0).toBe(0)
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await hearEnd($, 'call-a', 't2')
+  await launchBackground($, '')
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: [] })
+})
+
+test('a finished subagent that runs again is counted again and taken off at its end (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-1')
+  await agentEnds($, 'agent-a')
+  await agentStarts($, 'agent-a')
+  await spawn($, 'agent-a', 'call-2')
+  await hearEnd($, 'call-1', 't1')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-2'] })
+  expect(blockOf(world)).toContain('state=working')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await agentEnds($, 'agent-a')
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a subagent that is started again while it still counts is counted once (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-1')
+  await spawn($, 'agent-a', 'call-2')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-2'] })
+  await agentEnds($, 'agent-a')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+})
+
+test('an earlier run that ended while another start was open takes no later job off (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  let answer!: () => void
+  held.set('call-a', new Promise<void>(resolve => { answer = resolve }))
+  const starting = spawn($, 'agent-a', 'call-a')
+  // It ran in the foreground, and runs again in the background while that other start is still open.
+  await spawn($, 'front', 'call-front', { background: false })
+  await agentEnds($, 'front')
+  await spawn($, 'front', 'call-again')
+  answer()
+  await starting
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 2, backgroundJobIds: ['call-again', 'call-a'] })
+})
+
+test('a start left open by an ended session takes no job off the next one (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  let answer!: () => void
+  held.set('call-old', new Promise<void>(resolve => { answer = resolve }))
+  const late = spawn($, 'agent-old', 'call-old')
+  expect(await soon($.session.end({ reason: 'resume', sessionId: SESSION, resume: { id: SESSION } as never }))).toBe(true)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await agentEnds($, 'agent-a')
+  await spawn($, 'agent-a', 'call-a')
+  answer()
+  await late
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-a'] })
+})
+
+test('a session that ends right after its last subagent does not stay working on the board (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, clock, soon } = await heldSaves($, on, () => false, { hasList: false })
+  await spawn($, 'agent-a', 'call-a')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  for (let pass = 0; pass < 20 && !blockOf(world).includes('state=working'); pass += 1) {
+    await clock.advance(100)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  expect(blockOf(world)).toContain('state=working')
+  await agentEnds($, 'agent-a')
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  // Its only step was the line about the subagent.
+  expect(blockOf(world)).not.toContain('auto session=')
+})
+
+test('a first summary that comes after the session has ended does not open it again when its subagent was done (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, letGo, soon, clock } = await heldSaves($, on, () => false, { hasList: false })
+  await spawn($, 'agent-a', 'call-a')
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started them\nNEXT: Write the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Started.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  await agentEnds($, 'agent-a')
+  await clock.advance(10)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended', ...NO_JOBS })
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('the end of a subagent that is not counted takes no job off, now or later (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await launchBackground($, 'command-b')
+  await launchBackground($, '')
+  let answer!: () => void
+  held.set('call-a', new Promise<void>(resolve => { answer = resolve }))
+  const starting = spawn($, 'agent-a', 'call-a')
+  const others = { front: { background: false }, mate: { isTeammate: true }, flow: { workflow: { name: 'check' } }, inner: { parentAgentId: 'agent-a' } }
+  for (const [agent, more] of Object.entries(others)) {
+    await spawn($, agent, `call-${agent}`, more)
+    await agentEnds($, agent)
+  }
+  answer()
+  await starting
+  // One of them runs again, this time in the background.
+  await spawn($, 'front', 'call-again')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 4, backgroundJobIds: ['command-b', 'call-a', 'call-again'] })
+})
+
+test('a subagent of an ended session that ends later changes nothing (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  expect(await soon($.session.end({ reason: 'resume', sessionId: SESSION, resume: { id: SESSION } as never }))).toBe(true)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await launchBackground($, 'call-a')
+  await agentEnds($, 'agent-a')
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-a'] })
+})
+
 test('a question asked in a later turn while a background job runs still waits on you', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: true }
   const clock = engineBeneath(on, world)
