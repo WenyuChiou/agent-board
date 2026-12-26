@@ -1,4 +1,4 @@
-import { closingLinesOf, eolOf, HIDDEN, linesOf, manualTaskLast, scanBlocks, seenOf } from './blocks'
+import { closingLinesOf, eolOf, linesOf, manualTaskLast, scanBlocks, seenOf } from './blocks'
 import type { BlockSpan } from './blocks'
 
 // A hard stop of the computer can leave progress.md at its full length with zero bytes where its text was (#2771): the file
@@ -57,65 +57,75 @@ const piecesOf = (lines: string[]): Piece[] => {
 // Blocks of one conversation: two reporters of an AI name it differently, and one name has one block for its next report.
 const isOneConversation = (a: BlockSpan, b: BlockSpan): boolean => a.session === b.session ||
   a.resume != null && a.resume === b.resume && (a.agent || 'claude').toLowerCase() === (b.agent || 'claude').toLowerCase()
-// The end of a comment or a fence that begins in these lines is outside them, for a reader of the board or for a reporter,
-// which reads one character for each byte.
-const isOpen = (lines: string[]): boolean => [lines, lines.map(asRead)].some(one => seenOf([...one, '## End']).at(-1) === HIDDEN)
+// The copy and a damaged board are put together only when no line of them can be read in two ways. A code fence, a comment that
+// stands before other text or goes over more than one line, and a wide space before the first word of a line are taken
+// differently by a reader and by a reporter, or once the zeros took their other end. A comment alone on its line, or at the
+// end of one, hides nothing else.
+const isPlain = (text: string): boolean => linesOf(text).map(asRead).every(line => {
+  const rest = line.replace(/<!--(?!-?>)(?:(?!<!--|-->).)*-->\s*$/, '')
+  return !/^\s*(?:```|~~~)|<!--|-->/.test(rest) && !/[\r\u2028\u2029]|^[^\p{L}\p{N}]*[^\S \t]/u.test(line)
+})
 const isBlank = (line: string): boolean => line.trim() === ''
 // Each character here is one byte of the text, and a letter can end with a byte that reads as a space on its own.
 export const trimmed = (line: string): string => line.replace(/[ \t\r]+$/, '')
 const upTo = (text: string, line: number): string => text.split('\n').slice(0, line).map(one => `${one}\n`).join('')
 
-// The damaged text without its zeros. A last line that opens a comment would hide all that is written after it, so it goes.
-// Three things that the zeros cut off at the end are made whole: a block gets its last line, so that its next report takes
-// the place of all of it; a block without a title yet, and a title of the copy without a step yet, show nothing here, so
-// they go and the copy's own form of them comes back.
-const readOf = (lost: LostBoard, olds: Piece[]): string => {
+// The text before the zeros. A last line that opens a comment would hide all that is written after it, so it goes.
+const headOf = (before: string): string => {
+  const at = before.lastIndexOf('\n') + 1, last = before.slice(at)
+  return last.lastIndexOf('<!--') > last.lastIndexOf('-->') ? before.slice(0, at) : before
+}
+
+// The damaged text without its zeros. Three things that the zeros cut off at the end are made whole: a block gets its last
+// line, so that its next report takes the place of all of it; a block without a title yet, and a title of the copy without a
+// step yet, show nothing here, so they go and the copy's own form of them comes back.
+const readOf = (lost: LostBoard, head: string, olds: Piece[]): string => {
   if (lost.isAdded) return lost.after
-  const eol = eolOf(lost.before), at = lost.before.lastIndexOf('\n') + 1, last = lost.before.slice(at)
-  const head = last.lastIndexOf('<!--') > last.lastIndexOf('-->') ? lost.before.slice(0, at) : lost.before
+  const eol = eolOf(lost.before)
   if (!isBlank(lost.after)) return `${head}${head === '' || head.endsWith('\n') ? '' : eol}[...]${lost.after}`
   const lines = head.split(/\r?\n/), cut = piecesOf(lines).at(-1)
   if (cut === undefined || cut.span?.isClosed === true || !lines.slice(cut.end + 1).every(isBlank)) return head
   if (cut.span === null) return cut.end === cut.start && cut.title !== '' && olds.some(old => old.span === null && old.lines[0]!.startsWith(cut.lines[0]!)) ? upTo(head, cut.start) : head
-  return cut.lines.some(line => TITLE.test(asRead(line))) ? `${upTo(head, cut.end)}${cut.lines.at(-1)!}${eol}<!-- /auto session=${cut.span.session} -->${eol}` : upTo(head, cut.start)
+  return cut.lines.some(line => TITLE.test(line)) ? `${upTo(head, cut.end)}${cut.lines.at(-1)!}${eol}<!-- /auto session=${cut.span.session} -->${eol}` : upTo(head, cut.start)
 }
 
-// The board after a loss is the damaged text itself, line for line. The last good copy only adds what that text says nothing
-// of: whole blocks of other conversations, and whole tasks kept by hand with a title that is not there. They come at the end,
-// as sections of their own. Nothing is matched by likeness and nothing is chosen by a time, since a wrong guess would open a
-// question that is answered. All else that only the copy has is `unused`: the caller keeps it in a file.
-export const restoredBoard = (copy: string, lost: LostBoard): { board: string; unused: string[] } => {
-  const lines = linesOf(copy), olds = piecesOf(lines), own = readOf(lost, olds), unused: string[] = [], added: string[] = []
+// A file of nothing but zeros becomes the last good copy. After any other loss the board is the damaged text itself, line for
+// line, and the copy only adds what that text says nothing of: whole blocks of other conversations, and whole tasks kept by
+// hand with a title that is not there. They come at the end, as sections of their own. Nothing is matched by likeness and
+// nothing is chosen by a time, since a wrong guess would open a question that is answered. All else that only the copy has is
+// `unused`: the caller keeps it in a file. Null: one of the two is not plain, so the damaged file stays for a person to see to.
+export const restoredBoard = (copy: string, lost: LostBoard): { board: string; unused: string[] } | null => {
+  const head = headOf(lost.before), unused: string[] = [], added: string[] = []
+  if (isBlank(head + lost.after)) return { board: copy, unused }
+  // The first line after a hole can be the rest of a marker.
+  if (![copy, head, lost.isAdded ? lost.after : lost.after.replace(/^[^\n]*?-->/, '')].every(isPlain)) return null
+  const lines = linesOf(copy), olds = piecesOf(lines), own = readOf(lost, head, olds)
   if (isBlank(own)) return { board: copy, unused }
-  const ownLines = own.split(/\r?\n/), read = ownLines.map(asRead), seen = seenOf(read), mine = piecesOf(ownLines), here = new Set(ownLines.map(trimmed))
+  const ownLines = own.split(/\r?\n/), mine = piecesOf(ownLines), here = new Set(ownLines.map(trimmed))
   const titles = new Set(mine.flatMap(one => one.span === null ? one.title : [])), spans = mine.flatMap(one => one.span ?? [])
   // What a hole left of a task that lost its beginning: steps without a title of their own, and the last line of a block.
   const loose = new Set([...mine, ...piecesOf(lost.after.split(/\r?\n/))].flatMap(one => one.span === null && one.title === '' ? one.steps : []))
-  const ends = new Set(seen.flatMap(line => /<!--\s*\/auto\s+session=(\S+)/.exec(line)?.[1] ?? []))
+  const ends = new Set(ownLines.flatMap(line => /<!--\s*\/auto\s+session=(\S+)/.exec(line)?.[1] ?? []))
   const isHere = (old: Piece): boolean => old.steps.some(step => loose.has(step)) ||
     (old.span === null ? old.title === '' || titles.has(old.title) : ends.has(old.span.session) || spans.some(one => isOneConversation(one, old.span!)))
-  // Nothing comes after an end that a comment or a fence hides: there the added part goes before the first project.
-  const place = !isOpen(ownLines) ? ownLines.length : seen.findIndex((line, at) => HEADING.test(line) && line === read[at])
   const keep = (part: string[]): void => {
     if (part.every(line => isBlank(line) || here.has(trimmed(line)))) return
     for (const line of part) if (!isBlank(line)) unused.push(line)
     unused.push('')
   }
-  const told = lines.map(asRead), shown = seenOf(told)
-  const free = (from: number, to: number): string[] => lines.slice(from, to).filter((_, at) => !HEADING.test(told[from + at]!) || shown[from + at] !== told[from + at])
+  const keepFree = (from: number, to: number): void => keep(lines.slice(from, to).filter(line => !HEADING.test(line)))
   let next = 0, heading = -1
   for (const old of olds) {
-    keep(free(next, old.start))
+    keepFree(next, old.start)
     next = old.end + 1
     const title = lines[old.heading]
-    if (place < 0 || title === undefined || !HEADING.test(seenOf([asRead(title)])[0]!) || isOpen([title]) || old.span?.isClosed === false || isHere(old) || isOpen(old.lines)) { keep(old.lines); continue }
+    if (title === undefined || old.span?.isClosed === false || isHere(old)) { keep(old.lines); continue }
     if (heading !== old.heading) added.push(title, '')
     heading = old.heading
     added.push(old.lines.join('\n'), '')
   }
-  keep(free(next, lines.length))
+  keepFree(next, lines.length)
   if (added.length === 0) return { board: own, unused }
-  const eol = eolOf(own), text = `${added.join('\n').split('\n').join(eol)}${eol}`
-  if (place < ownLines.length) return { board: `${upTo(own, place)}${text}${own.split('\n').slice(place).join('\n')}`, unused }
-  return { board: `${own}${own.endsWith('\n') ? '' : eol}${/\n\r?\n$/.test(own) ? '' : eol}${text}`, unused }
+  const eol = eolOf(own)
+  return { board: `${own}${own.endsWith('\n') ? '' : eol}${/\n\r?\n$/.test(own) ? '' : eol}${added.join('\n').split('\n').join(eol)}${eol}`, unused }
 }

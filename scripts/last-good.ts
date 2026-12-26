@@ -101,7 +101,7 @@ export const keepCopyLater = (progress: string, bytes: Buffer): void => {
 // `damaged` is the file as it was read: two damaged files can mend to the same text.
 export type MendedBoard = { bytes: Buffer; damaged: Buffer; copyAt: string | null; remains: Buffer | null }
 
-// What a lost board becomes, or null for a board that is not lost; nothing is written. Bytes pass through as latin1, so no
+// What a lost board becomes, or null for a board that is not lost or that stays as it is; nothing is written. Bytes pass through as latin1, so no
 // text is changed on the way. A copy that is there and cannot be read now (another program holds it) fails the call: writing
 // without it would lose it for good.
 export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null => {
@@ -117,7 +117,9 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
-  const { board, unused } = restoredBoard(copy, lost)
+  const restored = restoredBoard(copy, lost)
+  if (restored === null) return null
+  const { board, unused } = restored
   // What is on the board needs no second file: the copy's other form of a task there, and a part with a line that is not on it.
   const kept = new Set(linesOf(board).map(trimmed))
   const isKept = (part: string): boolean => linesOf(part).every(line => kept.has(trimmed(line)) || board.includes(trimmed(line)))

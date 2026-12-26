@@ -962,30 +962,12 @@ test('a task of the copy above every project heading gets no project from the da
   assert.ok(unused.includes('- [ ] One'))
 })
 
-test('a comment before a step without a title does not bring its older form back (#2771)', async () => {
-  const own = '## Work\n<!-- note -->- [x] Deploy?\n'
-  assert.deepEqual(await restored('## Work\n<!-- note -->- [?] Deploy?\n', `${own}${ZEROS}`), { board: own, unused: ['<!-- note -->- [?] Deploy?', ''] })
-})
-
 test('a task that the zeros cut gets no rest from another project, nor when two tasks could be the one (#2771)', async () => {
   const alpha = '## Alpha\n- [ ] Review\n- [?] Deploy Alpha?\n', own = `${alpha}- [ ] Log\n## Beta\n- [ ] Review\n`
   assert.equal((await restored(alpha, `${own}${ZEROS}`)).board, own)
   const call = (...steps) => `### Call\n${steps.map(step => `- ${step}\n`).join('')}\n`
   const two = `## Work\n\n${call('[ ] First', '[x] Which day?')}${call('[ ] First')}`
   assert.equal((await restored(`## Work\n\n${call('[ ] First', '[?] Which day?')}${call('[ ] First', '[ ] Second')}`, `${two.trimEnd()}\n${ZEROS}`)).board, `${two.trimEnd()}\n`)
-})
-
-test('a comment that a task of the copy opens and the next heading closes hides nothing (#2771)', async () => {
-  const live = '## Live\n### Release\n- [?] Deploy?\n'
-  const { board, unused } = await restored(`## Old\n### Before\n- [x] Done\n<!-- note\n-->${live}\n### Later\n- [ ] Tidy\n`, `${ZEROS}\n${live}`)
-  assert.equal(board, `\n${live}`)
-  assert.deepEqual(unused, ['### Before', '- [x] Done', '<!-- note', '', '-->## Live', '', '### Later', '- [ ] Tidy', ''])
-  const { board: under } = await restored(`## Old\n\n${ONE}`, `${ZEROS}<!-- note\n-->${live}`)
-  assert.equal(under, `[...]<!-- note\n-->${live}\n## Old\n\n${ONE}\n`)
-  // Where nothing of the copy has a place, the damaged text stays as it is, and the copy's tasks are in the file.
-  const shut = await restored(`## Old\n\n${ONE}`, `- [ ] No project\n${ZEROS}\n<!-- note\n`)
-  assert.equal(shut.board, '- [ ] No project\n[...]\n<!-- note\n')
-  assert.ok(shut.unused.includes('- [ ] One'))
 })
 
 test('of two hand-kept tasks with one title neither comes back beside the other, whatever comment names their writer (#2771)', async () => {
@@ -998,47 +980,47 @@ test('of two hand-kept tasks with one title neither comes back beside the other,
   assert.equal((await restored(both, `## Work\n\n${ONE}${ZEROS}`)).board, `## Work\n\n${ONE}\n${both}\n`)
 })
 
-test('a fence is found as a reader of the board finds it, whatever letter stands before it (#2771)', async () => {
+test('a loss in a board that can be read in two ways is not mended, and a file of zeros gets such a copy back whole (#2771)', async () => {
   const bytes = text => Buffer.from(text).toString('latin1')
-  const live = '\n## Live\n### Release\n- [?] Deploy?\n', old = '## Files\n\n### Old\n- [ ] File\n'
-  for (const fence of ['\u3000~~~', '\u00a0```', '~~~']) {
-    const { board, unused } = await restored(bytes(`# Progress\n${old}${fence}\n## Example\n${fence}\n${live}`), bytes(`# Progress\n${ZEROS}${live}`))
-    assert.equal(board, bytes(`# Progress\n[...]${live}\n${old}${fence}\n## Example\n${fence}\n\n`), fence)
-    assert.deepEqual(unused, [])
-    // Without its end the fence would hide what comes after it.
-    const open = await restored(bytes(`# Progress\n${old}${fence}\n## Example\n`), bytes(`# Progress\n${ZEROS}${live}`))
-    assert.equal(open.board, bytes(`# Progress\n[...]${live}`), fence)
-    assert.ok(open.unused.includes('- [ ] File'))
+  const live = '\n## Live\n### Release\n- [?] Deploy?\n', asked = '<!-- auto session=aaaaaaaa agent=codex state=waiting updated=2026-12-20T10:00:00Z -->\n'
+  for (const [copy, damaged] of [
+    // The zeros can have taken one end of a fence, or a fence can hide what looks like a project.
+    [`## Work\n### Prep\n- [x] Build\n~~~\nA\n~~~\n### Release\n~~~\nB\n~~~\n- [?] Ship?\n`, `## Work\n### Prep\n- [x] Build\n~~~\n${ZEROS}\n~~~\n- [x] Ship?\n`],
+    [`## Work\n~~~\n## Keep this note\n~~~\n### Live\n- [ ] File\n`, `## Work\n${ZEROS}\n### Live\n- [ ] File\n`],
+    [`## Work\n\n${ONE}\n\`\`\`\n## Not a heading\n`, `## Work\n\n${TWO}${ZEROS}`],
+    // A reader takes a wide space for a space, and a reporter does not.
+    [`## Files\n\n### Old\n- [ ] File\n\u3000~~~\n## Example\n\u3000~~~\n${live}`, `${ZEROS}${live}`],
+    [`## Files\n\n### Old\n- [ ] File\n\u00a0\`\`\`\nexample\n\`\`\`\n`, `## Files\n${ZEROS}`],
+    [`## Work\n${asked}###\u3000Release\n- [ ] Build\n<!-- /auto session=aaaaaaaa -->\n`, `## Work\n${asked}###\u3000Release\n- [?] Deploy?\n${ZEROS}`],
+    // A comment before other text, over two lines, or without an end.
+    [`## Work\n${asked}<!-- note -->### Release\n- [ ] Build\n<!-- /auto session=aaaaaaaa -->\n`, `## Work\n${asked}<!-- note -->### Release\n- [?] Deploy?\n${ZEROS}`],
+    [`## Old\n### Before\n- [x] Done\n<!-- note\n-->${live}`, `${ZEROS}\n${live}`],
+    [`## Old\n\n${ONE}`, `- [ ] No project\n${ZEROS}\n<!-- note\n`],
+    [`## Old\n\n${ONE}`, `## Work\n<!-->\n### Live\n- [ ] File\n${ZEROS}`],
+  ]) {
+    assert.equal(await restored(bytes(copy), bytes(damaged)), null, damaged)
+    assert.deepEqual(await restored(bytes(copy), ZEROS), { board: bytes(copy), unused: [] })
   }
+  // A comment alone on its line, or at the end of one, hides nothing else.
+  const noted = `## Work\n<!-- kept by hand -->\n### By hand <!-- session=aaaaaaaa -->\n- [ ] Step\n`
+  assert.equal((await restored(`${noted}\n${TWO}`, `${noted}${ZEROS}`)).board, `${noted}\n## Work\n\n${TWO}\n`)
 })
 
-test('a fence that a reader of the board and a reporter read differently is not put on the board (#2771)', async () => {
-  const bytes = text => Buffer.from(text).toString('latin1')
-  const { board, unused } = await restored(bytes('## Work\n### Notes\n- [ ] Check\n\u3000~~~\nexample\n~~~\n'), `## Work\n${ZEROS}`)
-  assert.equal(board, '## Work\n')
-  for (const line of ['- [ ] Check', 'example']) assert.ok(unused.includes(line), line)
-})
-
-test('a block whose title begins with a wide space keeps its question (#2771)', async () => {
-  const bytes = text => Buffer.from(text).toString('latin1')
-  const start = '## Work\n<!-- auto session=aaaaaaaa agent=codex state=waiting updated=2026-12-20T10:00:00Z -->\n###\u3000Release\n', end = '<!-- /auto session=aaaaaaaa -->\n'
-  const { board } = await restored(bytes(`${start}- [ ] Build\n${end}`), `${bytes(`${start}- [?] Deploy?\n`)}${ZEROS}`)
-  assert.equal(board, bytes(`${start}- [?] Deploy?\n${end}`))
-})
+test('a damaged board with a code fence takes the next report as before, and its copy stays (#2771)', () => lostFixture(({ paths, copy, note, report, board }) => {
+  writeFileSync(paths.board, `${HAND}\n~~~\nA note\n~~~\n`)
+  report('synthetic-one', 'First task')
+  const whole = readFileSync(copy, 'utf8'), damaged = `${whole.slice(0, whole.lastIndexOf('~~~') + 4)}${ZEROS}`
+  writeFileSync(paths.board, damaged)
+  report('synthetic-two', 'Second task')
+  assert.ok(board().includes(ZEROS) && board().includes('### Second task'))
+  assert.deepEqual([readFileSync(copy, 'utf8'), existsSync(note)], [whole, false])
+}))
 
 test('a step after a hole can belong to a task that lost its title there, so that task goes to the file (#2771)', async () => {
   const own = '## Work\n### Prep\n- [x] Build\n'
   const { board, unused } = await restored(`${own}### Release\n- [?] Ship?\n\n${ONE}`, `${own}${ZEROS}\n- [x] Ship?\n`)
   assert.equal(board, `${own}[...]\n- [x] Ship?\n\n## Work\n\n${ONE}\n`)
   for (const line of ['### Release', '- [?] Ship?']) assert.ok(unused.includes(line), line)
-})
-
-test('a line in a fence that looks like a project goes to the file with the rest of the note (#2771)', async () => {
-  const live = '### Live\n- [ ] File\n'
-  const { board, unused } = await restored(`## Work\n~~~\n## Keep this note\n~~~\n${live}`, `## Work\n${ZEROS}\n${live}`)
-  assert.equal(board, `## Work\n[...]\n${live}`)
-  assert.ok(unused.includes('## Keep this note'))
-  assert.ok(!unused.includes('## Work'))
 })
 
 test('a copy of many thousand lines adds them all to a damaged board (#2771)', async () => {
@@ -1048,8 +1030,8 @@ test('a copy of many thousand lines adds them all to a damaged board (#2771)', a
   assert.ok(board.includes('- [?] Deploy?'))
 })
 
-test('free lines of the copy go to the file, and a fence that nothing closes hides no task (#2771)', async () => {
-  const copy = `# Progress\n\n> How I use this board\n\n## Work\n\nA free line\nAnother one\n\n${ONE}\n\`\`\`\n## Not a heading\n`
+test('free lines of the copy go to the file (#2771)', async () => {
+  const copy = `# Progress\n\n> How I use this board\n\n## Work\n\nA free line\nAnother one\n\n${ONE}`
   const { board, unused } = await restored(copy, `# Progress\n\n## Work\n\nA free line\n\n${TWO}${ZEROS}`)
   assert.equal(board, `# Progress\n\n## Work\n\nA free line\n\n${TWO}\n## Work\n\n${ONE}\n`)
   for (const line of ['> How I use this board', 'Another one']) assert.ok(unused.includes(line))
