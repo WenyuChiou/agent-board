@@ -702,16 +702,17 @@ describe('setup --remove', { concurrency: 4 }, () => {
   // `name`: the process name the board runs under (Linux), set in /proc/self/comm before it is ready (Node 24 names its main
   // thread MainThread whatever the program's name). `exits`: whether a 200 ends it.
   // `watch`: the board ends 700 ms after its 200 and logs how many of these files are there then. A `status` of 0 never answers.
-  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true, watch = [] } = {}) => {
+  // `slowMs`: how long a request without this board's token waits for its 403.
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true, watch = [], slowMs = 0 } = {}) => {
     const script = join(home, `stand-in-board-${startedStandIns += 1}.cjs`), log = script.replace(/\.cjs$/, '.log')
     writeFileSync(script, [
       "const http = require('node:http'), fs = require('node:fs')",
-      "const [file, path, status, log, exits, name, watched] = process.argv.slice(2), watch = JSON.parse(watched)",
+      "const [file, path, status, log, exits, name, watched, slowMs] = process.argv.slice(2), watch = JSON.parse(watched)",
       "const end = () => { if (watch.length) fs.appendFileSync(log, 'ended with ' + watch.filter(one => fs.existsSync(one)).length + ' files\\n'); process.exit(0) }",
       "if (name) fs.writeFileSync('/proc/self/comm', name)",
       "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
       "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
-      "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { res.writeHead(403); res.end('{}'); return }",
+      "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { setTimeout(() => { res.writeHead(403); res.end('{}') }, Number(slowMs)); return }",
       "  try { JSON.parse(body) } catch { res.writeHead(400); res.end('{}'); return }",
       "  if (status === '0') return",
       "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200' && exits === 'yes') setTimeout(end, watch.length ? 700 : 0) })",
@@ -722,7 +723,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // first process reaps nothing does.
     const quote = word => `'${word.replaceAll("'", "'\\''")}'`
     const node = process.execPath
-    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name, JSON.stringify(watch)]
+    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name, JSON.stringify(watch), String(slowMs)]
     const child = isUnreaped
       ? spawn('/bin/sh', ['-c', `${[node, ...args].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
       : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
@@ -1107,6 +1108,19 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.ok(other.exitCode === null && other.signalCode === null, 'the other program still runs')
       isGone(home)
     } finally { other.kill() }
+  }))
+
+  // As a Windows computer that takes two seconds to refuse a closed port: a slow no is still a no, not a page that stays.
+  test('remove --apply removes the files when another program at the recorded port takes over two seconds to say no', () => removeHome('setup-remove-page-slow-', async ({ home }) => {
+    const other = await standIn(home, { slowMs: 2300 })
+    try {
+      await writeRecord(recordOf(home), readFileSync(recordOf(home), 'utf8').replace('?t=stand-in', '?t=old-board'))
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(other.requests(), ['POST /api/close'], 'it was asked once')
+      assert.equal(other.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { other.stop() }
   }))
 
   test('remove --apply sends no request for a record that is zeros or a link', () => removeHome('setup-remove-page-zeros-', async ({ home, run }) => {
