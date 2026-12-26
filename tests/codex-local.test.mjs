@@ -22176,6 +22176,31 @@ test('an older block on one board does not come back over a newer report that an
   }
 }))
 
+test('of two boards with a block of the same second, the one a record was not rebuilt from keeps its report until the next one', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'synthetic-same-second', next = secondsApart(), second = join(f.home, 'boards', 'same-second', 'progress.md')
+  f.save(second, '## Synthetic second board\n')
+  const report = (step, ...more) => assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...more], { title: 'Synthetic task', state: 'working', steps: [step] }).status, 0)
+  const status = (state, ...more) => f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next(), ...more], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' })
+  const time = next()
+  report('- [~] First step', ...time)
+  report('- [~] Second step', ...time, '--progress-file', second)
+  const row = readFileSync(second, 'utf8')
+  const updated = text => Date.parse(/ updated=(\S+)/.exec(text)[1])
+  assert.equal(updated(row), updated(readFileSync(f.progress, 'utf8')))
+  breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+  assert.equal(status('working').status, 0)
+  for (const state of ['waiting', 'working']) {
+    status(state, '--progress-file', second)
+    assert.equal(readFileSync(second, 'utf8'), row, state)
+  }
+  report('- [~] Third step', ...next(), '--progress-file', second)
+  assert.equal(status('waiting', '--progress-file', second).status, 0)
+  assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[~\] Third step\n/)
+  assert.equal(status('working').status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /### Synthetic task\n- \[~\] Third step\n/)
+}))
+
 test('a record rebuilt from the older of two boards takes the newer one from the other board, and keeps it', () => fixture(f => {
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
   const id = 'synthetic-older-board', next = secondsApart(), second = join(f.home, 'boards', 'newer', 'progress.md')
