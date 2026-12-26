@@ -945,6 +945,37 @@ test('a step without a title above it is a task, and its older form does not com
   }
 })
 
+test('a task of the copy above every project heading gets no project from the damaged board (#2771)', async () => {
+  const { board } = await restored(`${ONE}\n## Work\n\n${TWO}`, `# Progress\n\n## Home\n\n### By hand\n- [ ] Step\n${ZEROS}`)
+  assert.equal(board, `# Progress\n\n${ONE}\n## Home\n\n### By hand\n- [ ] Step\n\n## Work\n\n${TWO}\n`)
+})
+
+test('a comment before a step without a title does not bring its older form back (#2771)', async () => {
+  const own = '## Work\n<!-- note -->- [x] Deploy?\n'
+  assert.deepEqual(await restored('## Work\n<!-- note -->- [?] Deploy?\n', `${own}${ZEROS}`), { board: own, unused: ['<!-- note -->- [?] Deploy?', ''] })
+})
+
+test('a task that the zeros cut gets no rest from another project, nor when two tasks could be the one (#2771)', async () => {
+  const alpha = '## Alpha\n- [ ] Review\n- [?] Deploy Alpha?\n', own = `${alpha}- [ ] Log\n## Beta\n- [ ] Review\n`
+  assert.equal((await restored(alpha, `${own}${ZEROS}`)).board, own)
+  const call = (...steps) => `### Call\n${steps.map(step => `- ${step}\n`).join('')}\n`
+  const two = `## Work\n\n${call('[ ] First', '[x] Which day?')}${call('[ ] First')}`
+  assert.equal((await restored(`## Work\n\n${call('[ ] First', '[?] Which day?')}${call('[ ] First', '[ ] Second')}`, `${two.trimEnd()}\n${ZEROS}`)).board, `${two.trimEnd()}\n`)
+})
+
+test('a comment that a task of the copy opens and the next heading closes hides nothing (#2771)', async () => {
+  const live = '## Live\n### Release\n- [?] Deploy?\n'
+  const { board, unused } = await restored(`## Old\n- [x] Done\n<!-- note\n-->${live}\n### Later\n- [ ] Tidy\n`, `${ZEROS}\n${live}`)
+  assert.equal(board, `## Live\n\n### Later\n- [ ] Tidy\n\n${live}`)
+  assert.deepEqual(unused, ['- [x] Done', '<!-- note', ''])
+  const { board: under } = await restored(`## Old\n\n${ONE}`, `${ZEROS}<!-- note\n-->${live}`)
+  assert.equal(under, `[...]<!-- note\n-->${live}\n## Old\n\n${ONE}\n`)
+  // Where nothing of the copy has a place, the damaged text stays as it is, and the copy's tasks are in the file.
+  const shut = await restored(`## Old\n\n${ONE}`, `- [ ] No project\n${ZEROS}\n<!-- note\n`)
+  assert.equal(shut.board, '- [ ] No project\n[...]\n<!-- note\n')
+  assert.ok(shut.unused.includes('- [ ] One'))
+})
+
 test('of two hand-kept tasks with one title the one that the zeros took comes back (#2771)', async () => {
   const call = step => `### Call\n- [ ] ${step}\n`
   const { board, unused } = await restored(`## Work\n\n${call('First')}\n${call('Second')}`, `## Work\n\n${call('Second')}\n${ONE}${ZEROS}`)
