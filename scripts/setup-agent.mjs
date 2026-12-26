@@ -177,7 +177,7 @@ const summaries = [
     "updateHook": "{host}: the {event} hook runs another command.\n    Now: {before}\n    New: {after}",
     "updateLoaded": "Code your agents run changes: {files}",
     "updateUse": "New: {use} Off switch: {off}",
-    "updateUses": "New: {uses}",
+    "updateUses": "New: {uses} Off switch: Settings.",
     "updateDetails": "Details: {file}",
     "updateDetailsFailed": "Details could not be saved to {file}.",
     "updateKept": "Setup kept files you edited. Details: {file}",
@@ -203,7 +203,7 @@ const summaries = [
     "updateLater": "Nothing changed. To update, run this in a terminal and answer y: {command}",
     "updatePlugin": "This board comes from the Claude Code plugin, so setup leaves it alone. Update the plugin with claude plugin update agent-board@agent-board, then start a new Claude Code session.",
     "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}",
-    "useVersionCheck": "Once a day, the board asks npm for the newest version number.",
+    "useVersionCheck": "The board checks npm daily for updates.",
     "useVersionCheckOff": "\"Check for new versions\" in the board's Settings."
   },
   {
@@ -295,7 +295,7 @@ const summaries = [
     "updateHook": "{host}：{event} hook 會改跑另一個命令。\n    現在：{before}\n    更新後：{after}",
     "updateLoaded": "agent 會執行的程式碼有變更：{files}",
     "updateUse": "新功能：{use}關閉方式：{off}",
-    "updateUses": "新功能：{uses}",
+    "updateUses": "新功能：{uses}可在設定關閉。",
     "updateDetails": "詳細資料：{file}",
     "updateDetailsFailed": "詳細資料無法存到 {file}。",
     "updateKept": "setup 保留了你改過的檔案。詳細資料：{file}",
@@ -321,7 +321,7 @@ const summaries = [
     "updateLater": "沒有任何變更。要更新，請在終端機執行這個命令並回答 y：{command}",
     "updatePlugin": "這個看板來自 Claude Code 外掛，setup 不會動它。請用 claude plugin update agent-board@agent-board 更新外掛，再開一個新的 Claude Code 工作階段。",
     "updateNone": "這裡還沒設定 Agent Board，所以沒有可更新的東西。設定它：{command}",
-    "useVersionCheck": "看板每天向 npm 查一次最新的版本號。",
+    "useVersionCheck": "每天向 npm 查新版。",
     "useVersionCheckOff": "看板設定裡的「檢查新版本」。"
   },
   {
@@ -413,7 +413,7 @@ const summaries = [
     "updateHook": "{host}：{event} hook 会改为运行另一个命令。\n    现在：{before}\n    更新后：{after}",
     "updateLoaded": "agent 会运行的代码有变更：{files}",
     "updateUse": "新功能：{use}关闭方式：{off}",
-    "updateUses": "新功能：{uses}",
+    "updateUses": "新功能：{uses}可在设置里关闭。",
     "updateDetails": "详细信息：{file}",
     "updateDetailsFailed": "详细信息无法保存到 {file}。",
     "updateKept": "setup 保留了你改过的文件。详细信息：{file}",
@@ -439,7 +439,7 @@ const summaries = [
     "updateLater": "没有任何更改。要更新，请在终端运行这个命令并回答 y：{command}",
     "updatePlugin": "这个看板来自 Claude Code 插件，setup 不会动它。请用 claude plugin update agent-board@agent-board 更新插件，再开一个新的 Claude Code 会话。",
     "updateNone": "这里还没设置 Agent Board，所以没有可更新的东西。设置它：{command}",
-    "useVersionCheck": "看板每天向 npm 查询一次最新的版本号。",
+    "useVersionCheck": "每天向 npm 查新版。",
     "useVersionCheckOff": "看板设置里的「检查新版本」。"
   }
 ]

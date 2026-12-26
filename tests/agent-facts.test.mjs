@@ -8,7 +8,7 @@ const loader = registerHooks({
     return nextResolve(specifier, context)
   },
 })
-const { agentFacts, factsLine } = await import('../hooks/agent-facts.ts')
+const { agentFacts, factsLine, isMendedByMessage } = await import('../hooks/agent-facts.ts')
 const { confirmKey, confirmTask, scanBlocks } = await import('../hooks/blocks.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
@@ -61,6 +61,16 @@ test('only a failed save of a report, later than the newest block and recent, st
   assert.equal(facts({ lines: [...lines, ...block('cursor', 1, 'b2c3d4e5')], log: failed(10) }).reports.kind, 'yes', 'the next saved report')
   assert.deepEqual(facts({ log: `${failed(20)}\n${failed(10)}\n${failed(15)}` }).reports, { kind: 'stopped', at: Date.parse(at(10)) }, 'no block at all: the newest failure is the one named')
   assert.equal(facts({ log: failed(25 * 60) }).reports.kind, 'notYet', 'older than doctor calls recent')
+})
+
+test('a hook that cannot run its worker is told from a report that failed once: only the next report of the second is saved (#2685)', () => {
+  const lines = block('cursor', 30), broken = { kind: 'stopped', at: Date.parse(at(10)), isHookBroken: true }
+  for (const code of ['HOOK_WORKER_UNAVAILABLE', 'REPORTER_UPGRADE_REQUIRED']) assert.deepEqual(facts({ lines, log: failed(10, `cursor ${code}`) }).reports, broken, code)
+  // The newest failure tells: a later one of the other kind, in the log or the queue, had a hook that ran.
+  const log = `${failed(10, 'cursor HOOK_WORKER_UNAVAILABLE')}\n${failed(8)}`
+  assert.deepEqual(facts({ lines, log }).reports, { kind: 'stopped', at: Date.parse(at(8)) })
+  assert.deepEqual(facts({ lines, log: failed(10, 'cursor HOOK_WORKER_UNAVAILABLE'), queued: [{ agent: 'cursor', at: now - 5 * 60_000 }] }).reports, { kind: 'stopped', at: now - 5 * 60_000 })
+  assert.deepEqual([facts({ lines, log }).reports, broken, { kind: 'yes', at: now }, undefined].map(isMendedByMessage), [true, false, false, false])
 })
 
 test('an event still in the queue a minute later, after its last saved report, stops an AI; one that is out of it does not (#2684)', () => {

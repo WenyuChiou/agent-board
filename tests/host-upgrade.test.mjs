@@ -1601,7 +1601,7 @@ test('J11a: 0.25.0 to current release asks one question for the changed board sc
   assert.equal(questions(output), 1, output)
   assertShort(questionText(output))
   assert.match(readFileSync(detailsFile(f), 'utf8'), /agent-board\.mjs/)
-  for (const shipped of ['Once a day, the board asks npm for the newest version number.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
+  for (const shipped of ['The board checks npm daily for updates.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
   for (const unshipped of ['the list of your Codex sessions', '"Show Codex sessions"']) {
     assert.equal(output.includes(unshipped), false, `unshipped use must not appear: ${unshipped}\n${output}`)
   }
@@ -1899,7 +1899,7 @@ test('updating a 0.25.0 home asks the daily check with the one Codex question, a
   const from0250 = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from 0.25.0 record')
   assert.equal(questions(from0250), 1, from0250)
   assert.match(from0250, askCodex, from0250)
-  assert.match(from0250, /Once a day, the board asks npm/, from0250)
+  assert.match(from0250, /The board checks npm daily for updates/, from0250)
   assert.equal(from0250.includes('Show Codex sessions'), false, from0250)
 
   for (const agent of ['codex', 'opencode']) editRecord(f, agent, record => { record.version = '0.28.0' })
@@ -1919,7 +1919,7 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
   await apply(f, ['codex'])
   assert.equal(readRecord(f, 'codex').version, '0.27.0', 'a home set up by this release is at 0.27.0')
   const current = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update of a 0.27.0 record')
-  assert.equal(current.includes('Check for new versions') || current.includes('Once a day'), false, `a 0.27.0 home is not asked\n${current}`)
+  assert.equal(current.includes('Check for new versions') || current.includes('npm daily'), false, `a 0.27.0 home is not asked\n${current}`)
 
   // The 0.26.0 home is the published release's own setup, from its tag, with no daily check in it.
   const old = sharedRelease(t, 'agent-board--v0.26.0', '0.26.0')
@@ -1950,14 +1950,16 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
     const first = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'first update from 0.26.0')
     assert.equal(questions(first), 1, first)
     assertShort(questionText(first))
-    assert.match(questionText(first), /Once a day, the board asks npm for the newest version number\./, first)
-    assert.match(readFileSync(detailsFile(g), 'utf8'), /"Check for new versions" in the board's Settings/)
+    // The person decides at the question, so the question itself says where to turn the new use off (#2608); the details file names the switch.
+    const use = 'New: The board checks npm daily for updates. Off switch: '
+    assert.ok(questionText(first).includes(`${use}Settings.`), first)
+    assert.ok(readFileSync(detailsFile(g), 'utf8').includes(`${use}"Check for new versions" in the board's Settings.`))
     assert.equal(readRecord(g, 'codex').version, '0.27.0')
     assert.equal(readFileSync(script, 'utf8').includes('version-check'), true, 'after the yes the board has the daily check')
 
     const second = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'second update after the yes')
     assert.equal(questions(second), 1, 'only the Codex question is left (#2195)')
-    assert.equal(second.includes('Check for new versions') || second.includes('Once a day'), false, second)
+    assert.equal(second.includes('Check for new versions') || second.includes('npm daily'), false, second)
     assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
     assert.equal(hits, 0, 'setup never asks npm: only the page server does')
   } finally { await new Promise(done => registry.close(done)) }
