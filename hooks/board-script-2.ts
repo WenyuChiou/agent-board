@@ -3732,7 +3732,7 @@ export const LINES = [
 "  if (mended.unused === null)",
 "    return;",
 "  const file = `${progress}.torn-${createHash(\"sha256\").update(mended.unused).digest(\"hex\").slice(0, 16)}`;",
-"  if (!existsSync3(file))",
+"  if (!existsSync3(file) || !readFileSync4(file).equals(mended.unused))",
 "    place(progress, file, mended.unused);",
 "};",
 "var noteRestored = (progress, mended, now) => {",

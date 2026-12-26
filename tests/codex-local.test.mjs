@@ -22313,20 +22313,18 @@ test('a hook after a crash that cut a block and took its record keeps all the te
   }
 }))
 
-test('a board put back from its copy does not undo what the conversation said since on another board (#2771)', () => fixture(f => {
+test('a board put back from its copy keeps the newer question it has, also after an event that rebuilt the record from another board (#2771)', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
-  const next = secondsApart(), second = join(f.home, 'boards', 'second', 'progress.md'), steps = ['- [~] Test']
-  const event = (name, extra, ...more) => assert.equal(f.command(['--codex-event', ...next(), ...more], { session_id: session, hook_event_name: name, turn_id: 'turn-1', ...extra }).status, 0, name)
+  const next = secondsApart(), second = join(f.home, 'boards', 'second', 'progress.md')
+  const event = (name, ...more) => assert.equal(f.command(['--codex-event', ...next(), ...more], { session_id: session, hook_event_name: name, turn_id: 'turn-1' }).status, 0, name)
   f.save(second, '## Synthetic second board\n')
-  assert.equal(f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps }).status, 0)
-  assert.equal(f.command(['--codex-report', ...next(), '--progress-file', second], { title: 'Release', state: 'working', steps }).status, 0)
-  assert.ok(readFileSync(`${second}.last-good`, 'utf8').includes('- [~] Test'))
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps: ['- [~] Test'] }).status, 0)
+  assert.equal(f.command(['--codex-report', ...next(), '--progress-file', second], { title: 'Release', state: 'waiting', steps: ['- [?] Ship today?'] }).status, 0)
+  assert.ok(readFileSync(`${second}.last-good`, 'utf8').includes('Ship today?'))
   writeFileSync(second, Buffer.alloc(readFileSync(second).length))
   breakRecord(record, bytes => Buffer.alloc(bytes.length))
-  event('Stop', { last_assistant_message: 'Ship today?' })
-  assert.match(readFileSync(f.progress, 'utf8'), /Ship today\?/)
-  event('SessionEnd', {}, '--progress-file', second)
-  event('SessionStart', {})
-  assert.match(readFileSync(f.progress, 'utf8'), /Ship today\?/)
+  event('UserPromptSubmit')
+  event('SessionEnd', '--progress-file', second)
+  assert.match(readFileSync(second, 'utf8'), /- \[\?\] Ship today\?/)
 }))

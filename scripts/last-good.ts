@@ -130,11 +130,12 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
 
 // Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
 // some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
-// second try, or a second program, keeps one file.
+// second try, or a second program, keeps one file. A file of that name with other bytes in it (one that a hard stop cut) is no
+// copy, so it gets them.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
   const file = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
-  if (!existsSync(file)) place(progress, file, mended.unused)
+  if (!existsSync(file) || !readFileSync(file).equals(mended.unused)) place(progress, file, mended.unused)
 }
 
 // Called right after it: when the board was put back, and how old the copy was. A board that was not put back goes on

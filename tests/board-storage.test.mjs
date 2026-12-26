@@ -715,6 +715,12 @@ fs.renameSync = (from, to) => { if (String(to).includes('.torn-')) throw Object.
 let isDone = false
 fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
   assert.deepEqual([times('### Second task'), times('Buy soil'), times('Buy more soil'), torn()], [1, 1, 0, [kept]])
+  // A file of that name whose text a hard stop took is no copy yet.
+  writeFileSync(`${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`, '')
+  writeFileSync(copy, kept)
+  writeFileSync(paths.board, damaged)
+  report('synthetic-one', 'First task')
+  assert.deepEqual([torn(), existsSync(copy)], [[kept], false])
 }))
 
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {
@@ -763,6 +769,20 @@ test('a hook event that comes a second time changes nothing on a damaged board (
   writeFileSync(paths.board, damaged)
   act(['--codex-event'], stop)
   assert.deepEqual([board(), readFileSync(copy, 'utf8')], [damaged, kept])
+}))
+
+test('a hook event that comes a second time puts a zero-filled board back as its copy has it (#2771)', () => lostFixture(({ paths, copy, act, board, zero }) => {
+  const turn = { session_id: 'synthetic-hook', turn_id: 'synthetic-turn' }
+  act(['--codex-event'], { ...turn, hook_event_name: 'UserPromptSubmit', prompt: 'Go on' })
+  const stop = { ...turn, hook_event_name: 'Stop', last_assistant_message: 'Done.' }
+  act(['--codex-event'], stop)
+  // A line that somebody wrote in the block, which the session's own record does not know.
+  const noted = board().replace(/^### .+$/m, '$&\n> Check staging first')
+  writeFileSync(paths.board, noted)
+  writeFileSync(copy, noted)
+  zero()
+  act(['--codex-event'], stop)
+  assert.equal(board(), noted)
 }))
 
 const lastGood = async () => {
