@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { sharedLock } from '../hooks/history'
 import { progressTail } from '../hooks/parse'
-import { lostBoard, restoredBoard } from '../hooks/lost-board'
+import { lostBoard, restoredBoard, trimmed } from '../hooks/lost-board'
 import { linesOf } from '../hooks/blocks'
 import { withLocalLock } from './local-lock'
 
@@ -119,8 +119,8 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   }
   const { board, unused } = restoredBoard(copy, lost)
   // What is on the board needs no second file: the copy's other form of a task there, and a part with a line that is not on it.
-  const kept = new Set(linesOf(board).map(line => line.trimEnd()))
-  const isKept = (part: string): boolean => linesOf(part).every(line => kept.has(line.trimEnd()) || board.includes(line.trimEnd()))
+  const kept = new Set(linesOf(board).map(trimmed))
+  const isKept = (part: string): boolean => linesOf(part).every(line => kept.has(trimmed(line)) || board.includes(trimmed(line)))
   const remains = [lost.before, lost.after].filter(part => !isKept(part)).concat(unused.length === 0 ? [] : unused.join('\n'))
   return { bytes: Buffer.from(board, 'latin1'), damaged: bytes, copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1') }
 }

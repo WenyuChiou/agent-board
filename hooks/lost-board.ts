@@ -27,9 +27,11 @@ export const lostBoard = (text: string): LostBoard | null => {
   return { before, after, isAdded }
 }
 
-// One task as its lines stand in a text: an agent's block (`span`), or a task kept by hand, known by its title line.
+// One task as its lines stand in a text: an agent's block (`span`), or a task kept by hand, which begins with its title line,
+// or with a step where it has none.
 type Piece = { project: string; lines: string[]; span: BlockSpan | null; start: number; end: number }
 const HEADING = /^##\s+(.+?)\s*#*\s*$/
+const STEP = /^[ \t]*[-*+]\s+\[[ xX~?>!-]\]\s+/
 const piecesOf = (lines: string[]): Piece[] => {
   const seen = seenOf(lines), closers = closingLinesOf(lines), spans = new Map(scanBlocks(lines).map(span => [span.start, span]))
   const pieces: Piece[] = []
@@ -37,15 +39,25 @@ const piecesOf = (lines: string[]): Piece[] => {
   for (let at = 0; at < lines.length; at += 1) {
     const line = seen[at] ?? '', span = spans.get(at) ?? null
     project = HEADING.exec(line)?.[1] ?? project
-    if (span === null && !/^###\s/.test(line)) continue
+    if (span === null && !/^###\s/.test(line) && !STEP.test(line)) continue
     const end = span?.end ?? manualTaskLast(lines, seen, at, closers)
     pieces.push({ project, lines: lines.slice(at, end + 1), span, start: at, end })
     at = end
   }
   return pieces
 }
-const textOf = (piece: Piece): string => piece.lines.map(line => line.trimEnd()).join('\n')
-const hasTitleOf = (a: Piece, b: Piece): boolean => a.lines[0]!.trim() === b.lines[0]!.trim()
+// Each character here is one byte of the text, and a letter can end with a byte that reads as a space on its own.
+export const trimmed = (line: string): string => line.replace(/[ \t\r]+$/, '')
+const textOf = (piece: Piece): string => piece.lines.map(trimmed).join('\n')
+const isUnnamed = (piece: Piece): boolean => STEP.test(piece.lines[0]!)
+const titleOf = (piece: Piece): string => trimmed(piece.lines[0]!.replace(STEP, '- '))
+// Which task here is which of the copy, the most alike first: one title can stand for several, and several can have none.
+const ALIKE: ((a: Piece, b: Piece) => boolean)[] = [
+  (a, b) => textOf(a) === textOf(b),
+  (a, b) => a.project === b.project && titleOf(a) === titleOf(b),
+  (a, b) => a.project === b.project && isUnnamed(a) && isUnnamed(b),
+  (a, b) => titleOf(a) === titleOf(b),
+]
 // Blocks of one conversation: two reporters of an AI name it differently, and one name has one block for its next report.
 const isOneConversation = (a: BlockSpan, b: BlockSpan): boolean => a.session === b.session ||
   a.resume != null && a.resume === b.resume && (a.agent || 'claude').toLowerCase() === (b.agent || 'claude').toLowerCase()
@@ -54,8 +66,8 @@ const isBlank = (line: string): boolean => line.trim() === ''
 
 // The damaged text without its zeros. A last line that opens a comment would hide all that is written after it, so it goes;
 // when it is the cut-off end of a block, that end is written whole. A task that is cut off at the end gets the rest of its
-// lines from the copy, when the copy has a task that begins with the very same lines (a block's first line has its time).
-const readOf = (lost: LostBoard, olds: Piece[]): string => {
+// lines from the copy, when the copy has a task that begins with the very same text (a block's first line has its time).
+const readOf = (lost: LostBoard, copy: string, olds: Piece[]): string => {
   if (lost.isAdded) return lost.after
   const eol = eolOf(lost.before), at = lost.before.lastIndexOf('\n') + 1, last = lost.before.slice(at)
   let head = lost.before
@@ -66,7 +78,8 @@ const readOf = (lost: LostBoard, olds: Piece[]): string => {
   if (!isBlank(lost.after)) return `${head}${head === '' || head.endsWith('\n') ? '' : eol}[...]${lost.after}`
   const lines = head.split(/\r?\n/), pieces = piecesOf(lines), cut = pieces.pop()
   if (cut === undefined || cut.span?.isClosed === true || !lines.slice(cut.end + 1).every(isBlank)) return head
-  const isWhole = (old: Piece): boolean => (old.span === null) === (cut.span === null) && textOf(old).startsWith(textOf(cut)) && !pieces.some(one => textOf(one) === textOf(old))
+  const from = (text: string, line: number): string => text.split('\n').slice(line).join('\n'), rest = from(head, cut.start)
+  const isWhole = (old: Piece): boolean => (old.span === null) === (cut.span === null) && from(copy, old.start).startsWith(rest) && !pieces.some(one => textOf(one) === textOf(old))
   const whole = olds.find(old => isWhole(old) && old.project === cut.project) ?? olds.find(isWhole)
   // Of a block that was cut off before its title nothing would show, so the copy's older form of it is worth more.
   if (whole === undefined && (cut.span === null || cut.lines.some(line => /^###\s+\S/.test(line)))) return head
@@ -79,25 +92,19 @@ const readOf = (lost: LostBoard, olds: Piece[]): string => {
 // nothing is chosen by a time. `unused` is what the copy says otherwise about a task that the damaged text holds: the caller
 // keeps it in a file.
 export const restoredBoard = (copy: string, lost: LostBoard): { board: string; unused: string[] } => {
-  const lines = linesOf(copy), seen = seenOf(lines), olds = piecesOf(lines), own = readOf(lost, olds), unused: string[] = []
+  const lines = linesOf(copy), seen = seenOf(lines), olds = piecesOf(lines), own = readOf(lost, copy, olds), unused: string[] = []
   if (isBlank(own)) return { board: copy, unused }
-  const ownLines = own.split(/\r?\n/), mine = piecesOf(ownLines), has = new Set(ownLines.map(line => line.trim()))
-  // One title can stand for several tasks: each one here answers for one of the copy, the most alike first.
+  const ownLines = own.split(/\r?\n/), mine = piecesOf(ownLines), has = new Set(ownLines.map(trimmed))
   const lostTasks = olds.filter(old => old.span === null)
   let hands = mine.filter(piece => piece.span === null)
-  for (const isMatch of [(a: Piece, b: Piece) => textOf(a) === textOf(b), (a: Piece, b: Piece) => a.project === b.project && hasTitleOf(a, b), hasTitleOf]) {
+  for (const isMatch of ALIKE) {
     hands = hands.filter(piece => {
       const at = lostTasks.findIndex(old => isMatch(old, piece))
       if (at >= 0) lostTasks.splice(at, 1)
       return at < 0
     })
   }
-  // A conversation that has not changed since the copy gets a block back that the zeros took: it can hold an open question.
-  const isLost = (old: Piece): boolean => {
-    if (old.span === null) return lostTasks.includes(old)
-    const there = mine.filter(piece => piece.span !== null && isOneConversation(piece.span, old.span!)).map(textOf)
-    return !there.includes(textOf(old)) && there.every(text => olds.some(other => textOf(other) === text))
-  }
+  const isLost = (old: Piece): boolean => old.span === null ? lostTasks.includes(old) : !mine.some(piece => piece.span !== null && isOneConversation(piece.span, old.span!))
   const starts = new Map(olds.map(old => [old.start, old])), here = new Set(mine.map(textOf))
   const sections: { heading: string[]; free: string[]; tasks: string[] }[] = [{ heading: [], free: [], tasks: [] }]
   let run: number[] = []
@@ -105,14 +112,15 @@ export const restoredBoard = (copy: string, lost: LostBoard): { board: string; u
     const piece = starts.get(at), isHeading = HEADING.test(seen[at] ?? '')
     if (at < lines.length && piece === undefined && !isHeading) { if (run.length > 0 || !isBlank(lines[at]!)) run.push(at); continue }
     while (run.length > 0 && isBlank(lines[run.at(-1)!]!)) run.pop()
-    // Free lines go before the tasks of their section, so none of them joins a task. A fence or a comment stays whole.
-    const free = run.map(one => lines[one]!), news = free.filter(line => !isBlank(line) && !has.has(line.trim()))
+    // Free lines and tasks without a title go before the other tasks of their section, so that none of them joins a task. A
+    // fence or a comment stays whole.
+    const free = run.map(one => lines[one]!), news = free.filter(line => !isBlank(line) && !has.has(trimmed(line)))
     const text = run.some(one => seen[one] === HIDDEN) ? free : news
     if (news.length > 0) (isEndHidden(text) ? unused : sections.at(-1)!.free).push(...text, '')
     run = []
     if (isHeading) sections.push({ heading: [lines[at]!, ''], free: [], tasks: [] })
     if (piece === undefined) continue
-    if (isLost(piece)) sections.at(-1)!.tasks.push(...piece.lines, '')
+    if (isLost(piece)) sections.at(-1)![isUnnamed(piece) ? 'free' : 'tasks'].push(...piece.lines, '')
     else if (!here.has(textOf(piece))) unused.push(...piece.lines, '')
     at = piece.end
   }
