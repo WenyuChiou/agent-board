@@ -23159,3 +23159,43 @@ test('a turn that ends on a new question shows it when a crash took the record o
     assert.deepEqual(needsYou(f), [])
   }
 }))
+
+// A hard stop of the computer can leave a file just written full of zeros, at its old length.
+const zeroed = (f, ...files) => { for (const file of files) f.save(file, '\0'.repeat(readFileSync(file).length)) }
+
+test('setup writes an installed file again that a computer crash left full of zeros (#2771)', () => fixture(f => {
+  const state = olderCodex(f), skill = readFileSync(f.skill, 'utf8')
+  zeroed(f, f.script, state.worker, f.skill)
+  const preview = JSON.parse(f.install('--agent', 'codex').stdout)
+  assert.deepEqual(preview.changes.filter(one => one.action === 'update').map(one => one.file).filter(file => [f.script, state.worker, f.skill].includes(file)).sort(), [f.script, state.worker, f.skill].sort())
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  const plan = JSON.parse(applied.stdout)
+  assert.deepEqual(plan.conflicts, [])
+  for (const list of ['keptCode', 'keptText', 'keptHeld']) assert.equal(plan[list], undefined, list)
+  assert.equal(readFileSync(f.script, 'utf8'), state.wanted.script)
+  assert.equal(readFileSync(state.worker, 'utf8'), state.wanted.worker)
+  assert.equal(readFileSync(f.skill, 'utf8'), skill)
+  assert.equal(readFileSync(f.hooks, 'utf8'), state.wanted.hooks, 'the hook lines that waited for the script move with it')
+  assert.equal(existsSync(`${f.skill}.new`), false)
+  assert.deepEqual(JSON.parse(f.install('--agent', 'codex', '--apply').stdout).changes, [], 'a second run has nothing to do')
+}))
+
+test('a removal takes the installed files that a computer crash left full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  zeroed(f, worker, f.skill)
+  const removed = f.install('--agent', 'codex', '--remove', '--apply', '--json')
+  assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+  assert.deepEqual(JSON.parse(removed.stdout).conflicts, [])
+  for (const file of [f.script, worker, f.skill]) assert.equal(existsSync(file), false, file)
+}))
+
+test('a file of zeros that setup never wrote stops setup as before (#2771)', () => fixture(f => {
+  const zeros = '\0'.repeat(400)
+  f.save(f.script, zeros)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.notEqual(applied.status, 0, applied.stdout)
+  assert.ok(JSON.parse(applied.stdout).conflicts.includes(f.script), applied.stdout)
+  assert.equal(readFileSync(f.script, 'utf8'), zeros)
+}))
