@@ -679,6 +679,18 @@ export const clearBackgroundJobs = (mirror: ProgressMirror): ProgressMirror => (
   tasks: mirror.source === 'turns' ? mirror.tasks.filter(one => one.id !== 'background') : mirror.tasks,
 })
 
+// The background jobs of `from` on a mirror. Only the generated placeholder goes away when none is left; a real next step
+// keeps its words.
+export const withBackgroundJobs = (mirror: ProgressMirror, from: ProgressMirror): ProgressMirror => {
+  const { backgroundJobs = 0, backgroundJobIds = [], backgroundReleases = [], backgroundReleaseCount = 0 } = from
+  const isSame = backgroundJobs === (mirror.backgroundJobs ?? 0) && backgroundReleaseCount === (mirror.backgroundReleaseCount ?? 0) &&
+    String(backgroundJobIds) === String(mirror.backgroundJobIds ?? []) && String(backgroundReleases) === String(mirror.backgroundReleases ?? [])
+  const isOver = backgroundJobs === 0 && mirror.source === 'turns' && mirror.tasks.some(one => one.id === 'background')
+  if (isSame && !isOver) return mirror
+  const tasks = isOver ? mirror.tasks.filter(one => one.id !== 'background') : mirror.tasks
+  return { ...mirror, backgroundJobs, backgroundJobIds, backgroundReleases, backgroundReleaseCount, tasks }
+}
+
 // A notification can reach the running turn before the launching call returns.
 // Match that release when the call succeeds, falling back only when an id is absent.
 export const startBackgroundJob = (mirror: ProgressMirror, id?: string): ProgressMirror => {
