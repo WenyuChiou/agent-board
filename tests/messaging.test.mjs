@@ -4354,6 +4354,42 @@ test('a receipt for a message that went with a damaged message file sends nothin
   } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('a pause of the messages between AIs outlives a damaged message file, and only a person ends it (#2771)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-torn-pause-')), now = Date.now(), digest = 'a'.repeat(64)
+  let store
+  const again = () => { store?.close(); store = createMessaging(dir, false, { routes: [], stateOfSession: () => 'working' }) }
+  const isPaused = () => {
+    store.act('mcp-enroll', { agent: 'cursor', session: 'beta', surface: 'mcp', owner: '123:start', folderDigest: digest, until: now + 60000 }, now)
+    try { store.act('peer-send', { id: `AB-PEER-${Math.random().toString(36).slice(2)}`, agent: 'cursor', session: 'beta', from: 'unverified', folderDigest: digest, text: 'hello' }, now) } catch (error) {
+      if (error.message === 'PEER_PAUSED') return true
+      throw error
+    }
+    return false
+  }
+  const crash = damage => { store.close(); damageStore(dir, damage); store = undefined; again() }
+  try {
+    again()
+    for (const [name, damage] of crashDamage) {
+      store.act('peer-pause', { isPaused: true }, now)
+      crash(damage)
+      assert.equal(isPaused(), true, name)
+      // It is in the new file too, so a hook that saves there without a page does not lose it.
+      assert.equal(JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).pausePeerMessages, true, name)
+      store.act('peer-pause', { isPaused: false }, now)
+      assert.equal(isPaused(), false, name)
+      crash(damage)
+      assert.equal(isPaused(), false, name)
+    }
+    // A pause that an earlier version saved is kept from the first start on.
+    store.close()
+    const file = join(dir, 'messages.json')
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), pausePeerMessages: true }))
+    again()
+    crash(crashDamage[0][1])
+    assert.equal(isPaused(), true)
+  } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('the page speaks of a damaged message file for a day and the board keeps the file for a week (#2771)', () => {
   const at = age => Date.now() - age
   const opened = (...ages) => {

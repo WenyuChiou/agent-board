@@ -366,6 +366,30 @@ test('peer board_send enforces same-workspace folderDigest, hop limit 2, pairwis
   }
 })
 
+test('board_send with an id that a damaged message file took along is refused for as long as the file is kept (#2771)', async () => {
+  const root = temp()
+  try {
+    prepare(root)
+    const messages = join(root, 'messages'), now = Date.now(), server = createMcpServer(options(root))
+    const send = async id => (await call(server, 'board_send', { agent: 'cursor', session: 'beta', text: 'hello', ...(id === undefined ? {} : { id }) }, now)).data.code
+    const torn = age => join(messages, `messages.json.torn-${now - age}-4242`)
+    // No page runs here, so what is not refused for its id gets that answer.
+    assert.equal(await send('AB-RETRY-1'), 'BOARD_NOT_RUNNING')
+    writeFileSync(torn(60_000), '')
+    assert.equal(await send('AB-RETRY-1'), 'MESSAGE_HISTORY_LOST')
+    assert.equal(await send(), 'BOARD_NOT_RUNNING')
+    const store = createMessaging(messages)
+    store.act('mcp-enroll', { agent: 'cursor', session: 'beta', surface: 'mcp', owner: '123:start', folderDigest: cwdDigest(root), until: now + 60_000 }, now)
+    store.act('peer-send', { id: 'AB-KNOWN-1', agent: 'cursor', session: 'beta', from: 'unverified', folderDigest: cwdDigest(root), text: 'hello' }, now)
+    store.close()
+    assert.equal(await send('AB-KNOWN-1'), 'BOARD_NOT_RUNNING')
+    assert.equal(await send('AB-RETRY-1'), 'MESSAGE_HISTORY_LOST')
+    rmSync(torn(60_000))
+    writeFileSync(torn(8 * 86_400_000), '')
+    assert.equal(await send('AB-RETRY-1'), 'BOARD_NOT_RUNNING')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('a hub-less store is served and missing folders stay absent', async t => {
   const root = temp()
   try {

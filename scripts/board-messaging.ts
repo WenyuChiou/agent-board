@@ -256,6 +256,14 @@ const isTornStore = (file: string): boolean => {
   return false
 }
 
+// After such a loss the store no longer knows which messages it had. While the damaged file is kept, an id that a sender names
+// and the store does not have may be a message that arrived, so sending it again could deliver it twice.
+export const isForgotten = (directory: string, id: string, now: number): boolean => {
+  const root = resolve(directory), file = join(root, 'messages.json')
+  if (!existsSync(root) || !readdirSync(root).some(name => now - Number(TORN_STORE.exec(name)?.[1] ?? Number.NaN) <= TORN_KEPT_MS)) return false
+  return !existsSync(file) || !parseStored(readFileSync(file, 'utf8'), now).messages.some(one => one.id === id)
+}
+
 // Any schema or field validation failure in parseMessageStore means a damaged store rather than bad caller input (#2124).
 const parseStored = (text: string, now: number): MessageState => {
   try { return parseMessageStore(text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
@@ -317,6 +325,11 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       }
     }
     throw new Error('MESSAGE_STORE_IN_USE')
+  }
+  // A pause stands beside the store too, so a store that a crash damaged does not lift it (#2771).
+  const paused = join(root, 'peer-messages.paused')
+  const markPause = (isPaused: boolean): void => {
+    if (isPaused !== existsSync(paused)) isPaused ? writeFileSync(paused, '', { mode: 0o600 }) : unlinkSync(paused)
   }
   const release = (): void => { if (existsSync(lock) && readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock) }
   acquire()
@@ -491,7 +504,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const next = state
       state = { messages: [] }
       save(next, Date.now())
-    }
+      // The board opens without it as well, and the next start or the next pause tries again.
+      try { markPause(state.pausePeerMessages === true) } catch {}
+    } else if (existsSync(paused)) save({ ...state, pausePeerMessages: true }, Date.now())
   } catch (error) {
     release()
     throw error
@@ -620,6 +635,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         messageFields(body, ['isPaused'])
         if (typeof body.isPaused !== 'boolean') throw new Error('INVALID_PAUSE')
         save({ ...state, pausePeerMessages: body.isPaused }, now)
+        markPause(body.isPaused)
         return { ok: true }
       }
       if (action === 'targets') {
