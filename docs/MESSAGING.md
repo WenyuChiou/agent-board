@@ -738,35 +738,35 @@ restored on restart. They never send, retry, approve or create a progress block.
 
 <!-- messaging-matrix:start -->
 
-When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means that the card offers only **Copy answer**. The Supported agents tables in the [README](../README.md#supported-agents) say what did not pass its live run in the current release: follow the README where the two differ.
+When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means: copy your answer from the card and paste it there. Where a live run of the current release failed, the card can still offer **Send**: copy the answer all the same. The [README](../README.md#supported-agents) lists the same agents with how to open the board in each.
 
 | You open | It waits for your answer | It is working | You closed it | Tried live |
 | --- | --- | --- | --- | --- |
-| Claude Code in a terminal | At once | When its current step ends | Copy it yourself | [2026-11-16](../docs/validation/2026-11-16-send-to-claude-live.md) |
-| Claude desktop app, Code tab | At once | When its current step ends | Copy it yourself | [2026-12-02](../docs/validation/2026-12-02-claude-code-desktop-tab-live.md) |
+| Claude Code in a terminal | At once | When the step it is on ends | Copy it yourself | [2026-11-16](../docs/validation/2026-11-16-send-to-claude-live.md) |
+| Claude desktop app, Code tab | Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/1842) | Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/1842) | Copy it yourself | [2026-12-02](../docs/validation/2026-12-02-claude-code-desktop-tab-live.md) |
 | Claude desktop app, a chat | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
-| Codex in a terminal | After a short wait, or at its next turn | When its current step ends | The board runs its next turn in the background | [2026-11-12](../docs/validation/2026-11-12-codex-cli-mailbox-live.md), [2026-11-13](../docs/validation/2026-11-13-codex-cli-wake-live.md), [2026-12-02](../docs/validation/2026-12-02-codex-cli-ended-resume-live.md) |
-| Codex desktop app | After you quit it | Copy it yourself | The board runs its next turn in the background | [2026-11-22](../docs/validation/2026-11-22-codex-app-reopen-live.md) |
-| Antigravity desktop app | At once, or at its next turn | At its next turn | Copy it yourself | [2026-11-13](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) |
-| Antigravity in a terminal (`agy`) | At once, or at its next turn | At its next turn | Copy it yourself | [2026-11-12](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md), [2026-11-26](../docs/validation/2026-11-26-antigravity-agy-stop-route-live.md) |
-| OpenCode in a terminal | At once | When its current step ends | Copy it yourself | [2026-11-16](../docs/validation/2026-11-16-opencode-send-live.md) |
-| OpenCode desktop app or web page | At once | When its current step ends | Copy it yourself | Not yet |
+| Codex in a terminal | After a short wait, or with your next message to it | When the step it is on ends | The board continues the conversation in the background | [2026-11-12](../docs/validation/2026-11-12-codex-cli-mailbox-live.md), [2026-11-13](../docs/validation/2026-11-13-codex-cli-wake-live.md), [2026-12-02](../docs/validation/2026-12-02-codex-cli-ended-resume-live.md) |
+| Codex desktop app | Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/1840) | Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/1840) | The board continues the conversation in the background | [2026-11-22](../docs/validation/2026-11-22-codex-app-reopen-live.md) |
+| Antigravity desktop app | Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/1838) | Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/1838) | Copy it yourself | [2026-11-13](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) |
+| Antigravity in a terminal (`agy`) | At once, or with your next message to it | With your next message to it | Copy it yourself | [2026-11-12](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md), [2026-11-26](../docs/validation/2026-11-26-antigravity-agy-stop-route-live.md) |
+| OpenCode in a terminal | At once | When the step it is on ends | Copy it yourself | [2026-11-16](../docs/validation/2026-11-16-opencode-send-live.md) |
+| OpenCode desktop app or web page | At once | When the step it is on ends | Copy it yourself | Not yet |
 | Cursor | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 | Cursor in a terminal (`cursor-agent`) | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
-| Grok Build in a terminal | As the turn that asked ends | When its current step ends | Copy it yourself | [2026-11-29](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) |
+| Grok Build in a terminal | As it ends the reply that asked you | When the step it is on ends | Copy it yourself | [2026-11-29](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) |
 | Muse Code in a terminal | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 | Hermes Agent in a terminal or a chat app | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
-| OpenClaw in a terminal | The board runs its next turn in the background | Copy it yourself | Copy it yourself | Not yet |
+| OpenClaw in a terminal | The board continues the conversation in the background | Copy it yourself | Copy it yourself | Not yet |
 | OpenClaw's web pages and desktop app | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 | DeepSeek Harness web page | At once | Copy it yourself | Copy it yourself | [2026-11-08](../docs/validation/2026-11-08-deepseek-harness-live.md) |
 | DeepSeek Harness in a terminal or its desktop app | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 | Gemini in a browser | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 | dot, Claude.ai, ChatGPT, DeepSeek or Grok in a browser | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
 
-- **Codex in a terminal**: after a short wait when Codex's background service runs the session (seconds with a Codex window open, up to 10 minutes without), and at its next turn when it does not.
-- **Codex desktop app**: closing its window is not enough: quit the app.
-- **Antigravity desktop app**: its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app. An answer goes in at once only while the board's sidecar is switched on in the app's Automations page.
-- **Antigravity in a terminal (`agy`)**: at once while `agy` keeps the turn that asked open, and at its next turn after that.
+- **Codex in a terminal**: after a short wait when Codex's background service runs the session (seconds with a Codex window open, up to 10 minutes without), and with your next message when it does not. After you closed the window, only a session that this service ran takes an answer.
+- **Codex desktop app**: an answer that you send while the app is open waits up to 30 minutes for you to quit it. Closing its window is not enough. After 0.26.0, on Windows, the question can also wait for your answer on an open board page ([how](#codex-app-same-turn-answers)).
+- **Antigravity desktop app**: its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app.
+- **Antigravity in a terminal (`agy`)**: at once for up to 28 seconds after it asks, and with your next message after that.
 - **OpenCode desktop app or web page**: its plugin reports it as the terminal, so the board treats it the same.
 - A program can also start Codex or `agy` itself and pass messages to it. Nobody opens such a session, so it has no row here; the next table lists it.
 

@@ -122,9 +122,18 @@ test('the support table for a person has one row for each thing they open, in pl
     assert.doesNotMatch(row.join(' '), /\bTUI\b|xclusive|owner|proxy|Daemon|stdin|P\d|nextTurn|stepEnd|afterWait/, row[0])
   }
   const row = name => rows.find(one => one[0] === name)
-  assert.deepEqual(row('Antigravity desktop app').slice(1, 4), ['At once, or at its next turn', 'At its next turn', 'Copy it yourself'])
-  assert.deepEqual(row('Codex in a terminal').slice(1, 4), ['After a short wait, or at its next turn', 'When its current step ends', 'The board runs its next turn in the background'])
-  assert.deepEqual(row('Codex desktop app').slice(1, 4), ['After you quit it', 'Copy it yourself', 'The board runs its next turn in the background'])
+  assert.deepEqual(row('Antigravity in a terminal (`agy`)').slice(1, 4), ['At once, or with your next message to it', 'With your next message to it', 'Copy it yourself'])
+  assert.deepEqual(row('Codex in a terminal').slice(1, 4), ['After a short wait, or with your next message to it', 'When the step it is on ends', 'The board continues the conversation in the background'])
+  // Every surface of a receiver is named by some row: one with a new name would get a "Host: Surface" row of its own.
+  assert.deepEqual(names.filter(name => name.includes(': ')), [])
+  // A release's failed live run counts more than an older note that passed, here as in the README.
+  const readme = readFileSync(join(root, 'README.md'), 'utf8')
+  for (const [name, issue] of [['Claude desktop app, Code tab', 1842], ['Codex desktop app', 1840], ['Antigravity desktop app', 1838]]) {
+    const failed = `Copy it yourself: [it failed in 0.26.0](https://github.com/WenyuChiou/agent-board/issues/${issue})`
+    assert.deepEqual(row(name).slice(1, 3), [failed, failed], name)
+    assert.ok(readme.includes(`[#${issue}](https://github.com/WenyuChiou/agent-board/issues/${issue})`), `the README no longer names #${issue}: take its \`failed\` out of the table too`)
+  }
+  assert.equal(row('Codex desktop app')[3], 'The board continues the conversation in the background')
   // No live note, no promise: the board offers only Copy there.
   assert.deepEqual(row('Hermes Agent in a terminal or a chat app').slice(1), ['Copy it yourself', 'Copy it yourself', 'Copy it yourself', 'Not yet'])
   assert.match(row('Claude Code in a terminal')[4], /^\[2026-11-16\]\(\.\.\/docs\/validation\/2026-11-16-[a-z-]+\.md\)$/)
@@ -139,7 +148,7 @@ test('a receiver that no row of the support table names gets a row of its own th
       routes: { idle: { line: 'stepEnd', record: 'docs/validation/2026-01-02-synthetic.md', surfaces: ['CLI'] }, working: { line: 'chatOpen', record: 'docs/validation/2026-01-02-synthetic.md', surfaces: ['CLI'] }, ended: { line: 'nextTurn', record: null, surfaces: [] } },
     })
     const rows = peopleRows(renderMatrix(await readReceiverRecords(directory), 'docs/MESSAGING.md', directory))
-    assert.deepEqual(rows.filter(one => one[0].startsWith('New Host')), [['New Host: CLI', 'As the turn that asked ends', 'When you open that chat again', 'Copy it yourself', 'Not yet']])
+    assert.deepEqual(rows.filter(one => one[0].startsWith('New Host')), [['New Host: CLI', 'As it ends the reply that asked you', 'When you open that chat again', 'Copy it yourself', 'Not yet']])
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })
 

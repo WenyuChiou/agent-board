@@ -28,14 +28,16 @@ const targets = [
 
 // The first table is for the person who uses the agents: one row for each thing they open, named as they would name it (#852).
 // `closed` names the surfaces that answer after the window is gone; `isAfterQuit` is a program that takes an answer only once it is quit.
+// `failed` is the issue of a release's live run that a sent answer did not pass while the program was open: a cell promises nothing
+// there, whatever an older note showed. It goes when a live run of a later release passes, together with the README's words.
 const people = [
   { opens: 'Claude Code in a terminal', host: 'Claude Code', surfaces: ['CLI'] },
-  { opens: 'Claude desktop app, Code tab', host: 'Claude Code', surfaces: ['Desktop Code'] },
+  { opens: 'Claude desktop app, Code tab', host: 'Claude Code', surfaces: ['Desktop Code'], failed: { release: '0.26.0', issue: 1842 } },
   { opens: 'Claude desktop app, a chat', host: 'Claude Desktop', surfaces: ['Chat'] },
-  { opens: 'Codex in a terminal', host: 'Codex', surfaces: ['Daemon', 'CLI'], closed: ['CLI, window closed'], note: 'after a short wait when Codex\'s background service runs the session (seconds with a Codex window open, up to 10 minutes without), and at its next turn when it does not.' },
-  { opens: 'Codex desktop app', host: 'Codex', surfaces: ['Desktop App'], isAfterQuit: true, note: 'closing its window is not enough: quit the app.' },
-  { opens: 'Antigravity desktop app', host: 'Antigravity', surfaces: ['2.0 Desktop App', 'IDE'], note: 'its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app. An answer goes in at once only while the board\'s sidecar is switched on in the app\'s Automations page.' },
-  { opens: 'Antigravity in a terminal (`agy`)', host: 'Antigravity', surfaces: ['agy TUI'], note: 'at once while `agy` keeps the turn that asked open, and at its next turn after that.' },
+  { opens: 'Codex in a terminal', host: 'Codex', surfaces: ['Daemon', 'CLI'], closed: ['CLI, window closed'], note: 'after a short wait when Codex\'s background service runs the session (seconds with a Codex window open, up to 10 minutes without), and with your next message when it does not. After you closed the window, only a session that this service ran takes an answer.' },
+  { opens: 'Codex desktop app', host: 'Codex', surfaces: ['Desktop App'], isAfterQuit: true, failed: { release: '0.26.0', issue: 1840 }, note: 'an answer that you send while the app is open waits up to 30 minutes for you to quit it. Closing its window is not enough. After 0.26.0, on Windows, the question can also wait for your answer on an open board page ([how](#codex-app-same-turn-answers)).' },
+  { opens: 'Antigravity desktop app', host: 'Antigravity', surfaces: ['2.0 Desktop App', 'IDE'], note: 'its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app.', failed: { release: '0.26.0', issue: 1838 } },
+  { opens: 'Antigravity in a terminal (`agy`)', host: 'Antigravity', surfaces: ['agy TUI'], note: 'at once for up to 28 seconds after it asks, and with your next message after that.' },
   { opens: 'OpenCode in a terminal', host: 'OpenCode', surfaces: ['CLI TUI'] },
   { opens: 'OpenCode desktop app or web page', host: 'OpenCode', surfaces: ['Desktop App', 'Web UI'], note: 'its plugin reports it as the terminal, so the board treats it the same.' },
   { opens: 'Cursor', host: 'Cursor', surfaces: ['IDE (Composer)'] },
@@ -53,8 +55,8 @@ const people = [
 // Ways of delivering in which a program starts and owns the agent. Nobody opens them, so the first table only names them.
 const programs = [['Antigravity', 'Exclusive-owner Stream CLI (stdin)'], ['Codex', 'Exclusive-owner app-server'], ['Codex', 'Existing-owner proxy (active turn only)']]
 const arrives = {
-  now: 'At once', afterWait: 'After a short wait', stepEnd: 'When its current step ends', nextTurn: 'At its next turn',
-  chatOpen: 'When you open that chat again', reopen: 'The board runs its next turn in the background', none: 'Copy it yourself',
+  now: 'At once', afterWait: 'After a short wait', stepEnd: 'When the step it is on ends', nextTurn: 'With your next message to it',
+  chatOpen: 'When you open that chat again', reopen: 'The board continues the conversation in the background', none: 'Copy it yourself',
 }
 
 const words = {
@@ -184,7 +186,7 @@ const arrival = (rows, state) => {
     const route = row.routes?.[state]
     return route && route.surfaces.includes(row.surfaceId) && isNote(routeRecord(route, row.surfaceId)) ? [routeLine(route, row.surfaceId)] : []
   }))
-  const said = ROUTE_LINES.filter(line => line !== 'none' && lines.has(line)).map(line => state === 'idle' && line === 'stepEnd' ? 'As the turn that asked ends' : arrives[line])
+  const said = ROUTE_LINES.filter(line => line !== 'none' && lines.has(line)).map(line => state === 'idle' && line === 'stepEnd' ? 'As it ends the reply that asked you' : arrives[line])
   return said.length ? said.map((one, at) => at ? one[0].toLowerCase() + one.slice(1) : one).join(', or ') : arrives.none
 }
 
@@ -195,14 +197,15 @@ const peopleTable = (rows, file) => {
   const shown = [...people, ...others.filter((one, at) => others.findIndex(other => other.opens === one.opens) === at)]
   const of = (host, surfaces) => rows.filter(row => row.host === host && surfaces.includes(row.surface))
   return [
-    'When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means that the card offers only **Copy answer**. The Supported agents tables in the [README](../README.md#supported-agents) say what did not pass its live run in the current release: follow the README where the two differ.', '',
+    'When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means: copy your answer from the card and paste it there. Where a live run of the current release failed, the card can still offer **Send**: copy the answer all the same. The [README](../README.md#supported-agents) lists the same agents with how to open the board in each.', '',
     '| You open | It waits for your answer | It is working | You closed it | Tried live |',
     '| --- | --- | --- | --- | --- |',
     ...shown.map(one => {
       const open = of(one.host, one.surfaces), closed = of(one.host, one.closed ?? [])
       const live = [...new Set([...open, ...closed].flatMap(row => row.evidence ?? []))].sort()
+      const failed = one.failed && `${arrives.none}: [it failed in ${one.failed.release}](https://github.com/WenyuChiou/agent-board/issues/${one.failed.issue})`
       return '| ' + [
-        one.opens, one.isAfterQuit ? 'After you quit it' : arrival(open, 'idle'), arrival(open, 'working'),
+        one.opens, failed ?? (one.isAfterQuit ? 'After you quit it' : arrival(open, 'idle')), failed ?? arrival(open, 'working'),
         arrival(one.isAfterQuit ? open : [...open, ...closed], one.isAfterQuit ? 'idle' : 'ended'),
         live.map(path => link(path, file, /\d{4}-\d{2}-\d{2}/.exec(path)[0])).join(', ') || 'Not yet',
       ].join(' | ') + ' |'
