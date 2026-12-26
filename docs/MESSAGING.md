@@ -458,8 +458,10 @@ after seven days removes the copy. Until then a send that names an id the new fi
 know is refused (`--send … --id` says why, `board_send` answers `MESSAGE_HISTORY_LOST`), since
 that message may have arrived; without the id it is a new message and goes. An answer pressed
 again under its first id, on the page or in the terminal, is refused once for the same reason:
-the next press is a new message. A program of 0.26.0 or older that someone kept does not ask
-this: a send that it repeats by its id goes in again. A pause of the messages between AIs
+the next press is a new message. Other programs are not stopped this way: when an older
+version of these commands (`npx` runs the one that the Claude Code plugin wrote, where it is
+there) or a program made with the adapter API below repeats a send by its id, it goes in
+again, as it does with a whole file a day after the message ended. A pause of the messages between AIs
 stays on: an empty file, `peer-messages.paused`, stands for it from the first start of this
 version on. A hook that runs while no page is open leaves the file alone and reports
 `INVALID_MESSAGE_STORE`. A file that is whole JSON but breaks a rule of the store stays where
