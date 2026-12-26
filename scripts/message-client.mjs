@@ -195,9 +195,9 @@ export const boardClient = address => {
               leaseUntil = again.expires
               isContested = again.contested === true
             }
-            // A message given back can be handed out again before its delivery has ended. It is left unnamed by the first poll after
-            // that delivery, so the board puts it back and hands it out again then. Where no list is sent nothing would put it back.
-            if (!isClosed) for (const message of result.messages) if (!isNaming || ![...inFlight].some(one => one.id === message.id)) void processMessage(message)
+            // A message given back can be handed out again before its delivery has ended. The new hand-out has an ACK code of its
+            // own, so the board refuses whatever the first one still says, and only the new one can start it (#2751).
+            if (!isClosed) for (const message of result.messages) void processMessage(message)
           } catch (error) {
             if (!error.isRetryable || Date.now() >= leaseUntil) await close()
             // A busy store (#914) costs one short wait, not a whole poll period: one quick retry until a

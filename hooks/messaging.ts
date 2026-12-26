@@ -622,7 +622,8 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
       return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
     const heldSince = input.status === 'held' ? { heldSince: one.heldSince ?? now } : {}
-    return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, updated: now, ...heldSince } : message) }
+    // No host saw the ACK code, so it goes too: the next hand-out has its own, and a late receipt of this one is refused (#2751).
+    return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, nonce: '', updated: now, ...heldSince } : message) }
   }
   if (!['uncertain', 'accepted', 'acknowledged', 'rejected'].includes(String(input.status))) throw new Error('INVALID_RECEIPT')
   const status = input.status as Message['status']

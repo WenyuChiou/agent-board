@@ -8317,9 +8317,9 @@ test('an unsent receipt from the connection that holds a claim puts the message 
   const back = messageReceipt(claimed, target, { id: 'unsent-one', nonce: 'abcdef', status: 'unsent' }, now + 2)
   const one = back.messages[0]
   assert.deepEqual([one.status, one.text, one.claimed, one.error, one.target], ['queued', 'Check the build.', 0, '', target.id])
-  // Taken again, it is a fresh claim with the same ACK code, not a repeat: nothing of it was sent.
+  // Taken again, it is a fresh claim with its own ACK code, not a repeat: nothing of it was sent (#2751).
   const again = claimMessages(back, target, now + 3, '123456').messages[0]
-  assert.deepEqual([again.status, again.claimed, again.nonce, again.redelivered], ['uncertain', now + 3, 'abcdef', undefined])
+  assert.deepEqual([again.status, again.claimed, again.nonce, again.redelivered], ['uncertain', now + 3, '123456', undefined])
   // Refused: another connection of the session, an accepted claim, a claim already reported with an error, an unsent receipt
   // that carries a reply or an error, and a message that is not claimed.
   assert.throws(() => messageReceipt(claimed, other, { id: 'unsent-one', nonce: 'abcdef', status: 'unsent' }, now + 2), /INVALID_RECEIPT/)
@@ -11213,7 +11213,8 @@ test('a starting receipt is taken only from the connection that holds the claim,
   assert.equal(m5aOf(hub(), now + 8).status, 'queued')
   const [retaken] = m5aPoll(hub(), one, now + 9)
   hub().act('receipt', { connection: one.id, secret: one.secret, id: retaken.id, nonce: retaken.nonce, status: 'accepted' }, now + 10)
-  assert.throws(() => starting(one, now + 11), /INVALID_RECEIPT/)
+  assert.throws(() => starting(one, now + 11, retaken.nonce), /INVALID_RECEIPT/)
+  assert.throws(() => starting(one, now + 11), /TARGET_MISMATCH/, 'the code of the first claim is no longer good (#2751)')
   // A connection of the same session that does not hold the claim (the board never leaves two of them uncontested, so this is
   // the pure rule), and the holder itself after it settled the claim with an error, are refused too.
   const holder = { ...target, id: 'codex-conn-1', expires: now + 60_000 }, sibling = { ...target, id: 'codex-conn-2', expires: now + 60_000 }
@@ -11523,7 +11524,7 @@ test('a Codex claim whose starting and give-back both got no answer is never sta
   })
 })
 
-test('a message handed out again while its first delivery is still ending is not delivered twice (#2751)', () => fixture(async (board, dir) => {
+test('a message given back starts at once under a new ACK code while its first delivery is still ending (#2751)', () => fixture(async (board, dir) => {
   const proxy = await pollingProxy(board, 'pass')
   const handed = [], started = []
   let isGivenBack = false, release
@@ -11539,14 +11540,54 @@ test('a message handed out again while its first delivery is still ending is not
   try {
     await board.call('/api/messages/send', { ...input, target: receiver.id })
     await waitFor(() => isGivenBack)
-    await waitFor(async () => await statusOf(board, input.id) === 'uncertain')
-    const polls = proxy.polls()
-    await waitFor(() => proxy.polls() >= polls + 3)
-    assert.equal(handed.length, 1)
+    await waitFor(async () => await statusOf(board, input.id) === 'acknowledged')
+    assert.deepEqual([handed.length, started.length, receiver.isSending()], [2, 1, true])
+    assert.notEqual(started[0], handed[0])
+    release()
+    await waitFor(() => !receiver.isSending())
+    assert.equal(handed.length, 2)
+  } finally { release(); await receiver.close(); await proxy.close() }
+}))
+
+test('a starting receipt that comes after its delivery gave the message back does not count for the next one (#2751)', () => startHub((hub, _reopen, saved) => {
+  const now = Date.now(), one = m5aRegister(hub(), now)
+  m5aSend(hub(), one, now)
+  const [first] = m5aPoll(hub(), one, now + 1)
+  m5aReceipt(hub(), one, first, 'unsent', now + 2)
+  assert.deepEqual(['status', 'nonce', 'text'].map(key => saved(first.id)[key]), ['queued', '', 'Check the build.'])
+  const [second] = m5aPollHolding(hub(), one, now + 3, [first.nonce])
+  assert.notEqual(second.nonce, first.nonce)
+  for (const status of ['starting', 'unsent', 'uncertain']) assert.throws(() => m5aReceipt(hub(), one, first, status, now + 4), /TARGET_MISMATCH/)
+  // Its receiver lost that answer, so the claim goes back with the next poll: nobody said starting for it.
+  const [third] = m5aPollHolding(hub(), one, now + 5, [first.nonce])
+  assert.deepEqual([third.id, new Set([first.nonce, second.nonce, third.nonce]).size], [first.id, 3])
+  // The Codex app's refusal, the other way to give a message back, takes the code away as well.
+  const app = appConnection('m5a-app', now)
+  assert.equal(messageIn(givenBack(queuedFor(app, 'held-code', now), app, 'held-code', now + 1, 'held'), 'held-code').nonce, '')
+}))
+
+test('a poll that the board reads late takes a claim from a delivery that has not started, and the message starts once (#2751)', () => fixture(async (board, dir) => {
+  const proxy = await pollingProxy(board, 'pass')
+  const handed = [], started = [], refused = []
+  let release
+  const late = new Promise(done => { release = done })
+  const receiver = await holdingReceiver(board, dir, proxy.address, async (message, _accept, begin, _unsent, starting) => {
+    handed.push(message.nonce)
+    if (handed.length === 1) await late
+    try { await starting() } catch (error) { refused.push(error.message); return }
+    started.push(message.nonce)
+    begin()
+    return 'ACK ' + message.nonce
+  })
+  try {
+    await board.call('/api/messages/send', { ...input, target: receiver.id })
+    await waitFor(() => handed.length === 1)
+    // A poll from before that hand-out, read by the board only now: it names no claim, and nobody reads its answer.
+    const stale = await board.call('/api/messages/poll', { ...receiver.credentials(), turn: 'turn1', holds: [] })
+    assert.equal(stale.body.messages.length, 1)
     release()
     await waitFor(async () => await statusOf(board, input.id) === 'acknowledged')
-    assert.deepEqual([handed.length, started.length], [2, 1])
-    assert.notEqual(started[0], handed[0])
+    assert.deepEqual([started.length, refused, started.includes(handed[0]), started.includes(stale.body.messages[0].nonce)], [1, ['TARGET_MISMATCH'], false, false])
   } finally { release(); await receiver.close(); await proxy.close() }
 }))
 
