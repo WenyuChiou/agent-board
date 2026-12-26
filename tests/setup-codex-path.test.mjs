@@ -679,6 +679,32 @@ console.log(JSON.stringify(findProgram('codex', { searches: [[resolveCodexExecut
   assert.equal(s.ran(), '', 'and starts nothing')
 }))
 
+// `onRefused` for a caller with a search of its own (#2374): setup's wording hangs on it, and a search that got the plain check
+// would find the same program and report nothing.
+test('a search of the caller\'s own reports the file it refuses and the next search still finds one; a named program is not checked (#2374)', () => fixture((_, f) => {
+  const s = scene(f)
+  const inProject = join(s.bins[0], isWindows ? 'codex.cmd' : 'codex')
+  const found = probe(s, f, url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+const seen = [], refused = []
+const look = (file, isRefused) => {
+  const isOut = isRefused(file)
+  seen.push([file, isOut])
+  return isOut ? undefined : file
+}
+const searches = [[look, ${JSON.stringify(inProject)}], [look, ${JSON.stringify(s.system)}]]
+const onRefused = file => { refused.push(file) }
+const chosen = findProgram('codex', { searches, onRefused })
+const own = refused.splice(0)
+const named = findProgram('codex', { named: ${JSON.stringify(inProject)}, searches, onRefused })
+console.log(JSON.stringify({ chosen, own, named, seen, after: refused }))`)
+  assert.equal(found.chosen, realpathSync.native(s.system), 'the next search\'s program is used')
+  assert.deepEqual(found.own, [inProject], 'the refused file is reported once, as the search named it')
+  assert.deepEqual(found.seen, [[inProject, true], [s.system, false]], 'each search got its own argument and the answer, and a named program starts no search')
+  assert.equal(found.named, realpathSync.native(inProject), 'a named program is used as named')
+  assert.deepEqual(found.after, [], 'and is reported to nobody')
+  assert.equal(s.ran(), '')
+}))
+
 test('Settings never uses a codex the check refused', () => fixture((_, f) => {
   const s = scene(f, { isBare: true })
   // Settings approves Codex's hooks for an install setup made: with only the project's codex on PATH, it has no Codex to ask.
