@@ -587,12 +587,18 @@ export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, 
       if (context !== undefined) report.context = one.slice(context.length)
     } else {
       const [kind, revision] = (QUESTION.exec(one)?.[1] ?? '').split(':')
-      if (kind === sha256(`${owner}:asked`)) Object.assign(report, { asked: last, askedRevision: revision })
+      if (kind === sha256(`${owner}:asked`)) Object.assign(report, { asked: last, askedRevision: revision, isAskedOwn: false })
       else if (kind === sha256(`${owner}:approval`)) Object.assign(report, { approval: last, approvalRevision: revision })
       const options = one === NO_OPTIONS ? [] : optionsOf(one)
       if (last === report.asked && options !== null) report.askedOptions = options
     }
   }
+  // The block does not say which lines the board holds itself (#2680). A closing question may be a reported line, so it counts
+  // as one. A report has at most forty steps and comes first: a done line after them is an answered question, and the fortieth
+  // line may be one, which leaves its place to the next question.
+  const held = report.steps.flatMap((step, index) => index >= 39 && index !== report.asked && index !== report.approval && /^- \[[x?]\] /.test(step) ? [index] : [])
+  const answered = held.filter(index => index >= 40 && report.steps[index]!.startsWith('- [x] '))
+  Object.assign(report, held.length === 0 ? {} : { kept: held }, answered.length === 0 ? {} : { answered })
   // The check takes no finished task with an open line from an AI. An approval asked after it said `done` leaves the board's own
   // block just so, and that one is whole.
   const { state } = report
