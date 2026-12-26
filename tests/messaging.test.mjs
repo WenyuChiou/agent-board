@@ -8901,8 +8901,9 @@ test('a wait for the Codex app is not passed on after a longer pause, by a messa
 
 test('an answer the open Codex app takes in its own turn leaves the wait of the other messages as it is', async () => {
   // Codex refused the first message, and the app's own turn takes an answer. So the app still has the conversation open: when the
-  // first one is given up, before that answer or after it, the other one that waits counts on from there.
-  for (const isGivenUpFirst of [true, false]) await appWaitCase(async c => {
+  // first one is given up, before that answer or after it, the other one that waits counts on from there. The answer is taken
+  // when the page draws its card, or at once when the card is there already.
+  for (const isGivenUpFirst of [true, false]) for (const isDrawnFirst of [false, true]) await appWaitCase(async c => {
     const poll = at => c.hub.act('poll', { connection: c.live.id, secret: c.live.secret, turn: c.live.turn }, at).messages
     const stored = id => JSON.parse(readFileSync(join(c.dir, 'messages.json'), 'utf8')).messages.find(message => message.id === id)
     const refuse = (one, at) => c.hub.act('receipt', { connection: c.live.id, secret: c.live.secret, id: one.id, nonce: one.nonce, status: 'held' }, at)
@@ -8914,8 +8915,9 @@ test('an answer the open Codex app takes in its own turn leaves the wait of the 
     refuse(poll(c.now + 4)[0], c.now + 5)
     if (isGivenUpFirst) c.hub.act('dismiss', { id: 'AB-APP-FIRST' }, c.now + 6)
     assert.ok(c.open(c.now + 7))
-    c.press(c.now + 8)
-    c.page(true, c.now + 9)
+    if (isDrawnFirst) c.page(true, c.now + 8)
+    c.press(c.now + 9)
+    if (!isDrawnFirst) c.page(true, c.now + 9)
     await new Promise(done => setImmediate(done))
     const [answer] = c.deliveries
     c.mark(answer, c.now + 10)
