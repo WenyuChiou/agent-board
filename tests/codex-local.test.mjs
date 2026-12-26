@@ -8034,6 +8034,90 @@ test('removing Hermes leaves the shared skill Codex uses when Hermes\'s skills f
   assert.equal(removed.status, 0, removed.stderr + removed.stdout)
   assert.equal(readFileSync(f.skill, 'utf8'), wanted, "Codex's skill stays")
 }))
+test('removing one of two AIs whose skills folders are linked leaves the one skill for the other, in either order (#2849)', async () => {
+  for (const [first, second] of [['hermes', 'codex'], ['codex', 'hermes']]) await fixture(f => {
+    const alias = linkHermesSkills(f)
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const wanted = readFileSync(f.skill, 'utf8')
+    const removed = f.install('--remove', '--agent', first, '--json', '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.equal(existsSync(f.skill) && readFileSync(f.skill, 'utf8') === wanted, true, `${second} still has its skill after ${first} is removed`)
+    assert.deepEqual(JSON.parse(removed.stdout).keptShared.find(one => one.file === (first === 'hermes' ? alias : f.skill))?.usedBy, [second])
+    assert.equal(existsSync(join(f.root, `install-${first}.json`)), false)
+    assert.equal(f.install('--remove', '--agent', second, '--apply').status, 0)
+    assert.equal(existsSync(f.skill), false, 'the last removal takes it')
+  })
+})
+
+test('removing two AIs with linked skills folders in one run takes the one skill, and an own folder goes with its AI (#2849)', async () => {
+  await fixture(async f => {
+    linkHermesSkills(f)
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const removed = await startPublic(f, f.env, '--remove', '--agent', 'hermes,codex', '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.equal(existsSync(f.skill), false)
+  })
+  await fixture(f => {
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const own = join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
+    assert.equal(existsSync(own), true)
+    assert.equal(f.install('--remove', '--agent', 'hermes', '--apply').status, 0)
+    assert.deepEqual([own, f.skill].map(file => existsSync(file)), [false, true])
+  })
+})
+
+test('a Hermes skill that is itself a link to the shared one goes with Hermes, and Codex keeps the shared one (#2849)', t => fixture(f => {
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  const own = join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
+  rmSync(own)
+  try { symlinkSync(f.skill, own, 'file') } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) { t.skip('this account cannot make file links'); return }
+    throw error
+  }
+  assert.equal(f.install('--remove', '--agent', 'hermes', '--apply').status, 0)
+  assert.throws(() => lstatSync(own), { code: 'ENOENT' })
+  assert.equal(existsSync(f.skill), true)
+}))
+
+test('a shared skill that is itself a link leaves nothing behind once each AI is removed, also with linked skills folders (#2849)', t => fixture(f => {
+  linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex', 'antigravity']) assert.equal(f.install('--agent', agent, '--lang', 'en', '--apply').status, 0)
+  const target = join(f.home, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')
+  assert.equal(readFileSync(target, 'utf8'), readFileSync(f.skill, 'utf8'))
+  rmSync(f.skill)
+  try { symlinkSync(target, f.skill, 'file') } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) { t.skip('this account cannot make file links'); return }
+    throw error
+  }
+  for (const agent of ['hermes', 'antigravity', 'codex']) assert.equal(f.install('--remove', '--agent', agent, '--apply').status, 0)
+  for (const file of [f.skill, target]) assert.throws(() => lstatSync(file), { code: 'ENOENT' })
+}))
+
+test('a linked skill that only the removed AI has in its record as it is now goes with that AI (#2849)', () => fixture(f => {
+  const skills = join(f.home, '.gemini', 'config', 'skills')
+  mkdirSync(skills, { recursive: true })
+  mkdirSync(join(f.home, '.hermes'), { recursive: true })
+  symlinkSync(skills, join(f.home, '.hermes', 'skills'), process.platform === 'win32' ? 'junction' : 'dir')
+  for (const agent of ['hermes', 'antigravity']) assert.equal(f.install('--agent', agent, '--lang', 'en', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--lang', 'zh-TW', '--apply').status, 0)
+  for (const agent of ['hermes', 'antigravity']) {
+    const removed = f.install('--remove', '--agent', agent, '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+  }
+  assert.equal(existsSync(join(skills, 'agent-board', 'SKILL.md')), false, 'no skill is left without a record')
+}))
+
+test('a linked skill that disappears while a removal looks at it does not stop the removal (#2849)', () => fixture(f => {
+  const own = linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  // Another program deletes the file between setup's look at the entry and its read of the bytes.
+  const preload = join(f.home, 'gone-meanwhile.cjs')
+  f.save(preload, `const fs = require('node:fs')\nconst lstat = fs.lstatSync\nlet isGone = false\nfs.lstatSync = (file, ...rest) => {\n  const stat = lstat(file, ...rest)\n  if (!isGone && String(file) === ${JSON.stringify(own)}) { isGone = true; fs.unlinkSync(file) }\n  return stat\n}\nrequire('node:module').syncBuiltinESMExports()\n`)
+  f.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`
+  const preview = f.install('--remove', '--agent', 'hermes')
+  assert.equal(preview.status, 0, preview.stderr + preview.stdout)
+  assert.equal(existsSync(f.skill), false, 'the other program deleted it')
+}))
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.
