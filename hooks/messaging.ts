@@ -86,6 +86,9 @@ export type Message = {
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
+  // When this message was queued, kept while the Codex desktop app's receiver tries it, so that one that waited behind another
+  // for the same open app can count from then (#2517). Its first `held` receipt drops it.
+  queuedAt?: number
   // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
   holdUntil?: number
@@ -281,6 +284,21 @@ export const OPEN_LIMIT_MS = 30 * 60 * 1000
 // board from the first one, whatever its receiver remembers (#557). Any other give-back is `unsent` and starts no clock.
 const HELD_CLOCK_SURFACES: readonly string[] = [SURFACE_IDS.codexApp]
 export const isHeldTooLong = (one: Pick<Message, 'heldSince'>, now: number): boolean => one.heldSince !== undefined && now - one.heldSince >= OPEN_LIMIT_MS
+// Several senders' messages can wait for one conversation of the app, and only the first is tried. When that one was given up
+// unsent (its limit, the person, or a conversation that moved on) and Codex then refuses the next one too, the app was open all
+// the time: the next one counts from the same first refusal, or from when it was queued if that was later (#2517). A message
+// that was handed over in between shows that the app had let go, and so may a pause of more than a few of the receiver's tries,
+// which come every half minute: then it counts from its own refusal. One given up before any refusal says nothing of the app.
+const HELD_PASS_MS = 5 * 60 * 1000
+const isGivenUpUnsent = (one: Message): boolean => one.status === 'rejected' ? ['APP_STILL_OPEN', 'DISMISSED', MOVED_ON].includes(one.error)
+  : one.status === 'uncertain' && one.error === 'DISMISSED' && one.awaitsStart === true
+const heldFrom = (state: MessageState, one: Message, now: number): number => {
+  const tried = state.messages.filter(other => other !== one && other.to === one.to && other.status !== 'queued' && (other.heldSince !== undefined || !isGivenUpUnsent(other)))
+  const last = tried.reduce<Message | undefined>((found, other) => found === undefined || other.updated >= found.updated ? other : found, undefined)
+  if (last?.heldSince === undefined || !isGivenUpUnsent(last) || one.queuedAt === undefined || one.queuedAt >= last.updated) return now
+  // A clock that was set back since tells nothing of the time between.
+  return now < last.updated || now - last.updated > HELD_PASS_MS ? now : Math.max(last.heldSince, one.queuedAt)
+}
 export const HOP_LIMIT = 2
 export const PEER_PAIR_BUDGET = 6
 export const TARGET_OPEN_CAP = 3
@@ -569,6 +587,7 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...one }) => ({
     ...one, target: target.id, turn: target.turn, status: 'uncertain' as const, claimed: now, nonce: one.nonce || nonce, updated: now,
     ...(ref === undefined ? {} : { ref }),
+    ...(HELD_CLOCK_SURFACES.includes(target.surface) && !isMailboxTarget(target.id) && one.status === 'queued' && one.heldSince === undefined ? { queuedAt: one.queuedAt ?? one.updated } : {}),
     ...(marksStart ? { awaitsStart: true as const } : !isMailboxTarget(target.id) && isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}),
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
@@ -649,8 +668,9 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
       const holdUntil = isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}
       return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
-    const heldSince = input.status === 'held' ? { heldSince: one.heldSince ?? now } : {}
-    return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now, ...heldSince } : message) }
+    const back = { ...rest, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now }
+    const { queuedAt: _queuedAt, ...held } = { ...back, heldSince: one.heldSince ?? heldFrom(state, one, now) }
+    return { ...state, messages: state.messages.map(message => message !== one ? message : input.status === 'held' ? held : back) }
   }
   if (!['uncertain', 'accepted', 'acknowledged', 'rejected'].includes(String(input.status))) throw new Error('INVALID_RECEIPT')
   const status = input.status as Message['status']
