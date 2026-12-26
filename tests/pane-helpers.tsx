@@ -251,6 +251,13 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
   mock.env(on, world.env ?? { HOME: '/home/me', LANG: 'zh_TW.UTF-8' })
   // A store that has looked at the inbox before, unless a test says otherwise.
   const shared = world.shared
+  const holdStore = async (key: string): Promise<void> => {
+    const hold = world.holdStore
+    if (hold?.key !== key) return
+    world.holdStore = undefined
+    hold.reached()
+    await hold.release
+  }
   if (shared === undefined) {
     const store: Record<string, unknown> = world.store ?? { inboxDone: {} }
     on('store.get', ($, e) => {
@@ -258,12 +265,7 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       return world.failStore?.('get', e.key) ? { deny: 'EIO' } : { value: store[e.key] }
     })
     on('store.set', async ($, e) => {
-      const hold = world.holdStore
-      if (hold?.key === e.key) {
-        world.holdStore = undefined
-        hold.reached()
-        await hold.release
-      }
+      await holdStore(e.key)
       world.beforeStoreSet?.(e.key)
       if (world.failStore?.('set', e.key)) return { deny: 'EIO' }
       if (world.ignoreStore?.(e.key)) return { value: undefined }
@@ -278,7 +280,8 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
     on('store.keys', () => ({ value: Object.keys(store) }))
   } else {
     on('store.get', ($, e) => ({ value: structuredClone(shared[e.key]) }))
-    on('store.set', ($, e) => {
+    on('store.set', async ($, e) => {
+      await holdStore(e.key)
       shared[e.key] = structuredClone(e.value)
       return { value: undefined }
     })

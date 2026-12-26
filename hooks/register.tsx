@@ -110,7 +110,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withReplyQuestion } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSameBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -333,9 +333,24 @@ let hasTurnBackgroundLaunch = false
 let observedTurnTools: string[] = []
 let turnBackgroundJobIds = new Set<string>()
 let turnBackgroundLaunchesWithoutId = 0
-let hasBackgroundActivity = false
-let pendingBackgroundSaves = 0
-let backgroundChanges: Promise<unknown> = Promise.resolve()
+// The background jobs of this session, of which only the four background fields count. Each start and each end changes them
+// at once, so their order is the order of the events, and every save of the mirror carries them as they are then
+// (saveMine). No hook waits for one of those saves and none depends on another: one that is late, runs twice or never comes
+// back leaves no wrong count (#2838). Undefined until the session is loaded: a reload takes them from the mirror.
+let background: ProgressMirror | undefined
+// Numbers the saves of the mirror in the order they changed it, and says which is the newest one stored.
+let saves = 0
+let lastStored = 0
+// Counts the sessions this process has ended: a job started in one of them is not one of the next.
+let endedSessions = 0
+// From the end of a session to its next turn, or the first one of the session that goes on after it.
+let isSessionOver = false
+// The save of a turn's summary. The next turn's start and end and the end of the session wait for it, since a summary stored
+// after them would stand over what they record; but only so long. One that takes longer is left out: `summaryRound` moves on.
+const SUMMARY_MS = 5000
+const SUMMARY_END_MS = 500
+let summarySave: Promise<unknown> | null = null
+let summaryRound = 0
 let isDraining = false
 // Other agents' turns are summed up one session's files at a time, after the drain that took
 // them has let go of the inbox.
@@ -2290,7 +2305,13 @@ const readTheme = async ($: EngineInterface): Promise<void> => {
   await update($, theme, () => (typeof value === 'string' ? value : 'dark'))
 }
 
-const updateBackgroundMirror = async (
+const withJobs = (mirror: ProgressMirror): ProgressMirror => background === undefined ? mirror : withBackgroundJobs(mirror, background)
+const readMine = async ($: EngineInterface): Promise<ProgressMirror | null> => {
+  const mirror = await read($, mine)
+  return mirror === null ? null : withJobs(mirror)
+}
+
+const updateMirror = async (
   $: EngineInterface,
   change: (mirror: ProgressMirror) => ProgressMirror,
 ): Promise<{ current: ProgressMirror | null; next: ProgressMirror | null }> => {
@@ -2310,7 +2331,10 @@ const saveMine = async (
   change: (mirror: ProgressMirror) => ProgressMirror,
   quiet = false,
 ): Promise<void> => {
-  const { current, next } = await updateBackgroundMirror($, one => {
+  let order = 0
+  const { current, next } = await updateMirror($, stored => {
+    order = saves += 1
+    const one = withJobs(stored)
     const changed = change(one)
     const kept = hasApprovalStep ? retainApproval(one, changed) : changed
     // An approval that waited behind another question goes up on the first save after that one clears.
@@ -2322,6 +2346,9 @@ const saveMine = async (
   // file may carry it. The in-memory mirror keeps it, and the next load stamps
   // the current process's identity again.
   await $.store.set(`mirror:${next.sessionId}`, { ...withoutProcessIdentity(next), board: boardTag(await progressPath($)) })
+  // A save can be stored after a newer one: then what is current is saved once more.
+  if (order > lastStored) lastStored = order
+  else await saveMine($, one => ({ ...one }), true)
   if (!quiet) {
     const finished = completedSince(current, next)
     const title = next.title || fallbackTitle(next)
@@ -2336,17 +2363,23 @@ const saveMine = async (
   await refreshStatus($)
 }
 
-// Parallel tool calls and delivered notices must not overwrite each other's counts.
-const saveBackground = ($: EngineInterface, change: (mirror: ProgressMirror) => ProgressMirror): Promise<void> => {
-  hasBackgroundActivity = true
-  pendingBackgroundSaves += 1
-  const run = backgroundChanges.then(() => saveMine($, change)).finally(() => { pendingBackgroundSaves -= 1 })
-  backgroundChanges = run.catch(() => undefined)
-  return run
+const noJobs = (): ProgressMirror => emptyMirror('', '', 0)
+// Changes the jobs, and stores them beside the hook that calls it.
+const changeJobs = ($: EngineInterface, change: (jobs: ProgressMirror) => ProgressMirror): void => {
+  const jobs = background ?? noJobs()
+  const changed = change(jobs)
+  if (changed === jobs) return
+  background = changed
+  saveMine($, one => one).catch(() => undefined)
 }
-
-const saveCurrent = ($: EngineInterface, change: (mirror: ProgressMirror) => ProgressMirror): Promise<void> =>
-  hasBackgroundActivity ? saveBackground($, change) : saveMine($, change)
+// A background tool call or agent of the running turn has started. `session` is what endedSessions was before the call.
+const jobStarted = ($: EngineInterface, id: string | undefined, session: number): void => {
+  if (session !== endedSessions) return
+  hasTurnBackgroundLaunch = true
+  if (id) turnBackgroundJobIds.add(id)
+  else turnBackgroundLaunchesWithoutId += 1
+  changeJobs($, jobs => startBackgroundJob(jobs, id || undefined))
+}
 
 // The project this session writes under: the remote's repo name, else the folder's.
 const projectName = async ($: EngineInterface): Promise<string> => {
@@ -2454,6 +2487,8 @@ const loadMine = async ($: EngineInterface, cwd: string): Promise<void> => {
   const held = await read($, mine)
   if (held !== null && held.sessionId === sessionId) {
     hasApprovalStep ||= held.tasks.some(one => one.id === 'approval')
+    // Only the jobs: the state of a session that ended would keep the next start out.
+    background ??= withBackgroundJobs(noJobs(), held)
     return
   }
   const key = `mirror:${sessionId}`
@@ -2466,6 +2501,7 @@ const loadMine = async ($: EngineInterface, cwd: string): Promise<void> => {
   // A resumed session is stamped with this process's identity, so the old pid never
   // outlives the process that wrote it (#1092).
   const identity = await agentIdentity($)
+  background = noJobs()
   await update($, mine, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity))
   // Reloads happen between turns: a retained approval is closure work left by the old host.
   hasApprovalStep = stored?.tasks.some(one => one.id === 'approval') === true
@@ -2612,21 +2648,46 @@ const summarize = async (
   return { digest: joined, now: await $.clock.now(), s }
 }
 
-// A turn of this session, which keeps no Task list.
+const summarySaved = async ($: EngineInterface, ms = SUMMARY_MS): Promise<void> => {
+  const save = summarySave
+  if (save === null || (await isDoneWithin($, save, ms)) || summarySave !== save) return
+  summarySave = null
+  summaryRound += 1
+  // After a newer save the held one no longer fits what is stored: its change is asked for again, and changes nothing. The
+  // turn itself still counts, so the next one of a session without a Task list is summed up, its question included.
+  await isDoneWithin($, saveMine($, one => ({ ...one, ...(one.tasks.length === 0 ? { source: 'turns' as const } : {}) }), true), SUMMARY_END_MS)
+}
+
+const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
+
+// A turn of this session, which keeps no Task list. One that is summed up only after the session has ended is put on its
+// card too, without opening it; a summary that adds no step leaves such a card as it is.
 const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
-  const mirror = await read($, mine)
-  if (mirror === null || mirror.state === 'ended' || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
+  const mirror = await readMine($)
+  if (mirror === null || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
   const summed = await summarize($, mirror, prompt, answer)
   if (summed === null) return
+  await summarySaved($)
+  const round = summaryRound
   // Fold the finished steps onto the current mirror so concurrent releases survive.
   let isEnded = false
-  await saveCurrent($, current => {
-    isEnded = current.state === 'ended'
-    if (current.source === 'tasks' && current.tasks.length > 0) return current
-    return current.replied === undefined
+  const save = saveMine($, current => {
+    // The state alone does not say so: it can still be the one from before the end, or done in a session that goes on.
+    isEnded = isSessionOver || current.state === 'ended'
+    if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
+    const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
       : applyLateDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
+    if (!isEnded) return folded
+    return folded.tasks.some(one => !current.tasks.some(old => old.id === one.id)) ? { ...folded, state: endedState(folded) } : current
   })
+  summarySave = save
+  try {
+    await save
+  } finally {
+    if (summarySave === save) summarySave = null
+  }
+  if (round !== summaryRound) return
   if (isEnded) await queueWrite($)
   else await settle($)
 }
@@ -4971,7 +5032,7 @@ export const register: Register = (on, options) => {
     // A queued prompt can arrive inside another turn and still be the person's reply.
     else if (at !== undefined) await replyHere($, at)
     else if (e.turnId !== undefined && e.origin.kind === 'task-notification')
-      await saveBackground($, one => finishBackgroundJob(one, e.text, true, isTurnRunning))
+      changeJobs($, jobs => finishBackgroundJob(jobs, e.text, true, isTurnRunning))
 
     return entered
   })
@@ -4980,6 +5041,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     journal($).catch(() => undefined)
     isTurnRunning = true
+    isSessionOver = false
     await dropApproval($)
     hasTurnBackgroundLaunch = false
     observedTurnTools = []
@@ -4993,10 +5055,10 @@ export const register: Register = (on, options) => {
     turnPrompt = isDelivery ? '' : e.text.trim()
     const isNotification = nextTurnNotification
     nextTurnNotification = undefined
-    const hasPendingBackgroundSave = pendingBackgroundSaves > 0
-    if (hasBackgroundActivity) await backgroundChanges
+    if (isNotification !== false) changeJobs($, jobs => finishBackgroundJob(jobs, e.text, isNotification === true))
+    await summarySaved($)
     if (!isInteractiveSession) await checkDesktopSurface($)
-    let mirror = await read($, mine)
+    let mirror = await readMine($)
     // A session finds its process at each turn: a record that was not there at load, or a newer one for
     // this session (a resume leaves the old process's record beside the new one's), replaces what the
     // block names, and a record that is gone leaves the newest one that is left (#2550). Once the block
@@ -5007,17 +5069,12 @@ export const register: Register = (on, options) => {
       const identity = turnClaim(mirror.agentPid, recorded, recorded === null && mirror.agentPid === undefined ? await workerClaim($).catch(() => null) : null)
       if (identity !== null && (identity.pid !== mirror.agentPid || identity.started !== mirror.agentStarted || identity.host !== mirror.host)) {
         await saveMine($, one => withAgentIdentity(one, identity), true).catch(() => undefined)
-        mirror = await read($, mine)
+        mirror = await readMine($)
       }
     }
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
-      mirror = await read($, mine)
-    }
-    // A turn can still read its initial mirror after waiting for a queued launch.
-    if (mirror !== null && isNotification !== false && ((mirror.backgroundJobs ?? 0) > 0 || hasPendingBackgroundSave)) {
-      await saveBackground($, one => finishBackgroundJob(one, e.text, isNotification === true))
-      mirror = await read($, mine)
+      mirror = await readMine($)
     }
     if (mirror !== null && !isDelivery && mirror.firstPrompt === '' && e.text.trim() !== '') {
       await saveMine($, one => ({ ...one, firstPrompt: promptKey(e.text) }))
@@ -5054,17 +5111,16 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    if (hasBackgroundActivity) await backgroundChanges
+    await summarySaved($)
     isTurnRunning = false
     await dropApproval($)
     const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
     const isDelivery = ended?.isDelivery === true
     await checkDesktopSurface($).catch(() => undefined)
-    const mirror = await read($, mine)
+    const mirror = await readMine($)
     const hasRunningTurnBackgroundJob = (mirror?.backgroundJobIds ?? []).some(id => turnBackgroundJobIds.has(id)) ||
       (turnBackgroundLaunchesWithoutId > 0 && (mirror?.backgroundJobs ?? 0) > (mirror?.backgroundJobIds?.length ?? 0))
-    if ((mirror?.backgroundReleases?.length ?? 0) > 0 || (mirror?.backgroundReleaseCount ?? 0) > 0)
-      await saveBackground($, one => ({ ...one, backgroundReleases: [], backgroundReleaseCount: 0 })).catch(() => undefined)
+    changeJobs($, jobs => (jobs.backgroundReleases?.length ?? 0) > 0 || (jobs.backgroundReleaseCount ?? 0) > 0 ? { ...jobs, backgroundReleases: [], backgroundReleaseCount: 0 } : jobs)
     // A board message's ACK stays off the board, but a question its reply ends on waits on the
     // person like any turn's, so answering from the board can go on past one round (#1050).
     const question = e.isAborted ? null : lastQuestion(isDelivery ? e.answer.replace(/^\s*ACK \S+[ \t]*/, '') : e.answer)
@@ -5110,12 +5166,9 @@ export const register: Register = (on, options) => {
 
   on('agent.spawn', async ($, e, next) => {
     if (e.parentAgentId !== undefined || !e.background || e.isTeammate === true || e.workflow !== undefined) return next(e)
+    const session = endedSessions
     const ran = await next(e)
-    if (ran.deny !== undefined) return ran
-    hasTurnBackgroundLaunch = true
-    if (e.tool_use_id) turnBackgroundJobIds.add(e.tool_use_id)
-    else turnBackgroundLaunchesWithoutId += 1
-    saveBackground($, one => startBackgroundJob(one, e.tool_use_id || undefined)).catch(() => undefined)
+    if (ran.deny === undefined) jobStarted($, e.tool_use_id, session)
     return ran
   })
 
@@ -5125,17 +5178,14 @@ export const register: Register = (on, options) => {
     // engine takes one hook without a matcher, so it is answered here.
     if (boardToolName !== null && e.tool === boardToolName) return { result: (await openBoard($)).text }
     if (e.agentId !== undefined) return next(e)
+    const session = endedSessions
     const ran = await next(e)
     // Answered, declined or failed: the dialog this call waited on is over.
     if (e.tool_use_id && pendingApprovals.has(e.tool_use_id)) await dropApproval($, e.tool_use_id)
     if (ran.deny !== undefined || ran.isError === true) return ran
     if (e.tool !== 'AskUserQuestion' && e.tool !== 'TaskList') observedTurnTools.push(e.tool)
     if (e.tool === 'Agent' || !('run_in_background' in e) || e.run_in_background !== true) return ran
-    hasTurnBackgroundLaunch = true
-    if (e.tool_use_id) turnBackgroundJobIds.add(e.tool_use_id)
-    else turnBackgroundLaunchesWithoutId += 1
-    // turn.complete drains the queue; the tool's result need not wait for pane reads.
-    saveBackground($, one => startBackgroundJob(one, e.tool_use_id || undefined)).catch(() => undefined)
+    jobStarted($, e.tool_use_id, session)
     return ran
   })
 
@@ -5250,17 +5300,18 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
-    if (hasBackgroundActivity) await backgroundChanges
+    await summarySaved($, SUMMARY_END_MS)
+    const hadJobs = (background?.backgroundJobs ?? 0) > 0
+    background = noJobs()
+    endedSessions += 1
+    isSessionOver = true
     await dropApproval($)
     await journal($)
     const mirror = await read($, mine)
-    if (mirror !== null && (mirror.tasks.length > 0 || (mirror.backgroundJobs ?? 0) > 0)) {
+    // The mirror can still name a job whose end could not be saved.
+    if (mirror !== null && (mirror.tasks.length > 0 || hadJobs || (mirror.backgroundJobs ?? 0) > 0)) {
       const at = await $.clock.now()
-      await saveCurrent($, one => {
-        const cleared = clearBackgroundJobs(one)
-        const state = cleared.tasks.length > 0 && cleared.tasks.every(task => task.status === 'completed') ? 'done' : 'ended'
-        return { ...cleared, state, isTurnRunning: false, updated: at }
-      })
+      await saveMine($, one => ({ ...one, state: endedState(one), isTurnRunning: false, updated: at }))
       await queueWrite($)
     }
     // After a /clear or a resume the process goes on under another id, with no session.start: the
