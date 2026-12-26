@@ -18,7 +18,7 @@ const { STRINGS } = await import('../../hooks/strings.ts')
 loader.deregister()
 
 const NOW = Date.parse('2026-12-22T12:00:00Z')
-const COMMAND = 'npx @wenyuchiou/agent-board setup'
+const COMMAND = /npx @wenyuchiou\/agent-board@\d+\.\d+\.\d+ setup/
 const WORK = '## Synthetic\n<!-- auto session=abcd1234 agent=cursor state=working updated=2026-12-22T11:59:00Z -->\n### Synthetic work\n- [~] First step\n<!-- /auto session=abcd1234 -->\n'
 
 // The shipped page in a real browser on an empty board; only the board's answers are synthetic. No real home, program or
@@ -421,7 +421,7 @@ test('closing Settings gives the keyboard back to the button that opened it, or 
 })
 
 test('a setup that fails says why in Settings and changes nothing in the list, also when Settings was closed meanwhile (#2681)', { timeout: 60_000 }, async () => {
-  const note = `agent-board: setup could not read ~/.cursor/hooks.json. Run ${COMMAND} --remove and try again.`
+  const note = `agent-board: setup could not read ~/.cursor/hooks.json. Run npx @wenyuchiou/agent-board setup --remove and try again.`
   const answer = held()
   await opened({ found: ['cursor'], setup: async () => { await answer.until; return { status: 409, note } } }, async ({ s, start, row, press, question, confirm, close, said, posts }) => {
     await press('cursor').click()
@@ -448,12 +448,12 @@ test('a setup that fails says why in Settings and changes nothing in the list, a
 test('the empty board never waits without a word: a slow look, a failed one, and an answer the board kept (#2681)', { timeout: 60_000 }, async () => {
   const slow = held()
   await opened({ isTimed: true, found: ['cursor'], look: () => slow.until }, async ({ page, s, start, row }) => {
-    assert.equal((await start.innerText()).includes(COMMAND), false)
+    assert.doesNotMatch(await start.innerText(), COMMAND)
     await page.clock.fastForward(1000)
     await start.getByText(s.pgStartAny).waitFor()
     slow.release()
     await row('cursor').waitFor()
-    assert.equal((await start.innerText()).includes(COMMAND), false, 'the rows take its place')
+    assert.doesNotMatch(await start.innerText(), COMMAND, 'the rows take its place')
   })
   await opened({ isTimed: true, found: ['cursor', 'opencode'], look: time => time === 1 ? 500 : 200 }, async ({ page, s, start, rows, row, press, settings, comeBack, joined }) => {
     await start.getByText(s.pgStartAny).waitFor()
@@ -539,7 +539,7 @@ test('a lost board leaves the buttons of the list on, and Settings says what it 
 test('the list names the AIs that are connected already, and goes when none is left to set up (#2681)', { timeout: 60_000 }, async () => {
   await opened({}, async ({ s, start, rows }) => {
     await start.getByText(s.pgNoAgents).waitFor()
-    assert.match(s.pgNoAgents, /npx @wenyuchiou\/agent-board@\d+\.\d+\.\d+ setup/)
+    assert.match(s.pgNoAgents, COMMAND)
     assert.equal(await rows.count(), 0)
   })
   await opened({ found: ['cursor'], connected: ['cursor'] }, async ({ s, start, rows }) => {
