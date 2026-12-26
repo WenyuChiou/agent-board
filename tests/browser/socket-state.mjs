@@ -38,8 +38,9 @@ export const parseDynamicPorts = text => {
 export const parseExcludedPorts = text => [...text.matchAll(/^[ \t]*(\d+)[ \t]+(\d+)[ \t]*\*?[ \t]*\r?$/gm)].map(one => [Number(one[1]), Number(one[2])])
 
 // The system's memory in MB. With nearly every port free, WSAENOBUFS leaves the kernel's own memory: the pool that cannot be
-// paged out, or the commit limit. The class has the same names in every language of Windows.
-const MEMORY = '$m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory; ConvertTo-Json -Compress @{ available = [math]::Round($m.AvailableBytes / 1MB); committed = [math]::Round($m.CommittedBytes / 1MB); commitLimit = [math]::Round($m.CommitLimit / 1MB); nonpagedPool = [math]::Round($m.PoolNonpagedBytes / 1MB) }'
+// paged out, or the commit limit. The class has the same names in every language of Windows. Without Stop a query that
+// failed would read as a memory of 0.
+export const MEMORY = '$ErrorActionPreference = \'Stop\'; $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory; ConvertTo-Json -Compress @{ available = [math]::Round($m.AvailableBytes / 1MB); committed = [math]::Round($m.CommittedBytes / 1MB); commitLimit = [math]::Round($m.CommitLimit / 1MB); nonpagedPool = [math]::Round($m.PoolNonpagedBytes / 1MB) }'
 export const parseMemory = text => {
   try { return JSON.parse(text) } catch { return null }
 }

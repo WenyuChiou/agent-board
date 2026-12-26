@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { SOCKET_LIMIT, parseDynamicPorts, parseExcludedPorts, parseMemory, recordSocketState, summarizeNetstat } from './socket-state.mjs'
+import { MEMORY, SOCKET_LIMIT, parseDynamicPorts, parseExcludedPorts, parseMemory, recordSocketState, summarizeNetstat } from './socket-state.mjs'
 
 // Synthetic netstat rows only.
 const netstat = `
@@ -47,6 +48,13 @@ test('the port ranges Windows keeps for itself are read whatever language it pri
   assert.deepEqual(parseExcludedPorts('\r\n通訊協定 tcp 連接埠排除範圍\r\n\r\n開始連接埠    結束連接埠      \r\n----------    ----------      \r\n     54888       54987      \r\n'), [[54888, 54987]])
   assert.deepEqual(parseExcludedPorts('nothing here'), [])
   assert.equal(parseMemory('not json'), null)
+})
+
+test('a memory query that fails is a failure and no memory of 0 (#1810)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const failed = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', MEMORY.replace('Win32_PerfFormattedData_PerfOS_Memory', 'Win32_NoSuchClass')], { encoding: 'utf8', timeout: 60_000, windowsHide: true })
+  assert.equal(failed.status, 1, failed.error?.message ?? failed.stderr)
+  assert.equal(parseMemory(failed.stdout), null)
 })
 
 test('socket state is recorded only for a socket-limit failure on Windows (#1810)', () => {
