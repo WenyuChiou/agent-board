@@ -48,6 +48,7 @@ import { isSettingsLang } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
 import { checkVersion, pendingUpdate } from './version-check'
+import { isMendedByMessage } from '../hooks/agent-facts'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress, reasonTooLongNote } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
@@ -1407,7 +1408,7 @@ export const startServer = (o: ServeOptions): void => {
           } catch {}
           const rows = await o.agents.rows(link, isLan ? null : o.routes)
           // A note may name a folder or a command of this computer; only the one that says to send a message leaves it.
-          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null, ...(row.facts?.reports.kind === 'stopped' ? { note: row.note } : {}) })) : rows })
+          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null, ...(isMendedByMessage(row.facts?.reports) ? { note: row.note } : {}) })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })
         }

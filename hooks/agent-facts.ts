@@ -6,7 +6,9 @@ import type { QueuedReport } from './pending-queue'
 
 // Two facts about each AI, for its Settings row and for doctor (#2684): does it report now, and can an answer pressed on
 // the page reach it. Both are decided here, from what the caller read: no file is opened and no clock is asked.
-export type Reports = { kind: 'notSetUp' | 'needsRepair' | 'setupAgain' | 'approval' | 'unchecked' | 'notYet' } | { kind: 'yes' | 'stopped'; at: number }
+export type Reports = { kind: 'notSetUp' | 'needsRepair' | 'setupAgain' | 'approval' | 'unchecked' | 'notYet' } | { kind: 'yes'; at: number }
+  // isHookBroken: the hook itself could not run its worker, so the next report fails the same way until setup writes it again.
+  | { kind: 'stopped'; at: number; isHookBroken?: true }
 export type Receives = 'now' | 'soon' | 'quit' | 'nextTurn' | 'open' | 'paste' | null
 export type AgentFacts = { reports: Reports; receives: Receives }
 // What the page's own cards read to offer Send: the board server holds it; a command with no server has none.
@@ -31,22 +33,23 @@ export const isRecentHook = (now: number, at: string): boolean => Math.max(0, Ma
 // (REPORTER_QUEUED, HOOK_RECOVERY_NEEDED): the queue itself tells whether it is still there.
 const unsaved = new Set(['REPORTER_FAILED', 'REPORTER_TIMEOUT', 'REPORTER_INTERRUPTED', 'REPORTER_QUEUE_FULL', 'REPORTER_UPGRADE_REQUIRED',
   'HOOK_WORKER_UNAVAILABLE', 'INPUT_TIMEOUT', 'INPUT_TOO_LARGE', 'INCOMPLETE_INPUT', 'HOST_METADATA_FAILED'])
+const broken = new Set(['REPORTER_UPGRADE_REQUIRED', 'HOOK_WORKER_UNAVAILABLE'])
 // How long an event may be in the queue while the job its hook started still tries to save it (about eight seconds).
 const QUEUED_RETRY_MS = 60_000
 
 // The newest report that was not saved, or is still in the queue, after the last one that is on the board. A saved event's card holds
 // that event's time, cut to the second for some AIs, or the later time it had before: so times are compared by the second, and an
 // event of the last saved report's own second is taken for saved.
-const unsavedReportAt = ({ agent, log, queued, now }: FactsInput, updated: number): number | undefined => {
+const unsavedReport = ({ agent, log, queued, now }: FactsInput, updated: number): { at: number; code: string } | undefined => {
   const own = log.split(/\r?\n/).flatMap(line => {
     const match = hookLine.exec(line)
     return match?.[2] === agent ? [match] : []
   })
   const lost = own.flatMap(([, time = '', , event = '', code = ''], index) =>
-    waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time) || own[index + 1]?.[4] === 'REPORTER_QUEUED' ? [] : [Date.parse(time)])
-  const kept = queued.flatMap(one => one.agent === agent && now - one.at > QUEUED_RETRY_MS ? [one.at] : [])
+    waitEvents.includes(event) || !unsaved.has(code) || !isRecentHook(now, time) || own[index + 1]?.[4] === 'REPORTER_QUEUED' ? [] : [{ at: Date.parse(time), code }])
+  const kept = queued.flatMap(one => one.agent === agent && now - one.at > QUEUED_RETRY_MS ? [{ at: one.at, code: '' }] : [])
   const isAfter = (at: number): boolean => Math.floor(at / 1000) > Math.floor(updated / 1000)
-  return [...lost, ...kept].filter(isAfter).sort((a, b) => b - a)[0]
+  return [...lost, ...kept].filter(one => isAfter(one.at)).sort((a, b) => b.at - a.at)[0]
 }
 
 export const isDamagedRecord = (text: string): boolean => {
@@ -56,6 +59,9 @@ export const isDamagedRecord = (text: string): boolean => {
   } catch { return true }
 }
 
+// A report was not saved and the next one can be: a message to the AI is all it takes.
+export const isMendedByMessage = (reports: Reports | undefined): boolean => reports?.kind === 'stopped' && reports.isHookBroken !== true
+
 const reportsOf = (o: FactsInput): Reports => {
   if (!o.isSetUp) return { kind: 'notSetUp' }
   if (o.isBroken || o.blocked !== undefined || o.installed === false && o.isManaged === true) return { kind: 'needsRepair' }
@@ -64,8 +70,8 @@ const reportsOf = (o: FactsInput): Reports => {
   if (o.trust === 'unknown' || o.installed === null) return { kind: 'unchecked' }
   // A block with no readable time (0) says nothing about when, and a person's Done press is no report.
   const updated = Math.max(-Infinity, ...o.blocks.flatMap(one => (one.agent || 'claude') === o.agent && one.updated > 0 ? [one.reported ?? one.updated] : []))
-  const unsavedAt = unsavedReportAt(o, updated)
-  if (unsavedAt !== undefined) return { kind: 'stopped', at: unsavedAt }
+  const lost = unsavedReport(o, updated)
+  if (lost !== undefined) return { kind: 'stopped', at: lost.at, ...(broken.has(lost.code) ? { isHookBroken: true as const } : {}) }
   return Number.isFinite(updated) ? { kind: 'yes', at: updated } : { kind: 'notYet' }
 }
 

@@ -1096,7 +1096,7 @@ export const ZH_TW = {
   settingsAgentApprovalUnknown: '看不出 hook 是否已核准，可以在 Codex 輸入 /hooks 確認',
   settingsAgentNotSetUp: '還沒接上',
   settingsAgentNotInstalled: '沒有安裝',
-  factNotYet: '板上沒有它的回報，開一個新的工作階段就會有',
+  factNotYet: '板上沒有它的回報，在新的工作階段傳一則訊息就會有',
   factYes: (ago: string): string => `上次回報：${ago}`,
   factStopped: (ago: string): string => `有一次回報沒存成：${ago}`,
   factStoppedStep: '再傳一則訊息給它：下一次回報會把它的卡片更新。',

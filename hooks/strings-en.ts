@@ -257,7 +257,7 @@ export const EN: Strings = {
     "updateLater": "Nothing changed. To update, run this in a terminal and answer y: {command}",
     "updatePlugin": "This board comes from the Claude Code plugin, so setup leaves it alone. Update the plugin with claude plugin update agent-board@agent-board, then start a new Claude Code session.",
     "updateNone": "Agent Board is not set up here, so there is nothing to update. Set it up: {command}",
-    "useVersionCheck": "Once a day, the board asks npm for new versions.",
+    "useVersionCheck": "The board checks npm daily for updates.",
     "useVersionCheckOff": "\"Check for new versions\" in the board's Settings."
   },
   setupNoAgent: {
@@ -1055,7 +1055,7 @@ export const EN: Strings = {
   settingsAgentApprovalUnknown: 'Hook approval unknown. To check it, type /hooks in Codex',
   settingsAgentNotSetUp: 'Not set up',
   settingsAgentNotInstalled: 'Not installed',
-  factNotYet: 'No report on the board, open a new session to start',
+  factNotYet: 'No report on the board, send a message in a new session to start',
   factYes: (ago: string): string => `Last report ${ago}`,
   factStopped: (ago: string): string => `A report was not saved, ${ago}`,
   factStoppedStep: 'Send it a message: its next report brings its card up to date.',

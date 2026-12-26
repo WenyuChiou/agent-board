@@ -370,6 +370,22 @@ test('events of two AIs left in one queue show on both rows, and another board\'
   assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet', 'notYet'], 'doctor says the same')
 })
 
+test('a row says to send a message only when the next report can be saved, on the network page too (#2685)', { timeout: 25_000 }, async () => {
+  const f = fixture(true)
+  for (const agent of ['cursor', 'muse']) f.local('--codex-setup', '--agent', agent, '--apply')
+  const at = new Date().toISOString()
+  writeFileSync(join(f.data, 'hook-errors.log'), `${at} muse REPORTER_FAILED LOCK_BUSY\n${at} cursor HOOK_WORKER_UNAVAILABLE\n`)
+  const board = await f.start()
+  try {
+    const phone = new URL((await board.call('POST', '/api/lan', { address: '192.168.42.2' })).json().url)
+    for (const { rows } of [(await board.call('GET', '/api/agents')).json(), (await transport(phone, 'GET', '/api/agents')).json()]) {
+      const [cursor, muse] = ['cursor', 'muse'].map(agent => rows.find(row => row.agent === agent))
+      assert.ok([cursor, muse].every(row => row.state.startsWith(EN.factStopped('just now'))), `${cursor.state}\n${muse.state}`)
+      assert.deepEqual([cursor.note, muse.note], [undefined, EN.factStoppedStep])
+    }
+  } finally { await board.close() }
+})
+
 test('a hook file that is gone is put back by the one button of its row, which then says so (#2685)', { timeout: 25_000 }, async () => {
   const f = fixture()
   for (const agent of ['cursor', 'muse']) f.setup('--agent', agent, '--apply')
@@ -461,9 +477,9 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(row(first, 'antigravity').state, EN.settingsAgentNotInstalled)
     assert.equal(row(first, 'cursor').state, EN.settingsAgentNotSetUp)
     assert.match(row(first, 'opencode').state, /^Last report /)
-    assert.match(row(first, 'muse').state, /^No report on the board, open a new session to start · /)
+    assert.match(row(first, 'muse').state, /^No report on the board, send a message in a new session to start · /)
     assert.ok(row(first, 'codex').state.startsWith(EN.settingsAgentApproval + ' · '))
-    assert.match(row(first, 'claude').state, /^No report on the board, open a new session to start · /)
+    assert.match(row(first, 'claude').state, /^No report on the board, send a message in a new session to start · /)
     const codexPreview = await board.call('GET', '/api/agents?agent=codex&action=setup')
     assert.equal(codexPreview.status, 200, codexPreview.text)
     assert.equal(codexPreview.json().note, EN.settingsAgentSetupConfirm('Codex', codexPreview.json().count, true))
@@ -485,7 +501,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.match(row(await getRows(), 'codex').state, /^No report on the board, open a new session to start · /, 'the approval setup just recorded reads as given (#2611)')
+    assert.match(row(await getRows(), 'codex').state, /^No report on the board, send a message in a new session to start · /, 'the approval setup just recorded reads as given (#2611)')
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)

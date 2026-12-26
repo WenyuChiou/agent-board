@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { boardRun } from '../hooks/board-commands'
 import { scanBlocks } from '../hooks/blocks'
-import { agentFacts, isDamagedRecord } from '../hooks/agent-facts'
+import { agentFacts, isDamagedRecord, isMendedByMessage } from '../hooks/agent-facts'
 import type { FactsLink, SetupRefusal } from '../hooks/agent-facts'
 import { hermesHome } from '../hooks/hermes-home'
 import { queuedReports } from '../hooks/pending-queue'
@@ -169,7 +169,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
       const name = o.words().agentNames[agent] ?? agent
       const blocked = snapshot.inspected.get(agent)?.blocked
       const note = snapshot.broken.has(agent) ? setupFailure(Object.assign(new Error('INVALID_INSTALL_RECORD'), { record: `install-${agent}.json`, folder: homeShown(data) }), agent, o.words()).message
-        : facts.reports.kind === 'stopped' ? o.words().factStoppedStep
+        : isMendedByMessage(facts.reports) ? o.words().factStoppedStep
         : snapshot.connected.has(agent) && !snapshot.installed.has(agent) ? facts.reports.kind === 'needsRepair' ? o.words().localSummary.connectRepair : o.words().settingsAgentConnector(name)
         : blocked !== undefined ? setupFailure(new Error(blocked), agent, o.words()).message
         : isSetUp && (agent === 'claude' || setUp.size === 1) ? refusal(agent) : undefined
