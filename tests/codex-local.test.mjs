@@ -21852,6 +21852,28 @@ test('a row that cannot be taken over line for line stays as it is after its rec
   }
 }))
 
+test('a report that names another project moves a row that cannot be taken over after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart()
+  const report = more => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [~] First'], ...more }).status, 0)
+  // The heading that the one block of the board stands under.
+  const place = () => {
+    const board = readFileSync(f.progress, 'utf8')
+    assert.equal(board.split('<!-- auto ').length, 2, board)
+    return board.slice(0, board.indexOf('<!-- auto ')).match(/^## [^\r\n]+/gm).at(-1)
+  }
+  report({ project: 'alpha-web' })
+  // A report that names no project leaves the row where it is.
+  for (const [project, heading] of [[undefined, '## alpha-web'], ['alpha-web', '## alpha-web'], ['beta-web', '## beta-web']]) {
+    writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('- [~] First', '- [~] First\n```\n- [ ] Example\n```'))
+    breakRecord(record, bytes => Buffer.alloc(bytes.length))
+    report(project === undefined ? {} : { project })
+    assert.equal(place(), heading, `${project}`)
+    assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /Example/)
+  }
+}))
+
 test('a turn after the record of its conversation became unreadable leaves the board as a turn with the record does', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const next = secondsApart(), event = eventLater(f, next)

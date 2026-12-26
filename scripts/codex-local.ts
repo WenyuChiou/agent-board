@@ -1701,9 +1701,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         }
         // Encode only the new report; existing bytes, including partial UTF-8, pass through unchanged.
         const encoded = (value: string): string => Buffer.from(value, 'utf8').toString('latin1')
+        // With the record lost and the block not taken over, the project that the report names decides where the block goes.
+        const isProjectChanged = mode === '--codex-report' && (previous === null ? isLost && payload.project !== undefined : previous.project !== report.project)
         const next = Buffer.from(putCodexBlock(repaired.bytes.toString('latin1'), {
           ...report, title: encoded(report.title), project: encoded(report.project), ...(report.context === undefined ? {} : { context: encoded(report.context) }), steps: report.steps.map(encoded),
-        }, owner, mode === '--codex-report' && previous !== null && previous.project !== report.project, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
+        }, owner, isProjectChanged, report.context === undefined ? undefined : encoded(s.contextNote(report.context)), encoded, claim, hostOnly), 'latin1')
         saveFullText()
         const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
           ? saveReporterTail(progress, repaired.fragment)
