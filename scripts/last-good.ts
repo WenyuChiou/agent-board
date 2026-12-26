@@ -20,19 +20,23 @@ const isWhole = (text: string): boolean => text.trim() !== '' && !text.includes(
 // The name of a leftover here is one that doctor already knows as the board's own.
 const temporary = (progress: string): string => `${progress}.${process.pid}.${randomUUID()}.tmp`
 
-const place = (progress: string, file: string, bytes: Buffer): void => {
-  const temp = temporary(progress)
-  const fd = openSync(temp, 'wx', 0o600)
+// A new file with these bytes on the disk. It fails with EEXIST when anything has the name.
+const create = (file: string, bytes: Buffer, then: () => void = () => {}): void => {
+  const fd = openSync(file, 'wx', 0o600)
   try {
     try {
       writeFileSync(fd, bytes)
       fsyncSync(fd)
     } finally { closeSync(fd) }
-    renameSync(temp, file)
+    then()
   } catch (error) {
-    try { unlinkSync(temp) } catch {}
+    try { unlinkSync(file) } catch {}
     throw error
   }
+}
+const place = (progress: string, file: string, bytes: Buffer): void => {
+  const temp = temporary(progress)
+  create(temp, bytes, () => renameSync(temp, file))
 }
 
 export const isLastGoodDue = (progress: string, now: number): boolean => {
@@ -131,15 +135,17 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
 // Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
 // some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
 // second try, or a second program, keeps one file. Whatever else has that name (a file that a hard stop cut or a person wrote
-// in, a link) is no copy and stays as it is: the copy gets the next free name.
+// in, a link) is no copy and stays as it is: the copy gets the next free name. It is made under its name, not renamed to it,
+// since a rename would replace a file that took the name meanwhile.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
   const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
   for (let n = 1; ; n += 1) {
     const file = n === 1 ? name : `${name}-${n}`
-    const there = lstatSync(file, { throwIfNoEntry: false })
-    if (there === undefined) return place(progress, file, mended.unused)
-    if (there.isFile() && readFileSync(file).equals(mended.unused)) return
+    try { return create(file, mended.unused) } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') throw error
+    }
+    if (lstatSync(file, { throwIfNoEntry: false })?.isFile() === true && readFileSync(file).equals(mended.unused)) return
   }
 }
 

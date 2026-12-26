@@ -704,16 +704,16 @@ test('the copy is saved before a damaged board is written, and when that fails t
   const damaged = `${board().replace('Buy soil', 'Buy more soil')}${ZEROS}`, kept = readFileSync(copy, 'utf8')
   writeFileSync(paths.board, damaged)
   // The disk refuses the file that the copy goes to, so neither a report nor a press may write the board.
-  const refused = `const original = fs.renameSync
-fs.renameSync = (from, to) => { if (String(to).includes('.torn-')) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return original(from, to) }`
+  const refused = `const original = fs.openSync
+fs.openSync = (file, ...rest) => { if (String(file).includes('.torn-')) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return original(file, ...rest) }`
   for (const [args, input] of [[['--codex-report', '--session', 'synthetic-two'], reported('Second task')], [['--keys', 'down x']]]) {
     spawnSync(...boardRun(dir, args, input, refused))
     assert.deepEqual([board(), readFileSync(copy, 'utf8'), torn()], [damaged, kept, []], args[0])
   }
   // Another program writes between the save and the replace, once: the change is made again on what that program wrote.
-  report('synthetic-two', 'Second task', 'Next', `const original = fs.renameSync
+  report('synthetic-two', 'Second task', 'Next', `const original = fs.openSync
 let isDone = false
-fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
+fs.openSync = (file, ...rest) => { const fd = original(file, ...rest); if (!isDone && String(file).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) }; return fd }`)
   assert.deepEqual([times('### Second task'), times('Buy soil'), times('Buy more soil'), torn()], [1, 1, 0, [kept]])
   // A file of that name with other text in it stays as it is: a hard stop cut it, or a person wrote in it.
   const name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
@@ -724,6 +724,15 @@ fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).in
     report('synthetic-one', 'First task')
     assert.deepEqual([torn(), existsSync(copy)], [[other, kept], false])
   }
+  // The same when that file comes at the last moment, just before the copy gets the name.
+  for (const file of readdirSync(dir).filter(one => one.includes('.torn-'))) rmSync(join(dir, file))
+  writeFileSync(copy, kept)
+  writeFileSync(paths.board, damaged)
+  report('synthetic-one', 'First task', 'Next', `const { openSync, renameSync, writeFileSync } = fs
+const take = file => { if (String(file) === ${JSON.stringify(name)} && !fs.existsSync(file)) writeFileSync(file, 'note') }
+fs.openSync = (file, ...rest) => { if (rest[0] === 'wx') take(file); return openSync(file, ...rest) }
+fs.renameSync = (from, to) => { take(to); return renameSync(from, to) }`)
+  assert.deepEqual([torn(), existsSync(copy)], [['note', kept], false])
 }))
 
 test('a link or a folder where the copy of a damaged board would be saved does not count as saved (#2771)', () => lostFixture(({ paths, copy, report, times }) => {
