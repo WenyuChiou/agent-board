@@ -21944,3 +21944,101 @@ test('three questions of one report keep their order after the turn ends on the 
   assert.deepEqual(after.map(one => one.text), asked)
   assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
 }))
+
+test('a report from a folder where another conversation has an unreadable record names no conversation by itself', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo'), other = 'test-codex-session-456'
+  mkdirSync(cwd, { recursive: true })
+  for (const id of [session, other]) assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id, cwd }).status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const whole = readFileSync(record), before = readFileSync(f.progress, 'utf8')
+  const report = (...args) => folderReport(f, cwd, { title: 'Of the first one', state: 'working', steps: ['- [~] Its step'] }, args)
+  // Two conversations of this folder were never told apart; one of them being unreadable makes the other no better guess.
+  for (const [name, broken] of [['intact', bytes => bytes], ...brokenRecords.slice(0, 3)]) {
+    writeFileSync(record, broken(whole))
+    for (const args of [[], ['--json']]) {
+      const guessed = report(...args)
+      assert.equal(guessed.status, 1, `${name} ${args}: ${guessed.stdout}`)
+      assert.equal(readFileSync(f.progress, 'utf8'), before, `${name} ${args}`)
+    }
+  }
+  // One that nobody has written for a day is no conversation of now.
+  const old = new Date(Date.now() - 24 * 60 * 60_000)
+  utimesSync(record, old, old)
+  const taken = report()
+  assert.equal(taken.status, 0, taken.stderr)
+  assert.match(readFileSync(f.progress, 'utf8'), /### Of the first one\n- \[~\] Its step/)
+}))
+
+test('an old marked Antigravity report does not replace a newer report after the record became unreadable', { skip: noDeny1384 }, () => fixture(async f => {
+  for (const [name, broken] of brokenRecords) {
+    const a = agy1384(f)
+    const old = await a.refused(a.plan('Synthetic older'))
+    const direct = a.report(a.plan('Synthetic direct'))
+    assert.equal(direct.status, 0, direct.stderr)
+    writeFileSync(a.recordFile, broken(readFileSync(a.recordFile)))
+    a.output(old.stdout)
+    const hooked = a.hook()
+    assert.equal(hooked.status, 0, hooked.stderr)
+    assert.match(a.text(), /Synthetic direct step/, name)
+    assert.doesNotMatch(a.text(), /Synthetic older step/, name)
+    // A marked report made after that is still brought in.
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    a.output((await a.refused(a.plan('Synthetic later'))).stdout)
+    assert.equal(a.hook().status, 0)
+    assert.match(a.text(), /Synthetic later step/, name)
+    rmSync(a.offsetFile, { force: true })
+  }
+}))
+
+test('a late end of an earlier turn does not close a newer approval after the record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  // Both in one second, which is all that the block says of its time.
+  const second = Math.floor(Date.now() / 1000) * 1000 - 5000
+  const at = (ms, name, turn, extra = {}) => f.command(['--codex-event', '--hook-started', String(second + ms)], { session_id: session, hook_event_name: name, turn_id: turn, ...extra })
+  for (const [name, broken] of brokenRecords) {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    assert.equal(at(0, 'UserPromptSubmit', 'turn-b').status, 0)
+    assert.equal(at(800, 'PermissionRequest', 'turn-b', { tool_name: 'Bash', tool_input: { command: 'npm test' } }).status, 0)
+    const asked = readFileSync(f.progress, 'utf8')
+    assert.match(asked, /- \[\?\] .*npm test/)
+    writeFileSync(record, broken(readFileSync(record)))
+    const late = at(100, 'Stop', 'turn-a', { last_assistant_message: 'The earlier turn is over.' })
+    assert.equal(late.status, 0, late.stderr)
+    assert.equal(readFileSync(f.progress, 'utf8'), asked, name)
+    const own = at(1500, 'Stop', 'turn-b', { last_assistant_message: 'It passed.' })
+    assert.equal(own.status, 0, own.stderr)
+    assert.match(readFileSync(f.progress, 'utf8'), /- \[x\] .*npm test/, name)
+  }
+}))
+
+test('a run that its host said has no parent gets none after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const own = rollout(f, execSession, { originator: 'codex_exec', source: 'exec' })
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  assert.equal(f.event('UserPromptSubmit', 'turn-person', { session_id: session, cwd, transcript_path: person }).status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: own }).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  const whole = readFileSync(record)
+  const report = () => f.command(['--codex-report', '--session', execSession], { title: 'The run', state: 'working', steps: ['- [~] Its step'] })
+  for (const [name, broken] of brokenRecords) {
+    writeFileSync(record, broken(whole))
+    for (const again of ['first', 'second']) {
+      const result = report()
+      assert.equal(result.status, 0, `${name} ${again}: ${result.stderr}`)
+      assert.match(markerOf(f, execSession), / origin=run -->$/, `${name} ${again}`)
+    }
+  }
+}))
+
+test('a refused step is quoted without the control characters in it', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const refused = f.command(['--report', '--lang', 'en'], { title: 'Task', state: 'working', steps: ['\u001b[2J\u001b]0;Synthetic title\u0007Red\u009b31m \u202eword'] })
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, /^Cannot read the step .*Synthetic title.*word/)
+  assert.doesNotMatch(refused.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/)
+}))
