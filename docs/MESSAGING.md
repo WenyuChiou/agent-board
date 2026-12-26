@@ -704,10 +704,11 @@ A receiver that registers with `marksStart` names on each poll, as `holds`, the 
 claims its deliveries hold: at most 8 codes, anything else refused with `INVALID_RECEIVE`. Before
 it claims, the board puts back in the queue every claim of that connection that the list does not
 name and that nobody said `starting` for, so a claim whose poll answer the receiver never read is
-handed out again. A claim put back loses its ACK code, so the next hand-out gets a new one and a
+handed out again. Its next hand-out has the ACK code after the old one, so no two share a code and a
 late receipt for the old one is refused. A claim past the 30-minute limit expires as before, and a
 contested connection puts nothing back. A claim handed out again while the receiver is still ending
-its first delivery is not delivered a second time beside it. The register answer says `holds: true`,
+its first delivery is delivered at once: the board refuses what the first one still says, `starting`
+too, so only the new one can start the message. The register answer says `holds: true`,
 and the client sends the list only to a board that said so (#2751).
 Upgrade the board and native connector together for this protocol addition. A disconnect
 still closes the binding; a native delivery failure after claiming is never auto-replayed.

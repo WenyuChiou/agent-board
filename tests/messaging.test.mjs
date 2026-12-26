@@ -8319,7 +8319,7 @@ test('an unsent receipt from the connection that holds a claim puts the message 
   assert.deepEqual([one.status, one.text, one.claimed, one.error, one.target], ['queued', 'Check the build.', 0, '', target.id])
   // Taken again, it is a fresh claim with its own ACK code, not a repeat: nothing of it was sent (#2751).
   const again = claimMessages(back, target, now + 3, '123456').messages[0]
-  assert.deepEqual([again.status, again.claimed, again.nonce, again.redelivered], ['uncertain', now + 3, '123456', undefined])
+  assert.deepEqual([again.status, again.claimed, again.nonce, again.redelivered], ['uncertain', now + 3, 'abcdf0', undefined])
   // Refused: another connection of the session, an accepted claim, a claim already reported with an error, an unsent receipt
   // that carries a reply or an error, and a message that is not claimed.
   assert.throws(() => messageReceipt(claimed, other, { id: 'unsent-one', nonce: 'abcdef', status: 'unsent' }, now + 2), /INVALID_RECEIPT/)
@@ -11425,15 +11425,17 @@ test('a poll answer that comes after the client gave up starts nothing, and the 
   } finally { await receiver.close(); await proxy.close() }
 }))
 
-test('a poll that does not name an unstarted claim of its connection puts it back in the queue with no ACK code (#2751)', () => startHub((hub, _reopen, saved) => {
+test('a poll that does not name an unstarted claim of its connection puts it back in the queue under a new ACK code (#2751)', () => startHub((hub, _reopen, saved) => {
   const now = Date.now()
   const one = m5aRegister(hub(), now)
   m5aSend(hub(), one, now)
-  m5aPoll(hub(), one, now + 1)
+  const [claim] = m5aPoll(hub(), one, now + 1)
   // receive false: the poll puts the claim back and takes nothing, so what it saved can be read.
   assert.deepEqual(m5aPollHolding(hub(), one, now + 2, [], { receive: false }), [])
   const back = saved('AB-M5A-1')
-  assert.deepEqual([back.status, back.claimed, back.nonce, back.text, back.updated, back.awaitsStart], ['queued', 0, '', 'Check the build.', now + 2, undefined])
+  assert.deepEqual([back.status, back.claimed, back.text, back.updated, back.awaitsStart], ['queued', 0, 'Check the build.', now + 2, undefined])
+  assert.match(back.nonce, /^[0-9a-f]{6}$/)
+  assert.notEqual(back.nonce, claim.nonce)
 }))
 
 test('a poll that names the claim its receiver holds leaves it claimed (#2751)', () => startHub((hub, _reopen, saved) => {
@@ -11549,21 +11551,33 @@ test('a message given back starts at once under a new ACK code while its first d
   } finally { release(); await receiver.close(); await proxy.close() }
 }))
 
+test('no two hand-outs of a message share an ACK code, whatever code is drawn for them (#2751)', () => {
+  const now = Date.now(), one = { ...target, expires: now + 60_000 }, codes = []
+  let state = queueMessage({ messages: [] }, { id: 'same-code', target: one.id, turn: one.turn, text: 'Check the build.' }, 'board', one, now).state
+  for (let n = 1; n <= 3; n += 1) {
+    state = claimMessages(state, one, now + n, 'ffffff', undefined, true).state
+    const [message] = state.messages
+    codes.push(message.nonce)
+    state = messageReceipt(state, one, { id: message.id, nonce: message.nonce, status: 'unsent' }, now + n)
+  }
+  assert.deepEqual(codes, ['ffffff', '000000', '000001'])
+})
+
 test('a starting receipt that comes after its delivery gave the message back does not count for the next one (#2751)', () => startHub((hub, _reopen, saved) => {
   const now = Date.now(), one = m5aRegister(hub(), now)
   m5aSend(hub(), one, now)
   const [first] = m5aPoll(hub(), one, now + 1)
   m5aReceipt(hub(), one, first, 'unsent', now + 2)
-  assert.deepEqual(['status', 'nonce', 'text'].map(key => saved(first.id)[key]), ['queued', '', 'Check the build.'])
+  assert.deepEqual(['status', 'text'].map(key => saved(first.id)[key]), ['queued', 'Check the build.'])
   const [second] = m5aPollHolding(hub(), one, now + 3, [first.nonce])
   assert.notEqual(second.nonce, first.nonce)
   for (const status of ['starting', 'unsent', 'uncertain']) assert.throws(() => m5aReceipt(hub(), one, first, status, now + 4), /TARGET_MISMATCH/)
   // Its receiver lost that answer, so the claim goes back with the next poll: nobody said starting for it.
   const [third] = m5aPollHolding(hub(), one, now + 5, [first.nonce])
   assert.deepEqual([third.id, new Set([first.nonce, second.nonce, third.nonce]).size], [first.id, 3])
-  // The Codex app's refusal, the other way to give a message back, takes the code away as well.
+  // The Codex app's refusal, the other way to give a message back, changes the code as well.
   const app = appConnection('m5a-app', now)
-  assert.equal(messageIn(givenBack(queuedFor(app, 'held-code', now), app, 'held-code', now + 1, 'held'), 'held-code').nonce, '')
+  assert.equal(messageIn(givenBack(queuedFor(app, 'held-code', now), app, 'held-code', now + 1, 'held'), 'held-code').nonce, 'abcdf0')
 }))
 
 test('a poll that the board reads late takes a claim from a delivery that has not started, and the message starts once (#2751)', () => fixture(async (board, dir) => {

@@ -548,10 +548,12 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
 }
+// The ACK code after this one. A message that goes back to the queue takes it for its next hand-out, so no two hand-outs of a
+// message share a code, as two random ones could, and a receipt that comes late for an earlier one is refused (#2751).
+const codeAfter = (code: string): string => ((parseInt(code, 16) + 1) % 0x1000000).toString(16).padStart(6, '0')
 // A claim of this connection that its receiver does not name in `holds` and never said `starting` for goes back to the queue: the
-// receiver never read the answer that handed it out, or has ended that delivery with nothing asked of its host (#2751). It loses its
-// ACK code, so the next hand-out gets a new one and a receipt that comes late for this one is refused. Past the open limit it
-// expires as any claim does. `state` itself when nothing goes back.
+// receiver never read the answer that handed it out, or has ended that delivery with nothing asked of its host (#2751). Past the
+// open limit it expires as any claim does. `state` itself when nothing goes back.
 export const returnUnheld = (state: MessageState, target: Connection, holds: readonly string[], now: number): MessageState => {
   const isUnheld = (one: Message): boolean => one.target === target.id && one.awaitsStart === true && one.status === 'uncertain' && one.error === ''
     && one.hasAccepted !== true && !isMailboxTarget(one.target) && now - one.updated <= OPEN_LIMIT_MS && !holds.includes(one.nonce)
@@ -559,7 +561,7 @@ export const returnUnheld = (state: MessageState, target: Connection, holds: rea
   return { ...state, messages: state.messages.map(one => {
     if (!isUnheld(one)) return one
     const { awaitsStart: _awaitsStart, holdUntil: _holdUntil, ...rest } = one
-    return { ...rest, status: 'queued' as const, claimed: 0, nonce: '', updated: now }
+    return { ...rest, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now }
   }) }
 }
 // An agent session, and when its block last said the session's turn was over (#2431), its task Done or not: the writer's own
@@ -622,8 +624,7 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
       return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
     const heldSince = input.status === 'held' ? { heldSince: one.heldSince ?? now } : {}
-    // No host saw the ACK code, so it goes too: the next hand-out has its own, and a late receipt of this one is refused (#2751).
-    return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, nonce: '', updated: now, ...heldSince } : message) }
+    return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now, ...heldSince } : message) }
   }
   if (!['uncertain', 'accepted', 'acknowledged', 'rejected'].includes(String(input.status))) throw new Error('INVALID_RECEIPT')
   const status = input.status as Message['status']
