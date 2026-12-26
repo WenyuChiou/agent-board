@@ -13193,7 +13193,7 @@ export const LINES = [
 "`);",
 "  };",
 "  const ackDeadline = isWriteFailed === true ? hookDeadline - 300 : hookDeadline;",
-"  const ackCallMs = isWriteFailed === true ? 300 + 3 * CLAIM_RETRY_MS : 300;",
+"  const ackCallMs = isWriteFailed === true ? 2 * CLAIM_RETRY_MS + STORE_SAVE_MS : 300;",
 "  const checkAckDeadline = () => {",
 "    if (Date.now() >= ackDeadline)",
 "      throw new Error(\"HOOK_TIMEOUT\");",

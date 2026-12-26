@@ -23445,9 +23445,9 @@ const isAcknowledged = (f, nonce) => {
   assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
   assert.deepEqual(stopClaimFiles(f), [])
 }
-// The time the hook has left once `when` is true of a file that was just renamed into place: 2.9 s, and the clock stands still. That
+// The time the hook has left once `when` is true of a file that was just renamed into place: 4 s, and the clock stands still. That
 // is too little for a call to a message store that another program holds.
-const littleTimeLeft = when => `if (${when}.test(String(to))) { const at = Number(process.argv[process.argv.indexOf('--hook-deadline') + 1]) - 2900; Date.now = () => at }`
+const littleTimeLeft = when => `if (${when}.test(String(to))) { const at = Number(process.argv[process.argv.indexOf('--hook-deadline') + 1]) - 4000; Date.now = () => at }`
 
 test('a Codex Stop whose write is refused still acknowledges the message its reply names (#2465)', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))

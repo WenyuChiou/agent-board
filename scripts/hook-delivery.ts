@@ -257,10 +257,11 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
   // One whose write failed settles only the claims its reply names (#2465). It may be a late Stop of an earlier turn, so it leaves
   // every other claim as it is, and it says nothing here, since the hook log keeps the first code of a failed run. It stops
   // 300 ms before the hook's end, so the failure is still reported. A store another program holds is tried again past the
-  // budget of the call, on the way in and out, so such a run starts a call only with time for that too, and else keeps the claim.
+  // budget of the call: placing the claim, reading it, and then the save. So such a run starts a call only with time for all of
+  // that, and else keeps the acknowledgement.
   const say = (line: string): void => { if (isWriteFailed !== true) process.stderr.write(`${line}\n`) }
   const ackDeadline = isWriteFailed === true ? hookDeadline - 300 : hookDeadline
-  const ackCallMs = isWriteFailed === true ? 300 + 3 * CLAIM_RETRY_MS : 300
+  const ackCallMs = isWriteFailed === true ? 2 * CLAIM_RETRY_MS + STORE_SAVE_MS : 300
   const checkAckDeadline = (): void => { if (Date.now() >= ackDeadline) throw new Error('HOOK_TIMEOUT') }
   const codexAckFiles = mode !== '--codex-report' && agent === 'codex' && event === 'Stop'
     ? ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
