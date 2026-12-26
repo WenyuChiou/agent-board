@@ -102,7 +102,7 @@ export const keepCopyLater = (progress: string, bytes: Buffer): void => {
 // of the copy is `remains`.
 export type MendedBoard = { bytes: Buffer; damaged: Buffer; copyAt: string | null; remains: Buffer | null; isLeft: boolean }
 
-// What a lost board becomes, or null for a board that is not lost, or that stays as it is and has no copy; nothing is written.
+// What a lost board becomes, or null for a board that is not lost, or that has text left and no copy; nothing is written.
 // Bytes pass through as latin1, so no text is changed on the way. A copy that is there and cannot be read now (another program
 // holds it) fails the call: writing without it would lose it for good.
 export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null => {

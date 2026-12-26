@@ -3682,7 +3682,7 @@ export const LINES = [
 "  const head = headOf(lost.before), unused = [], added = [];",
 "  if (isBlank(head + lost.after))",
 "    return { board: copy, unused };",
-"  if (![copy, head, lost.isAdded ? lost.after : lost.after.replace(/^[^\\n]*?-->/, \"\")].every(isPlain))",
+"  if (copy === \"\" || ![copy, head, lost.isAdded ? lost.after : lost.after.replace(/^[^\\n]*?-->/, \"\")].every(isPlain))",
 "    return null;",
 "  const lines = linesOf(copy), olds = piecesOf(lines), own = readOf(lost, head, olds);",
 "  if (isBlank(own))",

@@ -551,14 +551,13 @@ test('a board whose end is zeros keeps the newer tasks before them, and what the
   for (const word of ['Old step', '- [ ] Water the plants']) assert.ok(torn()[0].includes(word), torn()[0])
 }))
 
-test('without a copy the tasks before the zeros stay (#2771)', () => lostFixture(({ copy, report, board, zero, times, torn }) => {
+test('a damaged board without a copy takes the next report as before (#2771)', () => lostFixture(({ copy, note, report, board, zero, times, torn }) => {
   report('synthetic-one', 'First task')
   rmSync(copy)
   zero('', board())
   report('synthetic-two', 'Second task')
   for (const word of ['### Kept by hand', '- [ ] Water the plants', '### First task', '### Second task']) assert.equal(times(word), 1, `${word}: ${board()}`)
-  assert.equal(board().includes('\0'), false)
-  assert.equal(torn().length, 0, 'all of it is on the board')
+  assert.deepEqual([board().includes(ZEROS), torn(), existsSync(copy), existsSync(note)], [true, [], false, false])
 }))
 
 test('a hand-kept title that is still on the board does not come back beside it, and a new task before the zeros stays (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
@@ -1032,6 +1031,38 @@ test('an archived task does not come back when the archive takes out the code fe
   act(['--keys', 'a'])
   assert.doesNotMatch(board(), /Pack/)
   assert.deepEqual([torn(), existsSync(copy)], [[`## Work\n${task}`], false])
+}))
+
+// The copy goes away with the first write to a damaged board that was not put together with it, so the board must read the
+// same without it: here only the copy is not plain.
+const FENCED = '## Work\n### Pack\n- [ ] Ship\n~~~\nNote\n~~~\n'
+
+test('a press on a damaged board that was not put together with its copy is saved, and its text stays (#2771)', () => lostFixture(({ paths, copy, act, board, torn }) => {
+  writeFileSync(copy, FENCED)
+  writeFileSync(paths.board, `## Work\n### Pack\n- [ ] Ship${ZEROS}`)
+  act(['--keys', 'x'])
+  assert.match(board(), /^## Work\n### Pack\n- \[x\] Ship\0{4096} <!-- done [^\n]+-->\n$/)
+  assert.deepEqual([torn(), existsSync(copy)], [[FENCED], false])
+}))
+
+test('an open question on such a board stays in sight after an unrelated report (#2771)', () => lostFixture(({ paths, copy, act, report, board }) => {
+  writeFileSync(copy, FENCED)
+  writeFileSync(paths.board, `## Synthetic\n## Work\n### Release\n- [?] Deploy? <!--${ZEROS}`)
+  assert.match(act(['--print']), /Deploy\?/)
+  report('synthetic-one', 'First task')
+  assert.ok(board().includes('### First task') && !existsSync(copy), board())
+  assert.match(act(['--print']), /Deploy\?/)
+}))
+
+test('a hook event that comes a second time changes nothing on such a board (#2771)', () => lostFixture(({ paths, copy, act, board }) => {
+  const turn = { session_id: 'synthetic-hook', turn_id: 'synthetic-turn' }
+  act(['--codex-event'], { ...turn, hook_event_name: 'UserPromptSubmit', prompt: 'Go on' })
+  const stop = { ...turn, hook_event_name: 'Stop', last_assistant_message: 'Done.' }
+  act(['--codex-event'], stop)
+  const damaged = `~~~\n${ZEROS}`, kept = readFileSync(copy, 'utf8')
+  writeFileSync(paths.board, damaged)
+  act(['--codex-event'], stop)
+  assert.deepEqual([board(), readFileSync(copy, 'utf8')], [damaged, kept])
 }))
 
 test('a step after a hole can belong to a task that lost its title there, so that task goes to the file (#2771)', async () => {
