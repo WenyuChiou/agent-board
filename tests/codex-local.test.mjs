@@ -22076,6 +22076,8 @@ test('a conversation on two boards keeps what each board says after its one reco
     const a = agy1384(f), second = join(f.home, 'boards', 'second-board', 'progress.md')
     f.save(second, '## Synthetic second board\n')
     const old = await a.refused(a.plan('Synthetic older'))
+    // Each block says its time in whole seconds: the report to the second board is a second newer than the first board's row.
+    await new Promise(resolve => setTimeout(resolve, 1100))
     const toSecond = f.command(['--codex-report', '--agent', 'antigravity', '--session', a.conv, '--progress-file', second], a.plan('Synthetic newer'))
     assert.equal(toSecond.status, 0, toSecond.stderr)
     breakRecord(a.recordFile, broken)
