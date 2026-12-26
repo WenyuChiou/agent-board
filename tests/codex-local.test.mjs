@@ -23181,14 +23181,60 @@ test('setup writes an installed file again that a computer crash left full of ze
   assert.deepEqual(JSON.parse(f.install('--agent', 'codex', '--apply').stdout).changes, [], 'a second run has nothing to do')
 }))
 
-test('a removal takes the installed files that a computer crash left full of zeros (#2771)', () => fixture(f => {
+test('setup of another AI writes the shared files again that a computer crash left full of zeros (#2771)', () => fixture(f => {
   assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
-  const worker = join(f.root, 'agent-board-hook.mjs')
-  zeroed(f, worker, f.skill)
-  const removed = f.install('--agent', 'codex', '--remove', '--apply', '--json')
-  assert.equal(removed.status, 0, removed.stderr + removed.stdout)
-  assert.deepEqual(JSON.parse(removed.stdout).conflicts, [])
-  for (const file of [f.script, worker, f.skill]) assert.equal(existsSync(file), false, file)
+  const worker = join(f.root, 'agent-board-hook.mjs'), shared = [f.script, worker, f.skill], wanted = shared.map(file => readFileSync(file, 'utf8'))
+  zeroed(f, ...shared)
+  const applied = f.install('--agent', 'grok', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual(shared.map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('setup keeps the language of the installed files when a computer crash left the board script full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--lang', 'zh-TW', '--apply').status, 0)
+  const wanted = [f.script, f.skill].map(file => readFileSync(file, 'utf8'))
+  zeroed(f, f.script)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual([f.script, f.skill].map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('a removal stops as before on an installed file full of zeros and removes nothing (#2771)', () => fixture(f => {
+  const alias = linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  zeroed(f, f.skill)
+  const removed = f.install('--remove', '--agent', 'hermes', '--json', '--apply')
+  assert.notEqual(removed.status, 0, removed.stdout)
+  assert.deepEqual(JSON.parse(removed.stdout).conflicts, [alias], removed.stdout)
+  assert.equal(existsSync(f.skill), true, 'Codex still uses it')
+}))
+
+test('a blank file beside a board script the person edited stays, and so does its .new copy (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs'), beside = `${f.skill}.new`
+  f.save(f.script, '// synthetic edited board script\n')
+  f.save(f.skill, 'Synthetic edited skill\n')
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const copy = readFileSync(beside, 'utf8')
+  zeroed(f, f.skill, worker)
+  const applied = f.install('--agent', 'codex', '--apply'), plan = JSON.parse(applied.stdout)
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(beside, 'utf8'), copy)
+  assert.deepEqual([plan.keptCode, plan.keptHeld ?? []], [[f.script, worker], []], 'the blank worker is not said to work with the edited script')
+}))
+
+test('a setup that a page still runs does not write a blank board script as a new one (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const running = join(f.home, 'running.mjs'), start = join(f.home, 'start.mjs')
+  f.save(running, readFileSync(f.script, 'utf8'))
+  f.save(start, `process.argv[1] = ${JSON.stringify(f.script)}\nawait import(${JSON.stringify(pathToFileURL(running).href)})\n`)
+  zeroed(f, f.script)
+  const blank = readFileSync(f.script, 'utf8')
+  const applied = spawnSync(process.execPath, [start, '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--codex-setup', '--agent', 'grok', '--apply', '--json'], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+  assert.notEqual(applied.status, 0, applied.stdout)
+  assert.ok(JSON.parse(applied.stdout).conflicts.includes(f.script), applied.stdout + applied.stderr)
+  assert.equal(readFileSync(f.script, 'utf8'), blank)
+  assert.equal(existsSync(join(f.root, 'install-grok.json')), false)
 }))
 
 test('a file of zeros that setup never wrote stops setup as before (#2771)', () => fixture(f => {

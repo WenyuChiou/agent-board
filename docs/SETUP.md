@@ -68,8 +68,12 @@ new script. To take the new version, move your copy aside and run setup again. A
 when an edited code file has no install record, or when a file or hook your kept program
 needs is missing.
 
-A generated file that holds nothing but zero bytes, as a hard stop of the computer can
-leave it, is no edit: setup writes it again, and a removal deletes it.
+A hard stop of the computer can leave a file full of zero bytes. When that happens to the
+board script, the hook worker, the skill or a plugin that setup installed, run setup again:
+it writes the file anew, in the language of the shared skill when the board script is lost.
+A removal still stops on such a file, so run setup before it. Setup also leaves the file
+alone, and names it, while a board script or hook worker you edited stays, and when the
+file is a `<file>.new` copy or a sidecar that `/progress connect` wrote.
 
 When several selected agents share files, apply also counts the files an earlier agent
 already updated as already current. The next steps name each host's actual action:
