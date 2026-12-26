@@ -15111,26 +15111,27 @@ test('a hand-written own task with one unfinished step shows its step no second 
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
 })
 
-test('an own task with a finished step shows that step on its row, with no Last: before it', async () => {
+test('an own task with a finished step names its next step after To do, and an agent row still names the finished one', async () => {
   const model = redesignModel()
+  const steps = [
+    { text: 'Draft the outline', note: '', status: 'done', isCurrent: false },
+    { text: 'Write the summary', note: '', status: 'todo', isCurrent: true },
+  ]
   model.groups = [{
     project: 'home',
-    rows: [{
-      key: 'row:own:1', project: 'home', title: 'Draft the notes', isOwn: true,
-      steps: [
-        { text: 'Draft the outline', note: '', status: 'done', isCurrent: false },
-        { text: 'Draft the notes', note: '', status: 'todo', isCurrent: true },
-      ],
-      next: 'Draft the notes',
-    }],
+    rows: [
+      { key: 'row:own:1', project: 'home', title: 'Draft the notes', isOwn: true, steps, next: 'Write the summary' },
+      { key: 'row:other:1', project: 'home', title: 'Tidy the notes', agent: 'codex', steps, next: 'Write the summary' },
+    ],
   }]
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
   dom.node('jump-stop').click()
   const board = dom.node('board').textContent
-  const meta = pressWalk(dom.node('board')).find(node => node.className === 'r-meta')
-  assert.equal(meta.childNodes.find(node => node.className === 'r-step').textContent, 'Draft the outline')
+  const lines = pressWalk(dom.node('board')).filter(node => node.className === 'r-meta').map(meta => meta.childNodes.filter(node => ['st', 'r-step'].includes(node.className)).map(node => node.textContent))
+  assert.ok(lines.some(line => line.join(' ') === 'To do Write the summary'), JSON.stringify(lines))
+  assert.ok(lines.some(line => line.join(' ') === 'Draft the outline'), JSON.stringify(lines))
   assert.ok(!board.includes('Last:'), board)
-  assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
+  assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Write the summary').length, 1)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the outline').length, 0)
 })
 
