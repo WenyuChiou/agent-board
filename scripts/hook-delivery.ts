@@ -55,7 +55,12 @@ const readAckClaimsFile = (file: string, readLocal: (file: string) => string | n
 }
 const readAckClaims = (files: string[], readLocal: (file: string) => string | null): AckClaim[] => {
   const claims: AckClaim[] = []
-  for (const file of files) for (const claim of readAckClaimsFile(file, readLocal)) if (!claims.some(one => one.id === claim.id)) claims.push(claim)
+  // A folder that refuses changes keeps its older copy beside the one saved in the other: a claim marked in either is marked (#2465).
+  for (const file of files) for (const claim of readAckClaimsFile(file, readLocal)) {
+    const at = claims.findIndex(one => one.id === claim.id)
+    if (at < 0) claims.push(claim)
+    else if (claim.matched === true && claims[at]?.nonce === claim.nonce) claims[at] = claim
+  }
   return claims.slice(-ACK_CLAIMS_KEEP)
 }
 // True when the claims were saved (or, with none left, removed); false when neither folder took them.
@@ -264,10 +269,11 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
     // is marked, and the conversation's next Stop settles it. The message store is not called here, since it can keep a caller
     // waiting for longer than this run has left. Every other claim stays as it is: this may be a late Stop of an earlier turn.
     // The mark is given up 300 ms before the hook's end, so the failure is still reported.
-    const claims = readAckClaims(codexAckFiles, readLocal)
+    const isInTime = (): boolean => Date.now() < hookDeadline - 300
+    const claims = isInTime() ? readAckClaims(codexAckFiles, readLocal) : []
     if (claims.some(isNamed)) {
       const marked = claims.map((claim): AckClaim => isNamed(claim) ? { id: claim.id, nonce: claim.nonce, matched: true } : claim)
-      saveAckClaims(codexAckFiles, marked, atomic, () => { if (Date.now() >= hookDeadline - 300) throw new Error('HOOK_TIMEOUT') })
+      saveAckClaims(codexAckFiles, marked, atomic, () => { if (!isInTime()) throw new Error('HOOK_TIMEOUT') })
     }
     return false
   }

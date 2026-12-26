@@ -23409,9 +23409,10 @@ test('a file of zeros that setup never wrote stops setup as before (#2771)', () 
 
 // #2465: a Codex Stop carries the reply that acknowledges a board message. Its own write can fail for good: the disk refuses
 // it, or the lock stays busy and the event queue is full. Codex fires that Stop once, so its acknowledgement is kept all the same,
-// for the next Stop to settle. `recordRefused` makes every save of the session's record fail as a full disk does, and runs `after`
-// after any other rename; every row asks for the write's own failure.
-const recordRefused = (f, after = '') => {
+// for the next Stop to settle. `recordRefused` makes every save of the session's record fail as a full disk does, runs `after`
+// after any other rename, and with `isReadOnly` refuses every change in the claims' own folder too; every row asks for the write's
+// own failure.
+const recordRefused = (f, after = '', isReadOnly = false) => {
   const preload = join(f.home, 'record-refused.cjs')
   f.save(preload, `const fs = require('node:fs')
 const rename = fs.renameSync
@@ -23420,6 +23421,13 @@ fs.renameSync = (from, to) => {
   const result = rename(from, to)
   ${after}
   return result
+}
+if (${isReadOnly}) for (const method of ['openSync', 'writeFileSync', 'renameSync', 'linkSync', 'unlinkSync']) {
+  const original = fs[method]
+  fs[method] = (path, ...args) => {
+    if (/[\\\\/]codex-acks[\\\\/]/.test(String(path)) && !(method === 'openSync' && args[0] === 'r')) throw Object.assign(new Error('EACCES: permission denied, ' + method), { code: 'EACCES' })
+    return original(path, ...args)
+  }
 }
 require('node:module').syncBuiltinESMExports()
 `)
@@ -23440,6 +23448,9 @@ const claimsOf = f => stopClaimFiles(f).flatMap(file => JSON.parse(readFileSync(
 // The failed Stop left the message as it was and its claim marked; the next Stop, once the trouble is over, settles it.
 const settledAtNextStop = async (f, nonce) => {
   assert.deepEqual(claimsOf(f).map(one => [one.nonce, one.matched]), [[nonce, true]])
+  await acknowledgedAtNextStop(f, nonce)
+}
+const acknowledgedAtNextStop = async (f, nonce) => {
   assert.equal(stopMessage(f).status, 'accepted')
   rmSync(`${f.progress}.agent-board-lock`, { force: true })
   rmSync(join(f.root, 'pending'), { recursive: true, force: true })
@@ -23455,6 +23466,15 @@ test('a Codex Stop whose write is refused keeps the acknowledgement in its reply
   assert.deepEqual(readFileSync(f.progress), before)
   assert.deepEqual(pendingFiles(f), [])
   await settledAtNextStop(f, nonce)
+}))
+
+test('a Codex Stop whose write is refused keeps the acknowledgement when the folder of the claims takes no change either (#2465)', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f), first = claimsOf(f)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}` }, { env: recordRefused(f, '', true) }), /ENOSPC/)
+  // The first copy stays where it cannot be changed; the marked one lies beside the message store.
+  assert.deepEqual(claimsOf(f), [...first, { id: first[0].id, nonce, matched: true }])
+  await acknowledgedAtNextStop(f, nonce)
 }))
 
 test('a Codex Stop that finds the lock busy and the queue full keeps the acknowledgement in its reply (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
@@ -23490,7 +23510,8 @@ test('a Codex Stop queued at its first try and refused at its second leaves one 
 
 test('a Codex Stop whose write is refused marks only the claim its reply names, and a second one changes nothing (#2465)', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
-  const { id, nonce } = stopMessage(f), [file] = stopClaimFiles(f), other = { id: 'another-hand-over', nonce: 'abcdef', turn: 'mailbox-turn' }, env = recordRefused(f)
+  const { id, nonce } = stopMessage(f), [file] = stopClaimFiles(f), env = recordRefused(f)
+  const other = { id: 'another-hand-over', nonce: nonce === 'abcdef' ? 'fedcba' : 'abcdef', turn: 'mailbox-turn' }
   f.save(file, JSON.stringify({ version: 1, claims: [other, ...claimsOf(f)] }) + '\n')
   for (const last_assistant_message of [`ACK ${nonce}`, 'A later reply with no code.']) {
     onlyFailure(stopWith(f, { last_assistant_message }, { env }), /ENOSPC/)
