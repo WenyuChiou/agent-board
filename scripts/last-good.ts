@@ -139,9 +139,15 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
   const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
-  for (let n = 1; ; n += 1) {
+  for (let n = 1, made = 0; ; n += 1) {
     const file = n === 1 ? name : `${name}-${n}`
-    try { return create(file, mended.unused) } catch (error) {
+    try {
+      create(file, mended.unused)
+      made += 1
+      // Another program can give the name to a file of its own while this one is written: then the next name, once.
+      if (made === 2 || isHolding(file, mended.unused)) return
+      continue
+    } catch (error) {
       const { code } = error as { code?: string }
       // The board's folder went away, and the copy with it: the write that follows finds another board, or none.
       if (code === 'ENOENT') return

@@ -726,7 +726,9 @@ fs.renameSync = (from, to) => { if (String(to) === ${JSON.stringify(paths.board)
   for (const [act, saved, there] of [
     [`fs.writeFileSync(copy + '.other', ${JSON.stringify(other)}); fs.renameSync(copy + '.other', copy)`, [kept], other],
     [`fs.renameSync(copy, copy + '-elsewhere')`, [kept], null],
-    [`fs.renameSync(torn, torn + '-elsewhere')`, [kept], kept],
+    [`fs.renameSync(torn, torn + '-elsewhere')`, [kept, kept], kept],
+    // Another file takes the name of the saved text as it is written: the text is saved once more.
+    [`fs.writeFileSync(torn + '-new', 'other'); fs.renameSync(torn + '-new', torn)`, ['other', kept], kept],
   ]) {
     clear()
     writeFileSync(copy, kept)
