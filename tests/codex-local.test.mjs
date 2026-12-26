@@ -21920,8 +21920,8 @@ test('a reported question and its closing question in other words both close aft
   assert.deepEqual(openQuestions(f), [REPORTED, 'Shall I ship it on Monday?'])
   typeAnswer(f)
   assert.deepEqual(needsYou(f), [])
-  reportOn(f)
-  assert.deepEqual(taskLines(f), ['- [~] Update the guide', '- [x] Shall I ship it on Monday?', `- [x] ${REPORTED}`])
+  endTurn(f)
+  assert.deepEqual(taskLines(f), [`- [x] ${REPORTED}`, '- [x] Shall I ship it on Monday?'])
   assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
 }))
 
@@ -21979,11 +21979,11 @@ test('an approval keeps its own rule beside an answered reported question (#2680
   assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
 }))
 
-test('a typed prompt and the end of its turn close a reported question of every agent whose hooks tell of one (#2680)', () => fixture(f => {
+test('a typed prompt and a turn end close a reported question only when the board read the reply (#2680)', () => fixture(f => {
   const agents = {
-    gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'SessionStart' }, { hook_event_name: 'AfterAgent' }],
-    grok: [{ hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }, { hook_event_name: 'SessionStart', hookEventName: 'session_start' }, { hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn' }],
-    opencode: [{ prompt_submitted: true }, null, {}],
+    gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'SessionStart' }, { hook_event_name: 'AfterAgent', prompt_response: 'The guide is updated.' }],
+    grok: [{ hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }, { hook_event_name: 'SessionStart', hookEventName: 'session_start' }, { hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', lastAssistantMessage: 'The guide is updated.' }],
+    opencode: [{ prompt_submitted: true }, null, { last_assistant_message: 'The guide is updated.' }],
   }
   for (const [agent, [typed, opened, ended]] of Object.entries(agents)) {
     assert.equal(f.install('--agent', agent, '--apply').status, 0)
@@ -22004,7 +22004,9 @@ test('a typed prompt and the end of its turn close a reported question of every 
     if (opened !== null) status('waiting', opened)
     assert.deepEqual([mine(), needsYou(f)], [[`- [?] ${question}`], []], agent)
     status('waiting', ended)
-    assert.deepEqual([mine(), needsYou(f), openQuestions(f)], [[`- [x] ${question}`], [], []], agent)
+    // The adapter does not read the reply of Gemini, so the end of its turn leaves the question as it was.
+    const isRead = agent !== 'gemini'
+    assert.deepEqual([mine(), needsYou(f), openQuestions(f)], [[`- [${isRead ? 'x' : '?'}] ${question}`], [], isRead ? [] : [question]], agent)
     report('waiting', [`- [?] ${question}`])
     assert.deepEqual(needsYou(f), [question], agent)
     status('working', typed)
@@ -22113,7 +22115,7 @@ test('a full list of forty steps still takes a turn that ends on the reported qu
     assert.equal(sent.status, 0, sent.stderr)
   }
   const typed = { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }
-  const ended = question => ({ hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', ...(question === undefined ? {} : { last_assistant_message: question }) })
+  const ended = reply => ({ hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', last_assistant_message: reply })
   assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
   status('waiting', ended('Which folder should I use?'))
   assert.deepEqual(taskLines(f), [`- [?] ${REPORTED}`, '- [?] Which folder should I use?'])
@@ -22125,7 +22127,7 @@ test('a full list of forty steps still takes a turn that ends on the reported qu
   assert.deepEqual(taskLines(f).slice(40), ['- [x] Which folder should I use?', `- [?] ${REPORTED}`])
   assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
   status('working', typed)
-  status('waiting', ended())
+  status('waiting', ended('The guide is updated.'))
   assert.equal(taskLines(f).length, 42)
   assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
 }))
@@ -22134,7 +22136,7 @@ test('a Grok turn end that the queue holds in short form proves no answer, and o
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
   const id = 'asked-grok-session-3'
   const status = (state, payload, env) => f.command(['--agent-status', '--agent', 'grok', '--state', state], { session_id: id, ...payload }, env)
-  const ended = { hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn' }
+  const ended = { hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', lastAssistantMessage: 'The guide is updated.' }
   assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
   assert.equal(status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }).status, 0)
   holdAutomaticRecovery(f)
@@ -22199,4 +22201,73 @@ test('three questions of one report keep their order after the turn ends on the 
   const after = needs()
   assert.deepEqual(after.map(one => one.text), asked)
   assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
+}))
+
+test('a closing question that repeats one of two reported questions lets a typed answer settle only itself (#2680)', () => fixture(f => {
+  const other = 'Who writes the release note?'
+  askInReport(f, [`- [?] ${other}`, `- [?] ${REPORTED}`])
+  endTurn(f, `It is ready. ${REPORTED}`, 'turn-1')
+  typeAnswer(f)
+  endTurn(f)
+  assert.deepEqual(taskLines(f), [`- [?] ${other}`, `- [x] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[other], [other]])
+}))
+
+test('two reported lines of the same words count as two questions after the turn ends on them (#2680)', () => fixture(f => {
+  askInReport(f, [`- [?] ${REPORTED}`, `- [?] ${REPORTED}`])
+  endTurn(f, `It is ready. ${REPORTED}`, 'turn-1')
+  typeAnswer(f)
+  endTurn(f)
+  assert.equal(taskLines(f).filter(one => one === `- [?] ${REPORTED}`).length, 1, taskLines(f).join('\n'))
+}))
+
+test('a turn that ends on the question of a forty step report keeps it open (#2680)', () => fixture(f => {
+  const steps = [...Array.from({ length: 39 }, (_, i) => `- [x] Part ${i + 1}`), `- [?] ${REPORTED}`]
+  askInReport(f, steps)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  endTurn(f, `I looked again. ${REPORTED}`)
+  assert.deepEqual(taskLines(f), steps)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a turn end whose reply the board did not read proves no answer (#2680)', () => fixture(f => {
+  const agents = {
+    gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],
+    // The message lookup of OpenCode timed out, so its idle event came without the reply.
+    opencode: [{ prompt_submitted: true }, {}],
+  }
+  for (const [agent, [typed, ended]] of Object.entries(agents)) {
+    assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const id = `unread-${agent}-session-1`
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: id, ...payload }).status, 0, agent)
+    const mine = () => readFileSync(f.progress, 'utf8').split('<!-- auto ').find(one => one.includes(`resume=${id}`)).split('\n').filter(one => one.startsWith('- ['))
+    assert.equal(f.command(['--codex-report', '--agent', agent, '--session', id], { title: `Task ${agent}`, state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+    status('working', typed)
+    status('waiting', ended)
+    assert.deepEqual(mine(), [`- [?] ${REPORTED}`], agent)
+  }
+}))
+
+test('a done report that started before the typed answer does not close the question as answered (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  const early = f.command(['--codex-report', ...startedEarlier()], { title: 'Task', state: 'done', steps: ['- [x] Update the guide'] })
+  assert.equal(early.status, 0, early.stderr)
+  assert.deepEqual(taskLines(f), ['- [x] Update the guide'])
+  assert.deepEqual(openQuestions(f), [REPORTED])
+}))
+
+test('a prompt that shows its session is a run does not answer the reported question (#2680)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const at = { session_id: execSession }
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', at).status, 0)
+  assert.equal(f.command(['--codex-report', '--session', execSession], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.doesNotMatch(markerOf(f, execSession), / origin=run/)
+  const run = { ...at, transcript_path: rollout(f, execSession, { originator: 'codex_exec', source: 'exec' }) }
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', run).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run/)
+  assert.equal(f.event('Stop', 'turn-2', { ...run, last_assistant_message: 'The guide is updated.' }).status, 0)
+  assert.deepEqual(taskLines(f), [`- [?] ${REPORTED}`])
 }))
