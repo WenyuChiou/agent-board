@@ -203,6 +203,8 @@ export type TurnDelivery = {
   event: string
   session: string
   report: CodexReport | undefined
+  // The event's own write failed, and its failure is reported after this (#2465).
+  isWriteFailed?: boolean
   raw: Json
   folder: unknown
   base: string | null
@@ -246,11 +248,13 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, hookStarted, s, seq, workerAccepts, isDeliverOnly, isAppQuestionWritten, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, isWriteFailed, raw, folder, base, progress, home, root, hookDeadline, hookStarted, s, seq, workerAccepts, isDeliverOnly, isAppQuestionWritten, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   const messages = mode === '--codex-report' ? '' : defaultMessagesDirectory(progress, home, process.env, process.platform)
   // A Codex Stop whose progress write was queued behind a busy lock (#2304) still sees this turn's `last_assistant_message`
   // in memory, so it settles `codex-acks` before the write deadline closes without claiming a new step-end message until
-  // the progress write lands (`report !== undefined || isDeliverOnly === true`).
+  // the progress write lands (`report !== undefined || isDeliverOnly === true`). So does one whose write failed (#2465); the
+  // hook log keeps the first code of a failed run, which is the write's, so that run says nothing of the ACK.
+  const say = (line: string): void => { if (isWriteFailed !== true) process.stderr.write(`${line}\n`) }
   const codexAckFiles = mode !== '--codex-report' && agent === 'codex' && event === 'Stop'
     ? ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
     : []
@@ -263,7 +267,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         .filter(claim => claim.matched === true || first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))
         .map(claim => ({ id: claim.id, nonce: claim.nonce, matched: true as const }))
       if (matched.length === 0) {
-        if (!saveAckClaims(codexAckFiles, [], atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+        if (!saveAckClaims(codexAckFiles, [], atomic, checkDeadline)) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
       } else {
         // Save matched claims before calling the store, so synchronous store contention past hookDeadline cannot drop the ACK.
         const isAlreadySaved = claims.length === matched.length && claims.every(one => one.matched === true)
@@ -295,14 +299,14 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
             }
           }
         }
-        if (isAckFailed) process.stderr.write(`${s.localAgentMailboxFailed(ackError ?? 'MAILBOX_FAILED')}\n`)
-        else if (isDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+        if (isAckFailed) say(s.localAgentMailboxFailed(ackError ?? 'MAILBOX_FAILED'))
+        else if (isDeferred) say(s.localAgentMailboxDeferred)
         const isSaved = kept.length === 0
           ? saveAckClaims(codexAckFiles, [], atomic, checkDeadline)
           : kept.length === matched.length
             ? isPreSaved || saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)
             : (Date.now() < hookDeadline && saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)) || isPreSaved
-        if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+        if (!isSaved) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
       }
     }
   }

@@ -1956,6 +1956,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     let delay = 50
     let processed = 0
     let report: CodexReport | undefined
+    // A Codex Stop also carries the reply that acknowledges a board message. That is settled however the Stop's own write
+    // ended, and the write's failure is thrown after it (#2465).
+    let writeFailure: { error: unknown } | undefined
+    const failWrite = (error: unknown): void => {
+      if (codexEventName !== 'Stop') throw error
+      writeFailure = { error }
+    }
     for (;;) {
       // Delivery reads the mailbox and the ACK only (deliverTurnEvent): no block is written, so no board file is held here.
       if (isDeliverOnly) break
@@ -2033,18 +2040,26 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         break
       } catch (error) {
         if (isDenied(error) && markReport(error)) return true
-        if (!isBusy(error) && !(error instanceof Error && error.message === 'HOOK_TIMEOUT')) throw error
+        if (!isBusy(error) && !(error instanceof Error && error.message === 'HOOK_TIMEOUT')) {
+          failWrite(error)
+          break
+        }
         // Save before a bounded wait: Windows lock recovery and timer scheduling
         // can consume the remaining budget, after which the write guard must close.
         // A full queue does not fail yet: like a hook without a deadline, it waits and retries.
         if (value !== undefined && mode !== '--codex-report') {
-          try { queue(error) } catch (failure) { if (failure !== error) throw failure }
+          try { queue(error) } catch (failure) {
+            if (failure !== error) {
+              failWrite(failure)
+              break
+            }
+          }
         }
         const left = deadline - performance.now()
         if (left <= 0) {
           if (markReport(error)) return true
           if (mode === '--codex-report') throw error
-          queue(error)
+          try { queue(error) } catch (failure) { failWrite(failure) }
           break
         }
         await new Promise(done => setTimeout(done, Math.min(delay, left)))
@@ -2063,7 +2078,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       return true
     }
     const { session } = current
-    if (mode !== '--codex-report' && args.includes('--hook-recovery-parent') && queuedFile !== undefined && existsSync(queuedFile)) process.stderr.write('AGENT_BOARD_HOOK_PENDING\n')
+    if (writeFailure === undefined && mode !== '--codex-report' && args.includes('--hook-recovery-parent') && queuedFile !== undefined && existsSync(queuedFile)) process.stderr.write('AGENT_BOARD_HOOK_PENDING\n')
     const event = String(agent === 'antigravity' ? current.event ?? '' : raw.hook_event_name ?? raw.hookEventName ?? '')
     const isStart = current.event === 'SessionStart'
     const isFirst = current.event === 'PreInvocation' && (raw.invocationNum === 0 || isFirstSessionEvent)
@@ -2071,11 +2086,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       '--codex-report', '--agent', 'antigravity', '--session', session,
       '--progress-file', progress, '--home', home, '--data-dir', root,
     ])) : null
-    if (await deliverTurnEvent({
-      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, hookStarted: started, s, seq: turnSeq, workerAccepts, isDeliverOnly,
+    const isAnswered = await deliverTurnEvent({
+      mode, agent, event, session, report, isWriteFailed: writeFailure !== undefined, raw, folder: current.folder, base, progress, home, root, hookDeadline, hookStarted: started, s, seq: turnSeq, workerAccepts, isDeliverOnly,
       isAppQuestionWritten: isAppStop && isBoardWritten && report?.asked !== undefined && report.turn === raw.turn_id && report.state === 'waiting',
       hash, readLocal, atomic, checkDeadline, hereNames,
-    })) return true
+    }).catch((error: unknown) => { throw writeFailure === undefined ? error : writeFailure.error })
+    if (writeFailure !== undefined) throw writeFailure.error
+    if (isAnswered) return true
     // A delivery that had nothing to hand over has nothing to print: the host reads no note from a run that wrote no block.
     if (isDeliverOnly) return true
     if (mode === '--codex-report' && planInput !== undefined) return true
