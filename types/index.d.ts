@@ -180,6 +180,8 @@ export type ProgressSnapshot = {
   size: number
   projects: ProgressProject[]
   tornTail?: ProgressTail | null
+  // A hard stop of the computer left zero bytes in the place of its text, or of a part of it (#2771).
+  isDamaged?: boolean
   cutBlocks?: CutBlock[]
   cutSpans?: CutBlock[]
 }

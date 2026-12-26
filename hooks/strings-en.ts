@@ -889,6 +889,7 @@ export const EN: Strings = {
   boardRestored: (at: string): string => `The board file was damaged, probably when the computer stopped. The board is back as it was at ${at}. An AI's newer changes return with its next report; check the tasks you keep by hand.`,
   boardGone: "The board file was damaged, probably when the computer stopped, and there was no copy, so its tasks are gone. An AI's task returns with its next report; write the tasks you keep by hand again.",
   boardDamaged: (file: string, at: string, copy: string): string => `Part of ${file} was damaged, probably when the computer stopped, and some tasks may be missing. A copy from ${at} is in ${copy}: take what you need from there.`,
+  boardDamagedHere: 'The board file was damaged, probably when the computer stopped, and tasks may be missing here. If there is a copy, the board you open with /agent-board tells you.',
   progressIncomplete: (n: number): string => `progress.md has a cut-off marker line; ${n} ${n === 1 ? 'task' : 'tasks'} may be hidden`,
   blockCutOff: (agent: string, day: string | null): string => `${agent === '' ? 'A' : /^[aeiou]/i.test(agent) ? 'An' : 'A'} ${agent === '' ? '' : `${agent} `}task${day === null ? '' : ` from ${day}`} was cut off when its session crashed. It's shown as it was; its last lines may show twice.`,
   cleanUp: 'Clean up',

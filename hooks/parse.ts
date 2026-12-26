@@ -261,6 +261,10 @@ export const readable = (lines: readonly string[], isDiagnostic = false): Array<
   })
 }
 
+// What a hard stop of the computer leaves of a file just written (#2771): zero bytes in the place of its text, all of it or
+// whole sectors of the disk. Fewer of them with text around are some program's own mistake, which `doctor` names.
+export const isCrashDamaged = (text: string): boolean => text.includes('\0'.repeat(512)) || text.includes('\0') && text.replaceAll('\0', '').trim() === ''
+
 // A cut marker is damage, not a comment around the next writer's complete blocks.
 // Keep its boundary in the original string; writers must preserve the prefix exactly.
 export const progressTail = (markdown: string): ProgressTail | null => {
