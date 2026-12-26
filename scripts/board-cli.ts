@@ -3258,6 +3258,9 @@ const serveChild = (): void => {
       onStop: () => {
         // The file goes only while it is still this server's: a newer one may have taken it over.
         unlinkIf(file, () => readRunning(file)?.pid === process.pid)
+        // Node can wait for good inside its own exit, for a compile thread that waits for it (nodejs/node#54918, #1478). Nobody reads
+        // the exit code of a page the launcher started, so that one ends itself outright, after every other exit listener.
+        if (hasFlag('--version-check')) process.once('exit', () => { process.kill(process.pid, 'SIGKILL') })
         process.exit(0)
       },
       onListenError: (error) => {
