@@ -1148,12 +1148,14 @@ const main = () => {
     for (const agent of changed) {
       let isDone = false
       try {
+        // An AI set up only after this apply did not use the files as they were: it is not named.
+        const users = setupRecordChanges(planOf(agent), [])
         const applied = run(agent, true, facts(agent).trust === true ? ['--hooks-approved'] : [])
         isDone = applied.applied === true && !applied.conflicts.length
         // By what the apply wrote, not by the preview: the person can edit a file, or another setup can finish, while the question waits.
         if (isDone && applied.changes.length) {
           written.push(agent)
-          holders.push(...setupRecordChanges(applied, []).map(file => basename(file, '.json').slice('install-'.length)))
+          holders.push(...setupRecordChanges(applied, []).filter(file => users.includes(file)).map(file => basename(file, '.json').slice('install-'.length)))
         }
       } catch {}
       if (!isDone) part(agent, words('filesPart', { host: names[agent] }), false, setupCommand(['--agent', agent, '--update']))

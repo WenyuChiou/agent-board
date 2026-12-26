@@ -1775,6 +1775,26 @@ test('an update names no AI when another setup wrote the files while the questio
   assert.equal(output.includes("Updated the board's files"), false, output)
 })
 
+test('an update does not name an AI that was set up only after it wrote the files (#2363)', async () => {
+  const f = fixture(['.cursor'])
+  await apply(f, ['cursor'])
+  olderSkill(f)
+  // The other AI's setup runs right after this update's apply has ended.
+  const preload = join(f.home, 'later-setup.cjs')
+  writeFileSync(preload, `const child = require('node:child_process')
+const real = child.spawnSync
+child.spawnSync = (file, args, options) => {
+  const result = real(file, args, options)
+  if (process.argv[1].endsWith('setup-agent.mjs') && args.includes('--apply') && args.includes('cursor')) real(file, args.map(word => word === 'cursor' ? 'opencode' : word), options)
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.ok(Object.keys(readRecord(f, 'opencode').files).some(file => resolve(file) === resolve(sharedSkill(f))), 'the other AI uses the shared skill now')
+  assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor.\n")
+})
+
 test('an update whose approval fails still names the AI whose files it wrote (#2368)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
