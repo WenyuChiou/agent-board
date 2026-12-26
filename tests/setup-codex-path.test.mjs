@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { fixture } from './helpers/setup-fixture.mjs'
+import { bootstrap, fixture, locales } from './helpers/setup-fixture.mjs'
 import { setupPrograms } from './helpers/setup-programs.mjs'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
@@ -206,6 +206,30 @@ test('with only a project\'s codex on PATH, setup starts none and names --codex-
   assert.ok(said[0].length < 160, said[0])
   assert.doesNotMatch(said[0], /where\.exe|command -v/, said[0])
   assert.notEqual(readFileSync(s.script, 'utf8'), before, accepted.stderr)
+}))
+
+// The same project on a computer that has no setup yet (#2373): the question, a no, a yes and the preview each say why this
+// Codex is left alone, once and in the person's language, and promise no approval of hooks that nothing can approve.
+test('a first setup that finds only a project\'s codex says so once, in every language, and starts none', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  for (const [index, lang] of locales.entries()) for (const kind of ['no', 'yes', 'preview']) {
+    const name = `${lang}, ${kind}`, home = join(f.root, `fresh ${lang} ${kind}`), data = join(home, '.agent-board')
+    const env = { ...f.env, ...codexHomes(join(home, '.codex')), HOME: home, USERPROFILE: home, CLAUDE_PROGRESS_FILE: join(home, 'progress.md'), PATH: s.path,
+      ...(kind === 'preview' ? {} : { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid), CI: '1' }) }
+    save(join(env.CODEX_HOME, 'config.toml'), 'model = "synthetic"\n')
+    const said = spawnSync(process.execPath, [join(s.pkg, 'scripts/setup-agent.mjs'), '--home', home, '--data-dir', data, '--agent', 'codex', '--lang', lang],
+      { cwd: s.project, env, input: { no: 'n\n', yes: 'y\n', preview: '' }[kind], encoding: 'utf8', windowsHide: true, timeout: 90_000 })
+    assert.equal(said.status, 0, `${name}\n${said.stdout}\n${said.stderr}`)
+    const own = bootstrap[index].codexProjectOnly
+    const lines = said.stdout.split(/\r?\n/).filter(line => line.includes(own))
+    assert.equal(lines.length, 1, `${name}: said once\n${said.stdout}`)
+    assert.ok(lines[0].length < 160, `${name}: ${lines[0].length} characters`)
+    if (kind === 'preview') assert.match(lines[0], /^\s*\d+\. /, `${name}: a numbered step\n${said.stdout}`)
+    assert.ok(!said.stdout.includes(bootstrap[index].codexMissing), `${name}: not the words for no Codex at all\n${said.stdout}`)
+    assert.ok(!said.stdout.includes(bootstrap[index].trustPart.replace('{host}', 'Codex')) && !said.stdout.includes('--codex-trust'), `${name}: no approval is promised\n${said.stdout}`)
+    assert.equal(existsSync(join(data, 'agent-board.mjs')), kind === 'yes', `${name}: only a yes writes the board script`)
+    assert.equal(s.ran(), '', name)
+  }
 }))
 
 test('a system codex never gets the project\'s node, and its PATH is never empty', { skip: isWindows && 'npm\'s Windows shim is started by the Node that runs setup' }, () => fixture((_, f) => {
@@ -650,6 +674,32 @@ import { resolveCodexExecutable } from ${url('scripts/codex-receiver.mjs')}
 console.log(JSON.stringify(findProgram('codex', { searches: [[resolveCodexExecutable, {}]] }) ?? null))`
   assert.equal(probe(s, f, find), null, 'with only the project\'s codex on PATH the board finds none')
   assert.equal(s.ran(), '', 'and starts nothing')
+}))
+
+// `onRefused` for a caller with a search of its own (#2374): setup's wording hangs on it, and a search that got the plain check
+// would find the same program and report nothing.
+test('a search of the caller\'s own reports the file it refuses and the next search still finds one; a named program is not checked (#2374)', () => fixture((_, f) => {
+  const s = scene(f)
+  const inProject = join(s.bins[0], isWindows ? 'codex.cmd' : 'codex')
+  const found = probe(s, f, url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+const seen = [], refused = []
+const look = (file, isRefused) => {
+  const isOut = isRefused(file)
+  seen.push([file, isOut])
+  return isOut ? undefined : file
+}
+const searches = [[look, ${JSON.stringify(inProject)}], [look, ${JSON.stringify(s.system)}]]
+const onRefused = file => { refused.push(file) }
+const chosen = findProgram('codex', { searches, onRefused })
+const own = refused.splice(0)
+const named = findProgram('codex', { named: ${JSON.stringify(inProject)}, searches, onRefused })
+console.log(JSON.stringify({ chosen, own, named, seen, after: refused }))`)
+  assert.equal(found.chosen, realpathSync.native(s.system), 'the next search\'s program is used')
+  assert.deepEqual(found.own, [inProject], 'the refused file is reported once, as the search named it')
+  assert.deepEqual(found.seen, [[inProject, true], [s.system, false]], 'each search got its own argument and the answer, and a named program starts no search')
+  assert.equal(found.named, realpathSync.native(inProject), 'a named program is used as named')
+  assert.deepEqual(found.after, [], 'and is reported to nobody')
+  assert.equal(s.ran(), '')
 }))
 
 test('Settings never uses a codex the check refused', () => fixture((_, f) => {
