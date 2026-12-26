@@ -2661,13 +2661,12 @@ const summarySaved = async ($: EngineInterface, ms = SUMMARY_MS): Promise<void> 
 const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
 
 // A turn of this session, which keeps no Task list. One that is summed up only after the session has ended is put on its
-// card too, without opening it; a summary that brings nothing leaves such a card as it is.
+// card too, without opening it; a summary that adds no step leaves such a card as it is.
 const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
   const mirror = await readMine($)
   if (mirror === null || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
   const summed = await summarize($, mirror, prompt, answer)
   if (summed === null) return
-  const isNothing = summed.digest.done === '' && summed.digest.next === '' && summed.digest.ask === ''
   await summarySaved($)
   const round = summaryRound
   // Fold the finished steps onto the current mirror so concurrent releases survive.
@@ -2675,11 +2674,12 @@ const digestTurn = async ($: EngineInterface, prompt: string, answer: string, ha
   const save = saveMine($, current => {
     // Done alone does not say so: a session that goes on can have every step done too.
     isEnded = current.state === 'ended' || (current.state === 'done' && isSessionOver)
-    if (round !== summaryRound || (isEnded && isNothing) || (current.source === 'tasks' && current.tasks.length > 0)) return current
+    if (round !== summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
     const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
       : applyLateDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
-    return isEnded ? { ...folded, state: endedState(folded) } : folded
+    if (!isEnded) return folded
+    return folded.tasks.some(one => !current.tasks.some(old => old.id === one.id)) ? { ...folded, state: endedState(folded) } : current
   })
   summarySave = save
   try {
