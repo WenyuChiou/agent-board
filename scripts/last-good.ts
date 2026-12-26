@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -132,33 +132,27 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   return copy === null ? null : { bytes, copyAt, unused: copy }
 }
 
-// Called before the board is written: a copy that is not used moves to a name of its own, as a cut-off last task gets a file
-// of its own, since some of its lines may be nowhere else. When that fails the damaged board must stay. The file itself
-// moves, onto an empty one made for it, so nothing with text in it is replaced or deleted here. When it does not hold what
-// was read (another program put its own file in the copy's place, or took this one away), that text goes to a new file too.
+// Called before the board is written: the text of a copy that is not used goes to a file of its own, as a cut-off last task
+// does, since some of its lines may be nowhere else and the copy is made again once the board is whole. When that fails the
+// damaged board must stay. Only a new file is written here. No file is moved, replaced or deleted, so whatever another
+// program does with them meanwhile loses nothing. The name comes from the text: a later write of the same board finds it there.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
   const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
-  const file = createNext(name, Buffer.alloc(0))
-  try { renameSync(copyPath(progress), file) } catch (error) {
-    try { unlinkSync(file) } catch {}
-    if ((error as { code?: string }).code !== 'ENOENT') throw error
-  }
-  if (!isHolding(file, mended.unused)) createNext(name, mended.unused)
-}
-const isHolding = (file: string, bytes: Buffer): boolean => {
-  try { return readFileSync(file).equals(bytes) } catch { return false }
-}
-const createNext = (name: string, bytes: Buffer): string => {
   for (let n = 1; ; n += 1) {
     const file = n === 1 ? name : `${name}-${n}`
-    try {
-      create(file, bytes)
-      return file
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'EEXIST') throw error
+    try { return create(file, mended.unused) } catch (error) {
+      const { code } = error as { code?: string }
+      // The board's folder went away, and the copy with it: the write that follows finds another board, or none.
+      if (code === 'ENOENT') return
+      if (code !== 'EEXIST') throw error
     }
+    if (isHolding(file, mended.unused)) return
   }
+}
+// A link does not count: what it leads to may change.
+const isHolding = (file: string, bytes: Buffer): boolean => {
+  try { return lstatSync(file).isFile() && readFileSync(file).equals(bytes) } catch { return false }
 }
 
 // Called right after it: when the board was put back, and how old the copy was.

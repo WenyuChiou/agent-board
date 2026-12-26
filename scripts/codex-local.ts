@@ -21,7 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
-import { isLastGoodDue, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
+import { isLastGoodDue, isZeros, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -1461,7 +1461,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         // The same rule as for a report on a board that a hard stop of the computer left full of zeros (#2771).
         const mended = mendedBoard(progress, bytes)
         const before = mended?.bytes ?? bytes
-        const next = Buffer.from(change(before.toString('latin1')), 'latin1')
+        const after = change(before.toString('latin1'))
+        // Zeros alone would be put back to the copy, with the block in it.
+        const next = Buffer.from(isZeros(after) ? '' : after, 'latin1')
         if (next.equals(before)) return
         // Test-only seam: lands one line from another writer between this read and the replace.
         const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE

@@ -22367,7 +22367,7 @@ test('taking the block of a background run off a board that a crash damaged keep
     assert.equal(proven.status, 0, proven.stderr)
     assertNoBlock(f, execSession)
     const torn = readdirSync(dirname(f.progress)).filter(name => name.includes('.torn-')).map(name => readFileSync(join(dirname(f.progress), name), 'utf8'))
-    assert.deepEqual([torn, existsSync(copy)], isTextLeft ? [[whole], false] : [[], true])
+    assert.deepEqual([torn, readFileSync(copy, 'utf8')], [isTextLeft ? [whole] : [], whole])
     if (!isTextLeft) assert.ok(readFileSync(f.progress, 'utf8').includes(kept))
   })
 })
