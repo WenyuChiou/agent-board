@@ -549,6 +549,8 @@ export type LocalPlan = {
   // Shared files this removal leaves alone, and the other agents still using each one.
   // Only set on a removal preview/apply while another agent's install record remains.
   keptShared?: { file: string; usedBy: string[] }[]
+  // This removal takes the board script, so its apply closes the board's page first.
+  closesPage?: true
   // An old /board command file the person edited: setup leaves it and names it here (#868).
   keptEdited?: string[]
   // Generated files the person edited, which setup never overwrites (#1302). Text a host only reads gets the new
@@ -657,6 +659,7 @@ export const codexRemoveOutput = (result: LocalPlan, s: Strings, command: string
   for (const kept of result.keptShared ?? []) lines.push(words.keptShared(kept.file, kept.usedBy.map(one => s.agentNames[one] ?? one).join(s.listSep)))
   for (const file of result.alreadyGone) lines.push(s.setupAlreadyGone(file))
   for (const file of result.conflicts) lines.push(words.conflict(file))
+  if (result.closesPage && !result.applied && !result.conflicts.length) lines.push(words.closesPage)
   lines.push(words.kept(result.progress))
   lines.push(result.conflicts.length ? words.review(command)
     : isRemoved ? words.restart(host)
@@ -692,7 +695,7 @@ export const homeShown = (folder: string, home: string = resolve(homedir())): st
 
 // What a person reads when a setup mode fails (#465): one sentence with its next step, never the code name, a stack or a path.
 export const setupFailure = (error: unknown, agent: string, s: Strings): { code: string; message: string; reason?: string } => {
-  const detail = error as { code?: unknown; message?: unknown; record?: unknown; folder?: unknown } | null | undefined
+  const detail = error as { code?: unknown; message?: unknown; record?: unknown; folder?: unknown; command?: unknown } | null | undefined
   const isCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value)
   const code = isCode(detail?.code) ? detail.code : isCode(detail?.message) ? detail.message : 'UNKNOWN'
   const unknown = s.setupAgentUnknown.toLowerCase()
@@ -706,6 +709,7 @@ export const setupFailure = (error: unknown, agent: string, s: Strings): { code:
     : code === 'INSTALL_RECORD_IS_FOLDER' ? s.setupErrorRecordFolder(record, folder)
     : code === 'INVALID_CONNECT_RECORD' ? s.setupErrorConnectRecord
     : code === 'INSTALL_CONFLICT' ? s.setupErrorConflict(host)
+    : code === 'BOARD_PAGE_OPEN' ? s.setupErrorPageOpen(host, typeof detail?.command === 'string' ? detail.command : 'npx @wenyuchiou/agent-board stop')
     : code === 'UNSAFE_COMMAND_PATH' ? s.setupErrorUnsafePath
     : ['INVALID_JSON_OBJECT', 'INVALID_HOOK_GROUP', 'INVALID_PLUGIN_CONFIG'].includes(code) ? s.setupErrorConfig(host)
     : code === 'SHARED_BOARD_PATH_CONFLICT' ? s.setupErrorBoardPath
@@ -742,7 +746,7 @@ const filesByFolder = (mode: string, agent: string): boolean => mode === '--code
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
 // What doctor and Settings read of an agent's own install. blocked: why setup would refuse, so nothing can be set up again from here.
 export type SetupInspection = { installed: boolean | null; blocked?: SetupRefusal; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }
-export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }): Promise<boolean> => {
+export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }, closePage?: (progress: string) => Promise<boolean>): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
@@ -2647,7 +2651,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const trustRecord = loaded.codexTrust !== null && typeof loaded.codexTrust === 'object' && !Array.isArray(loaded.codexTrust) ? loaded.codexTrust as Json : {}
   const codexRecorded = agent === 'codex' && !remove && typeof trustRecord.codex === 'string' && isAbsolute(trustRecord.codex) ? trustRecord.codex : undefined
   const plan = {
-    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
+    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(remove && changes.some(change => change.action === 'remove' && change.file === script) ? { closesPage: true as const } : {}), ...(update === undefined ? {} : { update }),
     ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
     // setup's Codex line names it against the version messages from the board need (#2038).
     ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...daemon,
@@ -2865,6 +2869,20 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // The plain removal already explains the conflict and its single next step.
     if (isPlainPlan) { process.exitCode = 1; return true }
     throw new Error('INSTALL_CONFLICT')
+  }
+  // The page closes before the first file goes: it could not be stopped once its script is gone. A page that stays keeps every
+  // file, so the stop command still works. It is the page of the board the install recorded, as setup's question stops
+  // (#2311), so the stop command names that board where CLAUDE_PROGRESS_FILE names another. Settings runs inside the page and
+  // refuses to take its script (`local`).
+  if (plan.closesPage && closePage !== undefined) {
+    for (const file of before.keys()) if (!isAsPlanned(file)) throw new Error('INSTALL_CHANGED')
+    const served = typeof loaded.progress === 'string' && loaded.progress !== '' ? loaded.progress : progress
+    if (!await closePage(served)) {
+      const named = process.env.CLAUDE_PROGRESS_FILE
+      // quote refuses a path that a shell could read as something else; the command is then named without it.
+      const isOther = named !== undefined && named !== '' && resolve(named) !== resolve(served) && !/["`$%\r\n]/.test(served)
+      throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: `npx @wenyuchiou/agent-board stop${isOther ? ` --progress-file ${quote(served)}` : ''}` })
+    }
   }
   withInstallLock(home, () => {
     // Compare what each path held when the plan was built (its kind, link and bytes), not a fresh
