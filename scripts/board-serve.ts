@@ -25,7 +25,7 @@ import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName, sessionStates } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
-import { RELEASED } from '../hooks/released'
+import { boardVersion } from '../hooks/board-version'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
@@ -367,9 +367,6 @@ const isNewerVersion = (candidate: string, current: string): boolean => {
   }
   return false
 }
-export const boardVersion = RELEASED.reduce((highest, release) => {
-  return isNewerVersion(release.version, highest) ? release.version : highest
-}, '0.0.0')
 const packageVersionValue = process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''
 // A later launcher that reuses this server reports the package it runs from, so the page
 // notice follows the newest package (#1304). These change on that refresh, never on a request.
@@ -1251,6 +1248,8 @@ export const startServer = (o: ServeOptions): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
+        // Only the board names the question an answer belongs to, from the card it drew (/api/act): a caller of this endpoint cannot.
+        if (action === 'send' && payload.question !== undefined) throw new Error('UNKNOWN_FIELD')
         // A read on this computer outside the page (the terminal board, --json) settles the answers a turn ended without
         // taking, with the board's own view and save, as the page's read does (#2431). The page on the network never gets here.
         if (action === 'settle') {
@@ -1962,7 +1961,7 @@ export const startServer = (o: ServeOptions): void => {
         if (action.type === 'message') {
           if (isLan) return json(res, 403, {})
           o.dropUndo?.()
-          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.answers === undefined ? {} : { answers: action.answers, ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }) }) }, action.connection.agent)
+          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.question === undefined ? {} : { question: action.question }), ...(action.answers === undefined ? {} : { answers: action.answers, ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }) }) }, action.connection.agent)
         }
         if (action.type === 'send') {
           o.dropUndo?.()
