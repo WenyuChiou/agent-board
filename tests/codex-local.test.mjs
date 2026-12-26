@@ -8105,6 +8105,18 @@ test('a linked skill that only the removed AI has in its record as it is now goe
   }
   assert.equal(existsSync(join(skills, 'agent-board', 'SKILL.md')), false, 'no skill is left without a record')
 }))
+
+test('a linked skill that disappears while a removal looks at it does not stop the removal (#2849)', () => fixture(f => {
+  const own = linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  // Another program deletes the file between setup's look at the entry and its read of the bytes.
+  const preload = join(f.home, 'gone-meanwhile.cjs')
+  f.save(preload, `const fs = require('node:fs')\nconst lstat = fs.lstatSync\nlet isGone = false\nfs.lstatSync = (file, ...rest) => {\n  const stat = lstat(file, ...rest)\n  if (!isGone && String(file) === ${JSON.stringify(own)}) { isGone = true; fs.unlinkSync(file) }\n  return stat\n}\nrequire('node:module').syncBuiltinESMExports()\n`)
+  f.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`
+  const preview = f.install('--remove', '--agent', 'hermes')
+  assert.equal(preview.status, 0, preview.stderr + preview.stdout)
+  assert.equal(existsSync(f.skill), false, 'the other program deleted it')
+}))
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.
