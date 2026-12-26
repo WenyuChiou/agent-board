@@ -3762,7 +3762,7 @@ export const LINES = [
 "    if (!opened.isFile() || !readFileSync4(fd).equals(bytes))",
 "      return false;",
 "    const named = lstatSync3(file, { bigint: true });",
-"    return named.isFile() && named.ino === opened.ino;",
+"    return named.isFile() && named.ino === opened.ino && named.size === opened.size && named.mtimeNs === opened.mtimeNs;",
 "  } catch {",
 "    return false;",
 "  } finally {",

@@ -3,7 +3,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
@@ -792,19 +792,25 @@ fs.openSync = (file, ...rest) => { if (file === ${JSON.stringify(name)} && rest[
   assert.deepEqual([times('### Second task'), readFileSync(`${name}-2`, 'utf8')], [1, kept])
 }))
 
-test('a file that takes the name of the saved copy while it is read back does not count as saved (#2771)', () => lostFixture(({ paths, copy, report, times }) => {
+test('a saved copy that is replaced or emptied while it is read back does not count as saved (#2771)', () => lostFixture(({ paths, copy, report, times }) => {
   report('synthetic-one', 'First task')
   const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
-  writeFileSync(paths.board, `${HAND}${ZEROS}`)
-  report('synthetic-two', 'Second task', 'Next', `const { openSync, readFileSync, renameSync } = fs
+  // Moved away with another file in its place, then emptied where it is.
+  const during = (session, title, change) => report(session, title, 'Next', `const { openSync, readFileSync, renameSync } = fs
 let reading = null
 fs.openSync = (file, ...rest) => { const fd = openSync(file, ...rest); if (file === ${JSON.stringify(name)} && rest[0] !== 'wx') reading = fd; return fd }
 fs.readFileSync = (from, ...rest) => {
   const found = readFileSync(from, ...rest)
-  if (from === reading) { reading = null; renameSync(${JSON.stringify(name)}, ${JSON.stringify(`${name}-elsewhere`)}); fs.writeFileSync(${JSON.stringify(name)}, 'other') }
+  if (from === reading) { reading = null; ${change} }
   return found
 }`)
+  writeFileSync(paths.board, `${HAND}${ZEROS}`)
+  during('synthetic-two', 'Second task', `renameSync(${JSON.stringify(name)}, ${JSON.stringify(`${name}-elsewhere`)}); fs.writeFileSync(${JSON.stringify(name)}, 'other')`)
   assert.deepEqual([times('### Second task'), readFileSync(name, 'utf8'), readFileSync(`${name}-2`, 'utf8')], [1, 'other', kept])
+  for (const file of [name, `${name}-2`]) renameSync(file, `${file}-first`)
+  writeFileSync(paths.board, `${HAND}${ZEROS}`)
+  during('synthetic-three', 'Third task', `fs.truncateSync(${JSON.stringify(name)})`)
+  assert.deepEqual([times('### Third task'), readFileSync(name, 'utf8'), readFileSync(`${name}-2`, 'utf8')], [1, '', kept])
 }))
 
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {
