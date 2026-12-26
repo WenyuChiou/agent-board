@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { SOCKET_LIMIT, parseDynamicPorts, recordSocketState, summarizeNetstat } from './socket-state.mjs'
+import { SOCKET_LIMIT, parseDynamicPorts, parseExcludedPorts, parseMemory, recordSocketState, summarizeNetstat } from './socket-state.mjs'
 
 // Synthetic netstat rows only.
 const netstat = `
@@ -42,6 +42,13 @@ test('the dynamic port range is read whatever language Windows prints it in (#24
   assert.equal(parseDynamicPorts('啟始連接埠         : 49152\r\n'), null)
 })
 
+test('the port ranges Windows keeps for itself are read whatever language it prints them in (#1810)', () => {
+  assert.deepEqual(parseExcludedPorts('\r\nProtocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port      \r\n----------    --------      \r\n      5357        5357      \r\n     50000       50059     *\r\n\r\n* - Administered port exclusions.\r\n'), [[5357, 5357], [50000, 50059]])
+  assert.deepEqual(parseExcludedPorts('\r\n通訊協定 tcp 連接埠排除範圍\r\n\r\n開始連接埠    結束連接埠      \r\n----------    ----------      \r\n     54888       54987      \r\n'), [[54888, 54987]])
+  assert.deepEqual(parseExcludedPorts('nothing here'), [])
+  assert.equal(parseMemory('not json'), null)
+})
+
 test('socket state is recorded only for a socket-limit failure on Windows (#1810)', () => {
   const evidence = mkdtempSync(join(tmpdir(), 'agent-board-socket-state-'))
   try {
@@ -62,6 +69,9 @@ test('socket state is recorded only for a socket-limit failure on Windows (#1810
     const isTimedOut = program => record.errors.some(one => one.includes(program) && one.includes('ETIMEDOUT'))
     assert.ok(record.sockets?.total > 0 || isTimedOut('netstat.exe'), JSON.stringify(record))
     assert.ok(record.dynamicPorts?.count > 0 || isTimedOut('netsh.exe'), JSON.stringify(record))
+    assert.ok(Array.isArray(record.excludedPorts) || isTimedOut('netsh.exe'), JSON.stringify(record))
+    const memory = record.memoryMb
+    assert.ok(memory?.available > 0 && memory.committed > 0 && memory.commitLimit >= memory.committed && memory.nonpagedPool > 0 || isTimedOut('powershell.exe'), JSON.stringify(record))
     assert.deepEqual(readdirSync(evidence), ['socket-state.json'])
     assert.deepEqual(lines, [`socket state (#1810): ${JSON.stringify(record)}`])
   } finally {
