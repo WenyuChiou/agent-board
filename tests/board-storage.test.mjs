@@ -828,13 +828,14 @@ test('two blocks of one conversation that were written after the zeros both stay
   }
 }))
 
-test('a block that the zeros took stays from the copy when the rest of its conversation has not changed since (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
+test('a block that the zeros took goes to the file when the damaged board still holds another one of its conversation (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
   report('synthetic-one', 'First task')
   const whole = board(), block = blockOf(whole)
   writeFileSync(copy, whole.replace(block, () => [block, twinOf(block, '- [?] Which port?', '2020-01-01T10:00:00.000Z', 'waiting')].join('\n\n')))
   writeFileSync(paths.board, `${whole}${'\0'.repeat(4096)}`)
   report('synthetic-two', 'Second task')
-  assert.deepEqual([times('- [?] Which port?'), times('- [ ] Next')], [1, 2], board())
+  assert.deepEqual([times('- [?] Which port?'), times('- [ ] Next')], [0, 2], board())
+  assert.ok(torn().some(text => text.includes('- [?] Which port?')))
 }))
 
 test('what a damaged board still says of a conversation stays, whatever its time, and the older or newer copy of it goes to the file (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
@@ -915,6 +916,33 @@ test('a block that the zeros cut gets its rest from the copy when it is the same
   assert.equal(board, `## Work\n\n${ONE}\n${newer.slice(0, newer.indexOf('Newer') + 5)}\n`)
   assert.ok(unused.includes('- [ ] Two'))
   assert.equal((await restored(copy, `## Work\n\n${ONE}\n${newer.slice(0, newer.indexOf('###'))}${ZEROS}`)).board, `## Work\n\n${ONE}\n## Work\n\n${TWO}\n`)
+})
+
+test('a finished block that the zeros took does not hide the question of the block after it (#2771)', async () => {
+  const done = autoBlock('aaaaaaaa', 'One', 1, 'same-conversation').replace('state=working', 'state=done').replace('- [ ]', '- [x]')
+  const asked = autoBlock('bbbbbbbb', 'Which port?', 1, 'same-conversation').replace('state=working', 'state=waiting').replace('- [ ]', '- [?]')
+  const { board, unused } = await restored(`## Work\n\n${done}\n${asked}`, `## Work\n\n${ZEROS}\n${asked}`)
+  assert.equal(board, `## Work\n\n[...]\n${asked}`)
+  assert.ok(unused.includes('- [x] One'))
+})
+
+test('a last line that ends before the zeros is whole, and a letter whose last byte looks like a space keeps it (#2771)', async () => {
+  const bytes = text => Buffer.from(text).toString('latin1')
+  for (const [copied, damaged] of [['Buy 100', 'Buy 1'], ['React with \u{1f600}', 'React with \u{1f620}'], ['Order \u4e0a', 'Order \u00e0']]) {
+    const own = bytes(`## Work\n\n### By hand\n- [ ] ${damaged}\n`)
+    const { board, unused } = await restored(bytes(`## Work\n\n### By hand\n- [ ] ${copied}\n`), `${own}${ZEROS}`)
+    assert.equal(board, own, damaged)
+    assert.ok(unused.includes(bytes(`- [ ] ${copied}`)), damaged)
+  }
+})
+
+test('a step without a title above it is a task, and its older form does not come back beside it (#2771)', async () => {
+  const other = '## Other\n\n- [ ] Call back\n'
+  for (const own of ['## Work\n- [x] Deploy?\n', '## Work\n- [ ] Check the log\n- [x] Deploy?\n', '## Renamed\n- [x] Deploy?\n']) {
+    const { board, unused } = await restored(`## Work\n- [?] Deploy?\n\n${other}`, `${own}${ZEROS}`)
+    assert.equal(board, `${own}\n${other}\n`, own)
+    assert.ok(unused.includes('- [?] Deploy?'), own)
+  }
 })
 
 test('of two hand-kept tasks with one title the one that the zeros took comes back (#2771)', async () => {
