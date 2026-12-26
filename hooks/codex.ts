@@ -37,9 +37,8 @@ export type CodexReport = Origin & {
   approvalRevision?: string
   askedRevision?: string
   askedOptions?: string[]
-  // Set when the hook added the `asked` line itself. Unset, the line is read as one the agent's report asked: the
-  // closing question joined it, or an older record does not tell (#2680). False: the closing question left the line of an
-  // earlier one for that reported line.
+  // Whether the hook added the `asked` line itself (#2680). False: the closing question joined a line that the agent's
+  // report asked. Unset, an older record or a newer report does not tell, and the line is read as the report's.
   isAskedOwn?: boolean
   // Lines of questions the agent's own report asked and the person has since typed an answer to (#2680): `[?]` until a
   // newer report leaves the question out or that turn ends on a reply that asks nothing, then `[x]`, kept through later
@@ -201,7 +200,8 @@ export const questionSteps = (
     // A repeated question after a real reply is a new incarnation, even in the same words.
     if (asked === undefined || steps[asked] !== `- [?] ${question}` || JSON.stringify(askedOptions ?? null) !== JSON.stringify(nextOptions ?? null)) askedRevision = nextRevision(askedRevision)
     // A line written over with other words, or a new one, is the hook's own; a line joined is the report's.
-    if (asked !== undefined ? steps[asked]?.slice(6) !== question : !isListed) isAskedOwn = true
+    if (asked === undefined) isAskedOwn = !isListed
+    else if (steps[asked]?.slice(6) !== question) isAskedOwn = true
     if (asked === undefined) asked = isListed ? steps.indexOf(`- [?] ${question}`) : steps.length
     steps[asked] = `- [?] ${question}`
     askedOptions = nextOptions
