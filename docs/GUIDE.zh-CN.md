@@ -220,7 +220,7 @@ node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex
 node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex --apply
 ```
 
-`--remove`（及兼容保留之 `--codex-remove`）会以短路径预览所有碰过的 agent 移除内容，并清楚列出保留在 `progress.md` 旁边的个人数据文件。先关闭该看板。卸载会移除未修改的看板文件、自有 hook 定义、对应的 Codex 信任项、setup 创建且已空的 hooks 配置，以及 setup 创建的空目录。其他目标还需要的共享文件保留。用户修改保留。
+`--remove`（及兼容保留之 `--codex-remove`）会以短路径预览所有碰过的 agent 移除内容，并清楚列出保留在 `progress.md` 旁边的个人数据文件。要删除看板程序时，`--apply` 会先关闭开着的看板网页；网页正在把回答发送给 AI 时不会移除任何文件，消息会写出停止看板的命令。卸载会移除未修改的看板文件、自有 hook 定义、对应的 Codex 信任项、setup 创建且已空的 hooks 配置，以及 setup 创建的空目录。其他目标还需要的共享文件保留。用户修改保留。
 
 这些是你的历史，会保留：`progress.md`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`)。可手动删除。运行目录中非空的 `*-messages/` 目录也保留。以 `progress.md` 为基础的文件名会随所选进度文件名变化。
 
@@ -291,7 +291,7 @@ node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex --apply
 
 ### 怎么卸载？
 
-独立安装：先关闭看板，预览 `npx @wenyuchiou/agent-board remove`（或 `node scripts/setup-agent.mjs --remove`），确认后加上 `--apply`。这会一次检查并移除所有安装过的 agent 设置，同时列出并完整保留 `progress.md` 旁边的数据文件。若只想移除特定 agent，可指定 `--agent <name>` 或运行 `node "$HOME/.agent-board/agent-board.mjs" --remove --agent <name>`。详见[更新和卸载](#更新和卸载)。可选 Claude 插件的卸载方式：
+独立安装：先预览 `npx @wenyuchiou/agent-board remove`（或 `node scripts/setup-agent.mjs --remove`），确认后加上 `--apply`。这会一次检查并移除所有安装过的 agent 设置，同时列出并完整保留 `progress.md` 旁边的数据文件。若只想移除特定 agent，可指定 `--agent <name>` 或运行 `node "$HOME/.agent-board/agent-board.mjs" --remove --agent <name>`。详见[更新和卸载](#更新和卸载)。可选 Claude 插件的卸载方式：
 
 ```sh
 claude -p "/progress connect remove"

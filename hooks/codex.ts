@@ -1,8 +1,8 @@
 import type { Strings } from './i18n'
 import { STRINGS } from './strings'
 import type { LocalAgent } from './local-agents'
-import { baseName, escapeOptionsJson, NO_OPTIONS, parseAttrs, parseProgress, RESUME, validOptions } from './parse'
-import { scanBlocks, sectionOfProject } from './blocks'
+import { baseName, escapeOptionsJson, NO_OPTIONS, optionsOf, parseAttrs, parseProgress, QUESTION, RESUME, validOptions } from './parse'
+import { scanBlocks, sectionOfProject, seenOf } from './blocks'
 import { cutLine } from './step-words'
 import { CONTROLS } from './redact'
 import type { BlockSpan } from './blocks'
@@ -293,7 +293,7 @@ const reportSteps = (state: unknown, given: unknown, maximum: number): string[] 
   const invalid = (step: unknown): never => {
     let text: string
     try { text = typeof step === 'string' ? step : JSON.stringify(step) ?? String(step) } catch { text = '<unreadable>' }
-    throw Object.assign(new Error('INVALID_STEP'), { code: 'INVALID_STEP', step: Array.from(text).slice(0, 60).join('') })
+    throw Object.assign(new Error('INVALID_STEP'), { code: 'INVALID_STEP', step: Array.from(text.replace(CONTROLS, ' ')).slice(0, 60).join('') })
   }
   const steps = given.map(step => {
     let text: string
@@ -470,6 +470,48 @@ export const blockClaimOf = (text: string, owner: string, agent: string, session
 export const blockHostOf = (text: string, owner: string, agent: string, session: string): string | null => {
   const host = localBlockAttrs(text, owner, agent, session)?.host
   return host !== undefined && HOST_HASH.test(host) ? host : null
+}
+// A record as this conversation's block tells it, for one the disk no longer holds: a computer that stops hard can leave a
+// file it had just replaced full of zeros, cut off or empty. Without it every later report and event of the conversation
+// failed for good. A fresh record in its place would put the hook's own line over the task's steps at the next event.
+// null when the conversation has no block of its own that can be read whole. 'unclear' when it has one that cannot be taken
+// over line for line: with a line in a code fence or a comment, or with more steps than a report may hold.
+export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, session: string): CodexReport | 'unclear' | null => {
+  const lines = text.split(/\r?\n/)
+  const found = localBlockSpans(lines, owner, agent, session)
+  const span = found?.length === 1 ? found[0] : undefined
+  if (span === undefined || !span.isClosed || !Number.isFinite(span.updated)) return null
+  const seen = seenOf(lines)
+  if (lines.slice(span.start, span.end).some((one, index) => one !== seen[span.start + index])) return 'unclear'
+  const attrs = parseAttrs(lines[span.start] ?? '')
+  const [heading = '', ...body] = lines.slice(span.start + 1, span.end)
+  const report: CodexReport = {
+    session, ...(agent === 'codex' ? {} : { agent }), turn: null, state: span.state, title: /^### (.+)$/.exec(heading)?.[1] ?? '', project: span.project, steps: [],
+    updated: new Date(span.updated).toISOString(), events: [], retiredTurns: [],
+    // The marker does not say whether a host stated the run or a hint guessed it, and a stated run with a parent has no block:
+    // read as a guess, so the row keeps following its events and the host's next word still counts.
+    ...(attrs.origin === 'run' ? { origin: 'run' as const, isWeak: true as const, ...(attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {}) } : {}),
+    ...(attrs.endedby === 'daemon' ? { isDaemonEnd: true as const } : {}), ...(Number.isFinite(Date.parse(attrs.replied ?? '')) ? { replied: attrs.replied } : {}),
+  }
+  for (const one of body) {
+    const last = report.steps.length - 1
+    // Also a step somebody wrote by hand, in any form the board reads; the check below gives it the reporter's own form.
+    if (/^[ \t]*[-*+]\s+\[[ xX~?>!-]\]\s/.test(one)) report.steps.push(one.replace(/^[ \t]+/, ''))
+    else if (last < 0) {
+      const context = Object.values(STRINGS).map(s => s.contextNote('')).find(start => one.startsWith(start))
+      if (context !== undefined) report.context = one.slice(context.length)
+    } else {
+      const [kind, revision] = (QUESTION.exec(one)?.[1] ?? '').split(':')
+      if (kind === sha256(`${owner}:asked`)) Object.assign(report, { asked: last, askedRevision: revision })
+      else if (kind === sha256(`${owner}:approval`)) Object.assign(report, { approval: last, approvalRevision: revision })
+      const options = one === NO_OPTIONS ? [] : optionsOf(one)
+      if (last === report.asked && options !== null) report.askedOptions = options
+    }
+  }
+  // The check takes no finished task with an open line from an AI. An approval asked after it said `done` leaves the board's own
+  // block just so, and that one is whole.
+  const { state } = report
+  try { return { ...validateCodexReport({ ...report, state: state === 'done' ? 'working' : state }, session), state } } catch { return 'unclear' }
 }
 export type AntigravityIdentity =
   | { kind: 'claim'; claim: AgentClaim }

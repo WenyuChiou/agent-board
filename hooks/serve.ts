@@ -1314,7 +1314,7 @@ export type ServeAction =
   | { type: 'hide'; key: string; text: string }
   | { type: 'unhide'; key: string | null }
   | { type: 'send'; target: AgentTarget; text: string; title: string }
-  | { type: 'message'; connection: Delivery; text: string; title: string; answers?: string }
+  | { type: 'message'; connection: Delivery; text: string; title: string; answers?: string; question?: string }
   | { type: 'refuse'; note: string }
 
 const MAX_REPLY = 4000
@@ -1424,8 +1424,10 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (!isLan && !connected && connections.some(one => one.scope !== 'mailbox' && one.agent === (agent || 'claude') && one.session === native)) return { type: 'refuse', note: s.messagesContested }
   if (request.type === 'message') {
     const question = item.type === 'ask' ? item.ask.text : item.row.question ?? ''
+    // The line as the board holds it: what the AI asks can stand after the dash, and a turn's summary can repeat it there.
+    const line = item.type === 'ask' && item.ask.note !== '' && item.ask.note !== question ? `${question} — ${item.ask.note}` : question
     if (isLan || !connected || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
-    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
+    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' ? { question: line, ...(item.ask.questionId === undefined ? {} : { answers: item.ask.questionId }) } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
   if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }
@@ -4272,10 +4274,12 @@ const PAGE_SCRIPT = String.raw`
     if (sameName(stepRaw, title)) { step = ''; stepRaw = ''; }
     var isAnsweredWaiting = row.status === w('answeredWaiting');
     var isAnswered = isAnsweredWaiting || row.status === w('answeredWorking');
-    // The section already says whether the step is the last finished one or where the work stopped.
-    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped');
-    var rawDetail = section === 'others' && !isAnswered ? lastFinishedRaw : isStepShown ? stepRaw : '';
-    var detail = section === 'others' && !isAnswered ? lastFinished : isStepShown ? step : '';
+    // The section already says whether the step is the last finished one or where the work stopped. A task of the person's own
+    // says To do before its step, so there it is the next one: a finished step after To do read as still to do.
+    var isLastShown = !isAnswered && section === 'others' && !row.isOwn;
+    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped' || section === 'others' && row.isOwn);
+    var rawDetail = isLastShown ? lastFinishedRaw : isStepShown ? stepRaw : '';
+    var detail = isLastShown ? lastFinished : isStepShown ? step : '';
     // The same guard the terminal uses: a row the collapse already reads as
     // ended keeps today's stopped wording, not the grey unsure label.
     var isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended';
