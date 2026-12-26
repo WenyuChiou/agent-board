@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { registerHooks } from 'node:module'
+import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
@@ -760,3 +760,130 @@ test('a press on the board makes the copy again at once, so a restore does not u
   report('synthetic-one', 'First task', 'Second step')
   assert.ok(board().includes('- [x] Water the plants'), board())
 }))
+
+test('a board edited before the zeros while a press mends it is mended again from the new text (#2771)', () => lostFixture(({ paths, report, act, board, times, torn }) => {
+  report('synthetic-one', 'First task')
+  const damaged = `${HAND}${'\0'.repeat(4096)}`
+  writeFileSync(paths.board, damaged)
+  // Another program ticks the last task by hand before the zeros, once, after the press has saved the rest. The copy
+  // stands in for that task, so both reads mend to the same text.
+  act(['--keys', 'down x'], undefined, `const original = fs.renameSync
+let isDone = false
+fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(damaged.replace('Buy soil', 'Buy more soil'))}) } }`)
+  assert.equal(times('### First task'), 1, board())
+  assert.equal(board().includes('\0'), false)
+  assert.ok(torn().some(text => text.includes('Buy more soil')), torn().join('\n---\n'))
+}))
+
+// The block of one conversation as the board holds it, with another step and time.
+const versionOf = (block, step, updated) => block.replace('- [ ] Next', `- [ ] ${step}`).replace(/ updated=\S+/, updated === '' ? '' : ` updated=${updated}`)
+const blockOf = text => /<!-- auto [\s\S]*?<!-- \/auto [^\n]*-->/.exec(text)[0]
+
+test('of two blocks of one conversation in a damaged board the newest one is shown, wherever it stands (#2771)', () => lostFixture(({ report, board, zero, times, torn }) => {
+  report('synthetic-one', 'First task')
+  const block = blockOf(board())
+  const newest = versionOf(block, 'Newest step', '2099-01-02T00:00:00.000Z')
+  const older = versionOf(block, 'Older step', '2099-01-01T00:00:00.000Z')
+  zero(`\n## Synthetic\n\n${newest}\n\n${older}\n\n${versionOf(block, 'Timeless step', '')}\n`)
+  report('synthetic-two', 'Second task')
+  assert.equal(times('Newest step'), 1, board())
+  assert.equal(times('### First task'), 1, board())
+  for (const word of ['Older step', 'Timeless step']) assert.ok(torn().some(text => text.includes(word)), word)
+}))
+
+test('a block in a damaged board that is older than the one in the copy does not replace it (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
+  report('synthetic-one', 'First task')
+  const whole = board(), block = blockOf(whole)
+  writeFileSync(copy, whole.replace(block, () => versionOf(block, 'Copied step', '2099-01-02T00:00:00.000Z')))
+  writeFileSync(paths.board, `${whole.replace(block, () => versionOf(block, 'Stale step', '2099-01-01T00:00:00.000Z'))}${'\0'.repeat(4096)}`)
+  report('synthetic-two', 'Second task')
+  assert.equal(times('Copied step'), 1, board())
+  assert.equal(times('Stale step'), 0, board())
+  assert.ok(torn().some(text => text.includes('Stale step')))
+}))
+
+test('a conversation that moved to another project after the copy stays under it after a restore (#2771)', () => lostFixture(({ paths, copy, act, report, board, zero, times }) => {
+  report('synthetic-one', 'First task')
+  act(['--codex-report', '--session', 'synthetic-one'], { ...reported('First task'), project: 'Elsewhere' })
+  assert.ok(readFileSync(copy, 'utf8').indexOf('## Elsewhere') < 0)
+  const moved = board()
+  const isUnder = name => {
+    const before = board().slice(0, board().indexOf('### First task'))
+    assert.equal(before.slice(before.lastIndexOf('\n## ') + 1).split(/\r?\n/)[0], `## ${name}`, board())
+    assert.equal(times('### First task'), 1, board())
+  }
+  writeFileSync(paths.board, `${moved}${'\0'.repeat(4096)}`)
+  report('synthetic-two', 'Second task')
+  isUnder('Elsewhere')
+  // The same for a block that a program added after a file of zeros.
+  zero(`\n## Third place\n\n${versionOf(blockOf(moved), 'Added step', '2099-01-02T00:00:00.000Z')}\n`)
+  report('synthetic-two', 'Second task')
+  isUnder('Third place')
+}))
+
+const lastGood = async () => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  return import('../scripts/last-good.ts').finally(() => resolver.deregister())
+}
+
+test('a copy of the page does not replace one that a second program writes between its look and its rename (#2771)', async () => {
+  const { copyPath, keepCopy, keepCopyLater } = await lastGood()
+  const dir = mkdtempSync(join(tmpdir(), 'agent-board-copy-'))
+  const progress = join(dir, 'progress.md'), copy = copyPath(progress)
+  // The second program takes the lock of the board for its copy, as a press in a terminal does.
+  const script = `const { registerHooks } = require('node:module')
+registerHooks({ resolve(specifier, context, next) { try { return next(specifier, context) } catch (error) { if (!specifier.startsWith('.')) throw error; return next(specifier + '.ts', context) } } })
+Promise.all(${JSON.stringify(['../scripts/last-good.ts', '../scripts/local-lock.ts'].map(file => new URL(file, import.meta.url).href))}.map(url => import(url))).then(([good, lock]) => {
+  try { lock.withLocalLock(${JSON.stringify(`${progress}.agent-board-lock`)}, () => good.keepCopy(${JSON.stringify(progress)}, Buffer.from('a newer board\\n')), { waitMs: 200 }) } catch (error) { if (error.message !== 'LOCK_BUSY') throw error; process.exit(3) }
+})`
+  let second = null
+  const write = () => spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 20_000 })
+  const look = () => { if (second === null) { second = { status: null }; second = write() } }
+  const fs = process.getBuiltinModule('node:fs'), statSync = fs.statSync, stat = fs.promises.stat
+  fs.statSync = (file, ...rest) => { try { return statSync(file, ...rest) } finally { if (file === copy) look() } }
+  fs.promises.stat = async (file, ...rest) => { try { return await stat(file, ...rest) } finally { if (file === copy) look() } }
+  syncBuiltinESMExports()
+  try {
+    keepCopyLater(progress, Buffer.from('an older board\n'))
+    for (let tries = 0; tries < 400 && !(second !== null && second.status !== null && existsSync(copy) && !readdirSync(dir).some(name => name.endsWith('.tmp'))); tries += 1) await delay(10)
+    // One that was kept out writes when the page has let go.
+    if (second.status === 3) second = write()
+    assert.equal(second.status, 0, second.stderr)
+    assert.equal(readFileSync(copy, 'utf8'), 'a newer board\n')
+  } finally {
+    fs.statSync = statSync
+    fs.promises.stat = stat
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a press that archives the only task of a board removes the old copy (#2771)', () => lostFixture(({ paths, copy, act, board }) => {
+  writeFileSync(paths.board, '## Synthetic\n\n### Kept by hand\n- [ ] Water the plants\n')
+  writeFileSync(copy, board())
+  act(['--keys', 'a'])
+  assert.equal(board().trim(), '', board())
+  assert.equal(existsSync(copy), false)
+}))
+
+test('the page removes the copy for an emptied board, and an older copy of it does not come after (#2771)', async () => {
+  const { copyPath, keepCopyLater } = await lastGood()
+  const dir = mkdtempSync(join(tmpdir(), 'agent-board-copy-'))
+  const progress = join(dir, 'progress.md'), copy = copyPath(progress)
+  try {
+    writeFileSync(progress, '')
+    writeFileSync(copy, 'an older board\n')
+    keepCopyLater(progress, Buffer.alloc(0))
+    assert.equal(existsSync(copy), false)
+    // A copy that was still waiting for the disk when the board was emptied.
+    keepCopyLater(progress, Buffer.from('an older board\n'))
+    await delay(100)
+    for (let tries = 0; tries < 400 && readdirSync(dir).some(name => name.endsWith('.tmp')); tries += 1) await delay(10)
+    assert.deepEqual(readdirSync(dir), ['progress.md'])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

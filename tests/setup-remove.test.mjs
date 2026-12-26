@@ -1016,4 +1016,13 @@ describe('setup --remove', { concurrency: 4 }, () => {
     }
     assert.deepEqual([counts['zh-TW'], counts['zh-CN']], [counts.en, counts.en], JSON.stringify(counts))
   }))
+
+  test('the kept list after a remove names the copy of the board and the rest of a damaged one (#2771)', () => removeHome('setup-remove-2771-copy-', async ({ home, run }) => {
+    const names = ['progress.md.last-good', 'progress.md.torn-0123456789abcdef']
+    for (const name of [...names, 'progress.md.torn-note']) writeFileSync(join(home, '.agent-board', name), 'synthetic\n')
+    const apply = succeededRun(await run('--remove', '--apply'))
+    for (const name of names) assert.ok(apply.includes(name), `${name}: ${apply}`)
+    assert.ok(!apply.includes('progress.md.torn-note'), apply)
+    assert.ok(names.every(name => existsSync(join(home, '.agent-board', name))), 'remove keeps the files it names')
+  }))
 })
