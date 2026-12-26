@@ -32,6 +32,7 @@ export const ZH_CN: Strings = {
   cliSendBudget: '未发送：这两个会话之间的自动传信额度已用完，需由用户发消息后才会重置。',
   cliSendRefused: (reason: string): string => `未发送（${reason}）。`,
   cliSendUncertain: (id: string): string => `无法确认消息是否已送达；看板可能已经保存。请使用 --id ${id} 重试，避免重复发送。`,
+  cliSendForgotten: '未发送：看板的消息文件坏过，查不到这个 id 的消息之前送到了没有。请先到那个对话看看；要再发一次，请去掉 --id。',
   cliSendSent: (target: string): string => `已排队发送给 ${target}。`,
   cliSendNoReplyLoop: '除非用户明确要求，请勿主动回传消息给发送端。',
   messagesDeliveryBoard: 'Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.',
@@ -1002,6 +1003,7 @@ export const ZH_CN: Strings = {
   serveStoreHeld: (pid: number, isBoard: boolean): string => isBoard
     ? `Agent Board 没有打开：一个 Agent Board 页面（进程 ${pid}）占着它的消息文件夹，看板无法确认它已停止服务。请结束进程 ${pid}，再打开看板。`
     : `Agent Board 没有打开：进程 ${pid} 占着它的消息文件夹，它不是这个看板能停止的 Agent Board 页面。请结束进程 ${pid}，再打开看板。`,
+  serveMessagesLost: '看板的消息文件坏了，可能是电脑在保存时死机，看板已换上新的文件。还没送到 AI 的回答可能丢失。AI 没有反应的话，请先到那个对话看看，没收到再回答一次。',
   serveStoreFailed: (code: string, folder: string) => code === 'MESSAGE_STORE_IN_USE'
     ? `看板无法打开消息文件夹（${code}）：${folder}。请先停止所有看板 server，一并检查 server.lock、server.owner 与 .message-claim-*.json。确认没有 hub 运行后，仅移除已核实过期的持有者数据。请保留 messages.json 与不确定是否送达的记录，不要重发这些消息。`
     : code === 'MESSAGE_STORE_CLOSED'

@@ -452,6 +452,24 @@ delivery evidence; do not resend uncertain messages. Permission errors ask you
 to check that the folder belongs to your account and other accounts cannot open it. Other
 store errors suggest moving a possibly damaged `messages.json` out before retrying.
 
+A computer that stops in the middle of a save can leave `messages.json` full of zeros, empty or cut
+short. The next start of the page moves such a file to `messages.json.torn-<time>-<PID>`, goes on
+with a new one, and says on the page for a day that an answer may be lost: look in the AI's session
+before you answer again. For seven days after that start a send that names an id the new file does
+not know is refused (`--send … --id` says why, `board_send` answers `MESSAGE_HISTORY_LOST`), since
+that message may have arrived; without the id it is a new message and goes. The first start after
+those seven days removes the copy, where the system lets it. Other programs are not stopped this
+way: when an older version of these commands (`npx` runs the board program that is installed, which
+can be an older one) or a program made with the adapter API below repeats a send by its id, it goes
+in again, as it does with a whole file a day after the message ended. The page and the terminal
+board keep the id of a waiting answer in memory only. A hard stop of the computer that runs the
+board ends the terminal board and the page's session, also when the page stays open in a browser on
+another computer, so neither repeats that send. A pause of the messages between AIs stays on: an
+empty file, `peer-messages.paused`, stands for it from the first start of this version on. A hook
+that runs while no page is open leaves the file alone and reports `INVALID_MESSAGE_STORE`. A file
+that is whole JSON but breaks a rule of the store stays where it is and the page does not open: a
+newer version may have written it.
+
 Keep the store private and local. Do not use a shared drive or publish it. Any local
 program that can read the address file or `server.owner`, which holds the same bearer URL,
 can send with it; the board cannot identify the person pressing Send. Such a program can

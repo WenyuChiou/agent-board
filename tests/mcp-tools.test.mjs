@@ -2,9 +2,9 @@ import { codexHomes } from './helpers/codex-env.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { registerHooks } from 'node:module'
+import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
@@ -361,6 +361,83 @@ test('peer board_send enforces same-workspace folderDigest, hop limit 2, pairwis
     store = createMessaging(join(root, 'messages'))
     assert.equal(JSON.parse(readFileSync(join(root, 'messages', 'messages.json'))).pausePeerMessages, false)
   } finally {
+    store?.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('board_send with an id that a damaged message file took along is refused for as long as the file is kept (#2771)', async () => {
+  const root = temp()
+  let page
+  try {
+    prepare(root)
+    const messages = join(root, 'messages'), now = Date.now(), server = createMcpServer(options(root))
+    const send = async id => (await call(server, 'board_send', { agent: 'cursor', session: 'beta', text: 'hello', ...(id === undefined ? {} : { id }) }, now)).data
+    const isRefused = async id => (await send(id)).code === 'MESSAGE_HISTORY_LOST'
+    const torn = age => join(messages, `messages.json.torn-${now - age}-4242`)
+    writeFileSync(torn(60_000), '')
+    assert.equal((await send('AB-RETRY-1')).code, 'BOARD_NOT_RUNNING')
+    page = await hub(root)
+    page.store.act('mcp-enroll', { agent: 'cursor', session: 'beta', surface: 'mcp', owner: '123:start', folderDigest: cwdDigest(root), until: now + 60_000 }, now)
+    assert.equal(await isRefused('AB-RETRY-1'), true)
+    assert.equal((await send()).code, undefined)
+    page.store.act('peer-send', { id: 'AB-KNOWN-1', agent: 'cursor', session: 'beta', from: 'unverified', folderDigest: cwdDigest(root), text: 'hello' }, now)
+    assert.equal(await isRefused('AB-KNOWN-1'), false)
+    assert.equal(await isRefused('AB-RETRY-1'), true)
+    rmSync(torn(60_000))
+    writeFileSync(torn(8 * 86_400_000), '')
+    assert.equal(await isRefused('AB-RETRY-1'), false)
+  } finally {
+    await page?.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('board_send with an id is refused also when the board puts the damaged message file aside while the call is on its way (#2771)', async t => {
+  const root = temp(), messages = join(root, 'messages'), sent = []
+  let store
+  const page = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    sent.push(JSON.parse(raw).id)
+    try { res.end(JSON.stringify(store.act(req.url.split('/').at(-1), JSON.parse(raw), Date.now()))) } catch (error) {
+      res.writeHead(409)
+      res.end(JSON.stringify({ error: error.message }))
+    }
+  })
+  try {
+    prepare(root)
+    writeFileSync(join(messages, 'messages.json'), Buffer.alloc(400))
+    await new Promise(done => page.listen(0, '127.0.0.1', done))
+    const now = Date.now(), address = `http://127.0.0.1:${page.address().port}/?t=synthetic`
+    const start = () => {
+      store = createMessaging(messages)
+      store.act('mcp-enroll', { agent: 'cursor', session: 'beta', surface: 'mcp', owner: '123:start', folderDigest: cwdDigest(root), until: now + 60_000 }, now)
+      store.recordOwner(page.address().port, address)
+    }
+    const server = createMcpServer(options(root, { env: {} }))
+    const send = async () => (await call(server, 'board_send', { agent: 'cursor', session: 'beta', text: 'hello', id: 'AB-RETRY-1' }, now)).data.code
+    // The board starts in the moment after a call has looked at the folder's names.
+    const list = fs.readdirSync
+    t.mock.method(fs, 'readdirSync', (...args) => {
+      const names = list(...args)
+      if (store === undefined && args[0] === messages) {
+        fs.readdirSync = list
+        syncBuiltinESMExports()
+        start()
+      }
+      return names
+    })
+    syncBuiltinESMExports()
+    const first = await send()
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    if (store === undefined) start()
+    assert.deepEqual([first, await send(), sent], ['BOARD_NOT_RUNNING', 'MESSAGE_HISTORY_LOST', []])
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    await new Promise(done => page.close(done))
     store?.close()
     rmSync(root, { recursive: true, force: true })
   }

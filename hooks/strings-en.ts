@@ -32,6 +32,7 @@ export const EN: Strings = {
   cliSendBudget: 'Not sent: message budget between these two sessions is exhausted until the person sends a message.',
   cliSendRefused: (reason: string): string => `Not sent (${reason}).`,
   cliSendUncertain: (id: string): string => `Delivery could not be confirmed; the hub may have saved it. Retry with --id ${id} to check without sending twice.`,
+  cliSendForgotten: "Not sent: the board's message file was damaged, so it cannot tell whether the message with this id arrived before. Look in that session first. To send it again, leave out --id.",
   cliSendSent: (target: string): string => `Sent to ${target}.`,
   cliSendNoReplyLoop: 'Do not message the sender back unless the person explicitly asked.',
   messagesDeliveryBoard: 'Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.',
@@ -1010,6 +1011,7 @@ export const EN: Strings = {
   serveStoreHeld: (pid: number, isBoard: boolean): string => isBoard
     ? `Agent Board did not open: an Agent Board page (process ${pid}) holds its message folder, and the board could not confirm that it has stopped serving. End process ${pid}, then open the board again.`
     : `Agent Board did not open: process ${pid} holds its message folder and is not an Agent Board page this board can stop. End process ${pid}, then open the board again.`,
+  serveMessagesLost: "The board's message file was damaged, probably when the computer stopped, so the board started a new one. An answer that had not reached its AI yet may be lost. If an AI does not react, look in its session first, and answer again only if it did not get your answer.",
   serveStoreFailed: (code: string, folder: string) => code === 'MESSAGE_STORE_IN_USE'
     ? `The board could not open its message folder (${code}): ${folder}. Stop all board servers and check server.lock, server.owner and .message-claim-*.json together. Remove only ownership metadata verified to be stale, after confirming no hub is running. Keep messages.json and uncertain delivery evidence; do not resend uncertain messages.`
     : code === 'MESSAGE_STORE_CLOSED'
