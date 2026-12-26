@@ -3040,6 +3040,45 @@ test('a summary that starts only after the end of a session with nothing open is
   expect(blockOf(world)).toContain('- [ ] Write the tests')
 })
 
+test('a last summary is on the board also when the one before it came after the end of the session (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  expect(await soon(endTurn($, 't3', 'Wrote them.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  answer()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Wrote the docs\nNEXT: Write the tests' : undefined
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  for (const line of ['- [x] Opened the browser', '- [x] Wrote the docs', '- [ ] Write the tests']) expect(blockOf(world)).toContain(line)
+})
+
+test('a last turn that nothing sums up after the end of its session leaves the open steps as they are (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  world.hang = () => true
+  expect(await soon(endTurn($, 't3', 'Wrote them.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  await letGo()
+  await clock.advance(60_000)
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
 test('a summary from before the end of a session does not end it once it goes on (#2838)', async ($, on) => {
   const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
   let answer!: () => void
