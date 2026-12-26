@@ -633,6 +633,89 @@ test('a press on the terminal board puts a zero-filled board back (#2771)', () =
   assert.equal(existsSync(note), true)
 }))
 
+const noticesOf = act => JSON.parse(act(['--json'])).notices
+const minuteOf = ms => { const at = new Date(ms), two = value => String(value).padStart(2, '0'); return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}` }
+test('a board that came back from its copy says so, and from when it is, while it is damaged and for a day after (#2771)', () => lostFixture(({ copy, note, act, report, zero, age }) => {
+  report('synthetic-one', 'First task')
+  assert.deepEqual(noticesOf(act), [])
+  age(3)
+  const line = `The board file was damaged, probably when the computer stopped. The board is back as it was at ${minuteOf(statSync(copy).mtimeMs)}. An AI's newer changes return with its next report; check the tasks you keep by hand.`
+  zero()
+  assert.deepEqual(noticesOf(act), [line])
+  assert.ok(act(['--print']).replace(/\s+/g, ' ').includes(line))
+  report('synthetic-one', 'First task', 'Second step')
+  assert.deepEqual(noticesOf(act), [line])
+  const said = JSON.parse(readFileSync(note, 'utf8'))
+  const saidAt = hours => writeFileSync(note, JSON.stringify({ ...said, at: new Date(Date.now() - hours * 3_600_000).toISOString() }))
+  saidAt(23)
+  assert.deepEqual(noticesOf(act), [line])
+  saidAt(25)
+  assert.deepEqual(noticesOf(act), [])
+  for (const text of ['', '{"version":1,', '[]', JSON.stringify({ ...said, copyAt: 'yesterday' }), JSON.stringify({ ...said, version: 2 })]) {
+    writeFileSync(note, text)
+    assert.deepEqual(noticesOf(act), [], text)
+  }
+}))
+
+test('the line about a damaged board stands above the tasks, where a full terminal does not cut it off (#2771)', () => lostFixture(({ paths, act, report, zero }) => {
+  const tasks = Array.from({ length: 12 }, (_, n) => `## project-${n}\n\n### Task ${n}\n- [?] Which way for ${n}?\n- [~] Step ${n}\n`)
+  writeFileSync(paths.board, tasks.join('\n'))
+  report('synthetic-one', 'First task')
+  zero()
+  const printed = act(['--print'])
+  const said = printed.indexOf('The board file was damaged'), task = printed.indexOf('project-0')
+  assert.ok(said > 0 && task > said, printed)
+  // Cut into rows of the terminal's width, so a board that fills the screen loses no row of it to a long line.
+  const rows = printed.slice(said, task).split('\n')
+  assert.ok(rows.every(row => row.length <= 80) && rows.length > 2, printed)
+  assert.match(JSON.parse(act(['--json'])).notices[0], /^The board file was damaged/)
+}))
+
+test('a failure that a person can act on keeps its place on the terminal board, before the line about a damaged board (#2771)', () => lostFixture(({ paths, act, report, board, zero }) => {
+  report('synthetic-one', 'First task')
+  zero()
+  report('synthetic-one', 'Second task')
+  const said = 'The board file was damaged', cut = 'progress.md', printed = () => act(['--print']).replace(/\s+/g, ' ')
+  assert.equal(noticesOf(act).length, 1)
+  assert.ok(printed().includes(said))
+  const whole = board()
+  writeFileSync(paths.board, `${whole}\n<!-- auto session=`)
+  const both = noticesOf(act)
+  assert.equal(both.length, 2)
+  assert.ok(both[0].includes(cut) && both[1].startsWith(said), JSON.stringify(both))
+  // A terminal has few rows, so there the failure is shown as it always was, and the explanation once it is gone.
+  assert.ok(printed().includes(both[0]) && !printed().includes(said), printed())
+  writeFileSync(paths.board, whole)
+  assert.ok(printed().includes(said))
+}))
+
+test('a zero-filled board without a copy says that its tasks are gone (#2771)', () => lostFixture(({ act, report, zero }) => {
+  const line = "The board file was damaged, probably when the computer stopped, and there was no copy, so its tasks are gone. An AI's task returns with its next report; write the tasks you keep by hand again."
+  zero()
+  assert.deepEqual(noticesOf(act), [line])
+  report('synthetic-one', 'Only task')
+  assert.deepEqual(noticesOf(act), [line])
+}))
+
+test('a board with text left beside the zeros says where its copy is until the zeros are gone (#2771)', () => lostFixture(({ paths, copy, note, act, report, board, zero, age }) => {
+  report('synthetic-one', 'First task')
+  age(3)
+  const line = `Part of progress.md was damaged, probably when the computer stopped, and some tasks may be missing. A copy from ${minuteOf(statSync(copy).mtimeMs)} is in progress.md.last-good: take what you need from there.`
+  zero(HAND)
+  assert.deepEqual(noticesOf(act), [line])
+  age(60)
+  const saidAt = minuteOf(statSync(copy).mtimeMs)
+  report('synthetic-two', 'Second task')
+  assert.ok(board().includes('\0'))
+  assert.deepEqual(noticesOf(act), [line.replace(/A copy from \S+ \S+/, `A copy from ${saidAt}`)])
+  assert.equal(existsSync(note), false)
+  writeFileSync(paths.board, board().replaceAll('\0', ''))
+  assert.deepEqual(noticesOf(act), [])
+  // Fewer zeros than a disk loses at once are a program's own mistake, which doctor names.
+  writeFileSync(paths.board, `${board()}\0`)
+  assert.deepEqual(noticesOf(act), [])
+}))
+
 // The page server makes its copies beside its other work, and a press in a terminal copies from a program of its own.
 test('a copy that waited for the disk does not take the place of a newer one from another program (#2771)', async () => {
   const resolver = registerHooks({ resolve(specifier, context, next) {

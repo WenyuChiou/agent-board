@@ -101,7 +101,7 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
-import { isZeros, keepCopy, keepCopyLater, mendedBoard, noteRestored, saveUnused } from './last-good'
+import { isZeros, keepCopy, keepCopyLater, lostLines, mendedBoard, noteRestored, saveUnused } from './last-good'
 import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
@@ -1154,6 +1154,7 @@ const readBoardView = (source: string, now: number) => {
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
   if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
+  const told = lostLines(path, read, lostRead, now, s)
   const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some(one => one.isMore))] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
@@ -1165,7 +1166,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(isUnsaved ? { isUnsaved: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(isUnsaved ? { isUnsaved: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(told.length === 0 ? {} : { told: told.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {

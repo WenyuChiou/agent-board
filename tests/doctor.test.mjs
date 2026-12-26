@@ -1666,6 +1666,25 @@ test('--fix reports a torn progress.md and leaves it unchanged', t => {
   }
 })
 
+test('a progress.md that a computer crash filled with zeros is told apart from one with a stray zero, and doctor says how it comes back (#2771)', t => {
+  const f = fixture(t)
+  writeFileSync(f.progress, '\0'.repeat(4096))
+  const before = snapshot(f.home)
+  const checks = readChecks(f.doctor('--json'), 1)
+  assert.ok(checks.some(check => check.code === 'BOARD_LOST' && check.file.endsWith('progress.md')))
+  assert.equal(checks.some(check => check.code === 'NUL_BYTES'), false)
+  const said = f.doctor()
+  assert.equal(said.status, 1, said.stderr)
+  assert.match(said.stdout, /progress\.md was damaged, probably when the computer stopped/)
+  assert.match(said.stdout, /tick a step or archive a task on the board \(npx @wenyuchiou\/agent-board\), or wait until an AI writes its task there: any of these repairs the file/)
+  const fixed = f.doctor('--fix')
+  assert.match(fixed.stdout, /Not repaired here — BOARD_LOST <board>\/progress\.md/)
+  assert.deepEqual(snapshot(f.home), before)
+  // With text left beside the zeros nothing puts the file back, so the person is asked to.
+  writeFileSync(f.progress, `${'\0'.repeat(4096)}# Projects\n`)
+  assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.code === 'NUL_BYTES'))
+})
+
 test('--fix leaves a torn ledger unchanged and names it', t => {
   const f = fixture(t)
   writeFileSync(join(f.data, 'progress-questions.json'), '{"version":1,')

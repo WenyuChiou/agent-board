@@ -25,7 +25,7 @@ Keys are English camelCase; values use the board's selected language. Every stri
 | `stopped` | The page's stopped and idle rows, excluding tasks already on Done. |
 | `doneRecently` | Finished tasks on the page's Done shelf, newest first. |
 | `doneToday` | Today's journal report lines as strings, in the report's own wording, with redaction. |
-| `notices` | The page model's warning and details lines, when present, with redaction. |
+| `notices` | The page model's lines about the board itself (a failure, a damaged file, details), when present, with redaction. |
 | `finished` | Optional array of finished tasks over the requested window when `--days N` is passed; omitted otherwise. |
 
 ## Counts

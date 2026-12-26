@@ -1041,6 +1041,7 @@ test('serve: with no page open, the board on disk at the start is read after the
   let refusal = null
   const board = await startBoard({ keepMs: 50, keepSettleMs: 400, shape: view => {
     if (refusal === 'throw') throw new Error('synthetic read failure')
+    if (refusal === 'told') return { ...view, told: 'synthetic damage' }
     return refusal === 'warning' ? { ...view, warning: 'synthetic journal failure' } : view
   } })
   try {
@@ -1062,6 +1063,13 @@ test('serve: with no page open, the board on disk at the start is read after the
       await pause(900)
       assert.equal(board.reads, settled, `after a good read the ${kind} retries stop`)
     }
+    // A line that only says what happened to the file asks for no other read (#2771).
+    refusal = 'told'
+    board.replace('Finished synthetic task (told)')
+    await pause(1300)
+    const told = board.reads
+    await pause(900)
+    assert.equal(board.reads, told, 'a board that says it was damaged is not read again and again')
   } finally { await board.close() }
 })
 

@@ -456,6 +456,7 @@ export const worktreeRepoName = (dir: string, gitFile: string, commonDir: string
 
 export type ServeModel = {
   warning?: string
+  told?: string
   isSharedLockBlocked?: true
   canRepairSharedLock?: true
   details?: string
@@ -956,6 +957,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const model: ServeModel = {
     counts: { ...view.overview, waiting: view.overview.waiting + remainingInbox(view, pending).filter(turn => turn.isQuestion).length },
     warning: view.warning,
+    ...(view.told === undefined ? {} : { told: view.told }),
     ...(view.isSharedLockBlocked ? { isSharedLockBlocked: true, ...(!isLan ? { canRepairSharedLock: true } : {}) } : {}),
     ...(view.details === undefined ? {} : { details: view.details }),
     ...(view.pruned === undefined ? {} : { pruned: view.pruned }),
@@ -5768,6 +5770,7 @@ const PAGE_SCRIPT = String.raw`
     var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
     if (lockBanner) parts.push(lockBanner);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
+    if (model.told) parts.push(el('p', 't-alert', String(model.told)));
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.cardList = null;
     var asked = approvalSection(latestApprovals);

@@ -1204,8 +1204,14 @@ test('an open page shows the tasks of a zero-filled board, and the next press pu
     assert.equal(readFileSync(copy, 'utf8'), whole)
     const lost = '\0'.repeat(Buffer.byteLength(whole)), note = board.path.replace(/\.md$/, '-restored.json')
     writeFileSync(board.path, lost)
+    const isTold = async () => {
+      const { told, warning } = servedModel(await board.call('GET', '/api/board'))
+      assert.equal(warning, undefined)
+      return told?.startsWith('The board file was damaged') === true && told.includes('The board is back as it was at')
+    }
     const shown = JSON.stringify((await board.call('GET', '/api/board')).json().model)
     for (const title of ['Fabrikam fellowship', 'Pick the cache', 'Fix the broken links']) assert.ok(shown.includes(title), title)
+    assert.ok(await isTold(), shown)
     assert.equal(readFileSync(board.path, 'utf8'), lost)
     assert.equal(existsSync(note), false)
     const next = servedModel(await board.call('GET', '/api/board')).finished.find(one => one.title === 'Fix the broken links')
@@ -1214,6 +1220,7 @@ test('an open page shows the tasks of a zero-filled board, and the next press pu
     const back = readFileSync(board.path, 'utf8')
     assert.ok(back.includes('- [x] Ask two referees') && back.includes('Pick the cache') && !back.includes('\0'), back)
     assert.equal(JSON.parse(readFileSync(note, 'utf8')).version, 1)
+    assert.ok(await isTold(), 'the page still says it after the board is back')
   } finally { await board.close() }
 })
 
@@ -17006,9 +17013,9 @@ test('the footer links to the project', async () => {
 
 test('offline notices and board warnings use the alert contrast colours', async () => {
   const html = await sourcePage()
-  const model = { ...redesignModel(), warning: 'Synthetic warning' }
+  const model = { ...redesignModel(), warning: 'Synthetic warning', told: 'Synthetic damage' }
   const dom = await pageDom(html, model)
-  assert.equal(descendants(dom.node('board')).find(node => node.textContent === model.warning).className, 't-alert')
+  assert.deepEqual(descendants(dom.node('board')).filter(node => [model.warning, model.told].includes(node.textContent)).map(node => [node.textContent, node.className]), [[model.warning, 't-alert'], [model.told, 't-alert']])
   const offline = html.match(/#offline:not\(:empty\)\{([^}]+)\}/)[1]
   assert.ok(offline.includes('background:color-mix(in srgb,var(--alert) 9%,var(--ground))'))
   assert.ok(offline.includes('border-color:color-mix(in srgb,var(--alert) 35%,var(--line))'))
