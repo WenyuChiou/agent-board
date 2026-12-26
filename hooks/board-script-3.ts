@@ -2944,7 +2944,7 @@ export const LINES = [
 "      if (!isAsPlanned(file))",
 "        throw new Error(\"INSTALL_CHANGED\");",
 "    const served = typeof loaded.progress === \"string\" && loaded.progress !== \"\" ? loaded.progress : progress;",
-"    if (!await closePage(served)) {",
+"    if (!await closePage(served, root)) {",
 "      throw Object.assign(new Error(\"BOARD_PAGE_OPEN\"), { command: stopCommand(\"npx @wenyuchiou/agent-board\", root, served, quote) });",
 "    }",
 "  }",

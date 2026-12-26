@@ -746,7 +746,7 @@ const filesByFolder = (mode: string, agent: string): boolean => mode === '--code
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
 // What doctor and Settings read of an agent's own install. blocked: why setup would refuse, so nothing can be set up again from here.
 export type SetupInspection = { installed: boolean | null; blocked?: SetupRefusal; hermesTrust?: boolean | 'unknown'; codexTrust?: true | 'unknown' }
-export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }, closePage?: (progress: string) => Promise<boolean>): Promise<boolean> => {
+export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void; inspectSetup?: (result: SetupInspection) => void; connector?: ConnectTransaction['state'] }, closePage?: (progress: string, data: string) => Promise<boolean>): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
@@ -2877,7 +2877,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   if (plan.closesPage && closePage !== undefined) {
     for (const file of before.keys()) if (!isAsPlanned(file)) throw new Error('INSTALL_CHANGED')
     const served = typeof loaded.progress === 'string' && loaded.progress !== '' ? loaded.progress : progress
-    if (!await closePage(served)) {
+    if (!await closePage(served, root)) {
       throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: stopCommand('npx @wenyuchiou/agent-board', root, served, quote) })
     }
   }

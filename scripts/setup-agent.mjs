@@ -764,14 +764,19 @@ const main = () => {
     available = selected.filter((agent, i) => !plans[i].conflicts.length)
   }
   if (selected.length && !available.length) process.exitCode = 1
-  const results = plans.map((plan, i) => {
-    if (!isShowingApplied || plan.conflicts.length) return plan
+  const results = [...plans]
+  const applyPlan = i => {
+    const plan = plans[i]
+    if (!isShowingApplied || plan.conflicts.length) return
     // An unchanged install still rewrites its manifest; keep a second run read-only.
-    if (!plan.changes.length) return { ...plan, applied: true }
-    const applied = run(selected[i], true)
+    if (!plan.changes.length) { results[i] = { ...plan, applied: true }; return }
+    results[i] = run(selected[i], true)
     if (isProgressing) say(words('applyAgentDone', { host: names[selected[i]] }))
-    return applied
-  })
+  }
+  // The removal that closes the board's page goes first: a page that stays stops it, and then no other agent has lost a file.
+  const isFirst = i => plans[i].closesPage === true
+  const order = plans.map((_, i) => i)
+  for (const i of [...order.filter(isFirst), ...order.filter(i => !isFirst(i))]) applyPlan(i)
   if (isJson && !isUpdate) {
     // Structured output carries the terms line too, whenever a plan writes the sidecar's files.
     process.stdout.write(`${JSON.stringify({ targets: selected, plans: results, applied: apply && available.length > 0, ...(!isRemove && hasSidecar(results) ? { sidecarNotice: words('sidecarTerms') } : {}) }, null, 2)}\n`)

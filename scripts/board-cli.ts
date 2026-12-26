@@ -4012,13 +4012,23 @@ const openPageSurface = async (): Promise<void> => {
 // 'stays': a page that says no (409 while it sends a reply) or takes the request and says nothing. 'none': no page of ours
 // there, as `stays` judges it: a number a restarted computer gave to another program holds nothing back.
 // The wait is longer than the two seconds some Windows computers take to refuse a closed port, which would read as silence.
-const askPageToClose = async (progress: string): Promise<{ state: 'none' | 'stays' } | { state: 'agreed'; pid: number; forget: () => void }> => {
+// `data`: the folder a removal clears. Only a page that says it runs this board from that folder is asked: another program can
+// have the port after a restart, and a second installation can serve the same progress file from a folder of its own. A page
+// of 0.25.1 or older does not name its folder; it counts as this one. A page that takes the question and says nothing stays.
+const askPageToClose = async (progress: string, data?: string): Promise<{ state: 'none' | 'stays' } | { state: 'agreed'; pid: number; forget: () => void }> => {
   try {
     const file = join(runtimeAddressFolder(), addressFileName(board(progress)))
     const found = lstatSync(file)
     if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return { state: 'none' }
     const running = readRunning(file, progress)
     if (running === null || !isRunning(running.pid)) return { state: 'none' }
+    if (data !== undefined) {
+      const folder = (name: string): string => { try { return nodeFs.realpathSync.native(name) } catch { return board(name) } }
+      const page = await ping(running, 5000)
+      if (page === 'silent') return { state: 'stays' }
+      if (page === null || typeof page.path !== 'string' || board(page.path) !== board(progress)) return { state: 'none' }
+      if (typeof page.dataDirectory === 'string' && folder(page.dataDirectory) !== folder(data)) return { state: 'none' }
+    }
     try {
       const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(5000) })
       if (!answer.ok) return { state: answer.status === 409 ? 'stays' : 'none' }
@@ -4033,8 +4043,8 @@ const askPageToClose = async (progress: string): Promise<{ state: 'none' | 'stay
 // can stop it afterwards. The page answers before it closes, so it counts as closed once its process has ended; an ended one
 // that no parent has reaped (a container whose first process reaps nothing) still takes signal 0, and Linux names its state.
 // Its record stays until then, so the stop command still finds a page that agreed and did not end.
-const closeRemovedPage = async (progress: string): Promise<boolean> => {
-  const asked = await askPageToClose(progress)
+const closeRemovedPage = async (progress: string, data: string): Promise<boolean> => {
+  const asked = await askPageToClose(progress, data)
   if (asked.state !== 'agreed') return asked.state === 'none'
   const hasEnded = (): boolean => {
     if (!isRunning(asked.pid)) return true

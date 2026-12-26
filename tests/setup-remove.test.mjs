@@ -698,20 +698,25 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   let startedStandIns = 0
   // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
-  // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
+  // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`, but not the question
+  // which board it is (a GET of /api/ping with its token): it answers that with `path` and, unless empty, the data folder
+  // `data`. `isOther`: another program, which answers 200 to everything and knows no board.
   // `name`: the process name the board runs under (Linux), set in /proc/self/comm before it is ready (Node 24 names its main
   // thread MainThread whatever the program's name). `exits`: whether a 200 ends it.
   // `watch`: the board ends 700 ms after its 200 and logs how many of these files are there then. A `status` of 0 never answers.
   // `slowMs`: how long a request without this board's token waits for its 403.
-  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true, watch = [], slowMs = 0 } = {}) => {
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true, watch = [], slowMs = 0, data = '', isOther = false } = {}) => {
     const script = join(home, `stand-in-board-${startedStandIns += 1}.cjs`), log = script.replace(/\.cjs$/, '.log')
     writeFileSync(script, [
       "const http = require('node:http'), fs = require('node:fs')",
-      "const [file, path, status, log, exits, name, watched, slowMs] = process.argv.slice(2), watch = JSON.parse(watched)",
+      "const [file, path, status, log, exits, name, watched, slowMs, data, isOther] = process.argv.slice(2), watch = JSON.parse(watched)",
       "const end = () => { if (watch.length) fs.appendFileSync(log, 'ended with ' + watch.filter(one => fs.existsSync(one)).length + ' files\\n'); process.exit(0) }",
       "if (name) fs.writeFileSync('/proc/self/comm', name)",
       "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
+      "  const isKnown = req.headers['x-board-token'] === 'stand-in' && isOther !== 'yes'",
+      "  if (isKnown && req.method === 'GET' && req.url === '/api/ping') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ path, ...(data ? { dataDirectory: data } : {}) })); return }",
       "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
+      "  if (isOther === 'yes') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return }",
       "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { setTimeout(() => { res.writeHead(403); res.end('{}') }, Number(slowMs)); return }",
       "  try { JSON.parse(body) } catch { res.writeHead(400); res.end('{}'); return }",
       "  if (status === '0') return",
@@ -723,7 +728,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // first process reaps nothing does.
     const quote = word => `'${word.replaceAll("'", "'\\''")}'`
     const node = process.execPath
-    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name, JSON.stringify(watch), String(slowMs)]
+    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name, JSON.stringify(watch), String(slowMs), data, isOther ? 'yes' : 'no']
     const child = isUnreaped
       ? spawn('/bin/sh', ['-c', `${[node, ...args].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
       : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
@@ -1117,7 +1122,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       await writeRecord(recordOf(home), readFileSync(recordOf(home), 'utf8').replace('?t=stand-in', '?t=old-board'))
       const result = await applyRemove(home)
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      assert.deepEqual(other.requests(), ['POST /api/close'], 'it was asked once')
+      assert.deepEqual(other.requests(), ['GET /api/ping'], 'it was asked once which board it is, and not to close')
       assert.equal(other.child.exitCode, null, 'and still runs')
       isGone(home)
     } finally { other.stop() }
@@ -1215,7 +1220,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
         const asked = board.requests().length
         await runNode(launcher, words, { cwd: home, env })
         assert.ok(board.requests().length > asked, `the named command reaches this page: ${said[1]}`)
-        // The stand-in answers only a close, so stop takes its record for an old one and removes it.
+        // A stop that takes the record for an old one removes it.
         await writeRecord(record, address)
       }
       await reaches(await runNode(installer, [...place, '--remove', '--apply'], { cwd: home, env }), /`npx @wenyuchiou\/agent-board (stop --data-dir .+?)`/)
@@ -1275,6 +1280,68 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const second = await applyRemove(home)
     assert.equal(second.status, 0, second.stderr + second.stdout)
     assert.deepEqual(board.requests(), ['POST /api/close'], 'the second run finds no page to ask')
+    isGone(home)
+  }))
+
+  // After a restart the recorded number and port can both belong to another program, and one that says yes to everything
+  // must not hold the removal back until that program ends.
+  test('remove --apply removes the files when another program at the recorded port says yes to every request', () => removeHome('setup-remove-page-yes-', async ({ home }) => {
+    const other = await pageStandIn(home, { isOther: true })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(other.requests(), ['GET /api/ping'], 'it is not asked to close')
+      assert.equal(other.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { other.stop() }
+  }))
+
+  // Two installations, each in a data folder of its own, can keep one progress file, and the page belongs to the one that serves it.
+  test('remove --apply leaves the page of another installation of the same progress file running', () => removeHome('setup-remove-page-two-', async ({ home }) => {
+    const theirs = join(home, 'second board')
+    mkdirSync(theirs)
+    const board = await pageStandIn(home, { data: theirs })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), [], 'their page is not asked to close')
+      assert.equal(board.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply closes the page that names the data folder in another spelling', () => removeHome('setup-remove-page-spelling-', async ({ home }) => {
+    const folder = join(home, '.agent-board')
+    const board = await pageStandIn(home, { data: process.platform === 'win32' ? folder.toUpperCase() : `${home}/./.agent-board/` })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  // The plugin's connector can leave only the sidecar's files to setup, and their removal closes no page.
+  test('a remove that the page refuses keeps the files of every agent it names', () => removeHome('setup-remove-page-order-', async ({ home }) => {
+    const folder = join(home, '.gemini', 'config', 'sidecars', 'agent-board')
+    mkdirSync(folder, { recursive: true })
+    const files = ['sidecar.json', 'sidecar.mjs'].map(name => join(folder, name))
+    for (const file of files) writeFileSync(file, `// ${file}\n`)
+    const record = join(home, '.agent-board', 'install-antigravity-sidecar.json')
+    writeFileSync(record, `${JSON.stringify({ files: Object.fromEntries(files.map(file => [file, createHash('sha256').update(readFileSync(file)).digest('hex')])), progress: join(home, '.agent-board', 'progress.md') }, null, 2)}\n`)
+    const board = await pageStandIn(home, { status: 409 })
+    const ended = new Promise(done => board.child.once('exit', done))
+    try {
+      const refused = await applyRemove(home, ['--agent', 'antigravity,codex,cursor'])
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+      assert.match(refused.stderr + refused.stdout, PAGE_STAYS)
+      for (const file of [...files, record, ...setupFiles(home)]) assert.ok(existsSync(file), `${file} stays`)
+    } finally { board.stop() }
+    await ended
+    const result = await applyRemove(home, ['--agent', 'antigravity,codex,cursor', '--json'])
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.deepEqual(JSON.parse(result.stdout).plans.map(plan => [plan.agent, plan.applied]), [['antigravity', true], ['codex', true], ['cursor', true]], 'the result keeps the order that was asked for')
+    for (const file of [...files, record]) assert.ok(!existsSync(file), `${file} is removed`)
     isGone(home)
   }))
 
