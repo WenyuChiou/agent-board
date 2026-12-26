@@ -2879,9 +2879,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const served = typeof loaded.progress === 'string' && loaded.progress !== '' ? loaded.progress : progress
     if (!await closePage(served)) {
       const named = process.env.CLAUDE_PROGRESS_FILE
+      // The launcher finds a board in a data folder of the person's own only by --data-dir, and then reads no CLAUDE_PROGRESS_FILE.
+      const isOwnFolder = root !== join(homedir(), '.agent-board')
+      const isOther = isOwnFolder ? resolve(served) !== join(root, 'progress.md') : named !== undefined && named !== '' && resolve(named) !== resolve(served)
       // quote refuses a path that a shell could read as something else; the command is then named without it.
-      const isOther = named !== undefined && named !== '' && resolve(named) !== resolve(served) && !/["`$%\r\n]/.test(served)
-      throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: `npx @wenyuchiou/agent-board stop${isOther ? ` --progress-file ${quote(served)}` : ''}` })
+      const option = (name: string, value: string): string => /["`$%\r\n]/.test(value) ? '' : ` ${name} ${quote(value)}`
+      throw Object.assign(new Error('BOARD_PAGE_OPEN'), { command: `npx @wenyuchiou/agent-board stop${isOwnFolder ? option('--data-dir', root) : ''}${isOther ? option('--progress-file', served) : ''}` })
     }
   }
   withInstallLock(home, () => {

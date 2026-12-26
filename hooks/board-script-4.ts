@@ -11619,7 +11619,7 @@ export const LINES = [
 "    if (running === null || !isRunning(running.pid))",
 "      return { state: \"none\" };",
 "    try {",
-"      const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: \"POST\", headers: { \"x-board-token\": tokenOf(running.url), \"content-type\": \"application/json\" }, body: \"{}\", redirect: \"error\", signal: AbortSignal.timeout(1500) });",
+"      const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: \"POST\", headers: { \"x-board-token\": tokenOf(running.url), \"content-type\": \"application/json\" }, body: \"{}\", redirect: \"error\", signal: AbortSignal.timeout(5000) });",
 "      if (!answer.ok)",
 "        return { state: answer.status === 409 ? \"stays\" : \"none\" };",
 "      return { state: \"agreed\", pid: running.pid, forget: () => unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid) };",

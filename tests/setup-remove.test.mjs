@@ -1155,6 +1155,57 @@ describe('setup --remove', { concurrency: 4 }, () => {
     } finally { board.stop() }
   }))
 
+  test('remove --apply removes nothing when the board page agrees to close and does not end', () => removeHome('setup-remove-page-lingers-', async ({ home }) => {
+    const board = await pageStandIn(home, { exits: false })
+    try {
+      const read = keptTree(home)
+      const before = read()
+      const result = await applyRemove(home)
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.match(result.stderr + result.stdout, PAGE_STAYS)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.deepEqual(read(), before, 'every file stays')
+      assert.ok(existsSync(recordOf(home)), 'the address record stays, so stop still finds the page')
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply counts a page that ended but is not yet reaped as closed', { skip: process.platform !== 'linux' && 'reads Linux process states' }, () => removeHome('setup-remove-page-zombie-', async ({ home }) => {
+    const board = await pageStandIn(home, { isUnreaped: true })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  test('the stop command of a refused remove finds the page of a board in a data folder of its own', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-page-folder-'))
+    const data = join(home, 'my boards', 'data')
+    const progress = join(data, 'progress.md')
+    const env = makeEnv(home)
+    let board = null
+    try {
+      const place = ['--home', home, '--lang', 'en', '--data-dir', data]
+      const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env })
+      assert.equal(install.status, 0, install.stderr + install.stdout)
+      mkdirSync(dirname(recordOf(home, progress)), { recursive: true })
+      board = await pageStandIn(home, { file: recordOf(home, progress), path: progress, status: 409 })
+      const refused = await runNode(installer, [...place, '--remove', '--apply'], { cwd: home, env })
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+      const said = (refused.stderr + refused.stdout).match(/`npx @wenyuchiou\/agent-board (stop --data-dir .+?)`/)
+      assert.ok(said, refused.stderr + refused.stdout)
+      // The words as a shell reads them, run through the package's own launcher.
+      const words = [...said[1].matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(one => one[1] ?? one[2] ?? one[3])
+      const asked = board.requests().length
+      await runNode(launcher, words, { cwd: home, env })
+      assert.ok(board.requests().length > asked, `the named command reaches this page: ${said[1]}`)
+    } finally {
+      board?.stop()
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
   test('remove --apply of one agent leaves the page running while another agent keeps the script', () => removeHome('setup-remove-page-one-', async ({ home }) => {
     const board = await pageStandIn(home)
     try {

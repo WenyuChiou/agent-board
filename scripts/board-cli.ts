@@ -4011,6 +4011,7 @@ const openPageSurface = async (): Promise<void> => {
 // left it, as letGo does.
 // 'stays': a page that says no (409 while it sends a reply) or takes the request and says nothing. 'none': no page of ours
 // there, as `stays` judges it: a number a restarted computer gave to another program holds nothing back.
+// The wait is longer than the two seconds some Windows computers take to refuse a closed port, which would read as silence.
 const askPageToClose = async (progress: string): Promise<{ state: 'none' | 'stays' } | { state: 'agreed'; pid: number; forget: () => void }> => {
   try {
     const file = join(runtimeAddressFolder(), addressFileName(board(progress)))
@@ -4019,7 +4020,7 @@ const askPageToClose = async (progress: string): Promise<{ state: 'none' | 'stay
     const running = readRunning(file, progress)
     if (running === null || !isRunning(running.pid)) return { state: 'none' }
     try {
-      const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
+      const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(5000) })
       if (!answer.ok) return { state: answer.status === 409 ? 'stays' : 'none' }
       return { state: 'agreed', pid: running.pid, forget: () => unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid) }
     } catch (error) {
