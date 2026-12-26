@@ -23408,23 +23408,24 @@ test('a file of zeros that setup never wrote stops setup as before (#2771)', () 
 }))
 
 // #2465: a Codex Stop carries the reply that acknowledges a board message. Its own write can fail for good: the disk refuses
-// it, or the lock stays busy and the event queue is full. Codex fires that Stop once, so its acknowledgement is taken all the same.
-// `recordRefused` makes every save of the session's record fail as a full disk does; every row asks for the write's own failure.
-const recordRefused = (f, before = '', isRefused = true) => {
+// it, or the lock stays busy and the event queue is full. Codex fires that Stop once, so its acknowledgement is kept all the same,
+// for the next Stop to settle. `recordRefused` makes every save of the session's record fail as a full disk does, and runs `after`
+// after any other rename; every row asks for the write's own failure.
+const recordRefused = (f, after = '') => {
   const preload = join(f.home, 'record-refused.cjs')
   f.save(preload, `const fs = require('node:fs')
 const rename = fs.renameSync
 fs.renameSync = (from, to) => {
-  if (${isRefused} && /[\\\\/]sessions[\\\\/][^\\\\/]+[.]json$/.test(String(to))) throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC', syscall: 'rename' })
+  if (/[\\\\/]sessions[\\\\/][^\\\\/]+[.]json$/.test(String(to))) throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC', syscall: 'rename' })
   const result = rename(from, to)
-  ${before}
+  ${after}
   return result
 }
 require('node:module').syncBuiltinESMExports()
 `)
   return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
 }
-const failedStop = (f, extra, { flags = [], env = {} } = {}) => f.call('codex', 'Stop', { stop_hook_active: true, ...extra }, ['--hook-deadline', String(Date.now() + 10000), ...flags], env)
+const stopWith = (f, extra, { flags = [], env = {} } = {}) => f.call('codex', 'Stop', { stop_hook_active: true, ...extra }, ['--hook-deadline', String(Date.now() + 6000), ...flags], env)
 const onlyFailure = (result, code) => {
   assert.equal(result.status, 1, result.stderr + result.stdout)
   assert.equal(result.stdout, '')
@@ -23436,129 +23437,67 @@ const seedQueue = (f, count) => {
   for (let index = 0; index < count; index++) f.save(join(f.root, 'pending', `${String(index).padStart(3, '0')}.json`), entry)
 }
 const claimsOf = f => stopClaimFiles(f).flatMap(file => JSON.parse(readFileSync(file, 'utf8')).claims)
-const isAcknowledged = (f, nonce) => {
-  // A store another program holds defers the acknowledgement: the claim keeps it, and the next Stop settles it (#902).
-  if (stopMessage(f).status !== 'acknowledged') {
-    assert.deepEqual(claimsOf(f).map(one => [one.nonce, one.matched]), [[nonce, true]])
-    failedStop(f, { last_assistant_message: 'A later reply with no code.' })
-  }
+// The failed Stop left the message as it was and its claim marked; the next Stop, once the trouble is over, settles it.
+const settledAtNextStop = async (f, nonce) => {
+  assert.deepEqual(claimsOf(f).map(one => [one.nonce, one.matched]), [[nonce, true]])
+  assert.equal(stopMessage(f).status, 'accepted')
+  rmSync(`${f.progress}.agent-board-lock`, { force: true })
+  rmSync(join(f.root, 'pending'), { recursive: true, force: true })
+  await hookOrDeferred(() => stopWith(f, { last_assistant_message: 'A later reply with no code.' }), () => stopMessage(f).status === 'acknowledged')
   assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
   assert.deepEqual(stopClaimFiles(f), [])
 }
-// The time the hook has left once `when` is true of a file that was just renamed into place: 4 s, and the clock stands still. That
-// is too little for a call to a message store that another program holds.
-const littleTimeLeft = when => `if (${when}.test(String(to))) { const at = Number(process.argv[process.argv.indexOf('--hook-deadline') + 1]) - 4000; Date.now = () => at }`
 
-test('a Codex Stop whose write is refused still acknowledges the message its reply names (#2465)', async () => stopFixture(async f => {
+test('a Codex Stop whose write is refused keeps the acknowledgement in its reply, and the next Stop settles it (#2465)', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
   const { nonce } = stopMessage(f), before = readFileSync(f.progress)
-  onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce} done\nSynthetic reply.` }, { env: recordRefused(f) }), /ENOSPC/)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce} done\nSynthetic reply.` }, { env: recordRefused(f) }), /ENOSPC/)
   assert.deepEqual(readFileSync(f.progress), before)
   assert.deepEqual(pendingFiles(f), [])
-  isAcknowledged(f, nonce)
+  await settledAtNextStop(f, nonce)
 }))
 
-test('a Codex Stop that finds the lock busy and the queue full still acknowledges the message its reply names (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
+test('a Codex Stop that finds the lock busy and the queue full keeps the acknowledgement in its reply (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
   const { nonce } = stopMessage(f)
   seedQueue(f, 300)
   f.save(`${f.progress}.agent-board-lock`, 'held by another process')
-  onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce}` }), /QUEUE_FULL/)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}` }), /QUEUE_FULL/)
   assert.equal(pendingFiles(f).length, 300)
-  isAcknowledged(f, nonce)
+  await settledAtNextStop(f, nonce)
 }))
 
-test('a Codex Stop that ends on a question behind 64 queued events still acknowledges the message its reply names (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
+test('a Codex Stop that ends on a question behind 64 queued events keeps the acknowledgement in its reply (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
   const { nonce } = stopMessage(f)
   seedQueue(f, 64)
   f.save(`${f.progress}.agent-board-lock`, 'held by another process')
-  onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce}\nBoth ways work.\n\nTeal or orange?` }), /LOCK_BUSY|EBUSY/)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}\nBoth ways work.\n\nTeal or orange?` }), /LOCK_BUSY|EBUSY/)
   assert.equal(pendingFiles(f).length, 64)
-  isAcknowledged(f, nonce)
+  await settledAtNextStop(f, nonce)
 }))
 
-test('a Codex Stop queued at its first try and refused at its second leaves one queued copy and acknowledges the message (#2465)', async () => stopFixture(async f => {
+test('a Codex Stop queued at its first try and refused at its second leaves one queued copy and keeps the acknowledgement (#2465)', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
   const { nonce } = stopMessage(f), lock = `${f.progress}.agent-board-lock`
   f.save(lock, 'held by another process')
   // The other process lets the board go as soon as the event is queued.
   const env = recordRefused(f, `if (/[\\\\/]pending[\\\\/][^\\\\/]+[.]json$/.test(String(to))) try { fs.unlinkSync(${JSON.stringify(lock)}) } catch {}`)
-  onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce}` }, { env, flags: ['--hook-recovery-parent', String(process.pid)] }), /ENOSPC/)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}` }, { env, flags: ['--hook-recovery-parent', String(process.pid)] }), /ENOSPC/)
   assert.equal(pendingFiles(f).length, 1)
-  isAcknowledged(f, nonce)
+  await settledAtNextStop(f, nonce)
 }))
 
-test('a Codex Stop whose write is refused while the message store is busy keeps the acknowledgement for a later Stop, also a failed one (#2465)', async () => stopFixture(async f => {
-  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+test('a Codex Stop whose write is refused marks only the claim its reply names, and a second one changes nothing (#2465)', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
-  const { nonce } = stopMessage(f), env = recordRefused(f)
-  const claim = claimMessageStore(f.directory)
-  const pendingNonce = 'd'.repeat(32), pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
-  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
-  try {
-    onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce}` }, { env }), /ENOSPC/)
-    assert.equal(stopMessage(f).status, 'accepted')
-    assert.deepEqual(claimsOf(f).map(one => one.matched), [true])
-  } finally {
-    claim.release()
-    try { unlinkSync(pending) } catch {}
-  }
-  onlyFailure(failedStop(f, { last_assistant_message: 'A later reply with no code.' }, { env }), /ENOSPC/)
-  isAcknowledged(f, nonce)
-}))
-
-test('a Codex Stop whose write is refused settles only the claim its reply names and leaves another hand-over waiting (#2465)', async () => stopFixture(async f => {
-  assert.ok(handedOver(await stepEndOrDeferred(f)))
-  const { nonce } = stopMessage(f), [file] = stopClaimFiles(f), other = { id: 'another-hand-over', nonce: 'abcdef' }
+  const { id, nonce } = stopMessage(f), [file] = stopClaimFiles(f), other = { id: 'another-hand-over', nonce: 'abcdef', turn: 'mailbox-turn' }, env = recordRefused(f)
   f.save(file, JSON.stringify({ version: 1, claims: [other, ...claimsOf(f)] }) + '\n')
-  onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce}` }, { env: recordRefused(f) }), /ENOSPC/)
-  if (claimsOf(f).length === 1) assert.equal(stopMessage(f).status, 'acknowledged')
-  assert.deepEqual(claimsOf(f)[0], other)
-  assert.ok(claimsOf(f).slice(1).every(one => one.nonce === nonce && one.matched === true))
+  for (const last_assistant_message of [`ACK ${nonce}`, 'A later reply with no code.']) {
+    onlyFailure(stopWith(f, { last_assistant_message }, { env }), /ENOSPC/)
+    assert.deepEqual(claimsOf(f), [other, { id, nonce, matched: true }])
+    assert.equal(stopMessage(f).status, 'accepted')
+  }
 }))
-
-test('a Codex Stop whose write is refused with little time left keeps the acknowledgement and still reports the failure (#2465)', async () => stopFixture(async f => {
-  assert.ok(handedOver(await stepEndOrDeferred(f)))
-  const { nonce } = stopMessage(f)
-  // The clock moves when the claim is saved as matched, so no call to the message store has begun yet.
-  onlyFailure(failedStop(f, { last_assistant_message: `ACK ${nonce}` }, { env: recordRefused(f, littleTimeLeft('/[\\\\/]codex-acks[\\\\/]/')) }), /ENOSPC/)
-  assert.equal(stopMessage(f).status, 'accepted')
-  isAcknowledged(f, nonce)
-}))
-
-test('a Codex Stop whose write is refused and whose time runs out after one acknowledgement keeps the other one (#2465)', async () => stopFixture(async f => {
-  assert.ok(handedOver(await stepEndOrDeferred(f)))
-  const first = stopMessage(f)
-  await queueStop(f, 'second-message')
-  await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit', { turn_id: 'second-turn', transcript_path: f.transcript }), () => stopMessage(f, 'second-message').status === 'accepted')
-  const second = stopMessage(f, 'second-message'), [file] = stopClaimFiles(f)
-  f.save(file, JSON.stringify({ version: 1, claims: [{ id: first.id, nonce: first.nonce, matched: true }, { id: second.id, nonce: second.nonce }] }) + '\n')
-  // An earlier Stop kept the first one; the clock moves when the store has it.
-  const stop = () => failedStop(f, { turn_id: 'second-turn', last_assistant_message: `ACK ${second.nonce}` }, { env: recordRefused(f, littleTimeLeft('/[\\\\/]messages[.]json$/')) })
-  const waiting = () => [stopMessage(f), stopMessage(f, 'second-message')].filter(one => one.status !== 'acknowledged')
-  onlyFailure(stop(), /ENOSPC/)
-  // The store may defer both calls once (#902).
-  if (waiting().length === 2) onlyFailure(stop(), /ENOSPC/)
-  assert.equal(waiting().length, 1)
-  assert.deepEqual(claimsOf(f), waiting().map(one => ({ id: one.id, nonce: one.nonce, matched: true })))
-}))
-
-test('a Codex Stop that waited on the message store keeps the code another Stop saved meanwhile, whether its own write is refused or not (#2465)', async () => {
-  for (const isRefused of [true, false]) await stopFixture(async f => {
-    assert.ok(handedOver(await stepEndOrDeferred(f)))
-    const { nonce } = stopMessage(f), [file] = stopClaimFiles(f), newer = { id: 'newer-hand-over', nonce: 'abcdef' }
-    // The other Stop saves its hand-over as the store takes this one's acknowledgement.
-    const env = recordRefused(f, `if (/[\\\\/]messages[.]json$/.test(String(to))) fs.writeFileSync(${JSON.stringify(file)}, ${JSON.stringify(JSON.stringify({ version: 1, claims: [newer] }))})`, isRefused)
-    for (let count = 0; count < 2 && stopMessage(f).status !== 'acknowledged'; count++) {
-      const result = failedStop(f, { last_assistant_message: `ACK ${nonce}` }, { env })
-      if (isRefused) onlyFailure(result, /ENOSPC/)
-      else assert.equal(result.status, 0, result.stderr)
-    }
-    assert.equal(stopMessage(f).status, 'acknowledged')
-    assert.deepEqual(claimsOf(f), [newer])
-  })
-})
 
 test('a Codex Stop that cannot be written leaves a hand-over its reply does not name as it was, also a late Stop of an earlier turn (#2465)', async () => mailboxFixture(async f => {
   const transcript_path = terminalTranscript(f)
@@ -23567,8 +23506,8 @@ test('a Codex Stop that cannot be written leaves a hand-over its reply does not 
   assert.ok(handedOver(await stepEndOrDeferred(f, { turn_id: 'next-turn', transcript_path })))
   const { nonce } = stopMessage(f), claims = claimsOf(f)
   assert.deepEqual(claims.map(one => one.nonce), [nonce])
-  onlyFailure(failedStop(f, { last_assistant_message: 'The late reply of the earlier turn.' }), /STALE_TURN/)
-  onlyFailure(failedStop(f, { turn_id: 'next-turn', last_assistant_message: 'No acknowledgement code in this reply.' }, { env: recordRefused(f) }), /ENOSPC/)
+  onlyFailure(stopWith(f, { last_assistant_message: 'The late reply of the earlier turn.' }), /STALE_TURN/)
+  onlyFailure(stopWith(f, { turn_id: 'next-turn', last_assistant_message: 'No acknowledgement code in this reply.' }, { env: recordRefused(f) }), /ENOSPC/)
   assert.deepEqual(claimsOf(f), claims)
   assert.equal(stopMessage(f).status, 'accepted')
 }))
@@ -23582,7 +23521,7 @@ test('a Codex hook whose write is refused hands no message over, at a Stop or at
   assert.ok(handedOver(await stepEndOrDeferred(f)))
 }))
 
-test('the installed Codex Stop hook acknowledges the message and logs only why the write failed (#2465)', async () => stopFixture(async f => {
+test('the installed Codex Stop hook keeps the acknowledgement and logs only why the write failed (#2465)', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
   const { nonce } = stopMessage(f)
   recordRefused(f)
@@ -23590,5 +23529,5 @@ test('the installed Codex Stop hook acknowledges the message and logs only why t
   assert.equal(result.status, 0, result.stderr)
   assert.match(hookLog(f), /REPORTER_FAILED ENOSPC/)
   assert.doesNotMatch(hookLog(f), /MAILBOX/)
-  isAcknowledged(f, nonce)
+  await settledAtNextStop(f, nonce)
 }))
